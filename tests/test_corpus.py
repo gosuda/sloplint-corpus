@@ -547,6 +547,17 @@ class TestHeaders(unittest.TestCase):
                              "project demo")
         self.assertEqual(errors, [])
 
+    def test_bsd_edition_title_in_code_passes(self):
+        root = make_repo()
+        self.addCleanup(shutil.rmtree, root, True)
+        projdir = add_synthetic_project(root, files={
+            "src/lib.rs": ('pub const LICENSE_TITLES: &[(&str, &str)] =\n'
+                           '    &[("BSD-3-Clause", "BSD 3-Clause License")];\n')})
+        errors = []
+        corpus.check_headers(projdir, "rust", {"MIT"}, True, errors,
+                             "project demo")
+        self.assertEqual(errors, [])
+
     def test_bsd_edition_title_fails_public_without_spdx(self):
         root = make_repo()
         self.addCleanup(shutil.rmtree, root, True)

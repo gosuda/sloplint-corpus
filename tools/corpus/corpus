@@ -378,8 +378,12 @@ def non_allowlist_header_license(text):
     for phrase, label in NON_ALLOWLIST_HEADER_PHRASES:
         if phrase in folded:
             return label
+    # Edition titles name a license outright, but only inside a license
+    # declaration: the same words in code or a string literal (a lookup
+    # table, a parser test) declare no license for the file.
+    comment_folded = re.sub(r"\s+", " ", comment_text(text)).lower()
     for pattern, label in NON_ALLOWLIST_HEADER_TITLE_RES:
-        if pattern.search(folded):
+        if pattern.search(comment_folded):
             return label
     return None
 
@@ -392,8 +396,8 @@ GENERATED_COMMENT_START_RE = re.compile(r"^(?://|#|;|%|\*|/\*|<!--|--|\(\*|\|#|<
 GENERATED_HEAD_LINES = 10
 
 # Block-comment openers and closers across the corpus languages (C-style,
-# HTML, OCaml, PowerShell, Racket). A bare marker line inside one is
-# comment text even without a line delimiter of its own.
+# HTML, OCaml, PowerShell, Racket). A bare marker or title line inside one
+# is comment text even without a line delimiter of its own.
 COMMENT_BLOCK_OPEN_RE = re.compile(r"/\*|<!--|\(\*|<#" + r"|#\|")
 COMMENT_BLOCK_CLOSE_RE = re.compile(r"\*/|-->|\*\)|#>" + r"|\|#")
 
@@ -408,6 +412,16 @@ def _comment_block_state(line, in_block):
     if opens and (not closes or opens[-1] > closes[-1]):
         return True
     return False
+
+
+def comment_text(text):
+    lines = []
+    in_block = False
+    for line in text.splitlines():
+        if in_block or GENERATED_COMMENT_START_RE.match(line.lstrip()):
+            lines.append(line)
+        in_block = _comment_block_state(line, in_block)
+    return "\n".join(lines)
 
 
 def looks_generated(content):
