@@ -418,9 +418,10 @@ STRING_LITERAL_RE = re.compile(r"\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'")
 def _comment_block_state(line, state):
     """Track block-comment state across one line.
 
-    `state` is a (depth, ruby) pair: depth is nonzero inside a block
-    comment, while ruby flags a Ruby =begin/=end embedded document whose
-    content is inert to the other delimiters. Returns the updated pair.
+    `state` is a (depth, ruby) pair: depth counts nested block-comment
+    delimiters, while ruby flags a Ruby =begin/=end embedded document
+    whose content is inert to the other delimiters. Returns the updated
+    pair.
     """
     depth, ruby = state
     stripped = line.lstrip()
@@ -431,15 +432,13 @@ def _comment_block_state(line, state):
     if RUBY_DOC_START_RE.match(stripped):
         return (depth, True)
     code = STRING_LITERAL_RE.sub('""', line)
-    opens = [match.start() for match in COMMENT_BLOCK_OPEN_RE.finditer(code)]
-    closes = [match.start() for match in COMMENT_BLOCK_CLOSE_RE.finditer(code)]
-    if depth:
-        if closes and (not opens or closes[-1] > opens[-1]):
-            return (0, ruby)
-        return state
-    if opens and (not closes or opens[-1] > closes[-1]):
-        return (1, ruby)
-    return state
+    events = [(match.start(), 1) for match in COMMENT_BLOCK_OPEN_RE.finditer(code)]
+    events += [(match.start(), -1) for match in COMMENT_BLOCK_CLOSE_RE.finditer(code)]
+    for _, delta in sorted(events):
+        depth += delta
+        if depth < 0:
+            depth = 0
+    return (depth, ruby)
 
 
 def comment_text(text):
