@@ -393,7 +393,9 @@ GENERATED_CODE_GENERATED_RE = re.compile(r"Code generated .*DO NOT EDIT")
 # The marker only declares a generated file inside a comment: a template or
 # fixture holding the marker in a string is handwritten source, not output.
 # A Ruby =begin opener line is comment text even when it shares the marker.
-GENERATED_COMMENT_START_RE = re.compile(r"^(?://|#|;|%|\*|/\*|/-|<!--|--|\(\*|\|#|<#|=begin)")
+# TLA+ line comments open with a backslash star, which also heads generated
+# declarations in .tla sources.
+GENERATED_COMMENT_START_RE = re.compile(r"^(?://|#|;|%|\\\*|\*|/\*|/-|<!--|--|\(\*|\|#|<#|=begin)")
 GENERATED_HEAD_LINES = 10
 
 # Ruby embedded documents delimit a comment block with whole-line =begin
