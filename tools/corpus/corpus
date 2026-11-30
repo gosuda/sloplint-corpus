@@ -372,7 +372,7 @@ def has_copyleft_phrase(text):
     lowered = text.lower()
     return any(phrase in lowered for phrase in COPYLEFT_PHRASES)
 
-def non_allowlist_header_license(text):
+def non_allowlist_header_license(text, language=None):
     scrubbed = re.sub(r"//|--|#|;|%|\*|\(\*|\*\)|<!--|-->|\|#|<#|#>", " ", text)
     folded = re.sub(r"\s+", " ", scrubbed).lower()
     for phrase, label in NON_ALLOWLIST_HEADER_PHRASES:
@@ -381,7 +381,7 @@ def non_allowlist_header_license(text):
     # Edition titles name a license outright, but only inside a license
     # declaration: the same words in code or a string literal (a lookup
     # table, a parser test) declare no license for the file.
-    comment_folded = re.sub(r"\s+", " ", comment_text(text)).lower()
+    comment_folded = re.sub(r"\s+", " ", comment_text(text, language)).lower()
     for pattern, label in NON_ALLOWLIST_HEADER_TITLE_RES:
         if pattern.search(comment_folded):
             return label
@@ -466,11 +466,22 @@ def _comment_block_state(line, state):
     return (tuple(stack), ruby)
 
 
-def comment_text(text):
+# `#` opens a line comment in scripting languages but starts a preprocessing
+# directive (never a comment) in C-family sources, so a `#define` title line
+# there is code, not a license declaration.
+PREPROCESSOR_LANGUAGES = frozenset({"c", "cpp", "objc", "csharp"})
+
+
+def comment_text(text, language=None):
+    hash_is_code = language in PREPROCESSOR_LANGUAGES
     lines = []
     stack, ruby = (), False
     for line in text.splitlines():
-        if stack or ruby or GENERATED_COMMENT_START_RE.match(line.lstrip()):
+        stripped = line.lstrip()
+        if stack or ruby:
+            lines.append(line)
+        elif (GENERATED_COMMENT_START_RE.match(stripped)
+                and not (hash_is_code and stripped.startswith("#"))):
             lines.append(line)
         stack, ruby = _comment_block_state(line, (stack, ruby))
     return "\n".join(lines)
@@ -568,10 +579,10 @@ def check_headers(projdir, language, declared_ids, public, errors, tag):
                               "(MIT, Apache-2.0, OR only)" % (tag, rel, bad_expr))
             elif has_copyleft_phrase(text):
                 errors.append("%s: %s header carries copyleft license text" % (tag, rel))
-            elif not ids and non_allowlist_header_license(text) is not None:
+            elif not ids and non_allowlist_header_license(text, language) is not None:
                 errors.append("%s: %s header carries %s license text outside the public "
                               "allowlist (MIT, Apache-2.0, OR only)" %
-                              (tag, rel, non_allowlist_header_license(text)))
+                              (tag, rel, non_allowlist_header_license(text, language)))
             else:
                 bad = {i for i in ids if i not in declared_ids}
                 if bad:

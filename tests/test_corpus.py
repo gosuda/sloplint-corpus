@@ -558,6 +558,23 @@ class TestHeaders(unittest.TestCase):
                              "project demo")
         self.assertEqual(errors, [])
 
+    def test_bsd_edition_title_in_preprocessor_directive_passes(self):
+        root = make_repo()
+        self.addCleanup(shutil.rmtree, root, True)
+        projdir = add_synthetic_project(root, lang="c", files={
+            "src/lib.c": ('#define LICENSE_TITLE "BSD 3-Clause License"\n'
+                          "int f(void) { return 0; }\n"),
+            "src/lib.cpp": ('#define LICENSE_TITLE "BSD 3-Clause License"\n'
+                            "int g() { return 0; }\n")})
+        errors = []
+        corpus.check_headers(projdir, "c", {"MIT"}, True, errors,
+                             "project demo")
+        self.assertEqual(errors, [])
+        errors = []
+        corpus.check_headers(projdir, "cpp", {"MIT"}, True, errors,
+                             "project demo")
+        self.assertEqual(errors, [])
+
     def test_bsd_edition_title_fails_public_without_spdx(self):
         root = make_repo()
         self.addCleanup(shutil.rmtree, root, True)
