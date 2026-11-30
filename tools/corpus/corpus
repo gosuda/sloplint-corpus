@@ -392,10 +392,6 @@ def non_allowlist_header_license(text, language=None):
 GENERATED_CODE_GENERATED_RE = re.compile(r"Code generated .*DO NOT EDIT")
 # The marker only declares a generated file inside a comment: a template or
 # fixture holding the marker in a string is handwritten source, not output.
-# A Ruby =begin opener line is comment text even when it shares the marker.
-# TLA+ line comments open with a backslash star, which also heads generated
-# declarations in .tla sources.
-GENERATED_COMMENT_START_RE = re.compile(r"^(?://|#|;|%|\\\*|\*|/\*|/-|<!--|--|\(\*|\|#|<#|=begin)")
 GENERATED_HEAD_LINES = 10
 
 # Ruby embedded documents delimit a comment block with whole-line =begin
@@ -405,22 +401,13 @@ RUBY_DOC_START_RE = re.compile(r"=begin(?=[ \t]|$)")
 RUBY_DOC_END_RE = re.compile(r"=end(?=[ \t]|$)")
 
 # Block-comment delimiter pairs across the corpus languages (C-style,
-# HTML, Lean, OCaml, PowerShell, Racket). Kept for compatibility; the
-# language-aware tables below select the active subset per file.
+# HTML, Lean, OCaml, PowerShell, Racket): the fallback set for files
+# whose language has no entry in the tables below.
 COMMENT_BLOCK_PAIRS = (("/*", "*/"), ("/-", "-/"), ("<!--", "-->"),
                        ("(*", "*)"), ("<#", "#>"), ("#|", "|#"))
-COMMENT_BLOCK_OPEN = {opener: closer for opener, closer in COMMENT_BLOCK_PAIRS}
-COMMENT_TOKEN_RE = re.compile(r"/\*|(?<!\S)/-|<!--|\(\*|<#|#\||\*/|-/|\*\)|#>|-->|\|#")
 
 # A delimiter inside a string literal opens no comment.
 STRING_LITERAL_RE = re.compile(r"\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'")
-
-# A // line comment runs to the end of the line in every language that opens
-# /* blocks (C, Rust, Go, Java, JS/TS, ...), so a /* after // opens no block.
-# Other comment markers (#, ;, %, --, \*) also start comments in some
-# languages, but they appear in ordinary code elsewhere (for(;;), x--), so
-# only // truncates block scanning in the legacy global scanner.
-LINE_COMMENT_RE = re.compile(r"//")
 
 # Per-language comment syntax. Line markers start a comment running to the
 # end of the line; block pairs delimit a comment whose interior alone is
@@ -604,12 +591,6 @@ def _comment_block_state(line, state, language=None):
     stack, ruby = state
     _, new_stack, new_ruby = _process_line(line, language, list(stack), ruby)
     return (new_stack, new_ruby)
-
-
-# `#` opens a line comment in scripting languages but starts a compiler-control
-# directive (never a comment) in C-family, C#, and Swift sources, so a
-# `#define` title line there is code, not a license declaration.
-PREPROCESSOR_LANGUAGES = frozenset({"c", "cpp", "objc", "csharp", "swift"})
 
 
 def comment_text(text, language=None):
