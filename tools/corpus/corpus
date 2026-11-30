@@ -717,42 +717,6 @@ def _comment_spec(language):
             _BLOCK_PAIRS.get(language, (("/*", "*/"),)))
 
 
-def _process_line(line, language, stack, ruby):
-    """Extract comment text from one line and advance block state.
-
-    Compatibility shim over `_CommentLexer` for single-line use: seeds a
-    fresh lexer with the carried block `stack` (closers, innermost last) and
-    `ruby` flag, scans one line, and returns (fragment, new_stack_tuple,
-    new_ruby) holding only the text between delimiters (or after a line
-    marker), without the delimiters themselves. Cross-line string, `${}`,
-    and regex-token state starts empty; multi-line callers (`comment_text`,
-    `looks_generated`) keep one lexer across lines instead.
-    """
-    lex = _CommentLexer(language)
-    closer_to_opener = {c: o for o, c in lex._blocks}
-    lex.stack = [(closer_to_opener[c], c) for c in stack
-                 if c in closer_to_opener]
-    lex.ruby = ruby
-    frag = lex.feed(line)
-    return (frag, tuple(c for _, c in lex.stack), lex.ruby)
-
-
-def _comment_block_state(line, state, language=None):
-    """Track block-comment state across one line.
-
-    `state` is a (stack, ruby) pair: stack holds the closers awaited by the
-    currently open block comments (innermost last), while ruby flags a Ruby
-    =begin/=end embedded document whose content is inert to the other
-    delimiters. Only the file language's own delimiters open blocks, and
-    only the active block kind nests, solely for nesting languages; any
-    other language's opener or closer is inert text. Returns the updated
-    pair.
-    """
-    stack, ruby = state
-    _, new_stack, new_ruby = _process_line(line, language, list(stack), ruby)
-    return (new_stack, new_ruby)
-
-
 def comment_text(text, language=None):
     lex = _CommentLexer(language)
     fragments = []
