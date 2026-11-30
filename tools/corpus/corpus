@@ -415,7 +415,6 @@ RUBY_DOC_END_RE = re.compile(r"=end(?=[ \t]|$)")
 COMMENT_BLOCK_PAIRS = (("/*", "*/"), ("/-", "-/"), ("<!--", "-->"),
                        ("(*", "*)"), ("<#", "#>"), ("#|", "|#"))
 COMMENT_BLOCK_OPEN = {opener: closer for opener, closer in COMMENT_BLOCK_PAIRS}
-COMMENT_BLOCK_CLOSE = {closer: opener for opener, closer in COMMENT_BLOCK_PAIRS}
 COMMENT_TOKEN_RE = re.compile(r"/\*|(?<!\S)/-|<!--|\(\*|<#|#\||\*/|-/|\*\)|#>|-->|\|#")
 
 # A delimiter inside a string literal opens no comment.
@@ -466,10 +465,10 @@ def _comment_block_state(line, state):
     return (tuple(stack), ruby)
 
 
-# `#` opens a line comment in scripting languages but starts a preprocessing
-# directive (never a comment) in C-family sources, so a `#define` title line
-# there is code, not a license declaration.
-PREPROCESSOR_LANGUAGES = frozenset({"c", "cpp", "objc", "csharp"})
+# `#` opens a line comment in scripting languages but starts a compiler-control
+# directive (never a comment) in C-family, C#, and Swift sources, so a
+# `#define` title line there is code, not a license declaration.
+PREPROCESSOR_LANGUAGES = frozenset({"c", "cpp", "objc", "csharp", "swift"})
 
 
 def comment_text(text, language=None):

@@ -565,7 +565,9 @@ class TestHeaders(unittest.TestCase):
             "src/lib.c": ('#define LICENSE_TITLE "BSD 3-Clause License"\n'
                           "int f(void) { return 0; }\n"),
             "src/lib.cpp": ('#define LICENSE_TITLE "BSD 3-Clause License"\n'
-                            "int g() { return 0; }\n")})
+                            "int g() { return 0; }\n"),
+            "src/lib.swift": ('#warning("BSD 3-Clause License")\n'
+                              "let f = 1\n")})
         errors = []
         corpus.check_headers(projdir, "c", {"MIT"}, True, errors,
                              "project demo")
@@ -574,6 +576,23 @@ class TestHeaders(unittest.TestCase):
         corpus.check_headers(projdir, "cpp", {"MIT"}, True, errors,
                              "project demo")
         self.assertEqual(errors, [])
+        errors = []
+        corpus.check_headers(projdir, "swift", {"MIT"}, True, errors,
+                             "project demo")
+        self.assertEqual(errors, [])
+
+    def test_bsd_edition_title_in_hash_comment_fails(self):
+        root = make_repo()
+        self.addCleanup(shutil.rmtree, root, True)
+        projdir = add_synthetic_project(root, lang="python", files={
+            "pkg/mod.py": ("# BSD 3-Clause License\n"
+                           "def add(left, right):\n"
+                           "    return left + right\n")})
+        errors = []
+        corpus.check_headers(projdir, "python", {"MIT"}, True, errors,
+                             "project demo")
+        self.assertTrue(any("pkg/mod.py" in e and "BSD" in e
+                            and "public allowlist" in e for e in errors), errors)
 
     def test_bsd_edition_title_fails_public_without_spdx(self):
         root = make_repo()
