@@ -709,6 +709,21 @@ class TestHeaders(unittest.TestCase):
                              "project demo")
         self.assertEqual(errors, [])
 
+    def test_glob_dash_does_not_open_lean_block(self):
+        root = make_repo()
+        self.addCleanup(shutil.rmtree, root, True)
+        projdir = add_synthetic_project(root, files={
+            "src/x.sh": ("# MIT License\n"
+                         "case \"$1\" in\n"
+                         "lts/-[123456789])\n"
+                         "  echo \"BSD 3-Clause License\"\n"
+                         "  ;;\n"
+                         "esac\n")})
+        errors = []
+        corpus.check_headers(projdir, "bash", {"MIT"}, True, errors,
+                             "project demo")
+        self.assertEqual(errors, [])
+
     def test_latin1_header_still_checked(self):
         root = make_repo()
         self.addCleanup(shutil.rmtree, root, True)
