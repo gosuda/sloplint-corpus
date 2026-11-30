@@ -732,6 +732,19 @@ class TestHeaders(unittest.TestCase):
                              "project demo")
         self.assertEqual(errors, [])
 
+    def test_line_comment_block_opener_does_not_pollute_comment_text(self):
+        root = make_repo()
+        self.addCleanup(shutil.rmtree, root, True)
+        projdir = add_synthetic_project(root, lang="c", files={
+            "src/lib.c": ("// MIT License\n"
+                          "// This matcher supports /* globs.\n"
+                          "const char *title = \"BSD 3-Clause License\";\n"
+                          "int f(void) { return 0; }\n")})
+        errors = []
+        corpus.check_headers(projdir, "c", {"MIT"}, True, errors,
+                             "project demo")
+        self.assertEqual(errors, [])
+
     def test_slash_separator_does_not_open_lean_block(self):
         root = make_repo()
         self.addCleanup(shutil.rmtree, root, True)

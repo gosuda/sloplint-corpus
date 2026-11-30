@@ -414,6 +414,13 @@ COMMENT_BLOCK_CLOSE_RE = re.compile(r"\*/|-/|-->|\*\)|#>" + r"|\|#")
 # A delimiter inside a string literal opens no comment.
 STRING_LITERAL_RE = re.compile(r"\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'")
 
+# A // line comment runs to the end of the line in every language that opens
+# /* blocks (C, Rust, Go, Java, JS/TS, ...), so a /* after // opens no block.
+# Other comment markers (#, ;, %, --, \*) also start comments in some
+# languages, but they appear in ordinary code elsewhere (for(;;), x--), so
+# only // truncates block scanning.
+LINE_COMMENT_RE = re.compile(r"//")
+
 
 def _comment_block_state(line, state):
     """Track block-comment state across one line.
@@ -434,7 +441,12 @@ def _comment_block_state(line, state):
     code = STRING_LITERAL_RE.sub('""', line)
     events = [(match.start(), 1) for match in COMMENT_BLOCK_OPEN_RE.finditer(code)]
     events += [(match.start(), -1) for match in COMMENT_BLOCK_CLOSE_RE.finditer(code)]
+    events += [(match.start(), 0) for match in LINE_COMMENT_RE.finditer(code)]
     for _, delta in sorted(events):
+        if delta == 0:
+            if depth == 0:
+                break
+            continue
         depth += delta
         if depth < 0:
             depth = 0
