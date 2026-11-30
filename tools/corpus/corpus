@@ -405,13 +405,8 @@ RUBY_DOC_START_RE = re.compile(r"=begin(?=[ \t]|$)")
 RUBY_DOC_END_RE = re.compile(r"=end(?=[ \t]|$)")
 
 # Block-comment delimiter pairs across the corpus languages (C-style,
-# HTML, Lean, OCaml, PowerShell, Racket). A bare marker or title line inside
-# one is comment text even without a line delimiter of its own. The Lean
-# opener needs whitespace before it so `lts/-[0-9]` globs and `//---`
-# separators never open a block. A closer only terminates the block its own
-# opener started: `-->` inside `/* ... */` is prose, never the end of the
-# comment. Ruby =begin/=end pairs are tracked separately in
-# _comment_block_state.
+# HTML, Lean, OCaml, PowerShell, Racket). Kept for compatibility; the
+# language-aware tables below select the active subset per file.
 COMMENT_BLOCK_PAIRS = (("/*", "*/"), ("/-", "-/"), ("<!--", "-->"),
                        ("(*", "*)"), ("<#", "#>"), ("#|", "|#"))
 COMMENT_BLOCK_OPEN = {opener: closer for opener, closer in COMMENT_BLOCK_PAIRS}
@@ -424,45 +419,191 @@ STRING_LITERAL_RE = re.compile(r"\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'")
 # /* blocks (C, Rust, Go, Java, JS/TS, ...), so a /* after // opens no block.
 # Other comment markers (#, ;, %, --, \*) also start comments in some
 # languages, but they appear in ordinary code elsewhere (for(;;), x--), so
-# only // truncates block scanning.
+# only // truncates block scanning in the legacy global scanner.
 LINE_COMMENT_RE = re.compile(r"//")
 
+# Per-language comment syntax. Line markers start a comment running to the
+# end of the line; block pairs delimit a comment whose interior alone is
+# comment text. A `*` at the start of a line is never a line marker: it is a
+# block-continuation marker only while a block comment is already open.
+_LINE_MARKERS = {
+    "c": ("//",), "cpp": ("//",), "objc": ("//",),
+    "csharp": ("//",), "swift": ("//",), "rust": ("//",),
+    "go": ("//",), "java": ("//",), "kotlin": ("//",),
+    "typescript": ("//",), "javascript": ("//",), "scala": ("//",),
+    "dart": ("//",), "zig": ("//",), "odin": ("//",),
+    "logos": ("//",), "quint": ("//",), "dafny": ("//",),
+    "php": ("//", "#"),
+    "python": ("#",), "bash": ("#",), "ruby": ("#",),
+    "powershell": ("#",), "r": ("#",), "starlark": ("#",),
+    "lean": ("--",), "alloy": ("//", "--"),
+    "racket": (";",), "tlaplus": ("\\*",), "ocaml": (),
+}
+_BLOCK_PAIRS = {
+    "c": (("/*", "*/"),), "cpp": (("/*", "*/"),),
+    "objc": (("/*", "*/"),), "csharp": (("/*", "*/"),),
+    "swift": (("/*", "*/"),), "rust": (("/*", "*/"),),
+    "go": (("/*", "*/"),), "java": (("/*", "*/"),),
+    "kotlin": (("/*", "*/"),),
+    "typescript": (("/*", "*/"), ("<!--", "-->")),
+    "javascript": (("/*", "*/"), ("<!--", "-->")),
+    "scala": (("/*", "*/"),), "dart": (("/*", "*/"),),
+    "zig": (), "odin": (("/*", "*/"),),
+    "logos": (("/*", "*/"),), "quint": (("/*", "*/"),),
+    "dafny": (("/*", "*/"),), "php": (("/*", "*/"),),
+    "python": (), "bash": (), "ruby": (),
+    "powershell": (("<#", "#>"),), "r": (), "starlark": (),
+    "lean": (("/-", "-/"),), "alloy": (("/*", "*/"),),
+    "racket": (("#|", "|#"),), "tlaplus": (("(*", "*)"),),
+    "ocaml": (("(*", "*)"),),
+}
+_FALLBACK_LINES = ("//", "#", ";", "%", "--", "\\*")
+_FALLBACK_BLOCKS = COMMENT_BLOCK_PAIRS
 
-def _comment_block_state(line, state):
+
+def _comment_spec(language):
+    """Return (line_markers, block_pairs) for a language."""
+    if language is None:
+        return (_FALLBACK_LINES, _FALLBACK_BLOCKS)
+    return (_LINE_MARKERS.get(language, ("//",)),
+            _BLOCK_PAIRS.get(language, (("/*", "*/"),)))
+
+
+def _blank_strings(line):
+    """Replace string literals with spaces, preserving positions."""
+    return STRING_LITERAL_RE.sub(lambda m: " " * len(m.group(0)), line)
+
+
+def _find_opener(blanked, opener, start):
+    """Find opener at or after start, honouring the Lean whitespace rule."""
+    pos = start
+    while True:
+        cand = blanked.find(opener, pos)
+        if cand == -1:
+            return -1
+        if opener == "/-" and cand != 0 and not blanked[cand - 1].isspace():
+            pos = cand + 1
+            continue
+        return cand
+
+
+def _process_line(line, language, stack, ruby):
+    """Extract comment text from one line and advance block state.
+
+    `stack` is a list of closers awaited by currently open blocks
+    (innermost last). Only openers of the active block kind nest; openers
+    of any other kind are inert prose while a block is open, and only the
+    file language's own delimiters can open a block while outside one.
+    Returns (fragment, new_stack_tuple, new_ruby) where fragment holds only
+    the text between delimiters (or after a line marker), without the
+    delimiters themselves.
+    """
+    raw = line
+    spec_lines, spec_blocks = _comment_spec(language)
+    opener_to_closer = {o: c for o, c in spec_blocks}
+    closer_to_opener = {c: o for o, c in spec_blocks}
+    ruby_allowed = language == "ruby" or language is None
+    stripped = line.lstrip()
+    if ruby:
+        if not ruby_allowed:
+            ruby = False
+        elif RUBY_DOC_END_RE.match(stripped):
+            return ("", tuple(stack), False)
+        else:
+            return (raw, tuple(stack), True)
+    if ruby_allowed and RUBY_DOC_START_RE.match(stripped):
+        return (raw, tuple(stack), True)
+    cur = list(stack)
+    # A closer for a block kind this language never opens cannot be active.
+    cur = [c for c in cur if c in closer_to_opener]
+    fragments = []
+    pos = 0
+    entered_inside = bool(cur)
+    # Inside a block: only the active closer (and the same opener for
+    # nesting) is special; every other delimiter kind is prose.
+    while cur:
+        active_closer = cur[-1]
+        active_opener = closer_to_opener[active_closer]
+        closer_idx = raw.find(active_closer, pos)
+        opener_idx = -1
+        cand = raw.find(active_opener, pos)
+        if cand != -1:
+            if active_opener == "/-" and cand != 0 and not raw[cand - 1].isspace():
+                pass
+            else:
+                opener_idx = cand
+        if opener_idx != -1 and (closer_idx == -1 or opener_idx < closer_idx):
+            fragments.append(raw[pos:opener_idx])
+            cur.append(active_closer)
+            pos = opener_idx + len(active_opener)
+            continue
+        if closer_idx != -1:
+            fragments.append(raw[pos:closer_idx])
+            cur.pop()
+            pos = closer_idx + len(active_closer)
+            if cur:
+                continue
+            break
+        fragments.append(raw[pos:])
+        pos = len(raw)
+        break
+    if cur:
+        frag = " ".join(fragments)
+        if entered_inside:
+            head = frag.lstrip()
+            if head.startswith("*") and not head.startswith("*/"):
+                idx = frag.find("*")
+                frag = frag[:idx] + frag[idx + 1:]
+        return (frag, tuple(cur), ruby)
+    # Outside any block: scan code for line markers and block openers.
+    blanked = _blank_strings(raw)
+    while True:
+        line_idx = len(raw) + 1
+        line_len = 0
+        for marker in spec_lines:
+            idx = blanked.find(marker, pos)
+            if idx != -1 and idx < line_idx:
+                line_idx = idx
+                line_len = len(marker)
+        open_idx = len(raw) + 1
+        open_pair = None
+        for opener, closer in spec_blocks:
+            cand = _find_opener(blanked, opener, pos)
+            if cand != -1 and cand < open_idx:
+                open_idx = cand
+                open_pair = (opener, closer)
+        if line_idx <= len(raw) and line_idx < open_idx:
+            fragments.append(raw[line_idx + line_len:])
+            pos = len(raw)
+            break
+        if open_pair is not None and open_idx <= len(raw):
+            opener, closer = open_pair
+            closer_idx = raw.find(closer, open_idx + len(opener))
+            if closer_idx != -1:
+                fragments.append(raw[open_idx + len(opener):closer_idx])
+                pos = closer_idx + len(closer)
+                continue
+            fragments.append(raw[open_idx + len(opener):])
+            cur = [closer]
+            pos = len(raw)
+            break
+        break
+    return (" ".join(fragments), tuple(cur), ruby)
+
+
+def _comment_block_state(line, state, language=None):
     """Track block-comment state across one line.
 
     `state` is a (stack, ruby) pair: stack holds the closers awaited by the
     currently open block comments (innermost last), while ruby flags a Ruby
     =begin/=end embedded document whose content is inert to the other
-    delimiters. A closer pops the stack only when it matches the innermost
-    opener; any other language's closer is inert text. Returns the updated
-    pair.
+    delimiters. Only the file language's own delimiters open blocks, and
+    only the active block kind nests; any other language's opener or closer
+    is inert text. Returns the updated pair.
     """
     stack, ruby = state
-    stripped = line.lstrip()
-    if ruby:
-        if RUBY_DOC_END_RE.match(stripped):
-            return (stack, False)
-        return state
-    if RUBY_DOC_START_RE.match(stripped):
-        return (stack, True)
-    code = STRING_LITERAL_RE.sub('""', line)
-    events = [(match.start(), match.group(0))
-              for match in COMMENT_TOKEN_RE.finditer(code)]
-    events += [(match.start(), "//") for match in LINE_COMMENT_RE.finditer(code)]
-    stack = list(stack)
-    for _, token in sorted(events):
-        if token == "//":
-            if not stack:
-                break
-            continue
-        if token in COMMENT_BLOCK_OPEN:
-            stack.append(COMMENT_BLOCK_OPEN[token])
-        elif stack and token == stack[-1]:
-            stack.pop()
-        # A closer without its opener (a stray `*/`, or `-->` inside
-        # `/* ... */`) is prose, never the end of the block.
-    return (tuple(stack), ruby)
+    _, new_stack, new_ruby = _process_line(line, language, list(stack), ruby)
+    return (new_stack, new_ruby)
 
 
 # `#` opens a line comment in scripting languages but starts a compiler-control
@@ -472,21 +613,16 @@ PREPROCESSOR_LANGUAGES = frozenset({"c", "cpp", "objc", "csharp", "swift"})
 
 
 def comment_text(text, language=None):
-    hash_is_code = language in PREPROCESSOR_LANGUAGES
-    lines = []
+    fragments = []
     stack, ruby = (), False
     for line in text.splitlines():
-        stripped = line.lstrip()
-        if stack or ruby:
-            lines.append(line)
-        elif (GENERATED_COMMENT_START_RE.match(stripped)
-                and not (hash_is_code and stripped.startswith("#"))):
-            lines.append(line)
-        stack, ruby = _comment_block_state(line, (stack, ruby))
-    return "\n".join(lines)
+        frag, stack, ruby = _process_line(line, language, list(stack), ruby)
+        if frag.strip():
+            fragments.append(frag)
+    return "\n".join(fragments)
 
 
-def looks_generated(content):
+def looks_generated(content, language=None):
     try:
         text = content.decode("utf-8", "replace")
     except Exception:
@@ -496,11 +632,12 @@ def looks_generated(content):
         if index < GENERATED_HEAD_LINES and "AUTOGENERATED" in line:
             return True
         # The comment-scoped marker declares generated output wherever it
-        # appears: a license preamble can push it past the head lines.
-        if GENERATED_CODE_GENERATED_RE.search(line) and (
-                stack or ruby or GENERATED_COMMENT_START_RE.match(line.lstrip())):
+        # appears: a license preamble can push it past the head lines. Only
+        # marker text inside a comment counts; the same words in a string
+        # literal or in trailing code after a block closes are inert.
+        frag, stack, ruby = _process_line(line, language, list(stack), ruby)
+        if frag and GENERATED_CODE_GENERATED_RE.search(frag):
             return True
-        stack, ruby = _comment_block_state(line, (stack, ruby))
     return False
 
 
@@ -630,7 +767,7 @@ def check_project_files(projdir, language, errors, tag):
             errors.append("%s: %s looks binary; binaries are excluded" % (tag, rel))
         for name in scan_secrets(content):
             errors.append("%s: %s matches secret pattern %s" % (tag, rel, name))
-        if extension_ok(language, rel) and looks_generated(content):
+        if extension_ok(language, rel) and looks_generated(content, language):
             errors.append("%s: %s looks generated; generated files are excluded" %
                           (tag, rel))
     return total

@@ -818,6 +818,78 @@ class TestHeaders(unittest.TestCase):
         corpus.check_headers(projdir, "c", {"MIT"}, True, errors,
                              "project demo")
         self.assertEqual(errors, [])
+    def test_bare_dereference_star_is_code_not_comment(self):
+        root = make_repo()
+        self.addCleanup(shutil.rmtree, root, True)
+        projdir = add_synthetic_project(root, lang="c", files={
+            "src/lib.c": ("// MIT License\n"
+                          "*out = \"BSD 3-Clause License\";\n"
+                          "int f(void) { return 0; }\n")})
+        errors = []
+        corpus.check_headers(projdir, "c", {"MIT"}, True, errors,
+                             "project demo")
+        self.assertEqual(errors, [])
+
+    def test_foreign_ocaml_opener_inert_in_c_block(self):
+        root = make_repo()
+        self.addCleanup(shutil.rmtree, root, True)
+        projdir = add_synthetic_project(root, lang="c", files={
+            "src/lib.c": ("// MIT License\n"
+                          "/* Read the value (*p) here. */\n"
+                          "const char *title = \"BSD 3-Clause License\";\n"
+                          "int f(void) { return 0; }\n")})
+        errors = []
+        corpus.check_headers(projdir, "c", {"MIT"}, True, errors,
+                             "project demo")
+        self.assertEqual(errors, [])
+
+    def test_trailing_code_after_block_close_excluded(self):
+        root = make_repo()
+        self.addCleanup(shutil.rmtree, root, True)
+        projdir = add_synthetic_project(root, lang="c", files={
+            "src/lib.c": ("/* MIT License */ const char *title = \"BSD 3-Clause License\";\n"
+                          "int f(void) { return 0; }\n")})
+        errors = []
+        corpus.check_headers(projdir, "c", {"MIT"}, True, errors,
+                             "project demo")
+        self.assertEqual(errors, [])
+
+    def test_c_bsd_title_in_block_fails(self):
+        root = make_repo()
+        self.addCleanup(shutil.rmtree, root, True)
+        projdir = add_synthetic_project(root, lang="c", files={
+            "src/lib.c": ("/* BSD 3-Clause License */\n"
+                          "int f(void) { return 0; }\n")})
+        errors = []
+        corpus.check_headers(projdir, "c", {"MIT"}, True, errors,
+                             "project demo")
+        self.assertTrue(any("BSD" in e and "public allowlist" in e
+                            for e in errors), errors)
+
+    def test_ocaml_bsd_title_in_block_fails(self):
+        root = make_repo()
+        self.addCleanup(shutil.rmtree, root, True)
+        projdir = add_synthetic_project(root, lang="ocaml", files={
+            "src/lib.ml": ("(* BSD 3-Clause License *)\n"
+                           "let x = 1\n")})
+        errors = []
+        corpus.check_headers(projdir, "ocaml", {"MIT"}, True, errors,
+                             "project demo")
+        self.assertTrue(any("BSD" in e and "public allowlist" in e
+                            for e in errors), errors)
+
+    def test_swift_bsd_title_in_line_fails(self):
+        root = make_repo()
+        self.addCleanup(shutil.rmtree, root, True)
+        projdir = add_synthetic_project(root, lang="swift", files={
+            "src/lib.swift": ("// BSD 3-Clause License\n"
+                              "let x = 1\n")})
+        errors = []
+        corpus.check_headers(projdir, "swift", {"MIT"}, True, errors,
+                             "project demo")
+        self.assertTrue(any("BSD" in e and "public allowlist" in e
+                            for e in errors), errors)
+
 
     def test_slash_separator_does_not_open_lean_block(self):
         root = make_repo()
