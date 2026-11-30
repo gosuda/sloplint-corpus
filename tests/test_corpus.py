@@ -681,6 +681,20 @@ class TestHeaders(unittest.TestCase):
         self.assertTrue(any("src/b.lean" in e and "generated" in e
                             for e in errors), errors)
 
+    def test_string_opener_does_not_pollute_comment_text(self):
+        root = make_repo()
+        self.addCleanup(shutil.rmtree, root, True)
+        projdir = add_synthetic_project(root, files={
+            "src/lib.c": ("// MIT License\n"
+                          "// Copyright (c) 2026 fixture\n"
+                          "const char *glob = \"/*\";\n"
+                          "const char *title = \"BSD 3-Clause License\";\n"
+                          "int f(void) { return 0; }\n")})
+        errors = []
+        corpus.check_headers(projdir, "c", {"MIT"}, True, errors,
+                             "project demo")
+        self.assertEqual(errors, [])
+
     def test_latin1_header_still_checked(self):
         root = make_repo()
         self.addCleanup(shutil.rmtree, root, True)

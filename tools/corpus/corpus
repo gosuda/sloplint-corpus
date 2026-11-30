@@ -401,10 +401,14 @@ GENERATED_HEAD_LINES = 10
 COMMENT_BLOCK_OPEN_RE = re.compile(r"/\*|/-|<!--|\(\*|<#" + r"|#\|")
 COMMENT_BLOCK_CLOSE_RE = re.compile(r"\*/|-/|-->|\*\)|#>" + r"|\|#")
 
+# A delimiter inside a string literal opens no comment.
+STRING_LITERAL_RE = re.compile(r"\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'")
+
 
 def _comment_block_state(line, in_block):
-    opens = [match.start() for match in COMMENT_BLOCK_OPEN_RE.finditer(line)]
-    closes = [match.start() for match in COMMENT_BLOCK_CLOSE_RE.finditer(line)]
+    code = STRING_LITERAL_RE.sub('""', line)
+    opens = [match.start() for match in COMMENT_BLOCK_OPEN_RE.finditer(code)]
+    closes = [match.start() for match in COMMENT_BLOCK_CLOSE_RE.finditer(code)]
     if in_block:
         if closes and (not opens or closes[-1] > opens[-1]):
             return False
