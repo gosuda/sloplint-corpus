@@ -695,6 +695,20 @@ class TestHeaders(unittest.TestCase):
                              "project demo")
         self.assertEqual(errors, [])
 
+    def test_slash_separator_does_not_open_lean_block(self):
+        root = make_repo()
+        self.addCleanup(shutil.rmtree, root, True)
+        projdir = add_synthetic_project(root, files={
+            "src/lib.rs": ("// MIT License\n"
+                          "//-----\n"
+                          "pub fn title() -> &str {\n"
+                          "    \"BSD 3-Clause License\"\n"
+                          "}\n")})
+        errors = []
+        corpus.check_headers(projdir, "rust", {"MIT"}, True, errors,
+                             "project demo")
+        self.assertEqual(errors, [])
+
     def test_latin1_header_still_checked(self):
         root = make_repo()
         self.addCleanup(shutil.rmtree, root, True)

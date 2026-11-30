@@ -397,8 +397,9 @@ GENERATED_HEAD_LINES = 10
 
 # Block-comment openers and closers across the corpus languages (C-style,
 # HTML, Lean, OCaml, PowerShell, Racket). A bare marker or title line inside
-# one is comment text even without a line delimiter of its own.
-COMMENT_BLOCK_OPEN_RE = re.compile(r"/\*|/-|<!--|\(\*|<#" + r"|#\|")
+# one is comment text even without a line delimiter of its own. The Lean
+# opener excludes a second slash so a //--- separator never opens a block.
+COMMENT_BLOCK_OPEN_RE = re.compile(r"/\*|(?<!/)/-|<!--|\(\*|<#" + r"|#\|")
 COMMENT_BLOCK_CLOSE_RE = re.compile(r"\*/|-/|-->|\*\)|#>" + r"|\|#")
 
 # A delimiter inside a string literal opens no comment.
