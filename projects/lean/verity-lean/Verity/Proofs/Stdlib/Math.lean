@@ -1,0 +1,1016 @@
+/-
+  Correctness proofs for all safe arithmetic operations in the Math stdlib.
+
+  Covers safeAdd, safeSub, safeMul, and safeDiv: each operation returns
+  the correct result when within bounds and returns none otherwise.
+-/
+
+import Verity.Core
+import Verity.Stdlib.Math
+
+namespace Verity.Proofs.Stdlib.Math
+
+open Verity
+open Verity.Stdlib.Math
+
+/-! ## mulDiv / wad Helpers -/
+
+private theorem modulus_eq_max_succ :
+    Verity.Core.Uint256.modulus = MAX_UINT256 + 1 := by
+  symm
+  exact Verity.Core.Uint256.max_uint256_succ_eq_modulus
+
+private theorem lt_modulus_of_le_max {n : Nat} (h : n ≤ MAX_UINT256) :
+    n < Verity.Core.Uint256.modulus := by
+  calc
+    n < MAX_UINT256 + 1 := Nat.lt_succ_of_le h
+    _ = Verity.Core.Uint256.modulus := by simp [modulus_eq_max_succ]
+
+/-- `mulDivDown` agrees with exact natural-number division when the numerator does not wrap. -/
+theorem mulDivDown_nat_eq (a b c : Uint256) (hMul : (a : Nat) * (b : Nat) ≤ MAX_UINT256) :
+    (mulDivDown a b c : Nat) =
+      if (c : Nat) = 0 then 0 else ((a : Nat) * (b : Nat)) / (c : Nat) := by
+  have hMulLt : (a : Nat) * (b : Nat) < Verity.Core.Uint256.modulus :=
+    lt_modulus_of_le_max hMul
+  have hProd : ((a * b : Uint256) : Nat) = (a : Nat) * (b : Nat) :=
+    Verity.Core.Uint256.mul_eq_of_lt hMulLt
+  by_cases hZero : (c : Nat) = 0
+  · simp [mulDivDown, HDiv.hDiv, Verity.Core.Uint256.div, hZero]
+  · have hCPos : 0 < (c : Nat) := Nat.pos_of_ne_zero hZero
+    have hDivLt : ((a : Nat) * (b : Nat)) / (c : Nat) < Verity.Core.Uint256.modulus := by
+      exact Nat.lt_of_le_of_lt (Nat.div_le_self _ _) hMulLt
+    calc
+      (mulDivDown a b c : Nat)
+          = (((a * b : Uint256) : Nat) / (c : Nat)) % Verity.Core.Uint256.modulus := by
+              simp [mulDivDown, HDiv.hDiv, Verity.Core.Uint256.div, hZero]
+      _ = (((a : Nat) * (b : Nat)) / (c : Nat)) % Verity.Core.Uint256.modulus := by
+              simp [hProd]
+      _ = ((a : Nat) * (b : Nat)) / (c : Nat) := Nat.mod_eq_of_lt hDivLt
+      _ = dite ((c : Nat) = 0) (fun _ => 0) (fun _ => ((a : Nat) * (b : Nat)) / (c : Nat)) := by
+              simp [hZero]
+
+/-- Rounding down never overshoots the exact numerator product. -/
+theorem mulDivDown_mul_le (a b c : Uint256) (hMul : (a : Nat) * (b : Nat) ≤ MAX_UINT256) :
+    (mulDivDown a b c : Nat) * (c : Nat) ≤ (a : Nat) * (b : Nat) := by
+  by_cases hZero : (c : Nat) = 0
+  · rw [mulDivDown_nat_eq a b c hMul]
+    simp [hZero]
+  · rw [mulDivDown_nat_eq a b c hMul]
+    simp [hZero]
+    exact Nat.div_mul_le_self _ _
+
+/-- Floor division is positive once the exact numerator reaches at least one divisor-width. -/
+theorem mulDivDown_pos (a b c : Uint256)
+    (hC : c ≠ 0)
+    (hLower : (c : Nat) ≤ (a : Nat) * (b : Nat))
+    (hMul : (a : Nat) * (b : Nat) ≤ MAX_UINT256) :
+    0 < (mulDivDown a b c : Nat) := by
+  have hCVal : (c : Nat) ≠ 0 := by
+    intro h
+    apply hC
+    exact Verity.Core.Uint256.ext (by simpa using h)
+  have hCPos : 0 < (c : Nat) := Nat.pos_of_ne_zero hCVal
+  rw [mulDivDown_nat_eq a b c hMul]
+  simpa [hCVal, Nat.div_pos_iff, hCPos] using hLower
+
+/-- A zero left numerator collapses `mulDivDown` to zero. -/
+theorem mulDivDown_zero_left (b c : Uint256) :
+    (mulDivDown 0 b c : Nat) = 0 := by
+  have hMul : ((0 : Uint256) : Nat) * (b : Nat) ≤ MAX_UINT256 := by simp
+  by_cases hZero : (c : Nat) = 0
+  · rw [mulDivDown_nat_eq 0 b c hMul]
+    simp [hZero]
+  · rw [mulDivDown_nat_eq 0 b c hMul]
+    simp [hZero]
+
+/-- A zero right numerator collapses `mulDivDown` to zero. -/
+theorem mulDivDown_zero_right (a c : Uint256) :
+    (mulDivDown a 0 c : Nat) = 0 := by
+  have hMul : (a : Nat) * ((0 : Uint256) : Nat) ≤ MAX_UINT256 := by simp
+  by_cases hZero : (c : Nat) = 0
+  · rw [mulDivDown_nat_eq a 0 c hMul]
+    simp [hZero]
+  · rw [mulDivDown_nat_eq a 0 c hMul]
+    simp [hZero]
+
+/-- `mulDivDown` is monotone in its left numerator operand when the product stays exact. -/
+theorem mulDivDown_monotone_left (a₁ a₂ b c : Uint256)
+    (hA : (a₁ : Nat) ≤ (a₂ : Nat))
+    (hMul : (a₂ : Nat) * (b : Nat) ≤ MAX_UINT256) :
+    (mulDivDown a₁ b c : Nat) ≤ (mulDivDown a₂ b c : Nat) := by
+  have hMul₁ : (a₁ : Nat) * (b : Nat) ≤ MAX_UINT256 := by
+    exact Nat.le_trans (Nat.mul_le_mul_right _ hA) hMul
+  by_cases hZero : (c : Nat) = 0
+  · rw [mulDivDown_nat_eq a₁ b c hMul₁, mulDivDown_nat_eq a₂ b c hMul]
+    simp [hZero]
+  · rw [mulDivDown_nat_eq a₁ b c hMul₁, mulDivDown_nat_eq a₂ b c hMul]
+    simp [hZero]
+    exact Nat.div_le_div_right (Nat.mul_le_mul_right _ hA)
+
+/-- `mulDivDown` is monotone in its right numerator operand when the product stays exact. -/
+theorem mulDivDown_monotone_right (a b₁ b₂ c : Uint256)
+    (hB : (b₁ : Nat) ≤ (b₂ : Nat))
+    (hMul : (a : Nat) * (b₂ : Nat) ≤ MAX_UINT256) :
+    (mulDivDown a b₁ c : Nat) ≤ (mulDivDown a b₂ c : Nat) := by
+  have hMul₁ : (a : Nat) * (b₁ : Nat) ≤ MAX_UINT256 := by
+    exact Nat.le_trans (Nat.mul_le_mul_left _ hB) hMul
+  by_cases hZero : (c : Nat) = 0
+  · rw [mulDivDown_nat_eq a b₁ c hMul₁, mulDivDown_nat_eq a b₂ c hMul]
+    simp [hZero]
+  · rw [mulDivDown_nat_eq a b₁ c hMul₁, mulDivDown_nat_eq a b₂ c hMul]
+    simp [hZero]
+    exact Nat.div_le_div_right (Nat.mul_le_mul_left _ hB)
+
+/-- `mulDivDown` is commutative in its numerator operands. -/
+theorem mulDivDown_comm (a b c : Uint256) :
+    mulDivDown a b c = mulDivDown b a c := by
+  simp [mulDivDown, Verity.Core.Uint256.mul_comm]
+
+/-- Dividing an exact numerator product by its right factor recovers the left factor. -/
+theorem mulDivDown_cancel_right (a c : Uint256)
+    (hC : c ≠ 0)
+    (hMul : (a : Nat) * (c : Nat) ≤ MAX_UINT256) :
+    (mulDivDown a c c : Nat) = (a : Nat) := by
+  have hCVal : (c : Nat) ≠ 0 := by
+    intro h
+    apply hC
+    exact Verity.Core.Uint256.ext (by simpa using h)
+  have hCPos : 0 < (c : Nat) := Nat.pos_of_ne_zero hCVal
+  rw [mulDivDown_nat_eq a c c hMul]
+  simp [hCVal]
+  simpa [Nat.mul_comm] using (Nat.mul_div_right (a : Nat) hCPos)
+
+/-- Dividing an exact numerator product by its left factor recovers the right factor. -/
+theorem mulDivDown_cancel_left (a c : Uint256)
+    (hC : c ≠ 0)
+    (hMul : (c : Nat) * (a : Nat) ≤ MAX_UINT256) :
+    (mulDivDown c a c : Nat) = (a : Nat) := by
+  have hCVal : (c : Nat) ≠ 0 := by
+    intro h
+    apply hC
+    exact Verity.Core.Uint256.ext (by simpa using h)
+  have hCPos : 0 < (c : Nat) := Nat.pos_of_ne_zero hCVal
+  rw [mulDivDown_nat_eq c a c hMul]
+  simp [hCVal, Nat.mul_comm]
+  simpa [Nat.mul_comm] using (Nat.mul_div_right (a : Nat) hCPos)
+
+/-- Floor rounding undershoots the exact numerator by less than one divisor-width. -/
+theorem mulDivDown_mul_lt_add (a b c : Uint256)
+    (hC : c ≠ 0)
+    (hMul : (a : Nat) * (b : Nat) ≤ MAX_UINT256) :
+    (a : Nat) * (b : Nat) < (mulDivDown a b c : Nat) * (c : Nat) + (c : Nat) := by
+  have hCVal : (c : Nat) ≠ 0 := by
+    intro h
+    apply hC
+    exact Verity.Core.Uint256.ext (by simpa using h)
+  rw [mulDivDown_nat_eq a b c hMul]
+  simp [hCVal]
+  have hModLt : ((a : Nat) * (b : Nat)) % (c : Nat) < (c : Nat) := Nat.mod_lt _ (Nat.pos_of_ne_zero hCVal)
+  calc
+    (a : Nat) * (b : Nat)
+        = (c : Nat) * (((a : Nat) * (b : Nat)) / (c : Nat)) + (((a : Nat) * (b : Nat)) % (c : Nat)) := by
+            simpa [Nat.mul_comm] using (Nat.div_add_mod ((a : Nat) * (b : Nat)) (c : Nat)).symm
+    _ < (c : Nat) * (((a : Nat) * (b : Nat)) / (c : Nat)) + (c : Nat) := by
+          exact Nat.add_lt_add_left hModLt _
+    _ = (((a : Nat) * (b : Nat)) / (c : Nat)) * (c : Nat) + (c : Nat) := by
+          simp [Nat.mul_comm]
+
+/-- Increasing the divisor can only decrease `mulDivDown` when both quotients are exact. -/
+theorem mulDivDown_antitone_divisor (a b c₁ c₂ : Uint256)
+    (hC : (c₁ : Nat) ≤ (c₂ : Nat))
+    (hC₁ : c₁ ≠ 0)
+    (hMul : (a : Nat) * (b : Nat) ≤ MAX_UINT256) :
+    (mulDivDown a b c₂ : Nat) ≤ (mulDivDown a b c₁ : Nat) := by
+  have hC₁Val : (c₁ : Nat) ≠ 0 := by
+    intro h
+    apply hC₁
+    exact Verity.Core.Uint256.ext (by simpa using h)
+  by_cases hC₂Val : (c₂ : Nat) = 0
+  · have hC₁Zero : (c₁ : Nat) = 0 := Nat.eq_zero_of_le_zero (by simpa [hC₂Val] using hC)
+    exact (hC₁Val hC₁Zero).elim
+  · have hLeft :
+        (mulDivDown a b c₂ : Nat) * (c₁ : Nat) ≤ (a : Nat) * (b : Nat) := by
+      exact Nat.le_trans
+        (Nat.mul_le_mul_left _ hC)
+        (mulDivDown_mul_le a b c₂ hMul)
+    have hRight :
+        (a : Nat) * (b : Nat) <
+          (mulDivDown a b c₁ : Nat) * (c₁ : Nat) + (c₁ : Nat) :=
+      mulDivDown_mul_lt_add a b c₁ hC₁ hMul
+    have hLt :
+        (mulDivDown a b c₂ : Nat) * (c₁ : Nat) <
+          ((mulDivDown a b c₁ : Nat) + 1) * (c₁ : Nat) := by
+      calc
+        (mulDivDown a b c₂ : Nat) * (c₁ : Nat) ≤ (a : Nat) * (b : Nat) := hLeft
+        _ < (mulDivDown a b c₁ : Nat) * (c₁ : Nat) + (c₁ : Nat) := hRight
+        _ = ((mulDivDown a b c₁ : Nat) + 1) * (c₁ : Nat) := by
+              simp [Nat.right_distrib]
+    have hLt' :
+        (c₁ : Nat) * (mulDivDown a b c₂ : Nat) <
+          (c₁ : Nat) * ((mulDivDown a b c₁ : Nat) + 1) := by
+      simpa [Nat.mul_comm] using hLt
+    exact Nat.lt_succ_iff.mp (Nat.lt_of_mul_lt_mul_left hLt')
+
+/-- `mulDivUp` agrees with exact ceil-division when the widened numerator does not wrap. -/
+theorem mulDivUp_nat_eq (a b c : Uint256)
+    (hC : c ≠ 0)
+    (hNum : (a : Nat) * (b : Nat) + ((c : Nat) - 1) ≤ MAX_UINT256) :
+    (mulDivUp a b c : Nat) = (((a : Nat) * (b : Nat)) + ((c : Nat) - 1)) / (c : Nat) := by
+  have hMul : (a : Nat) * (b : Nat) ≤ MAX_UINT256 := by
+    exact Nat.le_trans (Nat.le_add_right _ _) hNum
+  have hMulLt : (a : Nat) * (b : Nat) < Verity.Core.Uint256.modulus :=
+    lt_modulus_of_le_max hMul
+  have hProd : ((a * b : Uint256) : Nat) = (a : Nat) * (b : Nat) :=
+    Verity.Core.Uint256.mul_eq_of_lt hMulLt
+  have hCVal : (c : Nat) ≠ 0 := by
+    intro h
+    apply hC
+    exact Verity.Core.Uint256.ext (by simpa using h)
+  have hOneLe : (1 : Nat) ≤ (c : Nat) := Nat.succ_le_of_lt (Nat.pos_of_ne_zero hCVal)
+  have hSub : ((c - 1 : Uint256) : Nat) = (c : Nat) - 1 :=
+    Verity.Core.Uint256.sub_eq_of_le hOneLe
+  have hNumLt : (a : Nat) * (b : Nat) + ((c : Nat) - 1) < Verity.Core.Uint256.modulus :=
+    lt_modulus_of_le_max hNum
+  have hNumerator :
+      (((a * b : Uint256) + (c - 1 : Uint256) : Uint256) : Nat) =
+        (a : Nat) * (b : Nat) + ((c : Nat) - 1) := by
+    have hAdd :
+        (((a * b : Uint256) + (c - 1 : Uint256) : Uint256) : Nat) =
+          ((a * b : Uint256) : Nat) + ((c - 1 : Uint256) : Nat) :=
+      Verity.Core.Uint256.add_eq_of_lt (by simpa [hProd, hSub] using hNumLt)
+    simpa [hProd, hSub] using hAdd
+  have hDivLt :
+      (((a : Nat) * (b : Nat)) + ((c : Nat) - 1)) / (c : Nat) < Verity.Core.Uint256.modulus := by
+    exact Nat.lt_of_le_of_lt (Nat.div_le_self _ _) hNumLt
+  calc
+    (mulDivUp a b c : Nat)
+        = ((((a * b : Uint256) + (c - 1 : Uint256) : Uint256) : Nat) / (c : Nat)) %
+            Verity.Core.Uint256.modulus := by
+              simp [mulDivUp, HDiv.hDiv, Verity.Core.Uint256.div, hCVal]
+    _ = (((a : Nat) * (b : Nat)) + ((c : Nat) - 1)) / (c : Nat) % Verity.Core.Uint256.modulus := by
+            simp [hNumerator]
+    _ = (((a : Nat) * (b : Nat)) + ((c : Nat) - 1)) / (c : Nat) := Nat.mod_eq_of_lt hDivLt
+
+/-- The ceil helper never rounds below the floor helper when both are exact. -/
+theorem mulDivDown_le_mulDivUp (a b c : Uint256)
+    (hC : c ≠ 0)
+    (hNum : (a : Nat) * (b : Nat) + ((c : Nat) - 1) ≤ MAX_UINT256) :
+    (mulDivDown a b c : Nat) ≤ (mulDivUp a b c : Nat) := by
+  have hMul : (a : Nat) * (b : Nat) ≤ MAX_UINT256 := by
+    exact Nat.le_trans (Nat.le_add_right _ _) hNum
+  have hCVal : (c : Nat) ≠ 0 := by
+    intro h
+    apply hC
+    exact Verity.Core.Uint256.ext (by simpa using h)
+  rw [mulDivDown_nat_eq a b c hMul, mulDivUp_nat_eq a b c hC hNum]
+  simp [hCVal]
+  apply Nat.div_le_div_right
+  exact Nat.le_add_right _ _
+
+private theorem nat_ceil_div_le_div_add_one (n c : Nat) (hC : c ≠ 0) :
+    (n + (c - 1)) / c ≤ n / c + 1 := by
+  have hCPos : 0 < c := Nat.pos_of_ne_zero hC
+  refine (Nat.div_le_iff_le_mul_add_pred hCPos).2 ?_
+  have hDivBound : n ≤ c * (n / c) + c := by
+    calc
+      n = c * (n / c) + (n % c) := by simpa [Nat.mul_comm] using (Nat.div_add_mod' n c).symm
+      _ ≤ c * (n / c) + c := Nat.add_le_add_left (Nat.le_of_lt (Nat.mod_lt _ hCPos)) _
+  calc
+    n + (c - 1) ≤ (c * (n / c) + c) + (c - 1) := Nat.add_le_add_right hDivBound _
+    _ = c * (n / c + 1) + (c - 1) := by
+      rw [Nat.mul_add]
+      ac_rfl
+
+private theorem nat_ceil_div_eq_div_of_dvd (n c : Nat) (hC : c ≠ 0) (hDvd : c ∣ n) :
+    (n + (c - 1)) / c = n / c := by
+  have hCPos : 0 < c := Nat.pos_of_ne_zero hC
+  have hSubLt : c - 1 < c := Nat.sub_lt hCPos (by decide)
+  rw [Nat.add_div hCPos]
+  simp [Nat.mod_eq_zero_of_dvd hDvd, Nat.div_eq_of_lt hSubLt, Nat.mod_eq_of_lt hSubLt, hSubLt]
+
+private theorem nat_ceil_div_eq_div_add_one_of_not_dvd (n c : Nat) (hC : c ≠ 0)
+    (hNotDvd : ¬ c ∣ n) :
+    (n + (c - 1)) / c = n / c + 1 := by
+  have hCPos : 0 < c := Nat.pos_of_ne_zero hC
+  have hSubLt : c - 1 < c := Nat.sub_lt hCPos (by decide)
+  have hModPos : 0 < n % c := by
+    exact Nat.pos_of_ne_zero (by
+      intro hMod
+      apply hNotDvd
+      exact Nat.dvd_of_mod_eq_zero hMod)
+  rw [Nat.add_div hCPos]
+  have hCarry : c ≤ n % c + ((c - 1) % c) := by
+    rw [Nat.mod_eq_of_lt hSubLt]
+    omega
+  rw [Nat.div_eq_of_lt hSubLt, Nat.mod_eq_of_lt hSubLt]
+  simp
+  simpa [Nat.mod_eq_of_lt hSubLt] using hCarry
+
+/-- The ceil helper exceeds the floor helper by at most one quotient step when both are exact. -/
+theorem mulDivUp_le_mulDivDown_add_one (a b c : Uint256)
+    (hC : c ≠ 0)
+    (hNum : (a : Nat) * (b : Nat) + ((c : Nat) - 1) ≤ MAX_UINT256) :
+    (mulDivUp a b c : Nat) ≤ (mulDivDown a b c : Nat) + 1 := by
+  have hMul : (a : Nat) * (b : Nat) ≤ MAX_UINT256 := by
+    exact Nat.le_trans (Nat.le_add_right _ _) hNum
+  have hCVal : (c : Nat) ≠ 0 := by
+    intro h
+    apply hC
+    exact Verity.Core.Uint256.ext (by simpa using h)
+  rw [mulDivUp_nat_eq a b c hC hNum, mulDivDown_nat_eq a b c hMul]
+  simp [hCVal]
+  exact nat_ceil_div_le_div_add_one ((a : Nat) * (b : Nat)) (c : Nat) hCVal
+
+/-- Exact ceil/floor division differs by at most one step. -/
+theorem mulDivUp_eq_mulDivDown_or_succ (a b c : Uint256)
+    (hC : c ≠ 0)
+    (hNum : (a : Nat) * (b : Nat) + ((c : Nat) - 1) ≤ MAX_UINT256) :
+    (mulDivUp a b c : Nat) = (mulDivDown a b c : Nat) ∨
+      (mulDivUp a b c : Nat) = (mulDivDown a b c : Nat) + 1 := by
+  have hLower : (mulDivDown a b c : Nat) ≤ (mulDivUp a b c : Nat) :=
+    mulDivDown_le_mulDivUp a b c hC hNum
+  have hUpper : (mulDivUp a b c : Nat) ≤ (mulDivDown a b c : Nat) + 1 :=
+    mulDivUp_le_mulDivDown_add_one a b c hC hNum
+  omega
+
+/-- Exact divisibility removes the ceil/floor gap for `mulDivUp` and `mulDivDown`. -/
+theorem mulDivUp_eq_mulDivDown_of_dvd (a b c : Uint256)
+    (hC : c ≠ 0)
+    (hNum : (a : Nat) * (b : Nat) + ((c : Nat) - 1) ≤ MAX_UINT256)
+    (hDvd : (c : Nat) ∣ (a : Nat) * (b : Nat)) :
+    (mulDivUp a b c : Nat) = (mulDivDown a b c : Nat) := by
+  have hMul : (a : Nat) * (b : Nat) ≤ MAX_UINT256 := by
+    exact Nat.le_trans (Nat.le_add_right _ _) hNum
+  have hCVal : (c : Nat) ≠ 0 := by
+    intro h
+    apply hC
+    exact Verity.Core.Uint256.ext (by simpa using h)
+  rw [mulDivUp_nat_eq a b c hC hNum, mulDivDown_nat_eq a b c hMul]
+  simp [hCVal]
+  exact nat_ceil_div_eq_div_of_dvd ((a : Nat) * (b : Nat)) (c : Nat) hCVal hDvd
+
+/-- If the numerator is not divisible by the divisor, ceil division is the successor of floor division. -/
+theorem mulDivUp_eq_mulDivDown_add_one_of_not_dvd (a b c : Uint256)
+    (hC : c ≠ 0)
+    (hNum : (a : Nat) * (b : Nat) + ((c : Nat) - 1) ≤ MAX_UINT256)
+    (hNotDvd : ¬ (c : Nat) ∣ (a : Nat) * (b : Nat)) :
+    (mulDivUp a b c : Nat) = (mulDivDown a b c : Nat) + 1 := by
+  have hMul : (a : Nat) * (b : Nat) ≤ MAX_UINT256 := by
+    exact Nat.le_trans (Nat.le_add_right _ _) hNum
+  have hCVal : (c : Nat) ≠ 0 := by
+    intro h
+    apply hC
+    exact Verity.Core.Uint256.ext (by simpa using h)
+  rw [mulDivUp_nat_eq a b c hC hNum, mulDivDown_nat_eq a b c hMul]
+  simp [hCVal]
+  exact nat_ceil_div_eq_div_add_one_of_not_dvd ((a : Nat) * (b : Nat)) (c : Nat) hCVal hNotDvd
+
+/-- Ceil division is positive whenever both numerator factors are positive. -/
+theorem mulDivUp_pos (a b c : Uint256)
+    (hA : 0 < (a : Nat))
+    (hB : 0 < (b : Nat))
+    (hC : c ≠ 0)
+    (hNum : (a : Nat) * (b : Nat) + ((c : Nat) - 1) ≤ MAX_UINT256) :
+    0 < (mulDivUp a b c : Nat) := by
+  have hCVal : (c : Nat) ≠ 0 := by
+    intro h
+    apply hC
+    exact Verity.Core.Uint256.ext (by simpa using h)
+  have hCPos : 0 < (c : Nat) := Nat.pos_of_ne_zero hCVal
+  have hProdPos : 0 < (a : Nat) * (b : Nat) := Nat.mul_pos hA hB
+  rw [mulDivUp_nat_eq a b c hC hNum]
+  have hDivisorLe :
+      (c : Nat) ≤ (a : Nat) * (b : Nat) + ((c : Nat) - 1) := by
+    omega
+  simpa [Nat.div_pos_iff, hCPos] using hDivisorLe
+
+/-- A zero left numerator collapses `mulDivUp` to zero. -/
+theorem mulDivUp_zero_left (b c : Uint256)
+    (hC : c ≠ 0) :
+    (mulDivUp 0 b c : Nat) = 0 := by
+  have hCVal : (c : Nat) ≠ 0 := by
+    intro h
+    apply hC
+    exact Verity.Core.Uint256.ext (by simpa using h)
+  have hNum : ((0 : Uint256) : Nat) * (b : Nat) + ((c : Nat) - 1) ≤ MAX_UINT256 := by
+    calc
+      ((0 : Uint256) : Nat) * (b : Nat) + ((c : Nat) - 1) = (c : Nat) - 1 := by simp
+      _ ≤ (c : Nat) := Nat.sub_le _ _
+      _ ≤ MAX_UINT256 := Verity.Core.Uint256.val_le_max c
+  rw [mulDivUp_nat_eq 0 b c hC hNum]
+  have hLt : (c : Nat) - 1 < (c : Nat) := Nat.sub_lt (Nat.pos_of_ne_zero hCVal) (by decide)
+  simpa using (Nat.div_eq_of_lt hLt)
+
+/-- A zero right numerator collapses `mulDivUp` to zero. -/
+theorem mulDivUp_zero_right (a c : Uint256)
+    (hC : c ≠ 0) :
+    (mulDivUp a 0 c : Nat) = 0 := by
+  have hCVal : (c : Nat) ≠ 0 := by
+    intro h
+    apply hC
+    exact Verity.Core.Uint256.ext (by simpa using h)
+  have hNum : (a : Nat) * ((0 : Uint256) : Nat) + ((c : Nat) - 1) ≤ MAX_UINT256 := by
+    calc
+      (a : Nat) * ((0 : Uint256) : Nat) + ((c : Nat) - 1) = (c : Nat) - 1 := by simp
+      _ ≤ (c : Nat) := Nat.sub_le _ _
+      _ ≤ MAX_UINT256 := Verity.Core.Uint256.val_le_max c
+  rw [mulDivUp_nat_eq a 0 c hC hNum]
+  have hLt : (c : Nat) - 1 < (c : Nat) := Nat.sub_lt (Nat.pos_of_ne_zero hCVal) (by decide)
+  simpa using (Nat.div_eq_of_lt hLt)
+
+/-- `mulDivUp` is monotone in its left numerator operand when the widened numerator stays exact. -/
+theorem mulDivUp_monotone_left (a₁ a₂ b c : Uint256)
+    (hA : (a₁ : Nat) ≤ (a₂ : Nat))
+    (hC : c ≠ 0)
+    (hNum : (a₂ : Nat) * (b : Nat) + ((c : Nat) - 1) ≤ MAX_UINT256) :
+    (mulDivUp a₁ b c : Nat) ≤ (mulDivUp a₂ b c : Nat) := by
+  have hNum₁ : (a₁ : Nat) * (b : Nat) + ((c : Nat) - 1) ≤ MAX_UINT256 := by
+    exact Nat.le_trans (Nat.add_le_add_right (Nat.mul_le_mul_right _ hA) _) hNum
+  rw [mulDivUp_nat_eq a₁ b c hC hNum₁, mulDivUp_nat_eq a₂ b c hC hNum]
+  exact Nat.div_le_div_right (Nat.add_le_add_right (Nat.mul_le_mul_right _ hA) _)
+
+/-- `mulDivUp` is monotone in its right numerator operand when the widened numerator stays exact. -/
+theorem mulDivUp_monotone_right (a b₁ b₂ c : Uint256)
+    (hB : (b₁ : Nat) ≤ (b₂ : Nat))
+    (hC : c ≠ 0)
+    (hNum : (a : Nat) * (b₂ : Nat) + ((c : Nat) - 1) ≤ MAX_UINT256) :
+    (mulDivUp a b₁ c : Nat) ≤ (mulDivUp a b₂ c : Nat) := by
+  have hNum₁ : (a : Nat) * (b₁ : Nat) + ((c : Nat) - 1) ≤ MAX_UINT256 := by
+    exact Nat.le_trans (Nat.add_le_add_right (Nat.mul_le_mul_left _ hB) _) hNum
+  rw [mulDivUp_nat_eq a b₁ c hC hNum₁, mulDivUp_nat_eq a b₂ c hC hNum]
+  exact Nat.div_le_div_right (Nat.add_le_add_right (Nat.mul_le_mul_left _ hB) _)
+
+/-- `mulDivUp` is commutative in its numerator operands. -/
+theorem mulDivUp_comm (a b c : Uint256) :
+    mulDivUp a b c = mulDivUp b a c := by
+  simp [mulDivUp, Verity.Core.Uint256.mul_comm]
+
+/-- Ceil-division of an exact numerator product by its right factor recovers the left factor. -/
+theorem mulDivUp_cancel_right (a c : Uint256)
+    (hC : c ≠ 0)
+    (hNum : (a : Nat) * (c : Nat) + ((c : Nat) - 1) ≤ MAX_UINT256) :
+    (mulDivUp a c c : Nat) = (a : Nat) := by
+  have hCVal : (c : Nat) ≠ 0 := by
+    intro h
+    apply hC
+    exact Verity.Core.Uint256.ext (by simpa using h)
+  have hCPos : 0 < (c : Nat) := Nat.pos_of_ne_zero hCVal
+  rw [mulDivUp_nat_eq a c c hC hNum]
+  have hLower : (a : Nat) ≤ ((((a : Nat) * (c : Nat)) + ((c : Nat) - 1)) / (c : Nat)) := by
+    exact (Nat.le_div_iff_mul_le hCPos).2 (Nat.le_add_right _ _)
+  have hUpper :
+      ((((a : Nat) * (c : Nat)) + ((c : Nat) - 1)) / (c : Nat)) < (a : Nat) + 1 := by
+    refine (Nat.div_lt_iff_lt_mul hCPos).2 ?_
+    have hSubLt : (c : Nat) - 1 < (c : Nat) := Nat.sub_lt hCPos (by decide)
+    calc
+      (a : Nat) * (c : Nat) + ((c : Nat) - 1) < (a : Nat) * (c : Nat) + (c : Nat) := by
+        exact Nat.add_lt_add_left hSubLt _
+      _ = ((a : Nat) + 1) * (c : Nat) := by
+        simp [Nat.right_distrib]
+  omega
+
+/-- Ceil-division of an exact numerator product by its left factor recovers the right factor. -/
+theorem mulDivUp_cancel_left (a c : Uint256)
+    (hC : c ≠ 0)
+    (hNum : (c : Nat) * (a : Nat) + ((c : Nat) - 1) ≤ MAX_UINT256) :
+    (mulDivUp c a c : Nat) = (a : Nat) := by
+  have hNum' : (a : Nat) * (c : Nat) + ((c : Nat) - 1) ≤ MAX_UINT256 := by
+    simpa [Nat.mul_comm] using hNum
+  simpa [Nat.mul_comm] using mulDivUp_cancel_right a c hC hNum'
+
+/-- Ceil rounding overshoots the exact numerator by less than one divisor-width. -/
+theorem mulDivUp_mul_lt_add (a b c : Uint256)
+    (hC : c ≠ 0)
+    (hNum : (a : Nat) * (b : Nat) + ((c : Nat) - 1) ≤ MAX_UINT256) :
+    (mulDivUp a b c : Nat) * (c : Nat) < (a : Nat) * (b : Nat) + (c : Nat) := by
+  have hCVal : (c : Nat) ≠ 0 := by
+    intro h
+    apply hC
+    exact Verity.Core.Uint256.ext (by simpa using h)
+  rw [mulDivUp_nat_eq a b c hC hNum]
+  calc
+    ((((a : Nat) * (b : Nat)) + ((c : Nat) - 1)) / (c : Nat)) * (c : Nat)
+        ≤ ((a : Nat) * (b : Nat)) + ((c : Nat) - 1) := Nat.div_mul_le_self _ _
+    _ < (a : Nat) * (b : Nat) + (c : Nat) := by
+      exact Nat.add_lt_add_left (Nat.sub_lt (Nat.pos_of_ne_zero hCVal) (by decide)) _
+
+/-- Ceil rounding never drops below the exact numerator product. -/
+theorem mulDivUp_mul_ge (a b c : Uint256)
+    (hC : c ≠ 0)
+    (hNum : (a : Nat) * (b : Nat) + ((c : Nat) - 1) ≤ MAX_UINT256) :
+    (a : Nat) * (b : Nat) ≤ (mulDivUp a b c : Nat) * (c : Nat) := by
+  have hCVal : (c : Nat) ≠ 0 := by
+    intro h
+    apply hC
+    exact Verity.Core.Uint256.ext (by simpa using h)
+  have hCPos : 0 < (c : Nat) := Nat.pos_of_ne_zero hCVal
+  rw [mulDivUp_nat_eq a b c hC hNum]
+  have hLift :
+      (a : Nat) * (b : Nat) + ((c : Nat) - 1) ≤
+        ((((a : Nat) * (b : Nat)) + ((c : Nat) - 1)) / (c : Nat)) * (c : Nat) + (c : Nat) - 1 := by
+    exact (Nat.div_le_iff_le_mul hCPos).mp (Nat.le_refl _)
+  omega
+
+/-- Increasing the divisor can only decrease `mulDivUp` when both widened numerators are exact. -/
+theorem mulDivUp_antitone_divisor (a b c₁ c₂ : Uint256)
+    (hC : (c₁ : Nat) ≤ (c₂ : Nat))
+    (hC₁ : c₁ ≠ 0)
+    (hC₂ : c₂ ≠ 0)
+    (hNum : (a : Nat) * (b : Nat) + ((c₂ : Nat) - 1) ≤ MAX_UINT256) :
+    (mulDivUp a b c₂ : Nat) ≤ (mulDivUp a b c₁ : Nat) := by
+  have hNum₁ : (a : Nat) * (b : Nat) + ((c₁ : Nat) - 1) ≤ MAX_UINT256 := by
+    exact Nat.le_trans (Nat.add_le_add_left (Nat.sub_le_sub_right hC 1) _) hNum
+  have hUpper :
+      (mulDivUp a b c₂ : Nat) * (c₂ : Nat) < (a : Nat) * (b : Nat) + (c₂ : Nat) :=
+    mulDivUp_mul_lt_add a b c₂ hC₂ hNum
+  have hLower :
+      (a : Nat) * (b : Nat) ≤ (mulDivUp a b c₁ : Nat) * (c₂ : Nat) := by
+    exact Nat.le_trans
+      (mulDivUp_mul_ge a b c₁ hC₁ hNum₁)
+      (Nat.mul_le_mul_left _ hC)
+  have hLt :
+      (mulDivUp a b c₂ : Nat) * (c₂ : Nat) <
+        ((mulDivUp a b c₁ : Nat) + 1) * (c₂ : Nat) := by
+    calc
+      (mulDivUp a b c₂ : Nat) * (c₂ : Nat) < (a : Nat) * (b : Nat) + (c₂ : Nat) := hUpper
+      _ ≤ (mulDivUp a b c₁ : Nat) * (c₂ : Nat) + (c₂ : Nat) := Nat.add_le_add_right hLower _
+      _ = ((mulDivUp a b c₁ : Nat) + 1) * (c₂ : Nat) := by
+            simp [Nat.right_distrib]
+  have hLt' :
+      (c₂ : Nat) * (mulDivUp a b c₂ : Nat) <
+        (c₂ : Nat) * ((mulDivUp a b c₁ : Nat) + 1) := by
+    simpa [Nat.mul_comm] using hLt
+  exact Nat.lt_succ_iff.mp (Nat.lt_of_mul_lt_mul_left hLt')
+
+/-- `wMulDown` is `mulDivDown` specialized to the canonical wad scale. -/
+theorem wMulDown_nat_eq (a b : Uint256)
+    (hMul : (a : Nat) * (b : Nat) ≤ MAX_UINT256) :
+    (wMulDown a b : Nat) = ((a : Nat) * (b : Nat)) / (WAD : Nat) := by
+  rw [wMulDown_def, mulDivDown_nat_eq a b WAD hMul]
+  simp [WAD_val]
+
+/-- Wad multiplication inherits the generic floor bound. -/
+theorem wMulDown_mul_le (a b : Uint256)
+    (hMul : (a : Nat) * (b : Nat) ≤ MAX_UINT256) :
+    (wMulDown a b : Nat) * (WAD : Nat) ≤ (a : Nat) * (b : Nat) := by
+  simpa [WAD_val] using mulDivDown_mul_le a b WAD hMul
+
+/-- Wad multiplication is positive once the product reaches one full wad. -/
+theorem wMulDown_pos (a b : Uint256)
+    (hLower : (WAD : Nat) ≤ (a : Nat) * (b : Nat))
+    (hMul : (a : Nat) * (b : Nat) ≤ MAX_UINT256) :
+    0 < (wMulDown a b : Nat) := by
+  simpa [WAD_val] using mulDivDown_pos a b WAD WAD_ne_zero hLower hMul
+
+/-- A zero left operand collapses `wMulDown` to zero. -/
+theorem wMulDown_zero_left (b : Uint256) :
+    (wMulDown 0 b : Nat) = 0 := by
+  exact mulDivDown_zero_left b WAD
+
+/-- A zero right operand collapses `wMulDown` to zero. -/
+theorem wMulDown_zero_right (a : Uint256) :
+    (wMulDown a 0 : Nat) = 0 := by
+  exact mulDivDown_zero_right a WAD
+
+/-- Multiplying by one wad on the right is the identity when the product stays exact. -/
+theorem wMulDown_one_right (a : Uint256)
+    (hMul : (a : Nat) * (WAD : Nat) ≤ MAX_UINT256) :
+    (wMulDown a WAD : Nat) = (a : Nat) := by
+  simpa [WAD_val] using mulDivDown_cancel_right a WAD WAD_ne_zero hMul
+
+/-- Multiplying by one wad on the left is the identity when the product stays exact. -/
+theorem wMulDown_one_left (a : Uint256)
+    (hMul : (WAD : Nat) * (a : Nat) ≤ MAX_UINT256) :
+    (wMulDown WAD a : Nat) = (a : Nat) := by
+  simpa [WAD_val] using mulDivDown_cancel_left a WAD WAD_ne_zero hMul
+
+/-- `wMulDown` is monotone in its left operand when the product stays exact. -/
+theorem wMulDown_monotone_left (a₁ a₂ b : Uint256)
+    (hA : (a₁ : Nat) ≤ (a₂ : Nat))
+    (hMul : (a₂ : Nat) * (b : Nat) ≤ MAX_UINT256) :
+    (wMulDown a₁ b : Nat) ≤ (wMulDown a₂ b : Nat) := by
+  simpa [WAD_val] using mulDivDown_monotone_left a₁ a₂ b WAD hA hMul
+
+/-- `wMulDown` is monotone in its right operand when the product stays exact. -/
+theorem wMulDown_monotone_right (a b₁ b₂ : Uint256)
+    (hB : (b₁ : Nat) ≤ (b₂ : Nat))
+    (hMul : (a : Nat) * (b₂ : Nat) ≤ MAX_UINT256) :
+    (wMulDown a b₁ : Nat) ≤ (wMulDown a b₂ : Nat) := by
+  simpa [WAD_val] using mulDivDown_monotone_right a b₁ b₂ WAD hB hMul
+
+/-- `wMulDown` is commutative in its operands. -/
+theorem wMulDown_comm (a b : Uint256) :
+    wMulDown a b = wMulDown b a := by
+  simp [wMulDown_def]
+
+/-- Wad multiplication undershoots the numerator by less than one wad-width. -/
+theorem wMulDown_mul_lt_add (a b : Uint256)
+    (hMul : (a : Nat) * (b : Nat) ≤ MAX_UINT256) :
+    (a : Nat) * (b : Nat) < (wMulDown a b : Nat) * (WAD : Nat) + (WAD : Nat) := by
+  simpa [WAD_val] using mulDivDown_mul_lt_add a b WAD (by decide) hMul
+
+/-- `wDivUp` is `mulDivUp` specialized to the canonical wad scale. -/
+theorem wDivUp_nat_eq (a b : Uint256)
+    (hB : b ≠ 0)
+    (hNum : (a : Nat) * (WAD : Nat) + ((b : Nat) - 1) ≤ MAX_UINT256) :
+    (wDivUp a b : Nat) = (((a : Nat) * (WAD : Nat)) + ((b : Nat) - 1)) / (b : Nat) := by
+  rw [wDivUp_def, mulDivUp_nat_eq a WAD b hB hNum]
+
+/-- `wDivUp` is monotone in its numerator when the widened numerator stays exact. -/
+theorem wDivUp_monotone_left (a₁ a₂ b : Uint256)
+    (hA : (a₁ : Nat) ≤ (a₂ : Nat))
+    (hB : b ≠ 0)
+    (hNum : (a₂ : Nat) * (WAD : Nat) + ((b : Nat) - 1) ≤ MAX_UINT256) :
+    (wDivUp a₁ b : Nat) ≤ (wDivUp a₂ b : Nat) := by
+  simpa [WAD_val] using mulDivUp_monotone_left a₁ a₂ WAD b hA hB hNum
+
+/-- `wDivUp` is antitone in its divisor when the widened numerator stays exact. -/
+theorem wDivUp_antitone_right (a b₁ b₂ : Uint256)
+    (hB : (b₁ : Nat) ≤ (b₂ : Nat))
+    (hB₁ : b₁ ≠ 0)
+    (hB₂ : b₂ ≠ 0)
+    (hNum : (a : Nat) * (WAD : Nat) + ((b₂ : Nat) - 1) ≤ MAX_UINT256) :
+    (wDivUp a b₂ : Nat) ≤ (wDivUp a b₁ : Nat) := by
+  simpa [WAD_val] using mulDivUp_antitone_divisor a WAD b₁ b₂ hB hB₁ hB₂ hNum
+
+/-- Wad ceil-division overshoots the scaled numerator by less than one divisor-width. -/
+theorem wDivUp_mul_lt_add (a b : Uint256)
+    (hB : b ≠ 0)
+    (hNum : (a : Nat) * (WAD : Nat) + ((b : Nat) - 1) ≤ MAX_UINT256) :
+    (wDivUp a b : Nat) * (b : Nat) < (a : Nat) * (WAD : Nat) + (b : Nat) := by
+  simpa [WAD_val] using mulDivUp_mul_lt_add a WAD b hB hNum
+
+/-- Wad ceil-division never drops below the scaled numerator. -/
+theorem wDivUp_mul_ge (a b : Uint256)
+    (hB : b ≠ 0)
+    (hNum : (a : Nat) * (WAD : Nat) + ((b : Nat) - 1) ≤ MAX_UINT256) :
+    (a : Nat) * (WAD : Nat) ≤ (wDivUp a b : Nat) * (b : Nat) := by
+  simpa [WAD_val] using mulDivUp_mul_ge a WAD b hB hNum
+
+/-- Positive wad numerators yield a positive ceil-division result. -/
+theorem wDivUp_pos (a b : Uint256)
+    (hA : 0 < (a : Nat))
+    (hB : b ≠ 0)
+    (hNum : (a : Nat) * (WAD : Nat) + ((b : Nat) - 1) ≤ MAX_UINT256) :
+    0 < (wDivUp a b : Nat) := by
+  have hWadPos : 0 < (WAD : Nat) := by simp [WAD_val]
+  simpa [WAD_val] using mulDivUp_pos a WAD b hA hWadPos hB hNum
+
+/-- A zero wad numerator collapses `wDivUp` to zero. -/
+theorem wDivUp_zero (b : Uint256)
+    (hB : b ≠ 0) :
+    (wDivUp 0 b : Nat) = 0 := by
+  simpa [WAD_val] using mulDivUp_zero_left WAD b hB
+
+/-- Dividing by one wad is the identity when the widened numerator stays exact. -/
+theorem wDivUp_by_wad (a : Uint256)
+    (hNum : (a : Nat) * (WAD : Nat) + ((WAD : Nat) - 1) ≤ MAX_UINT256) :
+    (wDivUp a WAD : Nat) = (a : Nat) := by
+  simpa [WAD_val] using mulDivUp_cancel_right a WAD WAD_ne_zero hNum
+
+/-! ## ceilDiv Correctness -/
+
+/-- ceilDiv of zero is zero. -/
+theorem ceilDiv_zero_left (b : Uint256) :
+    (ceilDiv 0 b : Nat) = 0 := by
+  simp [ceilDiv]
+
+/-- ceilDiv agrees with Nat ceiling division when there is no overflow.
+    Key identity: for a > 0, b > 0: (a - 1) / b + 1 = (a + b - 1) / b. -/
+theorem ceilDiv_nat_eq (a b : Uint256) (hB : b ≠ 0) :
+    (ceilDiv a b : Nat) = ((a : Nat) + (b : Nat) - 1) / (b : Nat) := by
+  have hBVal : (b : Nat) ≠ 0 := by
+    intro h
+    apply hB
+    exact Verity.Core.Uint256.ext (by simpa using h)
+  have hBPos : 0 < (b : Nat) := Nat.pos_of_ne_zero hBVal
+  by_cases hA : (a : Nat) = 0
+  · -- a = 0 case: ceilDiv 0 b = 0 and (0 + b - 1) / b = (b - 1) / b = 0
+    have hAZ : a = 0 := Verity.Core.Uint256.ext (by simpa using hA)
+    simp [ceilDiv, hAZ]
+    have hSubLt : (b : Nat) - 1 < (b : Nat) := Nat.sub_lt hBPos (by decide)
+    exact (Nat.div_eq_of_lt hSubLt).symm
+  · -- a > 0 case
+    have hAPos : 0 < (a : Nat) := Nat.pos_of_ne_zero hA
+    have hANe : (a == 0) = false := by
+      simp [BEq.beq]
+      intro h
+      exact hA (congrArg (fun x : Uint256 => x.val) h)
+    have hOneLe : (1 : Nat) ≤ (a : Nat) := hAPos
+    have hSub : ((a - 1 : Uint256) : Nat) = (a : Nat) - 1 :=
+      Verity.Core.Uint256.sub_eq_of_le hOneLe
+    have hDivLtMod : ((a : Nat) - 1) / (b : Nat) < Verity.Core.Uint256.modulus :=
+      Nat.lt_of_le_of_lt (Nat.div_le_self _ _) (Nat.lt_of_le_of_lt (Nat.sub_le _ _) a.isLt)
+    have hDivLt : ((a : Nat) - 1) / (b : Nat) + 1 < Verity.Core.Uint256.modulus :=
+      Nat.lt_of_le_of_lt (Nat.succ_le_of_lt (Nat.lt_of_le_of_lt (Nat.div_le_self _ _) (Nat.sub_lt hAPos (by decide)))) a.isLt
+    -- Prove ((a-1)/b : Uint256).val = (a.val-1)/b.val (Uint256 div matches Nat div here)
+    have hDivEq : ((a - 1 : Uint256) / b : Uint256).val = ((a : Nat) - 1) / (b : Nat) := by
+      -- Uint256.div is: if b.val = 0 then 0 else ofNat (a.val / b.val)
+      -- After unfolding, since b ≠ 0, we get ofNat ((a-1).val / b.val) = ofNat ((a.val-1) / b.val)
+      simp only [HDiv.hDiv, Verity.Core.Uint256.div]
+      simp only [hBVal, ↓reduceIte, Verity.Core.Uint256.ofNat, hSub]
+      exact Nat.mod_eq_of_lt hDivLtMod
+    -- Prove ((a-1)/b + 1 : Uint256).val = (a.val-1)/b.val + 1
+    have hAddLt : ((a - 1 : Uint256) / b).val + (1 : Uint256).val < Verity.Core.Uint256.modulus := by
+      rw [hDivEq, Verity.Core.Uint256.val_one]; exact hDivLt
+    have hCeilEq : ceilDiv a b = (a - 1) / b + 1 := by
+      unfold ceilDiv; rw [hANe]; rfl
+    rw [hCeilEq, Verity.Core.Uint256.add_eq_of_lt hAddLt, hDivEq, Verity.Core.Uint256.val_one]
+    -- Now prove the Nat identity: (a - 1) / b + 1 = (a + b - 1) / b for a > 0, b > 0
+    have hIdentity : ((a : Nat) - 1) / (b : Nat) + 1 = ((a : Nat) + (b : Nat) - 1) / (b : Nat) := by
+      have key : (a : Nat) + (b : Nat) - 1 = ((a : Nat) - 1) + (b : Nat) := by omega
+      rw [key, Nat.add_div_right _ hBPos]
+    exact hIdentity
+
+/-- Ceiling division times divisor is at least the dividend: ceilDiv(a,b) * b >= a.
+    This is the key property for solvency proofs. -/
+theorem ceilDiv_mul_ge (a b : Uint256) (hB : b ≠ 0)
+    (hNoOverflow : (ceilDiv a b).val * b.val < Verity.Core.Uint256.modulus) :
+    (a : Nat) ≤ (Verity.Core.Uint256.mul (ceilDiv a b) b : Nat) := by
+  have hBVal : (b : Nat) ≠ 0 := by
+    intro h
+    apply hB
+    exact Verity.Core.Uint256.ext (by simpa using h)
+  have hBPos : 0 < (b : Nat) := Nat.pos_of_ne_zero hBVal
+  have hMulExact : ((Verity.Core.Uint256.mul (ceilDiv a b) b : Uint256) : Nat) =
+      (ceilDiv a b).val * b.val :=
+    Verity.Core.Uint256.mul_eq_of_lt hNoOverflow
+  rw [hMulExact]
+  rw [ceilDiv_nat_eq a b hB]
+  -- Goal: a.val ≤ ((a.val + b.val - 1) / b.val) * b.val
+  -- From division: (a+b-1) = ((a+b-1)/b)*b + (a+b-1) mod b
+  -- So ((a+b-1)/b)*b = (a+b-1) - (a+b-1) mod b ≥ a+b-1 - (b-1) = a
+  have h1 := Nat.div_add_mod ((a : Nat) + (b : Nat) - 1) (b : Nat)
+  rw [Nat.mul_comm] at h1
+  have h2 := Nat.mod_lt ((a : Nat) + (b : Nat) - 1) hBPos
+  omega
+
+/-- ceilDiv is monotone: a >= b → ceilDiv a c >= ceilDiv b c -/
+theorem ceilDiv_monotone (a b c : Uint256) (hAB : (a : Nat) ≥ (b : Nat)) (hC : c ≠ 0) :
+    (ceilDiv a c : Nat) ≥ (ceilDiv b c : Nat) := by
+  rw [ceilDiv_nat_eq a c hC, ceilDiv_nat_eq b c hC]
+  exact Nat.div_le_div_right (by omega)
+
+/-- ceilDiv result never exceeds the dividend when divisor >= 1 -/
+theorem ceilDiv_le (a b : Uint256) (hB : b ≠ 0) :
+    (ceilDiv a b : Nat) ≤ (a : Nat) := by
+  have hBVal : (b : Nat) ≠ 0 := by
+    intro h
+    apply hB
+    exact Verity.Core.Uint256.ext (by simpa using h)
+  have hBPos : 0 < (b : Nat) := Nat.pos_of_ne_zero hBVal
+  rw [ceilDiv_nat_eq a b hB]
+  -- Goal: (a.val + b.val - 1) / b.val ≤ a.val
+  -- Since b ≥ 1: (a + b - 1) / b ≤ (a + b - 1) / 1 = a + b - 1
+  -- But we need a tighter bound. Key: (a + b - 1) / b = (a - 1) / b + 1 ≤ a - 1 + 1 = a (for a > 0)
+  -- And for a = 0: (0 + b - 1) / b = (b - 1) / b = 0 ≤ 0
+  by_cases hA : (a : Nat) = 0
+  · rw [hA, Nat.zero_add]
+    exact Nat.le_of_eq (Nat.div_eq_of_lt (by omega))
+  · have hAPos : 0 < (a : Nat) := Nat.pos_of_ne_zero hA
+    have key : (a : Nat) + (b : Nat) - 1 = ((a : Nat) - 1) + (b : Nat) := by omega
+    rw [key, Nat.add_div_right _ hBPos]
+    calc
+      ((a : Nat) - 1) / (b : Nat) + 1
+          ≤ ((a : Nat) - 1) + 1 := Nat.add_le_add_right (Nat.div_le_self _ _) _
+      _ = (a : Nat) := by omega
+
+/-! ## safeAdd Correctness -/
+
+/-- safeAdd returns the sum when no overflow occurs. -/
+theorem safeAdd_some (a b : Uint256) (h : (a : Nat) + (b : Nat) ≤ MAX_UINT256) :
+  safeAdd a b = some (a + b) := by
+  simp [safeAdd, Nat.not_lt.mpr h]
+
+/-- safeAdd returns none on overflow. -/
+theorem safeAdd_none (a b : Uint256) (h : (a : Nat) + (b : Nat) > MAX_UINT256) :
+  safeAdd a b = none := by
+  simp [safeAdd, h]
+
+/-- safeAdd with zero on the left returns the other operand (when within bounds). -/
+theorem safeAdd_zero_left (b : Uint256) (h : (b : Nat) ≤ MAX_UINT256) :
+  safeAdd 0 b = some b := by
+  simp [safeAdd, Nat.not_lt.mpr h]
+
+/-- safeAdd with zero on the right returns the other operand (when within bounds). -/
+theorem safeAdd_zero_right (a : Uint256) (h : (a : Nat) ≤ MAX_UINT256) :
+  safeAdd a 0 = some a := by
+  simp [safeAdd, Nat.not_lt.mpr h]
+
+/-- safeAdd is commutative. -/
+theorem safeAdd_comm (a b : Uint256) :
+  safeAdd a b = safeAdd b a := by
+  simp [safeAdd, Nat.add_comm]
+
+/-- safeAdd result is always bounded by MAX_UINT256 when successful. -/
+theorem safeAdd_result_bounded (a b : Uint256) (c : Uint256)
+  (_h : safeAdd a b = some c) : c ≤ MAX_UINT256 :=
+  Verity.Core.Uint256.val_le_max c
+
+/-! ## safeSub Correctness -/
+
+/-- safeSub returns the difference when no underflow occurs. -/
+theorem safeSub_some (a b : Uint256) (h : (a : Nat) ≥ (b : Nat)) :
+  safeSub a b = some (a - b) := by
+  simp [safeSub, Nat.not_lt.mpr h]
+
+/-- safeSub returns none on underflow. -/
+theorem safeSub_none (a b : Uint256) (h : (b : Nat) > (a : Nat)) :
+  safeSub a b = none := by
+  simp [safeSub, h]
+
+/-- safeSub of zero from any value is always safe. -/
+theorem safeSub_zero (a : Uint256) :
+  safeSub a 0 = some a := by
+  simp [safeSub]
+
+/-- safeSub of a value from itself returns zero. -/
+theorem safeSub_self (a : Uint256) :
+  safeSub a a = some 0 := by
+  simp [safeSub]
+
+/-- safeSub result never exceeds the minuend. -/
+theorem safeSub_result_le (a b : Uint256) (c : Uint256)
+  (h : safeSub a b = some c) : c ≤ a := by
+  by_cases hlt : (b : Nat) > (a : Nat)
+  · simp [safeSub, hlt] at h
+  · have hle' : (b : Nat) ≤ (a : Nat) := Nat.not_lt.mp hlt
+    simp [safeSub, hlt] at h
+    have hc : a - b = c := by cases h; rfl
+    have hsub : ((a - b : Uint256) : Nat) = (a : Nat) - (b : Nat) :=
+      Verity.Core.Uint256.sub_eq_of_le hle'
+    simp [hc.symm, hsub]
+
+/-! ## safeMul Correctness -/
+
+/-- safeMul returns the product when no overflow occurs. -/
+theorem safeMul_some (a b : Uint256) (h : (a : Nat) * (b : Nat) ≤ MAX_UINT256) :
+  safeMul a b = some (a * b) := by
+  simp [safeMul, Nat.not_lt.mpr h]
+
+/-- safeMul returns none on overflow. -/
+theorem safeMul_none (a b : Uint256) (h : (a : Nat) * (b : Nat) > MAX_UINT256) :
+  safeMul a b = none := by
+  simp [safeMul, h]
+
+/-- safeMul of zero is always safe and returns zero. -/
+theorem safeMul_zero_left (b : Uint256) :
+  safeMul 0 b = some 0 := by
+  simp [safeMul]
+
+/-- safeMul of zero is always safe and returns zero. -/
+theorem safeMul_zero_right (a : Uint256) :
+  safeMul a 0 = some 0 := by
+  simp [safeMul]
+
+/-- safeMul of one returns the other operand (when within bounds). -/
+theorem safeMul_one_left (b : Uint256) (h : (b : Nat) ≤ MAX_UINT256) :
+  safeMul 1 b = some b := by
+  simp [safeMul, Nat.not_lt.mpr h]
+
+/-- safeMul of one returns the other operand (when within bounds). -/
+theorem safeMul_one_right (a : Uint256) (h : (a : Nat) ≤ MAX_UINT256) :
+  safeMul a 1 = some a := by
+  simp [safeMul, Nat.not_lt.mpr h]
+
+/-- safeMul is commutative. -/
+theorem safeMul_comm (a b : Uint256) :
+  safeMul a b = safeMul b a := by
+  simp [safeMul, Nat.mul_comm]
+
+/-! ## safeDiv Correctness -/
+
+/-- safeDiv returns the quotient when divisor is nonzero. -/
+theorem safeDiv_some (a b : Uint256) (h : b ≠ 0) :
+  safeDiv a b = some (a / b) := by
+  have h_not : b.val ≠ 0 := fun hv => h (Verity.Core.Uint256.ext (by simp [Verity.Core.Uint256.val_zero, hv]))
+  simp [safeDiv, h_not]
+
+/-- safeDiv returns none when divisor is zero. -/
+theorem safeDiv_none (a : Uint256) :
+  safeDiv a 0 = none := by
+  simp [safeDiv]
+
+/-- safeDiv of zero always returns zero (when divisor is nonzero). -/
+theorem safeDiv_zero_numerator (b : Uint256) (h : b ≠ 0) :
+  safeDiv 0 b = some 0 := by
+  have h_not : b.val ≠ 0 := fun hv => h (Verity.Core.Uint256.ext (by simp [Verity.Core.Uint256.val_zero, hv]))
+  simp [safeDiv, h_not]
+
+/-- safeDiv by one returns the numerator. -/
+theorem safeDiv_by_one (a : Uint256) :
+  safeDiv a 1 = some a := by
+  simp [safeDiv]
+
+/-- safeDiv of a value by itself returns 1 (when nonzero). -/
+theorem safeDiv_self (a : Uint256) (h : a ≠ 0) :
+  safeDiv a a = some 1 := by
+  have h_not : a.val ≠ 0 := fun hv => h (Verity.Core.Uint256.ext (by simp [Verity.Core.Uint256.val_zero, hv]))
+  have hpos : 0 < (a : Nat) := Nat.pos_of_ne_zero h_not
+  have hlt : (1 : Nat) < Verity.Core.Uint256.modulus := by decide
+  have hdiv : a / a = (1 : Uint256) := by
+    apply Verity.Core.Uint256.ext
+    calc (a / a).val
+        = (a.val / a.val) % Verity.Core.Uint256.modulus := by
+          simp [HDiv.hDiv, Verity.Core.Uint256.div, h_not, Verity.Core.Uint256.ofNat]
+      _ = 1 % Verity.Core.Uint256.modulus := by simp [Nat.div_self hpos]
+      _ = 1 := Nat.mod_eq_of_lt hlt
+  simp [safeDiv, h_not, hdiv]
+
+/-! ## Cross-Operation Properties -/
+
+/-- safeMul result is always bounded by MAX_UINT256 when successful. -/
+theorem safeMul_result_bounded (a b : Uint256) (c : Uint256)
+  (_h : safeMul a b = some c) : c ≤ MAX_UINT256 :=
+  Verity.Core.Uint256.val_le_max c
+
+/-- safeDiv result never exceeds the numerator. -/
+theorem safeDiv_result_le_numerator (a b : Uint256) (c : Uint256)
+  (h_div : safeDiv a b = some c) : c ≤ a := by
+  by_cases hzero : b.val = 0
+  · simp [safeDiv, hzero] at h_div
+  · simp [safeDiv, hzero] at h_div
+    have hc : a / b = c := by cases h_div; rfl
+    have hdiv_lt : (a : Nat) / (b : Nat) < Verity.Core.Uint256.modulus :=
+      Nat.lt_of_le_of_lt (Nat.div_le_self _ _) a.isLt
+    have hdiv : ((a / b : Uint256) : Nat) = (a : Nat) / (b : Nat) := by
+      simp only [HDiv.hDiv, Verity.Core.Uint256.div, hzero, Verity.Core.Uint256.ofNat, ↓reduceIte]
+      exact Nat.mod_eq_of_lt hdiv_lt
+    have hcval : (c : Nat) = (a : Nat) / (b : Nat) :=
+      (hdiv.symm.trans (congrArg (fun x => x.val) hc)).symm
+    simp only [Verity.Core.Uint256.le_def, hcval]
+    exact Nat.div_le_self _ _
+
+/-! ## Summary
+
+All 25 theorems fully proven with zero sorry:
+
+safeAdd:
+1. safeAdd_some — returns sum when no overflow
+2. safeAdd_none — returns none on overflow
+3. safeAdd_zero_left — 0 + b = b when bounded
+4. safeAdd_zero_right — a + 0 = a when bounded
+5. safeAdd_comm — commutativity
+6. safeAdd_result_bounded — successful result ≤ MAX_UINT256
+
+safeSub:
+7. safeSub_some — returns difference when no underflow
+8. safeSub_none — returns none on underflow
+9. safeSub_zero — a - 0 = a always safe
+10. safeSub_self — a - a = 0 always safe
+11. safeSub_result_le — result never exceeds minuend
+
+safeMul:
+12. safeMul_some — returns product when no overflow
+13. safeMul_none — returns none on overflow
+14. safeMul_zero_left — 0 * b = 0 always safe
+15. safeMul_zero_right — a * 0 = 0 always safe
+16. safeMul_one_left — 1 * b = b when bounded
+17. safeMul_one_right — a * 1 = a when bounded
+18. safeMul_comm — commutativity
+19. safeMul_result_bounded — successful result ≤ MAX_UINT256
+
+safeDiv:
+20. safeDiv_some — returns quotient when divisor nonzero
+21. safeDiv_none — returns none on division by zero
+22. safeDiv_zero_numerator — 0 / b = 0
+23. safeDiv_by_one — a / 1 = a
+24. safeDiv_self — a / a = 1
+25. safeDiv_result_le_numerator — result never exceeds numerator
+-/
+
+/-! ## Fixed-point Helper Summary
+
+26. mulDivDown_nat_eq — exact floor division when the numerator fits
+27. mulDivDown_mul_le — floor result never overshoots the numerator
+28. mulDivDown_pos — floor division is positive once the numerator reaches one divisor-width
+29. mulDivDown_zero_left/right — zero numerators collapse floor helpers
+30. mulDivDown_comm — numerator multiplication order does not matter
+31. mulDivDown_cancel_right/left — exact factor cancellation for floor helpers
+32. mulDivDown_mul_lt_add — floor undershoot is less than one divisor-width
+33. mulDivDown_antitone_divisor — larger divisors can only shrink floor helpers
+34. mulDivUp_nat_eq — exact ceil-style division when the widened numerator fits
+35. mulDivDown_le_mulDivUp — ceil result never rounds below floor
+36. mulDivUp_le_mulDivDown_add_one — ceil result is at most one step above floor
+37. mulDivUp_eq_mulDivDown_or_succ — ceil/floor either match exactly or differ by one
+38. mulDivUp_eq_mulDivDown_of_dvd — exact divisibility removes the ceil/floor gap
+39. mulDivUp_eq_mulDivDown_add_one_of_not_dvd — non-divisibility forces the one-step ceil gap
+40. mulDivUp_pos — ceil division is positive for positive numerator factors
+41. mulDivUp_zero_left/right — zero numerators collapse ceil helpers
+42. mulDivUp_comm — widened numerator multiplication order does not matter
+43. mulDivUp_cancel_right/left — exact factor cancellation for ceil helpers
+44. mulDivUp_antitone_divisor — larger divisors can only shrink ceil helpers
+45. wMulDown_nat_eq — wad-multiply specialization of mulDivDown
+46. wMulDown_pos — wad multiplication is positive once the product reaches one full wad
+47. wMulDown_zero_left/right — zero operands collapse wad multiplication
+48. wMulDown_one_left/right — wad-multiply identity lemmas
+49. wMulDown_comm — wad multiplication order does not matter
+50. wMulDown_mul_lt_add — wad floor undershoot is less than one wad-width
+51. wDivUp_nat_eq — wad-divide specialization of mulDivUp
+52. wDivUp_antitone_right — larger wad divisors can only shrink ceil helpers
+53. wDivUp_pos — positive wad numerators yield a positive ceil-division result
+54. wDivUp_zero — zero wad numerators collapse ceil helpers
+55. wDivUp_by_wad — wad ceil-division identity lemma
+-/
+
+end Verity.Proofs.Stdlib.Math

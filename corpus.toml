@@ -3020,3 +3020,408 @@ added_by = "PopDafnyPublic"
 added_on = "2026-12-12"
 reason = "Dafny LitTest feature suites; broad syntax coverage from the test corpus."
 notice_present_upstream = false
+
+[[project]]
+name = "physlib-lean"
+language = "lean"
+url = "https://github.com/leanprover-community/physlib"
+rev = "9dca6d9983e26ee5c4f7d78fb76cc866ce4b37f0"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["Physlib/**", "PhyslibAlpha/**", "QuantumInfo/**", "scripts/**"]
+exclude = [".lake/**", "lake-packages/**"]
+tree_hash = "sha256:92432f9be39109700b30ef708d5e5a6adc5d750c5bae2c978fd58531d9f1aae1"
+added_by = "PopLean2Public"
+added_on = "2026-12-12"
+reason = "physics formalization downstream of mathlib"
+notice_present_upstream = false
+
+[[project]]
+name = "compfiles"
+language = "lean"
+url = "https://github.com/dwrensha/compfiles"
+rev = "03f9525a489c95e730bbe22a85f0ae08bc595fc0"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["Compfiles/**", "Dashboard/**", "ProblemExtraction/**", "SSG/**", "scripts/**"]
+exclude = [".lake/**", "lake-packages/**"]
+tree_hash = "sha256:1e8ea2a79c4b75029dc6186af1e231c51d152ccb9a65ba8d413b733c191ccbdd"
+added_by = "PopLean2Public"
+added_on = "2026-12-12"
+reason = "competition problems formalized, many standalone files"
+notice_present_upstream = false
+
+[[project]]
+name = "carleson"
+language = "lean"
+url = "https://github.com/fpvandoorn/carleson"
+rev = "3f6b9fe8ec5ff9613f65e1c83c42758e55cdc677"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["Carleson/**"]
+exclude = [".lake/**", "lake-packages/**"]
+tree_hash = "sha256:69cc0a984e3a520528bff6b108977b7945b54cce14862657c0eaa804958db929"
+added_by = "PopLean2Public"
+added_on = "2026-12-12"
+reason = "Carleson theorem formalization"
+notice_present_upstream = false
+
+[[project]]
+name = "teorth-analysis"
+language = "lean"
+url = "https://github.com/teorth/analysis"
+rev = "554b68e71ada4b4af7d48e860179a67400fc4ec7"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["Analysis/**"]
+exclude = [".lake/**", "lake-packages/**"]
+tree_hash = "sha256:51be7c073eb26772fd05069e666df399b9136b283ac708e889e6b9dfee73b856"
+added_by = "PopLean2Public"
+added_on = "2026-12-12"
+reason = "Analysis I companion, textbook style"
+notice_present_upstream = false
+
+[[project]]
+name = "sphere-eversion"
+language = "lean"
+url = "https://github.com/leanprover-community/sphere-eversion"
+rev = "33ab3d626854a0f0f04ed5772e3102d652e96475"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["SphereEversion/**"]
+exclude = [".lake/**", "lake-packages/**"]
+tree_hash = "sha256:8c4ce52ddd2c4feceb7ff5185a76044dadb7f1de82eb6f3a1511e50b5da0d7b6"
+added_by = "PopLean2Public"
+added_on = "2026-12-12"
+reason = "geometry formalization"
+notice_present_upstream = false
+
+[[project]]
+name = "flt-regular"
+language = "lean"
+url = "https://github.com/leanprover-community/flt-regular"
+rev = "e66a0cf8a2a9712c414788a98d1020fd8fa52d32"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["FltRegular/**"]
+exclude = [".lake/**", "lake-packages/**"]
+tree_hash = "sha256:52113d0372168e1f28be9fe0e7f52f52c459abc6f0c61da94b39cc43a140a318"
+added_by = "PopLean2Public"
+added_on = "2026-12-12"
+reason = "FLT regular primes"
+notice_present_upstream = false
+
+[[project]]
+name = "veil-verifier"
+language = "lean"
+url = "https://github.com/verse-lab/veil"
+rev = "d618dab314bf67d96f78e1ef226e9b2eb45f9080"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["Veil/**", "Examples/**"]
+exclude = [".lake/**", "lake-packages/**", "Examples/TLA/KVSnap.lean"]
+tree_hash = "sha256:fee4edfa13631fbbd5ac473d1d90a9589ade6954efa4518352a91cc850527624"
+added_by = "PopLean2Public"
+added_on = "2026-12-12"
+reason = "transition-system verifier frontend and core; test dir excluded"
+notice_present_upstream = false
+
+[[project]]
+name = "lean-smt"
+language = "lean"
+url = "https://github.com/ufmg-smite/lean-smt"
+rev = "253c9233ae636fb2665b44f05f72909019eb8f7d"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["Smt/**"]
+exclude = [".lake/**", "lake-packages/**"]
+tree_hash = "sha256:f4276ae80b2579e6edba423364e1a503bd278ed8e64f7228863317ffb17d7303"
+added_by = "PopLean2Public"
+added_on = "2026-12-12"
+reason = "SMT tactic translation"
+notice_present_upstream = false
+
+[[project]]
+name = "quote4"
+language = "lean"
+url = "https://github.com/leanprover-community/quote4"
+rev = "7a1919c71246628c549c802b971212a21af77eb3"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["Qq/**"]
+exclude = [".lake/**", "lake-packages/**"]
+tree_hash = "sha256:0181830bc2e83db2de33c155f305744a1532db7b67f14581459427159241c171"
+added_by = "PopLean2Public"
+added_on = "2026-12-12"
+reason = "quotation DSL"
+notice_present_upstream = false
+
+[[project]]
+name = "tensorlib"
+language = "lean"
+url = "https://github.com/leanprover/TensorLib"
+rev = "37a8d1e31186b6bac621a3ccea91b733a3d82e8d"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["TensorLib/**"]
+exclude = [".lake/**", "lake-packages/**"]
+tree_hash = "sha256:1f7a82b35ad2ed01a476d0e081be0f624688695bcfc8d387f83f5d1c880f1fc7"
+added_by = "PopLean2Public"
+added_on = "2026-12-12"
+reason = "tensor/float library"
+notice_present_upstream = false
+
+[[project]]
+name = "lean-ssr"
+language = "lean"
+url = "https://github.com/verse-lab/lean-ssr"
+rev = "ab94fed7cb9ecdd9c984f9803db99f823985d307"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["Ssreflect/**"]
+exclude = [".lake/**", "lake-packages/**"]
+tree_hash = "sha256:a24f73689bb6fd96efbf73613ef673ef55c498e3279545f8834553908f16b1a5"
+added_by = "PopLean2Public"
+added_on = "2026-12-12"
+reason = "SSReflect-like tactic language"
+notice_present_upstream = false
+
+[[project]]
+name = "sampcert"
+language = "lean"
+url = "https://github.com/leanprover/SampCert"
+rev = "5141a19364d78a8fd13d0892ed9e9dbc670da5ac"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["SampCert/**"]
+exclude = [".lake/**", "lake-packages/**"]
+tree_hash = "sha256:9132d535de3b36c6904235e77c72f2a9d1eee6dac7eaa4dc72eea0dfe731ddfb"
+added_by = "PopLean2Public"
+added_on = "2026-12-12"
+reason = "verified differential privacy samplers (v1.0.0 pin)"
+notice_present_upstream = false
+
+[[project]]
+name = "metaprogramming-book"
+language = "lean"
+url = "https://github.com/leanprover-community/lean4-metaprogramming-book"
+rev = "280c2ff5482183c27b5f28fef6fd02b2d423cc98"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["lean/**"]
+exclude = [".lake/**", "lake-packages/**"]
+tree_hash = "sha256:c793730320a725d81f836dcb348a54382e86394716ee7ab86c9454703ca69440"
+added_by = "PopLean2Public"
+added_on = "2026-12-12"
+reason = "metaprogramming book lean code and solutions"
+notice_present_upstream = false
+
+[[project]]
+name = "equational-manual"
+language = "lean"
+url = "https://github.com/teorth/equational_theories"
+rev = "14cf5e235384d0aea262b8580892a783100b3daf"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["equational_theories/ManuallyProved/**", "equational_theories/Equations/**", "equational_theories/Duals/**", "equational_theories/ForMathlib/**", "equational_theories/Definability/**"]
+exclude = [".lake/**", "lake-packages/**"]
+tree_hash = "sha256:be43a103d02041015ff241425ca9db4c5250b00d662da61f9d3cd8f82c6599f4"
+added_by = "PopLean2Public"
+added_on = "2026-12-12"
+reason = "manually proved equational results; Generated/ excluded"
+notice_present_upstream = false
+
+[[project]]
+name = "arklib"
+language = "lean"
+url = "https://github.com/Verified-zkEVM/ArkLib"
+rev = "608f550b89b881cc1c9c6c32825fcc61b53c96ab"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["ArkLib/**"]
+exclude = [".lake/**", "lake-packages/**"]
+tree_hash = "sha256:905f0bafd47af52a863613e1e386030a0360f0263dfe0432f5773ccf5080b763"
+added_by = "PopLean2Public"
+added_on = "2026-12-12"
+reason = "verified arguments of knowledge (zkEVM line)"
+notice_present_upstream = false
+
+[[project]]
+name = "sparkle-hdl"
+language = "lean"
+url = "https://github.com/Verilean/sparkle"
+rev = "82ac4d4eb493456127a06b9a8c34469873ebf9d1"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["Examples/**", "IP/**", "Sparkle/**", "SparkleProof/**", "Tests/**", "Tools/**", "docs/**", "fpga/**", "proofs/**", "tutorial-extended/**"]
+exclude = [".lake/**", "lake-packages/**", "Tests/SVParser/ParserTest.lean"]
+tree_hash = "sha256:33cb26290d6b734bf62e3dd064af658a09f16d45908a5a6ccad933d32cb524c8"
+added_by = "PopLean2Public"
+added_on = "2026-12-12"
+reason = "verifiable HDL compiler"
+notice_present_upstream = false
+
+[[project]]
+name = "iris-lean"
+language = "lean"
+url = "https://github.com/leanprover-community/iris-lean"
+rev = "40e6418437a794dcd0429bfbe4d6b60fdafb2ecd"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["Iris/Iris/**"]
+exclude = [".lake/**", "lake-packages/**"]
+tree_hash = "sha256:c2f44276d03f5ed9b163de24d00058e3e5b17261eab96116f29a83395e5e3e8d"
+added_by = "PopLean2Public"
+added_on = "2026-12-12"
+reason = "Iris separation logic port; test dir excluded"
+notice_present_upstream = true
+
+[[project]]
+name = "nng4"
+language = "lean"
+url = "https://github.com/leanprover-community/NNG4"
+rev = "7b2c3ef18370460a44f0846da482567588e8f155"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["Game/**"]
+exclude = [".lake/**", "lake-packages/**"]
+tree_hash = "sha256:ccd7faf111f2a4e1772dcc6657b6ecf23d4fdd94d38044ad1a8e59f93986ff5a"
+added_by = "PopLean2Public"
+added_on = "2026-12-12"
+reason = "natural number game"
+notice_present_upstream = false
+
+[[project]]
+name = "nocompiler"
+language = "lean"
+url = "https://github.com/nocompiler-dev/NoCompiler"
+rev = "3b788e97279253f0fe925c74255aa281d9b0831c"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["lean/**"]
+exclude = [".lake/**", "lake-packages/**", "lean/isa/aarch64/Arm64/**"]
+tree_hash = "sha256:e90ee429195def920f1ed07c67950b3081a86b4f0192c27679c5e83cfb2e11f8"
+added_by = "PopLean2Public"
+added_on = "2026-12-12"
+reason = "typed assembly verification framework; benchmarks/fixtures/examples excluded"
+notice_present_upstream = true
+
+[[project]]
+name = "verity-lean"
+language = "lean"
+url = "https://github.com/lfglabs-dev/verity"
+rev = "74d8fe20ffa2f5dbb94959f3dd40a62df6aa8224"
+spdx = "MIT"
+storage = "copied"
+paths = ["Compiler/**", "Contracts/**", "Verity/**", "packages/**"]
+exclude = [".lake/**", "lake-packages/**"]
+tree_hash = "sha256:f613f63d5f1ebae34829915dce05710a44f032f5b417617408e65838e0dc254d"
+added_by = "PopLean2Public"
+added_on = "2026-12-12"
+reason = "verified smart contracts (MIT)"
+notice_present_upstream = false
+
+[[project]]
+name = "verbose-lean4"
+language = "lean"
+url = "https://github.com/PatrickMassot/verbose-lean4"
+rev = "ea52f4bf6c60d986cb3fa2a5b7d7a8429b886eed"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["Verbose/**"]
+exclude = [".lake/**", "lake-packages/**"]
+tree_hash = "sha256:d0029fc926fd3f5c93a188bb9066d76d4947161a6ec196bf3bdcb755c45b6571"
+added_by = "PopLean2Public"
+added_on = "2026-12-12"
+reason = "natural-language tactic tutorial code"
+notice_present_upstream = false
+
+[[project]]
+name = "mathematics-in-lean"
+language = "lean"
+url = "https://github.com/avigad/mathematics_in_lean_source"
+rev = "645b5a4d754e3c68a54fc2a7ea0c5327c6bf1939"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["MIL/**"]
+exclude = [".lake/**", "lake-packages/**"]
+tree_hash = "sha256:3637247457b344cfa3d8763796ab9dc9fe482243325b4f64bf3137e38bf688f7"
+added_by = "PopLean2Public"
+added_on = "2026-12-12"
+reason = "Mathematics in Lean tutorial source"
+notice_present_upstream = false
+
+[[project]]
+name = "pdeatlas-a"
+language = "lean"
+url = "https://github.com/lean-dojo/PDEAtlas"
+rev = "5667695a5658fd715b2b0066e961f33fe056b258"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["PDE/Analysis/**", "PDE/Hyperbolic/**", "PDE/Spaces/**", "PDE.lean"]
+exclude = [".lake/**", "lake-packages/**"]
+tree_hash = "sha256:f0ee1415d2e90912d98bdbffef56d4225224850611735b4f84d905efdff9a4c6"
+added_by = "PopLean2Public"
+added_on = "2026-12-12"
+reason = "PDE library part A"
+notice_present_upstream = true
+
+[[project]]
+name = "pdeatlas-b"
+language = "lean"
+url = "https://github.com/lean-dojo/PDEAtlas"
+rev = "5667695a5658fd715b2b0066e961f33fe056b258"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["PDE/Fluid/**", "PDE/Elliptic/**", "PDE/Parabolic/**", "PDE/Examples/**", "PDE/CalculusOfVariations/**", "PDE/Numerics/**", "PDE/FDeriv/**", "PDE/DistributionTheory/**"]
+exclude = [".lake/**", "lake-packages/**"]
+tree_hash = "sha256:0a55048c92914065205f3128c92b19b8f49b766332dac7b3dadab7a70d47d72a"
+added_by = "PopLean2Public"
+added_on = "2026-12-12"
+reason = "PDE library part B"
+notice_present_upstream = true
+
+[[project]]
+name = "pdeatlas-blueprint"
+language = "lean"
+url = "https://github.com/lean-dojo/PDEAtlas"
+rev = "5667695a5658fd715b2b0066e961f33fe056b258"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["Blueprint/Chapters/**"]
+exclude = [".lake/**", "lake-packages/**"]
+tree_hash = "sha256:b4901a6d9cb2fbd6e7c0c66584084b1b8058fc9e9ca4d950cbbeed6f94b6451a"
+added_by = "PopLean2Public"
+added_on = "2026-12-12"
+reason = "PDE blueprint chapters; Generated excluded"
+notice_present_upstream = true
+
+[[project]]
+name = "riemann-hypothesis"
+language = "lean"
+url = "https://github.com/leanprover-community/riemann-hypothesis"
+rev = "06a2fa0918a4e8596c8162d188dc5a74900c996b"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["src/**"]
+exclude = [".lake/**", "lake-packages/**"]
+tree_hash = "sha256:6d38f93de68c6010e4ddb1a903694af959f82b1ddf4748f911a1c8ecd2b2bdf0"
+added_by = "PopLean2Public"
+added_on = "2026-12-12"
+reason = "RH/GRH community cleanup edition"
+notice_present_upstream = true
+
+[[project]]
+name = "cslib-frontier-ml"
+language = "lean"
+url = "https://github.com/cslib-community/cslib-frontier"
+rev = "77c0acc00bb993a9e78fa7fb215dd6cc207906cb"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["CslibFrontier/MachineLearning/**"]
+exclude = [".lake/**", "lake-packages/**"]
+tree_hash = "sha256:d5bf66956429f2ace9dec78e6e1671ad0cac75a83ae5f5b58312734ec4a68ba6"
+added_by = "PopLean2Public"
+added_on = "2026-12-12"
+reason = "cslib-frontier machine learning slice; remaining frontier slices deferred at cap"
+notice_present_upstream = true

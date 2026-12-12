@@ -1,0 +1,424 @@
+/-
+  Compiler.CompilationModel.Compile: Compilation pipeline implementation
+
+  This module defines a declarative way to model contracts for compilation,
+  eliminating manual IR writing while keeping the system simple and maintainable.
+
+  Philosophy:
+  - Contracts specify their structure declaratively
+  - Compiler generates IR automatically from the spec
+  - Reduces boilerplate and eliminates manual slot/selector management
+
+  Features:
+  - Storage fields with automatic slot assignment (uint256, address, mapping)
+  - Flexible mapping types: Address→Uint256, Uint256→Uint256, nested mappings (#154)
+  - Functions with automatic selector computation
+  - Guards and access control patterns
+  - If/else branching and bounded loops (#179)
+  - Array/bytes parameter types and dynamic calldata (#180)
+  - Internal function composition (#181)
+  - Event emission (#153)
+  - Verified external library integration (#184)
+-/
+import Compiler.CompilationModel.Types
+import Compiler.CompilationModel.AbiHelpers
+import Compiler.CompilationModel.AbiEncoding
+import Compiler.CompilationModel.DynamicData
+import Compiler.CompilationModel.EcmAxiomCollection
+import Compiler.CompilationModel.EventEmission
+import Compiler.CompilationModel.InternalNaming
+import Compiler.CompilationModel.LayoutValidation
+import Compiler.CompilationModel.MappingWrites
+import Compiler.CompilationModel.UsageAnalysis
+import Compiler.CompilationModel.ValidationHelpers
+import Compiler.CompilationModel.SelectorInteropHelpers
+import Compiler.CompilationModel.ExpressionCompile
+import Compiler.CompilationModel.StorageWrites
+import Compiler.CompilationModel.Validation
+import Compiler.CompilationModel.AdtStorageLayout
+
+namespace Compiler.CompilationModel
+
+open Compiler
+open Compiler.Yul
+
+private def compileAdtStorageWrite (fields : List Field)
+    (dynamicSource : DynamicDataSource) (adtTypes : List AdtTypeDef)
+    (storageField adtName variantName : String) (args : List Expr) :
+    Except String (List YulStmt) := do
+  let adt ← lookupAdtTypeDef adtTypes adtName
+  let variant ← lookupAdtVariant adt variantName
+  if args.length != variant.fields.length then
+    throw s!"Compilation error: ADT construct '{adtName}.{variantName}' expects {variant.fields.length} payload value(s), got {args.length}"
+  let (baseSlot, aliasSlots) ←
+    match findFieldWithResolvedSlot fields storageField with
+    | some (field, slot) =>
+        match field.ty with
+        | .adt fieldAdtName fieldMaxFields =>
+          if fieldAdtName != adtName then
+            throw s!"Compilation error: storage field '{storageField}' stores ADT '{fieldAdtName}', not '{adtName}'"
+          else if fieldMaxFields < adtMaxFieldSlots adt then
+            throw s!"Compilation error: storage field '{storageField}' reserves {fieldMaxFields} ADT payload slot(s), but ADT '{adtName}' needs {adtMaxFieldSlots adt}"
+          else
+            pure (slot, field.aliasSlots)
+        | _ =>
+            throw s!"Compilation error: storage field '{storageField}' is not ADT-typed"
+    | none => throw s!"Compilation error: unknown storage field '{storageField}' for ADT construct '{adtName}.{variantName}'"
+  let baseSlots := baseSlot :: aliasSlots
+  let argExprs ← compileExprList fields dynamicSource args
+  let payloadBindings :=
+    argExprs.zipIdx.map fun (argExpr, idx) =>
+      YulStmt.let_ s!"__adt_payload_{idx}" argExpr
+  let payloadExprs :=
+    argExprs.zipIdx.map fun (_, idx) =>
+      YulExpr.ident s!"__adt_payload_{idx}"
+  let tagStores := baseSlots.map fun slot =>
+    compileAdtTagWrite (YulExpr.lit slot) variant.tag
+  let payloadStores :=
+    baseSlots.flatMap fun slot =>
+      payloadExprs.zipIdx.map fun (argExpr, idx) =>
+        compileAdtFieldWrite (YulExpr.lit slot) idx argExpr
+  let clearStores :=
+    baseSlots.flatMap fun slot =>
+      (List.range (adtMaxFieldSlots adt)).drop args.length |>.map fun idx =>
+        compileAdtFieldWrite (YulExpr.lit slot) idx (YulExpr.lit 0)
+  pure (payloadBindings ++ tagStores ++ payloadStores ++ clearStores)
+
+-- Compile statement to Yul (using mutual recursion for lists).
+-- When isInternal=true, Stmt.return compiles to `__ret := value; leave` so internal
+-- function execution terminates immediately without exiting the outer EVM call.
+mutual
+def compileStmtList (fields : List Field) (events : List EventDef := [])
+    (errors : List ErrorDef := [])
+    (dynamicSource : DynamicDataSource := .calldata)
+    (internalRetNames : List String := [])
+    (isInternal : Bool := false)
+    (inScopeNames : List String := [])
+    (adtTypes : List AdtTypeDef := []) :
+    List Stmt → Except String (List YulStmt)
+  | [] => pure []
+  | s :: ss => do
+      let head ← compileStmt fields events errors dynamicSource internalRetNames isInternal inScopeNames adtTypes s
+      let nextScopeNames := collectStmtNames s ++ inScopeNames
+      let tail ← compileStmtList fields events errors dynamicSource internalRetNames isInternal nextScopeNames adtTypes ss
+      pure (head ++ tail)
+
+def compileStmt (fields : List Field) (events : List EventDef := [])
+    (errors : List ErrorDef := [])
+    (dynamicSource : DynamicDataSource := .calldata)
+    (internalRetNames : List String := [])
+    (isInternal : Bool := false)
+    (inScopeNames : List String := [])
+    (adtTypes : List AdtTypeDef := []) :
+    Stmt → Except String (List YulStmt)
+  | Stmt.letVar name value => do
+      pure [YulStmt.let_ name (← compileExpr fields dynamicSource value)]
+  | Stmt.assignVar name value => do
+      pure [YulStmt.assign name (← compileExpr fields dynamicSource value)]
+  | Stmt.setStorage field value =>
+      match adtTypes with
+      | [] => compileSetStorage fields dynamicSource field value
+      | _ =>
+          match value with
+          | Expr.adtConstruct adtName variantName args =>
+              compileAdtStorageWrite fields dynamicSource adtTypes field adtName variantName args
+          | _ =>
+              compileSetStorage fields dynamicSource field value
+  | Stmt.setStorageAddr field value =>
+      compileSetStorage fields dynamicSource field value true
+  | Stmt.storageArrayPush field value =>
+      compileStorageArrayPush fields dynamicSource field value
+  | Stmt.storageArrayPop field =>
+      compileStorageArrayPop fields field
+  | Stmt.setStorageArrayElement field index value =>
+      compileSetStorageArrayElement fields dynamicSource field index value
+  | Stmt.setMapping field key value => do
+      compileMappingSlotWrite fields field
+        (← compileExpr fields dynamicSource key)
+        (← compileExpr fields dynamicSource value)
+        "setMapping"
+  | Stmt.setMappingWord field key wordOffset value => do
+      compileMappingSlotWrite fields field
+        (← compileExpr fields dynamicSource key)
+        (← compileExpr fields dynamicSource value)
+        "setMappingWord"
+        wordOffset
+  | Stmt.setMappingPackedWord field key wordOffset packed value => do
+      compileMappingPackedSlotWrite fields field
+        (← compileExpr fields dynamicSource key)
+        (← compileExpr fields dynamicSource value)
+        wordOffset
+        packed
+        "setMappingPackedWord"
+  | Stmt.setMapping2 field key1 key2 value =>
+      compileSetMapping2 fields dynamicSource field key1 key2 value
+  | Stmt.setMapping2Word field key1 key2 wordOffset value =>
+      compileSetMapping2Word fields dynamicSource field key1 key2 wordOffset value
+  | Stmt.setMappingUint field key value => do
+      compileMappingSlotWrite fields field
+        (← compileExpr fields dynamicSource key)
+        (← compileExpr fields dynamicSource value)
+        "setMappingUint"
+  | Stmt.setMappingChain field keys value =>
+      compileSetMappingChain fields dynamicSource field keys value
+  | Stmt.setStructMember field key memberName value =>
+      compileSetStructMember fields dynamicSource field key memberName value
+  | Stmt.setStructMember2 field key1 key2 memberName value =>
+      compileSetStructMember2 fields dynamicSource field key1 key2 memberName value
+  | Stmt.require cond message =>
+    do
+      let failCond ← compileRequireFailCond fields dynamicSource cond
+      pure [
+        YulStmt.if_ failCond (revertWithMessage message)
+      ]
+  | Stmt.requireError cond errorName args => do
+      let failCond ← compileRequireFailCond fields dynamicSource cond
+      let errorDef ←
+        match errors.find? (·.name == errorName) with
+        | some defn => pure defn
+        | none => throw s!"Compilation error: unknown custom error '{errorName}' ({issue586Ref})"
+      let argExprs ← compileExprList fields dynamicSource args
+      let revertStmts ← revertWithCustomError dynamicSource errorDef args argExprs
+      pure [YulStmt.if_ failCond revertStmts]
+  | Stmt.revertError errorName args => do
+      let errorDef ←
+        match errors.find? (·.name == errorName) with
+        | some defn => pure defn
+        | none => throw s!"Compilation error: unknown custom error '{errorName}' ({issue586Ref})"
+      let argExprs ← compileExprList fields dynamicSource args
+      revertWithCustomError dynamicSource errorDef args argExprs
+  | Stmt.return value =>
+    do
+      let valueExpr ← compileExpr fields dynamicSource value
+      if isInternal then
+        match internalRetNames with
+        | retName :: _ => pure [YulStmt.assign retName valueExpr, YulStmt.leave]
+        | [] => throw s!"Compilation error: internal return target is missing"
+      else
+        pure [
+          YulStmt.expr (YulExpr.call "mstore" [YulExpr.lit 0, valueExpr]),
+          YulStmt.expr (YulExpr.call "return" [YulExpr.lit 0, YulExpr.lit 32])
+        ]
+  | Stmt.stop => return [YulStmt.expr (YulExpr.call "stop" [])]
+
+  | Stmt.ite cond thenBranch elseBranch => do
+      -- If/else: compile to Yul if + negated if (#179)
+      let condExpr ← compileExpr fields dynamicSource cond
+      let thenStmts ← compileStmtList fields events errors dynamicSource internalRetNames isInternal inScopeNames adtTypes thenBranch
+      let elseStmts ← compileStmtList fields events errors dynamicSource internalRetNames isInternal inScopeNames adtTypes elseBranch
+      if elseBranch.isEmpty then
+        -- Simple if (no else)
+        pure [YulStmt.if_ condExpr thenStmts]
+      else
+        -- If/else: cache condition in a block-scoped local to avoid re-evaluation
+        -- after then-branch may have mutated state.
+        -- Wrapped in block { } and freshened against names seen in this if/else shape
+        -- so user locals cannot shadow the compiler-generated temp.
+        let iteUsedNames := inScopeNames ++ collectExprNames cond ++ collectStmtListNames thenBranch ++ collectStmtListNames elseBranch
+        let iteCondName := pickFreshName "__ite_cond" iteUsedNames
+        pure [YulStmt.block [
+          YulStmt.let_ iteCondName condExpr,
+          YulStmt.if_ (YulExpr.ident iteCondName) thenStmts,
+          YulStmt.if_ (YulExpr.call "iszero" [YulExpr.ident iteCondName]) elseStmts
+        ]]
+
+  | Stmt.forEach varName count body => do
+      -- Bounded loop: for { let i := 0 } lt(i, count) { i := add(i, 1) } { body } (#179)
+      let countExpr ← compileExpr fields dynamicSource count
+      let bodyStmts ← compileStmtList fields events errors dynamicSource internalRetNames isInternal (varName :: inScopeNames) adtTypes body
+      let initStmts := [YulStmt.let_ varName (YulExpr.lit 0)]
+      let condExpr := YulExpr.call "lt" [YulExpr.ident varName, countExpr]
+      let postStmts := [YulStmt.assign varName (YulExpr.call "add" [YulExpr.ident varName, YulExpr.lit 1])]
+      pure [YulStmt.for_ initStmts condExpr postStmts bodyStmts]
+
+  | Stmt.unsafeBlock _ body => do
+      -- Unsafe block: transparent wrapper, compile inner body directly (#1728, Axis 6 Step 6a)
+      compileStmtList fields events errors dynamicSource internalRetNames isInternal inScopeNames adtTypes body
+
+  | Stmt.emit eventName args => do
+      compileEmit fields events dynamicSource eventName args
+
+  | Stmt.internalCall functionName args => do
+      -- Internal function call as statement (#181)
+      let argExprs ← compileExprList fields dynamicSource args
+      pure [YulStmt.expr (YulExpr.call (internalFunctionYulName functionName) argExprs)]
+  | Stmt.internalCallAssign names functionName args => do
+      let argExprs ← compileExprList fields dynamicSource args
+      pure [YulStmt.letMany names (YulExpr.call (internalFunctionYulName functionName) argExprs)]
+  | Stmt.externalCallBind resultVars externalName args => do
+      let argExprs ← compileExprList fields dynamicSource args
+      if resultVars.isEmpty then
+        pure [YulStmt.expr (YulExpr.call externalName argExprs)]
+      else
+        pure [YulStmt.letMany resultVars (YulExpr.call externalName argExprs)]
+  -- Try-call variant: calls {externalName}_try which returns (success, result...)
+  -- instead of reverting on failure. (#1727, Axis 1 Step 5f)
+  | Stmt.tryExternalCallBind successVar resultVars externalName args => do
+      let argExprs ← compileExprList fields dynamicSource args
+      let tryFnName := s!"{externalName}_try"
+      pure [YulStmt.letMany (successVar :: resultVars) (YulExpr.call tryFnName argExprs)]
+  -- NOTE: safeTransfer, safeTransferFrom, externalCallWithReturn, callback, ecrecover
+  -- have been removed. Use Stmt.ecm with the appropriate module from Compiler/Modules/.
+  | Stmt.ecm mod args => do
+      if args.length != mod.numArgs then
+        throw s!"ECM '{mod.name}': expected {mod.numArgs} arguments, got {args.length}"
+      let compiledArgs ← compileExprList fields dynamicSource args
+      let ctx : ECM.CompilationContext := {
+        isDynamicFromCalldata := dynamicSource == .calldata
+      }
+      mod.compile ctx compiledArgs
+  | Stmt.returnValues values => do
+      if isInternal then
+        if values.length != internalRetNames.length then
+          throw s!"Compilation error: internal return arity mismatch: expected {internalRetNames.length}, got {values.length}"
+        else
+          let compiled ← compileExprList fields dynamicSource values
+          let assigns := (internalRetNames.zip compiled).map fun (name, valueExpr) =>
+            YulStmt.assign name valueExpr
+          pure (assigns ++ [YulStmt.leave])
+      else if values.isEmpty then
+        pure [YulStmt.expr (YulExpr.call "return" [YulExpr.lit 0, YulExpr.lit 0])]
+      else
+        let compiled ← compileExprList fields dynamicSource values
+        let stores := (compiled.zipIdx.map fun (valueExpr, idx) =>
+          YulStmt.expr (YulExpr.call "mstore" [YulExpr.lit (idx * 32), valueExpr]))
+        pure (stores ++ [YulStmt.expr (YulExpr.call "return" [YulExpr.lit 0, YulExpr.lit (values.length * 32)])])
+  | Stmt.returnArray name => do
+      let lenIdent := YulExpr.ident s!"{name}_length"
+      let dataOffset := YulExpr.ident s!"{name}_data_offset"
+      let byteLen := YulExpr.call "mul" [lenIdent, YulExpr.lit 32]
+      pure ([
+        YulStmt.expr (YulExpr.call "mstore" [YulExpr.lit 0, YulExpr.lit 32]),
+        YulStmt.expr (YulExpr.call "mstore" [YulExpr.lit 32, lenIdent]),
+      ] ++ dynamicCopyData dynamicSource (YulExpr.lit 64) dataOffset byteLen ++ [
+        YulStmt.expr (YulExpr.call "return" [YulExpr.lit 0, YulExpr.call "add" [YulExpr.lit 64, byteLen]])
+      ])
+  | Stmt.returnBytes name => do
+      let lenIdent := YulExpr.ident s!"{name}_length"
+      let dataOffset := YulExpr.ident s!"{name}_data_offset"
+      let tailOffset := YulExpr.call "add" [YulExpr.lit 64, lenIdent]
+      let paddedLen :=
+        YulExpr.call "and" [
+          YulExpr.call "add" [lenIdent, YulExpr.lit 31],
+          YulExpr.call "not" [YulExpr.lit 31]
+        ]
+      pure ([
+        YulStmt.expr (YulExpr.call "mstore" [YulExpr.lit 0, YulExpr.lit 32]),
+        YulStmt.expr (YulExpr.call "mstore" [YulExpr.lit 32, lenIdent]),
+      ] ++ dynamicCopyData dynamicSource (YulExpr.lit 64) dataOffset lenIdent ++ [
+        YulStmt.expr (YulExpr.call "mstore" [tailOffset, YulExpr.lit 0]),
+        YulStmt.expr (YulExpr.call "return" [YulExpr.lit 0, YulExpr.call "add" [YulExpr.lit 64, paddedLen]])
+      ])
+  | Stmt.returnStorageWords name => do
+      let lenIdent := YulExpr.ident s!"{name}_length"
+      let dataOffset := YulExpr.ident s!"{name}_data_offset"
+      pure [
+        YulStmt.expr (YulExpr.call "mstore" [YulExpr.lit 0, YulExpr.lit 32]),
+        YulStmt.expr (YulExpr.call "mstore" [YulExpr.lit 32, lenIdent]),
+        YulStmt.for_
+          [YulStmt.let_ "__i" (YulExpr.lit 0)]
+          (YulExpr.call "lt" [YulExpr.ident "__i", lenIdent])
+          [YulStmt.assign "__i" (YulExpr.call "add" [YulExpr.ident "__i", YulExpr.lit 1])]
+          [
+            YulStmt.let_ "__slot" (dynamicWordLoad dynamicSource (YulExpr.call "add" [
+              dataOffset,
+              YulExpr.call "mul" [YulExpr.ident "__i", YulExpr.lit 32]
+            ])),
+            YulStmt.expr (YulExpr.call "mstore" [
+              YulExpr.call "add" [YulExpr.lit 64, YulExpr.call "mul" [YulExpr.ident "__i", YulExpr.lit 32]],
+              YulExpr.call "sload" [YulExpr.ident "__slot"]
+            ])
+          ],
+        YulStmt.expr (YulExpr.call "return" [
+          YulExpr.lit 0,
+          YulExpr.call "add" [YulExpr.lit 64, YulExpr.call "mul" [lenIdent, YulExpr.lit 32]]
+        ])
+      ]
+  | Stmt.mstore offset value => do
+      pure [YulStmt.expr (YulExpr.call "mstore" [
+        ← compileExpr fields dynamicSource offset,
+        ← compileExpr fields dynamicSource value
+      ])]
+  | Stmt.tstore offset value => do
+      pure [YulStmt.expr (YulExpr.call "tstore" [
+        ← compileExpr fields dynamicSource offset,
+        ← compileExpr fields dynamicSource value
+      ])]
+  | Stmt.calldatacopy destOffset sourceOffset size => do
+      pure [YulStmt.expr (YulExpr.call "calldatacopy" [
+        ← compileExpr fields dynamicSource destOffset,
+        ← compileExpr fields dynamicSource sourceOffset,
+        ← compileExpr fields dynamicSource size
+      ])]
+  | Stmt.returndataCopy destOffset sourceOffset size => do
+      pure [YulStmt.expr (YulExpr.call "returndatacopy" [
+        ← compileExpr fields dynamicSource destOffset,
+        ← compileExpr fields dynamicSource sourceOffset,
+        ← compileExpr fields dynamicSource size
+      ])]
+  | Stmt.revertReturndata =>
+      pure [YulStmt.block [
+        YulStmt.let_ "__returndata_size" (YulExpr.call "returndatasize" []),
+        YulStmt.expr (YulExpr.call "returndatacopy" [
+          YulExpr.lit 0,
+          YulExpr.lit 0,
+          YulExpr.ident "__returndata_size"
+        ]),
+        YulStmt.expr (YulExpr.call "revert" [
+          YulExpr.lit 0,
+          YulExpr.ident "__returndata_size"
+        ])
+      ]]
+  | Stmt.rawLog topics dataOffset dataSize => do
+      if topics.length > 4 then
+        throw s!"Compilation error: rawLog supports at most 4 topics (log0–log4), got {topics.length}"
+      let topicExprs ← compileExprList fields dynamicSource topics
+      let offsetExpr ← compileExpr fields dynamicSource dataOffset
+      let sizeExpr ← compileExpr fields dynamicSource dataSize
+      let logFn := s!"log{topics.length}"
+      pure [YulStmt.expr (YulExpr.call logFn ([offsetExpr, sizeExpr] ++ topicExprs))]
+  -- ADT pattern match: compile to YulStmt.switch on tag value (#1727 Steps 5c/5d)
+  | Stmt.matchAdt adtName scrutinee branches => do
+      let def_ ← lookupAdtTypeDef adtTypes adtName
+      -- Compile the scrutinee (tag value expression)
+      let scrutineeExpr ← compileExpr fields dynamicSource scrutinee
+      -- Extract storage field name from scrutinee for field bindings
+      let storageFieldName ← match scrutinee with
+        | Expr.adtTag scrutineeAdtName fieldName =>
+            if scrutineeAdtName == adtName then
+              pure fieldName
+            else
+              throw s!"Compilation error: matchAdt declared for '{adtName}' but scrutinee reads ADT '{scrutineeAdtName}'"
+        | _ => throw s!"Compilation error: matchAdt scrutinee for '{adtName}' must be an adtTag expression"
+      let baseSlot ← match findFieldSlot fields storageFieldName with
+        | some s => pure s
+        | none => throw s!"Compilation error: unknown storage field '{storageFieldName}' for matchAdt on '{adtName}'"
+      -- Build switch cases: each branch matches on the variant's tag
+      let cases ← compileMatchAdtBranches fields events errors dynamicSource internalRetNames isInternal
+        inScopeNames adtTypes def_ baseSlot branches
+      -- Default case: revert (should be unreachable for exhaustive matches)
+      let defaultCase := [YulStmt.expr (YulExpr.call "revert" [YulExpr.lit 0, YulExpr.lit 0])]
+      pure [YulStmt.switch scrutineeExpr cases (some defaultCase)]
+
+def compileMatchAdtBranches (fields : List Field) (events : List EventDef)
+    (errors : List ErrorDef) (dynamicSource : DynamicDataSource)
+    (internalRetNames : List String) (isInternal : Bool)
+    (inScopeNames : List String) (adtTypes : List AdtTypeDef)
+    (def_ : AdtTypeDef) (baseSlot : Nat) :
+    List (String × List String × List Stmt) → Except String (List (Nat × List YulStmt))
+  | [] => pure []
+  | (variantName, boundVarNames, body) :: rest => do
+      let variant ← lookupAdtVariant def_ variantName
+      if boundVarNames.length != variant.fields.length then
+        throw s!"Compilation error: match branch '{variantName}' of ADT '{def_.name}' binds {boundVarNames.length} variables, but the variant has {variant.fields.length} fields"
+      -- Bind each variable to sload(baseSlot + 1 + idx)
+      let fieldBindings := boundVarNames.zipIdx.map fun (varName, idx) =>
+        YulStmt.let_ varName (compileAdtFieldRead (YulExpr.lit baseSlot) idx)
+      let bodyStmts ← compileStmtList fields events errors dynamicSource internalRetNames isInternal
+        (boundVarNames.reverse ++ inScopeNames) adtTypes body
+      let restCases ← compileMatchAdtBranches fields events errors dynamicSource internalRetNames isInternal
+        inScopeNames adtTypes def_ baseSlot rest
+      pure ((variant.tag, fieldBindings ++ bodyStmts) :: restCases)
+end
+
+end Compiler.CompilationModel
