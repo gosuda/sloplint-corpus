@@ -1958,6 +1958,19 @@ class TestMeasureSeeds(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("is missing projects/rust/gone", proc.stdout)
 
+    def test_measure_fails_when_sloplint_analyzes_no_file(self):
+        root = make_repo()
+        self.addCleanup(shutil.rmtree, root, True)
+        add_synthetic_project(root, lang="rust", name="unread")
+        fake = os.path.join(root, "fake-sloplint")
+        write(fake, FAKE_SLOPLINT.replace('"files":3', '"files":0').encode())
+        os.chmod(fake, os.stat(fake).st_mode | stat.S_IEXEC)
+        proc = run_tool(root, "measure", "rust", "--sloplint", fake)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("sloplint analyzed 0 of 3 rust files", proc.stdout)
+        with open(os.path.join(root, "reports", "rust.json"), encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh)["files_analyzed"], 0)
+
     def test_measure_qualifies_paths_by_project(self):
         root = make_repo()
         self.addCleanup(shutil.rmtree, root, True)

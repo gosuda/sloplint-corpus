@@ -1641,6 +1641,7 @@ def cmd_measure(args):
     rules_fired = {}
     parse_error_files = set()
     panics = 0
+    analyzed = 0
     wall_ms = 0
     for project in sorted(projects, key=lambda p: p.get("name", "")):
         projdir = os.path.join(root, "projects", language, project["name"])
@@ -1663,6 +1664,7 @@ def cmd_measure(args):
             fail("sloplint output for %s is not JSON" % project["name"])
             panics += 1
             continue
+        analyzed += int(doc.get("summary", {}).get("files", 0))
         for item in doc.get("findings", []):
             raw_path = item.get("path", "")
             pname = project.get("name", "?")
@@ -1693,6 +1695,7 @@ def cmd_measure(args):
         "sloplint_version": version,
         "projects": sorted(p.get("name", "") for p in projects),
         "files": file_count,
+        "files_analyzed": analyzed,
         "bytes": total_bytes,
         "parse_errors": sum(1 for f in findings if f.get("rule") == "meta/parse-error"),
         "parse_error_files": sorted(parse_error_files),
@@ -1713,6 +1716,9 @@ def cmd_measure(args):
     failures = []
     if panics > 0:
         failures.append("panics = %d, budget is zero" % panics)
+    if file_count and analyzed == 0:
+        failures.append("sloplint analyzed 0 of %d %s files; this binary does not "
+                        "support the language" % (file_count, language))
     if os.path.isfile(budgets_path):
         with open(budgets_path, "rb") as fh:
             budgets = tomllib.load(fh)
