@@ -1,0 +1,417 @@
+# nimbus-eth1
+# Copyright (c) 2023-2026 Status Research & Development GmbH
+# Licensed under either of
+#  * Apache License, version 2.0, ([LICENSE-APACHE](LICENSE-APACHE) or
+#    http://www.apache.org/licenses/LICENSE-2.0)
+#  * MIT license ([LICENSE-MIT](LICENSE-MIT) or
+#    http://opensource.org/licenses/MIT)
+# at your option. This file may not be copied, modified, or distributed
+# except according to those terms.
+
+## Aristo DB -- Obects Retrival Via Traversal Path
+## ===============================================
+##
+{.push raises: [].}
+
+import
+  std/[atomics, typetraits],
+  eth/common/[base, hashes],
+  results,
+  ./[aristo_compute, aristo_desc, aristo_get, aristo_layers, aristo_hike, aristo_vid]
+
+# ------------------------------------------------------------------------------
+# Private functions
+# ------------------------------------------------------------------------------
+
+proc retrieveLeaf(
+    db: AristoTxRef;
+    root: VertexID;
+    path: NibblesBuf;
+    next = VertexID(0),
+      ): Result[VertexRef,AristoError] =
+  for step in stepUp(path, root, db, next):
+    let vtx = step.valueOr:
+      if error in HikeAcceptableStopsNotFound:
+        return err(FetchPathNotFound)
+      return err(error)
+
+    if vtx.vType in Leaves:
+      return ok vtx
+
+  return err(FetchPathNotFound)
+
+template cacheAccLeaf(db: AristoTxRef; accPath: Hash32; cached: CachedAccLeaf) =
+  when compileOption("threads"):
+    db.db.accLeaves.put(accPath, cached)
+
+template cacheStoLeaf(db: AristoTxRef; mixPath: Hash32; cached: CachedStoLeaf) =
+  when compileOption("threads"):
+    db.db.stoLeaves.put(mixPath, cached)
+
+proc cachedAccLeaf*(db: AristoTxRef; accPath: Hash32): Opt[AccLeafRef] =
+  # Return vertex from layers or cache, `nil` if it's known to not exist and
+  # none otherwise
+  db.layersGetAccLeaf(accPath).isErrOr:
+    return Opt.some(value)
+
+  when compileOption("threads"):
+    db.db.accLeaves.withGet(accPath, cached):
+      return Opt.some(cached.toLeaf(accPath))
+    do:
+      return Opt.none(AccLeafRef)
+  else:
+    Opt.none(AccLeafRef)
+
+proc cachedStoLeaf*(db: AristoTxRef; mixPath, stoPath: Hash32): Opt[StoLeafRef] =
+  # Return vertex from layers or cache, `nil` if it's known to not exist and
+  # none otherwise
+  db.layersGetStoLeaf(mixPath).isErrOr:
+    return Opt.some(value)
+
+  when compileOption("threads"):
+    db.db.stoLeaves.withGet(mixPath, cached):
+      return Opt.some(cached.toLeaf(stoPath))
+    do:
+      return Opt.none(StoLeafRef)
+  else:
+    Opt.none(StoLeafRef)
+
+proc retrieveStatic[LeafType](
+    db: AristoTxRef;
+    root: VertexID;
+    leafPath: Hash32;
+    startLevel: int;
+    countLookups: static bool;
+      ): Result[(LeafType, NibblesBuf, VertexID),AristoError] =
+  # A static VertexID essentially splits the path into a prefix encoded in the
+  # vid and the rest of the path stored as normal - here, instead of traversing
+  # the trie from the root and selecting a path nibble by nibble we travers the
+  # trie starting at `startLevel` and search towards the root until either we
+  # hit the node we're looking for or at least a branch from which we can
+  # shorten the lookup. Level 0 is the trie root itself, which is `root` both
+  # for the account trie and for a storage trie keyed by its `stoID`.
+  var path = leafPath.to(NibblesBuf)
+  var next: VertexID
+
+  for sl in countdown(startLevel, 0):
+    template countHitOrLower() =
+      when countLookups:
+        if sl == startLevel:
+          discard db.db.lookupsHits.fetchAdd(1, moRelaxed)
+        else:
+          discard db.db.lookupsLower.fetchAdd(1, moRelaxed)
+
+    let
+      svid = if sl == 0: root else: path.staticVid(sl)
+      vtx = db.getVtxRc((root, svid)).valueOr:
+        # Either the node doesn't exist or our guess used too many nibbles and
+        # the trie is not yet this deep at the given path - either way, we'll
+        # try a less deep guess which will result either in a branch,
+        # non-matching leaf or more missing verticies.
+        continue
+
+    case vtx[0].vType
+    of Leaves:
+      let vtx = LeafType(vtx[0])
+
+      countHitOrLower()
+      return
+        if vtx.pfx != path.slice(sl): # Same prefix, different path
+          err FetchPathNotFound
+        else:
+          ok (vtx, path, next)
+    of BoundaryNode:
+      # Stateless-only boundary: child absent from witness, not traversable.
+      # Same divergence-vs-gap distinction as `aristo_hike.step()`.
+      let vtx = BoundaryNodeRef(vtx[0])
+      countHitOrLower()
+      if path.slice(sl).sharedPrefixLen(vtx.pfx) < vtx.pfx.len:
+        return err FetchPathNotFound
+      return err HikeBranchUnresolvedEdge
+    of ExtBranch:
+      let vtx = ExtBranchRef(vtx[0])
+
+      if vtx.pfx != path.slice(sl, sl + vtx.pfx.len): # Same prefix, different path
+        countHitOrLower()
+        return err FetchPathNotFound
+
+      next = vtx.bVid(path[sl + vtx.pfx.len])
+
+      if not next.isValid():
+        countHitOrLower()
+        return err FetchPathNotFound
+
+      path = path.slice(sl + vtx.pfx.len + 1)
+
+      break # Continue the search down the branch children, starting at `next`
+    of Branch: # Same as ExtBranch with vtx.pfx.len == 0!
+      let vtx = BranchRef(vtx[0])
+
+      next = vtx.bVid(path[sl])
+
+      if not next.isValid():
+        countHitOrLower()
+        return err FetchPathNotFound
+
+      path = path.slice(sl + 1)
+      break # Continue the search down the branch children, starting at `next`
+
+  # We end up here when we have to continue the search down a branch
+  ok (nil, path, next)
+
+proc retrieveAccLeaf(
+    db: AristoTxRef;
+    accPath: Hash32;
+      ): Result[CachedAccLeaf,AristoError] {.noinit.} =
+  db.layersGetAccLeaf(accPath).isErrOr:
+    if not value.isValid():
+      return err(FetchPathNotFound)
+    return ok CachedAccLeaf.init(value.pfx, value.account, value.stoID, value.stoHint)
+
+  when compileOption("threads"):
+    db.db.accLeaves.withGet(accPath, cached):
+      if cached.isEmpty():
+        return err(FetchPathNotFound)
+      return ok cached
+
+  let (staticVtx, path, next) = retrieveStatic[AccLeafRef](
+      db, STATE_ROOT_VID, accPath, db.db.getStaticLevel(), true).valueOr:
+    if error == FetchPathNotFound:
+      db.cacheAccLeaf(accPath, emptyCachedAccLeaf)
+    return err(error)
+
+  if staticVtx.isValid():
+    let leaf = CachedAccLeaf.init(staticVtx.pfx, staticVtx.account, staticVtx.stoID, staticVtx.stoHint)
+    db.cacheAccLeaf(accPath, leaf)
+    return ok leaf
+
+  # Updated payloads are stored in the layers so if we didn't find them there,
+  # it must have been in the database
+  let
+    leafVtx = db.retrieveLeaf(STATE_ROOT_VID, path, next).valueOr:
+      if error == FetchPathNotFound:
+        # The branch was the deepest level where a vertex actually existed
+        # meaning that it was a hit - else searches for non-existing paths would
+        # skew the results towards more depth than exists in the MPT
+        discard db.db.lookupsHits.fetchAdd(1, moRelaxed)
+        db.cacheAccLeaf(accPath, emptyCachedAccLeaf)
+      return err(error)
+
+  discard db.db.lookupsHigher.fetchAdd(1, moRelaxed)
+
+  let
+    accLeaf = AccLeafRef(leafVtx)
+    leaf = CachedAccLeaf.init(accLeaf.pfx, accLeaf.account, accLeaf.stoID, accLeaf.stoHint)
+  db.cacheAccLeaf(accPath, leaf)
+
+  ok leaf
+
+proc retrieveMerkleHash(
+    db: AristoTxRef;
+    root: VertexID;
+      ): Result[Hash32,AristoError] =
+  let key =
+    db.computeKey((root, root)).valueOr:
+      if error in [GetVtxNotFound, GetKeyNotFound]:
+        return ok(emptyRoot)
+      return err(error)
+
+  ok key.to(Hash32)
+
+# ------------------------------------------------------------------------------
+# Public helpers
+# ------------------------------------------------------------------------------
+
+proc fetchAccountHike*(
+    db: AristoTxRef;
+    accPath: Hash32;
+    accHike: var Hike
+      ): Result[void,AristoError] =
+  ## Expand account path to account leaf or return failure
+
+  # Prefer the leaf cache so as not to burden the lower layers
+  let leaf = db.cachedAccLeaf(accPath)
+  if leaf == Opt.some(AccLeafRef(nil)):
+    return err(FetchAccInaccessible)
+
+  accPath.hikeUp(STATE_ROOT_VID, db, leaf, accHike).isOkOr:
+    return err(FetchAccInaccessible)
+
+  # Extract the account payload from the leaf
+  if accHike.legs.len == 0 or accHike.legs[^1].vtx.vType != AccLeaf:
+    return err(FetchAccPathWithoutLeaf)
+
+  ok()
+
+proc fetchStorageID*(
+    db: AristoTxRef;
+    accPath: Hash32;
+      ): Result[VertexID,AristoError] =
+  ## Public helper function for retrieving a storage (vertex) ID for a given account.
+  ##
+  ## Returns `VertexID()` if the account has no storage and `err(FetchPathNotFound)`
+  ## if the account does not exist.
+  let
+    leaf = ?db.retrieveAccLeaf(accPath)
+    stoID = leaf.stoID
+
+  ok if stoID.isValid:
+    stoID.vid
+  else:
+    default(VertexID)
+
+proc fetchStorageInfo*(
+    db: AristoTxRef;
+    accPath: Hash32;
+      ): Result[(VertexID, Opt[int]),AristoError] =
+  ## Storage root vid and the static level to start probing slot leaves at,
+  ## `none` when the trie was not built with static vids
+  let leaf = ?db.retrieveAccLeaf(accPath)
+  ok if leaf.stoID.isValid:
+    (leaf.stoID.vid,
+     if 0 < leaf.stoHint: Opt.some(int leaf.stoHint - 1)
+     else: Opt.none(int))
+  else:
+    (default(VertexID), Opt.none(int))
+
+# ------------------------------------------------------------------------------
+# Public functions
+# ------------------------------------------------------------------------------
+
+proc fetchLastCheckpoint*(
+    db: AristoTxRef;
+      ): Result[BlockNumber,AristoError] =
+  ## Wrapper around `getLstBe()`. The function returns the state of the last
+  ## saved state. This is a Merkle hash tag for vertex with ID 1 and a bespoke
+  ## `uint64` identifier (may be interpreted as block number.)
+  if db.blockNumber.isSome():
+    return ok db.blockNumber.get()
+
+  let state = ?db.db.getLstBe()
+  ok state.serial
+
+proc fetchAccount*(
+    db: AristoTxRef;
+    accPath: Hash32;
+      ): Result[AristoAccount,AristoError] =
+  ## Fetch an account record from the database indexed by `accPath`.
+  ##
+  let leaf = ? db.retrieveAccLeaf(accPath)
+
+  ok leaf.account
+
+proc fetchStateRoot*(
+    db: AristoTxRef;
+      ): Result[Hash32,AristoError] =
+  ## Fetch the Merkle hash of the account root.
+  let key =
+    db.computeStateRoot().valueOr:
+      if error in [GetVtxNotFound, GetKeyNotFound]:
+        return ok(emptyRoot)
+      return err(error)
+
+  ok key.to(Hash32)
+
+proc hasAccount*(
+    db: AristoTxRef;
+    accPath: Hash32;
+      ): Result[bool,AristoError] =
+  ## For an account record indexed by `accPath` query whether this record exists
+  ## on the database.
+  ##
+  let error = db.retrieveAccLeaf(accPath).errorOr:
+    return ok(true)
+
+  if error == FetchPathNotFound:
+    return ok(false)
+  err(error)
+
+proc fetchSlot*(
+    db: AristoTxRef;
+    accPath: Hash32;
+    stoPath: Hash32;
+      ): Result[UInt256,AristoError] =
+  ## For a storage tree related to account `accPath`, fetch the data record
+  ## from the database indexed by `path`. Returns err(FetchPathNotFound) if the
+  ## account does not exist and 0'u256 if the account has not stored anything
+  ## at the given slot
+  let mixPath = mixUp(accPath, stoPath)
+
+  db.layersGetStoLeaf(mixPath).isErrOr:
+    # Found in the layers so we don't need to copy into the cache
+    # because the value will be updated from the layers during persist
+    return ok value.toStoData()
+
+  when compileOption("threads"):
+    db.db.stoLeaves.withGet(mixPath, cached):
+      return ok cached.toStoData()
+
+  # Updated payloads are stored in the layers so if we didn't find them there,
+  # it must have been in the database
+
+  let (stoID, startLevel) = ?db.fetchStorageInfo(accPath)
+  if not stoID.isValid():
+    db.cacheStoLeaf(mixPath, emptyCachedStoLeaf)
+    return ok 0'u256
+
+  var
+    path = stoPath.to(NibblesBuf)
+    next = VertexID(0)
+
+  if db.db.stoStatic and startLevel.isSome and STO_PROBE_MIN_LEVEL <= startLevel[]:
+    let (staticVtx, rest, nxt) = retrieveStatic[StoLeafRef](
+        db, stoID, stoPath, startLevel[], false).valueOr:
+      if error == FetchPathNotFound:
+        db.cacheStoLeaf(mixPath, emptyCachedStoLeaf)
+        return ok 0'u256
+      return err(error)
+
+    if staticVtx.isValid():
+      db.cacheStoLeaf(mixPath, CachedStoLeaf.init(staticVtx.pfx, staticVtx.stoData))
+      return ok staticVtx.toStoData()
+
+    path = rest
+    next = nxt
+
+  # Updated payloads are stored in the layers so if we didn't find them there,
+  # it must have been in the database
+  let leafRc = db.retrieveLeaf(stoID, path, next)
+  if leafRc.isErr:
+    if leafRc.error == FetchPathNotFound:
+      db.cacheStoLeaf(mixPath, emptyCachedStoLeaf)
+      return ok 0'u256
+
+    # `HikeDanglingEdge` / `HikeBranchUnresolvedEdge`: missing state in
+    # witness or not-yet-fetched node, or a backend (db corruption) error.
+    # Can't know if slot is absent.
+    return err(leafRc.error)
+
+  let leaf = StoLeafRef(leafRc.value)
+  db.cacheStoLeaf(mixPath, CachedStoLeaf.init(leaf.pfx, leaf.stoData))
+  return ok leaf.toStoData()
+
+proc fetchStorageRoot*(
+    db: AristoTxRef;
+    accPath: Hash32;
+      ): Result[Hash32,AristoError] =
+  ## Fetch the Merkle hash of the storage root related to `accPath`.
+  let stoID = ?db.fetchStorageID(accPath)
+
+  if stoID.isValid():
+    db.retrieveMerkleHash(stoID)
+  else:
+    ok emptyRoot
+
+proc hasStorage*(
+    db: AristoTxRef;
+    accPath: Hash32;
+      ): Result[bool,AristoError] =
+  ## For a storage tree related to account `accPath`, query whether there
+  ## is a non-empty data storage area at all.
+  ##
+  let stoID = ?db.fetchStorageID(accPath)
+  ok stoID.isValid
+
+# ------------------------------------------------------------------------------
+# End
+# ------------------------------------------------------------------------------

@@ -1,0 +1,195 @@
+# nimbus-eth1
+# Copyright (c) 2023-2026 Status Research & Development GmbH
+# Licensed under either of
+#  * Apache License, version 2.0, ([LICENSE-APACHE](LICENSE-APACHE) or
+#    http://www.apache.org/licenses/LICENSE-2.0)
+#  * MIT license ([LICENSE-MIT](LICENSE-MIT) or
+#    http://opensource.org/licenses/MIT)
+# at your option. This file may not be copied, modified, or distributed
+# except according to those terms.
+
+## Rocksdb backend for Kvt DB
+## ==========================
+##
+## The iterators provided here are currently available only by direct
+## backend access
+
+{.push raises: [].}
+
+import
+  chronicles,
+  rocksdb,
+  results,
+  ../kvt_desc,
+  ./init_common,
+  ./rocks_db/[rdb_desc, rdb_get, rdb_init, rdb_put]
+
+export rdb_desc
+
+const
+  extraTraceMessages = false or true
+    ## Enabled additional logging noise
+
+type
+  RdbBackendRef* = ref object of TypedBackendRef
+    rdb: RdbInst              ## Allows low level access to database
+
+logScope:
+  topics = "kvt-backend"
+
+# ------------------------------------------------------------------------------
+# Private functions: standard interface
+# ------------------------------------------------------------------------------
+
+proc getKvpFn(db: RdbBackendRef, cf: static[KvtCFs]): GetKvpFn =
+  result =
+    proc(key: openArray[byte]): Result[seq[byte],KvtError] =
+
+      # Get data record
+      var rc = db.rdb.get(key, cf)
+      if rc.isErr:
+        when extraTraceMessages:
+          debug "getKvpFn() failed", key, error=rc.error[0], info=rc.error[1]
+        return err(rc.error[0])
+
+      # Return if non-empty
+      if 0 < rc.value.len:
+        return ok(move(rc.value))
+
+      err(GetNotFound)
+
+proc lenKvpFn(db: RdbBackendRef, cf: static[KvtCFs]): LenKvpFn =
+  result =
+    proc(key: openArray[byte]): Result[int,KvtError] =
+
+      # Get data record
+      var len = db.rdb.len(key, cf).valueOr:
+        when extraTraceMessages:
+          debug "lenKvpFn() failed", key, error=error[0], info=error[1]
+        return err(error[0])
+
+      # Return if non-empty
+      if 0 < len:
+        return ok(len)
+
+      err(GetNotFound)
+
+proc multiGetKvpFn(db: RdbBackendRef, cf: static[KvtCFs]): MultiGetKvpFn =
+  result =
+    proc(keys: openArray[seq[byte]], values: var openArray[Opt[seq[byte]]],
+        sortedInput: bool): Result[void, KvtError] =
+      doAssert keys.len() > 0
+      doAssert keys.len() == values.len()
+
+      let multiGetIter = db.rdb.store[cf].multiGetIter(keys, sortedInput).valueOr:
+        when extraTraceMessages:
+          debug "multiGetKvpFn() multiGetIter", error=($error)
+        return err(RdbBeDriverGetError)
+
+      var i = 0
+      for slice in multiGetIter:
+        values[i] = slice.map(
+          proc(s: auto): auto =
+            s.data()
+        )
+        inc i
+
+      ok()
+
+# -------------
+
+proc putKvpFn(db: RdbBackendRef, cf: static[KvtCFs]): PutKvpFn =
+  result =
+    proc(key, val: openArray[byte]): Result[void, KvtError] =
+      db.rdb.put(key, val, cf).isOkOr:
+        when extraTraceMessages:
+          debug "putKvpFn() failed", error=($error)
+        return err(RdbBeDriverPutError)
+
+      ok()
+
+# -------------
+
+proc delKvpFn(db: RdbBackendRef, cf: static[KvtCFs]): DelKvpFn =
+  result =
+    proc(key: openArray[byte]): Result[void, KvtError] =
+      db.rdb.store[cf].delete(key).isOkOr:
+        when extraTraceMessages:
+          debug "delKvpFn() failed", error=($error)
+        return err(RdbBeDriverDelError)
+
+      ok()
+
+proc delRangeKvpFn(db: RdbBackendRef, cf: static[KvtCFs]): DelRangeKvpFn =
+  result =
+    proc(startKey, endKey: openArray[byte], compactRange: bool): Result[void, KvtError] =
+      db.rdb.store[cf].deleteRange(startKey, endKey).isOkOr:
+        when extraTraceMessages:
+          debug "delRangeKvpFn() deleteRange failed", error=($error)
+        return err(RdbBeDriverDelError)
+
+      if compactRange:
+        db.rdb.store[cf].suggestCompactRange(startKey, endKey).isOkOr:
+          when extraTraceMessages:
+            debug "delRangeKvpFn() suggestCompactRange failed", error=($error)
+          return err(RdbBeDriverDelError)
+      ok()
+
+# -------------
+
+proc delBatchKvpFn(db: RdbBackendRef, cf: static[KvtCFs]): DelBatchKvpFn =
+  result =
+    proc(keys: openArray[seq[byte]]): Result[void, KvtError] =
+      db.rdb.del(keys, cf).isOkOr:
+        when extraTraceMessages:
+          debug "delBatchKvpFn() failed", error=($error)
+        return err(error[0])
+
+      ok()
+
+# -------------
+
+proc closeFn(db: RdbBackendRef): CloseFn =
+  result =
+    proc(wipe: bool) =
+      db.rdb.close(wipe)
+
+# -------------
+
+proc getBackendFn(db: RdbBackendRef): GetBackendFn =
+  result =
+    proc(): TypedBackendRef =
+      db
+
+# ------------------------------------------------------------------------------
+# Public functions
+# ------------------------------------------------------------------------------
+
+proc rocksDbKvtBackend*(baseDb: RocksDbInstanceRef, cf: static[KvtCFs]): KvtDbRef =
+  let
+    be = RdbBackendRef()
+    db = KvtDbRef()
+
+  # Initialise RocksDB
+  be.rdb.init(baseDb)
+
+  db.getKvpFn = getKvpFn(be, cf)
+  db.lenKvpFn = lenKvpFn(be, cf)
+  db.multiGetKvpFn = multiGetKvpFn(be, cf)
+
+  db.putKvpFn = putKvpFn(be, cf)
+
+  db.delKvpFn = delKvpFn(be, cf)
+  db.delRangeKvpFn = delRangeKvpFn(be, cf)
+  db.delBatchKvpFn = delBatchKvpFn(be, cf)
+
+  db.closeFn = closeFn be
+  db.getBackendFn = getBackendFn be
+  db
+
+proc getBaseDb*(db: RdbBackendRef): RocksDbInstanceRef =
+  db.rdb.baseDb
+
+# ------------------------------------------------------------------------------
+# End
+# ------------------------------------------------------------------------------

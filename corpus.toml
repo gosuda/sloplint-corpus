@@ -4504,3 +4504,804 @@ added_by = "PopLean1Public"
 added_on = "2026-12-12"
 reason = "Indian constitution in Lean (law-as-code)"
 notice_present_upstream = true
+
+[[project]]
+name = "arraymancer"
+language = "nim"
+url = "https://github.com/mratsim/Arraymancer"
+rev = "2d00b067961c0f7054c074d82ad1dd7f595d750f"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["src/**", "tests/**", "examples/**", "benchmarks/**", "docs/**"]
+tree_hash = "sha256:5f47d18185faac7fa5d7a456e0bf7f930ca7d3d92f50b3f21f82dcd30c50892d"
+added_by = "PopNimPublic"
+added_on = "2026-12-12"
+reason = "Tensor/array library: expression templates, shape macros, generic numerics"
+notice_present_upstream = false
+
+[[project]]
+name = "nim-compiler"
+language = "nim"
+url = "https://github.com/nim-lang/Nim"
+rev = "6e28b6d0ab0922230b54598170b90de983f1ceb0"
+spdx = "MIT"
+storage = "copied"
+paths = ["compiler/**"]
+tree_hash = "sha256:4f08b7328ef942c1c88e3ebb2dfa2a41a7c6189dc946a1d0624a71ee8d12f053"
+added_by = "PopNimPublic"
+added_on = "2026-12-12"
+reason = "Nim compiler: macro-heavy systems code, generics, parser internals"
+notice_present_upstream = false
+
+[[project]]
+name = "nim-stdlib"
+language = "nim"
+url = "https://github.com/nim-lang/Nim"
+rev = "6e28b6d0ab0922230b54598170b90de983f1ceb0"
+spdx = "MIT"
+storage = "copied"
+paths = ["lib/**"]
+exclude = ["lib/wrappers/linenoise/**"]
+tree_hash = "sha256:67d8b6ebd80f59f1b2752bbf2fc756b523cceb948de0675ed8d3489719226f4f"
+added_by = "PopNimPublic"
+added_on = "2026-12-12"
+reason = "Nim standard library: std modules, variants, macros, iterators"
+notice_present_upstream = false
+
+[[project]]
+name = "nim-tests"
+language = "nim"
+url = "https://github.com/nim-lang/Nim"
+rev = "6e28b6d0ab0922230b54598170b90de983f1ceb0"
+spdx = "MIT"
+storage = "copied"
+paths = ["tests/**"]
+exclude = ["tests/errmsgs/**", "tests/parser/**", "tests/lexer/**", "tests/msgs/**", "tests/untestable/**", "tests/astspec/**", "tests/stdlib/topenssl.nim", "tests/stdlib/tasynchttpserver_maxbody.nim"]
+tree_hash = "sha256:a8bf4a8cc45a08c8b7f92b3b5fbb71d95141c1a5c6d05eaef0b3ffe037cb6801"
+added_by = "PopNimPublic"
+added_on = "2026-12-12"
+reason = "Nim regression suite: valid programs across feature directories"
+notice_present_upstream = false
+
+[[project]]
+name = "nim-tools"
+language = "nim"
+url = "https://github.com/nim-lang/Nim"
+rev = "6e28b6d0ab0922230b54598170b90de983f1ceb0"
+spdx = "MIT"
+storage = "copied"
+paths = ["tools/**", "nimsuggest/**", "nimdoc/**", "nimpretty/**", "testament/**", "drnim/**", "koch.nim"]
+tree_hash = "sha256:d3aa7a9a04a0a2bd664751012dd037809575d9e1d4445bf8c092026008e57284"
+added_by = "PopNimPublic"
+added_on = "2026-12-12"
+reason = "Nim developer tools: nimsuggest, nimpretty, testament, koch"
+notice_present_upstream = false
+
+[[project]]
+name = "nimony"
+language = "nim"
+url = "https://github.com/nim-lang/nimony"
+rev = "5c9b2a3ea239a42bb904d1b4ccadb0f9704ddb8b"
+spdx = "MIT"
+storage = "copied"
+paths = ["src/**", "lib/**", "tools/**", "examples/**", "bench/**"]
+exclude = ["lib/std/compress/deflate.nim"]
+tree_hash = "sha256:28dd16fdd4c2217dedfeadcbee9648105c515d419266e377132430e1bedab472"
+added_by = "PopNimPublic"
+added_on = "2026-12-12"
+reason = "Nimony new compiler frontend: second compiler codebase, AST design"
+notice_present_upstream = false
+
+[[project]]
+name = "nim-nimbus-eth2"
+language = "nim"
+url = "https://github.com/status-im/nimbus-eth2"
+rev = "51b25eb399f41c94937527c93669affba5664332"
+spdx = "MIT OR Apache-2.0"
+storage = "copied"
+paths = ["beacon_chain/**", "tests/**", "ncli/**", "research/**", "benchmarks/**", "nfuzz/**", "tools/**", "scripts/**", "config.nims"]
+exclude = ["vendor/**", "installer/**"]
+tree_hash = "sha256:3a5505a00c79824280b36ba2b6f5f37f600e9090fc58fe4b952f9129c93ef26b"
+added_by = "PopNimPublic"
+added_on = "2026-12-12"
+reason = "Ethereum consensus client: SSZ, networking, state machines"
+notice_present_upstream = false
+
+[[project]]
+name = "nim-nimbus-eth1"
+language = "nim"
+url = "https://github.com/status-im/nimbus-eth1"
+rev = "13599af3830d84403060453afdb33baa4fed1c73"
+spdx = "MIT OR Apache-2.0"
+storage = "copied"
+paths = ["execution_chain/**", "portal/**", "verified_proxy/**", "execution_api/**", "nrpc/**", "tools/**", "tests/**", "examples/**", "scripts/**", "config.nims", "nimbus.nims"]
+exclude = ["vendor/**"]
+tree_hash = "sha256:86bda1b162e10854ce59a2cc974b3f7b8b36e5ebaab2c246897c2b5ddfe65c98"
+added_by = "PopNimPublic"
+added_on = "2026-12-12"
+reason = "Ethereum execution client and portal network: RPC, storage"
+notice_present_upstream = false
+
+[[project]]
+name = "nim-libp2p"
+language = "nim"
+url = "https://github.com/vacp2p/nim-libp2p"
+rev = "7a92a5b1991c7cdaa6b1a74fee5ff43aa9591acf"
+spdx = "MIT OR Apache-2.0"
+storage = "copied"
+paths = ["libp2p/**", "tests/**", "examples/**", "interop/**", "cbind/**", "simulation/**", "tools/**", "config.nims", "libp2p.nim", "linter.nim", "linter.nims"]
+exclude = ["tests/libp2p/autotls/test_utils.nim", "tools/gen_multicodec.nim"]
+tree_hash = "sha256:e77e3d72d99153d91692db4479b829413dbe0b127bf151c9116a132924c28734"
+added_by = "PopNimPublic"
+added_on = "2026-12-12"
+reason = "libp2p networking stack: async protocols and interop tests"
+notice_present_upstream = false
+
+[[project]]
+name = "nim-chronos"
+language = "nim"
+url = "https://github.com/status-im/nim-chronos"
+rev = "4df99a511ad12ee90fe758004c22d9e6fac83e60"
+spdx = "MIT OR Apache-2.0"
+storage = "copied"
+paths = ["chronos/**", "tests/**", "examples/**", "benchmarks/**", "chronos.nim", "config.nims"]
+exclude = ["tests/testasyncstream.nim", "tests/testhttpclient.nim", "tests/testshttpserver.nim"]
+tree_hash = "sha256:c9d70a70e51bf69e74999096c0b9bfd6d7b1fffcc8254cabf646bf9c329d5b64"
+added_by = "PopNimPublic"
+added_on = "2026-12-12"
+reason = "Async runtime: futures, selectors, streams, callbacks"
+notice_present_upstream = false
+
+[[project]]
+name = "nimx"
+language = "nim"
+url = "https://github.com/yglukhov/nimx"
+rev = "302ee6cb36f021a4298ff6e08ae7f1e186cc44be"
+spdx = "MIT"
+storage = "copied"
+paths = ["nimx/**", "tests/**", "editor/**", "nakefile.nim"]
+tree_hash = "sha256:215232743623b3aeeb9017bd737a6f5305c8ffc63a33c6b574e0b3ac06fdd60f"
+added_by = "PopNimPublic"
+added_on = "2026-12-12"
+reason = "Cross-platform GUI framework: widget trees, macros, event handling"
+notice_present_upstream = false
+
+[[project]]
+name = "happyx"
+language = "nim"
+url = "https://github.com/HapticX/happyx"
+rev = "6298ad771ed8132ad78372e851f4789a1e34b2c4"
+spdx = "MIT"
+storage = "copied"
+paths = ["src/**", "examples/**", "tests/**"]
+tree_hash = "sha256:7c83ff7c72f485dba89631e2ddb2f14f67da6ad6493fd0e7eb14d742edaf3821"
+added_by = "PopNimPublic"
+added_on = "2026-12-12"
+reason = "Web framework with template DSLs and routing; macro-heavy app code"
+notice_present_upstream = false
+
+[[project]]
+name = "nim-eth"
+language = "nim"
+url = "https://github.com/status-im/nim-eth"
+rev = "89b6956b82274914d3ec52f037b69d89cd1fead1"
+spdx = "MIT OR Apache-2.0"
+storage = "copied"
+paths = ["eth/**", "tests/**", "tools/**"]
+tree_hash = "sha256:b5cbd50ddaabddd986c12997ba76a9544b0b50dd9536e5f585c227edc850f5d9"
+added_by = "PopNimPublic"
+added_on = "2026-12-12"
+reason = "Ethereum primitives: RLP, keys, transactions, encoding"
+notice_present_upstream = false
+
+[[project]]
+name = "pixie"
+language = "nim"
+url = "https://github.com/treeform/pixie"
+rev = "de230f6d061d0b6d6288fc7988de753f22cdd366"
+spdx = "MIT"
+storage = "copied"
+paths = ["src/**", "tests/**", "examples/**", "experiments/**", "bindings/**", "tools/**"]
+tree_hash = "sha256:0f1abaacf951d8aa01a0913dcbd4843c3bd23a3c1fc692a66476c13f7cc3e558"
+added_by = "PopNimPublic"
+added_on = "2026-12-12"
+reason = "Image library (PNG/JPEG/WebP decoding, drawing): binary-format parsers"
+notice_present_upstream = false
+
+[[project]]
+name = "prologue"
+language = "nim"
+url = "https://github.com/planety/prologue"
+rev = "406b076284d2edc9379bd7eb0510648050341b7c"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["src/**", "tests/**", "examples/**"]
+tree_hash = "sha256:4ce9bfea421f726d16c253bc0e1a4b36e311139b080d7a40f2382a8dd01bcbdc"
+added_by = "PopNimPublic"
+added_on = "2026-12-12"
+reason = "Fast web framework: macro-based routing and middleware, compact code"
+notice_present_upstream = false
+
+[[project]]
+name = "nimpy"
+language = "nim"
+url = "https://github.com/yglukhov/nimpy"
+rev = "b07fc2c6f09fadb0ae224ce5bf66361ec3fe12e3"
+spdx = "MIT"
+storage = "copied"
+paths = ["nimpy/**", "tests/**", "config.nims", "nimpy.nim"]
+tree_hash = "sha256:5b549de873b6711299b93c5fdb6df895e1253a44d1b8f2710901deac7a7e8208"
+added_by = "PopNimPublic"
+added_on = "2026-12-12"
+reason = "Python embedding/CPython FFI wrapper: bridge between two runtimes"
+notice_present_upstream = false
+
+[[project]]
+name = "karax"
+language = "nim"
+url = "https://github.com/karaxnim/karax"
+rev = "34029a0641d74dce0001369055996e3d7a2d7961"
+spdx = "MIT"
+storage = "copied"
+paths = ["karax/**", "tests/**", "examples/**", "experiments/**"]
+tree_hash = "sha256:9fce15ad671c4d792b86e9acedf5e87dd146ef8561ee14577d1d2697df75a3df"
+added_by = "PopNimPublic"
+added_on = "2026-12-12"
+reason = "React-like virtual-DOM UI library: rendering DSLs, event handling"
+notice_present_upstream = false
+
+[[project]]
+name = "fidget"
+language = "nim"
+url = "https://github.com/treeform/fidget"
+rev = "ccbf6169686ce99c02d09c66e59a905de793d554"
+spdx = "MIT"
+storage = "copied"
+paths = ["src/**", "tests/**", "examples/**", "figma_plugin/**", "config.nims"]
+tree_hash = "sha256:1479c2a9cfb1ab3e1af87a25a4d7c0b0003a15f159001749a51411b68853bb53"
+added_by = "PopNimPublic"
+added_on = "2026-12-12"
+reason = "Immediate-mode GUI library with layout engines and text handling"
+notice_present_upstream = false
+
+[[project]]
+name = "nico"
+language = "nim"
+url = "https://github.com/ftsf/nico"
+rev = "409eec1eeab05f5eb07d17343992638ce37f25ed"
+spdx = "MIT"
+storage = "copied"
+paths = ["nico/**", "tests/**", "examples/**", "exampleApp/**", "nico.nim", "nicoandroid.nim", "nicoboot.nim", "nicosynth.nim"]
+tree_hash = "sha256:56b7af5c99aff5ecc2312e328642ca95d596f7d7ea642957b4ab3f554e398c03"
+added_by = "PopNimPublic"
+added_on = "2026-12-12"
+reason = "Game framework (PICO-8 style): graphics, input, audio, small examples"
+notice_present_upstream = false
+
+[[project]]
+name = "constantine"
+language = "nim"
+url = "https://github.com/mratsim/constantine"
+rev = "8d6a6a38b90fb8ee3ec2230839773e69aab36d80"
+spdx = "MIT OR Apache-2.0"
+storage = "copied"
+paths = ["constantine/**", "tests/**", "benchmarks/**", "benchmarks-threadpool/**", "examples-threadpool/**", "helpers/**", "metering/**", "research/**", "bindings/**", "config.nims"]
+exclude = ["benchmarks-threadpool/heat/stdnim_heat.nim", "benchmarks-threadpool/heat/threadpool_heat.nim", "benchmarks-threadpool/nqueens/stdnim_nqueens.nim", "benchmarks-threadpool/nqueens/threadpool_nqueens.nim", "constantine/serialization/codecs_ecdsa_secp256k1.nim"]
+tree_hash = "sha256:7c1b339e5b43f99d9fd9254384c2286c8a9c8252de87b7d811a82d64e3d9faec"
+added_by = "PopNimPublic"
+added_on = "2026-12-12"
+reason = "Cryptographic arithmetic: curves, FFT, generic numerics"
+notice_present_upstream = false
+
+[[project]]
+name = "jester"
+language = "nim"
+url = "https://github.com/dom96/jester"
+rev = "2dfac077170c62cd6ffc73e3dcfa29d29c641dcf"
+spdx = "MIT"
+storage = "copied"
+paths = ["jester/**", "tests/**", "jester.nim"]
+tree_hash = "sha256:66cfb01bb96d981ff0873bd7789654dc828a5815a339002a35a7a0abc88b9313"
+added_by = "PopNimPublic"
+added_on = "2026-12-12"
+reason = "Web framework: macro routing DSL and HTTP handling"
+notice_present_upstream = false
+
+[[project]]
+name = "nimcrypto"
+language = "nim"
+url = "https://github.com/cheatfate/nimcrypto"
+rev = "48f4079cf84640e85970298ca7fdf963c6966283"
+spdx = "MIT"
+storage = "copied"
+paths = ["nimcrypto/**", "tests/**", "examples/**", "nimcrypto.nim"]
+tree_hash = "sha256:a5e93e860a5ce21964a36535b157deeda55e6aaf43d0214ebf8edaf266b98738"
+added_by = "PopNimPublic"
+added_on = "2026-12-12"
+reason = "Cryptography library: hash/HMAC implementations, constant-time style"
+notice_present_upstream = false
+
+[[project]]
+name = "nim-langserver"
+language = "nim"
+url = "https://github.com/nim-lang/langserver"
+rev = "e70b7cd12718b0a8760c1093a55753b5374da6b4"
+spdx = "MIT"
+storage = "copied"
+paths = ["protocol/**", "routes/**", "templates/**", "tests/**", "config.nims", "ls.nim", "lstransports2.nim", "nimcheck.nim", "nimexpand.nim", "nimlangserver.nim", "nimlangserver.nims", "suggestapi.nim", "testrunner.nim", "trackapi.nim", "utils.nim"]
+exclude = ["tests/projects/**", "templates/nimscriptapi.nim"]
+tree_hash = "sha256:acb2d6e7f301e08a5c5c9ad1c4d4f95b70e7eca07cf6aa2600230f5338e5c5ab"
+added_by = "PopNimPublic"
+added_on = "2026-12-12"
+reason = "Nim language server: protocol handling, AST position mapping"
+notice_present_upstream = false
+
+[[project]]
+name = "c2nim"
+language = "nim"
+url = "https://github.com/nim-lang/c2nim"
+rev = "5753fa7658ed50432ea6c2df84f0a45e36bcb2ea"
+spdx = "MIT"
+storage = "copied"
+paths = ["compiler/**", "testsuite/**", "c2nim.nim", "c2nim.nims", "clexer.nim", "cparser.nim", "mangler.nim", "postprocessor.nim", "preprocessor.nim"]
+tree_hash = "sha256:20fa3b35a4041cb9d98953a87e38d374c5e495eeccec86ca94a847ab0eb4ccae"
+added_by = "PopNimPublic"
+added_on = "2026-12-12"
+reason = "C-to-Nim converter: hand-written parser/translator and testsuite"
+notice_present_upstream = false
+
+[[project]]
+name = "datamancer"
+language = "nim"
+url = "https://github.com/SciNim/datamancer"
+rev = "ea8fa6cacd158b7e2ff9116521e0a5ee3aadc7d2"
+spdx = "MIT"
+storage = "copied"
+paths = ["src/**", "tests/**", "docs/**", "playground/**"]
+tree_hash = "sha256:2c8abff9340999ae97b509261ff7cfaf8d3faf0998e46e997d11ff800bbf1583"
+added_by = "PopNimPublic"
+added_on = "2026-12-12"
+reason = "DataFrame library: generic table ops and columnar data handling"
+notice_present_upstream = false
+
+[[project]]
+name = "nim-regex"
+language = "nim"
+url = "https://github.com/nitely/nim-regex"
+rev = "a0f1df6a6512340df9ababe59f55140c94a2200f"
+spdx = "MIT"
+storage = "copied"
+paths = ["src/**", "tests/**", "bench/**"]
+tree_hash = "sha256:dffc65bd1058ac4c8a40e8706f064a43b27fd41b009a2147c96e52d5888c777b"
+added_by = "PopNimPublic"
+added_on = "2026-12-12"
+reason = "Regex engine with hand-written parser and backtracking matcher"
+notice_present_upstream = false
+
+[[project]]
+name = "ggplotnim"
+language = "nim"
+url = "https://github.com/Vindaar/ggplotnim"
+rev = "36ea228a139fd26a41b1587133cbbfb045f1028b"
+spdx = "MIT"
+storage = "copied"
+paths = ["src/**", "tests/**", "recipes/**", "benchmarks/**", "docs/**", "bookPlots/**", "playground/**"]
+tree_hash = "sha256:048516f81f772f617f55e785b3de5e287ca98b45ad6d711869b4916c2b111c6a"
+added_by = "PopNimPublic"
+added_on = "2026-12-12"
+reason = "Grammar-of-graphics plotting: layered DSLs, stats, recipe programs"
+notice_present_upstream = false
+
+[[project]]
+name = "nigui"
+language = "nim"
+url = "https://github.com/simonkrauter/NiGui"
+rev = "3cb5598aa7f5c80e5efbdb8bc281af3d310073d0"
+spdx = "MIT"
+storage = "copied"
+paths = ["src/**", "examples/**"]
+tree_hash = "sha256:c20edaaf1a9c796ffaa1c2f6d1d4dcdf21b68eca3add608efd2781969e3daf55"
+added_by = "PopNimPublic"
+added_on = "2026-12-12"
+reason = "GTK GUI bindings with macro widget construction and examples"
+notice_present_upstream = false
+
+[[project]]
+name = "weave"
+language = "nim"
+url = "https://github.com/mratsim/weave"
+rev = "b6255afa5816ee431dbf2f59cc6bc605d8d657b8"
+spdx = "MIT OR Apache-2.0"
+storage = "copied"
+paths = ["weave/**", "demos/**", "tests/**", "benchmarks/**", "weave.nim"]
+exclude = ["benchmarks/vendor/**", "benchmarks/heat/stdnim_heat.nim", "benchmarks/heat/weave_heat.nim", "benchmarks/nqueens/stdnim_nqueens.nim", "benchmarks/nqueens/weave_nqueens.nim"]
+tree_hash = "sha256:2b43407339f39194f1dcd37507703f8ba14fdbd13547b896d1e911ddc801444f"
+added_by = "PopNimPublic"
+added_on = "2026-12-12"
+reason = "Task-parallel runtime: lock-free queues, channels, DAG scheduling"
+notice_present_upstream = false
+
+[[project]]
+name = "laser"
+language = "nim"
+url = "https://github.com/mratsim/laser"
+rev = "d310294017c28d290fdff61724b07a210de6705c"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["laser/**", "benchmarks/**", "examples/**", "tests/**"]
+exclude = ["laser/third_party/**", "benchmarks/third_party/**", "benchmarks/vendor/**", "laser/cpuinfo.nim"]
+tree_hash = "sha256:5dc9d89394f58dd47c8f0291c0d92ac9b034f56911afa85ee90abb6526bcd0ef"
+added_by = "PopNimPublic"
+added_on = "2026-12-12"
+reason = "CPU dispatch and SIMD helpers: runtime feature detection, arch code"
+notice_present_upstream = false
+
+[[project]]
+name = "mummy"
+language = "nim"
+url = "https://github.com/guzba/mummy"
+rev = "77a7563e87a1045e4e407a3a68731e299fa3507e"
+spdx = "MIT"
+storage = "copied"
+paths = ["src/**", "tests/**", "examples/**", "config.nims"]
+tree_hash = "sha256:fa8fd2915ad8efc7a982b02af5f396de965d6cf50e6d00107f857992494d5972"
+added_by = "PopNimPublic"
+added_on = "2026-12-12"
+reason = "HTTP server library: async socket handling and request parsing"
+notice_present_upstream = false
+
+[[project]]
+name = "zippy"
+language = "nim"
+url = "https://github.com/guzba/zippy"
+rev = "cd562ba43ae8904a4d1ba55611b8a521ef4a179e"
+spdx = "MIT"
+storage = "copied"
+paths = ["src/**", "tests/**", "examples/**"]
+exclude = ["src/zippy/adler32_simd.nim", "src/zippy/crc32_simd.nim"]
+tree_hash = "sha256:191579e8f52fe489e584393a9ec85e832a7fdab358b00d8af3feb774dfdda91f"
+added_by = "PopNimPublic"
+added_on = "2026-12-12"
+reason = "Compression library (zlib/deflate): streaming codecs, buffer-heavy"
+notice_present_upstream = false
+
+[[project]]
+name = "jsony"
+language = "nim"
+url = "https://github.com/treeform/jsony"
+rev = "bb647e1ca21af25ffdc423bcb96feeeeae963ca2"
+spdx = "MIT"
+storage = "copied"
+paths = ["src/**", "tests/**"]
+tree_hash = "sha256:5bec61507f39c3bfe69253ffdbba8683cca8b0ba7ab37e85209b0304df77ab62"
+added_by = "PopNimPublic"
+added_on = "2026-12-12"
+reason = "JSON library with compile-time schema derivation: macros, parser"
+notice_present_upstream = false
+
+[[project]]
+name = "puppy"
+language = "nim"
+url = "https://github.com/treeform/puppy"
+rev = "b9679ce28d3a6832de87a2bd59a0643f7b2182b0"
+spdx = "MIT"
+storage = "copied"
+paths = ["src/**", "tests/**", "examples/**"]
+tree_hash = "sha256:f8e0bc56bffc0b571d72e800efd446d53cc57380a76494d8ecfe98d56a6b9bba"
+added_by = "PopNimPublic"
+added_on = "2026-12-12"
+reason = "HTTP client library: connection handling and URL parsing"
+notice_present_upstream = false
+
+[[project]]
+name = "httpbeast"
+language = "nim"
+url = "https://github.com/dom96/httpbeast"
+rev = "75008aaba497479df4023d52880086deae6385e3"
+spdx = "MIT"
+storage = "copied"
+paths = ["src/**", "tests/**"]
+tree_hash = "sha256:7539ff45d6b69f48ec6acc3dfc208ccc1cc7f81f11ca77867349812bbb668d8e"
+added_by = "PopNimPublic"
+added_on = "2026-12-12"
+reason = "Low-level HTTP server over selectors: byte-level request parsing"
+notice_present_upstream = false
+
+[[project]]
+name = "npeg"
+language = "nim"
+url = "https://github.com/zevv/npeg"
+rev = "409f6796d0e880b3f0222c964d1da7de6e450811"
+spdx = "MIT"
+storage = "copied"
+paths = ["src/**", "tests/**", "misc/**", "config.nims"]
+tree_hash = "sha256:8503140e1e4cca2f01e24e12517323e3df6b2afd5eaf602e08619a2fe6a5efbc"
+added_by = "PopNimPublic"
+added_on = "2026-12-12"
+reason = "PEG parser generator runtime: parser combinators, grammar defs"
+notice_present_upstream = false
+
+[[project]]
+name = "cps"
+language = "nim"
+url = "https://github.com/disruptek/cps"
+rev = "7e01e94046b77d600f93dc2f2b706a519799059f"
+spdx = "MIT"
+storage = "copied"
+paths = ["cps/**", "tests/**", "examples/**", "experiments/**", "stash/**", "tutorial/**", "talk-talk/**", "cps.nim"]
+tree_hash = "sha256:bd062208517eee46526783ebcf839334a8efcb84975957b0ccaccb73fbf5d1bc"
+added_by = "PopNimPublic"
+added_on = "2026-12-12"
+reason = "Continuation-passing macro library: deep macro transforms, async"
+notice_present_upstream = false
+
+[[project]]
+name = "norm"
+language = "nim"
+url = "https://github.com/moigagoo/norm"
+rev = "580654e86415db8fb04253da9fd7e88b478c4763"
+spdx = "MIT"
+storage = "copied"
+paths = ["src/**", "tests/**", "benchmark/**", "book/**", "config.nims", "nbook.nim"]
+tree_hash = "sha256:b671cdde4ba3dad36989f177d2bbec132014dd2a5e6ac1c38f894c87850093f9"
+added_by = "PopNimPublic"
+added_on = "2026-12-12"
+reason = "ORM with macro-generated models and SQL generation: DSL, DB layer"
+notice_present_upstream = false
+
+[[project]]
+name = "scorper"
+language = "nim"
+url = "https://github.com/bung87/scorper"
+rev = "3478c33e18218706f87bc9867d5ded2a7148b243"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["src/**", "tests/**", "benchmark/**", "examples/**", "experiments/**"]
+exclude = ["tests/cert.nim"]
+tree_hash = "sha256:c65ef2aa4bf76b58c054796b6c567f44c395726e99826758eeb58d4bd8364d35"
+added_by = "PopNimPublic"
+added_on = "2026-12-12"
+reason = "Networking library (TCP/UDP, TLS): async IO, non-status-im style"
+notice_present_upstream = false
+
+[[project]]
+name = "figuro"
+language = "nim"
+url = "https://github.com/elcritch/figuro"
+rev = "75ad2ac308d841834615a8af12985c823f1de077"
+spdx = "MIT"
+storage = "copied"
+paths = ["src/**", "tests/**", "examples/**", "config.nims"]
+tree_hash = "sha256:8cc3ff75ed20035ddb6bdbc8c75cffae9655027f46fc31b0d7a41d09c908c79a"
+added_by = "PopNimPublic"
+added_on = "2026-12-12"
+reason = "UI library on fidget concepts: layout, text and widget code"
+notice_present_upstream = false
+
+[[project]]
+name = "nimscripter"
+language = "nim"
+url = "https://github.com/beef331/nimscripter"
+rev = "3e575d9c973ced2ca25ad3fa2ee62a6a3a22954c"
+spdx = "MIT"
+storage = "copied"
+paths = ["src/**", "tests/**", "examples/**"]
+tree_hash = "sha256:e560dd6a5aa5eb391c705e7e7d7b9366994851b7c480d82a8677aa03ba069f48"
+added_by = "PopNimPublic"
+added_on = "2026-12-12"
+reason = "Embeddable scripting via NimScript VM reuse: interpreter API"
+notice_present_upstream = false
+
+[[project]]
+name = "nimlsp"
+language = "nim"
+url = "https://github.com/PMunch/nimlsp"
+rev = "78718d09e52dec0a0f98c3f99b8c66294d49d9c5"
+spdx = "MIT"
+storage = "copied"
+paths = ["src/**", "tests/**"]
+tree_hash = "sha256:9fb4bcb717bc240113ceb5938c0c93c5650f3bc29935a1454ce2b17c41d040cc"
+added_by = "PopNimPublic"
+added_on = "2026-12-12"
+reason = "Alternative Nim language server: compiler-API client code"
+notice_present_upstream = false
+
+[[project]]
+name = "futhark"
+language = "nim"
+url = "https://github.com/PMunch/futhark"
+rev = "52e8794e82484e3aceebaefcb8eebc68d0d29e54"
+spdx = "MIT"
+storage = "copied"
+paths = ["src/**", "tests/**"]
+tree_hash = "sha256:57149d75c8e149a4a268817f66d192736df44ee936b659e22668b24d7a6a2686"
+added_by = "PopNimPublic"
+added_on = "2026-12-12"
+reason = "C header binding generator: hand-written, stresses FFI decls"
+notice_present_upstream = false
+
+[[project]]
+name = "nimterop"
+language = "nim"
+url = "https://github.com/nimterop/nimterop"
+rev = "2532ce0d3c4b7e5a2be94ebde22d63ec9f0eb6d3"
+spdx = "MIT"
+storage = "copied"
+paths = ["nimterop/**", "tests/**"]
+tree_hash = "sha256:93fdf19349d426dd516f93da76a9e806ee489f2bf12ac23c1464f3eb5f502424"
+added_by = "PopNimPublic"
+added_on = "2026-12-12"
+reason = "Binding generator framework: turns C headers into Nim bindings"
+notice_present_upstream = false
+
+[[project]]
+name = "owlkettle"
+language = "nim"
+url = "https://github.com/can-lehmann/owlkettle"
+rev = "edc5256390eb97d77b829439aece0cbf5d629255"
+spdx = "MIT"
+storage = "copied"
+paths = ["owlkettle/**", "examples/**", "book/**", "config.nims", "nbook.nim", "owlkettle.nim"]
+exclude = ["book/legal/**"]
+tree_hash = "sha256:5229ee433098f9b2383046377e9d7d733c837e3f3f93f190d7acddac25643109"
+added_by = "PopNimPublic"
+added_on = "2026-12-12"
+reason = "GTK4 widget toolkit with declarative DSL and book of examples"
+notice_present_upstream = false
+
+[[project]]
+name = "nimforum"
+language = "nim"
+url = "https://github.com/nim-lang/nimforum"
+rev = "2339b401849a18f7ca0e774b06d09841f042268a"
+spdx = "MIT"
+storage = "copied"
+paths = ["src/**", "tests/**"]
+tree_hash = "sha256:92ddcc94bd6f12c0a8382565fc6ceaf68001b61d524f20b5a66beee1c50e424d"
+added_by = "PopNimPublic"
+added_on = "2026-12-12"
+reason = "Nim forum web application: routing, templates, storage"
+notice_present_upstream = false
+
+[[project]]
+name = "nim-threading"
+language = "nim"
+url = "https://github.com/nim-lang/threading"
+rev = "653c8eb013ab1b0486c1ebf06e14d8b79843c385"
+spdx = "MIT"
+storage = "copied"
+paths = ["threading/**", "tests/**"]
+tree_hash = "sha256:9589d2494a1afc7a7f9f29ce06bb0eecb5e60ac591773532387a6e901280efa7"
+added_by = "PopNimPublic"
+added_on = "2026-12-12"
+reason = "Thread pool library: synchronization primitives, channels"
+notice_present_upstream = false
+
+[[project]]
+name = "nim-plotly"
+language = "nim"
+url = "https://github.com/SciNim/nim-plotly"
+rev = "b9705980965f65e4174ef68c4f93cd082375b623"
+spdx = "MIT"
+storage = "copied"
+paths = ["src/**", "tests/**", "examples/**"]
+tree_hash = "sha256:38c398bc34cc05e5b265dc912449355dd018b4552f5fc3c5a4d3a5b03fbec9d1"
+added_by = "PopNimPublic"
+added_on = "2026-12-12"
+reason = "Plotly charting bindings with example programs: DSL-to-JSON"
+notice_present_upstream = false
+
+[[project]]
+name = "nim-bignum"
+language = "nim"
+url = "https://github.com/SciNim/bignum"
+rev = "39b6e9a76d7c519b5383fa81c2a0fe20242953ad"
+spdx = "MIT"
+storage = "copied"
+paths = ["src/**", "examples/**"]
+tree_hash = "sha256:9fb77dd2bc65eaed0b39702721f24862d8934653fedebf0a5d9964fa14bdd439"
+added_by = "PopNimPublic"
+added_on = "2026-12-12"
+reason = "Arbitrary-precision integers over GMP: numeric tower, overloads"
+notice_present_upstream = false
+
+[[project]]
+name = "numericalnim"
+language = "nim"
+url = "https://github.com/SciNim/numericalnim"
+rev = "bd3c612c736f1ed74f74623a2cb202d9d3bdc441"
+spdx = "MIT"
+storage = "copied"
+paths = ["src/**", "tests/**"]
+tree_hash = "sha256:e4c0931ef59d2cd5743ae8e3ac9b66ac414c2f6e917075e937e249a3e399bdb5"
+added_by = "PopNimPublic"
+added_on = "2026-12-12"
+reason = "Numerical routines (integration, fitting): math-heavy generics"
+notice_present_upstream = false
+
+[[project]]
+name = "nim-ptrace"
+language = "nim"
+url = "https://github.com/ba0f3/ptrace.nim"
+rev = "3e9a6fb3c5872d5371df48a7128db7019492ae18"
+spdx = "MIT"
+storage = "copied"
+paths = ["src/**", "tests/**"]
+tree_hash = "sha256:3e1a41ed319ae917d0f87789dfc7ed92e7a8c8928e32a73c65c96658999f86e6"
+added_by = "PopNimPublic"
+added_on = "2026-12-12"
+reason = "ptrace syscall bindings with tests: raw FFI, process control"
+notice_present_upstream = false
+
+[[project]]
+name = "nim-rocksdb"
+language = "nim"
+url = "https://github.com/status-im/nim-rocksdb"
+rev = "ccc971a7065a7126ff1cb63097570d1c9ca2ce7e"
+spdx = "MIT OR Apache-2.0"
+storage = "copied"
+paths = ["rocksdb/**", "tests/**", "config.nims", "rocksdb.nim"]
+exclude = ["vendor/**", "rocksdb/lib/librocksdb.nim", "rocksdb/lib/rocksdb_gen.nim"]
+tree_hash = "sha256:c6f0ffcf46cff55b78f6f840486dff9fccfee23b385b58d123d79511eeb09a96"
+added_by = "PopNimPublic"
+added_on = "2026-12-12"
+reason = "RocksDB bindings used by Nimbus: database FFI wrapper"
+notice_present_upstream = false
+
+[[project]]
+name = "h3rald-min"
+language = "nim"
+url = "https://github.com/h3rald/min"
+rev = "872a5e9fb83e8f4dec8201821a541680e28ecd9f"
+spdx = "MIT"
+storage = "copied"
+paths = ["minpkg/**", "min.nim", "min.nims"]
+exclude = ["minpkg/vendor/**"]
+tree_hash = "sha256:9dc96f6fad81aae30e5c8a567588cf36ea45670db702dfba97123a5e80de5b25"
+added_by = "PopNimPublic"
+added_on = "2026-12-12"
+reason = "Minimal scripting language interpreter: lexer, parser, evaluator"
+notice_present_upstream = false
+
+[[project]]
+name = "mosdepth"
+language = "nim"
+url = "https://github.com/brentp/mosdepth"
+rev = "aa285a8d103de4982cbb2ffcef249c2b97ed09ca"
+spdx = "MIT"
+storage = "copied"
+paths = ["tests/**", "depthstat.nim", "int2str.nim", "mosdepth.nim"]
+tree_hash = "sha256:7d00ccd381a858edcd25a5673b4ece535cf7a43e53ee844fe25dc12694095864"
+added_by = "PopNimPublic"
+added_on = "2026-12-12"
+reason = "Bioinformatics depth tool: streaming BAM/CRAM handling, compact"
+notice_present_upstream = false
+
+[[project]]
+name = "somalier"
+language = "nim"
+url = "https://github.com/brentp/somalier"
+rev = "c9422c0d6bdb5781841d0f940a599db94e2915f5"
+spdx = "MIT"
+storage = "copied"
+paths = ["src/**", "tests/**", "paper/**", "scripts/**"]
+tree_hash = "sha256:8ae06b7687786385ca68d5f64b26af3547d0a7c0f96c7bd425a9bdd4ecdbba15"
+added_by = "PopNimPublic"
+added_on = "2026-12-12"
+reason = "Relatedness estimation tool: stats and binary-format parsing"
+notice_present_upstream = false
+
+[[project]]
+name = "enu"
+language = "nim"
+url = "https://github.com/getenu/enu"
+rev = "17fd40a533ceeb9eb2548fd9ac75d4d904c9694d"
+spdx = "MIT"
+storage = "copied"
+paths = ["src/**", "vmlib/**", "tests/**", "docs/**", "tools/**"]
+exclude = ["vendor/**"]
+tree_hash = "sha256:50ef1f350e22910ee4ad4df520e9a611dee2c7de3cd9ed629bb6971789537c4b"
+added_by = "PopNimPublic"
+added_on = "2026-12-12"
+reason = "3D voxel game engine (Godot-linked): rendering, world generation"
+notice_present_upstream = false

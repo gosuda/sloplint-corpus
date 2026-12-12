@@ -1,0 +1,8 @@
+--hints: off
+--debuginfo
+--threads:on
+--define:"debugLogging=on"
+--define:"chronicles_thread_ids=no"
+--define:"chronicles_timestamps=None"
+--define:"debugLogging"
+--define:"test"

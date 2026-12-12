@@ -1,0 +1,199 @@
+# nimbus-eth1
+# Copyright (c) 2023-2026 Status Research & Development GmbH
+# Licensed under either of
+#  * Apache License, version 2.0, ([LICENSE-APACHE](LICENSE-APACHE) or
+#    http://www.apache.org/licenses/LICENSE-2.0)
+#  * MIT license ([LICENSE-MIT](LICENSE-MIT) or
+#    http://opensource.org/licenses/MIT)
+# at your option. This file may not be copied, modified, or distributed
+# except according to those terms.
+
+## Kvt DB -- Common functions
+## ==========================
+##
+{.push raises: [].}
+
+import
+  results,
+  ../storage_types,
+  ./[kvt_desc]
+
+export results
+
+# ------------------------------------------------------------------------------
+# Public functions, converters
+# ------------------------------------------------------------------------------
+
+proc getBe*(
+    db: KvtDbRef;                     # Database
+    key: openArray[byte];             # Key of database record
+      ): Result[seq[byte],KvtError] =
+  ## For the argument `key` return the associated value from the backend
+  ## database if available.
+  ##
+  db.getKvpFn key
+
+proc getBeLen*(
+    db: KvtDbRef;                     # Database
+    key: openArray[byte];             # Key of database record
+      ): Result[int,KvtError] =
+  ## For the argument `key` return the associated value from the backend
+  ## database if available.
+  ##
+  db.lenKvpFn key
+
+proc multiGetBe*(
+    db: KvtDbRef,
+    keys: openArray[seq[byte]],
+    values: var openArray[Opt[seq[byte]]],
+    sortedInput = false,
+      ): Result[void, KvtError] =
+  if keys.len == 0:
+    # The backends require a non-empty batch
+    return ok()
+  db.multiGetKvpFn(keys, values, sortedInput)
+
+# ------------
+
+proc delBe*(
+    db: KvtDbRef,
+    key: openArray[byte]
+      ): Result[void, KvtError] =
+  db.delKvpFn(key)
+
+proc delRangeBe*(
+    db: KvtDbRef,
+    startKey, endKey: openArray[byte],
+    compactRange = false
+      ): Result[void, KvtError] =
+  db.delRangeKvpFn(startKey, endKey, compactRange)
+
+proc putBe*(
+    db: KvtDbRef;                     # Database
+    key: openArray[byte];             # Key of database record to store
+    data: openArray[byte];            # Value of database record to store
+      ): Result[void,KvtError] =
+  db.putKvpFn(key, data)
+
+# ------------
+
+proc put*(
+    db: KvtDbRef;                     # Database
+    key: openArray[byte];             # Key of database record to store
+    data: openArray[byte];            # Value of database record to store
+      ): Result[void,KvtError] =
+  ## For the argument `key` store the argument `data` as value in the
+  ## backend database.
+  if key.len == 0:
+    return err(KeyInvalid)
+  if data.len == 0:
+    return err(DataInvalid)
+
+  db.putKvpFn(key, data)
+
+proc del*(
+    db: KvtDbRef;                     # Database
+    key: openArray[byte];             # Key of database record to delete
+      ): Result[void,KvtError] =
+  ## Delete the value immediately and invalidate any cached block hash.
+  if key.len == 0:
+    return err(KeyInvalid)
+
+  ?db.delBe(key)
+  when compileOption("threads"):
+    if key.isBlockNumberToHashKey:
+      db.blockHashes.del(key.blockNumberFromHashKey)
+  ok()
+
+# ------------
+
+proc del*(
+    db: KvtDbRef;                     # Database
+    keys: openArray[seq[byte]];       # Keys of database records to delete
+      ): Result[void,KvtError] =
+  ## Delete the values in one atomic step and invalidate any cached block
+  ## hash among them.
+  for key in keys:
+    if key.len == 0:
+      return err(KeyInvalid)
+
+  ?db.delBatchKvpFn(keys)
+  when compileOption("threads"):
+    for key in keys:
+      if key.isBlockNumberToHashKey:
+        db.blockHashes.del(key.blockNumberFromHashKey)
+  ok()
+
+# ------------
+
+proc get*(
+    db: KvtDbRef;                     # Database
+    key: openArray[byte];             # Key of database record
+      ): Result[seq[byte],KvtError] =
+  ## For the argument `key` return the associated value preferably from the
+  ## top layer, or the database otherwise.
+  ##
+  if key.len == 0:
+    return err(KeyInvalid)
+
+  db.getBe key
+
+proc len*(
+    db: KvtDbRef;                     # Database
+    key: openArray[byte];             # Key of database record
+      ): Result[int,KvtError] =
+  ## For the argument `key` return the length of the associated value,
+  ## preferably from the top layer, or the database otherwise.
+  ##
+  if key.len == 0:
+    return err(KeyInvalid)
+
+  db.getBeLen key
+
+proc multiGet*(
+    db: KvtDbRef,
+    keys: openArray[seq[byte]],
+    values: var openArray[Opt[seq[byte]]],
+    sortedInput = false,
+      ): Result[void, KvtError] =
+
+  db.multiGetBe(keys, values, sortedInput)
+
+proc hasKeyRc*(
+    db: KvtDbRef;                     # Database
+    key: openArray[byte];             # Key of database record
+      ): Result[bool,KvtError] =
+  ## For the argument `key` return `true` if `get()` returned a value on
+  ## that argument, `false` if it returned `GetNotFound`, and an error
+  ## otherwise.
+  ##
+  if key.len == 0:
+    return err(KeyInvalid)
+
+  let rc = db.getBeLen key
+  if rc.isOk:
+    return ok(true)
+  if rc.error == GetNotFound:
+    return ok(false)
+  err(rc.error)
+
+proc hasKey*(
+    db: KvtDbRef;                     # Database
+    key: openArray[byte];             # Key of database record
+      ): bool =
+  ## Simplified version of `hasKeyRc` where `false` is returned instead of
+  ## an error.
+  db.hasKeyRc(key).valueOr: false
+
+proc close*(db: KvtDbRef; wipe = false) =
+  ## Backend destructor. The argument `wipe` indicates that a full
+  ## database deletion is requested. If set `false` the outcome might differ
+  ## depending on the type of backend (e.g. the `BackendMemory` backend will
+  ## always wipe on close.)
+  ##
+  db.disposeInstance()
+  db.closeFn wipe
+
+# ------------------------------------------------------------------------------
+# End
+# ------------------------------------------------------------------------------
