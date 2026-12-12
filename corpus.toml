@@ -5335,3 +5335,204 @@ added_by = "PopGo4Public"
 added_on = "2026-12-12"
 reason = "OpenTelemetry Collector, Apache-2.0, pinned release v0.167.0"
 notice_present_upstream = false
+
+[[project]]
+name = "go-viper"
+language = "go"
+url = "https://github.com/spf13/viper"
+rev = "394040caccbdf5821fa6839386a35f0fb1b1ee9e"
+spdx = "MIT"
+storage = "copied"
+paths = ["**"]
+tree_hash = "sha256:06c5e0c3f0b7c7b6941610a17cee26e42f6347fd47e1eb8d376f7c7ab2504e3d"
+added_by = "PopGo5Public"
+added_on = "2026-12-12"
+reason = "spf13/viper: MIT config library, MIT (LICENSE), pinned release v1.21.0"
+notice_present_upstream = false
+
+[[project]]
+name = "go-zap"
+language = "go"
+url = "https://github.com/uber-go/zap"
+rev = "5b81b37b81b8e2ed447a6f57991e372ee4fa5c8f"
+spdx = "MIT"
+storage = "copied"
+paths = ["**"]
+tree_hash = "sha256:39bf4709bab291deb778056d09fa39d455dceb0642b270ce1bc141f8c74deb03"
+added_by = "PopGo5Public"
+added_on = "2026-12-12"
+reason = "uber-go/zap: structured logger, MIT (LICENSE), pinned release v1.28.0"
+notice_present_upstream = false
+
+[[project]]
+name = "go-bubbletea"
+language = "go"
+url = "https://github.com/charmbracelet/bubbletea"
+rev = "919993bda91e21f29e28b646d98bfac722ff72c4"
+spdx = "MIT"
+storage = "copied"
+paths = ["**"]
+tree_hash = "sha256:c4af3bd0bbce577f7be525d6773aeae1ffe76222cf37eaaf1293c52f271d6bf9"
+added_by = "PopGo5Public"
+added_on = "2026-12-12"
+reason = "charmbracelet/bubbletea: TUI framework, MIT (LICENSE), pinned release v2.3.0"
+notice_present_upstream = false
+
+[[project]]
+name = "go-fzf"
+language = "go"
+url = "https://github.com/junegunn/fzf"
+rev = "c7bf2b8eea25952dd257a466c0afa72faae206fb"
+spdx = "MIT"
+storage = "copied"
+paths = ["**"]
+exclude = ["src/actiontype_string.go", "src/tui/eventtype_string.go"]
+tree_hash = "sha256:40a9d1ed0365d21b1df366ebb3f2e38bd66d55bfd904b02800d5da367525ea14"
+added_by = "PopGo5Public"
+added_on = "2026-12-12"
+reason = "junegunn/fzf: interactive fuzzy finder, MIT (LICENSE), pinned release v0.75.0"
+notice_present_upstream = false
+
+[[project]]
+name = "go-frp"
+language = "go"
+url = "https://github.com/fatedier/frp"
+rev = "e5b06c767f624883bfde83313ff244100d73630b"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["**"]
+tree_hash = "sha256:1aa9c3de8db83baacbb80c4cacc3ed88d2920d17feb3711cb5792e84be1bfc4a"
+added_by = "PopGo5Public"
+added_on = "2026-12-12"
+reason = "fatedier/frp: reverse proxy tunnel, Apache-2.0 (LICENSE), pinned release v0.72.1"
+notice_present_upstream = false
+
+[[project]]
+name = "go-gogs"
+language = "go"
+url = "https://github.com/gogs/gogs"
+rev = "ee8f68306c6b8631fb9c3bb9753331affb8b8af4"
+spdx = "MIT"
+storage = "copied"
+paths = ["**"]
+exclude = ["internal/lazyregexp/**", "internal/database/mocks_gen.go", "internal/database/mocks_test.go", "internal/route/lfs/mocks_test.go", "internal/cmd/cert.go"]
+tree_hash = "sha256:581e95fc2a3894783ab0b5037f2983259dfadb89d0141ab82951ed8e88c9fd8f"
+added_by = "PopGo5Public"
+added_on = "2026-12-12"
+reason = "gogs/gogs: self-hosted Git service, MIT (LICENSE), pinned release v0.14.4; excludes nested-NOTICE lazyregexp dir, generated mocks, and a BSD-headed cert.go"
+notice_present_upstream = false
+
+[[project]]
+name = "go-v2ray-core"
+language = "go"
+url = "https://github.com/v2fly/v2ray-core"
+rev = "b53bebbb859f2970e99432d53047a1bb8620e987"
+spdx = "MIT"
+storage = "copied"
+paths = ["**"]
+exclude = ["config.pb.go", "app/tun/config.pb.go", "testing/mocks/dns.go", "testing/mocks/io.go", "testing/mocks/log.go", "testing/mocks/mux.go", "testing/mocks/outbound.go", "testing/mocks/proxy.go", "transport/internet/dtls/config.pb.go", "transport/internet/grpc/config.pb.go", "transport/internet/rrpit/rrpitTransport/config.pb.go", "main/commands/base/command.go", "main/commands/base/help.go"]
+tree_hash = "sha256:96416ccc02c54b3251ed4f014d502af3b04ebf48f20060a4bd06f04a6fac6ba4"
+added_by = "PopGo5Public"
+added_on = "2026-12-12"
+reason = "v2fly/v2ray-core: network proxy platform, MIT (LICENSE), pinned release v5.53.0; excludes 11 generated files (pb.go, testing/mocks) and 2 BSD-headed files named by gate"
+notice_present_upstream = false
+
+[[project]]
+name = "go-echo"
+language = "go"
+url = "https://github.com/labstack/echo"
+rev = "fc23d5b14141bdf68406a824651139ef8875cecb"
+spdx = "MIT"
+storage = "copied"
+paths = ["**"]
+tree_hash = "sha256:a3316715a430dfa4a564457049bf4433dee5357217f5143c68527297058da03b"
+added_by = "PopGo6Public"
+added_on = "2026-12-12"
+reason = "echo: MIT (LICENSE), latest release v5.5.0"
+notice_present_upstream = false
+
+[[project]]
+name = "go-chi"
+language = "go"
+url = "https://github.com/go-chi/chi"
+rev = "3a33ba578e0dd93444e0ff386cc26e665d92e31e"
+spdx = "MIT"
+storage = "copied"
+paths = ["**"]
+tree_hash = "sha256:41ed21f31e27331b6036b849c3472e0095bf2afaadfef0a4ebbd0c7ec7fc6a0e"
+added_by = "PopGo6Public"
+added_on = "2026-12-12"
+reason = "chi: MIT (LICENSE), latest release v5.5.0"
+notice_present_upstream = false
+
+[[project]]
+name = "go-gorm"
+language = "go"
+url = "https://github.com/go-gorm/gorm"
+rev = "1d6ce99528060be18a42be09aca8d39efcb47f28"
+spdx = "MIT"
+storage = "copied"
+paths = ["**"]
+tree_hash = "sha256:cbf9387dd921d069b6b35ef293e5207667ca792c39b90b6480495adc5295296c"
+added_by = "PopGo6Public"
+added_on = "2026-12-12"
+reason = "gorm: MIT (LICENSE), latest release v1.31.2"
+notice_present_upstream = false
+
+[[project]]
+name = "go-nsq"
+language = "go"
+url = "https://github.com/nsqio/nsq"
+rev = "f580340fd5be61a94d0fef388458f027925c7fc0"
+spdx = "MIT"
+storage = "copied"
+paths = ["**"]
+exclude = ["internal/http_api/compress.go"]
+tree_hash = "sha256:1f0807c24151eec3e6ab236c8406223f51df80053d1b197d7710e9c473913701"
+added_by = "PopGo6Public"
+added_on = "2026-12-12"
+reason = "nsq: MIT (LICENSE), latest release v1.3.0"
+notice_present_upstream = false
+
+[[project]]
+name = "go-cli"
+language = "go"
+url = "https://github.com/urfave/cli"
+rev = "d3a6baff9bd07d95b04b59066ea1be29d3342748"
+spdx = "MIT"
+storage = "copied"
+paths = ["**"]
+tree_hash = "sha256:c51dc19e5ba7a0b84897d950e54d013224735e3f672ea9c0a0d71e6730851015"
+added_by = "PopGo6Public"
+added_on = "2026-12-12"
+reason = "cli: MIT (LICENSE), latest release v3.15.0"
+notice_present_upstream = false
+
+[[project]]
+name = "go-logrus"
+language = "go"
+url = "https://github.com/sirupsen/logrus"
+rev = "6d6a132bc03324d4ceb78e1b927f995d014cda20"
+spdx = "MIT"
+storage = "copied"
+paths = ["**"]
+tree_hash = "sha256:ebe50ebea9f61e933577b21413a4faa5c70328f33659b8b4a913b60e1407151b"
+added_by = "PopGo6Public"
+added_on = "2026-12-12"
+reason = "logrus: MIT (LICENSE), latest release v1.10.2"
+notice_present_upstream = false
+
+[[project]]
+name = "go-kit"
+language = "go"
+url = "https://github.com/go-kit/kit"
+rev = "dfe43fa6a8d72c23e2205d0b80e762346e203f78"
+spdx = "MIT"
+storage = "copied"
+paths = ["**"]
+exclude = ["transport/grpc/_grpc_test/pb/test.pb.go", "transport/grpc/_grpc_test/pb/test_grpc.pb.go", "transport/http/proto/proto_pb_test.go"]
+tree_hash = "sha256:9f7460e342f4b06c43a3b40439e73f9bf27b7e494f0f1b3e61b836aba339fc87"
+added_by = "PopGo6Public"
+added_on = "2026-12-12"
+reason = "kit: MIT (LICENSE), latest release v0.13.0"
+notice_present_upstream = false
