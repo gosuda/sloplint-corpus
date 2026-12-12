@@ -70,12 +70,18 @@ EXTENSIONS = {
 }
 STARLARK_SPECIAL = frozenset({"BUILD", "WORKSPACE"})
 
-LICENSE_NAMES = ("LICENSE", "LICENSE.txt", "LICENSE.md", "LICENCE", "LICENCE.txt",
-                 "COPYING", "COPYING.txt")
+LICENSE_FILE_RE = re.compile(r"(?:licen[cs]e|copying|unlicense)(?:[-._][A-Za-z0-9._+-]*)?",
+                             re.IGNORECASE)
 NOTICE_NAMES = ("NOTICE", "NOTICE.txt", "NOTICE.md")
 LICENSE_LIKE_RE = re.compile(r"(?:licen[cs]e|copying|copyright|notice|unlicense)"
                              r"(?:[-._][A-Za-z0-9._+-]*)?", re.IGNORECASE)
 SOURCE_SUFFIXES = frozenset(ext for exts in EXTENSIONS.values() for ext in exts)
+
+
+def license_file_name(name):
+    return (LICENSE_FILE_RE.fullmatch(name) is not None
+            and os.path.splitext(name)[1] not in SOURCE_SUFFIXES)
+
 
 COPYLEFT_IDS = frozenset({
     "GPL-2.0-only", "GPL-2.0-or-later", "GPL-3.0-only", "GPL-3.0-or-later",
@@ -772,7 +778,7 @@ def check_license_files(projdir, declared_ids, public, errors, tag):
     for rel, full in list_project_files(projdir):
         depth = rel.count("/")
         base = os.path.basename(rel)
-        if depth == 0 and base in LICENSE_NAMES:
+        if depth == 0 and license_file_name(base):
             if os.path.islink(full) or not os.path.isfile(full):
                 continue
             candidates.append(full)
@@ -870,8 +876,8 @@ def check_project_files(projdir, language, errors, tag):
             errors.append("%s: %s is %d bytes, above the %d per-file cap" %
                           (tag, rel, size, MAX_FILE_BYTES))
         base = os.path.basename(rel)
-        top_level_doc = rel.count("/") == 0 and base in (
-            "UPSTREAM.md",) + LICENSE_NAMES + NOTICE_NAMES
+        top_level_doc = rel.count("/") == 0 and (
+            base == "UPSTREAM.md" or license_file_name(base) or base in NOTICE_NAMES)
         if not extension_ok(language, rel) and not top_level_doc:
             errors.append("%s: %s extension is not allowlisted for %s" % (tag, rel, language))
             continue
@@ -895,14 +901,14 @@ def check_nested_licenses(projdir, errors, tag):
     top = {}
     for rel, full in list_project_files(projdir):
         base = os.path.basename(rel)
-        if rel.count("/") == 0 and base in LICENSE_NAMES + NOTICE_NAMES:
+        if rel.count("/") == 0 and (license_file_name(base) or base in NOTICE_NAMES):
             if os.path.islink(full) or not os.path.isfile(full):
                 continue
             with open(full, "rb") as fh:
                 top[base] = fh.read()
     for rel, full in list_project_files(projdir):
         base = os.path.basename(rel)
-        if rel.count("/") > 0 and base in LICENSE_NAMES + NOTICE_NAMES:
+        if rel.count("/") > 0 and (license_file_name(base) or base in NOTICE_NAMES):
             if os.path.islink(full) or not os.path.isfile(full):
                 continue
             with open(full, "rb") as fh:
@@ -1331,7 +1337,9 @@ def cmd_add(args):
         fail("rev %s not found upstream" % args.rev)
         return 1
     if storage == "copied":
-        for base in LICENSE_NAMES + NOTICE_NAMES:
+        for base in sorted(os.listdir(cache)):
+            if not license_file_name(base) and base not in NOTICE_NAMES:
+                continue
             candidate = os.path.join(cache, base)
             if os.path.islink(candidate):
                 shutil.rmtree(cache, ignore_errors=True)
@@ -1378,7 +1386,7 @@ def cmd_add(args):
         if os.path.islink(full):
             continue
         base = os.path.basename(rel)
-        if base in LICENSE_NAMES + NOTICE_NAMES and rel.count("/") > 0:
+        if (license_file_name(base) or base in NOTICE_NAMES) and rel.count("/") > 0:
             continue
         if base == ".gitmodules" or rel.endswith("/.gitmodules"):
             continue
@@ -1395,7 +1403,9 @@ def cmd_add(args):
              args.lang)
         return 1
     license_srcs = []
-    for base in LICENSE_NAMES:
+    for base in sorted(os.listdir(cache)):
+        if not license_file_name(base):
+            continue
         candidate = os.path.join(cache, base)
         if os.path.isfile(candidate):
             license_srcs.append(candidate)

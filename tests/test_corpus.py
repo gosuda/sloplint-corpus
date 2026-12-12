@@ -1570,6 +1570,43 @@ class TestAddLocal(unittest.TestCase):
             os.path.join(root, "projects", "rust", "nest-ok", "src", "lib.rs")))
         self.assertEqual(run_tool(root, "verify", "--offline").returncode, 0)
 
+    @unittest.skipUnless(HAS_GIT and HAS_ASKALONO, "needs git and askalono")
+    def test_add_accepts_lowercase_and_suffixed_license_names(self):
+        for index, license_name in enumerate(("copying.txt", "license.md", "LICENSE-MIT")):
+            with self.subTest(license_name=license_name):
+                upstream, rev = self._nest_upstream({
+                    license_name: MIT_TEXT,
+                    "src/lib.rs": "pub fn f() {}\n",
+                })
+                self.addCleanup(shutil.rmtree, upstream, True)
+                root = make_repo()
+                self.addCleanup(shutil.rmtree, root, True)
+                name = "named-license-%d" % index
+                proc = run_tool(root, "add", "--url", upstream, "--rev", rev,
+                                "--lang", "rust", "--spdx", "MIT", "--name", name,
+                                "--paths", "src/**", "--reason", "license file name")
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                copied = os.path.join(root, "projects", "rust", name, license_name)
+                with open(copied, encoding="utf-8") as fh:
+                    self.assertEqual(fh.read(), MIT_TEXT)
+                self.assertEqual(run_tool(root, "verify", "--offline").returncode, 0)
+
+    @unittest.skipUnless(HAS_GIT and HAS_ASKALONO, "needs git and askalono")
+    def test_add_rejects_unidentified_root_license_file(self):
+        upstream, rev = self._nest_upstream({
+            "LICENSE": MIT_TEXT,
+            "LICENSE-vendor.txt": "Use of this code requires a signed agreement.\n",
+            "src/lib.rs": "pub fn f() {}\n",
+        })
+        self.addCleanup(shutil.rmtree, upstream, True)
+        root = make_repo()
+        self.addCleanup(shutil.rmtree, root, True)
+        proc = run_tool(root, "add", "--url", upstream, "--rev", rev,
+                        "--lang", "rust", "--spdx", "MIT", "--name", "second-terms",
+                        "--paths", "src/**", "--reason", "second license file")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("license file LICENSE-vendor.txt unidentified", proc.stdout)
+
     @unittest.skipUnless(HAS_GIT, "needs git")
     def test_add_rejects_nested_notice(self):
         upstream, rev = self._nest_upstream({
