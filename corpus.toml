@@ -2406,3 +2406,617 @@ added_by = "PopTlaQuint"
 added_on = "2026-12-12"
 reason = "Informal Crosslink Quint spec: partner counterpart to zmanian set"
 notice_present_upstream = false
+
+[[project]]
+name = "dafny-standard-libraries"
+language = "dafny"
+url = "https://github.com/dafny-lang/dafny"
+rev = "fcb2042d6d043a2634f0854338c08feeaaaf4ae2"
+spdx = "MIT"
+storage = "copied"
+paths = ["Source/DafnyStandardLibraries/**"]
+exclude = ["Source/DafnyStandardLibraries/src/Std/Collections/Imap.dfy", "Source/DafnyStandardLibraries/src/Std/Collections/Iset.dfy", "Source/DafnyStandardLibraries/src/Std/Collections/Map.dfy", "Source/DafnyStandardLibraries/src/Std/Collections/Multiset.dfy", "Source/DafnyStandardLibraries/src/Std/Collections/Seq.dfy", "Source/DafnyStandardLibraries/src/Std/Collections/Set.dfy"]
+tree_hash = "sha256:de2156806a3531136681df71bc990bf5132637cdd408e2ef2f50e328537dab51"
+added_by = "PopDafnyPublic"
+added_on = "2026-12-12"
+reason = "Canonical Dafny standard library sources and examples."
+notice_present_upstream = false
+
+[[project]]
+name = "ironclad"
+language = "dafny"
+url = "https://github.com/microsoft/Ironclad"
+rev = "2fe4dcdc323b92e93f759cc3e373521366b7f691"
+spdx = "MIT"
+storage = "copied"
+paths = ["ironfleet/**", "ironclad-apps/**"]
+tree_hash = "sha256:82b9143445d019b4b7b00e386f65e08469cd5479158342d2bfa02164adb398fc"
+added_by = "PopDafnyPublic"
+added_on = "2026-12-12"
+reason = "IronFleet and Ironclad verified systems; large-scale Dafny in operating-systems style code."
+notice_present_upstream = false
+
+[[project]]
+name = "aws-dynamodb-encryption-dafny"
+language = "dafny"
+url = "https://github.com/aws/aws-database-encryption-sdk-dynamodb"
+rev = "d1ee7e2b57bb131f35ddc21d85144f25bc7e1d2e"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["DynamoDbEncryption/dafny/**", "TestVectors/dafny/**"]
+exclude = ["DynamoDbEncryption/dafny/DynamoDbEncryption/Model/**", "DynamoDbEncryption/dafny/DynamoDbEncryptionTransforms/Model/**", "DynamoDbEncryption/dafny/DynamoDbItemEncryptor/Model/**", "DynamoDbEncryption/dafny/StructuredEncryption/Model/**", "TestVectors/dafny/DDBEncryption/Model/**", "TestVectors/dafny/WrappedDynamoDbItemEncryptor/Model/**"]
+tree_hash = "sha256:2a43e0f6a3c3f8d5326085b59edcbbfbca291837aa7e63c271dd11f0062899b4"
+added_by = "PopDafnyPublic"
+added_on = "2026-12-12"
+reason = "AWS Database Encryption SDK for DynamoDB Dafny implementation and test vectors."
+notice_present_upstream = true
+
+[[project]]
+name = "eth2-dafny"
+language = "dafny"
+url = "https://github.com/Consensys-inc-archive/eth2.0-dafny"
+rev = "c833fbcbab1b43b937c672c4ce3202a271db8f15"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["src/**", "test/**"]
+tree_hash = "sha256:de785ce52482c7de4423e597ab19d6463503116445601cfb5aca993e0ee6bd4c"
+added_by = "PopDafnyPublic"
+added_on = "2026-12-12"
+reason = "Eth2 deposit contract and beacon-chain Dafny specs and verification (archived ConsenSys research)."
+notice_present_upstream = false
+
+[[project]]
+name = "distributed-validator-dafny"
+language = "dafny"
+url = "https://github.com/Consensys/distributed-validator-formal-specs-and-verification"
+rev = "fed55f5ea4d0ebf1b7d21b2c6fc1ecb79b5c3dd3"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["src/proofs/**", "src/specs/**", "src/common/**", "src/dvc_implementation/**"]
+exclude = ["src/old/**"]
+tree_hash = "sha256:bef2061efd11f3c7ebb4df7db1e44807ebf0ed0ad21ccc5a29acbc09b0fd4934"
+added_by = "PopDafnyPublic"
+added_on = "2026-12-12"
+reason = "Distributed validator client formal specs and proofs; large proof files stress deep proof scripts."
+notice_present_upstream = false
+
+[[project]]
+name = "qbft-dafny"
+language = "dafny"
+url = "https://github.com/Consensys-inc-archive/qbft-formal-spec-and-verification"
+rev = "1630128e7f5468c08983d08064230422d9337805"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["dafny/**"]
+tree_hash = "sha256:e3d755b497f22f5042f85a9887b3a8c9aea8144c91e365c895e459d664818380"
+added_by = "PopDafnyPublic"
+added_on = "2026-12-12"
+reason = "QBFT consensus formal specification and verification."
+notice_present_upstream = false
+
+[[project]]
+name = "evm-dis-dafny"
+language = "dafny"
+url = "https://github.com/franck44/evm-dis"
+rev = "64d70865b9f21e7cb6e7e2b421ddf2a3da1d7544"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["src/**", "test/**"]
+exclude = ["build/**"]
+tree_hash = "sha256:3279dc065b8e49dc0e56f621d4d62a9a6034b2d764212d26380320fa74eb34ce"
+added_by = "PopDafnyPublic"
+added_on = "2026-12-12"
+reason = "EVM bytecode disassembler and CFG verifier Dafny sources."
+notice_present_upstream = false
+
+[[project]]
+name = "komodo-verified"
+language = "dafny"
+url = "https://github.com/microsoft/Komodo"
+rev = "de1865c8bd0d85cdfd9a980ad7131448acfaf136"
+spdx = "MIT"
+storage = "copied"
+paths = ["verified/**"]
+tree_hash = "sha256:ec8164c105223abbb5f778e845aa0cd2e973f01ec0dc0be7d68819943245f0c0"
+added_by = "PopDafnyPublic"
+added_on = "2026-12-12"
+reason = "Project Komodo verified ARM TrustZone enclave monitor (archived 2022)."
+notice_present_upstream = false
+
+[[project]]
+name = "typecart-dafny"
+language = "dafny"
+url = "https://github.com/awslabs/typecart"
+rev = "37d7df311e21cac753960089d9833f0ceaf51516"
+spdx = "MIT"
+storage = "copied"
+paths = ["TypeInjections/TypeInjections.Test/**", "examples/**"]
+tree_hash = "sha256:abb01247012889b6363a9d556035d3518f38e652ef25e91f0bb028ee0a226b4c"
+added_by = "PopDafnyPublic"
+added_on = "2026-12-12"
+reason = "AWS Labs typeCart Dafny type-injection tests; protocol and injection style code."
+notice_present_upstream = false
+
+[[project]]
+name = "vale-dafny"
+language = "dafny"
+url = "https://github.com/project-everest/vale"
+rev = "8d8d6baef20b4b8a38682810a686a89a663d3f1a"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["dafny/**", "tools/**"]
+tree_hash = "sha256:03072ed1cec46bef19d1b2fedf1250ea444836f4116c2b8fb720aea73939ed1a"
+added_by = "PopDafnyPublic"
+added_on = "2026-12-12"
+reason = "Vale verified assembly framework Dafny interfaces and table definitions."
+notice_present_upstream = false
+
+[[project]]
+name = "dafny-compiler-bootstrap"
+language = "dafny"
+url = "https://github.com/dafny-lang/compiler-bootstrap"
+rev = "4f616822209828e48cf63d3da66ee1c010f689d4"
+spdx = "MIT"
+storage = "copied"
+paths = ["src/**", "test/**"]
+tree_hash = "sha256:ec91d604e52edb59588112df12b0f73de725103e87b1110643b39e82a37a72cc"
+added_by = "PopDafnyPublic"
+added_on = "2026-12-12"
+reason = "Self-hosted Dafny compiler bootstrap written in Dafny; compiler-as-client code."
+notice_present_upstream = false
+
+[[project]]
+name = "dafny-vmc"
+language = "dafny"
+url = "https://github.com/dafny-lang/Dafny-VMC"
+rev = "8b8a1580372fe275a9a8843c94f75c9f86de3fe9"
+spdx = "MIT"
+storage = "copied"
+paths = ["src/**", "tests/**", "docs/dafny/**"]
+exclude = ["SampCert/**", "docs/py/Benchmarks/differential-privacy-library/**", "docs/py/Benchmarks/discrete-gaussian-differential-privacy/**"]
+tree_hash = "sha256:cc6a6f12a0556f26ec3840ad1323a72b2175052837f8060491e68efe76f5646f"
+added_by = "PopDafnyPublic"
+added_on = "2026-12-12"
+reason = "Verified Monte Carlo (Dafny-VMC) probabilistic-programming library in Dafny."
+notice_present_upstream = false
+
+[[project]]
+name = "dafny-teaching-material"
+language = "dafny"
+url = "https://github.com/dafny-lang/teaching-material"
+rev = "066004f07fcd2e7bc13e75b0ecf448cca3c8c674"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["Exercises/**", "Lectures/**"]
+tree_hash = "sha256:8f08d2cd6a91b7708622465f871480e981adb0cef953e3bf2cca42c23530c559"
+added_by = "PopDafnyPublic"
+added_on = "2026-12-12"
+reason = "Official Dafny teaching material exercises and lecture Dafny code."
+notice_present_upstream = false
+
+[[project]]
+name = "dafny-mpi"
+language = "dafny"
+url = "https://github.com/Dargones/DafnyMPI"
+rev = "36f4e61869d3ca129a02adbf42453c26ced1a720"
+spdx = "MIT"
+storage = "copied"
+paths = ["src/**"]
+tree_hash = "sha256:63946e9c4ced1dad0b717cd10301d095b42cbbf917e74874610022197fb81ce3"
+added_by = "PopDafnyPublic"
+added_on = "2026-12-12"
+reason = "DafnyMPI verified message-passing Dafny sources."
+notice_present_upstream = false
+
+[[project]]
+name = "dafleet-dafny"
+language = "dafny"
+url = "https://github.com/Nangos/dafleet"
+rev = "0cef444d3ae9164785f0f8d028f45c311bc2b63a"
+spdx = "MIT"
+storage = "copied"
+paths = ["0001-0050/**"]
+tree_hash = "sha256:6f8974a247ecf8d71c65225c54d867c6416eea9ac8493cf70b7ffd1ac9e0165e"
+added_by = "PopDafnyPublic"
+added_on = "2026-12-12"
+reason = "DaFleet Dafny formalization snippets (numbered fleet problems)."
+notice_present_upstream = false
+
+[[project]]
+name = "dafny-minif2f"
+language = "dafny"
+url = "https://github.com/dafny-lang/miniF2F"
+rev = "c10c49a5e360669422c57e129ab8e6a535b227a5"
+spdx = "MIT"
+storage = "copied"
+paths = ["dataset/**"]
+tree_hash = "sha256:2663df2a99d0375ef914fe430ca022c07a0a6306cecfa84925566a4e2d0e4492"
+added_by = "PopDafnyPublic"
+added_on = "2026-12-12"
+reason = "miniF2F theorem statements translated into Dafny; formalization-style proof scripts."
+notice_present_upstream = false
+
+[[project]]
+name = "smithy-dafny-models"
+language = "dafny"
+url = "https://github.com/smithy-lang/smithy-dafny"
+rev = "47873739aab34d1bf3006f442e73ad4e665945ce"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["TestModels/**"]
+exclude = ["TestModels/dafny-dependencies/libraries/src/Wrappers.dfy"]
+tree_hash = "sha256:c3f38d0e3c4837832c21fd54d10a117a88327f73502b26e89b16a6a1d6ba00c3"
+added_by = "PopDafnyPublic"
+added_on = "2026-12-12"
+reason = "Smithy-Dafny code-generator test models; generated-style Dafny exercising every Smithy shape."
+notice_present_upstream = true
+
+[[project]]
+name = "yul-dafny"
+language = "dafny"
+url = "https://github.com/franck44/yul-dafny"
+rev = "e41338d8fc80f4ddb16ab8d802d5de2151fd63dc"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["src/**"]
+tree_hash = "sha256:71c02bfac36bd83b5361b28c7960b40bd52a3a2c663d5bf006c7928048a82af2"
+added_by = "PopDafnyPublic"
+added_on = "2026-12-12"
+reason = "Yul-to-Dafny verification sources (EVM intermediate language)."
+notice_present_upstream = false
+
+[[project]]
+name = "deposit-sc-dafny"
+language = "dafny"
+url = "https://github.com/Consensys-inc-archive/deposit-sc-dafny"
+rev = "cf321d10953c675459fa97b21a2b390288a00219"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["src/**"]
+tree_hash = "sha256:0608b4d56ed3ca7f87f849fa56dd67b32c12a3aa54a5aad3fd74f71875f4ea73"
+added_by = "PopDafnyPublic"
+added_on = "2026-12-12"
+reason = "Eth2 deposit smart-contract verification in Dafny (archived)."
+notice_present_upstream = false
+
+[[project]]
+name = "wrapped-ether-dafny"
+language = "dafny"
+url = "https://github.com/Consensys/WrappedEther.dfy"
+rev = "2d054d5f98ad91ed3f879d084a58cf580608623f"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["src/**"]
+tree_hash = "sha256:7163a8f5f61b8dc7304a528939570b423530e72ebcc51f8da2d05ac9b39b36d7"
+added_by = "PopDafnyPublic"
+added_on = "2026-12-12"
+reason = "Wrapped Ether token contract verified in Dafny."
+notice_present_upstream = false
+
+[[project]]
+name = "dafny-sc-fmics"
+language = "dafny"
+url = "https://github.com/Consensys/dafny-sc-fmics"
+rev = "7f172ba0c89f5ba0d2812c4c6cfbc57e46b4fdaf"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["token/**", "simpleAuction/**", "utils/**"]
+tree_hash = "sha256:eed788082d2065a0b0a28708fa84ff9b5b90d1b3a66060fc340ed1afccb4c51d"
+added_by = "PopDafnyPublic"
+added_on = "2026-12-12"
+reason = "FMICS smart-contract Dafny case studies (token and auction)."
+notice_present_upstream = false
+
+[[project]]
+name = "consensys-dafnycrypto"
+language = "dafny"
+url = "https://github.com/Consensys/DafnyCrypto"
+rev = "b7e811d3760f70c540184c1b8d9534100ff9848f"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["src/**"]
+tree_hash = "sha256:e4714af5040556b3051b180281d7a6d994e393d490d3f08900f3710cc0d78388"
+added_by = "PopDafnyPublic"
+added_on = "2026-12-12"
+reason = "Crypto primitives verified in Dafny (archived ConsenSys experiment)."
+notice_present_upstream = false
+
+[[project]]
+name = "causalmesh-dafny"
+language = "dafny"
+url = "https://github.com/eniac/causalmesh"
+rev = "65a192dcd34d82191e34109a8e468a4343a91fee"
+spdx = "MIT"
+storage = "copied"
+paths = ["dafny/**"]
+tree_hash = "sha256:00edcfca0367837a8c315ccd8c272fbcda14a0638590d23cf2f30d44c8e7a7b8"
+added_by = "PopDafnyPublic"
+added_on = "2026-12-12"
+reason = "CausalMesh verified causal-consistency networking Dafny core."
+notice_present_upstream = false
+
+[[project]]
+name = "tinfoil-sdk-dafny"
+language = "dafny"
+url = "https://github.com/lsd-cat/tinfoil-sdk-core"
+rev = "18f7f9cd9fbcf6b32197895086291c5cbb029859"
+spdx = "MIT"
+storage = "copied"
+paths = ["verifier/**", "sigstore/**", "ehbp/**", "shared/**"]
+exclude = ["shared/std/**"]
+tree_hash = "sha256:d9b90340482666a967317f81af6bd1e7c32021bf1c1966f1eab834133122652b"
+added_by = "PopDafnyPublic"
+added_on = "2026-12-12"
+reason = "Tinfoil SDK Dafny verifiers for attestation and signature transparency."
+notice_present_upstream = false
+
+[[project]]
+name = "kjx-d2"
+language = "dafny"
+url = "https://github.com/kjx/d2"
+rev = "30bead6f6e2ca786e868a4edaa843bd98fa7c591"
+spdx = "MIT"
+storage = "copied"
+paths = ["**"]
+tree_hash = "sha256:498560df36ddefdbaf170f8bc187168291f8bc1037649fc11ed92f4e3e0a5276"
+added_by = "PopDafnyPublic"
+added_on = "2026-12-12"
+reason = "Single-author Dafny research code (root-level programs)."
+notice_present_upstream = false
+
+[[project]]
+name = "e5x-dafny"
+language = "dafny"
+url = "https://github.com/HiltonRoscoe/e5x"
+rev = "468a0110cb35d1f3a1e4a99b1d1cba0938ac5431"
+spdx = "MIT"
+storage = "copied"
+paths = ["dafny/**"]
+tree_hash = "sha256:b48ae8112513430afdac245ca53bad9bbde18c611ea8fba1545ab4939f959a33"
+added_by = "PopDafnyPublic"
+added_on = "2026-12-12"
+reason = "E5X Dafny verification project code."
+notice_present_upstream = false
+
+[[project]]
+name = "compiler-tutorial-dafny"
+language = "dafny"
+url = "https://github.com/RustanLeino/compiler-tutorial"
+rev = "49e7f814b83018db7a5ec279da3143f33cef3c18"
+spdx = "MIT"
+storage = "copied"
+paths = ["src/**"]
+tree_hash = "sha256:3995379ba4ba9ca0e1fe10a56ff9b65513c9fe107368d2a455e426ca8ad91a01"
+added_by = "PopDafnyPublic"
+added_on = "2026-12-12"
+reason = "Rustan Leino compiler-tutorial Dafny sources from the Program Proofs ecosystem."
+notice_present_upstream = false
+
+[[project]]
+name = "monadius-dafny-examples"
+language = "dafny"
+url = "https://github.com/monadius/dafny_examples"
+rev = "8e89f77a68d0d38923bb1955af4b9931046a0255"
+spdx = "MIT"
+storage = "copied"
+paths = ["**"]
+tree_hash = "sha256:ea3a6bf8e8194900e50054074def30631a51de87843af204dc7c733405b34e5d"
+added_by = "PopDafnyPublic"
+added_on = "2026-12-12"
+reason = "Small Dafny example and LeetCode-style verified programs."
+notice_present_upstream = false
+
+[[project]]
+name = "programming-fundamentals-dafny"
+language = "dafny"
+url = "https://github.com/pl3onasm/Programming-fundamentals"
+rev = "6b2a81bce8ddf0fb893df790e55838d379904ff1"
+spdx = "MIT"
+storage = "copied"
+paths = ["**"]
+tree_hash = "sha256:6e298c54f2e8060fd4b1a225e52ef2073a1084bbc0cd17dd36f518ac8eb485d7"
+added_by = "PopDafnyPublic"
+added_on = "2026-12-12"
+reason = "Programming-fundamentals course Dafny proofs (Program-proofs chapters)."
+notice_present_upstream = false
+
+[[project]]
+name = "forge-lab-core"
+language = "dafny"
+url = "https://github.com/mack-s-org/forge-lab"
+rev = "b0fe292d4328ab445c6fcbd0f7c3abc4f0654328"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["impl/**", "verifier/**", "clearing/**", "tests/**"]
+exclude = ["proposals/**", "results/**"]
+tree_hash = "sha256:1e07655d2b009fafcff5c43f7c91a93e4c2d54270bb61b5fc06167dcc15ae3f7"
+added_by = "PopDafnyPublic"
+added_on = "2026-12-12"
+reason = "Forge-lab core Dafny implementation, verifier and clearing code."
+notice_present_upstream = true
+
+[[project]]
+name = "automan-dafny-assets"
+language = "dafny"
+url = "https://github.com/stonysystems/automan"
+rev = "1809257e569397727beab76d1dc20164fd2cec21"
+spdx = "MIT"
+storage = "copied"
+paths = ["asset/**"]
+exclude = ["artifact/**"]
+tree_hash = "sha256:fee81a87dd16b22e15dd793dd50d6274cd475501e448bf35db3530a26a5cfbe9"
+added_by = "PopDafnyPublic"
+added_on = "2026-12-12"
+reason = "Automan hand-written Dafny runtime assets (impl and spec) used by the TLA+ translator."
+notice_present_upstream = false
+
+[[project]]
+name = "verifiable-geocomputation-formal"
+language = "dafny"
+url = "https://github.com/fariell/verifiable-geocomputation"
+rev = "037cc460a0afb179fd49de427ad497599a5057ca"
+spdx = "MIT"
+storage = "copied"
+paths = ["formal/**"]
+exclude = ["experiments/**"]
+tree_hash = "sha256:ff01e576953d1a3e946f7632dbd5608e799bd93a246d3d80f9348f0aeb4bc4b4"
+added_by = "PopDafnyPublic"
+added_on = "2026-12-12"
+reason = "Hand-written formal Dafny core of the verifiable-geocomputation project."
+notice_present_upstream = false
+
+[[project]]
+name = "salma-tfg-dafny"
+language = "dafny"
+url = "https://github.com/SalmaElKasouari/TFG"
+rev = "cba92f29658864547d786b5391088bef65efc2e0"
+spdx = "MIT"
+storage = "copied"
+paths = ["src/**"]
+tree_hash = "sha256:f43d9b6185c188bc7fcf1516d75f9046d12ee9e1b3651a6198c2e2aaff7a04af"
+added_by = "PopDafnyPublic"
+added_on = "2026-12-12"
+reason = "TFG thesis Dafny formalization code."
+notice_present_upstream = false
+
+[[project]]
+name = "salma-tfm-dafny"
+language = "dafny"
+url = "https://github.com/SalmaElKasouari/TFM"
+rev = "6f982ec364fa410db4192b156eaf3359a5b6c249"
+spdx = "MIT"
+storage = "copied"
+paths = ["src/**"]
+tree_hash = "sha256:80676739d1eefd06edfa400b43e5162f631331e5b0744282730b80f15e5f3e6f"
+added_by = "PopDafnyPublic"
+added_on = "2026-12-12"
+reason = "TFM thesis Dafny formalization code."
+notice_present_upstream = false
+
+[[project]]
+name = "dafny-sketcher"
+language = "dafny"
+url = "https://github.com/namin/dafny-sketcher"
+rev = "0b9a4635f63a87f07d0f6e056422f5f51fae018d"
+spdx = "MIT"
+storage = "copied"
+paths = ["vfp/**", "cli/**"]
+exclude = ["vfp/montecarlo/**", "vfp/montecarlo/**"]
+tree_hash = "sha256:c12f8b376457dc9e82d51fae45e2e464dfd58a86425f9d814c99e3c9d8d861f8"
+added_by = "PopDafnyPublic"
+added_on = "2026-12-12"
+reason = "Dafny sketcher verified-program sketches (vfp tree)."
+notice_present_upstream = false
+
+[[project]]
+name = "sillemma-dafny"
+language = "dafny"
+url = "https://github.com/benreynwar/SiLemma"
+rev = "4da22d6abe75ccbc744134270e39a359a8ec6b4e"
+spdx = "MIT"
+storage = "copied"
+paths = ["**"]
+tree_hash = "sha256:9d63c5e34eef5b62358cf5d02e43f10063f52214a115604661da6afc629964c5"
+added_by = "PopDafnyPublic"
+added_on = "2026-12-12"
+reason = "SiLemma signal-processing circuit Dafny library (modifiers, maps, conserved subcircuits)."
+notice_present_upstream = false
+
+[[project]]
+name = "ramdaf-dafny"
+language = "dafny"
+url = "https://github.com/hath995/ramdaf"
+rev = "2fa49d5ab89b4cfa21a1a10438555a77ff96df2d"
+spdx = "MIT"
+storage = "copied"
+paths = ["src/**", "tests/**"]
+tree_hash = "sha256:b027a28037f4b95d915bc6c475d25889933a1fa10c61a35c1fba5b1cd2605bf5"
+added_by = "PopDafnyPublic"
+added_on = "2026-12-12"
+reason = "Ramdaf Dafny random-access-machine formalization sources and tests."
+notice_present_upstream = false
+
+[[project]]
+name = "microproxy-formal-dafny"
+language = "dafny"
+url = "https://github.com/mahmoudimus/MicroProxy"
+rev = "b80932f387b69b50276fd6a4d87bd65a6156955b"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["formal/**", "assurance/**"]
+exclude = ["formal/dafny/**"]
+tree_hash = "sha256:a59f60cd5b28ee5804cc54236810ec506da5bf1b77ac697454099dc157e6e816"
+added_by = "PopDafnyPublic"
+added_on = "2026-12-12"
+reason = "MicroProxy formal Dafny models of HTTP/2, HTTP/3, QUIC and crypto."
+notice_present_upstream = true
+
+[[project]]
+name = "dafny-runtime-sources"
+language = "dafny"
+url = "https://github.com/dafny-lang/dafny"
+rev = "fcb2042d6d043a2634f0854338c08feeaaaf4ae2"
+spdx = "MIT"
+storage = "copied"
+paths = ["Source/DafnyCore/**", "Source/DafnyRuntime/**", "Source/Jennisys/**"]
+tree_hash = "sha256:7af05c87875bfb62d2cba678bc0768a250ffea773e838ea42802cb90c3f87bb1"
+added_by = "PopDafnyPublic"
+added_on = "2026-12-12"
+reason = "Compiler runtime and prelude Dafny sources shipped with the compiler."
+notice_present_upstream = false
+
+[[project]]
+name = "dafny-littest-numbered"
+language = "dafny"
+url = "https://github.com/dafny-lang/dafny"
+rev = "fcb2042d6d043a2634f0854338c08feeaaaf4ae2"
+spdx = "MIT"
+storage = "copied"
+paths = ["Source/IntegrationTests/TestFiles/LitTests/LitTest/dafny1/**", "Source/IntegrationTests/TestFiles/LitTests/LitTest/dafny2/**", "Source/IntegrationTests/TestFiles/LitTests/LitTest/dafny3/**", "Source/IntegrationTests/TestFiles/LitTests/LitTest/dafny4/**"]
+tree_hash = "sha256:ffc70cca8f93c57cc11c950b05a588a55ee70d17d2debd407f36f9061db631cf"
+added_by = "PopDafnyPublic"
+added_on = "2026-12-12"
+reason = "Numbered historical Dafny LitTest suites dafny1-dafny4."
+notice_present_upstream = false
+
+[[project]]
+name = "dafny-littest-dafny0"
+language = "dafny"
+url = "https://github.com/dafny-lang/dafny"
+rev = "fcb2042d6d043a2634f0854338c08feeaaaf4ae2"
+spdx = "MIT"
+storage = "copied"
+paths = ["Source/IntegrationTests/TestFiles/LitTests/LitTest/dafny0/**"]
+tree_hash = "sha256:63c426ff548184778fbdee3bb24f8be1ce3f36cedbe1977b3d241a4dfa2f1934"
+added_by = "PopDafnyPublic"
+added_on = "2026-12-12"
+reason = "Oldest Dafny LitTest suite dafny0 with feature and error tests."
+notice_present_upstream = false
+
+[[project]]
+name = "dafny-littest-git-issues"
+language = "dafny"
+url = "https://github.com/dafny-lang/dafny"
+rev = "fcb2042d6d043a2634f0854338c08feeaaaf4ae2"
+spdx = "MIT"
+storage = "copied"
+paths = ["Source/IntegrationTests/TestFiles/LitTests/LitTest/git-issues/**"]
+tree_hash = "sha256:824822a630e9eabbbda2c15f1379f5e2a494dec7e81eed59026b46691072003b"
+added_by = "PopDafnyPublic"
+added_on = "2026-12-12"
+reason = "GitHub-issue regression LitTests; one program per historical bug."
+notice_present_upstream = false
+
+[[project]]
+name = "dafny-littest-examples"
+language = "dafny"
+url = "https://github.com/dafny-lang/dafny"
+rev = "fcb2042d6d043a2634f0854338c08feeaaaf4ae2"
+spdx = "MIT"
+storage = "copied"
+paths = ["Source/IntegrationTests/TestFiles/LitTests/LitTest/DafnyTests/**", "Source/IntegrationTests/TestFiles/LitTests/LitTest/HigherOrderIntrinsicSpecification/**", "Source/IntegrationTests/TestFiles/LitTests/LitTest/Landin/**", "Source/IntegrationTests/TestFiles/LitTests/LitTest/VSComp2010/**", "Source/IntegrationTests/TestFiles/LitTests/LitTest/VSI-Benchmarks/**", "Source/IntegrationTests/TestFiles/LitTests/LitTest/VerifyThis2015/**", "Source/IntegrationTests/TestFiles/LitTests/LitTest/ast/**", "Source/IntegrationTests/TestFiles/LitTests/LitTest/at-attributes/**", "Source/IntegrationTests/TestFiles/LitTests/LitTest/auditor/**", "Source/IntegrationTests/TestFiles/LitTests/LitTest/autoRevealDependencies/**", "Source/IntegrationTests/TestFiles/LitTests/LitTest/benchmarks/**", "Source/IntegrationTests/TestFiles/LitTests/LitTest/blogposts/**", "Source/IntegrationTests/TestFiles/LitTests/LitTest/c++/**", "Source/IntegrationTests/TestFiles/LitTests/LitTest/cli/**", "Source/IntegrationTests/TestFiles/LitTests/LitTest/cloudmake/**", "Source/IntegrationTests/TestFiles/LitTests/LitTest/comp/**", "Source/IntegrationTests/TestFiles/LitTests/LitTest/concurrency/**", "Source/IntegrationTests/TestFiles/LitTests/LitTest/contract-wrappers/**", "Source/IntegrationTests/TestFiles/LitTests/LitTest/dafnydoc/**", "Source/IntegrationTests/TestFiles/LitTests/LitTest/doofiles/**", "Source/IntegrationTests/TestFiles/LitTests/LitTest/examples/**", "Source/IntegrationTests/TestFiles/LitTests/LitTest/exceptions/**", "Source/IntegrationTests/TestFiles/LitTests/LitTest/expectations/**", "Source/IntegrationTests/TestFiles/LitTests/LitTest/exports/**", "Source/IntegrationTests/TestFiles/LitTests/LitTest/ghost/**", "Source/IntegrationTests/TestFiles/LitTests/LitTest/gomodule/**", "Source/IntegrationTests/TestFiles/LitTests/LitTest/hofs/**", "Source/IntegrationTests/TestFiles/LitTests/LitTest/irondafny0/**", "Source/IntegrationTests/TestFiles/LitTests/LitTest/lambdas/**", "Source/IntegrationTests/TestFiles/LitTests/LitTest/linters/**", "Source/IntegrationTests/TestFiles/LitTests/LitTest/logger/**", "Source/IntegrationTests/TestFiles/LitTests/LitTest/metatests/**", "Source/IntegrationTests/TestFiles/LitTests/LitTest/name with space/**", "Source/IntegrationTests/TestFiles/LitTests/LitTest/newtype/**", "Source/IntegrationTests/TestFiles/LitTests/LitTest/patterns/**", "Source/IntegrationTests/TestFiles/LitTests/LitTest/printing/**", "Source/IntegrationTests/TestFiles/LitTests/LitTest/proof-obligation-desc/**", "Source/IntegrationTests/TestFiles/LitTests/LitTest/python/**", "Source/IntegrationTests/TestFiles/LitTests/LitTest/pythonmodule/**", "Source/IntegrationTests/TestFiles/LitTests/LitTest/referrers/**", "Source/IntegrationTests/TestFiles/LitTests/LitTest/refinement/**", "Source/IntegrationTests/TestFiles/LitTests/LitTest/separate-verification/**", "Source/IntegrationTests/TestFiles/LitTests/LitTest/server/**", "Source/IntegrationTests/TestFiles/LitTests/LitTest/stdlibs/**", "Source/IntegrationTests/TestFiles/LitTests/LitTest/traits/**", "Source/IntegrationTests/TestFiles/LitTests/LitTest/triggers/**", "Source/IntegrationTests/TestFiles/LitTests/LitTest/unicodecharsFalse/**", "Source/IntegrationTests/TestFiles/LitTests/LitTest/vacid0/**", "Source/IntegrationTests/TestFiles/LitTests/LitTest/verification/**", "Source/IntegrationTests/TestFiles/LitTests/LitTest/vstte2012/**", "Source/IntegrationTests/TestFiles/LitTests/LitTest/wishlist/**"]
+tree_hash = "sha256:05d8798ceebb401246b2aa4c815b2e2ab1e406c50b59671b6c5391b9c475a0fe"
+added_by = "PopDafnyPublic"
+added_on = "2026-12-12"
+reason = "Dafny LitTest feature suites; broad syntax coverage from the test corpus."
+notice_present_upstream = false
