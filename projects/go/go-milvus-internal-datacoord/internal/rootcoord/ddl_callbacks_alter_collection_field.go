@@ -1,0 +1,252 @@
+package rootcoord
+
+import (
+	"context"
+	"strconv"
+
+	"google.golang.org/protobuf/types/known/fieldmaskpb"
+
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/util/schemautil"
+	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
+)
+
+func hasAnalyzerFieldParamMutation(req *milvuspb.AlterCollectionFieldRequest) bool {
+	for _, prop := range req.GetProperties() {
+		if prop.GetKey() == common.EnableAnalyzerKey || prop.GetKey() == common.AnalyzerParamKey {
+			return true
+		}
+	}
+	for _, key := range req.GetDeleteKeys() {
+		if key == common.EnableAnalyzerKey || key == common.AnalyzerParamKey {
+			return true
+		}
+	}
+	return false
+}
+
+func validateAlterCollectionFieldAnalyzerParams(req *milvuspb.AlterCollectionFieldRequest) error {
+	for _, prop := range req.GetProperties() {
+		if prop.GetKey() != common.EnableAnalyzerKey {
+			continue
+		}
+		if _, err := strconv.ParseBool(prop.GetValue()); err != nil {
+			return merr.WrapErrParameterInvalidMsg("%s should be a boolean, but got %s", prop.GetKey(), prop.GetValue())
+		}
+	}
+	return nil
+}
+
+func getAlterCollectionField(schema *schemapb.CollectionSchema, fieldName string) *schemapb.FieldSchema {
+	for _, field := range schema.GetFields() {
+		if field.GetName() == fieldName {
+			return field
+		}
+	}
+	return nil
+}
+
+func validateAlterCollectionFieldAnalyzerMutation(schema *schemapb.CollectionSchema, fieldName string) error {
+	field := getAlterCollectionField(schema, fieldName)
+	if field == nil {
+		return merr.WrapErrParameterInvalidMsg("field not found: %s", fieldName)
+	}
+	if !typeutil.IsStringType(field.GetDataType()) {
+		return merr.WrapErrParameterInvalidMsg("can not alter analyzer params for non-string field %s", fieldName)
+	}
+	fieldHelper := typeutil.CreateFieldSchemaHelper(field)
+	if fieldHelper.EnableMatch() ||
+		typeutil.IsBm25FunctionInputField(schema, field) ||
+		typeutil.IsMinHashFunctionInputField(schema, field) {
+		return merr.WrapErrParameterInvalidMsg(
+			"can not alter analyzer params for field %s after text match is enabled or a BM25/MinHash function depends on it",
+			fieldName,
+		)
+	}
+	return nil
+}
+
+// applyStructFieldAlter applies an alter_collection_field request whose target
+// is a struct field or a struct sub-field. The keys were checked by
+// validateStructFieldAlterKeys.
+func applyStructFieldAlter(schema *schemapb.CollectionSchema, req *milvuspb.AlterCollectionFieldRequest, props []*commonpb.KeyValuePair, desc *commonpb.KeyValuePair) error {
+	name := req.GetFieldName()
+	for _, structField := range schema.GetStructArrayFields() {
+		if structField.GetName() == name {
+			structField.TypeParams = props
+			if desc != nil {
+				structField.Description = desc.GetValue()
+			}
+			return nil
+		}
+		for _, sub := range structField.GetFields() {
+			if sub.GetName() == name {
+				sub.TypeParams = props
+				if desc != nil {
+					sub.Description = desc.GetValue()
+				}
+				return nil
+			}
+		}
+	}
+	return merr.WrapErrParameterInvalidMsg("field %s does not exist in collection", name)
+}
+
+// validateStructFieldAlterKeys rejects keys outside
+// schemautil.StructFieldAlterableKeys when the request targets a struct field
+// or a struct sub-field.
+func validateStructFieldAlterKeys(schema *schemapb.CollectionSchema, req *milvuspb.AlterCollectionFieldRequest) error {
+	target := schemautil.StructAlterTarget(schema, req.GetFieldName())
+	if target == "" {
+		return nil
+	}
+	keys := make([]string, 0, len(req.GetProperties())+len(req.GetDeleteKeys()))
+	for _, prop := range req.GetProperties() {
+		keys = append(keys, prop.GetKey())
+	}
+	keys = append(keys, req.GetDeleteKeys()...)
+	return schemautil.ValidateStructFieldAlterKeys(target, req.GetFieldName(), keys)
+}
+
+func (c *Core) broadcastAlterCollectionV2ForAlterCollectionField(ctx context.Context, req *milvuspb.AlterCollectionFieldRequest) error {
+	broadcastAPI, err := c.startBroadcastWithAliasOrCollectionLock(ctx, req.GetDbName(), req.GetCollectionName())
+	if err != nil {
+		return err
+	}
+	defer broadcastAPI.Close()
+
+	coll, err := c.meta.GetCollectionByName(ctx, req.GetDbName(), req.GetCollectionName(), typeutil.MaxTimestamp, false)
+	if err != nil {
+		return err
+	}
+
+	oldFieldProperties, err := GetFieldProperties(coll, req.GetFieldName())
+	if err != nil {
+		return err
+	}
+	// The struct sub-field origin marker is internal; a property request can
+	// neither set nor delete it.
+	propertyKeys := make([]string, 0, len(req.GetProperties())+len(req.GetDeleteKeys()))
+	for _, prop := range req.GetProperties() {
+		propertyKeys = append(propertyKeys, prop.GetKey())
+	}
+	propertyKeys = append(propertyKeys, req.GetDeleteKeys()...)
+	if err := schemautil.RejectStructSubFieldOriginMarkerKeys(req.GetFieldName(), propertyKeys...); err != nil {
+		return err
+	}
+	// Check struct targets before the no-change shortcut below, so a rejected
+	// key is reported even when it would not change anything.
+	schema := coll.ToCollectionSchemaPB()
+	if err := validateStructFieldAlterKeys(schema, req); err != nil {
+		return err
+	}
+	oldFieldPropertiesMap := common.CloneKeyValuePairs(oldFieldProperties).ToMap()
+	var desc *commonpb.KeyValuePair = nil
+	for _, prop := range req.GetProperties() {
+		// field.description is a special property to change field's description, skip it here, apply it later.
+		if prop.GetKey() == common.FieldDescriptionKey {
+			desc = prop
+			continue
+		}
+		oldFieldPropertiesMap[prop.GetKey()] = prop.GetValue()
+	}
+
+	for _, deleteKey := range req.GetDeleteKeys() {
+		delete(oldFieldPropertiesMap, deleteKey)
+	}
+
+	newFieldProperties := common.NewKeyValuePairs(oldFieldPropertiesMap)
+	propertiesChanged := !newFieldProperties.Equal(oldFieldProperties)
+	if !propertiesChanged && desc == nil {
+		// if there's no change, return nil directly to promise idempotent.
+		return errIgnoredAlterCollection
+	}
+
+	// build new collection schema.
+	schema.Version = coll.SchemaVersion + 1
+	var targetField *schemapb.FieldSchema
+	for _, field := range schema.Fields {
+		if field.Name == req.GetFieldName() {
+			targetField = field
+			field.TypeParams = newFieldProperties
+			if typeutil.IsNestedArrayTypeSchema(field.GetTypeSchema()) {
+				if maxCapacity, ok := common.GetStringValue(
+					newFieldProperties, common.MaxCapacityKey); ok {
+					typeParams := common.KeyValuePairs(
+						field.GetTypeSchema().GetTypeParams()).ToMap()
+					typeParams[common.MaxCapacityKey] = maxCapacity
+					field.TypeSchema.TypeParams = common.NewKeyValuePairs(typeParams)
+				}
+			}
+			if desc != nil {
+				field.Description = desc.GetValue()
+			}
+			break
+		}
+	}
+	if targetField == nil {
+		if err := applyStructFieldAlter(schema, req, newFieldProperties, desc); err != nil {
+			return err
+		}
+	}
+	if err := validateSchemaEvolution(coll, schema); err != nil {
+		return err
+	}
+	if targetField != nil {
+		if err := checkNestedArrayTypeSchemaCapacity(targetField); err != nil {
+			return err
+		}
+	}
+	cacheExpirations, err := c.getCacheExpireForCollection(ctx, req.GetDbName(), req.GetCollectionName())
+	if err != nil {
+		return err
+	}
+
+	analyzerFieldParamMutated := hasAnalyzerFieldParamMutation(req)
+	if analyzerFieldParamMutated {
+		if err := validateAlterCollectionFieldAnalyzerParams(req); err != nil {
+			return err
+		}
+		if err := validateAlterCollectionFieldAnalyzerMutation(schema, req.GetFieldName()); err != nil {
+			return err
+		}
+	}
+
+	header := &messagespb.AlterCollectionMessageHeader{
+		DbId:         coll.DBID,
+		CollectionId: coll.CollectionID,
+		UpdateMask: &fieldmaskpb.FieldMask{
+			Paths: []string{message.FieldMaskCollectionSchema},
+		},
+		CacheExpirations: cacheExpirations,
+	}
+	body := &messagespb.AlterCollectionMessageBody{
+		Updates: &messagespb.AlterCollectionMessageUpdates{
+			Schema: schema,
+		},
+	}
+
+	var addedFileResourceIds []int64
+	if analyzerFieldParamMutated {
+		addedFileResourceIds, err = c.prepareAlterCollectionAnalyzerFileResources(ctx, coll, schema)
+		if err != nil {
+			return err
+		}
+	}
+	msg := message.NewAlterCollectionMessageBuilderV2().
+		WithHeader(header).
+		WithBody(body).
+		WithBroadcast(coll.VirtualChannelNames).
+		MustBuildBroadcast()
+	if _, err := broadcastAPI.Broadcast(ctx, msg); err != nil {
+		rollbackAlterCollectionAnalyzerFileResourceReservation(ctx, c.meta, coll.CollectionID, addedFileResourceIds, err)
+		return err
+	}
+	return nil
+}

@@ -1,0 +1,376 @@
+package redis3
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"github.com/redis/go-redis/v9"
+
+	redsync "github.com/go-redsync/redsync/v4"
+	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
+)
+
+const (
+	DIR_LIST_MARKER = "\x00"
+)
+
+type UniversalRedis3Store struct {
+	Client redis.UniversalClient
+	// set when Client reads from replicas
+	masterClient redis.UniversalClient
+	redsync      *redsync.Redsync
+	keyPrefix    string
+}
+
+// onMaster returns a client that reads every key from its master. A list change
+// decided on a lagging replica's read can drop names the master holds.
+func (store *UniversalRedis3Store) onMaster() redis.UniversalClient {
+	if store.masterClient != nil {
+		return store.masterClient
+	}
+	return store.Client
+}
+
+func (store *UniversalRedis3Store) getKey(key string) string {
+	if store.keyPrefix == "" {
+		return key
+	}
+	return store.keyPrefix + key
+}
+
+// checkUserPassword rejects a username with an empty password: go-redis only
+// sends AUTH when a password is set, so the connection would silently run as
+// the default user instead of the configured ACL user.
+func checkUserPassword(username, password string) error {
+	if username != "" && password == "" {
+		return fmt.Errorf("username %q requires a password: with an empty password no AUTH is sent and the connection uses the default user", username)
+	}
+	return nil
+}
+
+// OverwritesAtOnce: Redis keeps no transaction here, the SET of an insert
+// replaces the stored entry together with its expiry, and the insert lists the
+// name whether or not it was listed before.
+func (store *UniversalRedis3Store) OverwritesAtOnce() bool {
+	return true
+}
+
+var _ filer.OverwritingStore = (*UniversalRedis3Store)(nil)
+var _ filer.ExpiredLeftoverStore = (*UniversalRedis3Store)(nil)
+
+func (store *UniversalRedis3Store) BeginTransaction(ctx context.Context) (context.Context, error) {
+	return ctx, nil
+}
+func (store *UniversalRedis3Store) CommitTransaction(ctx context.Context) error {
+	return nil
+}
+func (store *UniversalRedis3Store) RollbackTransaction(ctx context.Context) error {
+	return nil
+}
+
+func (store *UniversalRedis3Store) InsertEntry(ctx context.Context, entry *filer.Entry) (err error) {
+
+	if err = store.doInsertEntry(ctx, entry); err != nil {
+		return err
+	}
+
+	dir, name := entry.FullPath.DirAndName()
+
+	if name != "" {
+		if err = insertChild(ctx, store, store.getKey(genDirectoryListKey(dir)), name, nil); err != nil {
+			return fmt.Errorf("persisting %s in parent dir: %v", entry.FullPath, err)
+		}
+	}
+
+	return nil
+}
+
+func encodeEntry(entry *filer.Entry) ([]byte, error) {
+	value, err := entry.EncodeAttributesAndChunks()
+	if err != nil {
+		return nil, fmt.Errorf("encoding %s %+v: %v", entry.FullPath, entry.Attr, err)
+	}
+
+	if len(entry.GetChunks()) > filer.CountEntryChunksForGzip {
+		value = util.MaybeGzipData(value)
+	}
+	return value, nil
+}
+
+func (store *UniversalRedis3Store) doInsertEntry(ctx context.Context, entry *filer.Entry) error {
+	value, err := encodeEntry(entry)
+	if err != nil {
+		return err
+	}
+
+	if err = store.Client.Set(ctx, store.getKey(string(entry.FullPath)), value, time.Duration(entry.TtlSec)*time.Second).Err(); err != nil {
+		return fmt.Errorf("persisting %s : %v", entry.FullPath, err)
+	}
+	return nil
+}
+
+func (store *UniversalRedis3Store) UpdateEntry(ctx context.Context, entry *filer.Entry) (err error) {
+
+	value, err := encodeEntry(entry)
+	if err != nil {
+		return err
+	}
+	updated, err := store.Client.SetXX(ctx, store.getKey(string(entry.FullPath)), value, time.Duration(entry.TtlSec)*time.Second).Result()
+	if err != nil {
+		return fmt.Errorf("persisting %s : %v", entry.FullPath, err)
+	}
+	if updated {
+		return nil
+	}
+
+	// The value expired since the caller read it, and a lookup or listing may
+	// have taken its name out of the directory since. The name is listed before
+	// the value is written back, under the lock such a removal takes, so a failure
+	// leaves the value missing and a retry lists the name again.
+	dir, name := entry.FullPath.DirAndName()
+	if name == "" {
+		return store.doInsertEntry(ctx, entry)
+	}
+	return insertChild(ctx, store, store.getKey(genDirectoryListKey(dir)), name, func() error {
+		return store.doInsertEntry(ctx, entry)
+	})
+}
+
+func (store *UniversalRedis3Store) FindEntry(ctx context.Context, fullpath util.FullPath) (entry *filer.Entry, err error) {
+
+	data, err := store.Client.Get(ctx, store.getKey(string(fullpath))).Result()
+	if err == redis.Nil {
+		return nil, filer_pb.ErrNotFound
+	}
+
+	if err != nil {
+		return nil, fmt.Errorf("get %s : %v", fullpath, err)
+	}
+
+	entry = &filer.Entry{
+		FullPath: fullpath,
+	}
+	err = entry.DecodeAttributesAndChunks(util.MaybeDecompressData([]byte(data)))
+	if err != nil {
+		return entry, fmt.Errorf("decode %s : %v", entry.FullPath, err)
+	}
+
+	return entry, nil
+}
+
+func (store *UniversalRedis3Store) DeleteEntry(ctx context.Context, fullpath util.FullPath) (err error) {
+
+	// The child listing is dropped by DeleteFolderChildren, together with the
+	// children it describes. Dropping it here would also discard an entry that
+	// arrived after the caller judged this directory empty, and nothing else
+	// records that the entry is there.
+	_, err = store.Client.Del(ctx, store.getKey(string(fullpath))).Result()
+	if err != nil {
+		return fmt.Errorf("delete %s : %v", fullpath, err)
+	}
+
+	dir, name := fullpath.DirAndName()
+
+	if name != "" {
+		if err = removeChild(ctx, store, store.getKey(genDirectoryListKey(dir)), name, nil); err != nil {
+			return fmt.Errorf("DeleteEntry %s in parent dir: %v", fullpath, err)
+		}
+	}
+
+	return nil
+}
+
+func (store *UniversalRedis3Store) DeleteFolderChildren(ctx context.Context, fullpath util.FullPath) (err error) {
+
+	dirListKey := store.getKey(genDirectoryListKey(string(fullpath)))
+	if err = removeChildren(ctx, store, dirListKey, func(name string) error {
+		path := util.NewFullPath(string(fullpath), name)
+		_, err = store.Client.Del(ctx, store.getKey(string(path))).Result()
+		if err != nil {
+			return fmt.Errorf("DeleteFolderChildren %s in parent dir: %v", fullpath, err)
+		}
+		// not efficient, but need to remove if it is a directory
+		store.Client.Del(ctx, store.getKey(genDirectoryListKey(string(path))))
+		return nil
+	}); err != nil {
+		return err
+	}
+
+	// removeChildren clears the skip list nodes but leaves the list itself behind
+	if _, err = store.Client.Del(ctx, dirListKey).Result(); err != nil {
+		return fmt.Errorf("DeleteFolderChildren %s list: %v", fullpath, err)
+	}
+
+	return nil
+}
+
+func (store *UniversalRedis3Store) ListDirectoryPrefixedEntries(ctx context.Context, dirPath util.FullPath, startFileName string, includeStartFile bool, limit int64, prefix string, eachEntryFunc filer.ListEachEntryFunc) (lastFileName string, err error) {
+	return lastFileName, filer.ErrUnsupportedListDirectoryPrefixed
+}
+
+func (store *UniversalRedis3Store) ListDirectoryEntries(ctx context.Context, dirPath util.FullPath, startFileName string, includeStartFile bool, limit int64, eachEntryFunc filer.ListEachEntryFunc) (lastFileName string, err error) {
+
+	dirListKey := store.getKey(genDirectoryListKey(string(dirPath)))
+	counter := int64(0)
+
+	// removing a name restructures the list being walked, so wait for the walk to end
+	var orphans []string
+	defer func() {
+		for _, fileName := range orphans {
+			store.removeOrphanedDirectoryListMember(ctx, dirPath, fileName)
+		}
+	}()
+
+	var callbackErr error
+	err = listChildren(ctx, store, dirListKey, startFileName, func(fileName string) bool {
+		if startFileName != "" {
+			if !includeStartFile && startFileName == fileName {
+				return true
+			}
+		}
+
+		path := util.NewFullPath(string(dirPath), fileName)
+		entry, err := store.FindEntry(ctx, path)
+		lastFileName = fileName
+		if err != nil {
+			glog.V(0).InfofCtx(ctx, "list %s : %v", path, err)
+			if err == filer_pb.ErrNotFound {
+				orphans = append(orphans, fileName)
+				return true
+			}
+		} else {
+			if isLogicallyExpired(entry) {
+				if store.deleteExpiredEntry(ctx, path) {
+					orphans = append(orphans, fileName)
+				}
+				return true
+			}
+			counter++
+
+			resEachEntryFunc, resEachEntryFuncErr := eachEntryFunc(entry)
+			if resEachEntryFuncErr != nil {
+				glog.V(0).InfofCtx(ctx, "failed to process eachEntryFunc for entry %q: %v", fileName, resEachEntryFuncErr)
+				callbackErr = resEachEntryFuncErr
+				return false
+			}
+
+			if !resEachEntryFunc {
+				return false
+			}
+
+			if counter >= limit {
+				return false
+			}
+		}
+		return true
+	})
+
+	if callbackErr != nil {
+		return lastFileName, fmt.Errorf(
+			"failed to process eachEntryFunc for dir %q, entry %q: %w",
+			dirPath, lastFileName, callbackErr,
+		)
+	}
+
+	return lastFileName, err
+}
+
+// RemoveExpiredLeftover removes the directory list member of an entry whose
+// value redis expired; a lookup of that entry has nothing else to find it by.
+func (store *UniversalRedis3Store) RemoveExpiredLeftover(ctx context.Context, fullpath util.FullPath) (removed bool, err error) {
+	dir, name := fullpath.DirAndName()
+	if name == "" {
+		return false, nil
+	}
+	// Most misses are of a name that was never written: no member, nothing to do.
+	if listed, err := hasChild(ctx, store, store.getKey(genDirectoryListKey(dir)), name); err != nil || !listed {
+		return false, err
+	}
+	return store.removeOrphanedDirectoryListMember(ctx, util.FullPath(dir), name)
+}
+
+// removeOrphanedDirectoryListMember reports whether it removed the member.
+func (store *UniversalRedis3Store) removeOrphanedDirectoryListMember(ctx context.Context, dirPath util.FullPath, fileName string) (removed bool, err error) {
+	// survive the listing request being canceled mid-repair
+	ctx = context.WithoutCancel(ctx)
+	path := util.NewFullPath(string(dirPath), fileName)
+
+	// InsertEntry writes the value before it takes the list's lock to add the
+	// name, so a value absent under the lock belongs to no insert in progress.
+	err = removeChild(ctx, store, store.getKey(genDirectoryListKey(string(dirPath))), fileName, func() (bool, error) {
+		exists, err := store.existsOnMaster(ctx, store.getKey(string(path)))
+		if err != nil || exists != 0 {
+			return true, err
+		}
+		// an expired directory may still list children a recursive delete needs to reach
+		children, err := store.existsOnMaster(ctx, store.getKey(genDirectoryListKey(string(path))))
+		removed = err == nil && children == 0
+		return !removed, err
+	})
+	if err != nil {
+		glog.V(0).InfofCtx(ctx, "remove orphaned %s in %s: %v", fileName, dirPath, err)
+		return false, err
+	}
+	return removed, nil
+}
+
+// existsOnMaster checks the key's master: a lagging replica can misread a live
+// value as absent.
+func (store *UniversalRedis3Store) existsOnMaster(ctx context.Context, key string) (int64, error) {
+	return store.onMaster().Exists(ctx, key).Result()
+}
+
+func isLogicallyExpired(entry *filer.Entry) bool {
+	expiresAt, ok := entry.ExpiresAt()
+	return ok && expiresAt.Before(time.Now())
+}
+
+// deletes the value only when it still holds exactly the bytes the expiry decision was made on;
+// -1: already gone, 0: changed under us, 1: deleted
+const deleteIfUnchangedScript = `
+local v = redis.call('GET', KEYS[1])
+if v == false then
+	return -1
+end
+if v == ARGV[1] then
+	return redis.call('DEL', KEYS[1])
+end
+return 0`
+
+// deleteExpiredEntry deletes the value of a logically expired entry unless a
+// concurrent insert recreated it, and reports whether the value is gone.
+func (store *UniversalRedis3Store) deleteExpiredEntry(ctx context.Context, path util.FullPath) (gone bool) {
+	// survive the listing request being canceled mid-delete
+	ctx = context.WithoutCancel(ctx)
+	valueKey := store.getKey(string(path))
+
+	// re-read so the delete can be conditioned on exactly the bytes checked
+	data, err := store.Client.Get(ctx, valueKey).Bytes()
+	if err == redis.Nil {
+		return true
+	}
+	if err != nil {
+		return false
+	}
+	entry := &filer.Entry{FullPath: path}
+	if err := entry.DecodeAttributesAndChunks(util.MaybeDecompressData(data)); err != nil || !isLogicallyExpired(entry) {
+		return false
+	}
+	deleted, err := store.Client.Eval(ctx, deleteIfUnchangedScript, []string{valueKey}, data).Int()
+	return err == nil && deleted != 0
+}
+
+func genDirectoryListKey(dir string) (dirList string) {
+	return dir + DIR_LIST_MARKER
+}
+
+func (store *UniversalRedis3Store) Shutdown() {
+	store.Client.Close()
+	if store.masterClient != nil {
+		store.masterClient.Close()
+	}
+}
