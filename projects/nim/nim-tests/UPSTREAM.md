@@ -2,9 +2,9 @@
 
 url: https://github.com/nim-lang/Nim
 rev: 6e28b6d0ab0922230b54598170b90de983f1ceb0
-retrieved: 2026-12-12
+retrieved: 2026-12-13
 spdx: MIT
 subset: tests/**
-added_by: PopNimPublic
-reason: Nim regression suite: valid programs across feature directories
+added_by: RepairNimTests
+reason: Nim regression suite across feature directories
 modifications: unmodified subset copy
