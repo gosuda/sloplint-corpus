@@ -66,6 +66,7 @@ EXTENSIONS = {
     "alloy": [".als"],
     "dafny": [".dfy"],
     "racket": [".rkt", ".rktd", ".rktl"],
+    "nim": [".nim", ".nims"],
 }
 STARLARK_SPECIAL = frozenset({"BUILD", "WORKSPACE"})
 
@@ -134,7 +135,7 @@ SPDX_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9.+-]*")
 DOCREF_RE = re.compile(r"DocumentRef-[A-Za-z0-9.-]+:LicenseRef-[A-Za-z0-9.-]+")
 SPDX_HEADER_RE = re.compile(r"SPDX-License-Identifier\s*:[ \t]*"
                              r"(.+?)"
-                             r"(?:[ \t]*(?:\*/|\*\)|-->|\|#|#.*|//.*|--.*|\?>)[ \t]*.*)?[ \t]*\r?$",
+                             r"(?:[ \t]*(?:\*/|\*\)|-->|\|#|\]#|#.*|//.*|--.*|\?>)[ \t]*.*)?[ \t]*\r?$",
                              re.IGNORECASE | re.MULTILINE)
 
 
@@ -409,7 +410,7 @@ COMMENT_BLOCK_PAIRS = (("/*", "*/"), ("/-", "-/"), ("<!--", "-->"),
 # Languages whose block comments nest: a repeated opener of the same kind
 # inside an open block opens a deeper level. Every other language treats a
 # repeated opener as inert comment prose.
-_NESTING_LANGUAGES = frozenset({"rust", "swift", "lean", "ocaml", "racket"})
+_NESTING_LANGUAGES = frozenset({"rust", "swift", "lean", "ocaml", "racket", "nim"})
 
 # A `#` begins a shell comment only at the start of a word: at the start of
 # the line or after whitespace or one of these shell separators, and never
@@ -423,6 +424,9 @@ _BASH_COMMENT_PRECEDERS = frozenset(" \t;|&(){}``")
 # newline, matching the historical per-line behaviour for those languages.
 _PYTHON_STRINGS = (('"""', True), ("'''", True), ('"', False), ("'", False))
 _JS_STRINGS = (("`", True), ('"', False), ("'", False))
+_NIM_STRINGS = (('"""', True), ('"', False), ("'", False))
+_NIM_TRIPLE_CLOSE_RE = re.compile(r'"""(?!")')
+_NIM_RAW_CLOSE_RE = re.compile(r'(?:[^"]|"")*+"')
 # Every other language uses plain single-line `"` and `'` literals; bash
 # differs only in `#` handling and raw single quotes (see `_CommentLexer`).
 _DEFAULT_STRINGS = (('"', False), ("'", False))
@@ -434,6 +438,8 @@ def _string_kinds(language):
         return _PYTHON_STRINGS
     if language == "javascript" or language == "typescript":
         return _JS_STRINGS
+    if language == "nim":
+        return _NIM_STRINGS
     return _DEFAULT_STRINGS
 
 # A `/` outside a comment or string opens a JavaScript/TypeScript regular
@@ -482,6 +488,7 @@ class _CommentLexer:
         self._is_bash = language == "bash"
         self._is_js = language == "javascript" or language == "typescript"
         self._is_rust = language == "rust"
+        self._is_nim = language == "nim"
         self._ruby_allowed = language == "ruby" or language is None
         self.stack = []      # (opener, closer) of open blocks, innermost last
         self.string = None   # delimiter of the open multiline string, if any
@@ -489,8 +496,14 @@ class _CommentLexer:
         self.prev_sig = ""   # previous significant code character
         self.ruby = False    # inside a Ruby =begin/=end document
 
-    def _raw_string(self, delim):
-        return self._is_bash and delim == "'"
+    def _string_close(self, line, start, delim, before):
+        if self._is_nim and delim == '"""':
+            match = _NIM_TRIPLE_CLOSE_RE.search(line, start)
+            return match.end() if match else -1
+        if self._is_nim and delim == '"' and (before.isalnum() or before == "_"):
+            match = _NIM_RAW_CLOSE_RE.match(line, start)
+            return match.end() if match else -1
+        return _string_end(line, start, delim, self._is_bash and delim == "'")
 
     @staticmethod
     def _opener_ok(line, i, opener):
@@ -579,10 +592,6 @@ class _CommentLexer:
     def _feed_code(self, line, i, out):
         """Consume one code unit; a line comment consumes the rest."""
         n = len(line)
-        for marker in self._lines:
-            if line.startswith(marker, i) and self._marker_ok(line, i, marker):
-                out.append(line[i + len(marker):])
-                return n
         for opener, closer in self._blocks:
             if line.startswith(opener, i) and self._opener_ok(line, i, opener):
                 j = i + len(opener)
@@ -596,13 +605,17 @@ class _CommentLexer:
                 out.append(line[j:])
                 self.stack.append((opener, closer))
                 return n
+        for marker in self._lines:
+            if line.startswith(marker, i) and self._marker_ok(line, i, marker):
+                out.append(line[i + len(marker):])
+                return n
         for delim, multiline in self._strings:
             if not line.startswith(delim, i):
                 continue
             if delim == "'" and not self._quote_opens(line, i):
                 break  # an apostrophe-like quote is plain code
-            end = _string_end(line, i + len(delim), delim,
-                              self._raw_string(delim))
+            end = self._string_close(line, i + len(delim), delim,
+                                     line[i - 1] if i > 0 else "")
             if end != -1:
                 self.prev_sig = _JS_VALUE_SENTINEL
                 return end
@@ -650,8 +663,7 @@ class _CommentLexer:
         i = 0
         n = len(line)
         if self.string is not None:
-            end = _string_end(line, 0, self.string,
-                              self._raw_string(self.string))
+            end = self._string_close(line, 0, self.string, "")
             if end == -1:
                 return ""
             self.string = None
@@ -685,7 +697,7 @@ _LINE_MARKERS = {
     "python": ("#",), "bash": ("#",), "ruby": ("#",),
     "powershell": ("#",), "r": ("#",), "starlark": ("#",),
     "lean": ("--",), "alloy": ("//", "--"),
-    "racket": (";",), "tlaplus": ("\\*",), "ocaml": (),
+    "racket": (";",), "tlaplus": ("\\*",), "ocaml": (), "nim": ("#",),
 }
 _BLOCK_PAIRS = {
     "c": (("/*", "*/"),), "cpp": (("/*", "*/"),),
@@ -704,6 +716,7 @@ _BLOCK_PAIRS = {
     "lean": (("/-", "-/"),), "alloy": (("/*", "*/"),),
     "racket": (("#|", "|#"),), "tlaplus": (("(*", "*)"),),
     "ocaml": (("(*", "*)"),),
+    "nim": (("##[", "]##"), ("#[", "]#")),
 }
 _FALLBACK_LINES = ("//", "#", ";", "%", "--", "\\*")
 _FALLBACK_BLOCKS = COMMENT_BLOCK_PAIRS
