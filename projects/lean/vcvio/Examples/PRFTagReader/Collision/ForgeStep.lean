@@ -1,0 +1,670 @@
+/-
+Copyright (c) 2026 Oleksandr Vovkotrub. All rights reserved.
+Released under Apache 2.0 license as described in the file LICENSE.
+Authors: Oleksandr Vovkotrub
+-/
+
+module
+
+public import Examples.PRFTagReader.Auth
+public import VCVio.ProgramLogic.Unary.HoareTriple
+
+/-!
+# PRF Tag/Reader Protocol — Collision Bound, Per-Step Forge Infrastructure
+
+Per-step random-oracle infrastructure for the random-function authentication world: cache
+monotonicity of `authRFLookup` (the `StateT.PreservesInv` lemmas), single-point miss bounds for
+fresh lookups, the per-query step core, and the per-reader-step forge bound
+`authRFReaderStep_forge_le` together with the reader lookup pass `authRFReaderLookups` and its
+log characterization `authRFLookup_mapM_logs_eq`.
+
+The collision-bound theorems built on this infrastructure live in the parent module
+`Examples.PRFTagReader.Collision`.
+-/
+
+@[expose] public section
+
+open OracleComp OracleSpec ENNReal
+
+namespace PRFTagReader
+
+section Theorems
+
+variable {TagId Nonce Digest K : Type} {sessionsPerTag : ℕ}
+  [DecidableEq TagId] [DecidableEq Nonce] [SampleableType Digest]
+
+/-- One `authRFLookup` step preserves the invariant `responses t₀ = some d`: a cache hit leaves the
+table unchanged, and a cache miss only writes a fresh entry at the looked-up point, which is
+necessarily distinct from `t₀` since `t₀` is already cached. -/
+private lemma authRFLookup_responses_some_preservesInv
+    (t₀ : TagId × Nonce) (d : Digest) (tag : TagId) (nonce : Nonce) :
+    StateT.PreservesInv
+      (authRFLookup Digest tag nonce)
+      (fun st => st.responses t₀ = some d) := by
+  unfold authRFLookup
+  refine StateT.preservesInv_get_bind _ fun st hst => ?_
+  cases hresp : st.responses (tag, nonce) with
+  | some out => exact StateT.preservesInv_pure _ _
+  | none =>
+    refine StateT.preservesInv_bind _ _ _ (StateT.preservesInv_monadLift _ _) fun i => ?_
+    refine StateT.preservesInv_bind _ _ _ (StateT.preservesInv_set_of _ ?_) fun _ =>
+      StateT.preservesInv_pure _ _
+    have hkey : t₀ ≠ (tag, nonce) := by
+      rintro rfl
+      rw [hresp] at hst
+      simp at hst
+    change (st.responses.cacheQuery (tag, nonce) i) t₀ = some d
+    rw [QueryCache.cacheQuery_of_ne _ _ hkey]
+    exact hst
+
+/-- The reader's `mapM` of `authRFLookup` over a list of tags preserves the invariant
+`responses t₀ = some d`, by iterating `authRFLookup_responses_some_preservesInv`. -/
+private lemma authRFLookup_mapM_responses_some_preservesInv
+    (t₀ : TagId × Nonce) (d : Digest) (nonce : Nonce) (tags : List TagId) :
+    StateT.PreservesInv
+      (tags.mapM (fun tag => do
+        let dg ← authRFLookup Digest tag nonce
+        pure (tag, dg)))
+      (fun st => st.responses t₀ = some d) :=
+  StateT.preservesInv_mapM _ (fun tag => StateT.preservesInv_bind _ _ _
+    (authRFLookup_responses_some_preservesInv t₀ d tag nonce) fun _ =>
+      StateT.preservesInv_pure _ _) tags
+
+/-- One honest tag query preserves `responses t₀ = some d`: a cache hit rewrites nothing, and a
+miss writes only at the fresh point `(tag, nonce)`, which is not `t₀`. -/
+private lemma authIdealTagQueryImpl_responses_some_preservesInv [SampleableType Nonce]
+    [DecidableEq Digest]
+    (t₀ : TagId × Nonce) (d : Digest) :
+    QueryImpl.PreservesInv
+      (authIdealTagQueryImpl (TagId := TagId) (Nonce := Nonce) (Digest := Digest))
+      (fun st => st.responses t₀ = some d) := by
+  intro tag
+  unfold authIdealTagQueryImpl
+  refine StateT.preservesInv_get_bind _ fun st hst => ?_
+  refine StateT.preservesInv_bind _ _ _ (StateT.preservesInv_monadLift _ _) fun nonce => ?_
+  dsimp only
+  cases hresp : st.responses (tag, nonce) with
+  | some out =>
+    dsimp only
+    rw [pure_bind]
+    exact StateT.preservesInv_bind _ _ _ (StateT.preservesInv_set_of _ hst) fun _ =>
+      StateT.preservesInv_pure _ _
+  | none =>
+    dsimp only
+    refine StateT.preservesInv_bind _ _ _ (StateT.preservesInv_monadLift _ _) fun out => ?_
+    rw [pure_bind]
+    refine StateT.preservesInv_bind _ _ _ (StateT.preservesInv_set_of _ ?_) fun _ =>
+      StateT.preservesInv_pure _ _
+    have hkey : t₀ ≠ (tag, nonce) := by
+      rintro rfl
+      rw [hresp] at hst
+      simp at hst
+    change (st.responses.cacheQuery (tag, nonce) out) t₀ = some d
+    rw [QueryCache.cacheQuery_of_ne _ _ hkey]
+    exact hst
+
+/-- The lazy random-oracle cache threaded by `authRFQueryImpl` only grows: once a point `t₀`
+holds a digest `d`, every reachable later state still has `t₀ ↦ d`. -/
+private lemma authRFQueryImpl_responses_some_preservesInv [Fintype TagId] [SampleableType Nonce]
+    [DecidableEq Digest]
+    (t₀ : TagId × Nonce) (d : Digest) :
+    QueryImpl.PreservesInv
+      (authRFQueryImpl TagId Nonce Digest)
+      (fun st => st.responses t₀ = some d) := by
+  refine (authIdealTagQueryImpl_responses_some_preservesInv t₀ d).add fun transcript => ?_
+  unfold authRFReaderQueryImpl
+  refine StateT.preservesInv_bind _ _ _
+    (authRFLookup_mapM_responses_some_preservesInv t₀ d transcript.nonce _) fun pairs => ?_
+  refine StateT.preservesInv_get_bind _ fun st hst => ?_
+  exact StateT.preservesInv_bind _ _ _ (StateT.preservesInv_set_of _ hst) fun _ =>
+    StateT.preservesInv_pure _ _
+
+/-- One `authRFLookup tag nonce` step at a point distinct from `t₀` preserves `responses t₀ = none`.
+The looked-up point `(tag, nonce)` differs from `t₀`, so a cache miss writes elsewhere. -/
+private lemma authRFLookup_responses_none_preservesInv
+    (t₀ : TagId × Nonce) (tag : TagId) (nonce : Nonce) (hne : (tag, nonce) ≠ t₀) :
+    StateT.PreservesInv
+      (authRFLookup Digest tag nonce)
+      (fun st => st.responses t₀ = none) := by
+  unfold authRFLookup
+  refine StateT.preservesInv_get_bind _ fun st hst => ?_
+  cases hresp : st.responses (tag, nonce) with
+  | some out => exact StateT.preservesInv_pure _ _
+  | none =>
+    refine StateT.preservesInv_bind _ _ _ (StateT.preservesInv_monadLift _ _) fun i => ?_
+    refine StateT.preservesInv_bind _ _ _ (StateT.preservesInv_set_of _ ?_) fun _ =>
+      StateT.preservesInv_pure _ _
+    change (st.responses.cacheQuery (tag, nonce) i) t₀ = none
+    rw [QueryCache.cacheQuery_of_ne _ _ (fun h => hne h.symm)]
+    exact hst
+
+/-- The reader's `mapM` of `authRFLookup` at a nonce different from `t₀.2` preserves
+`responses t₀ = none`: every looked-up point `(tag, nonce)` differs from `t₀`. -/
+private lemma authRFLookup_mapM_responses_none_preservesInv
+    (t₀ : TagId × Nonce) (nonce : Nonce) (hne : nonce ≠ t₀.2) (tags : List TagId) :
+    StateT.PreservesInv
+      (tags.mapM (fun tag => do
+        let dg ← authRFLookup Digest tag nonce
+        pure (tag, dg)))
+      (fun st => st.responses t₀ = none) :=
+  StateT.preservesInv_mapM _ (fun tag => StateT.preservesInv_bind _ _ _
+    (authRFLookup_responses_none_preservesInv t₀ tag nonce fun h => hne (congrArg Prod.snd h))
+    fun _ => StateT.preservesInv_pure _ _) tags
+
+/-- A weighted sum of two event probabilities is the expectation of the weighted indicators. -/
+private lemma prEvent_add_mul_prEvent_eq_wp {α : Type} (oa : ProbComp α) (A B : α → Prop)
+    [DecidablePred A] [DecidablePred B] (ε : ℝ≥0∞) :
+    Pr{let x ← oa}[A x] + ε * Pr{let x ← oa}[B x] =
+      ProgramLogic.wp oa (fun x => (if A x then 1 else 0) + ε * (if B x then 1 else 0)) := by
+  rw [ProgramLogic.wp_add, ProgramLogic.wp_mul_const, ← ProgramLogic.prEvent_eq_wp_indicator,
+    ← ProgramLogic.prEvent_eq_wp_indicator]
+
+/-- One `authRFLookup tag nonce` step at the point `t₀` itself, starting from `responses t₀ = none`
+(so it is a genuine cache miss), draws a single fresh uniform digest into `t₀`: the probability that
+`t₀` ends holding any fixed `v₀` is at most `maxDigestProb`, and it never stays `none`. -/
+private lemma authRFLookup_miss_bound
+    (maxDigestProb : ℝ≥0∞)
+    (hmax : ∀ v : Digest, Pr{let d ← ($ᵗ Digest : ProbComp Digest)}[d = v] ≤ maxDigestProb)
+    (t₀ : TagId × Nonce) (v₀ : Digest)
+    (st : AuthIdealState TagId Nonce Digest)
+    (hnone : st.responses t₀ = none) :
+    Pr{let p ← (authRFLookup Digest t₀.1 t₀.2).run st}[p.2.responses t₀ = some v₀] ≤
+      maxDigestProb ∧
+    Pr{let p ← (authRFLookup Digest t₀.1 t₀.2).run st}[p.2.responses t₀ = none] = 0 := by
+  classical
+  have hrun : (authRFLookup Digest t₀.1 t₀.2).run st =
+      ((fun d => (d, ({ st with responses := st.responses.cacheQuery t₀ d } :
+          AuthIdealState TagId Nonce Digest))) <$> ($ᵗ Digest : ProbComp Digest)) := by
+    unfold authRFLookup
+    simp only [StateT.run_bind, StateT.run_get, pure_bind]
+    rw [show st.responses (t₀.1, t₀.2) = none from (Prod.mk.eta ▸ hnone)]
+    simp only [StateT.run_bind, StateT.run_monadLift, monadLift_eq_self, bind_pure_comp,
+      StateT.run_map, StateT.run_set, map_pure, Functor.map_map]
+  rw [hrun, prEvent_map, prEvent_map]
+  refine ⟨le_of_eq_of_le (prEvent_congr _ _ (fun d => d = v₀) fun d => ?_) (hmax v₀), ?_⟩
+  · change (st.responses.cacheQuery t₀ d) t₀ = some v₀ ↔ d = v₀
+    rw [QueryCache.cacheQuery_self]
+    exact Option.some_inj
+  · refine prEvent_eq_zero_of_forall_not _ _ fun d => ?_
+    change ¬ (st.responses.cacheQuery t₀ d) t₀ = none
+    rw [QueryCache.cacheQuery_self]
+    exact Option.some_ne_none d
+
+/-- The reader's `mapM` of `authRFLookup` over a nodup list of tags that contains `t₀.1`, run at
+nonce `t₀.2`, fills the cache point `t₀` with exactly one fresh uniform draw: starting from
+`responses t₀ = none`, the probability the final state has `t₀ ↦ v₀` plus `maxDigestProb` times the
+probability `t₀` is still `none` is at most `maxDigestProb`. -/
+private lemma authRFLookup_mapM_miss_bound
+    (maxDigestProb : ℝ≥0∞)
+    (hmax : ∀ v : Digest, Pr{let d ← ($ᵗ Digest : ProbComp Digest)}[d = v] ≤ maxDigestProb)
+    (t₀ : TagId × Nonce) (v₀ : Digest) :
+    ∀ (tags : List TagId), tags.Nodup → t₀.1 ∈ tags →
+      ∀ (st : AuthIdealState TagId Nonce Digest), st.responses t₀ = none →
+        Pr{let p ← (tags.mapM (fun tag => do
+            let dg ← authRFLookup Digest tag t₀.2
+            pure (tag, dg))).run st}[p.2.responses t₀ = some v₀] +
+          maxDigestProb *
+            Pr{let p ← (tags.mapM (fun tag => do
+              let dg ← authRFLookup Digest tag t₀.2
+              pure (tag, dg))).run st}[p.2.responses t₀ = none] ≤
+        maxDigestProb := by
+  classical
+  intro tags
+  induction tags with
+  | nil => intro _ hmem; exact absurd hmem (List.not_mem_nil)
+  | cons hd tl ih =>
+    intro hnodup hmem st hnone
+    rw [prEvent_add_mul_prEvent_eq_wp, List.mapM_cons]
+    simp only [bind_pure_comp, StateT.run_bind, StateT.run_map, ProgramLogic.wp_bind,
+      ProgramLogic.wp_map, Function.comp_def]
+    by_cases hhd : hd = t₀.1
+    · -- Head lookup is at `t₀` itself: a cache miss that draws the single fresh digest.
+      subst hhd
+      have hlook := authRFLookup_miss_bound (TagId := TagId) (Nonce := Nonce) (Digest := Digest)
+        maxDigestProb hmax t₀ v₀ st hnone
+      -- After the head lookup `t₀` is pinned, so the tail `mapM` keeps `t₀` filled.
+      have hpin : ∀ q ∈ support
+          ((authRFLookup Digest t₀.1 t₀.2).run st),
+          ∃ d, q.2.responses t₀ = some d := by
+        intro q hq
+        unfold authRFLookup at hq
+        simp only [StateT.run_bind, StateT.run_get, pure_bind] at hq
+        rw [show st.responses (t₀.1, t₀.2) = none from hnone] at hq
+        simp only [StateT.run_bind, StateT.run_monadLift, monadLift_eq_self, bind_pure_comp,
+          StateT.run_map, StateT.run_set, support_bind, support_uniformSample, Set.mem_univ,
+          Set.mem_iUnion, support_map, Set.mem_image, support_pure, Set.mem_singleton_iff] at hq
+        obtain ⟨i, -, x, rfl, rfl⟩ := hq
+        exact ⟨i.1, QueryCache.cacheQuery_self _ _ _⟩
+      refine le_trans (ProgramLogic.wp_mono_of_support _ (post' := fun q =>
+        if q.2.responses t₀ = some v₀ then 1 else 0) fun q hq => ?_) ?_
+      · obtain ⟨d, hqd⟩ := hpin q hq
+        refine ProgramLogic.wp_le_const_of_support _ fun r hr => ?_
+        have hrd := authRFLookup_mapM_responses_some_preservesInv (TagId := TagId)
+          (Nonce := Nonce) (Digest := Digest) t₀ d t₀.2 tl q.2 hqd r hr
+        simp [hrd, hqd]
+      · rw [← ProgramLogic.prEvent_eq_wp_indicator]
+        exact hlook.1
+    · -- Head lookup is at a tag `≠ t₀.1`: the point `(hd, t₀.2) ≠ t₀`, so `t₀` stays `none`.
+      have hmemtl : t₀.1 ∈ tl := by
+        rcases List.mem_cons.1 hmem with h | h
+        · exact absurd h.symm hhd
+        · exact h
+      have hnoduptl : tl.Nodup := (List.nodup_cons.1 hnodup).2
+      have hne : (hd, t₀.2) ≠ t₀ := by
+        intro hc
+        exact hhd (congrArg Prod.fst hc)
+      have hpres := authRFLookup_responses_none_preservesInv (TagId := TagId) (Nonce := Nonce)
+        (Digest := Digest) t₀ hd t₀.2 hne
+      refine ProgramLogic.wp_le_const_of_support _ fun q hq => ?_
+      have h := ih hnoduptl hmemtl q.2 (hpres st hnone q hq)
+      rwa [prEvent_add_mul_prEvent_eq_wp] at h
+
+/-- Single-step random-oracle bound for a cache point `t₀` that is not yet filled: after one
+`authRFQueryImpl` query step, the probability that `t₀` ends holding `v₀` plus `maxDigestProb`
+times the probability that `t₀` is still unfilled is at most `maxDigestProb`.
+
+A query step fills `t₀` (if at all) with a single fresh uniform `Digest` draw, so the event
+`t₀ ↦ v₀` is dominated by `maxDigestProb` times the probability that the step touched `t₀`. -/
+private lemma prEvent_authRFQueryImpl_step_core [Fintype TagId] [SampleableType Nonce]
+    [DecidableEq Digest]
+    (maxDigestProb : ℝ≥0∞)
+    (hmax : ∀ v : Digest, Pr{let d ← ($ᵗ Digest : ProbComp Digest)}[d = v] ≤ maxDigestProb)
+    (t₀ : TagId × Nonce) (v₀ : Digest)
+    (t : AuthOracleSpec TagId Nonce Digest |>.Domain)
+    (st : AuthIdealState TagId Nonce Digest)
+    (hnone : st.responses t₀ = none) :
+    Pr{let p ← (authRFQueryImpl TagId Nonce Digest t).run st}[p.2.responses t₀ = some v₀] +
+      maxDigestProb *
+        Pr{let p ← (authRFQueryImpl TagId Nonce Digest t).run st}[p.2.responses t₀ = none] ≤
+      maxDigestProb := by
+  classical
+  rw [prEvent_add_mul_prEvent_eq_wp]
+  cases t with
+  | inl tag =>
+    have htag : (authRFQueryImpl TagId Nonce Digest (Sum.inl tag)).run st =
+        (authIdealTagQueryImpl (TagId := TagId) (Nonce := Nonce) (Digest := Digest) tag).run st :=
+      rfl
+    rw [htag]
+    -- Reduce the tag handler to a `nonce`-bind whose body either fills `t₀` or leaves it `none`.
+    have hrun : (authIdealTagQueryImpl (TagId := TagId) (Nonce := Nonce) (Digest := Digest)
+        tag).run st =
+        (($ᵗ Nonce : ProbComp Nonce) >>= fun nonce =>
+          (match st.responses (tag, nonce) with
+            | some out => pure
+                (({ nonce := nonce, auth := out } : TagTranscript Nonce Digest),
+                  ({ responses := st.responses,
+                     honestOutputs :=
+                       insert (tag,
+                         ({ nonce := nonce, auth := out } : TagTranscript Nonce Digest))
+                         st.honestOutputs,
+                     readerForged := st.readerForged } :
+                    AuthIdealState TagId Nonce Digest))
+            | none => (($ᵗ Digest : ProbComp Digest) >>= fun out => pure
+                (({ nonce := nonce, auth := out } : TagTranscript Nonce Digest),
+                  ({ responses := st.responses.cacheQuery (tag, nonce) out,
+                     honestOutputs :=
+                       insert (tag,
+                         ({ nonce := nonce, auth := out } : TagTranscript Nonce Digest))
+                         st.honestOutputs,
+                     readerForged := st.readerForged } :
+                    AuthIdealState TagId Nonce Digest)))) :
+            ProbComp (TagTranscript Nonce Digest × AuthIdealState TagId Nonce Digest)) := by
+      unfold authIdealTagQueryImpl
+      simp only [bind_pure_comp, pure_bind, StateT.run_bind, StateT.run_get, StateT.run_monadLift,
+        monadLift_eq_self, bind_map_left]
+      refine bind_congr fun nonce => ?_
+      cases hresp : st.responses (tag, nonce) with
+      | some out =>
+        simp only [StateT.run_map, StateT.run_set, map_pure]
+      | none =>
+        simp only [StateT.run_bind, StateT.run_monadLift, monadLift_eq_self, bind_pure_comp,
+          StateT.run_map, StateT.run_set, map_pure, Functor.map_map]
+    have key : ProgramLogic.wp ((authIdealTagQueryImpl (TagId := TagId) (Nonce := Nonce)
+        (Digest := Digest) tag).run st)
+        (fun p : TagTranscript Nonce Digest × AuthIdealState TagId Nonce Digest =>
+          (if p.2.responses t₀ = some v₀ then 1 else 0) +
+            maxDigestProb * (if p.2.responses t₀ = none then 1 else 0)) ≤ maxDigestProb := by
+      rw [hrun, ProgramLogic.wp_bind]
+      refine ProgramLogic.wp_le_const_of_support _ fun nonce _ => ?_
+      by_cases hk : (tag, nonce) = t₀
+      · -- The tag step draws the fresh digest at `t₀` itself.
+        subst hk
+        simp only [hnone, ProgramLogic.wp_bind, ProgramLogic.wp_pure, QueryCache.cacheQuery_self,
+          Option.some_inj, reduceCtorEq, ite_false, mul_zero, add_zero]
+        rw [← ProgramLogic.prEvent_eq_wp_indicator]
+        exact hmax v₀
+      · -- Any other point leaves `t₀` unfilled.
+        have hne : t₀ ≠ (tag, nonce) := fun h => hk h.symm
+        cases hresp : st.responses (tag, nonce) with
+        | some out =>
+          simp [hnone]
+        | none =>
+          simp only [ProgramLogic.wp_bind, ProgramLogic.wp_pure]
+          refine ProgramLogic.wp_le_const_of_support _ fun out _ => ?_
+          simp [QueryCache.cacheQuery_of_ne _ _ hne, hnone]
+    exact key
+  | inr transcript =>
+    have hrd : (authRFQueryImpl TagId Nonce Digest (Sum.inr transcript)).run st =
+        (authRFReaderQueryImpl (TagId := TagId) (Nonce := Nonce) (Digest := Digest)
+          transcript).run st :=
+      rfl
+    change ProgramLogic.wp ((authRFReaderQueryImpl (TagId := TagId) (Nonce := Nonce)
+        (Digest := Digest) transcript).run st) _ ≤ _
+    -- The reader handler runs the lookup `mapM`, then a `get`/`set` that only touches
+    -- `readerForged`; hence the `responses`-field expectation factors through the `mapM`.
+    have hmapM_run :
+        ProgramLogic.wp ((authRFReaderQueryImpl (TagId := TagId) (Nonce := Nonce)
+            (Digest := Digest) transcript).run st)
+          (fun p => (if p.2.responses t₀ = some v₀ then 1 else 0) +
+            maxDigestProb * (if p.2.responses t₀ = none then 1 else 0)) =
+          ProgramLogic.wp (((Finset.univ : Finset TagId).toList.mapM (fun tag => do
+              let dg ← authRFLookup Digest tag transcript.nonce
+              pure (tag, dg))).run st)
+            (fun p => (if p.2.responses t₀ = some v₀ then 1 else 0) +
+              maxDigestProb * (if p.2.responses t₀ = none then 1 else 0)) := by
+      unfold authRFReaderQueryImpl
+      simp only [bind_pure_comp, StateT.run_bind, StateT.run_get, StateT.run_map,
+        StateT.run_set, map_pure, ProgramLogic.wp_map, Function.comp_def]
+    refine le_of_eq_of_le hmapM_run ?_
+    rw [← prEvent_add_mul_prEvent_eq_wp]
+    by_cases hnonce : transcript.nonce = t₀.2
+    · -- Here `transcript.nonce = t₀.2`, so the lookup `mapM` over `Finset.univ.toList` includes a
+      -- cache-miss lookup at `t₀ = (t₀.1, t₀.2)`, drawing one fresh uniform digest that pins `t₀`.
+      rw [hnonce]
+      exact authRFLookup_mapM_miss_bound (TagId := TagId) (Nonce := Nonce) (Digest := Digest)
+        maxDigestProb hmax t₀ v₀ (Finset.univ : Finset TagId).toList
+        (Finset.nodup_toList _) (Finset.mem_toList.2 (Finset.mem_univ _)) st hnone
+    · -- The lookup `mapM` is at a nonce `≠ t₀.2`, so `t₀` is never touched: stays `none`.
+      have hpres :=
+        authRFLookup_mapM_responses_none_preservesInv (TagId := TagId) (Nonce := Nonce)
+          (Digest := Digest) t₀ transcript.nonce hnonce (Finset.univ : Finset TagId).toList
+      rw [(prEvent_eq_zero_iff _ _).2 fun p hp h => by simp [hpres st hnone p hp] at h, zero_add]
+      exact mul_le_of_le_one_right' (prEvent_le_one _)
+
+/-- Single-point random-oracle bound: a fixed cache point `t₀` is filled by at most one uniform
+draw over the whole `authRFQueryImpl` simulation, so it ends holding any fixed digest `v₀` with
+probability at most `maxDigestProb`. -/
+private lemma prEvent_authRFQueryImpl_responses_eq_le [Fintype TagId] [SampleableType Nonce]
+    [DecidableEq Digest]
+    {α : Type}
+    (maxDigestProb : ℝ≥0∞)
+    (hmax : ∀ v : Digest, Pr{let d ← ($ᵗ Digest : ProbComp Digest)}[d = v] ≤ maxDigestProb)
+    (adversary : OracleComp (AuthOracleSpec TagId Nonce Digest) α)
+    (t₀ : TagId × Nonce) (v₀ : Digest)
+    (st : AuthIdealState TagId Nonce Digest)
+    (hnone : st.responses t₀ = none) :
+    Pr{let z ← (simulateQ (authRFQueryImpl TagId Nonce Digest) adversary).run st}[
+      z.2.responses t₀ = some v₀] ≤ maxDigestProb := by
+  classical
+  -- State-indexed bound: `1` once `t₀ ↦ v₀`, `maxDigestProb` while `t₀` is unfilled, `0` otherwise.
+  set stbound : AuthIdealState TagId Nonce Digest → ℝ≥0∞ := fun st =>
+    if st.responses t₀ = some v₀ then (1 : ℝ≥0∞)
+    else if st.responses t₀ = none then maxDigestProb else 0 with hstbound
+  -- General claim: the win probability from any reachable state is bounded by `stbound`.
+  have hgen : ∀ (adv : OracleComp (AuthOracleSpec TagId Nonce Digest) α)
+      (s : AuthIdealState TagId Nonce Digest),
+      ProgramLogic.wp ((simulateQ (authRFQueryImpl TagId Nonce Digest) adv).run s)
+        (fun z => if z.2.responses t₀ = some v₀ then 1 else 0) ≤ stbound s := by
+    intro adv
+    induction adv using OracleComp.inductionOn with
+    | pure x =>
+      intro s
+      simp only [simulateQ_pure, StateT.run_pure, ProgramLogic.wp_pure, hstbound]
+      split_ifs <;> simp
+    | query_bind t oa ih =>
+      intro s
+      simp only [simulateQ_query_bind, OracleQuery.input_query, StateT.run_bind, monadLift_self,
+        ProgramLogic.wp_bind]
+      refine le_trans (ProgramLogic.wp_mono _ fun p => ih p.1 p.2) ?_
+      -- Three cases on the value held at `t₀` in the pre-state `s`.
+      by_cases hsv : s.responses t₀ = some v₀
+      · -- `t₀` already holds `v₀`, and every step keeps it so.
+        have hpres :=
+          authRFQueryImpl_responses_some_preservesInv (TagId := TagId) (Nonce := Nonce)
+            (Digest := Digest) t₀ v₀ t s hsv
+        refine ProgramLogic.wp_le_const_of_support _ fun p hp => ?_
+        simp [hstbound, hpres p hp, hsv]
+      · by_cases hsn : s.responses t₀ = none
+        · -- `t₀` is unfilled: this is the core per-step bound.
+          have hsplit : ∀ p : (AuthOracleSpec TagId Nonce Digest).Range t ×
+              AuthIdealState TagId Nonce Digest, stbound p.2 ≤
+              (if p.2.responses t₀ = some v₀ then (1 : ℝ≥0∞) else 0) +
+                maxDigestProb * (if p.2.responses t₀ = none then (1 : ℝ≥0∞) else 0) := by
+            intro p
+            simp only [hstbound]
+            by_cases h1 : p.2.responses t₀ = some v₀
+            · simp [h1]
+            · by_cases h2 : p.2.responses t₀ = none
+              · simp [h2]
+              · simp [h1, h2]
+          refine le_trans (ProgramLogic.wp_mono _ hsplit) ?_
+          rw [← prEvent_add_mul_prEvent_eq_wp]
+          simpa [hstbound, hsn] using
+            prEvent_authRFQueryImpl_step_core (TagId := TagId) (Nonce := Nonce)
+              (Digest := Digest) maxDigestProb hmax t₀ v₀ t s hsn
+        · -- `t₀` holds some `d ≠ v₀`, and every step keeps it so.
+          obtain ⟨d, hd⟩ : ∃ d, s.responses t₀ = some d := by
+            cases hc : s.responses t₀ with
+            | none => exact absurd hc hsn
+            | some d => exact ⟨d, rfl⟩
+          have hpres :=
+            authRFQueryImpl_responses_some_preservesInv (TagId := TagId) (Nonce := Nonce)
+              (Digest := Digest) t₀ d t s hd
+          have hdv : d ≠ v₀ := by
+            rintro rfl
+            exact hsv hd
+          refine ProgramLogic.wp_le_const_of_support _ fun p hp => ?_
+          simp [hstbound, hpres p hp, hdv]
+  rw [ProgramLogic.prEvent_eq_wp_indicator]
+  refine (hgen adversary st).trans (le_of_eq ?_)
+  simp [hstbound, hnone]
+
+/-- The reader's per-tag lookup pass: run `authRFLookup` at `nonce` for every tag in `tags`,
+collecting each looked-up `(tag, digest)` pair. This is the `responses`-touching core of
+`authRFReaderQueryImpl`, isolated so that the collision argument can reason about it directly. -/
+noncomputable def authRFReaderLookups
+    (nonce : Nonce) (tags : List TagId) :
+    StateT (AuthIdealState TagId Nonce Digest) ProbComp (List (TagId × Digest)) :=
+  tags.mapM (fun tag => do
+    let dg ← authRFLookup Digest tag nonce
+    pure (tag, dg))
+
+/-- Every looked-up pair produced by `authRFReaderLookups` lands in the final cache: if `(tag, d)`
+occurs in the result list, the final `responses` table holds `(tag, nonce) ↦ d`. Each lookup pins
+its own point, and the tail `mapM` preserves it. -/
+private lemma authRFLookup_mapM_pairs_responses
+    (nonce : Nonce) (tags : List TagId) (st : AuthIdealState TagId Nonce Digest) :
+    ∀ z ∈ support ((authRFReaderLookups (TagId := TagId) (Nonce := Nonce) (Digest := Digest)
+        nonce tags).run st),
+      ∀ p ∈ z.1, z.2.responses (p.1, nonce) = some p.2 := by
+  unfold authRFReaderLookups
+  induction tags generalizing st with
+  | nil =>
+    intro z hz
+    simp only [List.mapM_nil, StateT.run_pure, support_pure, Set.mem_singleton_iff] at hz
+    rcases hz with rfl
+    intro p hp
+    simp at hp
+  | cons hd tl ih =>
+    intro z hz
+    rw [List.mapM_cons] at hz
+    simp only [bind_pure_comp, StateT.run_bind, StateT.run_map, support_bind, support_map,
+      Set.mem_iUnion, Set.mem_image] at hz
+    obtain ⟨r, ⟨lk, hlk, rfl⟩, w, hw, rfl⟩ := hz
+    -- The head lookup at `hd` pins `(hd, nonce) ↦ lk.1` in `lk.2`.
+    have hlook : lk.2.responses (hd, nonce) = some lk.1 := by
+      unfold authRFLookup at hlk
+      simp only [StateT.run_bind, StateT.run_get, pure_bind] at hlk
+      cases hresp : st.responses (hd, nonce) with
+      | some out =>
+        simp only [hresp, StateT.run_pure, support_pure, Set.mem_singleton_iff] at hlk
+        rcases hlk with rfl
+        exact hresp
+      | none =>
+        simp only [hresp, StateT.run_bind, StateT.run_monadLift, monadLift_eq_self,
+          bind_pure_comp, StateT.run_map, StateT.run_set, support_bind, support_uniformSample,
+          Set.mem_univ, Set.mem_iUnion, support_map, Set.mem_image, support_pure,
+          Set.mem_singleton_iff] at hlk
+        obtain ⟨i, -, x, rfl, rfl⟩ := hlk
+        exact QueryCache.cacheQuery_self _ _ _
+    intro p hp
+    rcases List.mem_cons.1 hp with rfl | hp'
+    · -- `p` is the head pair `(hd, lk.1)`: the tail `mapM` keeps `(hd, nonce)` pinned.
+      exact authRFLookup_mapM_responses_some_preservesInv (TagId := TagId) (Nonce := Nonce)
+        (Digest := Digest) (hd, nonce) lk.1 nonce tl lk.2 hlook w hw
+    · -- `p` is in the tail pairs: apply the induction hypothesis.
+      exact ih lk.2 w hw p hp'
+
+/-- `authRFReaderLookups` only writes the `responses` table: the observable logs `honestOutputs`
+and `readerForged` are untouched by every reachable outcome. -/
+lemma authRFLookup_mapM_logs_eq
+    (nonce : Nonce) (tags : List TagId) (st : AuthIdealState TagId Nonce Digest) :
+    ∀ z ∈ support ((authRFReaderLookups (TagId := TagId) (Nonce := Nonce) (Digest := Digest)
+        nonce tags).run st),
+      z.2.honestOutputs = st.honestOutputs ∧ z.2.readerForged = st.readerForged := by
+  unfold authRFReaderLookups
+  induction tags generalizing st with
+  | nil =>
+    intro z hz
+    simp only [List.mapM_nil, StateT.run_pure, support_pure, Set.mem_singleton_iff] at hz
+    rcases hz with rfl
+    exact ⟨rfl, rfl⟩
+  | cons hd tl ih =>
+    intro z hz
+    rw [List.mapM_cons] at hz
+    simp only [bind_pure_comp, StateT.run_bind, StateT.run_map, support_bind, support_map,
+      Set.mem_iUnion, Set.mem_image] at hz
+    obtain ⟨r, ⟨lk, hlk, rfl⟩, w, hw, rfl⟩ := hz
+    have hhead : lk.2.honestOutputs = st.honestOutputs ∧ lk.2.readerForged = st.readerForged := by
+      unfold authRFLookup at hlk
+      simp only [StateT.run_bind, StateT.run_get, pure_bind] at hlk
+      cases hresp : st.responses (hd, nonce) with
+      | some out =>
+        simp only [hresp, StateT.run_pure, support_pure, Set.mem_singleton_iff] at hlk
+        rcases hlk with rfl
+        exact ⟨rfl, rfl⟩
+      | none =>
+        simp only [hresp, StateT.run_bind, StateT.run_monadLift, monadLift_eq_self,
+          bind_pure_comp, StateT.run_map, StateT.run_set, support_bind, support_uniformSample,
+          Set.mem_univ, Set.mem_iUnion, support_map, Set.mem_image, support_pure,
+          Set.mem_singleton_iff] at hlk
+        obtain ⟨i, -, x, rfl, rfl⟩ := hlk
+        exact ⟨rfl, rfl⟩
+    obtain ⟨htail₁, htail₂⟩ := ih lk.2 w hw
+    exact ⟨htail₁.trans hhead.1, htail₂.trans hhead.2⟩
+
+/-- Per-reader-step collision bound. When the pre-state has no recorded forgeries and every cached
+cell in the queried nonce's column belongs to `honestOutputs`, one `authRFReaderQueryImpl` step
+records a forgery with probability at most `|TagId| * maxDigestProb`.
+
+A reader step makes one fresh random-oracle draw per tag at the transcript's nonce. A cached cell
+in that column cannot become a forgery: a match against `transcript.auth` would place
+`(tag, transcript)` inside `honestOutputs`, which forgeries exclude. An uncached cell can match the
+adversary-chosen authenticator with probability at most `maxDigestProb`. -/
+lemma authRFReaderStep_forge_le [Fintype TagId] [SampleableType Nonce] [DecidableEq Digest]
+    (transcript : TagTranscript Nonce Digest)
+    (st : AuthIdealState TagId Nonce Digest)
+    (maxDigestProb : ℝ≥0∞)
+    (hmax : ∀ v : Digest, Pr{let d ← ($ᵗ Digest : ProbComp Digest)}[d = v] ≤ maxDigestProb)
+    (hforged : st.readerForged = ∅)
+    (hcol : ∀ tag : TagId, ∀ d : Digest,
+      st.responses (tag, transcript.nonce) = some d →
+        (tag, ⟨transcript.nonce, d⟩) ∈ st.honestOutputs) :
+    Pr{let z ← (authRFReaderQueryImpl (TagId := TagId) (Nonce := Nonce) (Digest := Digest)
+        transcript).run st}[z.2.readerForged ≠ ∅] ≤
+      (Fintype.card TagId : ℝ≥0∞) * maxDigestProb := by
+  classical
+  -- Abbreviate the per-tag lookup pass and the forged-tag set extracted from its result.
+  set lookups := (authRFReaderLookups (TagId := TagId) (Nonce := Nonce) (Digest := Digest)
+    transcript.nonce (Finset.univ : Finset TagId).toList).run st with hlookups
+  set newForged : List (TagId × Digest) → Finset TagId := fun pairs =>
+    ((pairs.filter fun p => decide (p.2 = transcript.auth ∧
+      (p.1, transcript) ∉ st.honestOutputs)).map Prod.fst).toFinset with hnewForged
+  -- The reader run is the lookup pass followed by a pure log update; push the event through.
+  have hmap :
+      Pr{let z ← (authRFReaderQueryImpl (TagId := TagId) (Nonce := Nonce) (Digest := Digest)
+          transcript).run st}[z.2.readerForged ≠ ∅] =
+        Pr{let mp ← lookups}[(mp.2.readerForged ∪
+          (((mp.1.filter fun p : TagId × Digest => decide (p.2 = transcript.auth ∧
+            (p.1, transcript) ∉ mp.2.honestOutputs)).map Prod.fst).toFinset.image
+              (·, transcript))) ≠ ∅] := by
+    rw [hlookups]
+    unfold authRFReaderQueryImpl authRFReaderLookups
+    simp only [bind_pure_comp, StateT.run_bind, StateT.run_get, StateT.run_map,
+      StateT.run_set, map_pure, Functor.map_map]
+  rw [hmap]
+  -- Forge ⇒ some tag lies in `newForged`, which forces a cached-or-fresh match at its column.
+  refine le_trans (prEvent_mono_of_support _ _
+    (fun mp => ∃ tag ∈ (Finset.univ : Finset TagId), tag ∈ newForged mp.1) fun mp hmp hne => ?_) ?_
+  · obtain ⟨hho, hrf⟩ := authRFLookup_mapM_logs_eq (TagId := TagId) (Nonce := Nonce)
+      (Digest := Digest) transcript.nonce (Finset.univ : Finset TagId).toList st mp hmp
+    rw [hho, hrf, hforged, Finset.empty_union] at hne
+    obtain ⟨x, hx⟩ := Finset.nonempty_iff_ne_empty.mpr hne
+    obtain ⟨tag, htag, rfl⟩ := Finset.mem_image.mp hx
+    exact ⟨tag, Finset.mem_univ tag, htag⟩
+  refine le_trans (prEvent_exists_finset_le (Finset.univ : Finset TagId) lookups
+    (fun tag mp => tag ∈ newForged mp.1)) ?_
+  -- Per-tag: cached cells cannot forge; uncached cells match with probability ≤ maxDigestProb.
+  have hper : ∀ tag : TagId,
+      Pr{let mp ← lookups}[tag ∈ newForged mp.1] ≤ maxDigestProb := by
+    intro tag
+    by_cases hcached : ∃ d, st.responses (tag, transcript.nonce) = some d
+    · -- Cached column cell: a match would land in `honestOutputs`, so it is never forged.
+      obtain ⟨d, hd⟩ := hcached
+      refine le_of_eq_of_le ((prEvent_eq_zero_iff _ _).2 fun mp hmp hmem => ?_) zero_le
+      simp only [hnewForged, List.mem_toFinset, List.mem_map, List.mem_filter,
+        decide_eq_true_eq] at hmem
+      obtain ⟨p, ⟨hpmem, hpauth, hpnh⟩, rfl⟩ := hmem
+      have hpresp := authRFLookup_mapM_pairs_responses (TagId := TagId) (Nonce := Nonce)
+        (Digest := Digest) transcript.nonce (Finset.univ : Finset TagId).toList st mp hmp p hpmem
+      -- The cached cell keeps its digest `d`; a forgery would need `p.2 = d = transcript.auth`.
+      have hcell : st.responses (p.1, transcript.nonce) = some d := hd
+      have hpd : mp.2.responses (p.1, transcript.nonce) = some d :=
+        authRFLookup_mapM_responses_some_preservesInv (TagId := TagId) (Nonce := Nonce)
+          (Digest := Digest) (p.1, transcript.nonce) d transcript.nonce
+          (Finset.univ : Finset TagId).toList st hcell mp hmp
+      have hpd' : p.2 = d := (Option.some.injEq _ _).mp (hpresp.symm.trans hpd)
+      have hhonest : (p.1, transcript) ∈ st.honestOutputs := by
+        have h := hcol p.1 d hcell
+        rw [← hpd', hpauth, show (⟨transcript.nonce, transcript.auth⟩ :
+          TagTranscript Nonce Digest) = transcript from rfl] at h
+        exact h
+      exact hpnh hhonest
+    · -- Uncached column cell: bounded by the single-step random-oracle bound.
+      simp only [not_exists] at hcached
+      have hnone : st.responses (tag, transcript.nonce) = none := by
+        cases hc : st.responses (tag, transcript.nonce) with
+        | none => rfl
+        | some d => exact absurd hc (hcached d)
+      have hstepcore := prEvent_authRFQueryImpl_step_core (TagId := TagId) (Nonce := Nonce)
+        (Digest := Digest) maxDigestProb hmax (tag, transcript.nonce) transcript.auth
+        (Sum.inr transcript) st hnone
+      have hreaderResp :
+          Pr{let mp ← lookups}[mp.2.responses (tag, transcript.nonce) = some transcript.auth] ≤
+            maxDigestProb := by
+        have hpush :
+            Pr{let p ← (authRFQueryImpl TagId Nonce Digest (Sum.inr transcript)).run st}[
+                p.2.responses (tag, transcript.nonce) = some transcript.auth] =
+              Pr{let mp ← lookups}[
+                mp.2.responses (tag, transcript.nonce) = some transcript.auth] := by
+          change Pr{let p ← (authRFReaderQueryImpl (TagId := TagId) (Nonce := Nonce)
+            (Digest := Digest) transcript).run st}[_] = _
+          rw [hlookups]
+          unfold authRFReaderQueryImpl authRFReaderLookups
+          simp only [bind_pure_comp, StateT.run_bind, StateT.run_get, StateT.run_map,
+            StateT.run_set, map_pure, Functor.map_map]
+        rw [← hpush]
+        exact le_trans (le_add_right le_rfl) hstepcore
+      refine le_trans (prEvent_mono_of_support _ _ _ fun mp hmp hmem => ?_) hreaderResp
+      simp only [hnewForged, List.mem_toFinset, List.mem_map, List.mem_filter,
+        decide_eq_true_eq] at hmem
+      obtain ⟨p, ⟨hpmem, hpauth, _⟩, rfl⟩ := hmem
+      have hpresp := authRFLookup_mapM_pairs_responses (TagId := TagId) (Nonce := Nonce)
+        (Digest := Digest) transcript.nonce (Finset.univ : Finset TagId).toList st mp hmp p hpmem
+      rw [hpresp, hpauth]
+  exact le_trans (Finset.sum_le_sum fun tag _ => hper tag)
+    (le_of_eq (by simp [Finset.sum_const, Finset.card_univ, nsmul_eq_mul, mul_comm]))
+
+end Theorems
+
+end PRFTagReader

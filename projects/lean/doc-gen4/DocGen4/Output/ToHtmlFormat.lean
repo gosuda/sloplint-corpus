@@ -1,0 +1,161 @@
+/-
+Copyright (c) 2021 Wojciech Nawrocki. All rights reserved.
+Released under Apache 2.0 license as described in the file LICENSE.
+
+Authors: Wojciech Nawrocki, Sebastian Ullrich, Henrik Böving
+-/
+import Lean.Data.Json
+import Lean.Parser
+import Lean.Data.Html
+
+deprecated_module "use Lean.Data.Html instead" (since := "2026-09-16")
+
+namespace DocGen4
+
+open Lean
+
+namespace Html
+
+
+def escape (s : String) : String := Id.run do
+  let mut out := ""
+  let mut i := s.startPos
+  let mut j := s.startPos
+  while h : j ≠ s.endPos do
+    let c := j.get h
+    if let some esc := subst c then
+      out := out ++ s.extract i j ++ esc
+      j := j.next h
+      i := j
+    else
+      j := j.next h
+  if i = s.startPos then s  -- no escaping needed, return original
+  else out ++ s.extract i j
+where
+  subst : Char → Option String
+    | '&' => some "&amp;"
+    | '<' => some "&lt;"
+    | '>' => some "&gt;"
+    | '"' => some "&quot;"
+    | _ => none
+
+def attributesToString (attrs : Array (String × String)) :String :=
+  attrs.foldl (fun acc (k, v) => acc ++ " " ++ k ++ "=\"" ++ escape v ++ "\"") ""
+
+partial def textLength : Html → Nat
+  | .raw s => s.length  -- measures lengths of escape sequences too!
+  | .text s => s.length
+  | .element _ _ c => textLength c
+  | .seq s => s.foldl (· + textLength ·) 0
+
+end Html
+
+namespace Jsx
+open Parser PrettyPrinter
+
+declare_syntax_cat jsxElement
+declare_syntax_cat jsxChild
+
+-- JSXTextCharacter : SourceCharacter but not one of {, <, > or }
+def jsxText : Parser :=
+  withAntiquot (mkAntiquot "jsxText" `jsxText) {
+    fn := fun c s =>
+      let startPos := s.pos
+      let s := takeWhile1Fn (!"[{<>}]$".contains ·) "expected JSX text" c s
+      mkNodeToken `jsxText startPos true c s }
+
+@[combinator_formatter DocGen4.Jsx.jsxText] def jsxText.formatter : Formatter := pure ()
+@[combinator_parenthesizer DocGen4.Jsx.jsxText] def jsxText.parenthesizer : Parenthesizer := pure ()
+
+syntax jsxAttrName := rawIdent <|> str
+syntax jsxAttrVal := str <|> group("{" term "}")
+syntax jsxSimpleAttr := jsxAttrName "=" jsxAttrVal
+syntax jsxAttrSpread := "[" term "]"
+syntax jsxAttr := jsxSimpleAttr <|> jsxAttrSpread
+
+syntax "<" rawIdent jsxAttr* "/>" : jsxElement
+syntax "<" rawIdent jsxAttr* ">" jsxChild* "</" rawIdent ">" : jsxElement
+
+syntax jsxText      : jsxChild
+syntax "{" term "}" : jsxChild
+syntax "[" term "]" : jsxChild
+syntax jsxElement   : jsxChild
+
+scoped syntax:max jsxElement : term
+
+def translateAttrs (attrs : Array (TSyntax `DocGen4.Jsx.jsxAttr)) : MacroM (TSyntax `term) := do
+  let mut as ← `(#[])
+  for attr in attrs.map TSyntax.raw do
+    as ← match attr with
+    | `(jsxAttr| $n:jsxAttrName=$v:jsxAttrVal) =>
+      let n ← match n with
+        | `(jsxAttrName| $n:str) => pure n
+        | `(jsxAttrName| $n:ident) => pure <| quote (toString n.getId)
+        | _ => Macro.throwUnsupported
+      let v ← match v with
+        | `(jsxAttrVal| {$v}) => pure v
+        | `(jsxAttrVal| $v:str) => pure v
+        | _ => Macro.throwUnsupported
+      `(($as).push ($n, ($v : String)))
+    | `(jsxAttr| [$t]) => `($as ++ ($t : Array (String × String)))
+    | _ => Macro.throwUnsupported
+  return as
+
+private def htmlHelper (n : Syntax) (children : Array Syntax) (m : Syntax) : MacroM (String × (TSyntax `term)):= do
+  unless n.getId == m.getId do
+    withRef m <| Macro.throwError s!"Leading and trailing part of tags don't match: '{n}', '{m}'"
+  let mut cs ← `(#[])
+  for child in children do
+    cs ← match child with
+    | `(jsxChild|$t:jsxText)    => `(($cs).push (Html.text $(quote t.raw[0]!.getAtomVal)))
+    -- TODO(WN): elab as list of children if type is `t Html` where `Foldable t`
+    | `(jsxChild|{$t})          => `(($cs).push ($t : Html))
+    | `(jsxChild|[$t])          => `($cs ++ ($t : Array Html))
+    | `(jsxChild|$e:jsxElement) => `(($cs).push ($e:jsxElement : Html))
+    | _                         => Macro.throwUnsupported
+  let tag := toString n.getId
+  pure <| (tag, cs)
+
+macro_rules
+  | `(<$n $attrs* />) => do
+    let kind := quote (toString n.getId)
+    let attrs ← translateAttrs attrs
+    `(Html.element $kind $attrs (.seq #[]))
+  | `(<$n $attrs* >$children*</$m>) => do
+    let (tag, children) ← htmlHelper n children m
+    `(Html.element $(quote tag) $(← translateAttrs attrs) (.seq $children))
+
+end Jsx
+
+/-- A type which implements `ToHtmlFormat` will be visualized
+as the resulting HTML in editors which support it. -/
+class ToHtmlFormat (α : Type u) where
+  formatHtml : α → Html
+
+/-! ## Deprecation aliases -/
+-- TODO: Remove aliases later.
+
+-- Constants with same name and type are re-exported in the old namespace.
+export Lean (Html Html.text Html.raw)
+
+-- Constants whose name or type changed become deprecated protected abbrevs in the old namespace.
+set_option linter.unusedVariables false in
+@[deprecated Lean.Html.element +typeChanged (since := "2026-09-02")]
+protected abbrev Html.element (tag : String) (flatten : Bool) (attrs : Array (String × String)) (children : Array Html) :=
+  Lean.Html.element tag attrs (.ofCollection children)
+
+@[deprecated Lean.Html.render (since := "2026-09-02")]
+protected abbrev Html.toString (html : Html) : String :=
+  Lean.Html.render html
+
+end DocGen4
+
+-- Constants whose name or type changed, and which are commonly used with dot notation,
+-- also get a deprecated alias in the new namespace.
+namespace Lean.Html
+
+@[deprecated Lean.Html.render (since := "2026-09-02")]
+protected abbrev toString (html : Html) : String :=
+  Lean.Html.render html
+
+end Lean.Html

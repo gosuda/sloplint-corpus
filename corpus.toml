@@ -3799,3 +3799,708 @@ added_by = "PopGo3Public"
 added_on = "2026-12-12"
 reason = "Local LLM runtime: model runner and API server"
 notice_present_upstream = false
+
+[[project]]
+name = "lean-repl"
+language = "lean"
+url = "https://github.com/leanprover-community/repl"
+rev = "7cd717a51e67c03a812db605c9a3478b3c1d6bce"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["REPL/**"]
+exclude = [".lake/**", "lake-packages/**"]
+tree_hash = "sha256:4788b0ff26c9591b472d1c6ff7cc7c98b71e06499565d277edc3c349776c5806"
+added_by = "PopLean1Public"
+added_on = "2026-12-12"
+reason = "REPL server"
+notice_present_upstream = false
+
+[[project]]
+name = "mathlib-analysis"
+language = "lean"
+url = "https://github.com/leanprover-community/mathlib4"
+rev = "fc4f59e577feb1a4956671bc04ac18aaaf8cd842"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["Mathlib/Analysis/**"]
+exclude = [".lake/**", "lake-packages/**"]
+tree_hash = "sha256:63111d99a23aa94d178addf15494ef00c1855e7bd17dd31b3cc9e3a3505c7ef1"
+added_by = "PopLean1Public"
+added_on = "2026-12-12"
+reason = "mathlib Analysis area not in corpus"
+notice_present_upstream = false
+
+[[project]]
+name = "mathlib-categorytheory"
+language = "lean"
+url = "https://github.com/leanprover-community/mathlib4"
+rev = "fc4f59e577feb1a4956671bc04ac18aaaf8cd842"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["Mathlib/CategoryTheory/**"]
+exclude = [".lake/**", "lake-packages/**"]
+tree_hash = "sha256:596413944f6d8513031bb4b41e94ad4f6519750676727a7b96d41d473ecbb3ed"
+added_by = "PopLean1Public"
+added_on = "2026-12-12"
+reason = "mathlib CategoryTheory area not in corpus"
+notice_present_upstream = false
+
+[[project]]
+name = "mathlib-topology"
+language = "lean"
+url = "https://github.com/leanprover-community/mathlib4"
+rev = "fc4f59e577feb1a4956671bc04ac18aaaf8cd842"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["Mathlib/Topology/**"]
+exclude = [".lake/**", "lake-packages/**"]
+tree_hash = "sha256:74494e6f7c919f491225a242fa2e01b5d48b995bf22c86545e0ff558568e4111"
+added_by = "PopLean1Public"
+added_on = "2026-12-12"
+reason = "mathlib Topology area not in corpus"
+notice_present_upstream = false
+
+[[project]]
+name = "mathlib-ringtheory"
+language = "lean"
+url = "https://github.com/leanprover-community/mathlib4"
+rev = "fc4f59e577feb1a4956671bc04ac18aaaf8cd842"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["Mathlib/RingTheory/**"]
+exclude = [".lake/**", "lake-packages/**"]
+tree_hash = "sha256:96a0e0c9fe13cc5c6fa6d30c00c3db3a3bf238f9bf08088cb74431e3e3e05043"
+added_by = "PopLean1Public"
+added_on = "2026-12-12"
+reason = "mathlib RingTheory area not in corpus"
+notice_present_upstream = false
+
+[[project]]
+name = "mathlib-measuretheory"
+language = "lean"
+url = "https://github.com/leanprover-community/mathlib4"
+rev = "fc4f59e577feb1a4956671bc04ac18aaaf8cd842"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["Mathlib/MeasureTheory/**"]
+exclude = [".lake/**", "lake-packages/**"]
+tree_hash = "sha256:c80dc973e0a855d83114eca626725391393f1847125aa2b96ffd7b1728732d11"
+added_by = "PopLean1Public"
+added_on = "2026-12-12"
+reason = "mathlib MeasureTheory area not in corpus"
+notice_present_upstream = false
+
+[[project]]
+name = "mathlib-linearalgebra"
+language = "lean"
+url = "https://github.com/leanprover-community/mathlib4"
+rev = "fc4f59e577feb1a4956671bc04ac18aaaf8cd842"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["Mathlib/LinearAlgebra/**"]
+exclude = [".lake/**", "lake-packages/**"]
+tree_hash = "sha256:9b418f3bbd63bf49693687a3f3a5e23646003080970f2b1b86a1d3b3c1f4c3ea"
+added_by = "PopLean1Public"
+added_on = "2026-12-12"
+reason = "mathlib LinearAlgebra area not in corpus"
+notice_present_upstream = false
+
+[[project]]
+name = "mathlib-order"
+language = "lean"
+url = "https://github.com/leanprover-community/mathlib4"
+rev = "fc4f59e577feb1a4956671bc04ac18aaaf8cd842"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["Mathlib/Order/**"]
+exclude = [".lake/**", "lake-packages/**"]
+tree_hash = "sha256:39c706cd02e65035bf2da9c5be0031c9fac2f24294192cdc819f0ace692cfa93"
+added_by = "PopLean1Public"
+added_on = "2026-12-12"
+reason = "mathlib Order area not in corpus"
+notice_present_upstream = false
+
+[[project]]
+name = "mathlib-numbertheory"
+language = "lean"
+url = "https://github.com/leanprover-community/mathlib4"
+rev = "fc4f59e577feb1a4956671bc04ac18aaaf8cd842"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["Mathlib/NumberTheory/**"]
+exclude = [".lake/**", "lake-packages/**"]
+tree_hash = "sha256:baad37f6a10c83420c81824d40747b6d1b6250f6de068c47afb327ecea506f10"
+added_by = "PopLean1Public"
+added_on = "2026-12-12"
+reason = "mathlib NumberTheory area not in corpus"
+notice_present_upstream = false
+
+[[project]]
+name = "mathlib-geometry"
+language = "lean"
+url = "https://github.com/leanprover-community/mathlib4"
+rev = "fc4f59e577feb1a4956671bc04ac18aaaf8cd842"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["Mathlib/Geometry/**"]
+exclude = [".lake/**", "lake-packages/**"]
+tree_hash = "sha256:687a8b0e2521cbbce311e25582f37082004afddc727bfcb3209c80b1a2c07379"
+added_by = "PopLean1Public"
+added_on = "2026-12-12"
+reason = "mathlib Geometry area not in corpus"
+notice_present_upstream = false
+
+[[project]]
+name = "mathlib-combinatorics"
+language = "lean"
+url = "https://github.com/leanprover-community/mathlib4"
+rev = "fc4f59e577feb1a4956671bc04ac18aaaf8cd842"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["Mathlib/Combinatorics/**"]
+exclude = [".lake/**", "lake-packages/**"]
+tree_hash = "sha256:c1c6447e3882e2bfaed1089bce354e5a02be8ba5865d1b64d7f106d5fa5fca91"
+added_by = "PopLean1Public"
+added_on = "2026-12-12"
+reason = "mathlib Combinatorics area not in corpus"
+notice_present_upstream = false
+
+[[project]]
+name = "mathlib-grouptheory"
+language = "lean"
+url = "https://github.com/leanprover-community/mathlib4"
+rev = "fc4f59e577feb1a4956671bc04ac18aaaf8cd842"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["Mathlib/GroupTheory/**"]
+exclude = [".lake/**", "lake-packages/**"]
+tree_hash = "sha256:cf92b525113f3c910116c2a19268bc290c1f012e70ab893dad6126d62c46d9e7"
+added_by = "PopLean1Public"
+added_on = "2026-12-12"
+reason = "mathlib GroupTheory area not in corpus"
+notice_present_upstream = false
+
+[[project]]
+name = "mathlib-algebraicgeometry"
+language = "lean"
+url = "https://github.com/leanprover-community/mathlib4"
+rev = "fc4f59e577feb1a4956671bc04ac18aaaf8cd842"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["Mathlib/AlgebraicGeometry/**"]
+exclude = [".lake/**", "lake-packages/**"]
+tree_hash = "sha256:35d9ea00e5f8a705107f3734b26c1829afcb072f5438653b6052b483ec14ceb2"
+added_by = "PopLean1Public"
+added_on = "2026-12-12"
+reason = "mathlib AlgebraicGeometry area not in corpus"
+notice_present_upstream = false
+
+[[project]]
+name = "mathlib-probability"
+language = "lean"
+url = "https://github.com/leanprover-community/mathlib4"
+rev = "fc4f59e577feb1a4956671bc04ac18aaaf8cd842"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["Mathlib/Probability/**"]
+exclude = [".lake/**", "lake-packages/**"]
+tree_hash = "sha256:67e965691fa7165fb37122095861ece303629bceb437079eae9803cec9b21279"
+added_by = "PopLean1Public"
+added_on = "2026-12-12"
+reason = "mathlib Probability area not in corpus"
+notice_present_upstream = false
+
+[[project]]
+name = "mathlib-algebraictopology"
+language = "lean"
+url = "https://github.com/leanprover-community/mathlib4"
+rev = "fc4f59e577feb1a4956671bc04ac18aaaf8cd842"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["Mathlib/AlgebraicTopology/**"]
+exclude = [".lake/**", "lake-packages/**"]
+tree_hash = "sha256:ff1a510987e88f94127a06bf0d2b066a988dd55e5d8e67650e59455150869ec9"
+added_by = "PopLean1Public"
+added_on = "2026-12-12"
+reason = "mathlib AlgebraicTopology area not in corpus"
+notice_present_upstream = false
+
+[[project]]
+name = "mathlib-fieldtheory"
+language = "lean"
+url = "https://github.com/leanprover-community/mathlib4"
+rev = "fc4f59e577feb1a4956671bc04ac18aaaf8cd842"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["Mathlib/FieldTheory/**"]
+exclude = [".lake/**", "lake-packages/**"]
+tree_hash = "sha256:2188eda47986b51e63f390b5f71cb7ad67ce41fd37abd5df5107bf0713918605"
+added_by = "PopLean1Public"
+added_on = "2026-12-12"
+reason = "mathlib FieldTheory area not in corpus"
+notice_present_upstream = false
+
+[[project]]
+name = "mathlib-small-areas"
+language = "lean"
+url = "https://github.com/leanprover-community/mathlib4"
+rev = "fc4f59e577feb1a4956671bc04ac18aaaf8cd842"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["Mathlib/SetTheory/**", "Mathlib/Computability/**", "Mathlib/RepresentationTheory/**", "Mathlib/ModelTheory/**", "Mathlib/Logic/**", "Mathlib/Dynamics/**", "Mathlib/Condensed/**", "Mathlib/Lean/**", "Mathlib/Util/**", "Mathlib/Control/**", "Mathlib/Basic/**", "Mathlib/InformationTheory/**", "Mathlib/Testing/**"]
+exclude = [".lake/**", "lake-packages/**"]
+tree_hash = "sha256:008f87137b25e438af8816ff300b47b4a7b72e430e8bea75f9037ffb0d0562dc"
+added_by = "PopLean1Public"
+added_on = "2026-12-12"
+reason = "remaining small mathlib areas"
+notice_present_upstream = false
+
+[[project]]
+name = "mathlib-archive"
+language = "lean"
+url = "https://github.com/leanprover-community/mathlib4"
+rev = "fc4f59e577feb1a4956671bc04ac18aaaf8cd842"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["Archive/**", "Counterexamples/**", "Cache/**"]
+exclude = [".lake/**", "lake-packages/**"]
+tree_hash = "sha256:9062385ea5538c8744ae5406d24483fee1c15161026e09f8a0f2f05487256be7"
+added_by = "PopLean1Public"
+added_on = "2026-12-12"
+reason = "archive olympiad/formalized examples, counterexamples and cache tool"
+notice_present_upstream = false
+
+[[project]]
+name = "mathlib-test"
+language = "lean"
+url = "https://github.com/leanprover-community/mathlib4"
+rev = "fc4f59e577feb1a4956671bc04ac18aaaf8cd842"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["MathlibTest/**"]
+exclude = [".lake/**", "lake-packages/**"]
+tree_hash = "sha256:9cd91a289d46337936e3317012ea9d6efa76fc3afc1f62d8a6751f5140e8f11c"
+added_by = "PopLean1Public"
+added_on = "2026-12-12"
+reason = "mathlib test suite files"
+notice_present_upstream = false
+
+[[project]]
+name = "flt-imperial"
+language = "lean"
+url = "https://github.com/ImperialCollegeLondon/FLT"
+rev = "af239faa138b6486dffc930f6db42eac044fc955"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["FLT/**", "FLTTest/**", "blueprint-verso/**"]
+exclude = [".lake/**", "lake-packages/**"]
+tree_hash = "sha256:9e741c5c64249f47adfac9dc5902dfb3bc51dd8ea8a0942d42fea35feb093247"
+added_by = "PopLean1Public"
+added_on = "2026-12-12"
+reason = "Fermat last theorem formalization, large mathlib-style development"
+notice_present_upstream = false
+
+[[project]]
+name = "pnt-plus"
+language = "lean"
+url = "https://github.com/AlexKontorovich/PrimeNumberTheoremAnd"
+rev = "b47896b36cc6e36559189281330930ecf25fae7a"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["PrimeNumberTheoremAnd/**", "examples/**"]
+exclude = [".lake/**", "lake-packages/**"]
+tree_hash = "sha256:e96ed03bdf79d9f30e03aad6082857f9368a188a8e185d2fab47edbd5768fe8d"
+added_by = "PopLean1Public"
+added_on = "2026-12-12"
+reason = "prime number theorem blueprint formalization"
+notice_present_upstream = false
+
+[[project]]
+name = "pfr"
+language = "lean"
+url = "https://github.com/teorth/pfr"
+rev = "33488bffbe72da5f8939701e89d1ccc0d6954ce6"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["PFR/**"]
+exclude = [".lake/**", "lake-packages/**"]
+tree_hash = "sha256:faff4214d867012f7d0297b6477b958d7781ed5e50e20836d9780cae0858d830"
+added_by = "PopLean1Public"
+added_on = "2026-12-12"
+reason = "Polynomial Freiman-Ruzsa formalization"
+notice_present_upstream = false
+
+[[project]]
+name = "duper"
+language = "lean"
+url = "https://github.com/leanprover-community/duper"
+rev = "0958200fe25740c5a171bb2bf67559d631165d59"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["Duper/**"]
+exclude = [".lake/**", "lake-packages/**"]
+tree_hash = "sha256:d5e5caa2b1be539535eb02aab26c4aa4d979675b096ee19cd9a635ae31fb9026"
+added_by = "PopLean1Public"
+added_on = "2026-12-12"
+reason = "superposition theorem prover tactic"
+notice_present_upstream = false
+
+[[project]]
+name = "plausible"
+language = "lean"
+url = "https://github.com/leanprover-community/plausible"
+rev = "10a034bc597af9a00d9a375e525ec4a2cc927a07"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["Plausible/**"]
+exclude = [".lake/**", "lake-packages/**"]
+tree_hash = "sha256:3610f7c0b4b295e73f5a3660cc0a02c7e32339040c654cdbdfd23e0be8c2557c"
+added_by = "PopLean1Public"
+added_on = "2026-12-12"
+reason = "random testing/QC library"
+notice_present_upstream = false
+
+[[project]]
+name = "proofwidgets4"
+language = "lean"
+url = "https://github.com/leanprover-community/ProofWidgets4"
+rev = "5ba14dbfd751c6cabd0e00ec7e483dbb058a4d1a"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["ProofWidgets/**"]
+exclude = [".lake/**", "lake-packages/**"]
+tree_hash = "sha256:ab864fec642d5f6160d5d5d6d210605e80f727b7ca99d7e611080b1b800ecb74"
+added_by = "PopLean1Public"
+added_on = "2026-12-12"
+reason = "widget framework"
+notice_present_upstream = false
+
+[[project]]
+name = "import-graph"
+language = "lean"
+url = "https://github.com/leanprover-community/import-graph"
+rev = "8ed31b1765ebc5b43f2076e6c166c578db04cc12"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["ImportGraph/**"]
+exclude = [".lake/**", "lake-packages/**"]
+tree_hash = "sha256:27baae9c7953fff13f50449eb1e9583dd59a1a290d7cde4de46db9b0fd6f5270"
+added_by = "PopLean1Public"
+added_on = "2026-12-12"
+reason = "import graph analysis tool"
+notice_present_upstream = false
+
+[[project]]
+name = "doc-gen4"
+language = "lean"
+url = "https://github.com/leanprover/doc-gen4"
+rev = "3a97c5d2f472b627f6a28da2ff4aff6ad7949331"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["DocGen4/**"]
+exclude = [".lake/**", "lake-packages/**"]
+tree_hash = "sha256:248bb86f6cfe271058e21dbbcf1629c419eb552823c815a82f331682cb48b204"
+added_by = "PopLean1Public"
+added_on = "2026-12-12"
+reason = "documentation generator"
+notice_present_upstream = false
+
+[[project]]
+name = "lean4-cli"
+language = "lean"
+url = "https://github.com/leanprover/lean4-cli"
+rev = "123e054b20c24bd5cf4ec97ea1a343f98c80b32d"
+spdx = "MIT"
+storage = "copied"
+paths = ["Cli/**"]
+exclude = [".lake/**", "lake-packages/**"]
+tree_hash = "sha256:def5c49309413370675d01dfc052bf337f9293d500e82adfb84524b928d73e64"
+added_by = "PopLean1Public"
+added_on = "2026-12-12"
+reason = "CLI parsing library (MIT)"
+notice_present_upstream = false
+
+[[project]]
+name = "lean-copilot"
+language = "lean"
+url = "https://github.com/lean-dojo/LeanCopilot"
+rev = "ee9eb62cf3357d0991ce942f718ce0dafc75dc73"
+spdx = "MIT"
+storage = "copied"
+paths = ["LeanCopilot/**"]
+exclude = [".lake/**", "lake-packages/**"]
+tree_hash = "sha256:a63136dad3d5a6a1c6880be91cf03bbb6489aaa23795a798a3ed3126b9ab928d"
+added_by = "PopLean1Public"
+added_on = "2026-12-12"
+reason = "LLM copilot frontend (MIT); C++ backend not lean"
+notice_present_upstream = false
+
+[[project]]
+name = "tpil"
+language = "lean"
+url = "https://github.com/leanprover/theorem_proving_in_lean4"
+rev = "4d0b254baf648ec35faaf90aacaf67778848da01"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["book/TPiL/**", "examples/**"]
+exclude = [".lake/**", "lake-packages/**"]
+tree_hash = "sha256:a128b033739c62e608671acb6896d93c167b3c3e84de66740b3d4a9da7b1d51e"
+added_by = "PopLean1Public"
+added_on = "2026-12-12"
+reason = "Theorem Proving in Lean 4 chapter code"
+notice_present_upstream = false
+
+[[project]]
+name = "lean4-raytracer"
+language = "lean"
+url = "https://github.com/kmill/lean4-raytracer"
+rev = "205143b32c006199c914cf6f340004137aaaa72a"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["Main.lean", "Render/**"]
+exclude = ["old/**", ".lake/**", "lake-packages/**"]
+tree_hash = "sha256:4b3226c668d911403e92147745379234a55ee6cfa65e26a5fa3450f506b5de7f"
+added_by = "PopLean1Public"
+added_on = "2026-12-12"
+reason = "raytracer in Lean; old/ excluded as pre-4 era"
+notice_present_upstream = false
+
+[[project]]
+name = "lean4lean"
+language = "lean"
+url = "https://github.com/digama0/lean4lean"
+rev = "23fd0341e823a332ce5df21a1897c8afcbf34471"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["Lean4Lean/**"]
+exclude = [".lake/**", "lake-packages/**"]
+tree_hash = "sha256:1da9f4e819f3fcc652a89fcc1e23711223650da03b9d02a3676301808a4f8988"
+added_by = "PopLean1Public"
+added_on = "2026-12-12"
+reason = "Lean 4 kernel checker written in Lean"
+notice_present_upstream = false
+
+[[project]]
+name = "vcvio"
+language = "lean"
+url = "https://github.com/Verified-zkEVM/VCVio"
+rev = "8781becff83faa559bfd1f1abf376d6e3ecd8f2d"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["VCVio/**", "HashSig/**", "LatticeCrypto/**", "Examples/**"]
+exclude = ["Extern/**", ".lake/**", "lake-packages/**"]
+tree_hash = "sha256:32f8766df7072bfb6c38bb18eb1dae9471e5caf41a7806d0eeda09e9f2b0538c"
+added_by = "PopLean1Public"
+added_on = "2026-12-12"
+reason = "machine-checked cryptographic proofs; Extern excluded"
+notice_present_upstream = false
+
+[[project]]
+name = "compoly"
+language = "lean"
+url = "https://github.com/Verified-zkEVM/CompPoly"
+rev = "afb9b1363984a70f10e24bd597f6ff40ebc8afbb"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["CompPoly/**"]
+exclude = [".lake/**", "lake-packages/**"]
+tree_hash = "sha256:442514724d6557be28ac9c26501df21ac44b410665cb4c95e6938b2fbb664909"
+added_by = "PopLean1Public"
+added_on = "2026-12-12"
+reason = "computable polynomials; bench/tests excluded"
+notice_present_upstream = true
+
+[[project]]
+name = "polyfun"
+language = "lean"
+url = "https://github.com/Verified-zkEVM/PolyFun"
+rev = "528b3b1fda285487e55704409bd1b058dc18fcad"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["PolyFun/**", "Examples/**", "ComplexityBackends/**"]
+exclude = [".lake/**", "lake-packages/**"]
+tree_hash = "sha256:4822f5c8d909b167a231b08f4b5d5c33cc6867dbe08f82889f502fe21ca264bb"
+added_by = "PopLean1Public"
+added_on = "2026-12-12"
+reason = "polynomial functors and interaction trees; test dir excluded"
+notice_present_upstream = false
+
+[[project]]
+name = "zkvm-clean"
+language = "lean"
+url = "https://github.com/Verified-zkEVM/clean"
+rev = "b41c196b10cf0f389d2badf5e19e1435e78e6d98"
+spdx = "MIT"
+storage = "copied"
+paths = ["Clean/**"]
+exclude = [".lake/**", "lake-packages/**"]
+tree_hash = "sha256:ee497f950021f714a2cc68d0c42df28b3af9d0746f8fe4bd8849b61184de8bb1"
+added_by = "PopLean1Public"
+added_on = "2026-12-12"
+reason = "Lean circuit DSL (MIT)"
+notice_present_upstream = false
+
+[[project]]
+name = "foundation-logic"
+language = "lean"
+url = "https://github.com/FormalizedFormalLogic/Foundation"
+rev = "653e94fe1cb16eae9eb66b4202398c04844fd9e0"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["Foundation/**"]
+exclude = [".lake/**", "lake-packages/**"]
+tree_hash = "sha256:fc6277ae9d7d9b291711e2bb13b5fd85b39259832bd2b01a20a04aad5b9675ed"
+added_by = "PopLean1Public"
+added_on = "2026-12-12"
+reason = "formalized mathematical logic"
+notice_present_upstream = false
+
+[[project]]
+name = "lean-auto"
+language = "lean"
+url = "https://github.com/leanprover-community/lean-auto"
+rev = "1b07c5c089785e5811165f2c67d11ec3ffb3e58c"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["Auto/**"]
+exclude = [".lake/**", "lake-packages/**"]
+tree_hash = "sha256:c07ca4730bfcc1f186743a8203d8342544882d87dbd3af85c232135243a822a9"
+added_by = "PopLean1Public"
+added_on = "2026-12-12"
+reason = "automation translation/embeddings; test dir excluded"
+notice_present_upstream = false
+
+[[project]]
+name = "formal-quantum-computation"
+language = "lean"
+url = "https://github.com/google-deepmind/formal-quantum-computation"
+rev = "489edc7039aa4cdded53724b39ea90e33d2c88b4"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["QuantumComputation/**", "QuantumComputationSpecs/**", "scripts/**"]
+exclude = [".lake/**", "lake-packages/**"]
+tree_hash = "sha256:c37a16e641073f2a19b403ea131f1e8632f4380275ded52f8e07cfb09bd9f44e"
+added_by = "PopLean1Public"
+added_on = "2026-12-12"
+reason = "quantum computation specifications"
+notice_present_upstream = false
+
+[[project]]
+name = "lean-zip"
+language = "lean"
+url = "https://github.com/kim-em/lean-zip"
+rev = "2f7a63f38195bc667a926881b55d10c9f8a88eeb"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["Zip/**"]
+exclude = [".lake/**", "lake-packages/**"]
+tree_hash = "sha256:632ed21d76bbdef2583c587c5cfcfc64089a61e648444fe3759796bb9e3bdca1"
+added_by = "PopLean1Public"
+added_on = "2026-12-12"
+reason = "zip archive library in Lean; conformance/test excluded"
+notice_present_upstream = false
+
+[[project]]
+name = "yatima"
+language = "lean"
+url = "https://github.com/argumentcomputer/yatima"
+rev = "d9f20f51bca748878b8561661fe8bc19a7dba609"
+spdx = "MIT"
+storage = "copied"
+paths = ["Yatima/**"]
+exclude = [".lake/**", "lake-packages/**"]
+tree_hash = "sha256:7152d1ef60a6a01ed3662d9a0b1c02fc34126b2d33411abed8e9600e94477d91"
+added_by = "PopLean1Public"
+added_on = "2026-12-12"
+reason = "zero-knowledge Lean4 compiler/kernel (2023, MIT); Fixtures excluded"
+notice_present_upstream = false
+
+[[project]]
+name = "formalising-mathematics-notes"
+language = "lean"
+url = "https://github.com/b-mehta/formalising-mathematics-notes"
+rev = "ebc946c9a9665598f142d4cd48183ced512f2cd2"
+spdx = "MIT"
+storage = "copied"
+paths = ["FormalisingMathematics2026/**"]
+exclude = [".lake/**", "lake-packages/**"]
+tree_hash = "sha256:8d6fbd1232f260cce4d2fa270ab67c28955a074fb42d042eeab4f038864b49dc"
+added_by = "PopLean1Public"
+added_on = "2026-12-12"
+reason = "2026 course notes (MIT)"
+notice_present_upstream = false
+
+[[project]]
+name = "formalising-mathematics-2024"
+language = "lean"
+url = "https://github.com/ImperialCollegeLondon/formalising-mathematics-2024"
+rev = "c4cfdc64d59c12e07e0c88d702bfe654d518c0bd"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["FormalisingMathematics2024/**"]
+exclude = [".lake/**", "lake-packages/**"]
+tree_hash = "sha256:ece7148e97174b96c3de64d25f6ba306068906bfb1a1cda7a57f4312056ec847"
+added_by = "PopLean1Public"
+added_on = "2026-12-12"
+reason = "2024 undergraduate course formalization"
+notice_present_upstream = false
+
+[[project]]
+name = "formal-conjectures"
+language = "lean"
+url = "https://github.com/google-deepmind/formal-conjectures"
+rev = "7a41db3d761324599812d6ca6cb6a9f311046dc7"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["FormalConjectures/**", "FormalConjecturesForMathlib/**"]
+exclude = [".lake/**", "lake-packages/**"]
+tree_hash = "sha256:0ea1108d43258a99af6b294ec2412b32b9569d1d19a4bc3c4f0292335be29d7c"
+added_by = "PopLean1Public"
+added_on = "2026-12-12"
+reason = "formalized conjecture statements (bench pin)"
+notice_present_upstream = false
+
+[[project]]
+name = "tensorlean"
+language = "lean"
+url = "https://github.com/TensorLean/TensorLean"
+rev = "6d255d5dcb2ecf30fdbe3d6a91edb3d5ff33c6a2"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["lean/**", "specs/**"]
+exclude = ["lean/Reconstruct/CertTactic.lean", "lean/Reconstruct/DlfDrf/Summary.lean", "lean/Reconstruct/Numerics/InfReplay.lean", ".lake/**", "lake-packages/**"]
+tree_hash = "sha256:3e1977d8776da52227f5c1bb4a6ebbaf1a95058f7519dd7f2b59edf83158b625"
+added_by = "PopLean1Public"
+added_on = "2026-12-12"
+reason = "PTX semantics and kernel specs; three >1MiB files excluded (see hazards)"
+notice_present_upstream = false
+
+[[project]]
+name = "linglib-data"
+language = "lean"
+url = "https://github.com/linglib-community/linglib"
+rev = "085021e72b8fcf8af8ab27cd489cf4fd353c2ba7"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["Linglib/Data/**"]
+exclude = ["Linglib/Data/Examples/**", "Linglib/Data/PHOIBLE/Chart.lean", ".lake/**", "lake-packages/**"]
+tree_hash = "sha256:7a65732e4e757331c498f8eea614d56b134ef1ff24b5f59e1e744a02d7b14d86"
+added_by = "PopLean1Public"
+added_on = "2026-12-12"
+reason = "linguistics data schemas; auto-generated Examples excluded"
+notice_present_upstream = false
+
+[[project]]
+name = "leanvidhan"
+language = "lean"
+url = "https://github.com/Kuberwastaken/leanvidhan"
+rev = "975935594953f67d63bd28db667ba424a9fe552f"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["Leanvidhan/**"]
+exclude = [".lake/**", "lake-packages/**"]
+tree_hash = "sha256:989f400c4935ce250251261d8ce5cc45cb17ac25ae2370ac684cb573eeb5c605"
+added_by = "PopLean1Public"
+added_on = "2026-12-12"
+reason = "Indian constitution in Lean (law-as-code)"
+notice_present_upstream = true
