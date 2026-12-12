@@ -1049,6 +1049,11 @@ class TestHeaders(unittest.TestCase):
         self.assertEqual(corpus.comment_text(text, "nim").split(),
                          ["hash", "literal", "quote", "literal"])
 
+    def test_nim_char_literal_after_an_operator_closes(self):
+        text = "let s = $'a' # stringified\nlet big = 1'i64 # suffix\n"
+        self.assertEqual(corpus.comment_text(text, "nim").split(),
+                         ["stringified", "suffix"])
+
     def test_nim_triple_quoted_string_hides_block_opener(self):
         text = ('let doc = """\n'
                 "#[ inside a triple-quoted string\n"

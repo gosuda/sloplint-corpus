@@ -535,6 +535,8 @@ class _CommentLexer:
                 j += 1
             if j >= n or line[j] != "'":
                 return False  # a lifetime like `'a`, not a literal
+        if self._is_nim:
+            return not (prev.isalnum() or prev == "_")
         if (prev.isalnum() or prev in "_$") and (nxt.isalnum() or nxt == "_"):
             return False  # a digit separator like `1'000`, not a literal
         return True
