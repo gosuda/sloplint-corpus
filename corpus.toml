@@ -2195,3 +2195,214 @@ added_by = "PopTlaQuint"
 added_on = "2026-12-12"
 reason = "Benchmark gold specs: curated hard specs for AI and tool benchmarking"
 notice_present_upstream = false
+
+[[project]]
+name = "malachite-quint-specs"
+language = "quint"
+url = "https://github.com/circlefin/malachite"
+rev = "64f68282092971d4d0d27240f274a4bb5ad1a614"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["specs/**"]
+tree_hash = "sha256:7b22055ca6f94316bdbe5db47f8d242a7bfa0c7a763528ac96ccda8f2e1a088d"
+added_by = "PopTlaQuint"
+added_on = "2026-12-12"
+reason = "Malachite BFT Quint specs: production consensus client specs"
+notice_present_upstream = false
+
+[[project]]
+name = "zmanian-crosslink-quint-specs"
+language = "quint"
+url = "https://github.com/zmanian/crosslink-quint-specs"
+rev = "6e32ff4fb36380754d8d615a87cc4642ade042e0"
+spdx = "Apache-2.0 OR MIT"
+storage = "copied"
+paths = ["spec/**"]
+tree_hash = "sha256:80eaa9af76ec950f9afa0ea4791cfe5fbe6e2a1684505a0debdf9b76b3de065e"
+added_by = "PopTlaQuint"
+added_on = "2026-12-12"
+reason = "Crosslink working Quint specs, 116 files: largest single-author set"
+notice_present_upstream = false
+
+[[project]]
+name = "konnov-aztec-governance-quint"
+language = "quint"
+url = "https://github.com/konnov/aztec-governance-formal-verification-2025q3"
+rev = "6fee2e4f6dbbe632cf62b411e344e1a008642cd7"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["spec/**"]
+tree_hash = "sha256:bee44c260a37a7a30c0589927c63b916c8d93e29ee3134f67d91399f6239e956"
+added_by = "PopTlaQuint"
+added_on = "2026-12-12"
+reason = "Aztec governance Quint specs by Quint co-author, 20 files"
+notice_present_upstream = false
+
+[[project]]
+name = "kogenworks-kogen-quint"
+language = "quint"
+url = "https://github.com/KogenWorks/kogen"
+rev = "5161f863a3d4df99aa16f13ccb4b8856c2b6216b"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = [".kogen/**", "spec/**", "test/**"]
+tree_hash = "sha256:e8cd1f14fc3c6797b4c82e3c5062a4667d6d75b33feaf6a32cdc98d74e559bb2"
+added_by = "PopTlaQuint"
+added_on = "2026-12-12"
+reason = "Kogen tooling specs: intents models plus spec and acceptance tests"
+notice_present_upstream = true
+
+[[project]]
+name = "cosmwasm-to-quint"
+language = "quint"
+url = "https://github.com/informalsystems/cosmwasm-to-quint"
+rev = "13222c398b9657a27cf226d461c985f80d18453d"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["examples/**", "src/**"]
+exclude = ["examples/ctf-01/**"]
+tree_hash = "sha256:b946e3782e6c13026a3ceea4710c9a95d2c727ffadf1e72610df6baf7dce913d"
+added_by = "PopTlaQuint"
+added_on = "2026-12-12"
+reason = "CosmWasm to Quint translation examples plus translator specs"
+notice_present_upstream = false
+
+[[project]]
+name = "hotshot-spec"
+language = "quint"
+url = "https://github.com/informalsystems/hotshot-spec"
+rev = "ed6af6062f30e102977eae2e96a7197988ad3973"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["**"]
+tree_hash = "sha256:d067d72e60522166e6a65629fbe9656daad6c8f445a248bbccb20c17d141954b"
+added_by = "PopTlaQuint"
+added_on = "2026-12-12"
+reason = "HotShot Espresso consensus Quint spec: 8 files"
+notice_present_upstream = false
+
+[[project]]
+name = "monad-spec"
+language = "quint"
+url = "https://github.com/informalsystems/monad-spec"
+rev = "54d6ee35a3db0afe2addbdcd76c6438b0dc55c64"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["**"]
+tree_hash = "sha256:82a2c3898f3f3da8be56ae927226d1d8f99cd3c2795308291199bc66dfc07b1d"
+added_by = "PopTlaQuint"
+added_on = "2026-12-12"
+reason = "MonadBFT Quint spec: high-throughput chain consensus"
+notice_present_upstream = false
+
+[[project]]
+name = "christophercampbell-blockchain-specs"
+language = "quint"
+url = "https://github.com/christophercampbell/blockchain-specs"
+rev = "492fe03f0dc69f875a7ed90228c370cdc7b407df"
+spdx = "MIT"
+storage = "copied"
+paths = ["bft-locking/**", "bft-proposal/**", "bft-voting/**", "engine-api/**", "pbft/**"]
+tree_hash = "sha256:9d554097f9840d1da00df63298a5fc6a68050237745501fb1be624ea629a97aa"
+added_by = "PopTlaQuint"
+added_on = "2026-12-12"
+reason = "PBFT family Quint specs: locking voting proposal engine-api pbft"
+notice_present_upstream = false
+
+[[project]]
+name = "tendermint-spec-quint"
+language = "quint"
+url = "https://github.com/informalsystems/tendermint-spec"
+rev = "1aaf8dbf992be03a7ac1e2fbbd333d1f929d20de"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["**"]
+tree_hash = "sha256:114878e6e6c03d5d2aa3c2f31564c1e34a8a0a5d8b8cb3ed89d775c7d27a8719"
+added_by = "PopTlaQuint"
+added_on = "2026-12-12"
+reason = "Tendermint Quint translation of classic spec plus tests"
+notice_present_upstream = false
+
+[[project]]
+name = "mysticeti-spec"
+language = "quint"
+url = "https://github.com/informalsystems/mysticeti-spec"
+rev = "fbfad309f7ee6ea2d2ad66bd6e93c4dc155427f8"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["**"]
+tree_hash = "sha256:b70b42c3399fb8b52614d88ee7a746955b587be2cc2a8331e99117cad58446b6"
+added_by = "PopTlaQuint"
+added_on = "2026-12-12"
+reason = "Mysticeti DAG consensus Quint spec: Sui DAG family entry"
+notice_present_upstream = false
+
+[[project]]
+name = "cometbft-quint"
+language = "quint"
+url = "https://github.com/cometbft/cometbft"
+rev = "22a34944f1b94d090d8a485433716cea8029a596"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["spec/mempool/**"]
+tree_hash = "sha256:b6eb9ba8c15959a1ea9412b47b186217e87e7fc7e2a7b6f4532062639dac4431"
+added_by = "PopTlaQuint"
+added_on = "2026-12-12"
+reason = "CometBFT mempool gossip Quint specs: p2p mempool domain"
+notice_present_upstream = true
+
+[[project]]
+name = "gruhn-tree-sitter-quint"
+language = "quint"
+url = "https://github.com/gruhn/tree-sitter-quint"
+rev = "228f411597d2001c8f1fefb25f692007e4b5ea77"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["examples/**"]
+tree_hash = "sha256:e6619676d82bbc86d471ddd72ddb7665fbc93ab9744e75273790759c37bca023"
+added_by = "PopTlaQuint"
+added_on = "2026-12-12"
+reason = "Tree-sitter Quint grammar tests: parser edge-case snapshots"
+notice_present_upstream = false
+
+[[project]]
+name = "quint-connect-quint"
+language = "quint"
+url = "https://github.com/quint-co/quint-connect"
+rev = "7bb6d775e8f2918e7f7e6b6d0bbb5243f5ba4f80"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["connect/**"]
+tree_hash = "sha256:a3541e589739ec7e33e1e1244b6b876ad07d26926bdaa6307c7f9aedad74609b"
+added_by = "PopTlaQuint"
+added_on = "2026-12-12"
+reason = "Quint Connect protocol examples: executable spec glue code"
+notice_present_upstream = false
+
+[[project]]
+name = "reachhaven-quint"
+language = "quint"
+url = "https://github.com/reachhaven/modelling-verification-embedded-systems"
+rev = "dfaf0a62aaf59e5db0f6ae23b4b2a4b1bcdc9aef"
+spdx = "MIT"
+storage = "copied"
+paths = ["examples/**", "test/**"]
+tree_hash = "sha256:dfd4e0024fd6c6a96d73f48c9c7a02f6c8b826ffa5be2dda448eb6dd49bfd5df"
+added_by = "PopTlaQuint"
+added_on = "2026-12-12"
+reason = "Embedded systems modelling Quint: non-blockchain domain variety"
+notice_present_upstream = false
+
+[[project]]
+name = "crosslink-spec-quint"
+language = "quint"
+url = "https://github.com/informalsystems/crosslink-spec"
+rev = "8edc3e941fb45b32b7b68e3204e8df8330bcd43a"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["src/**"]
+tree_hash = "sha256:9815a4c36ba8556b65b6bffc323bd38142fd012805903e57cfaa419b01e02542"
+added_by = "PopTlaQuint"
+added_on = "2026-12-12"
+reason = "Informal Crosslink Quint spec: partner counterpart to zmanian set"
+notice_present_upstream = false
