@@ -1897,3 +1897,301 @@ added_by = "CorpusPopC6"
 added_on = "2026-11-23"
 reason = "verifier benchmark suite; dataset and clover_mbpp spread"
 notice_present_upstream = false
+
+[[project]]
+name = "tlaplus-test-model"
+language = "tlaplus"
+url = "https://github.com/tlaplus/tlaplus"
+rev = "5a47802b5c391f59ecdd44117981f4ff8c0656ba"
+spdx = "MIT"
+storage = "copied"
+paths = ["tlatools/org.lamport.tlatools/test-model/**"]
+exclude = ["tlatools/org.lamport.tlatools/test-model/Bug156/**", "tlatools/org.lamport.tlatools/test-model/MissingBodyInWhile.tla", "tlatools/org.lamport.tlatools/test-model/IllegalOperatorTest.tla", "tlatools/org.lamport.tlatools/test-model/testinvalidinvariant.tla"]
+tree_hash = "sha256:f1478ebb3c36d035a1c973f62b43e50307d98d480bf253f5000624ded01b0fa8"
+added_by = "PopTlaQuint"
+added_on = "2026-12-12"
+reason = "TLC SANY regression corpus: parser edge cases not in existing general subset"
+notice_present_upstream = false
+
+[[project]]
+name = "distcompiler-pgo"
+language = "tlaplus"
+url = "https://github.com/DistCompiler/pgo"
+rev = "401674a6901d6d306ce4ca22566880e876f2708f"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["pgo/**", "antithesis/**", "omnilink/**", "systems/**"]
+exclude = ["systems/raftkvs/**", "systems/raftres/**"]
+tree_hash = "sha256:b7112ac530115c8f100624f4d84fb8a1c20c2e965cd8ac3d04f034a03a18fc1d"
+added_by = "PopTlaQuint"
+added_on = "2026-12-12"
+reason = "Morgan thesis systems: locksvc pbkvs gcounter shopcart plus PGo test specs"
+notice_present_upstream = false
+
+[[project]]
+name = "konnov-apalache-examples"
+language = "tlaplus"
+url = "https://github.com/konnov/apalache-examples"
+rev = "af360379b7cbcd1e16c1a801ff8ac64eb9aca038"
+spdx = "MIT"
+storage = "copied"
+paths = ["ack/**", "ben-or83/**", "labyrinth/**", "simple-kv-cache/**", "tendermint/**"]
+tree_hash = "sha256:f0d3481bf03ccf67f71423f246ce3fd70dd491ab903b4b9a0566e63d011a1599"
+added_by = "PopTlaQuint"
+added_on = "2026-12-12"
+reason = "Konnov Apalache examples: Ben-Or Tendermint ack bridge specs with proofs"
+notice_present_upstream = false
+
+[[project]]
+name = "tezedge-specification"
+language = "tlaplus"
+url = "https://github.com/tezedge/tezedge-specification"
+rev = "bd4538407bd54b137a436e71cbb491b3b7f2e03e"
+spdx = "MIT"
+storage = "copied"
+paths = ["consensus/**", "p2p/**", "shell/**", "utils/**"]
+tree_hash = "sha256:248f6137ccd14e74d1ed20d302c23cd32a7a2617eee417f9a14cf6c7ed032c92"
+added_by = "PopTlaQuint"
+added_on = "2026-12-12"
+reason = "Tezos node specs, 116 files: large chain codebase, distinct author pool"
+notice_present_upstream = false
+
+[[project]]
+name = "paxosstore-tla"
+language = "tlaplus"
+url = "https://github.com/Starydark/PaxosStore-tla"
+rev = "e17d08df9291f6e60d159c9e8c1d701d64f4d5ab"
+spdx = "MIT"
+storage = "copied"
+paths = ["experiment/**", "specification/**", "theorem proving/**"]
+tree_hash = "sha256:d708d393c74a3746fa0af023cdf07326bdccb1d4e2eda01ce573d91c5f3f73fa"
+added_by = "PopTlaQuint"
+added_on = "2026-12-12"
+reason = "PaxosStore replication specs plus TLAPS variants, proof-oriented TLA"
+notice_present_upstream = false
+
+[[project]]
+name = "elasticsearch-formal-models"
+language = "tlaplus"
+url = "https://github.com/elastic/elasticsearch-formal-models"
+rev = "ca30663506a7e18de9d23fabbc70a369903d7c98"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["ReplicaEngine/**", "Storage/**", "ZenWithTerms/**", "cluster/**", "data/**"]
+tree_hash = "sha256:3dec8920145aa4a16eb260e3ba32422ec38048c936531254a311aeb791960bdc"
+added_by = "PopTlaQuint"
+added_on = "2026-12-12"
+reason = "Elastic Zen2 discovery plus storage models, industrial authored"
+notice_present_upstream = false
+
+[[project]]
+name = "cometbft-spec-tla"
+language = "tlaplus"
+url = "https://github.com/cometbft/cometbft"
+rev = "22a34944f1b94d090d8a485433716cea8029a596"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["spec/**"]
+tree_hash = "sha256:d147ee6afd481aef7f5c00cad986c5828ad56a12acba82628480f89cf7b80e6a"
+added_by = "PopTlaQuint"
+added_on = "2026-12-12"
+reason = "CometBFT consensus specs: production chain specs, tendermint successor"
+notice_present_upstream = true
+
+[[project]]
+name = "vanlightly-raft-tlaplus"
+language = "tlaplus"
+url = "https://github.com/Vanlightly/raft-tlaplus"
+rev = "69ad9d6092f1ff32536726e4dd945e306bc1b73d"
+spdx = "MIT"
+storage = "copied"
+paths = ["specifications/**"]
+tree_hash = "sha256:6da07d2af999e062fd9dcce7bb50f446c6a16813eb863019ec39988d506fc93d"
+added_by = "PopTlaQuint"
+added_on = "2026-12-12"
+reason = "Raft variants by BookKeeper Kafka author, distinct from etcd raft"
+notice_present_upstream = false
+
+[[project]]
+name = "vanlightly-bookkeeper-tlaplus"
+language = "tlaplus"
+url = "https://github.com/Vanlightly/bookkeeper-tlaplus"
+rev = "fe199dc717b5723f5308aca74eda6ab3b03917e5"
+spdx = "MIT"
+storage = "copied"
+paths = ["**"]
+tree_hash = "sha256:14e5870e4422f0dcd2534abb1254f3d79ad5c0eec1f60b49543b107972795a06"
+added_by = "PopTlaQuint"
+added_on = "2026-12-12"
+reason = "BookKeeper ensemble quorum specs by Kafka TLA author, new project"
+notice_present_upstream = false
+
+[[project]]
+name = "zookeeper-specifications"
+language = "tlaplus"
+url = "https://github.com/apache/zookeeper"
+rev = "2b86687b0b11b8e38e6dbbd3a031b894d4ff5d84"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["zookeeper-specifications/**"]
+tree_hash = "sha256:16c91dda5d3e6656ba9b0e1800bb7cd8d4aeed62036eb5ce059a01c361d62e5a"
+added_by = "PopTlaQuint"
+added_on = "2026-12-12"
+reason = "ZooKeeper Zab consensus specs: canonical fast-consensus paper specs"
+notice_present_upstream = true
+
+[[project]]
+name = "informalsystems-audits-tla"
+language = "tlaplus"
+url = "https://github.com/informalsystems/audits"
+rev = "39db31f3cfd9a9405d0f9a35c53dd1b0b34c646f"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["IBC-GO/**", "Injective/**"]
+tree_hash = "sha256:dd8d45e22a05a20826c3649551f3590538e4ddebe3f38804cd27a12fce8decf9"
+added_by = "PopTlaQuint"
+added_on = "2026-12-12"
+reason = "IBC audit model tests plus Injective models: audit-grade executable specs"
+notice_present_upstream = false
+
+[[project]]
+name = "tla-apalache-workshop"
+language = "tlaplus"
+url = "https://github.com/informalsystems/tla-apalache-workshop"
+rev = "f327c96e58858e585a7430e820eead97b668c344"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["examples/**"]
+tree_hash = "sha256:16418191ef81131fe6160f58b2cbafd74fa5778b0208f1465e67c05702cb0a1b"
+added_by = "PopTlaQuint"
+added_on = "2026-12-12"
+reason = "Apalache workshop teaching specs: beginner to intermediate idioms"
+notice_present_upstream = false
+
+[[project]]
+name = "etcd-raft-tla"
+language = "tlaplus"
+url = "https://github.com/etcd-io/raft"
+rev = "b867cf13f6bc0dae21204302df97bc2355c3af55"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["tla/**"]
+tree_hash = "sha256:87f4f62e43a719fdf4b27e14a93d7a17f644b036e4c6d518ad26d95acb8db2b6"
+added_by = "PopTlaQuint"
+added_on = "2026-12-12"
+reason = "etcd Raft library specs: canonical Raft shipped with Go Raft library"
+notice_present_upstream = false
+
+[[project]]
+name = "lemmy-blockingqueue"
+language = "tlaplus"
+url = "https://github.com/lemmy/BlockingQueue"
+rev = "3be640c84d4d490f8af3910f07d6d85c450440ed"
+spdx = "MIT"
+storage = "copied"
+paths = ["**"]
+tree_hash = "sha256:e4792be314f73dbc33e71af9a4682491ed6a84157de229acaff44376e4f22c97"
+added_by = "PopTlaQuint"
+added_on = "2026-12-12"
+reason = "BlockingQueue teaching to proof ladder: concurrency primitives in styles"
+notice_present_upstream = false
+
+[[project]]
+name = "sanjosh-tlaplus"
+language = "tlaplus"
+url = "https://github.com/sanjosh/tlaplus"
+rev = "fbd1a2043801ddfbb1462ec47cb1c2984b98e93d"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["amazon/**", "pluscal/**"]
+tree_hash = "sha256:e7fb5ca6dae0421727318627d1a03cd61b634eda2281148ab1ebd0538edfd1d0"
+added_by = "PopTlaQuint"
+added_on = "2026-12-12"
+reason = "Personal TLA spec set: additional author and era variety"
+notice_present_upstream = false
+
+[[project]]
+name = "nano-multipaxos"
+language = "tlaplus"
+url = "https://github.com/nano-o/MultiPaxos"
+rev = "308ddb36fb5374bd95a0b5bfbeb934926234564d"
+spdx = "MIT"
+storage = "copied"
+paths = ["**"]
+tree_hash = "sha256:ae9fac2572d21f695050af34c0450ee9b574bcff8c52a5c8643d73365d6538d7"
+added_by = "PopTlaQuint"
+added_on = "2026-12-12"
+reason = "MultiPaxos specs: compact canonical SMR from Lamport community"
+notice_present_upstream = false
+
+[[project]]
+name = "tlaplus-standard"
+language = "tlaplus"
+url = "https://github.com/tlaplus/tlaplus-standard"
+rev = "9d6fb10772567bc425f2108bc1f7cd0fb8b2ee08"
+spdx = "MIT"
+storage = "copied"
+paths = ["grammar/**", "tests/**"]
+tree_hash = "sha256:d18383cea549a003d6d6536658e90297360436169160fac77a8958735d9d89a1"
+added_by = "PopTlaQuint"
+added_on = "2026-12-12"
+reason = "TLA standard library effort: stdlib styles and conformance tests"
+notice_present_upstream = false
+
+[[project]]
+name = "will62794-spectacle"
+language = "tlaplus"
+url = "https://github.com/will62794/spectacle"
+rev = "8193eb02717a90a64cfe5b03f40d90c2b4bc18a2"
+spdx = "MIT"
+storage = "copied"
+paths = ["specs/**"]
+exclude = ["specs/with_state_graphs/ClientCentric.tla", "specs/with_state_graphs/ClientCentricExecutable.tla"]
+tree_hash = "sha256:60e07d4f64afbdef40bf7ab62e0606cdb9d38cea4aff4c12ed18c6be3d550a25"
+added_by = "PopTlaQuint"
+added_on = "2026-12-12"
+reason = "Spectacle trace-checker library: MongoDB replica config fixtures"
+notice_present_upstream = false
+
+[[project]]
+name = "tlaplusx-tlx"
+language = "tlaplus"
+url = "https://github.com/tlaplus-x/tlx"
+rev = "e5efd8880ed34d0f505bab0da7d4a5d16b7166c3"
+spdx = "MIT"
+storage = "copied"
+paths = ["bench/**", "corpus/**", "crates/**", "proofs/**", "tests/**"]
+exclude = ["crates/tlx-sema/modules/community/**", "tests/deps/**"]
+tree_hash = "sha256:3026faf6abc6397670da6e9c5985ebc666a8cd226b590bc44a7eb27cbbb0e9b5"
+added_by = "PopTlaQuint"
+added_on = "2026-12-12"
+reason = "TLX model-checker corpus: broad parser surface, second implementation"
+notice_present_upstream = false
+
+[[project]]
+name = "modelator-tla"
+language = "tlaplus"
+url = "https://github.com/informalsystems/modelator"
+rev = "39ef36cc65dbcbdc347503399596a02733da3c1a"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["examples/**", "jekyll/**", "modelator/**", "tests/**"]
+tree_hash = "sha256:c6afd3c208a746345af3fed23c9fc81cad33b4226bdcd0bbb437c245abc30ac0"
+added_by = "PopTlaQuint"
+added_on = "2026-12-12"
+reason = "Cosmos model-based-testing TLA models: executable audit models"
+notice_present_upstream = false
+
+[[project]]
+name = "tlaplus-tlaibench"
+language = "tlaplus"
+url = "https://github.com/tlaplus/TLAiBench"
+rev = "742cfd59b4ff93840f8af7e404c7f5d1fc440a7f"
+spdx = "MIT"
+storage = "copied"
+paths = ["gold/**"]
+tree_hash = "sha256:20ba8d2ab304659b6bd7a987069435c1cc047f4f221822fedd921e1f92f03a6d"
+added_by = "PopTlaQuint"
+added_on = "2026-12-12"
+reason = "Benchmark gold specs: curated hard specs for AI and tool benchmarking"
+notice_present_upstream = false
