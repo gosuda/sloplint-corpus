@@ -1,0 +1,114 @@
+# Nimbus
+# Copyright (c) 2018-2026 Status Research & Development GmbH
+# Licensed under either of
+#  * Apache License, version 2.0, ([LICENSE-APACHE](LICENSE-APACHE) or http://www.apache.org/licenses/LICENSE-2.0)
+#  * MIT license ([LICENSE-MIT](LICENSE-MIT) or http://opensource.org/licenses/MIT)
+# at your option. This file may not be copied, modified, or distributed except according to those terms.
+
+import
+  std/[os, macros, json, strutils, tables],
+  stew/byteutils, net, eth/common/keys, unittest2,
+  testutils/markdown_reports,
+  ../execution_chain/[constants, conf, transaction],
+  ../execution_chain/db/ledger,
+  ../execution_chain/common,
+  ../execution_chain/networking/[netkeys, p2p],
+  ./eest/path_handler
+
+func skipNothing*(folder: string, name: string): bool = false
+
+var status = initOrderedTable[string, OrderedTable[string, Status]]()
+
+proc jsonTestImpl*(inputFolder, outputName: string, handler, skipTest: NimNode): NimNode {.compileTime.} =
+  let
+    testStatusIMPL = ident("testStatusIMPL")
+    # workaround for strformat in quote do: https://github.com/nim-lang/Nim/issues/8220
+    symbol {.used.} = newIdentNode"symbol"
+    final  {.used.} = newIdentNode"final"
+    name   {.used.} = newIdentNode"name"
+    formatted {.used.} = newStrLitNode"{symbol[final]} {name:<64}{$final}{'\n'}"
+
+  result = quote:
+    var filenames: seq[string] = @[]
+    let inputPath = "tests" / "fixtures" / `inputFolder`
+    for filename in walkDirRec(inputPath):
+      if not filename.endsWith(".json"):
+        continue
+      var (folder, name) = filename.splitPath()
+      let last = folder.splitPath().tail
+      if not status.hasKey(last):
+        status[last] = initOrderedTable[string, Status]()
+      status[last][name] = Status.Skip
+      if `skipTest`(last, name):
+        continue
+      filenames.add(filename)
+
+    doAssert(filenames.len > 0)
+
+    for fname in filenames:
+      let filename = fname
+      test fname.substr(inputPath.len + 1):
+        {.gcsafe.}:
+          let
+            (folder, name) = filename.splitPath()
+            last = folder.splitPath().tail
+          # we set this here because exceptions might be raised in the handler:
+          status[last][name] = Status.Fail
+
+          let fixtures = parseJson(readFile(handleLongPath(filename)))
+          `handler`(fixtures, `testStatusIMPL`)
+          if `testStatusIMPL` == OK:
+            status[last][name] = Status.OK
+          elif `testStatusIMPL` == SKIPPED:
+            status[last][name] = Status.Skip
+
+    suiteTeardown:
+      status.sort do (a: (string, OrderedTable[string, Status]),
+                      b: (string, OrderedTable[string, Status])) -> int: cmp(a[0], b[0])
+
+      generateReport(`outputName`, status)
+      status.clear()
+
+macro jsonTest*(inputFolder, outputName: static[string], handler: untyped, skipTest: untyped = skipNothing): untyped =
+  result = jsonTestImpl(inputFolder, outputName, handler, skipTest)
+
+macro jsonTest*(inputFolder: static[string], handler: untyped, skipTest: untyped = skipNothing): untyped =
+  result = jsonTestImpl(inputFolder, inputFolder, handler, skipTest)
+
+func safeHexToSeqByte*(hexStr: string): seq[byte] =
+  if hexStr == "":
+    @[]
+  else:
+    hexStr.hexToSeqByte
+
+func getHexadecimalInt*(j: JsonNode): int64 =
+  # parseutils.parseHex works with int which will overflow in 32 bit
+  var data: StUint[64]
+  data = fromHex(StUint[64], j.getStr)
+  result = cast[int64](data)
+
+proc setupEthNode*(
+    config: ExecutionClientConf,
+    params: NetworkParams,
+    rng: var HmacDrbgContext,
+    capabilities: varargs[ProtocolInfo, `protocolInfo`]): EthereumNode =
+  let
+    keypair = getNetKeys(rng, config.netKey).tryGet()
+    node = newEthereumNode(
+      keypair,
+      Opt.some(config.listenAddress),
+      Opt.some(config.tcpPort),
+      Opt.some(config.udpPort),
+      params.networkId,
+      config.agentString,
+      bindUdpPort = config.udpPort,
+      bindTcpPort = config.tcpPort)
+
+  for capability in capabilities:
+    node.addCapability capability
+
+  node
+
+proc makeTestConfig*(): ExecutionClientConf =
+  # commandLineParams() will not works inside all_tests
+  makeConfig(@[])

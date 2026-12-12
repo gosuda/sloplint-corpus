@@ -1,0 +1,200 @@
+# beacon_chain
+# Copyright (c) 2018-2026 Status Research & Development GmbH
+# Licensed and distributed under either of
+#   * MIT license (license terms in the root directory or at https://opensource.org/licenses/MIT).
+#   * Apache v2 license (license terms in the root directory or at https://www.apache.org/licenses/LICENSE-2.0).
+# at your option. This file may not be copied, modified, or distributed except according to those terms.
+
+{.push raises: [], gcsafe.}
+
+import stew/io2, chronicles, chronos, metrics,
+       ../spec/forks,
+       ../[beacon_chain_file, beacon_clock],
+       ../sszdump
+
+from ./block_pools_types import VerifierError, BlockData
+from std/os import `/`
+
+export beacon_chain_file
+
+const
+  ChainFileName = "nbc.bfdata"
+
+type
+  ChainListRef* = ref object
+    path*: string
+    handle*: Opt[ChainFileHandle]
+
+template chainFilePath*(directory: string): string =
+  directory / ChainFileName
+
+proc init*(T: type ChainListRef, directory: string): ChainListRef =
+  let
+    filename = directory.chainFilePath()
+    handle =
+      if not(isFile(filename)):
+        Opt.none(ChainFileHandle)
+      else:
+        let
+          flags = {ChainFileFlag.Repair}
+          res = ChainFileHandle.init(filename, flags)
+        if res.isErr():
+          fatal "Unexpected failure while loading backfill data",
+                filename = filename, reason = res.error
+          quit 1
+        Opt.some(res.get())
+  ChainListRef(path: directory, handle: handle)
+
+proc seekForSlot*(clist: ChainListRef, slot: Slot): Result[void, string] =
+  if clist.handle.isNone():
+    let
+      flags = {ChainFileFlag.Repair, ChainFileFlag.OpenAlways}
+      filename = clist.path.chainFilePath()
+      handle = ? ChainFileHandle.init(filename, flags)
+    clist.handle = Opt.some(handle)
+
+  let offset {.used.} = ? seekForSlot(clist.handle.get(), slot)
+  ok()
+
+proc close*(clist: ChainListRef): Result[void, string] =
+  if clist.handle.isNone():
+    return ok()
+  ? clist.handle.get().close()
+  ok()
+
+proc clear*(clist: ChainListRef): Result[void, string] =
+  ? clist.close()
+  ? clearFile(clist.path.chainFilePath())
+  clist.handle = Opt.none(ChainFileHandle)
+  ok()
+
+template slot*(data: BlockData): Slot =
+  data.blck.slot
+
+template parent_root*(data: ForkedSignedBeaconBlock): Eth2Digest =
+  withBlck(data): forkyBlck.message.parent_root
+
+template parent_root*(data: BlockData): Eth2Digest =
+  data.blck.parent_root()
+
+template root*(data: BlockData): Eth2Digest =
+  withBlck(data.blck): forkyBlck.root
+
+template shortLog*(x: BlockData): string =
+  $(x.slot()) & "@" & shortLog(x.parent_root()) & "#0"
+
+template shortLog*(x: Opt[BlockData]): string =
+  if x.isNone():
+    "[none]"
+  else:
+    shortLog(x.get())
+
+func tail*(clist: ChainListRef): Opt[BlockData] =
+  if clist.handle.isSome():
+    clist.handle.get().data.tail
+  else:
+    Opt.none(BlockData)
+
+func head*(clist: ChainListRef): Opt[BlockData] =
+  if clist.handle.isSome():
+    clist.handle.get().data.head
+  else:
+    Opt.none(BlockData)
+
+proc setHead*(clist: ChainListRef, bdata: BlockData) =
+  doAssert(clist.handle.isSome())
+  var handle = clist.handle.get()
+  handle.setHead(bdata)
+  clist.handle = Opt.some(handle)
+
+proc setTail*(clist: ChainListRef, bdata: BlockData) =
+  doAssert(clist.handle.isSome())
+  var handle = clist.handle.get()
+  handle.setTail(bdata)
+  clist.handle = Opt.some(handle)
+
+proc store*(clist: ChainListRef, signedBlock: ForkedSignedBeaconBlock):
+            Result[void, string] =
+  if clist.handle.isNone():
+    let
+      filename = clist.path.chainFilePath()
+      flags = {ChainFileFlag.Repair, ChainFileFlag.OpenAlways}
+      handle = ? ChainFileHandle.init(filename, flags)
+    clist.handle = Opt.some(handle)
+    store(handle, signedBlock)
+  else:
+    store(clist.handle.get(), signedBlock)
+
+proc addLightForwardBlock*(
+    clist: ChainListRef, signedBlock: ForkedSignedBeaconBlock):
+    Result[void, VerifierError] =
+  doAssert(not(isNil(clist)))
+
+  logScope:
+    backfill_tail = shortLog(clist.tail)
+    signed_block_slot = signedBlock.slot
+    signed_block_root = signedBlock.root
+    signed_block_parent_root = signedBlock.parent_root
+
+  let verifyBlockTick = Moment.now()
+
+  if clist.tail.isNone():
+    let storeBlockTick = Moment.now()
+
+    store(clist, signedBlock).isOkOr:
+      fatal "Unexpected failure while trying to store data",
+            filename = chainFilePath(clist.path), reason = error
+      quit 1
+
+    let bdata = BlockData(blck: signedBlock)
+    clist.setTail(bdata)
+    if clist.head.isNone():
+      clist.setHead(bdata)
+
+    debug "Initial block backfilled",
+          verify_block_duration = shortLog(storeBlockTick - verifyBlockTick),
+          store_block_duration = shortLog(Moment.now() - storeBlockTick)
+
+    return ok()
+
+  let tail = clist.tail.get()
+
+  if signedBlock.slot == tail.slot:
+    if signedBlock.root == tail.root:
+      debug "Duplicate block"
+      return err(VerifierError.Duplicate)
+    else:
+      debug "Block from unviable fork"
+      return err(VerifierError.UnviableFork)
+  elif signedBlock.slot > tail.slot:
+    debug "Block from unviable fork"
+    return err(VerifierError.UnviableFork)
+
+  if tail.parent_root != signedBlock.root:
+    debug "Block does not match expected backfill root"
+    return err(VerifierError.MissingParent)
+
+  let storeBlockTick = Moment.now()
+
+  store(clist, signedBlock).isOkOr:
+    fatal "Unexpected failure while trying to store data",
+           filename = chainFilePath(clist.path), reason = error
+    quit 1
+
+  debug "Block backfilled",
+        verify_block_duration = shortLog(storeBlockTick - verifyBlockTick),
+        store_block_duration = shortLog(Moment.now() - storeBlockTick)
+
+  clist.setTail(BlockData(blck: signedBlock))
+
+  ok()
+
+proc untrustedBackfillVerifier*(
+    clist: ChainListRef,
+    signedBlock: ForkedSignedBeaconBlock,
+    maybeFinalized: bool
+): Future[Result[void, VerifierError]] {.
+  async: (raises: [CancelledError], raw: true).} =
+  let retFuture = newFuture[Result[void, VerifierError]]()
+  retFuture.complete(clist.addLightForwardBlock(signedBlock))
+  retFuture

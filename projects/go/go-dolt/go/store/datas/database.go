@@ -1,0 +1,212 @@
+// Copyright 2019 Dolthub, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+// This file incorporates work covered by the following copyright and
+// permission notice:
+//
+// Copyright 2016 Attic Labs, Inc. All rights reserved.
+// Licensed under the Apache License, version 2.0:
+// http://www.apache.org/licenses/LICENSE-2.0
+
+// Package datas defines and implements the database layer used in Noms.
+package datas
+
+import (
+	"context"
+	"io"
+
+	"github.com/dolthub/dolt/go/store/chunks"
+	"github.com/dolthub/dolt/go/store/hash"
+	"github.com/dolthub/dolt/go/store/prolly/tree"
+	"github.com/dolthub/dolt/go/store/types"
+)
+
+type DatasetsMap interface {
+	// How many datasets are in the map
+	Len() (uint64, error)
+
+	IterAll(ctx context.Context, cb func(id string, addr hash.Hash) error) error
+}
+
+// Database provides versioned storage for noms values. While Values can be
+// directly read and written from a Database, it is generally more appropriate
+// to read data by inspecting the Head of a Dataset and write new data by
+// updating the Head of a Dataset via Commit() or similar. Particularly, new
+// data is not guaranteed to be persistent until after a Commit (Delete,
+// SetHeadToCommit, or FastForward) operation completes.
+// The Database API is stateful, meaning that calls to GetDataset() or
+// Datasets() occurring after a call to Commit() (et al) will represent the
+// result of the Commit().
+type Database interface {
+	// Close must have no side-effects
+	io.Closer
+
+	// Datasets returns the root of the database which is a
+	// Map<String, Ref<Commit>> where string is a datasetID.
+	Datasets(ctx context.Context) (DatasetsMap, error)
+
+	// GetDataset returns a Dataset struct containing the current mapping of
+	// datasetID in the above Datasets Map.
+	GetDataset(ctx context.Context, datasetID string) (Dataset, error)
+
+	// DatasetsByRootHash returns all datasets as of the root hash given
+	DatasetsByRootHash(ctx context.Context, rootHash hash.Hash) (DatasetsMap, error)
+
+	// GetDatasetByRootHash returns a Dataset struct containing the mapping of datasetId in the Datasets map as it
+	// existed at the root hash given.
+	GetDatasetByRootHash(ctx context.Context, datasetID string, rootHash hash.Hash) (Dataset, error)
+
+	// BuildNewCommit creates a new Commit struct for the provided dataset,
+	// but does not modify the dataset. This allows the commit to be inspected
+	// if necessary before any update is performed.
+	BuildNewCommit(ctx context.Context, ds Dataset, v types.Value, opts CommitOptions) (*Commit, error)
+
+	// Commit writes the value given to the dataset given. Currently only used to initialize new datasets.
+	// For writes to existing datasets, CommitDatasets or SetHead is more appropriate.
+	Commit(ctx context.Context, ds Dataset, v types.Value, opts CommitOptions) (Dataset, error)
+
+	// WriteCommit writes the value given to the dataset given. Currently only used to initialize new datasets.
+	// For writes to existing datasets, CommitDatasets or SetHead is more appropriate.
+	WriteCommit(ctx context.Context, ds Dataset, commit *Commit) (Dataset, error)
+
+	// Tag stores an immutable reference to a Commit. It takes a Hash to
+	// the Commit and a Dataset whose head must be nil (ie a newly created
+	// Dataset).  The new Tag struct is constructed pointing at
+	// |commitAddr| and metadata about the tag contained in the struct
+	// `opts.Meta`.
+	Tag(ctx context.Context, ds Dataset, commitAddr hash.Hash, opts TagOptions) (Dataset, error)
+
+	// SetTuple puts an arbitrary byte array into the chunkstore.
+	// The dataset reference keys access to the value.
+	SetTuple(ctx context.Context, ds Dataset, val []byte) (Dataset, error)
+
+	// UpdateStashList updates the stash list dataset only with given address hash to the updated stash list.
+	// The new/updated stash list address should be obtained before calling this function depending on
+	// whether add or remove a stash actions have been performed. This function does not perform any actions
+	// on the stash list itself.
+	UpdateStashList(ctx context.Context, ds Dataset, stashListAddr hash.Hash) (Dataset, error)
+
+	// SetStatsRef updates the singleton statisics ref for this database.
+	SetStatsRef(context.Context, Dataset, hash.Hash) (Dataset, error)
+
+	// UpdateWorkingSet updates the dataset given, setting its value to a new
+	// working set value object with the ref and meta given. If the dataset given
+	// already had a value, it must match the hash given or this method returns
+	// ErrOptimisticLockFailed and the caller must retry.
+	// The returned Dataset is always the newest snapshot, regardless of
+	// success or failure, and Datasets() is updated to match backing storage
+	// upon return as well.
+	UpdateWorkingSet(ctx context.Context, ds Dataset, workingSet WorkingSetSpec, prevHash hash.Hash) (Dataset, error)
+
+	// CommitDatasets atomically updates every dataset given, or leaves all heads unchanged on failure.
+	// Results are returned in the same order as updates.
+	CommitDatasets(ctx context.Context, updates []DatasetUpdate) ([]Dataset, error)
+
+	// Delete removes the Dataset named ds.ID() from the map at the root of
+	// the Database. If the Dataset is already not present in the map,
+	// returns success. If a workinset path is provided, the Delete will also verify that the working set doesn't
+	// have changes which will be lost by the Delete before deleting it as well. If an empty working set path is
+	// provided, then no changes to the working set will be made.
+	//
+	// If the update cannot be performed, e.g., because of a conflict,
+	// Delete returns an 'ErrMergeNeeded' error.
+	Delete(ctx context.Context, ds Dataset, workingSetPath string) (Dataset, error)
+
+	// SetHead ignores any lineage constraints (e.g. the current head being
+	// an ancestor of the new Commit) and force-sets a mapping from
+	// datasetID: addr in this database. addr can point to a Commit or a
+	// Tag, but if Dataset is already present in the Database, it must
+	// point to the type of struct.
+	//
+	// All values that have been written to this Database are guaranteed to
+	// be persistent after SetHead(). If the update cannot be performed,
+	// error will be non-nil.
+	// The workingSetPath is the path to the working set that should be used for updating the working set. If one
+	// is not provided, no working set update will be performed.
+	SetHead(ctx context.Context, ds Dataset, newHeadAddr hash.Hash, workingSetPath string, preconditions ...Precondition) (Dataset, error)
+
+	// FastForward sets the head of |ds| to the commit at |newHeadAddr| if it is a descendant of
+	// the current head. If the update cannot be performed, for example because another writer has
+	// moved the head concurrently, err will be non-nil.
+	// If |workingSetPath| is non-empty, the working set at that path is updated to match the new head. Its
+	// staged root must match the current head. Its working root must match too, unless |dirtyWorking| is
+	// non-nil and names it as |dirtyWorking.ExpectedWorkingRoot|, in which case the new working root is
+	// |dirtyWorking.NewWorkingRoot|.
+	FastForward(ctx context.Context, ds Dataset, newHeadAddr hash.Hash, workingSetPath string, dirtyWorking *DirtyWorkingRootUpdate) (Dataset, error)
+
+	// Stats may return some kind of struct that reports statistics about the
+	// ChunkStore that backs this Database instance. The type is
+	// implementation-dependent, and impls may return nil
+	Stats() interface{}
+
+	// StatsSummary may return a string containing summarized statistics for
+	// the ChunkStore that backs this Database. It must return "Unsupported"
+	// if this operation is not supported.
+	StatsSummary() string
+
+	Format() *types.NomsBinFormat
+
+	// PersistGhostCommitIDs persists the given set of ghost commit IDs to the storage layer of the database. Ghost
+	// commits are commits which are real but have not been replicated to this instance of the database. Currently,
+	// it is only appropriate to use this method during a shallow clone operation.
+	PersistGhostCommitIDs(ctx context.Context, ghosts hash.HashSet) error
+
+	// chunkStore returns the ChunkStore used to read and write
+	// groups of values to the database efficiently. This interface is a low-
+	// level detail of the database that should infrequently be needed by
+	// clients.
+	chunkStore() chunks.ChunkStore
+}
+
+func NewDatabase(cs chunks.ChunkStore) Database {
+	vs := types.NewValueStore(cs)
+	ns := tree.NewNodeStore(cs)
+	return newDatabase(vs, ns)
+}
+
+func NewTypesDatabase(vs *types.ValueStore, ns tree.NodeStore) Database {
+	return newDatabase(vs, ns)
+}
+
+// GarbageCollector provides a method to remove unreferenced data from a store.
+type GarbageCollector interface {
+	types.ValueReadWriter
+
+	// GC traverses the database starting at the Root and removes
+	// all unreferenced data from persistent storage.
+	GC(ctx context.Context, gcConfig chunks.GCConfig, oldGenRefs, newGenRefs hash.HashSet, safepointController types.GCSafepointController) error
+}
+
+// CanUsePuller returns true if a datas.Puller can be used to pull data from one Database into another.  Not all
+// Databases support this yet.
+func CanUsePuller(ctx context.Context, db Database) (bool, error) {
+	cs := db.chunkStore()
+	if tfs, ok := cs.(chunks.TableFileStore); ok {
+		ops, err := tfs.SupportedOperations(ctx)
+		if err != nil {
+			return false, err
+		}
+		return ops.CanRead && ops.CanWrite, nil
+	}
+	return false, nil
+}
+
+func GetCSStatSummaryForDB(db Database) string {
+	cs := db.chunkStore()
+	return cs.StatsSummary()
+}
+
+func ChunkStoreFromDatabase(db Database) chunks.ChunkStore {
+	return db.chunkStore()
+}

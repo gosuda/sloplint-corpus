@@ -66,15 +66,22 @@ EXTENSIONS = {
     "alloy": [".als"],
     "dafny": [".dfy"],
     "racket": [".rkt", ".rktd", ".rktl"],
+    "nim": [".nim", ".nims"],
 }
 STARLARK_SPECIAL = frozenset({"BUILD", "WORKSPACE"})
 
-LICENSE_NAMES = ("LICENSE", "LICENSE.txt", "LICENSE.md", "LICENCE", "LICENCE.txt",
-                 "COPYING", "COPYING.txt")
+LICENSE_FILE_RE = re.compile(r"(?:licen[cs]e|copying|unlicense)(?:[^A-Za-z0-9].*)?",
+                             re.IGNORECASE)
 NOTICE_NAMES = ("NOTICE", "NOTICE.txt", "NOTICE.md")
 LICENSE_LIKE_RE = re.compile(r"(?:licen[cs]e|copying|copyright|notice|unlicense)"
                              r"(?:[-._][A-Za-z0-9._+-]*)?", re.IGNORECASE)
 SOURCE_SUFFIXES = frozenset(ext for exts in EXTENSIONS.values() for ext in exts)
+
+
+def license_file_name(name):
+    return (LICENSE_FILE_RE.fullmatch(name) is not None
+            and os.path.splitext(name)[1] not in SOURCE_SUFFIXES)
+
 
 COPYLEFT_IDS = frozenset({
     "GPL-2.0-only", "GPL-2.0-or-later", "GPL-3.0-only", "GPL-3.0-or-later",
@@ -134,7 +141,7 @@ SPDX_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9.+-]*")
 DOCREF_RE = re.compile(r"DocumentRef-[A-Za-z0-9.-]+:LicenseRef-[A-Za-z0-9.-]+")
 SPDX_HEADER_RE = re.compile(r"SPDX-License-Identifier\s*:[ \t]*"
                              r"(.+?)"
-                             r"(?:[ \t]*(?:\*/|\*\)|-->|\|#|#.*|//.*|--.*|\?>)[ \t]*.*)?[ \t]*\r?$",
+                             r"(?:[ \t]*(?:\*/|\*\)|-->|\|#|\]#|#.*|//.*|--.*|\?>)[ \t]*.*)?[ \t]*\r?$",
                              re.IGNORECASE | re.MULTILINE)
 
 
@@ -409,7 +416,7 @@ COMMENT_BLOCK_PAIRS = (("/*", "*/"), ("/-", "-/"), ("<!--", "-->"),
 # Languages whose block comments nest: a repeated opener of the same kind
 # inside an open block opens a deeper level. Every other language treats a
 # repeated opener as inert comment prose.
-_NESTING_LANGUAGES = frozenset({"rust", "swift", "lean", "ocaml", "racket"})
+_NESTING_LANGUAGES = frozenset({"rust", "swift", "lean", "ocaml", "racket", "nim"})
 
 # A `#` begins a shell comment only at the start of a word: at the start of
 # the line or after whitespace or one of these shell separators, and never
@@ -423,6 +430,9 @@ _BASH_COMMENT_PRECEDERS = frozenset(" \t;|&(){}``")
 # newline, matching the historical per-line behaviour for those languages.
 _PYTHON_STRINGS = (('"""', True), ("'''", True), ('"', False), ("'", False))
 _JS_STRINGS = (("`", True), ('"', False), ("'", False))
+_NIM_STRINGS = (('"""', True), ('"', False), ("'", False))
+_NIM_TRIPLE_CLOSE_RE = re.compile(r'"""(?!")')
+_NIM_RAW_CLOSE_RE = re.compile(r'(?:[^"]|"")*+"')
 # Every other language uses plain single-line `"` and `'` literals; bash
 # differs only in `#` handling and raw single quotes (see `_CommentLexer`).
 _DEFAULT_STRINGS = (('"', False), ("'", False))
@@ -434,6 +444,8 @@ def _string_kinds(language):
         return _PYTHON_STRINGS
     if language == "javascript" or language == "typescript":
         return _JS_STRINGS
+    if language == "nim":
+        return _NIM_STRINGS
     return _DEFAULT_STRINGS
 
 # A `/` outside a comment or string opens a JavaScript/TypeScript regular
@@ -482,6 +494,7 @@ class _CommentLexer:
         self._is_bash = language == "bash"
         self._is_js = language == "javascript" or language == "typescript"
         self._is_rust = language == "rust"
+        self._is_nim = language == "nim"
         self._ruby_allowed = language == "ruby" or language is None
         self.stack = []      # (opener, closer) of open blocks, innermost last
         self.string = None   # delimiter of the open multiline string, if any
@@ -489,8 +502,14 @@ class _CommentLexer:
         self.prev_sig = ""   # previous significant code character
         self.ruby = False    # inside a Ruby =begin/=end document
 
-    def _raw_string(self, delim):
-        return self._is_bash and delim == "'"
+    def _string_close(self, line, start, delim, before):
+        if self._is_nim and delim == '"""':
+            match = _NIM_TRIPLE_CLOSE_RE.search(line, start)
+            return match.end() if match else -1
+        if self._is_nim and delim == '"' and (before.isalnum() or before == "_"):
+            match = _NIM_RAW_CLOSE_RE.match(line, start)
+            return match.end() if match else -1
+        return _string_end(line, start, delim, self._is_bash and delim == "'")
 
     @staticmethod
     def _opener_ok(line, i, opener):
@@ -516,6 +535,8 @@ class _CommentLexer:
                 j += 1
             if j >= n or line[j] != "'":
                 return False  # a lifetime like `'a`, not a literal
+        if self._is_nim:
+            return not (prev.isalnum() or prev == "_")
         if (prev.isalnum() or prev in "_$") and (nxt.isalnum() or nxt == "_"):
             return False  # a digit separator like `1'000`, not a literal
         return True
@@ -579,10 +600,6 @@ class _CommentLexer:
     def _feed_code(self, line, i, out):
         """Consume one code unit; a line comment consumes the rest."""
         n = len(line)
-        for marker in self._lines:
-            if line.startswith(marker, i) and self._marker_ok(line, i, marker):
-                out.append(line[i + len(marker):])
-                return n
         for opener, closer in self._blocks:
             if line.startswith(opener, i) and self._opener_ok(line, i, opener):
                 j = i + len(opener)
@@ -596,13 +613,17 @@ class _CommentLexer:
                 out.append(line[j:])
                 self.stack.append((opener, closer))
                 return n
+        for marker in self._lines:
+            if line.startswith(marker, i) and self._marker_ok(line, i, marker):
+                out.append(line[i + len(marker):])
+                return n
         for delim, multiline in self._strings:
             if not line.startswith(delim, i):
                 continue
             if delim == "'" and not self._quote_opens(line, i):
                 break  # an apostrophe-like quote is plain code
-            end = _string_end(line, i + len(delim), delim,
-                              self._raw_string(delim))
+            end = self._string_close(line, i + len(delim), delim,
+                                     line[i - 1] if i > 0 else "")
             if end != -1:
                 self.prev_sig = _JS_VALUE_SENTINEL
                 return end
@@ -650,8 +671,7 @@ class _CommentLexer:
         i = 0
         n = len(line)
         if self.string is not None:
-            end = _string_end(line, 0, self.string,
-                              self._raw_string(self.string))
+            end = self._string_close(line, 0, self.string, "")
             if end == -1:
                 return ""
             self.string = None
@@ -685,7 +705,7 @@ _LINE_MARKERS = {
     "python": ("#",), "bash": ("#",), "ruby": ("#",),
     "powershell": ("#",), "r": ("#",), "starlark": ("#",),
     "lean": ("--",), "alloy": ("//", "--"),
-    "racket": (";",), "tlaplus": ("\\*",), "ocaml": (),
+    "racket": (";",), "tlaplus": ("\\*",), "ocaml": (), "nim": ("#",),
 }
 _BLOCK_PAIRS = {
     "c": (("/*", "*/"),), "cpp": (("/*", "*/"),),
@@ -704,6 +724,7 @@ _BLOCK_PAIRS = {
     "lean": (("/-", "-/"),), "alloy": (("/*", "*/"),),
     "racket": (("#|", "|#"),), "tlaplus": (("(*", "*)"),),
     "ocaml": (("(*", "*)"),),
+    "nim": (("##[", "]##"), ("#[", "]#")),
 }
 _FALLBACK_LINES = ("//", "#", ";", "%", "--", "\\*")
 _FALLBACK_BLOCKS = COMMENT_BLOCK_PAIRS
@@ -759,7 +780,7 @@ def check_license_files(projdir, declared_ids, public, errors, tag):
     for rel, full in list_project_files(projdir):
         depth = rel.count("/")
         base = os.path.basename(rel)
-        if depth == 0 and base in LICENSE_NAMES:
+        if depth == 0 and license_file_name(base):
             if os.path.islink(full) or not os.path.isfile(full):
                 continue
             candidates.append(full)
@@ -857,8 +878,8 @@ def check_project_files(projdir, language, errors, tag):
             errors.append("%s: %s is %d bytes, above the %d per-file cap" %
                           (tag, rel, size, MAX_FILE_BYTES))
         base = os.path.basename(rel)
-        top_level_doc = rel.count("/") == 0 and base in (
-            "UPSTREAM.md",) + LICENSE_NAMES + NOTICE_NAMES
+        top_level_doc = rel.count("/") == 0 and (
+            base == "UPSTREAM.md" or license_file_name(base) or base in NOTICE_NAMES)
         if not extension_ok(language, rel) and not top_level_doc:
             errors.append("%s: %s extension is not allowlisted for %s" % (tag, rel, language))
             continue
@@ -882,14 +903,14 @@ def check_nested_licenses(projdir, errors, tag):
     top = {}
     for rel, full in list_project_files(projdir):
         base = os.path.basename(rel)
-        if rel.count("/") == 0 and base in LICENSE_NAMES + NOTICE_NAMES:
+        if rel.count("/") == 0 and (license_file_name(base) or base in NOTICE_NAMES):
             if os.path.islink(full) or not os.path.isfile(full):
                 continue
             with open(full, "rb") as fh:
                 top[base] = fh.read()
     for rel, full in list_project_files(projdir):
         base = os.path.basename(rel)
-        if rel.count("/") > 0 and base in LICENSE_NAMES + NOTICE_NAMES:
+        if rel.count("/") > 0 and (license_file_name(base) or base in NOTICE_NAMES):
             if os.path.islink(full) or not os.path.isfile(full):
                 continue
             with open(full, "rb") as fh:
@@ -1318,7 +1339,9 @@ def cmd_add(args):
         fail("rev %s not found upstream" % args.rev)
         return 1
     if storage == "copied":
-        for base in LICENSE_NAMES + NOTICE_NAMES:
+        for base in sorted(os.listdir(cache)):
+            if not license_file_name(base) and base not in NOTICE_NAMES:
+                continue
             candidate = os.path.join(cache, base)
             if os.path.islink(candidate):
                 shutil.rmtree(cache, ignore_errors=True)
@@ -1365,7 +1388,7 @@ def cmd_add(args):
         if os.path.islink(full):
             continue
         base = os.path.basename(rel)
-        if base in LICENSE_NAMES + NOTICE_NAMES and rel.count("/") > 0:
+        if (license_file_name(base) or base in NOTICE_NAMES) and rel.count("/") > 0:
             continue
         if base == ".gitmodules" or rel.endswith("/.gitmodules"):
             continue
@@ -1382,7 +1405,9 @@ def cmd_add(args):
              args.lang)
         return 1
     license_srcs = []
-    for base in LICENSE_NAMES:
+    for base in sorted(os.listdir(cache)):
+        if not license_file_name(base):
+            continue
         candidate = os.path.join(cache, base)
         if os.path.isfile(candidate):
             license_srcs.append(candidate)
@@ -1628,6 +1653,7 @@ def cmd_measure(args):
     rules_fired = {}
     parse_error_files = set()
     panics = 0
+    analyzed = 0
     wall_ms = 0
     for project in sorted(projects, key=lambda p: p.get("name", "")):
         projdir = os.path.join(root, "projects", language, project["name"])
@@ -1650,6 +1676,7 @@ def cmd_measure(args):
             fail("sloplint output for %s is not JSON" % project["name"])
             panics += 1
             continue
+        analyzed += int(doc.get("summary", {}).get("files", 0))
         for item in doc.get("findings", []):
             raw_path = item.get("path", "")
             pname = project.get("name", "?")
@@ -1680,6 +1707,7 @@ def cmd_measure(args):
         "sloplint_version": version,
         "projects": sorted(p.get("name", "") for p in projects),
         "files": file_count,
+        "files_analyzed": analyzed,
         "bytes": total_bytes,
         "parse_errors": sum(1 for f in findings if f.get("rule") == "meta/parse-error"),
         "parse_error_files": sorted(parse_error_files),
@@ -1700,6 +1728,9 @@ def cmd_measure(args):
     failures = []
     if panics > 0:
         failures.append("panics = %d, budget is zero" % panics)
+    if file_count and analyzed == 0:
+        failures.append("sloplint analyzed 0 of %d %s files; this binary does not "
+                        "support the language" % (file_count, language))
     if os.path.isfile(budgets_path):
         with open(budgets_path, "rb") as fh:
             budgets = tomllib.load(fh)

@@ -1,0 +1,538 @@
+// Names.dfy — ECMA-357 2nd Edition (December 2005) name and namespace
+// operations that do not need [[Parent]] or a scope chain.
+//
+// Normative text: references/ECMA-357_2nd_edition_december_2005.pdf
+//
+// Not in this module:
+//
+//   §13.2.2 step 3.b is NamespaceFromQName. The argument is a QName whose
+//   uri is not null. The step assigns n.uri and does not assign n.prefix.
+//   The NOTE that copies QName.[[Prefix]] is not applied, so the prefix
+//   stays undefined. A null uri is step 3.c, which calls ToString. That
+//   step is not defined here.
+//
+//   §13.2.2 steps 4.e–4.f are NamespaceTwo. isXMLName on a string is
+//   NCName of that string (§13.1.2.1). A prefix that fails it becomes
+//   undefined. The overview sentence that calls an empty prefix a default
+//   namespace is step 4.c, which runs only when the uri is empty. A
+//   non-empty uri and an empty prefix fail isXMLName and leave the prefix
+//   undefined.
+//
+//   §13.3.2 step 4.b.i calls GetDefaultNamespace (§12.1.1), which walks
+//   the ECMA-262 scope chain. new QName(name) for a name other than "*"
+//   is not defined. new QName() is that case (the name becomes "").
+//
+//   §13.4.4.35 setName calls new QName(name) and then [[AddInScopeNamespace]]
+//   on [[Parent]] for an attribute. It is not defined here.
+//
+// Printed reading: §13.4.4.31 step 8.a is "p.[[Class]] = \"element\"" in
+// both editions. The overview calls the method on element descendants.
+// The model compares [[Class]] with "element". The 1st edition adds a
+// NOTE that an implementation may also edit ancestors. The 2nd edition
+// does not. Ancestors are not edited.
+
+module E4XNames {
+
+  import opened E4XTypes
+  import opened E4XXmlNames
+
+  // -------------------------------------------------------------------------
+  // §13.2.4.2 Namespace.prototype.toString
+  // Step 1 throws unless [[Class]] is "Namespace". Every value here is one.
+  // -------------------------------------------------------------------------
+  function NamespacePrototypeToString(n: Namespace): string
+    ensures NamespacePrototypeToString(n) == n.uri
+  {
+    n.uri
+  }
+
+  // §11.5.1 step 3.b. Two QName objects compare by uri and localName.
+  predicate QNamesEqual(a: QName, b: QName) {
+    a.uri == b.uri && a.localName == b.localName
+  }
+
+  // §11.5.1 step 3.c. Two Namespace objects compare by uri. Prefix is not read.
+  predicate NamespacesEqual(a: Namespace, b: Namespace) {
+    a.uri == b.uri
+  }
+
+  // -------------------------------------------------------------------------
+  // §13.2.2 Namespace constructor
+  //
+  // NamespaceZero is no arguments (step 2).
+  // NamespaceCopy is one Namespace argument (step 3.a). The constructor
+  // copies the fields. §13.2.1 step 1, the function-call form, returns the
+  // same object instead. These values have no identity, so both are this copy.
+  // NamespaceFromUriString is step 3.c. The string is already ToString(uriValue).
+  // NamespaceFromQName is step 3.b. The QName uri is not null. Prefix stays
+  // undefined. The prefix-preserving NOTE is not applied.
+  // NamespaceTwo is steps 4.c–4.f. The prefix string is already ToString.
+  // NamespacePrefixRejected is the TypeError in step 4.c.ii.
+  // -------------------------------------------------------------------------
+  function NamespaceZero(): Namespace
+    ensures NamespaceZero() == Namespace("", Some(""))
+  {
+    Namespace("", Some(""))
+  }
+
+  function NamespaceCopy(n: Namespace): Namespace
+    ensures NamespaceCopy(n) == n
+  {
+    n
+  }
+
+  function NamespaceFromUriString(s: string): Namespace
+    ensures NamespaceFromUriString(s).uri == s
+    ensures s == "" ==> NamespaceFromUriString(s).prefix == Some("")
+    ensures s != "" ==> NamespaceFromUriString(s).prefix == None
+  {
+    if s == "" then Namespace("", Some(""))
+    else Namespace(s, None)
+  }
+
+  // §13.2.2 step 3.b. uriValue is a QName and uriValue.uri is not null.
+  // Step 3.b.i assigns n.uri. It does not assign n.prefix, so the prefix
+  // created in step 1 stays undefined. Some("") is a uri, not a null uri.
+  function NamespaceFromQName(q: QName): Namespace
+    requires q.uri.Some?
+    ensures NamespaceFromQName(q) == Namespace(q.uri.value, None)
+    ensures NamespaceFromQName(q).prefix.None?
+  {
+    Namespace(q.uri.value, None)
+  }
+
+  predicate NamespacePrefixRejected(prefix: Option<string>, uri: string) {
+    uri == "" && prefix.Some? && prefix.value != ""
+  }
+
+  predicate NamespaceTwoDefined(prefix: Option<string>, uri: string) {
+    !NamespacePrefixRejected(prefix, uri)
+  }
+
+  // §13.1.2.1 isXMLName, when the argument is already a string.
+  // Step 1 calls new QName(value). A string is not a QName, so §13.3.2
+  // step 3 lets Name be that string. Step 4.a.i sets Namespace to null
+  // when Name is "*"; otherwise step 4.b.i calls GetDefaultNamespace.
+  // §12.1.1 step 2 throws TypeError only when the scope chain has no
+  // [[DefaultNamespace]]. The note says that does not occur. Neither
+  // branch changes localName. Step 2 of isXMLName rejects a localName
+  // that is not an NCName. "*" fails that production.
+  function IsXmlName(s: string): bool
+    ensures IsXmlName(s) == NCName(s)
+  {
+    NCName(s)
+  }
+
+  // §13.1.2.1 when the argument is a QName. §13.3.2 step 1.a returns a
+  // copy before GetDefaultNamespace. The check is NCName of localName.
+  // [[Put]] step 6.a calls isXMLName on an AttributeName's [[Name]].
+  function IsXmlNameQName(q: QName): bool
+    ensures IsXmlNameQName(q) == NCName(q.localName)
+  {
+    NCName(q.localName)
+  }
+
+  function NamespaceTwo(prefix: Option<string>, uri: string): Namespace
+    requires NamespaceTwoDefined(prefix, uri)
+    ensures uri == "" ==> NamespaceTwo(prefix, uri) == Namespace("", Some(""))
+    ensures uri != "" && prefix.None? ==>
+      NamespaceTwo(prefix, uri) == Namespace(uri, None)
+    ensures uri != "" && prefix.Some? && IsXmlName(prefix.value) ==>
+      NamespaceTwo(prefix, uri) == Namespace(uri, prefix)
+    ensures uri != "" && prefix.Some? && !IsXmlName(prefix.value) ==>
+      NamespaceTwo(prefix, uri) == Namespace(uri, None)
+  {
+    if uri == "" then Namespace("", Some(""))
+    else if prefix.Some? && IsXmlName(prefix.value) then Namespace(uri, prefix)
+    else Namespace(uri, None)
+  }
+
+  // §10.5.1 ToAttributeName on a string.
+  // Step 1 is new Namespace(), which is NamespaceZero.
+  // Step 2 is new QName(ns, s). Step 7 stores ns.uri, the empty string.
+  // The overview calls that empty string "no namespace". It is not null.
+  // Step 3 returns an AttributeName. §9.3.1 gives that object only [[Name]],
+  // and the result here is that QName.
+  function ToAttributeName(s: string): QName
+    ensures ToAttributeName(s) == QName(Some(""), s)
+  {
+    QNameConstruct(s, QnNamespace(NamespaceZero()))
+  }
+
+  // -------------------------------------------------------------------------
+  // §13.3.2 QName constructor
+  //
+  // QNameCopy is step 1.a (Name is a QName and Namespace is omitted).
+  // QNameConstruct is steps 5–7 for a local name that is already a string.
+  // When Name is itself a QName and Namespace is supplied, step 1.b replaces
+  // Name with Name.localName before these steps. The caller passes that string.
+  // QnAbsent is defined only for local name "*": step 4.a.i sets Namespace
+  // to null. Any other omitted Namespace needs GetDefaultNamespace().
+  // QnNull is step 6. QnNamespace is step 7: uri is Namespace.uri.
+  // [[Prefix]] is not stored.
+  // -------------------------------------------------------------------------
+  datatype QNameNsArg =
+    | QnAbsent
+    | QnNull
+    | QnNamespace(ns: Namespace)
+
+  function QNameCopy(q: QName): QName
+    ensures QNameCopy(q) == q
+  {
+    q
+  }
+
+  function QNameConstruct(name: string, nsArg: QNameNsArg): QName
+    requires nsArg.QnAbsent? ==> name == "*"
+    ensures QNameConstruct(name, nsArg).localName == name
+    ensures nsArg.QnNamespace? ==>
+      QNameConstruct(name, nsArg).uri == Some(nsArg.ns.uri)
+    ensures !nsArg.QnNamespace? ==> QNameConstruct(name, nsArg).uri == None
+  {
+    match nsArg
+    case QnAbsent => QName(None, name)
+    case QnNull => QName(None, name)
+    case QnNamespace(ns) => QName(Some(ns.uri), name)
+  }
+
+  // -------------------------------------------------------------------------
+  // §13.3.5.4 [[GetNamespace]]([InScopeNamespaces])
+  //
+  // Step 1 throws when q.uri is null. The requires is that throw.
+  // An omitted InScopeNamespaces argument is the empty sequence (step 2).
+  // Step 3 may choose any namespace with the same uri. This chooses the
+  // earliest in the sequence. The prefix-preserving NOTE is not applied.
+  // Step 4.a is new Namespace(q.uri), which is NamespaceFromUriString.
+  // -------------------------------------------------------------------------
+  function FindNamespaceByUri(nss: seq<Namespace>, uri: string): Option<Namespace>
+    ensures FindNamespaceByUri(nss, uri).Some? ==>
+      FindNamespaceByUri(nss, uri).value.uri == uri &&
+      (exists i | 0 <= i < |nss| :: nss[i] == FindNamespaceByUri(nss, uri).value)
+    decreases nss
+  {
+    if |nss| == 0 then None
+    else if nss[0].uri == uri then Some(nss[0])
+    else FindNamespaceByUri(nss[1..], uri)
+  }
+
+  function GetNamespace(q: QName, inScope: seq<Namespace>): Namespace
+    requires q.uri.Some?
+    ensures GetNamespace(q, inScope).uri == q.uri.value
+  {
+    var found := FindNamespaceByUri(inScope, q.uri.value);
+    if found.Some? then found.value
+    else NamespaceFromUriString(q.uri.value)
+  }
+
+  // -------------------------------------------------------------------------
+  // §13.4.4.17 inScopeNamespaces, §13.4.4.23 namespace([prefix]),
+  // §13.4.4.24 namespaceDeclarations
+  //
+  // [[Parent]] is null. Each while loop sets y to this node, reads its
+  // [[InScopeNamespaces]], then sets y to null and stops.
+  // §7.1.3 leaves set order implementation-dependent. The walk follows the
+  // stored sequence. The first namespace with a given prefix is kept.
+  // Prefix equality is Option equality, so two undefined prefixes match
+  // (§11.5.1 step 3.d). A string prefix matches only Some(that string).
+  // namespace() with no prefix returns null for text, comment, and
+  // processing-instruction. Otherwise it calls [[GetNamespace]], which
+  // throws TypeError when the name uri is null. A supplied prefix is
+  // already ToString(prefix). namespaceDeclarations returns the empty
+  // array for text, comment, processing-instruction, and attribute.
+  // The ancestor set is empty, so an element's own namespaces are the
+  // declarations, in stored order.
+  // -------------------------------------------------------------------------
+  datatype NamespaceQuery =
+    | NqNamespace(ns: Namespace)
+    | NqNull
+    | NqUndefined
+    | NqTypeError
+
+  function FirstPrefixIndex(nss: seq<Namespace>, prefix: Option<string>): Option<nat>
+    ensures FirstPrefixIndex(nss, prefix).Some? ==>
+      FirstPrefixIndex(nss, prefix).value < |nss| &&
+      nss[FirstPrefixIndex(nss, prefix).value].prefix == prefix
+    decreases |nss|
+  {
+    if |nss| == 0 then None
+    else if nss[0].prefix == prefix then Some(0)
+    else
+      var tail := FirstPrefixIndex(nss[1..], prefix);
+      if tail.None? then None else Some(tail.value + 1)
+  }
+
+  function VisibleFrom(acc: seq<Namespace>, nss: seq<Namespace>): seq<Namespace>
+    decreases |nss|
+  {
+    if |nss| == 0 then acc
+    else if FirstPrefixIndex(acc, nss[0].prefix).Some? then
+      VisibleFrom(acc, nss[1..])
+    else
+      VisibleFrom(acc + [nss[0]], nss[1..])
+  }
+
+  function InScopeNamespacesMethod(x: XMLNode): seq<Namespace>
+    requires WellFormed(x)
+    ensures InScopeNamespacesMethod(x) == VisibleFrom([], x.inScopeNamespaces)
+  {
+    VisibleFrom([], x.inScopeNamespaces)
+  }
+
+  function NamespaceQueryOmitted(x: XMLNode): NamespaceQuery
+    requires WellFormed(x)
+    ensures x.kind == Text || x.kind == Comment || x.kind == ProcessingInstruction ==>
+      NamespaceQueryOmitted(x) == NqNull
+    ensures (x.kind == Element || x.kind == Attribute) && x.name.Some? && x.name.value.uri.None? ==>
+      NamespaceQueryOmitted(x) == NqTypeError
+    ensures (x.kind == Element || x.kind == Attribute) && x.name.Some? && x.name.value.uri.Some? ==>
+      NamespaceQueryOmitted(x) ==
+        NqNamespace(GetNamespace(x.name.value, VisibleFrom([], x.inScopeNamespaces)))
+  {
+    match x.kind
+    case Text | Comment | ProcessingInstruction => NqNull
+    case Element | Attribute =>
+      if x.name.value.uri.None? then NqTypeError
+      else NqNamespace(GetNamespace(x.name.value, VisibleFrom([], x.inScopeNamespaces)))
+  }
+
+  function NamespaceQueryPrefix(x: XMLNode, prefix: string): NamespaceQuery
+    requires WellFormed(x)
+    ensures NamespaceQueryPrefix(x, prefix).NqNamespace? ==>
+      NamespaceQueryPrefix(x, prefix).ns.prefix == Some(prefix)
+    ensures NamespaceQueryPrefix(x, prefix).NqUndefined? ||
+      NamespaceQueryPrefix(x, prefix).NqNamespace?
+  {
+    var visible := VisibleFrom([], x.inScopeNamespaces);
+    var found := FirstPrefixIndex(visible, Some(prefix));
+    if found.Some? then NqNamespace(visible[found.value])
+    else NqUndefined
+  }
+
+  function NamespaceDeclarations(x: XMLNode): seq<Namespace>
+    requires WellFormed(x)
+    ensures x.kind != Element ==> NamespaceDeclarations(x) == []
+    ensures x.kind == Element ==> NamespaceDeclarations(x) == x.inScopeNamespaces
+  {
+    if x.kind == Element then x.inScopeNamespaces else []
+  }
+
+  // -------------------------------------------------------------------------
+  // §9.1.1.13 [[AddInScopeNamespace]](N)
+  //
+  // Step 1 returns on text, comment, processing-instruction, and attribute.
+  // Step 2 runs only when N.prefix is not undefined.
+  // Step 2.a returns when the prefix is empty and x.[[Name]].uri is empty.
+  // null uri is not the empty string, so None does not take step 2.a.
+  // The loop keeps one match variable, so only the last namespace with that
+  // prefix is remembered. Step 2.d removes it only when its uri differs.
+  // Step 2.e always unions N. Values have no identity, so the union appends N.
+  // Steps 2.f and 2.g read QName.[[Prefix]]. §13.3.5.3 says an absent
+  // [[Prefix]] is unknown. It is not equal to N.prefix, so the name is not
+  // rewritten.
+  // -------------------------------------------------------------------------
+  function LastPrefixIndex(nss: seq<Namespace>, prefix: string): Option<nat>
+    ensures LastPrefixIndex(nss, prefix).Some? ==>
+      LastPrefixIndex(nss, prefix).value < |nss| &&
+      nss[LastPrefixIndex(nss, prefix).value].prefix == Some(prefix)
+    decreases |nss|
+  {
+    if |nss| == 0 then None
+    else
+      var tail := LastPrefixIndex(nss[1..], prefix);
+      if tail.Some? then Some(tail.value + 1)
+      else if nss[0].prefix == Some(prefix) then Some(0)
+      else None
+  }
+
+  function RemoveAt(nss: seq<Namespace>, i: nat): seq<Namespace>
+    requires i < |nss|
+    ensures |RemoveAt(nss, i)| == |nss| - 1
+  {
+    nss[..i] + nss[i + 1..]
+  }
+
+  // §13.4.4.2 addNamespace.
+  // Step 1 calls Namespace(namespace). A Namespace argument is returned
+  // as itself (§13.2.1 step 1). A string argument is NamespaceFromUriString
+  // before this function. Step 2 is [[AddInScopeNamespace]]. Step 3 returns x.
+  function AddNamespace(x: XMLNode, ns: Namespace): XMLNode
+    requires WellFormed(x)
+    ensures AddNamespace(x, ns) == AddInScopeNamespace(x, ns)
+    ensures WellFormed(AddNamespace(x, ns))
+  {
+    AddInScopeNamespace(x, ns)
+  }
+
+  function AddInScopeNamespace(x: XMLNode, n: Namespace): XMLNode
+    requires WellFormed(x)
+    ensures WellFormed(AddInScopeNamespace(x, n))
+    ensures x.kind != Element || n.prefix.None? ==> AddInScopeNamespace(x, n) == x
+    ensures AddInScopeNamespace(x, n).kind == x.kind
+    ensures AddInScopeNamespace(x, n).name == x.name
+    ensures AddInScopeNamespace(x, n).value == x.value
+    ensures AddInScopeNamespace(x, n).children == x.children
+    ensures AddInScopeNamespace(x, n).attributes == x.attributes
+  {
+    if x.kind != Element then x
+    else if n.prefix.None? then x
+    else
+      assert x.name.Some?;
+      if n.prefix.value == "" && x.name.value.uri == Some("") then x
+      else
+        var nss := x.inScopeNamespaces;
+        var found := LastPrefixIndex(nss, n.prefix.value);
+        var nss1 :=
+          if found.Some? && nss[found.value].uri != n.uri then
+            RemoveAt(nss, found.value)
+          else
+            nss;
+        x.(inScopeNamespaces := nss1 + [n])
+  }
+
+  // -------------------------------------------------------------------------
+  // §13.4.4.31 removeNamespace(namespace)
+  //
+  // The argument is the Namespace produced by §13.2.1. A string argument
+  // must already have been passed through NamespaceFromUriString.
+  // Step 4 and step 5 compare Namespace values with ==, which is
+  // NamespacesEqual (§11.5.1 step 3.c): uri only.
+  // [[GetNamespace]] of a QName always has that QName's uri, so the "in use"
+  // test is uri equality. A match returns x before descendants are visited.
+  // Step 6 removes one namespace when the prefix is undefined. Step 7 removes
+  // one namespace whose uri and prefix both match. "If there exists" names
+  // one namespace. The model removes the earliest.
+  // Step 8 walks integer properties, which are children. Attributes were
+  // handled in step 5.
+  // The spec mutates x. The overview also says the method returns a copy.
+  // The result is the updated tree.
+  // -------------------------------------------------------------------------
+  predicate NamesResolved(x: XMLNode)
+    decreases x
+  {
+    match x.kind
+    case Element =>
+      && x.name.Some?
+      && x.name.value.uri.Some?
+      && (forall i | 0 <= i < |x.attributes| ::
+           x.attributes[i].name.Some? && x.attributes[i].name.value.uri.Some?)
+      && (forall i | 0 <= i < |x.children| :: NamesResolved(x.children[i]))
+    case Attribute => true
+    case Text => true
+    case Comment => true
+    case ProcessingInstruction => true
+  }
+
+  predicate AttributeUsesUri(attrs: seq<XMLNode>, uri: string)
+    requires forall i | 0 <= i < |attrs| ::
+      attrs[i].name.Some? && attrs[i].name.value.uri.Some?
+    decreases attrs
+  {
+    |attrs| > 0 && (
+      attrs[0].name.value.uri.value == uri ||
+      AttributeUsesUri(attrs[1..], uri))
+  }
+
+  function DropFirstUri(nss: seq<Namespace>, uri: string): seq<Namespace>
+    decreases |nss|
+  {
+    if |nss| == 0 then []
+    else if nss[0].uri == uri then nss[1..]
+    else [nss[0]] + DropFirstUri(nss[1..], uri)
+  }
+
+  function DropFirstUriPrefix(nss: seq<Namespace>, uri: string, prefix: string): seq<Namespace>
+    decreases |nss|
+  {
+    if |nss| == 0 then []
+    else if nss[0].uri == uri && nss[0].prefix == Some(prefix) then nss[1..]
+    else [nss[0]] + DropFirstUriPrefix(nss[1..], uri, prefix)
+  }
+
+  function DropOneInScope(nss: seq<Namespace>, ns: Namespace): seq<Namespace> {
+    if ns.prefix.None? then DropFirstUri(nss, ns.uri)
+    else DropFirstUriPrefix(nss, ns.uri, ns.prefix.value)
+  }
+
+  function RemoveNamespace(x: XMLNode, ns: Namespace): XMLNode
+    requires WellFormed(x) && NamesResolved(x)
+    ensures WellFormed(RemoveNamespace(x, ns))
+    ensures RemoveNamespace(x, ns).kind == x.kind
+    decreases x
+  {
+    if x.kind != Element then x
+    else if GetNamespace(x.name.value, x.inScopeNamespaces).uri == ns.uri then x
+    else if AttributeUsesUri(x.attributes, ns.uri) then x
+    else
+      var kids := RemoveNamespaceSeq(x.children, ns);
+      x.(inScopeNamespaces := DropOneInScope(x.inScopeNamespaces, ns),
+         children := kids)
+  }
+
+  function RemoveNamespaceSeq(cs: seq<XMLNode>, ns: Namespace): seq<XMLNode>
+    requires forall i | 0 <= i < |cs| ::
+      WellFormed(cs[i]) && cs[i].kind != Attribute && NamesResolved(cs[i])
+    ensures |RemoveNamespaceSeq(cs, ns)| == |cs|
+    ensures forall i | 0 <= i < |RemoveNamespaceSeq(cs, ns)| ::
+      WellFormed(RemoveNamespaceSeq(cs, ns)[i]) &&
+      RemoveNamespaceSeq(cs, ns)[i].kind != Attribute
+    decreases cs
+  {
+    if |cs| == 0 then []
+    else if cs[0].kind == Element then
+      [RemoveNamespace(cs[0], ns)] + RemoveNamespaceSeq(cs[1..], ns)
+    else
+      [cs[0]] + RemoveNamespaceSeq(cs[1..], ns)
+  }
+
+  // -------------------------------------------------------------------------
+  // §13.4.4.34 setLocalName(name)
+  //
+  // LocalNameOfQName is step 2. LocalNameString is step 3 after ToString.
+  // ToString of an arbitrary ECMA-262 value is the caller's job.
+  // Text and comment return unchanged. Step 4 assigns [[Name]].localName.
+  // A processing-instruction with no [[Name]] has nothing to assign. The
+  // model leaves that node unchanged. WellFormed elements and attributes
+  // have a name.
+  // -------------------------------------------------------------------------
+  datatype LocalNameSource =
+    | LocalNameOfQName(q: QName)
+    | LocalNameString(s: string)
+
+  function SetLocalName(x: XMLNode, src: LocalNameSource): XMLNode
+    requires WellFormed(x)
+    ensures WellFormed(SetLocalName(x, src))
+    ensures x.kind == Text || x.kind == Comment ==> SetLocalName(x, src) == x
+  {
+    if x.kind == Text || x.kind == Comment || x.name.None? then x
+    else
+      var ln := if src.LocalNameOfQName? then src.q.localName else src.s;
+      x.(name := Some(QName(x.name.value.uri, ln)))
+  }
+
+  // -------------------------------------------------------------------------
+  // §13.4.4.36 setNamespace(ns)
+  //
+  // Steps 2–3 replace [[Name]] with new QName(new Namespace(ns), old name).
+  // The one-argument constructor copies a Namespace, which is NamespaceCopy.
+  // localName is kept. uri becomes ns.uri.
+  // An attribute has no [[Parent]] in this model, so step 4.a returns after
+  // the name update.
+  // An element continues to step 5, [[AddInScopeNamespace]](ns2).
+  // Text, comment, and processing-instruction return at step 1.
+  // -------------------------------------------------------------------------
+  function SetNamespace(x: XMLNode, ns: Namespace): XMLNode
+    requires WellFormed(x)
+    ensures WellFormed(SetNamespace(x, ns))
+    ensures x.kind == Text || x.kind == Comment || x.kind == ProcessingInstruction ==>
+      SetNamespace(x, ns) == x
+  {
+    if x.kind == Text || x.kind == Comment || x.kind == ProcessingInstruction
+       || x.name.None? then x
+    else
+      var ns2 := NamespaceCopy(ns);
+      var renamed := x.(name := Some(QName(Some(ns2.uri), x.name.value.localName)));
+      if renamed.kind == Attribute then renamed
+      else AddInScopeNamespace(renamed, ns2)
+  }
+
+}

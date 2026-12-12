@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/seaweedfs/seaweedfs
+rev: 7ccf7edddc94ae5a5a86ba8fa34acefbb8a706e1
+retrieved: 2026-12-12
+spdx: Apache-2.0
+subset: cmd/weed-db/**, cmd/weed-sql/**, docker/admin_integration/**, k8s/charts/**, other/mq_client_example/**, seaweed-block/.github/**, seaweed-block/internal/**, seaweed-block/scripts/**, seaweed-volume/tools/**, telemetry/server/**, telemetry/test/**, terraform/provider/**, test/erasure_coding/**, test/foundationdb/**, test/fuse_dlm/**, test/fuse_failover/**, test/fuse_handover/**, test/fuse_integration/**, test/fuse_p2p/**, test/kafka/**, test/kms/**, test/master_cold_start/**, test/metadata_subscribe/**, test/mount_bench/**, test/mq/**, test/plugin_workers/**, test/postgres/**, test/postgres_flat/**, test/s3/**, test/s3tables/**, test/s3vectors/**, test/sftp/**, test/testutil/**, test/tls_rotation/**, test/tus/**, test/vacuum/**, test/volume_server/**, test/winfsp/**, unmaintained/change_superblock/**, unmaintained/check_disk_size/**, unmaintained/compact_leveldb/**, unmaintained/diff_volume_servers/**, unmaintained/disk/**, unmaintained/fix_dat/**, unmaintained/load_test/**, unmaintained/remove_duplicate_fids/**, unmaintained/repeated_vacuum/**, unmaintained/s3/**, unmaintained/see_dat/**, unmaintained/see_idx/**, unmaintained/see_log_entry/**, unmaintained/see_meta/**, unmaintained/stream_read_volume/**, unmaintained/stress/**, unmaintained/stress_filer_upload/**, unmaintained/volume_tailer/**, weed/cluster/**, weed/credential/**, weed/ec/**, weed/filer_client/**, weed/glog/**, weed/iam/**, weed/iamapi/**, weed/images/**, weed/kms/**, weed/notification/**, weed/operation/**, weed/pb/**, weed/placement/**, weed/plugin/**, weed/query/**, weed/remote_storage/**, weed/replication/**, weed/security/**, weed/sequence/**, weed/sftpd/**, weed/shell/**, weed/stats/**, weed/telemetry/**, weed/topology/**, weed/util/**, weed/wdclient/**
+added_by: PopGo2Public
+reason: distributed filesystem test and tooling subtrees; S3 and volume-server integration coverage
+modifications: unmodified subset copy

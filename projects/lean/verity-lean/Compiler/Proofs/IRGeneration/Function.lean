@@ -1,0 +1,3459 @@
+import Compiler.CompilationModel.Dispatch
+import Compiler.Proofs.IRGeneration.FunctionBody
+import Compiler.Proofs.IRGeneration.GenericInduction
+import Compiler.Proofs.IRGeneration.ParamLoading
+import Compiler.Proofs.IRGeneration.SourceSemantics
+import Compiler.Proofs.IRGeneration.SupportedSpec
+import Compiler.Proofs.YulGeneration.Equivalence
+
+namespace Compiler.Proofs.IRGeneration
+
+open Compiler
+open Compiler.CompilationModel
+open Compiler.Yul
+
+namespace Function
+
+/-- Generic transaction well-formedness needed by the current param-loading proof:
+the ABI-style calldata byte size must not wrap modulo the EVM word modulus. -/
+def TxCalldataSizeFitsEvm (tx : IRTransaction) : Prop :=
+  4 + tx.args.length * 32 < Compiler.Constants.evmModulus
+
+/-- Constructor calldata is deploy-time ABI data without the 4-byte selector
+prefix used by external function calls. -/
+def TxConstructorCalldataSizeFitsEvm (tx : IRTransaction) : Prop :=
+  tx.args.length * 32 < Compiler.Constants.evmModulus
+
+/-- Source-side transaction context stores addresses as 160-bit values and the
+remaining observed environment fields as `Uint256`s. The generic Layer-2 proof
+therefore needs the IR transaction payload to already fit those bounds. -/
+def TxContextNormalized (tx : IRTransaction) : Prop :=
+  tx.sender < Compiler.Constants.addressModulus ∧
+  tx.thisAddress < Compiler.Constants.addressModulus ∧
+  tx.msgValue < Compiler.Constants.evmModulus ∧
+  tx.blockTimestamp < Compiler.Constants.evmModulus ∧
+  tx.blockNumber < Compiler.Constants.evmModulus ∧
+  tx.chainId < Compiler.Constants.evmModulus ∧
+  tx.blobBaseFee < Compiler.Constants.evmModulus
+
+def compiledFunctionIR
+    (selector : Nat) (spec : FunctionSpec) (returns : List ParamType) (bodyStmts : List YulStmt) :
+    IRFunction :=
+  { name := spec.name
+    selector := selector
+    params := spec.params.map Param.toIRParam
+    ret := match returns with
+      | [single] => single.toIRType
+      | _ => IRType.unit
+    payable := spec.isPayable
+    body := genParamLoads spec.params ++ bodyStmts }
+
+def prebindRawArgs (state : IRState) (params : List Param) : IRState :=
+  (params.map Param.toIRParam).zip state.calldata |>.foldl
+    (fun s (p, v) => s.setVar p.name v)
+    state
+
+def rawArgBindings (params : List Param) (args : List Nat) : List (String × Nat) :=
+  ((params.map Param.toIRParam).zip args).map (fun entry => (entry.1.name, entry.2))
+
+private theorem yulStmtList_length_le_sizeOf : (stmts : List YulStmt) → stmts.length ≤ sizeOf stmts
+  | [] => by simp
+  | _ :: rest => by
+      have hrest := yulStmtList_length_le_sizeOf rest
+      simp
+      omega
+
+private theorem compiledFunctionIR_body_length_le_sizeOf
+    (selector : Nat) (spec : FunctionSpec) (returns : List ParamType) (bodyStmts : List YulStmt) :
+    (compiledFunctionIR selector spec returns bodyStmts).body.length + 1 ≤
+      sizeOf (compiledFunctionIR selector spec returns bodyStmts).body + 1 := by
+  simpa [compiledFunctionIR] using Nat.add_le_add_right
+    (yulStmtList_length_le_sizeOf (genParamLoads spec.params ++ bodyStmts)) 1
+
+private theorem yulStmtList_extraFuel_append_ge
+    (pre body : List YulStmt) :
+    sizeOf (pre ++ body) - (pre ++ body).length ≥ sizeOf body - body.length := by
+  induction pre with
+  | nil =>
+      simp
+  | cons stmt rest ih =>
+      simp [List.length_append] at ih ⊢
+      omega
+
+@[simp] theorem prebindRawArgs_calldata (state : IRState) (params : List Param) :
+    (prebindRawArgs state params).calldata = state.calldata := by
+  unfold prebindRawArgs
+  induction (params.map Param.toIRParam).zip state.calldata generalizing state with
+  | nil =>
+      rfl
+  | cons entry rest ih =>
+      simpa [List.foldl, IRState.setVar] using ih (state.setVar entry.1.name entry.2)
+
+theorem prebindRawArgs_exact_rawArgBindings
+    {state : IRState}
+    {bindings0 : List (String × Nat)}
+    (hexact : FunctionBody.bindingsExactlyMatchIRVars bindings0 state)
+    (params : List Param) :
+    FunctionBody.bindingsExactlyMatchIRVars
+      ((rawArgBindings params state.calldata).foldl
+        (fun acc entry => SourceSemantics.bindValue acc entry.1 entry.2) bindings0)
+      (prebindRawArgs state params) := by
+  unfold prebindRawArgs rawArgBindings
+  induction (List.zip (List.map Param.toIRParam params) state.calldata) generalizing bindings0 state with
+  | nil =>
+      simpa
+  | cons entry rest ih =>
+      have hstep :
+          FunctionBody.bindingsExactlyMatchIRVars
+            (SourceSemantics.bindValue bindings0 entry.1.name entry.2)
+            (state.setVar entry.1.name entry.2) :=
+        FunctionBody.bindingsExactlyMatchIRVars_setVar_bindValue hexact entry.1.name entry.2
+      simpa [List.foldl, SourceSemantics.bindValue] using
+        ih (bindings0 := SourceSemantics.bindValue bindings0 entry.1.name entry.2)
+          (state := state.setVar entry.1.name entry.2) hstep
+
+theorem rawArgBindings_names_of_length_le
+    (params : List Param)
+    (args : List Nat)
+    (hlen : params.length ≤ args.length) :
+    (rawArgBindings params args).map Prod.fst = params.map Param.name := by
+  induction params generalizing args with
+  | nil =>
+      simp [rawArgBindings]
+  | cons param rest ih =>
+      cases args with
+      | nil =>
+          cases Nat.not_succ_le_zero _ hlen
+      | cons arg restArgs =>
+          have htail :
+              (rawArgBindings rest restArgs).map Prod.fst = rest.map Param.name :=
+            ih restArgs (Nat.le_of_succ_le_succ hlen)
+          have hcons :
+              param.toIRParam.name = param.name ∧
+                (rawArgBindings rest restArgs).map Prod.fst = rest.map Param.name :=
+            ⟨rfl, htail⟩
+          simpa [rawArgBindings] using hcons
+
+theorem rawArgBindings_names_of_bindSupportedParams
+    {params : List Param}
+    {args : List Nat}
+    {bindings : List (String × Nat)}
+    (hbind : SourceSemantics.bindSupportedParams params args = some bindings) :
+    (rawArgBindings params args).map Prod.fst = bindings.map Prod.fst := by
+  rw [rawArgBindings_names_of_length_le params args
+    (ParamLoading.bindSupportedParams_some_length hbind)]
+  symm
+  exact ParamLoading.bindSupportedParams_names hbind
+
+def execResultToIRResult (initialState : IRState) : IRExecResult → IRResult
+  | .continue s =>
+      { success := true
+        returnValue := s.returnValue
+        finalStorage := s.storage
+        finalMappings := Compiler.Proofs.storageAsMappings s.storage
+        events := s.events }
+  | .return v s =>
+      { success := true
+        returnValue := some v
+        finalStorage := s.storage
+        finalMappings := Compiler.Proofs.storageAsMappings s.storage
+        events := s.events }
+  | .stop s =>
+      { success := true
+        returnValue := none
+        finalStorage := s.storage
+        finalMappings := Compiler.Proofs.storageAsMappings s.storage
+        events := s.events }
+  | .revert _ =>
+      { success := false
+        returnValue := none
+        finalStorage := initialState.storage
+        finalMappings := Compiler.Proofs.storageAsMappings initialState.storage
+        events := initialState.events }
+
+theorem compileFunctionSpec_ok_of_components
+    (fields : List Field) (events : List EventDef) (errors : List ErrorDef)
+    (selector : Nat) (spec : FunctionSpec)
+    (returns : List ParamType) (bodyStmts : List YulStmt)
+    (hvalidate : validateFunctionSpec spec = Except.ok ())
+    (hreturns : functionReturns spec = Except.ok returns)
+    (hbody :
+      compileStmtList fields events errors .calldata [] false
+        (spec.params.map (·.name)) [] spec.body = Except.ok bodyStmts) :
+    compileFunctionSpec fields events errors [] selector spec =
+      Except.ok (compiledFunctionIR selector spec returns bodyStmts) := by
+  unfold CompilationModel.compileFunctionSpec
+  rw [hvalidate, hreturns, hbody]
+  rfl
+
+theorem compileFunctionSpec_ok_params
+    (fields : List Field) (events : List EventDef) (errors : List ErrorDef)
+    (selector : Nat) (spec : FunctionSpec) (irFn : IRFunction)
+    (hcompile : compileFunctionSpec fields events errors [] selector spec = Except.ok irFn) :
+    irFn.params = spec.params.map Param.toIRParam := by
+  unfold CompilationModel.compileFunctionSpec at hcompile
+  cases hvalidate : validateFunctionSpec spec
+  · rw [hvalidate] at hcompile
+    cases hcompile
+  case ok _ =>
+    cases hreturns : functionReturns spec
+    · rw [hvalidate, hreturns] at hcompile
+      cases hcompile
+    case ok returns =>
+      cases hbody :
+          compileStmtList fields events errors .calldata [] false
+            (spec.params.map (·.name)) [] spec.body
+      · rw [hvalidate, hreturns, hbody] at hcompile
+        cases hcompile
+      case ok bodyStmts =>
+        rw [hvalidate, hreturns, hbody] at hcompile
+        injection hcompile with hEq
+        simpa using congrArg IRFunction.params hEq.symm
+
+theorem compileFunctionSpec_ok_selector
+    (fields : List Field) (events : List EventDef) (errors : List ErrorDef)
+    (selector : Nat) (spec : FunctionSpec) (irFn : IRFunction)
+    (hcompile : compileFunctionSpec fields events errors [] selector spec = Except.ok irFn) :
+    irFn.selector = selector := by
+  unfold CompilationModel.compileFunctionSpec at hcompile
+  cases hvalidate : validateFunctionSpec spec
+  · rw [hvalidate] at hcompile
+    cases hcompile
+  case ok _ =>
+    cases hreturns : functionReturns spec
+    · rw [hvalidate, hreturns] at hcompile
+      cases hcompile
+    case ok returns =>
+      cases hbody :
+          compileStmtList fields events errors .calldata [] false
+            (spec.params.map (·.name)) [] spec.body
+      · rw [hvalidate, hreturns, hbody] at hcompile
+        cases hcompile
+      case ok bodyStmts =>
+        rw [hvalidate, hreturns, hbody] at hcompile
+        injection hcompile with hEq
+        simpa using congrArg IRFunction.selector hEq.symm
+
+theorem compileFunctionSpec_ok_components
+    (fields : List Field) (events : List EventDef) (errors : List ErrorDef)
+    (selector : Nat) (spec : FunctionSpec) (irFn : IRFunction)
+    (hcompile : compileFunctionSpec fields events errors [] selector spec = Except.ok irFn) :
+    ∃ returns bodyStmts,
+      validateFunctionSpec spec = Except.ok () ∧
+      functionReturns spec = Except.ok returns ∧
+      compileStmtList fields events errors .calldata [] false
+        (spec.params.map (·.name)) [] spec.body = Except.ok bodyStmts ∧
+      irFn = compiledFunctionIR selector spec returns bodyStmts := by
+  unfold CompilationModel.compileFunctionSpec at hcompile
+  cases hvalidate : validateFunctionSpec spec
+  · rw [hvalidate] at hcompile
+    cases hcompile
+  case ok _ =>
+    cases hreturns : functionReturns spec
+    · rw [hvalidate, hreturns] at hcompile
+      cases hcompile
+    case ok returns =>
+      cases hbody :
+          compileStmtList fields events errors .calldata [] false
+            (spec.params.map (·.name)) [] spec.body
+      · rw [hvalidate, hreturns, hbody] at hcompile
+        cases hcompile
+      case ok bodyStmts =>
+        rw [hvalidate, hreturns, hbody] at hcompile
+        injection hcompile with hEq
+        refine ⟨returns, bodyStmts, ?_⟩
+        exact ⟨by simpa using hvalidate, by simpa using hreturns,
+          by simpa using hbody, hEq.symm⟩
+
+theorem compileConstructor_some_ok_of_body
+    (fields : List Field) (events : List EventDef) (errors : List ErrorDef)
+    (ctor : ConstructorSpec) (bodyStmts : List YulStmt)
+      (hbody :
+        compileStmtList fields events errors .memory [] false
+          (ctor.params.map (·.name)) [] ctor.body = Except.ok bodyStmts) :
+      compileConstructor fields events errors [] (some ctor) =
+        Except.ok (genConstructorArgLoads ctor.params ++ bodyStmts) := by
+  simp [CompilationModel.compileConstructor, hbody]
+
+theorem compileConstructor_ok_components
+    (fields : List Field) (events : List EventDef) (errors : List ErrorDef)
+      (ctor : ConstructorSpec) (deployStmts : List YulStmt)
+      (hcompile :
+        compileConstructor fields events errors [] (some ctor) = Except.ok deployStmts) :
+    ∃ bodyStmts,
+        compileStmtList fields events errors .memory [] false
+          (ctor.params.map (·.name)) [] ctor.body = Except.ok bodyStmts ∧
+        deployStmts = genConstructorArgLoads ctor.params ++ bodyStmts := by
+    cases hbody :
+        compileStmtList fields events errors .memory [] false
+          (ctor.params.map (·.name)) [] ctor.body with
+  | error err =>
+      simp [CompilationModel.compileConstructor, hbody] at hcompile
+  | ok bodyStmts =>
+      have hEq :
+          deployStmts = genConstructorArgLoads ctor.params ++ bodyStmts := by
+        simpa [CompilationModel.compileConstructor, hbody] using hcompile.symm
+      exact ⟨bodyStmts, by simpa using hbody, hEq⟩
+
+theorem exec_compiledFunctionIR_of_body
+    (state : IRState) (selector : Nat) (spec : FunctionSpec)
+    (returns : List ParamType) (bodyStmts : List YulStmt)
+    (bindings : List (String × Nat)) (tailResult : IRExecResult)
+    (hsupported : ∀ param ∈ spec.params, SupportedExternalParamType param.ty)
+    (hcalldataSizeFits : 4 + state.calldata.length * 32 < Compiler.Constants.evmModulus)
+    (hbind : SourceSemantics.bindSupportedParams spec.params state.calldata = some bindings)
+    (hbody :
+      execIRStmts (bodyStmts.length + 1)
+        (ParamLoading.applyBindingsToIRState (prebindRawArgs state spec.params) bindings)
+        bodyStmts = tailResult) :
+    Compiler.Proofs.YulGeneration.execIRFunctionFuel
+        ((genParamLoads spec.params ++ bodyStmts).length + 1)
+        (compiledFunctionIR selector spec returns bodyStmts)
+        state.calldata state =
+      execResultToIRResult state tailResult := by
+  let preboundState := prebindRawArgs state spec.params
+  have hbind' :
+      SourceSemantics.bindSupportedParams spec.params preboundState.calldata = some bindings := by
+    simpa [preboundState] using hbind
+  have hcalldataSizeFits' :
+      4 + preboundState.calldata.length * 32 < Compiler.Constants.evmModulus := by
+    simpa [preboundState] using hcalldataSizeFits
+  have hprefix :
+      execIRStmts ((genParamLoads spec.params ++ bodyStmts).length + 1) preboundState
+          (genParamLoads spec.params ++ bodyStmts) =
+        execIRStmts (bodyStmts.length + 1)
+          (ParamLoading.applyBindingsToIRState preboundState bindings)
+          bodyStmts := by
+    simpa [preboundState, List.length_append, Nat.add_assoc] using
+      ParamLoading.exec_genParamLoads_supported_then
+        (state := preboundState)
+        (params := spec.params)
+        (bindings := bindings)
+        (rest := bodyStmts)
+        hsupported hcalldataSizeFits' hbind'
+  have hprefix' :
+      execIRStmts ((genParamLoads spec.params).length + bodyStmts.length + 1) preboundState
+          (genParamLoads spec.params ++ bodyStmts) =
+        execIRStmts (bodyStmts.length + 1)
+          (ParamLoading.applyBindingsToIRState preboundState bindings)
+          bodyStmts := by
+    simpa [List.length_append, Nat.add_assoc] using hprefix
+  have hprebound :
+      List.foldl (fun s x => s.setVar x.1.name x.2) state
+        ((List.map Param.toIRParam spec.params).zip state.calldata) = preboundState := by
+    rfl
+  unfold Compiler.Proofs.YulGeneration.execIRFunctionFuel
+  unfold Compiler.Proofs.YulGeneration.execIRStmtsFuel
+  simp [compiledFunctionIR, execResultToIRResult]
+  rw [hprebound]
+  rw [hprefix', hbody]
+  rfl
+
+theorem exec_compiledFunctionIR_of_body_extraFuel
+    (state : IRState) (selector : Nat) (spec : FunctionSpec)
+    (returns : List ParamType) (bodyStmts : List YulStmt)
+    (bindings : List (String × Nat)) (tailResult : IRExecResult)
+    (extraFuel : Nat)
+    (hsupported : ∀ param ∈ spec.params, SupportedExternalParamType param.ty)
+    (hcalldataSizeFits : 4 + state.calldata.length * 32 < Compiler.Constants.evmModulus)
+    (hbind : SourceSemantics.bindSupportedParams spec.params state.calldata = some bindings)
+    (hbody :
+      execIRStmts (bodyStmts.length + extraFuel + 1)
+        (ParamLoading.applyBindingsToIRState (prebindRawArgs state spec.params) bindings)
+        bodyStmts = tailResult) :
+    Compiler.Proofs.YulGeneration.execIRFunctionFuel
+        ((genParamLoads spec.params ++ bodyStmts).length + extraFuel + 1)
+        (compiledFunctionIR selector spec returns bodyStmts)
+        state.calldata state =
+      execResultToIRResult state tailResult := by
+  let preboundState := prebindRawArgs state spec.params
+  have hbind' :
+      SourceSemantics.bindSupportedParams spec.params preboundState.calldata = some bindings := by
+    simpa [preboundState] using hbind
+  have hcalldataSizeFits' :
+      4 + preboundState.calldata.length * 32 < Compiler.Constants.evmModulus := by
+    simpa [preboundState] using hcalldataSizeFits
+  have hprefix :
+      execIRStmts ((genParamLoads spec.params ++ bodyStmts).length + extraFuel + 1) preboundState
+          (genParamLoads spec.params ++ bodyStmts) =
+        execIRStmts (bodyStmts.length + extraFuel + 1)
+          (ParamLoading.applyBindingsToIRState preboundState bindings)
+          bodyStmts := by
+    simpa [preboundState, List.length_append, Nat.add_assoc] using
+      ParamLoading.exec_genParamLoads_supported_then_extraFuel
+        (state := preboundState)
+        (params := spec.params)
+        (bindings := bindings)
+        (rest := bodyStmts)
+        (extraFuel := extraFuel)
+        hsupported hcalldataSizeFits' hbind'
+  have hprefix' :
+      execIRStmts ((genParamLoads spec.params).length + bodyStmts.length + extraFuel + 1) preboundState
+          (genParamLoads spec.params ++ bodyStmts) =
+        execIRStmts (bodyStmts.length + extraFuel + 1)
+          (ParamLoading.applyBindingsToIRState preboundState bindings)
+          bodyStmts := by
+    simpa [List.length_append, Nat.add_assoc] using hprefix
+  have hprebound :
+      List.foldl (fun s x => s.setVar x.1.name x.2) state
+        ((List.map Param.toIRParam spec.params).zip state.calldata) = preboundState := by
+    rfl
+  unfold Compiler.Proofs.YulGeneration.execIRFunctionFuel
+  unfold Compiler.Proofs.YulGeneration.execIRStmtsFuel
+  simp [compiledFunctionIR, execResultToIRResult]
+  rw [hprebound]
+  rw [hprefix', hbody]
+  rfl
+
+theorem interpretFunction_eq_execResultToIRResult_of_body
+    (model : CompilationModel) (fn : FunctionSpec)
+    (tx : IRTransaction) (initialWorld : Verity.ContractState)
+    (sourceResult : SourceSemantics.StmtResult)
+    (rollback : IRState) (irResult : IRExecResult)
+    (bindings : List (String × Nat))
+    (hbind :
+      SourceSemantics.bindSupportedParams fn.params tx.args = some bindings)
+    (hnoEvents : model.events = [])
+    (hsource :
+      SourceSemantics.execStmtList (SourceSemantics.effectiveFields model)
+        { world := SourceSemantics.withTransactionContext initialWorld tx
+          bindings := bindings
+          selector := tx.functionSelector }
+        fn.body = sourceResult)
+    (hrollbackStorage :
+      rollback.storage =
+        SourceSemantics.encodeStorage model
+          (SourceSemantics.withTransactionContext initialWorld tx))
+    (hrollbackEvents :
+      rollback.events =
+        SourceSemantics.encodeEvents
+          (SourceSemantics.withTransactionContext initialWorld tx).events)
+    (hmatch :
+      FunctionBody.stmtResultMatchesIRExec
+        (SourceSemantics.effectiveFields model) sourceResult irResult) :
+      FunctionBody.sourceResultMatchesIRResult
+      (SourceSemantics.interpretFunction model fn tx initialWorld)
+      (execResultToIRResult rollback irResult) := by
+  have hsourceWithEvents :
+      SourceSemantics.execStmtListWithEvents (SourceSemantics.effectiveFields model) model.events
+        { world := SourceSemantics.withTransactionContext initialWorld tx
+          bindings := bindings
+          selector := tx.functionSelector }
+        fn.body = sourceResult := by
+    simpa [hnoEvents] using hsource
+  have hpack :=
+    FunctionBody.stmtResultToSourceResult_matches_irExecResult
+      (spec := model)
+      (fields := SourceSemantics.effectiveFields model)
+      (initialWorld := SourceSemantics.withTransactionContext initialWorld tx)
+      (rollback := rollback)
+      (sourceResult := sourceResult)
+      (irResult := irResult)
+      hrollbackStorage hrollbackEvents rfl hmatch
+  simpa [SourceSemantics.interpretFunction, hbind, hsourceWithEvents,
+    FunctionBody.stmtResultToSourceResult, FunctionBody.sourceResultMatchesIRResult,
+    FunctionBody.irResultOfExecResult, execResultToIRResult] using hpack
+
+theorem interpretFunctionWithHelpers_eq_execResultToIRResultWithInternals_of_body
+    (model : CompilationModel) (fn : FunctionSpec)
+    (helperFuel : Nat)
+    (tx : IRTransaction) (initialWorld : Verity.ContractState)
+    (sourceResult : SourceSemantics.StmtResult)
+    (rollback : IRState) (irResult : IRExecResultWithInternals)
+    (bindings : List (String × Nat))
+    (hbind :
+      SourceSemantics.bindSupportedParams fn.params tx.args = some bindings)
+    (hsource :
+      SourceSemantics.execStmtListWithHelpers model (SourceSemantics.effectiveFields model)
+        helperFuel
+        { world := SourceSemantics.withTransactionContext initialWorld tx
+          bindings := bindings
+          selector := tx.functionSelector }
+        fn.body = sourceResult)
+    (hrollbackStorage :
+      rollback.storage =
+        SourceSemantics.encodeStorage model
+          (SourceSemantics.withTransactionContext initialWorld tx))
+    (hrollbackEvents :
+      rollback.events =
+        SourceSemantics.encodeEvents
+          (SourceSemantics.withTransactionContext initialWorld tx).events)
+  (hmatch :
+      stmtResultMatchesIRExecWithInternals
+        (SourceSemantics.effectiveFields model) sourceResult irResult) :
+    FunctionBody.sourceResultMatchesIRResult
+      (SourceSemantics.interpretFunctionWithHelpers model helperFuel fn tx initialWorld)
+      (FunctionBody.irResultOfExecResultWithInternals rollback irResult) := by
+  cases sourceResult <;> cases irResult <;>
+    simp [stmtResultMatchesIRExecWithInternals, FunctionBody.stmtResultMatchesIRExec] at hmatch
+  · rcases hmatch with
+      ⟨hstorage, htransient, hsender, hmsgValue, hthis, htimestamp, hblock, hchain, hblob, _, _, hcds, _, hret, hevents⟩
+    simp [SourceSemantics.interpretFunctionWithHelpers, hbind, hsource,
+      FunctionBody.sourceResultMatchesIRResult, FunctionBody.irResultOfExecResultWithInternals,
+      SourceSemantics.successResult, SourceSemantics.encodeStorage,
+      hstorage, hevents, hret]
+  · rcases hmatch with
+      ⟨hstorage, htransient, hsender, hmsgValue, hthis, htimestamp, hblock, hchain, hblob, _, _, hcds, _, hret, hevents⟩
+    simp [SourceSemantics.interpretFunctionWithHelpers, hbind, hsource,
+      FunctionBody.sourceResultMatchesIRResult, FunctionBody.irResultOfExecResultWithInternals,
+      SourceSemantics.successResult, SourceSemantics.encodeStorage,
+      hstorage, hevents]
+  · rcases hmatch with
+      ⟨hvalue, hstorage, htransient, hsender, hmsgValue, hthis, htimestamp, hblock, hchain, hblob, _, _, hcds, _, hret,
+        hevents⟩
+    simp [SourceSemantics.interpretFunctionWithHelpers, hbind, hsource,
+      FunctionBody.sourceResultMatchesIRResult, FunctionBody.irResultOfExecResultWithInternals,
+      SourceSemantics.successResult, SourceSemantics.encodeStorage,
+      hvalue, hstorage, hevents]
+  · simp [SourceSemantics.interpretFunctionWithHelpers, hbind, hsource,
+      FunctionBody.sourceResultMatchesIRResult, FunctionBody.irResultOfExecResultWithInternals,
+      SourceSemantics.revertedResult, hrollbackStorage, hrollbackEvents]
+
+theorem runtimeStateMatchesIR_applyBindingsToIRState
+    {fields : List Field}
+    {runtime : SourceSemantics.RuntimeState}
+    {state : IRState}
+    (hmatch : FunctionBody.runtimeStateMatchesIR fields runtime state)
+    (bindings : List (String × Nat)) :
+    FunctionBody.runtimeStateMatchesIR fields runtime
+      (ParamLoading.applyBindingsToIRState state bindings) := by
+  induction bindings generalizing state with
+  | nil =>
+      simpa [ParamLoading.applyBindingsToIRState]
+  | cons entry rest ih =>
+      simpa [ParamLoading.applyBindingsToIRState, IRState.setVar] using
+        ih (state := state.setVar entry.1 entry.2) hmatch
+
+theorem constructorRuntimeStateMatchesIR_applyBindingsToIRState
+    {fields : List Field}
+    {runtime : SourceSemantics.RuntimeState}
+    {state : IRState}
+    (hmatch : FunctionBody.constructorRuntimeStateMatchesIR fields runtime state)
+    (bindings : List (String × Nat)) :
+    FunctionBody.constructorRuntimeStateMatchesIR fields runtime
+      (ParamLoading.applyBindingsToIRState state bindings) := by
+  induction bindings generalizing state with
+  | nil =>
+      simpa [ParamLoading.applyBindingsToIRState]
+  | cons entry rest ih =>
+      simpa [ParamLoading.applyBindingsToIRState, IRState.setVar] using
+        ih (state := state.setVar entry.1 entry.2) hmatch
+
+theorem runtimeStateMatchesIR_prebindRawArgs
+    {fields : List Field}
+    {runtime : SourceSemantics.RuntimeState}
+    {state : IRState}
+    (hmatch : FunctionBody.runtimeStateMatchesIR fields runtime state)
+    (params : List Param) :
+    FunctionBody.runtimeStateMatchesIR fields runtime (prebindRawArgs state params) := by
+  unfold prebindRawArgs
+  induction (List.zip (List.map Param.toIRParam params) state.calldata) generalizing state with
+  | nil =>
+      simpa
+  | cons entry rest ih =>
+      simpa [List.foldl, IRState.setVar] using
+        ih (state := state.setVar entry.1.name entry.2) hmatch
+
+/-- Folding `bindValue` over names that never mention `queryName` leaves its
+lookup unchanged. -/
+private theorem lookupBinding?_foldl_bindValue_not_mem
+    (bindings : List (String × Nat))
+    (init : List (String × Nat))
+    (queryName : String)
+    (hnotmem : queryName ∉ bindings.map Prod.fst) :
+    FunctionBody.lookupBinding?
+      (bindings.foldl (fun acc entry => SourceSemantics.bindValue acc entry.1 entry.2) init)
+      queryName =
+    FunctionBody.lookupBinding? init queryName := by
+  induction bindings generalizing init with
+  | nil =>
+      simp
+  | cons entry rest ih =>
+      have hqueryNe : queryName ≠ entry.1 := by
+        intro hEq
+        apply hnotmem
+        simp [hEq]
+      have hrestNotMem : queryName ∉ rest.map Prod.fst := by
+        intro hmem
+        apply hnotmem
+        simp [hmem]
+      rw [List.foldl, ih _ hrestNotMem,
+        FunctionBody.lookupBinding?_bindValue_ne init entry.1 queryName entry.2 hqueryNe]
+
+/-- If a name occurs in the final binding list with unique parameter names,
+folding `bindValue` over any initial environment reconstructs that lookup
+exactly. -/
+private theorem lookupBinding?_foldl_bindValue_mem
+    (bindings : List (String × Nat))
+    (init : List (String × Nat))
+    (queryName : String)
+    (hmem : queryName ∈ bindings.map Prod.fst)
+    (hnodup : (bindings.map Prod.fst).Nodup) :
+    FunctionBody.lookupBinding?
+      (bindings.foldl (fun acc entry => SourceSemantics.bindValue acc entry.1 entry.2) init)
+      queryName =
+    FunctionBody.lookupBinding? bindings queryName := by
+  induction bindings generalizing init with
+  | nil =>
+      cases hmem
+  | cons entry rest ih =>
+      simp only [List.map_cons, List.nodup_cons] at hnodup
+      rcases hnodup with ⟨hheadNotMem, hrestNodup⟩
+      simp only [List.map_cons, List.mem_cons] at hmem
+      rcases hmem with hEq | hmemRest
+      · subst hEq
+        have hrestNotMem : entry.1 ∉ rest.map Prod.fst := hheadNotMem
+        rw [List.foldl]
+        rw [lookupBinding?_foldl_bindValue_not_mem rest
+          (SourceSemantics.bindValue init entry.1 entry.2) entry.1 hrestNotMem]
+        rw [FunctionBody.lookupBinding?_bindValue_eq]
+        unfold FunctionBody.lookupBinding?
+        simp
+      · have hqueryNe : queryName ≠ entry.1 := by
+          intro hEq
+          apply hheadNotMem
+          simpa [hEq] using hmemRest
+        rw [List.foldl]
+        rw [ih (SourceSemantics.bindValue init entry.1 entry.2) hmemRest hrestNodup]
+        have hbeq : (entry.1 == queryName) = false := by
+          have hqueryNe' : ¬ entry.1 = queryName := by
+            intro hEq
+            exact hqueryNe hEq.symm
+          simp [hqueryNe']
+        unfold FunctionBody.lookupBinding?
+        simp [List.find?, hbeq]
+
+theorem supported_constructor_param_state_exact
+    (state : IRState)
+    (params : List Param)
+    (bindings : List (String × Nat))
+    (hinit : FunctionBody.bindingsExactlyMatchIRVars [] state)
+    (hparamNamesNodup : (params.map (·.name)).Nodup)
+    (hbind : SourceSemantics.bindSupportedParams params state.calldata = some bindings) :
+    FunctionBody.bindingsExactlyMatchIRVars bindings
+      (ParamLoading.applyBindingsToIRState state bindings) := by
+  have hfinal :
+      FunctionBody.bindingsExactlyMatchIRVars
+        (bindings.foldl (fun acc entry => SourceSemantics.bindValue acc entry.1 entry.2) [])
+        (ParamLoading.applyBindingsToIRState state bindings) :=
+    FunctionBody.bindingsExactlyMatchIRVars_applyBindingsToIRState hinit
+  intro queryName
+  rw [hfinal queryName]
+  by_cases hmem : queryName ∈ bindings.map Prod.fst
+  · exact lookupBinding?_foldl_bindValue_mem bindings [] queryName hmem
+      (ParamLoading.bindSupportedParams_names_nodup hparamNamesNodup hbind)
+  · rw [lookupBinding?_foldl_bindValue_not_mem bindings [] queryName hmem]
+    have hfindNone : List.find? (fun entry => entry.1 == queryName) bindings = none := by
+      apply (List.find?_eq_none).2
+      intro entry hentry
+      have hentryName : entry.1 ∈ bindings.map Prod.fst := by
+        exact List.mem_map.mpr ⟨entry, hentry, rfl⟩
+      have hne : entry.1 ≠ queryName := by
+        intro hEq
+        apply hmem
+        simpa [hEq] using hentryName
+      simp [hne]
+    simpa [FunctionBody.lookupBinding?, hfindNone]
+
+/-- The raw prebinding fold starts from an empty environment, so names absent
+from the raw ABI prefix stay absent afterwards. -/
+private theorem lookupBinding?_rawArgBindings_fold_not_mem
+    (params : List Param)
+    (args : List Nat)
+    (queryName : String)
+    (hnotmem : queryName ∉ (rawArgBindings params args).map Prod.fst) :
+    FunctionBody.lookupBinding?
+      ((rawArgBindings params args).foldl
+        (fun acc entry => SourceSemantics.bindValue acc entry.1 entry.2) [])
+      queryName = none := by
+  rw [lookupBinding?_foldl_bindValue_not_mem (rawArgBindings params args) [] queryName hnotmem]
+  simp [FunctionBody.lookupBinding?]
+
+private theorem lookupBinding?_eq_none_of_not_mem
+    (bindings : List (String × Nat))
+    (queryName : String)
+    (hnotmem : queryName ∉ bindings.map Prod.fst) :
+    FunctionBody.lookupBinding? bindings queryName = none := by
+  unfold FunctionBody.lookupBinding?
+  induction bindings with
+  | nil =>
+      simp
+  | cons entry rest ih =>
+      have hqueryNe : queryName ≠ entry.1 := by
+        intro hEq
+        apply hnotmem
+        simp [hEq]
+      have hrestNotMem : queryName ∉ rest.map Prod.fst := by
+        intro hmem
+        apply hnotmem
+        simp [hmem]
+      have hbeq : (entry.1 == queryName) = false := by
+        have hqueryNe' : ¬ entry.1 = queryName := by
+          intro hEq
+          exact hqueryNe hEq.symm
+        simp [hqueryNe']
+      simp [List.find?, hbeq, ih hrestNotMem]
+
+private theorem lookupBinding?_some_of_mem
+    (bindings : List (String × Nat))
+    (queryName : String)
+    (hmem : queryName ∈ bindings.map Prod.fst) :
+    ∃ value, FunctionBody.lookupBinding? bindings queryName = some value := by
+  induction bindings with
+  | nil =>
+      cases hmem
+  | cons entry rest ih =>
+      simp only [List.map_cons, List.mem_cons] at hmem
+      by_cases hEq : entry.1 = queryName
+      · refine ⟨entry.2, ?_⟩
+        subst hEq
+        unfold FunctionBody.lookupBinding?
+        simp
+      · rcases hmem with hhead | htail
+        · cases hEq hhead.symm
+        · rcases ih htail with ⟨value, hvalue⟩
+          refine ⟨value, ?_⟩
+          have hbeq : (entry.1 == queryName) = false := by
+            simp [hEq]
+          unfold FunctionBody.lookupBinding? at hvalue ⊢
+          cases hfind : List.find? (fun candidate => candidate.1 == queryName) rest with
+          | none =>
+              simp [List.find?, hbeq, hfind] at hvalue
+          | some found =>
+              cases found with
+              | mk foundName foundValue =>
+                  simp [List.find?, hbeq, hfind] at hvalue ⊢
+                  cases hvalue
+                  rfl
+
+/-- The initial IR state matches the source runtime once the transaction
+context already fits the bounded source-level numeric domains. -/
+theorem initialIRStateForTx_matches_runtime
+    (model : CompilationModel)
+    (tx : IRTransaction)
+    (initialWorld : Verity.ContractState)
+    (htxNormalized : TxContextNormalized tx)
+    (hcalldataSizeFits : TxCalldataSizeFitsEvm tx) :
+    FunctionBody.runtimeStateMatchesIR
+      (SourceSemantics.effectiveFields model)
+      { world := SourceSemantics.withTransactionContext initialWorld tx
+        bindings := []
+        selector := tx.functionSelector }
+      (FunctionBody.initialIRStateForTx model tx initialWorld) := by
+  rcases htxNormalized with
+    ⟨hsender, hthis, hmsgValue, htimestamp, hnumber, hchain, hblob⟩
+  have hsenderEvm : tx.sender < Compiler.Constants.evmModulus := by
+    dsimp [Compiler.Constants.addressModulus, Compiler.Constants.evmModulus] at hsender ⊢
+    omega
+  have hthisEvm : tx.thisAddress < Compiler.Constants.evmModulus := by
+    dsimp [Compiler.Constants.addressModulus, Compiler.Constants.evmModulus] at hthis ⊢
+    omega
+  have hsenderAddr : tx.sender < Verity.Core.Address.modulus := by
+    simpa [Verity.Core.Address.modulus, Compiler.Constants.addressModulus] using hsender
+  have hthisAddr : tx.thisAddress < Verity.Core.Address.modulus := by
+    simpa [Verity.Core.Address.modulus, Compiler.Constants.addressModulus] using hthis
+  refine ⟨?_, rfl, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · simpa [FunctionBody.initialIRStateForTx, SourceSemantics.effectiveFields,
+      SourceSemantics.encodeStorage] using
+      (FunctionBody.encodeStorage_withTransactionContext model initialWorld tx).symm
+  · simp [FunctionBody.initialIRStateForTx, SourceSemantics.withTransactionContext,
+      Verity.wordToAddress]
+    symm
+    calc
+      tx.sender % Compiler.Constants.evmModulus % Verity.Core.Address.modulus
+          = tx.sender % Verity.Core.Address.modulus := by
+              rw [Nat.mod_eq_of_lt hsenderEvm]
+      _ = tx.sender := Nat.mod_eq_of_lt hsenderAddr
+  · simp [FunctionBody.initialIRStateForTx, SourceSemantics.withTransactionContext]
+    symm
+    exact Nat.mod_eq_of_lt hmsgValue
+  · simp [FunctionBody.initialIRStateForTx, SourceSemantics.withTransactionContext,
+      Verity.wordToAddress]
+    symm
+    calc
+      tx.thisAddress % Compiler.Constants.evmModulus % Verity.Core.Address.modulus
+          = tx.thisAddress % Verity.Core.Address.modulus := by
+              rw [Nat.mod_eq_of_lt hthisEvm]
+      _ = tx.thisAddress := Nat.mod_eq_of_lt hthisAddr
+  · simp [FunctionBody.initialIRStateForTx, SourceSemantics.withTransactionContext]
+    symm
+    exact Nat.mod_eq_of_lt htimestamp
+  · simp [FunctionBody.initialIRStateForTx, SourceSemantics.withTransactionContext]
+    symm
+    exact Nat.mod_eq_of_lt hnumber
+  · simp [FunctionBody.initialIRStateForTx, SourceSemantics.withTransactionContext]
+    symm
+    exact Nat.mod_eq_of_lt hchain
+  · -- blobBaseFee
+    simp [FunctionBody.initialIRStateForTx, SourceSemantics.withTransactionContext]
+    symm
+    exact Nat.mod_eq_of_lt hblob
+  · -- selector
+    rfl
+  · -- calldata
+    rfl
+  · -- calldataSize
+    have : Verity.Core.Uint256.modulus = Compiler.Constants.evmModulus := rfl
+    simp only [FunctionBody.initialIRStateForTx, SourceSemantics.withTransactionContext,
+      Verity.Core.Uint256.ofNat, this]
+    exact Nat.mod_eq_of_lt hcalldataSizeFits
+  · -- memory
+    funext o
+    simp [FunctionBody.initialIRStateForTx, SourceSemantics.withTransactionContext]
+  · -- returnValue
+    rfl
+  · -- events
+    change (FunctionBody.initialIRStateForTx model tx initialWorld).events =
+      SourceSemantics.encodeEvents
+        (SourceSemantics.withTransactionContext initialWorld tx).events
+    have : (SourceSemantics.withTransactionContext initialWorld tx).events = initialWorld.events :=
+      rfl
+    rw [this]
+    rfl
+
+/-- The same initial IR state matches constructor source execution when the
+source runtime is initialized with constructor-shaped calldata size, i.e. no
+external-call selector prefix. -/
+theorem initialIRStateForTx_matches_constructor_runtime
+    (model : CompilationModel)
+    (tx : IRTransaction)
+    (initialWorld : Verity.ContractState)
+    (htxNormalized : TxContextNormalized tx)
+    (hcalldataSizeFits : TxConstructorCalldataSizeFitsEvm tx) :
+    FunctionBody.constructorRuntimeStateMatchesIR
+      (SourceSemantics.effectiveFields model)
+      { world := SourceSemantics.withConstructorTransactionContext initialWorld tx
+        bindings := []
+        selector := tx.functionSelector }
+      (FunctionBody.initialIRStateForTx model tx initialWorld) := by
+  rcases htxNormalized with
+    ⟨hsender, hthis, hmsgValue, htimestamp, hnumber, hchain, hblob⟩
+  have hsenderEvm : tx.sender < Compiler.Constants.evmModulus := by
+    dsimp [Compiler.Constants.addressModulus, Compiler.Constants.evmModulus] at hsender ⊢
+    omega
+  have hthisEvm : tx.thisAddress < Compiler.Constants.evmModulus := by
+    dsimp [Compiler.Constants.addressModulus, Compiler.Constants.evmModulus] at hthis ⊢
+    omega
+  have hsenderAddr : tx.sender < Verity.Core.Address.modulus := by
+    simpa [Verity.Core.Address.modulus, Compiler.Constants.addressModulus] using hsender
+  have hthisAddr : tx.thisAddress < Verity.Core.Address.modulus := by
+    simpa [Verity.Core.Address.modulus, Compiler.Constants.addressModulus] using hthis
+  have hsenderWord :
+      tx.sender % Compiler.Constants.evmModulus % Verity.Core.Address.modulus = tx.sender := by
+    rw [Nat.mod_eq_of_lt hsenderEvm, Nat.mod_eq_of_lt hsenderAddr]
+  have hthisWord :
+      tx.thisAddress % Compiler.Constants.evmModulus % Verity.Core.Address.modulus =
+        tx.thisAddress := by
+    rw [Nat.mod_eq_of_lt hthisEvm, Nat.mod_eq_of_lt hthisAddr]
+  have hcalldataSizeFits' : tx.args.length * 32 < Verity.Core.Uint256.modulus := by
+    simpa [TxConstructorCalldataSizeFitsEvm, Verity.Core.Uint256.modulus] using hcalldataSizeFits
+  refine ⟨?_, ?_⟩
+  · simpa [FunctionBody.initialIRStateForTx, SourceSemantics.effectiveFields,
+      SourceSemantics.encodeStorage] using
+      (SourceSemantics.encodeStorage_withConstructorTransactionContext model initialWorld tx).symm
+  · simp [FunctionBody.initialIRStateForTx,
+      SourceSemantics.withConstructorTransactionContext, Verity.wordToAddress, hsenderWord, hthisWord,
+      Nat.mod_eq_of_lt hmsgValue, Nat.mod_eq_of_lt htimestamp, Nat.mod_eq_of_lt hnumber,
+      Nat.mod_eq_of_lt hchain, Nat.mod_eq_of_lt hblob]
+    exact hcalldataSizeFits'
+
+theorem initialIRStateForTx_matches_bound_constructor_runtime
+    (model : CompilationModel)
+    (tx : IRTransaction)
+    (initialWorld : Verity.ContractState)
+    (bindings : List (String × Nat))
+    (htxNormalized : TxContextNormalized tx)
+    (hcalldataSizeFits : TxConstructorCalldataSizeFitsEvm tx) :
+    FunctionBody.constructorRuntimeStateMatchesIR
+      (SourceSemantics.effectiveFields model)
+      { world := SourceSemantics.withConstructorTransactionContext initialWorld tx
+        bindings := []
+        selector := tx.functionSelector }
+      (ParamLoading.applyBindingsToIRState
+        (FunctionBody.initialIRStateForTx model tx initialWorld)
+        bindings) := by
+  exact constructorRuntimeStateMatchesIR_applyBindingsToIRState
+    (bindings := bindings)
+    (initialIRStateForTx_matches_constructor_runtime
+      model tx initialWorld htxNormalized hcalldataSizeFits)
+
+/-- The ABI parameter-loading prefix reconstructs exactly the decoded source
+bindings for any supported function with pairwise-distinct parameter names. -/
+theorem supported_function_param_state_exact
+    (state : IRState)
+    (params : List Param)
+    (bindings : List (String × Nat))
+    (hinit : FunctionBody.bindingsExactlyMatchIRVars [] state)
+    (hparamNamesNodup : (params.map (·.name)).Nodup)
+    (hbind : SourceSemantics.bindSupportedParams params state.calldata = some bindings) :
+    FunctionBody.bindingsExactlyMatchIRVars bindings
+      (ParamLoading.applyBindingsToIRState (prebindRawArgs state params) bindings) := by
+  let rawInitBindings :=
+    (rawArgBindings params state.calldata).foldl
+      (fun acc entry => SourceSemantics.bindValue acc entry.1 entry.2) []
+  have hprebound :
+      FunctionBody.bindingsExactlyMatchIRVars rawInitBindings
+        (prebindRawArgs state params) := by
+    simpa [rawInitBindings] using prebindRawArgs_exact_rawArgBindings hinit params
+  have hfinal :
+      FunctionBody.bindingsExactlyMatchIRVars
+        (bindings.foldl (fun acc entry => SourceSemantics.bindValue acc entry.1 entry.2)
+          rawInitBindings)
+        (ParamLoading.applyBindingsToIRState (prebindRawArgs state params) bindings) :=
+    FunctionBody.bindingsExactlyMatchIRVars_applyBindingsToIRState hprebound
+  intro queryName
+  rw [hfinal queryName]
+  by_cases hmem : queryName ∈ bindings.map Prod.fst
+  · exact lookupBinding?_foldl_bindValue_mem bindings rawInitBindings queryName hmem
+      (ParamLoading.bindSupportedParams_names_nodup hparamNamesNodup hbind)
+  · rw [lookupBinding?_foldl_bindValue_not_mem bindings rawInitBindings queryName hmem]
+    have hrawNames :
+        (rawArgBindings params state.calldata).map Prod.fst = bindings.map Prod.fst :=
+      rawArgBindings_names_of_bindSupportedParams hbind
+    have hrawNotMem : queryName ∉ (rawArgBindings params state.calldata).map Prod.fst := by
+      rw [hrawNames]
+      exact hmem
+    rw [lookupBinding?_rawArgBindings_fold_not_mem params state.calldata queryName hrawNotMem]
+    symm
+    exact lookupBinding?_eq_none_of_not_mem bindings queryName hmem
+
+theorem supported_function_body_correct_from_exact_state_core
+    (model : CompilationModel)
+    (fn : FunctionSpec)
+    (bodyStmts : List YulStmt)
+    (tx : IRTransaction)
+    (initialWorld : Verity.ContractState)
+    (state : IRState)
+    (bindings : List (String × Nat))
+    (hnormalized : SourceSemantics.effectiveFields model = model.fields)
+    (hnoEvents : model.events = [])
+    (hnoErrors : model.errors = [])
+    (hbind : SourceSemantics.bindSupportedParams fn.params tx.args = some bindings)
+    (hcore : FunctionBody.StmtListCompileCore (fn.params.map (·.name)) fn.body)
+    (hbodyCompile :
+      compileStmtList model.fields model.events model.errors .calldata [] false
+        (fn.params.map (·.name)) [] fn.body = Except.ok bodyStmts)
+    (hstateRuntime :
+      FunctionBody.runtimeStateMatchesIR
+        (SourceSemantics.effectiveFields model)
+        { world := SourceSemantics.withTransactionContext initialWorld tx
+          bindings := []
+          selector := tx.functionSelector }
+        state)
+    (hstateBindings :
+      FunctionBody.bindingsExactlyMatchIRVars bindings state) :
+    ∃ sourceResult irExec,
+      SourceSemantics.execStmtList (SourceSemantics.effectiveFields model)
+        { world := SourceSemantics.withTransactionContext initialWorld tx
+          bindings := bindings
+          selector := tx.functionSelector }
+        fn.body = sourceResult ∧
+      execIRStmts (bodyStmts.length + 1) state bodyStmts = irExec ∧
+      FunctionBody.stmtResultMatchesIRExec
+        (SourceSemantics.effectiveFields model) sourceResult irExec := by
+  have hscope :
+      FunctionBody.scopeNamesPresent (fn.params.map (·.name)) bindings := by
+    intro name hmem
+    have hmemBindings : name ∈ bindings.map Prod.fst := by
+      rw [ParamLoading.bindSupportedParams_names hbind]
+      simpa using hmem
+    exact lookupBinding?_some_of_mem bindings name hmemBindings
+  have hbounded : FunctionBody.bindingsBounded bindings :=
+    FunctionBody.bindingsBounded_of_bindSupportedParams hbind
+  have hstateRuntime' :
+      FunctionBody.runtimeStateMatchesIR
+        (SourceSemantics.effectiveFields model)
+        { world := SourceSemantics.withTransactionContext initialWorld tx
+          bindings := bindings
+          selector := tx.functionSelector }
+        state := by
+    simpa [FunctionBody.runtimeStateMatchesIR] using hstateRuntime
+  have hbodyCompile' :
+      compileStmtList (SourceSemantics.effectiveFields model) [] []
+        .calldata [] false (fn.params.map (·.name)) [] fn.body = Except.ok bodyStmts := by
+    simpa [hnormalized, hnoEvents, hnoErrors] using hbodyCompile
+  rcases FunctionBody.exec_compileStmtList_core
+      (fields := SourceSemantics.effectiveFields model)
+      (runtime := { world := SourceSemantics.withTransactionContext initialWorld tx
+                    bindings := bindings
+                    selector := tx.functionSelector })
+      (state := state)
+      (scope := fn.params.map (·.name))
+      (inScopeNames := fn.params.map (·.name))
+      (stmts := fn.body)
+      hcore hscope hstateBindings hbounded hstateRuntime' with
+    ⟨bodyIR, hbodyCoreCompile, hcoreSem, _⟩
+  have hbodyEq : bodyIR = bodyStmts := by
+    rw [hbodyCompile'] at hbodyCoreCompile
+    injection hbodyCoreCompile with hEq
+    exact hEq.symm
+  subst bodyIR
+  refine ⟨_, _, rfl, rfl, hcoreSem⟩
+
+theorem supported_function_body_correct_from_exact_state_core_extraFuel
+    (model : CompilationModel)
+    (fn : FunctionSpec)
+    (bodyStmts : List YulStmt)
+    (tx : IRTransaction)
+    (initialWorld : Verity.ContractState)
+    (state : IRState)
+    (bindings : List (String × Nat))
+    (extraFuel : Nat)
+    (hnormalized : SourceSemantics.effectiveFields model = model.fields)
+    (hnoEvents : model.events = [])
+    (hnoErrors : model.errors = [])
+    (hbind : SourceSemantics.bindSupportedParams fn.params tx.args = some bindings)
+    (hcore : FunctionBody.StmtListCompileCore (fn.params.map (·.name)) fn.body)
+    (hbodyCompile :
+      compileStmtList model.fields model.events model.errors .calldata [] false
+        (fn.params.map (·.name)) [] fn.body = Except.ok bodyStmts)
+    (hstateRuntime :
+      FunctionBody.runtimeStateMatchesIR
+        (SourceSemantics.effectiveFields model)
+        { world := SourceSemantics.withTransactionContext initialWorld tx
+          bindings := []
+          selector := tx.functionSelector }
+        state)
+    (hstateBindings :
+      FunctionBody.bindingsExactlyMatchIRVars bindings state) :
+    ∃ sourceResult irExec,
+      SourceSemantics.execStmtList (SourceSemantics.effectiveFields model)
+        { world := SourceSemantics.withTransactionContext initialWorld tx
+          bindings := bindings
+          selector := tx.functionSelector }
+        fn.body = sourceResult ∧
+      execIRStmts (bodyStmts.length + extraFuel + 1) state bodyStmts = irExec ∧
+      FunctionBody.stmtResultMatchesIRExec
+        (SourceSemantics.effectiveFields model) sourceResult irExec := by
+  have hscope :
+      FunctionBody.scopeNamesPresent (fn.params.map (·.name)) bindings := by
+    intro name hmem
+    have hmemBindings : name ∈ bindings.map Prod.fst := by
+      rw [ParamLoading.bindSupportedParams_names hbind]
+      simpa using hmem
+    exact lookupBinding?_some_of_mem bindings name hmemBindings
+  have hbounded : FunctionBody.bindingsBounded bindings :=
+    FunctionBody.bindingsBounded_of_bindSupportedParams hbind
+  have hstateRuntime' :
+      FunctionBody.runtimeStateMatchesIR
+        (SourceSemantics.effectiveFields model)
+        { world := SourceSemantics.withTransactionContext initialWorld tx
+          bindings := bindings
+          selector := tx.functionSelector }
+        state := by
+    simpa [FunctionBody.runtimeStateMatchesIR] using hstateRuntime
+  have hbodyCompile' :
+      compileStmtList (SourceSemantics.effectiveFields model) [] []
+        .calldata [] false (fn.params.map (·.name)) [] fn.body = Except.ok bodyStmts := by
+    simpa [hnormalized, hnoEvents, hnoErrors] using hbodyCompile
+  rcases FunctionBody.exec_compileStmtList_core_extraFuel
+      (fields := SourceSemantics.effectiveFields model)
+      (runtime := { world := SourceSemantics.withTransactionContext initialWorld tx
+                    bindings := bindings
+                    selector := tx.functionSelector })
+      (state := state)
+      (scope := fn.params.map (·.name))
+      (inScopeNames := fn.params.map (·.name))
+      (stmts := fn.body)
+      extraFuel hcore hscope hstateBindings hbounded hstateRuntime' with
+    ⟨bodyIR, hbodyCoreCompile, hcoreSem, _⟩
+  have hbodyEq : bodyIR = bodyStmts := by
+    rw [hbodyCompile'] at hbodyCoreCompile
+    injection hbodyCoreCompile with hEq
+    exact hEq.symm
+  subst bodyIR
+  refine ⟨_, _, rfl, rfl, hcoreSem⟩
+
+theorem supported_function_body_correct_from_exact_state_terminal_core_extraFuel
+    (model : CompilationModel)
+    (fn : FunctionSpec)
+    (bodyStmts : List YulStmt)
+    (tx : IRTransaction)
+    (initialWorld : Verity.ContractState)
+    (state : IRState)
+    (bindings : List (String × Nat))
+    (extraFuel : Nat)
+    (hextraFuel : sizeOf bodyStmts - bodyStmts.length ≤ extraFuel)
+    (hnormalized : SourceSemantics.effectiveFields model = model.fields)
+    (hnoEvents : model.events = [])
+    (hnoErrors : model.errors = [])
+    (hbind : SourceSemantics.bindSupportedParams fn.params tx.args = some bindings)
+    (hterminal : FunctionBody.StmtListTerminalCore (fn.params.map (·.name)) fn.body)
+    (hbodyCompile :
+      compileStmtList model.fields model.events model.errors .calldata [] false
+        (fn.params.map (·.name)) [] fn.body = Except.ok bodyStmts)
+    (hstateRuntime :
+      FunctionBody.runtimeStateMatchesIR
+        (SourceSemantics.effectiveFields model)
+        { world := SourceSemantics.withTransactionContext initialWorld tx
+          bindings := []
+          selector := tx.functionSelector }
+        state)
+    (hstateBindings :
+      FunctionBody.bindingsExactlyMatchIRVars bindings state) :
+    ∃ sourceResult irExec,
+      SourceSemantics.execStmtList (SourceSemantics.effectiveFields model)
+        { world := SourceSemantics.withTransactionContext initialWorld tx
+          bindings := bindings
+          selector := tx.functionSelector }
+        fn.body = sourceResult ∧
+      execIRStmts (bodyStmts.length + extraFuel + 1) state bodyStmts = irExec ∧
+      FunctionBody.stmtResultMatchesIRExec
+        (SourceSemantics.effectiveFields model) sourceResult irExec := by
+  have hscope :
+      FunctionBody.scopeNamesPresent (fn.params.map (·.name)) bindings := by
+    intro name hmem
+    have hmemBindings : name ∈ bindings.map Prod.fst := by
+      rw [ParamLoading.bindSupportedParams_names hbind]
+      simpa using hmem
+    exact lookupBinding?_some_of_mem bindings name hmemBindings
+  have hscopeExact :
+      FunctionBody.bindingsExactlyMatchIRVarsOnScope
+        (fn.params.map (·.name)) bindings state :=
+    FunctionBody.bindingsExactlyMatchIRVars_implies_onScope hstateBindings
+  have hbounded : FunctionBody.bindingsBounded bindings :=
+    FunctionBody.bindingsBounded_of_bindSupportedParams hbind
+  have hstateRuntime' :
+      FunctionBody.runtimeStateMatchesIR
+        (SourceSemantics.effectiveFields model)
+        { world := SourceSemantics.withTransactionContext initialWorld tx
+          bindings := bindings
+          selector := tx.functionSelector }
+        state := by
+    simpa [FunctionBody.runtimeStateMatchesIR] using hstateRuntime
+  have hbodyCompile' :
+      compileStmtList (SourceSemantics.effectiveFields model) [] []
+        .calldata [] false (fn.params.map (·.name)) [] fn.body = Except.ok bodyStmts := by
+    simpa [hnormalized, hnoEvents, hnoErrors] using hbodyCompile
+  let sizeSlack := extraFuel - (sizeOf bodyStmts - bodyStmts.length)
+  rcases FunctionBody.exec_compileStmtList_terminal_core_sizeOf_extraFuel
+      (fields := SourceSemantics.effectiveFields model)
+      (runtime := { world := SourceSemantics.withTransactionContext initialWorld tx
+                    bindings := bindings
+                    selector := tx.functionSelector })
+      (state := state)
+      (scope := fn.params.map (·.name))
+      (inScopeNames := fn.params.map (·.name))
+      (stmts := fn.body)
+      (extraFuel := sizeSlack)
+      hterminal
+      FunctionBody.scopeNamesIncluded_refl
+      hscope
+      hscopeExact
+      hbounded
+      hstateRuntime' with
+    ⟨bodyIR, hbodyTerminalCompile, hterminalSem⟩
+  have hbodyEq : bodyIR = bodyStmts := by
+    rw [hbodyCompile'] at hbodyTerminalCompile
+    injection hbodyTerminalCompile with hEq
+    exact hEq.symm
+  subst bodyIR
+  have hfuel :
+      sizeOf bodyStmts + sizeSlack + 1 =
+        bodyStmts.length + extraFuel + 1 := by
+    dsimp [sizeSlack]
+    have hlenle : bodyStmts.length ≤ sizeOf bodyStmts :=
+      yulStmtList_length_le_sizeOf bodyStmts
+    omega
+  refine ⟨_, _, rfl, rfl, ?_⟩
+  simpa [hfuel, sizeSlack] using hterminalSem
+
+private theorem firstFieldWriteSlotConflict_eq_none_of_validateCompileInputs
+    {spec : CompilationModel}
+    {selectors : List Nat}
+    (hvalidate : validateCompileInputs spec selectors = Except.ok ()) :
+    firstFieldWriteSlotConflict
+        (applySlotAliasRanges spec.fields spec.slotAliasRanges) = none := by
+  exact validateCompileInputs_firstFieldWriteSlotConflict_eq_none hvalidate
+
+theorem compileFunctionSpec_correct_of_body
+    (model : CompilationModel)
+    (selector : Nat) (fn : FunctionSpec) (irFn : IRFunction)
+    (returns : List ParamType) (bodyStmts : List YulStmt)
+    (tx : IRTransaction) (initialWorld : Verity.ContractState)
+    (sourceResult : SourceSemantics.StmtResult) (irExec : IRExecResult)
+    (bindings : List (String × Nat))
+    (hvalidate : validateFunctionSpec fn = Except.ok ())
+    (hreturns : functionReturns fn = Except.ok returns)
+    (hbodyCompile :
+      compileStmtList model.fields model.events model.errors .calldata [] false
+        (fn.params.map (·.name)) [] fn.body = Except.ok bodyStmts)
+    (hcompile : compileFunctionSpec model.fields model.events model.errors [] selector fn = Except.ok irFn)
+    (hparamsSupported : ∀ param ∈ fn.params, SupportedExternalParamType param.ty)
+    (hcalldataSizeFits : TxCalldataSizeFitsEvm tx)
+    (hbind : SourceSemantics.bindSupportedParams fn.params tx.args = some bindings)
+    (hnoEvents : model.events = [])
+    (hsource :
+      SourceSemantics.execStmtList (SourceSemantics.effectiveFields model)
+        { world := SourceSemantics.withTransactionContext initialWorld tx
+          bindings := bindings
+          selector := tx.functionSelector }
+        fn.body = sourceResult)
+    (hbodyExec :
+      execIRStmts (bodyStmts.length + 1)
+        (ParamLoading.applyBindingsToIRState
+          (prebindRawArgs (FunctionBody.initialIRStateForTx model tx initialWorld) fn.params)
+          bindings)
+        bodyStmts = irExec)
+    (hmatch :
+      FunctionBody.stmtResultMatchesIRExec
+        (SourceSemantics.effectiveFields model) sourceResult irExec) :
+    FunctionBody.sourceResultMatchesIRResult
+      (SourceSemantics.interpretFunction model fn tx initialWorld)
+      (Compiler.Proofs.YulGeneration.execIRFunctionFuel
+        ((genParamLoads fn.params ++ bodyStmts).length + 1)
+        irFn tx.args (FunctionBody.initialIRStateForTx model tx initialWorld)) := by
+  let initialState := FunctionBody.initialIRStateForTx model tx initialWorld
+  have hcompiled :=
+    compileFunctionSpec_ok_of_components model.fields model.events model.errors
+      selector fn returns bodyStmts hvalidate hreturns hbodyCompile
+  have hirFn : irFn = compiledFunctionIR selector fn returns bodyStmts := by
+    rw [hcompile] at hcompiled
+    injection hcompiled with hirFn
+  have hrollbackStorage :
+      initialState.storage =
+        SourceSemantics.encodeStorage model
+          (SourceSemantics.withTransactionContext initialWorld tx) := by
+    simpa [initialState, FunctionBody.initialIRStateForTx] using
+      (FunctionBody.encodeStorage_withTransactionContext model initialWorld tx).symm
+  have hrollbackEvents :
+      initialState.events =
+        SourceSemantics.encodeEvents
+          (SourceSemantics.withTransactionContext initialWorld tx).events := by
+    simp [initialState, FunctionBody.initialIRStateForTx]
+  have hsourceMatch :=
+    interpretFunction_eq_execResultToIRResult_of_body
+      (model := model) (fn := fn) (tx := tx) (initialWorld := initialWorld)
+      (sourceResult := sourceResult) (rollback := initialState) (irResult := irExec)
+      (bindings := bindings) hbind hnoEvents hsource hrollbackStorage hrollbackEvents hmatch
+  have hcompiledExec :
+      Compiler.Proofs.YulGeneration.execIRFunctionFuel
+          ((genParamLoads fn.params ++ bodyStmts).length + 1)
+          (compiledFunctionIR selector fn returns bodyStmts) tx.args initialState =
+        execResultToIRResult initialState irExec := by
+    exact exec_compiledFunctionIR_of_body
+      (state := initialState) (selector := selector) (spec := fn)
+      (returns := returns) (bodyStmts := bodyStmts) (bindings := bindings)
+      (tailResult := irExec) hparamsSupported hcalldataSizeFits hbind hbodyExec
+  subst hirFn
+  rw [hcompiledExec]
+  simpa [initialState] using hsourceMatch
+
+theorem compileFunctionSpec_correct_of_body_normalized_extraFuel
+    (model : CompilationModel)
+    (hnormalized :
+      applySlotAliasRanges model.fields model.slotAliasRanges = model.fields)
+    (selector : Nat) (fn : FunctionSpec) (irFn : IRFunction)
+    (returns : List ParamType) (bodyStmts : List YulStmt)
+    (tx : IRTransaction) (initialWorld : Verity.ContractState)
+    (sourceResult : SourceSemantics.StmtResult) (irExec : IRExecResult)
+    (bindings : List (String × Nat)) (extraFuel : Nat)
+    (hvalidate : validateFunctionSpec fn = Except.ok ())
+    (hreturns : functionReturns fn = Except.ok returns)
+    (hbodyCompile :
+      compileStmtList
+        (applySlotAliasRanges model.fields model.slotAliasRanges)
+        model.events model.errors .calldata [] false
+        (fn.params.map (·.name)) [] fn.body = Except.ok bodyStmts)
+    (hcompile :
+      compileFunctionSpec
+        (applySlotAliasRanges model.fields model.slotAliasRanges)
+        model.events model.errors [] selector fn = Except.ok irFn)
+    (hparamsSupported : ∀ param ∈ fn.params, SupportedExternalParamType param.ty)
+    (hcalldataSizeFits : TxCalldataSizeFitsEvm tx)
+    (hbind : SourceSemantics.bindSupportedParams fn.params tx.args = some bindings)
+    (hnoEvents : model.events = [])
+    (hsource :
+      SourceSemantics.execStmtList (SourceSemantics.effectiveFields model)
+        { world := SourceSemantics.withTransactionContext initialWorld tx
+          bindings := bindings
+          selector := tx.functionSelector }
+        fn.body = sourceResult)
+    (hbodyExec :
+      execIRStmts (bodyStmts.length + extraFuel + 1)
+        (ParamLoading.applyBindingsToIRState
+          (prebindRawArgs (FunctionBody.initialIRStateForTx model tx initialWorld) fn.params)
+          bindings)
+        bodyStmts = irExec)
+    (hmatch :
+      FunctionBody.stmtResultMatchesIRExec
+        (SourceSemantics.effectiveFields model) sourceResult irExec) :
+    FunctionBody.sourceResultMatchesIRResult
+      (SourceSemantics.interpretFunction model fn tx initialWorld)
+      (Compiler.Proofs.YulGeneration.execIRFunctionFuel
+        ((genParamLoads fn.params ++ bodyStmts).length + extraFuel + 1)
+        irFn tx.args (FunctionBody.initialIRStateForTx model tx initialWorld)) := by
+  let initialState := FunctionBody.initialIRStateForTx model tx initialWorld
+  have hbodyCompile' :
+      compileStmtList model.fields model.events model.errors .calldata [] false
+        (fn.params.map (·.name)) [] fn.body = Except.ok bodyStmts := by
+    simpa [hnormalized] using hbodyCompile
+  have hcompile' :
+      compileFunctionSpec model.fields model.events model.errors [] selector fn = Except.ok irFn := by
+    simpa [hnormalized] using hcompile
+  have hcompiled :=
+    compileFunctionSpec_ok_of_components model.fields model.events model.errors
+      selector fn returns bodyStmts hvalidate hreturns hbodyCompile'
+  have hirFn : irFn = compiledFunctionIR selector fn returns bodyStmts := by
+    rw [hcompile'] at hcompiled
+    injection hcompiled with hirFn
+  have hrollbackStorage :
+      initialState.storage =
+        SourceSemantics.encodeStorage model
+          (SourceSemantics.withTransactionContext initialWorld tx) := by
+    simpa [initialState, FunctionBody.initialIRStateForTx] using
+      (FunctionBody.encodeStorage_withTransactionContext model initialWorld tx).symm
+  have hrollbackEvents :
+      initialState.events =
+        SourceSemantics.encodeEvents
+          (SourceSemantics.withTransactionContext initialWorld tx).events := by
+    simp [initialState, FunctionBody.initialIRStateForTx]
+  have hsourceMatch :=
+    interpretFunction_eq_execResultToIRResult_of_body
+      (model := model) (fn := fn) (tx := tx) (initialWorld := initialWorld)
+      (sourceResult := sourceResult) (rollback := initialState) (irResult := irExec)
+      (bindings := bindings) hbind hnoEvents hsource hrollbackStorage hrollbackEvents hmatch
+  have hcompiledExec :
+      Compiler.Proofs.YulGeneration.execIRFunctionFuel
+          ((genParamLoads fn.params ++ bodyStmts).length + extraFuel + 1)
+          (compiledFunctionIR selector fn returns bodyStmts) tx.args initialState =
+        execResultToIRResult initialState irExec := by
+    exact exec_compiledFunctionIR_of_body_extraFuel
+      (state := initialState) (selector := selector) (spec := fn)
+      (returns := returns) (bodyStmts := bodyStmts) (bindings := bindings)
+      (tailResult := irExec) (extraFuel := extraFuel)
+      hparamsSupported hcalldataSizeFits hbind hbodyExec
+  subst hirFn
+  rw [hcompiledExec]
+  simpa [initialState] using hsourceMatch
+
+theorem compileFunctionSpec_correct_of_body_supported_extraFuel
+    (model : CompilationModel)
+    (selectors : List Nat)
+    (hSupported : SupportedSpec model selectors)
+    (selector : Nat) (fn : FunctionSpec) (irFn : IRFunction)
+    (returns : List ParamType) (bodyStmts : List YulStmt)
+    (tx : IRTransaction) (initialWorld : Verity.ContractState)
+    (sourceResult : SourceSemantics.StmtResult) (irExec : IRExecResult)
+    (bindings : List (String × Nat)) (extraFuel : Nat)
+    (hvalidate : validateFunctionSpec fn = Except.ok ())
+    (hreturns : functionReturns fn = Except.ok returns)
+    (hbodyCompile :
+      compileStmtList
+        (applySlotAliasRanges model.fields model.slotAliasRanges)
+        model.events model.errors .calldata [] false
+        (fn.params.map (·.name)) [] fn.body = Except.ok bodyStmts)
+    (hcompile :
+      compileFunctionSpec
+        (applySlotAliasRanges model.fields model.slotAliasRanges)
+        model.events model.errors [] selector fn = Except.ok irFn)
+    (hparamsSupported : ∀ param ∈ fn.params, SupportedExternalParamType param.ty)
+    (hcalldataSizeFits : TxCalldataSizeFitsEvm tx)
+    (hbind : SourceSemantics.bindSupportedParams fn.params tx.args = some bindings)
+    (hsource :
+      SourceSemantics.execStmtList (SourceSemantics.effectiveFields model)
+        { world := SourceSemantics.withTransactionContext initialWorld tx
+          bindings := bindings
+          selector := tx.functionSelector }
+        fn.body = sourceResult)
+    (hbodyExec :
+      execIRStmts (bodyStmts.length + extraFuel + 1)
+        (ParamLoading.applyBindingsToIRState
+          (prebindRawArgs (FunctionBody.initialIRStateForTx model tx initialWorld) fn.params)
+          bindings)
+        bodyStmts = irExec)
+    (hmatch :
+      FunctionBody.stmtResultMatchesIRExec
+        (SourceSemantics.effectiveFields model) sourceResult irExec) :
+    FunctionBody.sourceResultMatchesIRResult
+      (SourceSemantics.interpretFunction model fn tx initialWorld)
+      (Compiler.Proofs.YulGeneration.execIRFunctionFuel
+        ((genParamLoads fn.params ++ bodyStmts).length + extraFuel + 1)
+        irFn tx.args (FunctionBody.initialIRStateForTx model tx initialWorld)) := by
+  exact compileFunctionSpec_correct_of_body_normalized_extraFuel
+    model
+    hSupported.normalizedFields
+    selector fn irFn returns bodyStmts tx initialWorld sourceResult irExec
+    bindings extraFuel hvalidate hreturns hbodyCompile hcompile hparamsSupported
+    hcalldataSizeFits hbind hSupported.noEvents hsource hbodyExec hmatch
+
+theorem supported_function_correct
+    (model : CompilationModel)
+    (selectors : List Nat)
+    (hSupported : SupportedSpec model selectors)
+    (hvalidateInputs : validateCompileInputs model selectors = Except.ok ())
+    (fn : FunctionSpec)
+    (selector : Nat)
+    (returns : List ParamType)
+    (bodyStmts : List YulStmt)
+    (irFn : IRFunction)
+    (tx : IRTransaction)
+    (initialWorld : Verity.ContractState)
+    (bindings : List (String × Nat))
+    (hfn : fn ∈ selectorDispatchedFunctions model)
+    (hvalidate : validateFunctionSpec fn = Except.ok ())
+    (hreturns : functionReturns fn = Except.ok returns)
+    (hbodyCompile :
+      compileStmtList model.fields model.events model.errors .calldata [] false
+        (fn.params.map (·.name)) [] fn.body = Except.ok bodyStmts)
+    (hcompile :
+      compileFunctionSpec model.fields model.events model.errors [] selector fn = Except.ok irFn)
+    (hbind : SourceSemantics.bindSupportedParams fn.params tx.args = some bindings)
+    (htxNormalized : TxContextNormalized tx)
+    (hcalldataSizeFits : TxCalldataSizeFitsEvm tx) :
+    FunctionBody.sourceResultMatchesIRResult
+      (SourceSemantics.interpretFunction model fn tx initialWorld)
+    (execIRFunction irFn tx.args (FunctionBody.initialIRStateForTx model tx initialWorld)) := by
+  classical
+  let _ := hvalidateInputs
+  let initialState := FunctionBody.initialIRStateForTx model tx initialWorld
+  have hinitBindings :
+      FunctionBody.bindingsExactlyMatchIRVars [] initialState := by
+    simpa [initialState] using
+      FunctionBody.bindingsExactlyMatchIRVars_nil_initialIRStateForTx model tx initialWorld
+  have hparamNamesNodup :
+      (fn.params.map (·.name)).Nodup :=
+    hSupported.selectorFunctionParamNamesNodup hfn
+  have hstateBindings :
+      FunctionBody.bindingsExactlyMatchIRVars bindings
+        (ParamLoading.applyBindingsToIRState
+          (prebindRawArgs initialState fn.params) bindings) :=
+    supported_function_param_state_exact
+      initialState fn.params bindings hinitBindings hparamNamesNodup hbind
+  have hpreboundRuntime :
+      FunctionBody.runtimeStateMatchesIR
+        (SourceSemantics.effectiveFields model)
+        { world := SourceSemantics.withTransactionContext initialWorld tx
+          bindings := []
+          selector := tx.functionSelector }
+        (prebindRawArgs initialState fn.params) := by
+    simpa [initialState] using
+      runtimeStateMatchesIR_prebindRawArgs
+        (state := initialState)
+        (runtime := { world := SourceSemantics.withTransactionContext initialWorld tx, bindings := [], selector := tx.functionSelector })
+        (fields := SourceSemantics.effectiveFields model)
+        (params := fn.params)
+        (initialIRStateForTx_matches_runtime model tx initialWorld htxNormalized
+          hcalldataSizeFits)
+  have hstateRuntime :
+      FunctionBody.runtimeStateMatchesIR
+        (SourceSemantics.effectiveFields model)
+        { world := SourceSemantics.withTransactionContext initialWorld tx
+          bindings := []
+          selector := tx.functionSelector }
+        (ParamLoading.applyBindingsToIRState
+          (prebindRawArgs initialState fn.params) bindings) :=
+    runtimeStateMatchesIR_applyBindingsToIRState
+      (state := prebindRawArgs initialState fn.params)
+      (runtime := { world := SourceSemantics.withTransactionContext initialWorld tx, bindings := [], selector := tx.functionSelector })
+      (fields := SourceSemantics.effectiveFields model)
+      (bindings := bindings)
+      hpreboundRuntime
+  have hbodyStateBindings := hstateBindings
+  have hbodyStateRuntime := hstateRuntime
+  by_cases hcore : FunctionBody.StmtListCompileCore (fn.params.map (·.name)) fn.body
+  · let extraFuel := sizeOf irFn.body - irFn.body.length
+    have hbodyCorrect :
+        ∃ sourceResult irExec,
+          SourceSemantics.execStmtList (SourceSemantics.effectiveFields model)
+            { world := SourceSemantics.withTransactionContext initialWorld tx
+              bindings := bindings
+              selector := tx.functionSelector }
+            fn.body = sourceResult ∧
+          execIRStmts (bodyStmts.length + extraFuel + 1)
+            (ParamLoading.applyBindingsToIRState
+              (prebindRawArgs initialState fn.params) bindings)
+            bodyStmts = irExec ∧
+          FunctionBody.stmtResultMatchesIRExec
+            (SourceSemantics.effectiveFields model) sourceResult irExec := by
+      exact supported_function_body_correct_from_exact_state_core_extraFuel
+        (model := model)
+        (fn := fn)
+        (bodyStmts := bodyStmts)
+        (tx := tx)
+        (initialWorld := initialWorld)
+        (state := ParamLoading.applyBindingsToIRState
+          (prebindRawArgs initialState fn.params) bindings)
+        (bindings := bindings)
+        (extraFuel := extraFuel)
+        (hnormalized := by
+          simpa [SourceSemantics.effectiveFields] using hSupported.normalizedFields)
+        (hnoEvents := hSupported.noEvents)
+        (hnoErrors := hSupported.noErrors)
+        hbind hcore hbodyCompile hbodyStateRuntime hbodyStateBindings
+    rcases hbodyCorrect with
+      ⟨sourceResult, irExec, hsource, hbodyExec, hmatch⟩
+    have hfuel :=
+      compileFunctionSpec_correct_of_body_supported_extraFuel
+        (model := model)
+        (selectors := selectors)
+        (hSupported := hSupported)
+        (selector := selector)
+        (fn := fn)
+        (irFn := irFn)
+        (returns := returns)
+        (bodyStmts := bodyStmts)
+        (tx := tx)
+        (initialWorld := initialWorld)
+        (sourceResult := sourceResult)
+        (irExec := irExec)
+        (bindings := bindings)
+        (extraFuel := extraFuel)
+        hvalidate hreturns
+        (by simpa [hSupported.normalizedFields] using hbodyCompile)
+        (by simpa [hSupported.normalizedFields] using hcompile)
+        (hSupported.selectorFunctionParamsSupported hfn)
+        hcalldataSizeFits hbind hsource hbodyExec hmatch
+    have hcompiled :=
+      compileFunctionSpec_ok_of_components model.fields model.events model.errors
+        selector fn returns bodyStmts hvalidate hreturns hbodyCompile
+    have hirFn : irFn = compiledFunctionIR selector fn returns bodyStmts := by
+      rw [hcompile] at hcompiled
+      injection hcompiled
+    subst hirFn
+    have hbodyFuel :
+        (genParamLoads fn.params ++ bodyStmts).length + extraFuel =
+          sizeOf (compiledFunctionIR selector fn returns bodyStmts).body := by
+      have hlenle :
+          (compiledFunctionIR selector fn returns bodyStmts).body.length ≤
+            sizeOf (compiledFunctionIR selector fn returns bodyStmts).body := by
+        exact Nat.le_of_add_le_add_right
+          (compiledFunctionIR_body_length_le_sizeOf selector fn returns bodyStmts)
+      dsimp [extraFuel]
+      simpa [compiledFunctionIR] using Nat.add_sub_of_le hlenle
+    have hfuelEq' :
+        bodyStmts.length + (1 + ((genParamLoads fn.params).length + extraFuel)) =
+          1 + sizeOf (genParamLoads fn.params ++ bodyStmts) := by
+      have hbodyFuel' :
+          (genParamLoads fn.params ++ bodyStmts).length + extraFuel =
+            sizeOf (genParamLoads fn.params ++ bodyStmts) := by
+        simpa [compiledFunctionIR] using hbodyFuel
+      calc
+        bodyStmts.length + (1 + ((genParamLoads fn.params).length + extraFuel))
+            = ((genParamLoads fn.params ++ bodyStmts).length + extraFuel) + 1 := by
+                simp [List.length_append, Nat.add_assoc, Nat.add_left_comm, Nat.add_comm]
+        _ = sizeOf (genParamLoads fn.params ++ bodyStmts) + 1 := by rw [hbodyFuel']
+        _ = 1 + sizeOf (genParamLoads fn.params ++ bodyStmts) := by omega
+    have hadequacy :
+        Compiler.Proofs.YulGeneration.execIRFunctionFuel
+            (sizeOf (compiledFunctionIR selector fn returns bodyStmts).body + 1)
+            (compiledFunctionIR selector fn returns bodyStmts) tx.args initialState =
+          execIRFunction (compiledFunctionIR selector fn returns bodyStmts) tx.args initialState := by
+      simpa [Compiler.Proofs.YulGeneration.execIRFunctionFuel_adequate_goal] using
+        (Compiler.Proofs.YulGeneration.execIRFunctionFuel_adequate
+          (compiledFunctionIR selector fn returns bodyStmts) tx.args initialState)
+    have hfuel' :
+        FunctionBody.sourceResultMatchesIRResult
+          (SourceSemantics.interpretFunction model fn tx initialWorld)
+          (Compiler.Proofs.YulGeneration.execIRFunctionFuel
+            (sizeOf (compiledFunctionIR selector fn returns bodyStmts).body + 1)
+            (compiledFunctionIR selector fn returns bodyStmts) tx.args initialState) := by
+      simpa [compiledFunctionIR, List.length_append, Nat.add_assoc, Nat.add_left_comm, Nat.add_comm,
+        hfuelEq'] using hfuel
+    simpa [hadequacy] using hfuel'
+  · let extraFuel := sizeOf irFn.body - irFn.body.length
+    have hbodyExtraFuelLower :
+        sizeOf bodyStmts - bodyStmts.length ≤ extraFuel := by
+      have hcompiled :=
+        compileFunctionSpec_ok_of_components model.fields model.events model.errors
+          selector fn returns bodyStmts hvalidate hreturns hbodyCompile
+      have hirFn : irFn = compiledFunctionIR selector fn returns bodyStmts := by
+        rw [hcompile] at hcompiled
+        injection hcompiled
+      subst hirFn
+      dsimp [extraFuel]
+      simpa [compiledFunctionIR] using
+        yulStmtList_extraFuel_append_ge (genParamLoads fn.params) bodyStmts
+    have hsupportedFn := hSupported.supportedFunctionOfSelectorDispatched hfn
+    have hbodyHelperGoal :
+        SourceSemantics.ExecStmtListWithHelpersConservativeExtensionGoal
+          model
+          (SourceSemantics.effectiveFields model)
+          hSupported.helperFuel
+          { world := SourceSemantics.withTransactionContext initialWorld tx
+            bindings := bindings
+            selector := tx.functionSelector }
+          fn.body :=
+      SourceSemantics.execStmtListWithHelpersConservativeExtensionGoal_of_helperSurfaceClosed
+        (spec := model)
+        (fields := SourceSemantics.effectiveFields model)
+        (fuel := hSupported.helperFuel)
+        (state := { world := SourceSemantics.withTransactionContext initialWorld tx
+                    bindings := bindings
+                    selector := tx.functionSelector })
+        (stmts := fn.body)
+        hsupportedFn.body.helperSurfaceClosed
+    have hbodyCorrect :
+        ∃ sourceResult irExec,
+          SourceSemantics.execStmtList (SourceSemantics.effectiveFields model)
+            { world := SourceSemantics.withTransactionContext initialWorld tx
+              bindings := bindings
+              selector := tx.functionSelector }
+            fn.body = sourceResult ∧
+          execIRStmts (bodyStmts.length + extraFuel + 1)
+            (ParamLoading.applyBindingsToIRState
+              (prebindRawArgs initialState fn.params) bindings)
+            bodyStmts = irExec ∧
+          FunctionBody.stmtResultMatchesIRExec
+            (SourceSemantics.effectiveFields model) sourceResult irExec := by
+      by_cases hterminal : FunctionBody.StmtListTerminalCore (fn.params.map (·.name)) fn.body
+      · rcases supported_function_body_correct_from_exact_state_terminal_core_extraFuel
+            (model := model)
+            (fn := fn)
+            (bodyStmts := bodyStmts)
+            (tx := tx)
+            (initialWorld := initialWorld)
+            (state := ParamLoading.applyBindingsToIRState
+              (prebindRawArgs initialState fn.params) bindings)
+            (bindings := bindings)
+            (extraFuel := extraFuel)
+            (hextraFuel := hbodyExtraFuelLower)
+            (hnormalized := by
+              simpa [SourceSemantics.effectiveFields] using hSupported.normalizedFields)
+            (hnoEvents := hSupported.noEvents)
+            (hnoErrors := hSupported.noErrors)
+            hbind hterminal hbodyCompile hbodyStateRuntime hbodyStateBindings with
+          ⟨sourceResult, irExec, hsource, hbodyExec, hmatch⟩
+        exact ⟨sourceResult, irExec, hsource, hbodyExec, hmatch⟩
+      · have hscope :
+            FunctionBody.scopeNamesPresent (fn.params.map (·.name)) bindings := by
+          intro name hmem
+          have hmemBindings : name ∈ bindings.map Prod.fst := by
+            rw [ParamLoading.bindSupportedParams_names hbind]
+            simpa using hmem
+          exact lookupBinding?_some_of_mem bindings name hmemBindings
+        have hbounded : FunctionBody.bindingsBounded bindings :=
+          FunctionBody.bindingsBounded_of_bindSupportedParams hbind
+        have hnoConflict :
+            firstFieldWriteSlotConflict model.fields = none := by
+          simpa [SourceSemantics.effectiveFields, hSupported.normalizedFields] using
+            firstFieldWriteSlotConflict_eq_none_of_validateCompileInputs
+              (spec := model)
+              (selectors := selectors)
+              hvalidateInputs
+        have hhelperFreeFields :
+            StmtListHelperFreeStepInterface
+              model.fields
+              (fn.params.map (·.name))
+              fn.body :=
+          hsupportedFn.body.helperFreeStepInterface hnoConflict
+        have hhelperFree :
+            StmtListHelperFreeStepInterface
+              (SourceSemantics.effectiveFields model)
+              (fn.params.map (·.name))
+              fn.body := by
+          simpa [SourceSemantics.effectiveFields, hSupported.normalizedFields] using hhelperFreeFields
+        rcases supported_function_body_correct_from_exact_state_generic_with_helpers
+          model fn bodyStmts hSupported.helperFuel tx initialWorld
+          (ParamLoading.applyBindingsToIRState
+            (prebindRawArgs initialState fn.params) bindings)
+          bindings extraFuel hbodyExtraFuelLower
+          (by simpa [SourceSemantics.effectiveFields] using hSupported.normalizedFields)
+          hSupported.noEvents
+          hSupported.noErrors
+          hSupported.noAdtTypes
+          hsupportedFn.body.helperSurfaceClosed
+          hhelperFree
+          (by rw [hSupported.noAdtTypes]; exact hbodyCompile)
+          hscope
+          hbounded
+          hbodyStateRuntime
+          hbodyStateBindings with ⟨sourceResult, irExec, hsource, hbodyExec, hmatch⟩
+        refine ⟨sourceResult, irExec, ?_, hbodyExec, hmatch⟩
+        have hsourceWithEvents :=
+          hbodyHelperGoal.symm.trans hsource
+        simpa [hSupported.noEvents] using hsourceWithEvents
+    rcases hbodyCorrect with
+      ⟨sourceResult, irExec, hsource, hbodyExec, hmatch⟩
+    have hfuel :=
+      compileFunctionSpec_correct_of_body_supported_extraFuel
+        (model := model)
+        (selectors := selectors)
+        (hSupported := hSupported)
+        (selector := selector)
+        (fn := fn)
+        (irFn := irFn)
+        (returns := returns)
+        (bodyStmts := bodyStmts)
+        (tx := tx)
+        (initialWorld := initialWorld)
+        (sourceResult := sourceResult)
+        (irExec := irExec)
+        (bindings := bindings)
+        (extraFuel := extraFuel)
+        hvalidate hreturns
+        (by simpa [hSupported.normalizedFields] using hbodyCompile)
+        (by simpa [hSupported.normalizedFields] using hcompile)
+        (hSupported.selectorFunctionParamsSupported hfn)
+        hcalldataSizeFits hbind hsource hbodyExec hmatch
+    have hcompiled :=
+      compileFunctionSpec_ok_of_components model.fields model.events model.errors
+        selector fn returns bodyStmts hvalidate hreturns hbodyCompile
+    have hirFn : irFn = compiledFunctionIR selector fn returns bodyStmts := by
+      rw [hcompile] at hcompiled
+      injection hcompiled
+    subst hirFn
+    have hbodyFuel :
+        (genParamLoads fn.params ++ bodyStmts).length + extraFuel =
+          sizeOf (compiledFunctionIR selector fn returns bodyStmts).body := by
+      have hlenle :
+          (compiledFunctionIR selector fn returns bodyStmts).body.length ≤
+            sizeOf (compiledFunctionIR selector fn returns bodyStmts).body := by
+        exact Nat.le_of_add_le_add_right
+          (compiledFunctionIR_body_length_le_sizeOf selector fn returns bodyStmts)
+      dsimp [extraFuel]
+      simpa [compiledFunctionIR] using Nat.add_sub_of_le hlenle
+    have hfuelEq' :
+        bodyStmts.length + (1 + ((genParamLoads fn.params).length + extraFuel)) =
+          1 + sizeOf (genParamLoads fn.params ++ bodyStmts) := by
+      have hbodyFuel' :
+          (genParamLoads fn.params ++ bodyStmts).length + extraFuel =
+            sizeOf (genParamLoads fn.params ++ bodyStmts) := by
+        simpa [compiledFunctionIR] using hbodyFuel
+      calc
+        bodyStmts.length + (1 + ((genParamLoads fn.params).length + extraFuel))
+            = ((genParamLoads fn.params ++ bodyStmts).length + extraFuel) + 1 := by
+                simp [List.length_append, Nat.add_assoc, Nat.add_left_comm, Nat.add_comm]
+        _ = sizeOf (genParamLoads fn.params ++ bodyStmts) + 1 := by rw [hbodyFuel']
+        _ = 1 + sizeOf (genParamLoads fn.params ++ bodyStmts) := by omega
+    have hadequacy :
+        Compiler.Proofs.YulGeneration.execIRFunctionFuel
+            (sizeOf (compiledFunctionIR selector fn returns bodyStmts).body + 1)
+            (compiledFunctionIR selector fn returns bodyStmts) tx.args initialState =
+          execIRFunction (compiledFunctionIR selector fn returns bodyStmts) tx.args initialState := by
+      simpa [Compiler.Proofs.YulGeneration.execIRFunctionFuel_adequate_goal] using
+        (Compiler.Proofs.YulGeneration.execIRFunctionFuel_adequate
+          (compiledFunctionIR selector fn returns bodyStmts) tx.args initialState)
+    have hfuel' :
+        FunctionBody.sourceResultMatchesIRResult
+          (SourceSemantics.interpretFunction model fn tx initialWorld)
+          (Compiler.Proofs.YulGeneration.execIRFunctionFuel
+            (sizeOf (compiledFunctionIR selector fn returns bodyStmts).body + 1)
+            (compiledFunctionIR selector fn returns bodyStmts) tx.args initialState) := by
+      simpa [compiledFunctionIR, List.length_append, Nat.add_assoc, Nat.add_left_comm, Nat.add_comm,
+        hfuelEq'] using hfuel
+    simpa [hadequacy] using hfuel'
+theorem supported_function_correct_with_helper_proofs_body_goal
+    (model : CompilationModel)
+    (selectors : List Nat)
+    (hSupported : SupportedSpec model selectors)
+    (_hHelperProofs : SourceSemantics.SupportedSpecHelperProofs model selectors hSupported)
+    (hvalidateInputs : validateCompileInputs model selectors = Except.ok ())
+    (fn : FunctionSpec)
+    (selector : Nat)
+    (returns : List ParamType)
+    (bodyStmts : List YulStmt)
+    (irFn : IRFunction)
+    (tx : IRTransaction)
+    (initialWorld : Verity.ContractState)
+    (bindings : List (String × Nat))
+    (hfn : fn ∈ selectorDispatchedFunctions model)
+    (hvalidate : validateFunctionSpec fn = Except.ok ())
+    (hreturns : functionReturns fn = Except.ok returns)
+    (hbodyCompile :
+      compileStmtList model.fields model.events model.errors .calldata [] false
+        (fn.params.map (·.name)) [] fn.body = Except.ok bodyStmts)
+    (hcompile :
+      compileFunctionSpec model.fields model.events model.errors [] selector fn = Except.ok irFn)
+    (hbind : SourceSemantics.bindSupportedParams fn.params tx.args = some bindings)
+    (htxNormalized : TxContextNormalized tx)
+    (extraFuel : Nat)
+    (hcompiledBodyFuel :
+      (genParamLoads fn.params ++ bodyStmts).length + extraFuel =
+        sizeOf (compiledFunctionIR selector fn returns bodyStmts).body)
+    (hbodyCorrect :
+      SupportedFunctionBodyWithHelpersIRPreservationGoal
+        model fn bodyStmts hSupported.helperFuel tx initialWorld
+        (ParamLoading.applyBindingsToIRState
+          (prebindRawArgs
+            (FunctionBody.initialIRStateForTx model tx initialWorld) fn.params)
+          bindings)
+        bindings extraFuel)
+    (hcalldataSizeFits : TxCalldataSizeFitsEvm tx) :
+    FunctionBody.sourceResultMatchesIRResult
+      (supportedSourceFunctionSemantics model selectors hSupported fn tx initialWorld)
+      (execIRFunction irFn tx.args (FunctionBody.initialIRStateForTx model tx initialWorld)) := by
+  let initialState := FunctionBody.initialIRStateForTx model tx initialWorld
+  rcases hbodyCorrect with ⟨sourceResult, irExec, hsource, hbodyExec, hmatch⟩
+  have hcompiled := compileFunctionSpec_ok_of_components model.fields model.events model.errors
+      selector fn returns bodyStmts hvalidate hreturns hbodyCompile
+  have hirFn : irFn = compiledFunctionIR selector fn returns bodyStmts := by
+    rw [hcompile] at hcompiled
+    injection hcompiled
+  have hrollbackStorage :
+      initialState.storage =
+        SourceSemantics.encodeStorage model
+          (SourceSemantics.withTransactionContext initialWorld tx) := by
+    simpa [initialState, FunctionBody.initialIRStateForTx] using
+      (FunctionBody.encodeStorage_withTransactionContext model initialWorld tx).symm
+  have hrollbackEvents :
+      initialState.events =
+        SourceSemantics.encodeEvents
+          (SourceSemantics.withTransactionContext initialWorld tx).events := by
+    simp [initialState, FunctionBody.initialIRStateForTx]
+  have hsourceMatch :
+      FunctionBody.sourceResultMatchesIRResult
+        (supportedSourceFunctionSemantics model selectors hSupported fn tx initialWorld)
+        (execResultToIRResult initialState irExec) := by
+    have hpack :=
+      FunctionBody.stmtResultToSourceResult_matches_irExecResult
+        (spec := model)
+        (fields := SourceSemantics.effectiveFields model)
+        (initialWorld := SourceSemantics.withTransactionContext initialWorld tx)
+        (rollback := initialState)
+        (sourceResult := sourceResult)
+        (irResult := irExec)
+        hrollbackStorage hrollbackEvents rfl hmatch
+    simpa [supportedSourceFunctionSemantics, SourceSemantics.interpretFunctionWithHelpers,
+      hbind, hsource, FunctionBody.stmtResultToSourceResult,
+      FunctionBody.sourceResultMatchesIRResult, FunctionBody.irResultOfExecResult,
+      execResultToIRResult] using hpack
+  have hcompiledExec :
+      Compiler.Proofs.YulGeneration.execIRFunctionFuel
+          ((genParamLoads fn.params ++ bodyStmts).length + extraFuel + 1)
+          (compiledFunctionIR selector fn returns bodyStmts) tx.args initialState =
+        execResultToIRResult initialState irExec := by
+    exact exec_compiledFunctionIR_of_body_extraFuel
+      (state := initialState) (selector := selector) (spec := fn)
+      (returns := returns) (bodyStmts := bodyStmts) (bindings := bindings)
+      (tailResult := irExec) (extraFuel := extraFuel)
+      (hSupported.selectorFunctionParamsSupported hfn)
+      hcalldataSizeFits hbind hbodyExec
+  subst hirFn
+  have hcompiledBodyFuel' :
+      (genParamLoads fn.params ++ bodyStmts).length + extraFuel =
+        sizeOf (genParamLoads fn.params ++ bodyStmts) := by
+    simpa [compiledFunctionIR] using hcompiledBodyFuel
+  have hfuelEq'' :
+      extraFuel + (bodyStmts.length + (1 + (genParamLoads fn.params).length)) =
+        1 + sizeOf (genParamLoads fn.params ++ bodyStmts) := by
+    have hbodyFuel'' :
+        (genParamLoads fn.params).length + bodyStmts.length + extraFuel =
+          sizeOf (genParamLoads fn.params ++ bodyStmts) := by
+      simpa [List.length_append, Nat.add_assoc, Nat.add_left_comm, Nat.add_comm] using
+        hcompiledBodyFuel'
+    omega
+  have hadequacy :
+      Compiler.Proofs.YulGeneration.execIRFunctionFuel
+          (sizeOf (compiledFunctionIR selector fn returns bodyStmts).body + 1)
+          (compiledFunctionIR selector fn returns bodyStmts) tx.args initialState =
+        execIRFunction (compiledFunctionIR selector fn returns bodyStmts) tx.args initialState := by
+    simpa [Compiler.Proofs.YulGeneration.execIRFunctionFuel_adequate_goal] using
+      (Compiler.Proofs.YulGeneration.execIRFunctionFuel_adequate
+        (compiledFunctionIR selector fn returns bodyStmts) tx.args initialState)
+  have hfuel' :
+      FunctionBody.sourceResultMatchesIRResult
+        (supportedSourceFunctionSemantics model selectors hSupported fn tx initialWorld)
+        (Compiler.Proofs.YulGeneration.execIRFunctionFuel
+          (sizeOf (compiledFunctionIR selector fn returns bodyStmts).body + 1)
+          (compiledFunctionIR selector fn returns bodyStmts) tx.args initialState) := by
+    rw [← hcompiledExec] at hsourceMatch
+    simpa [compiledFunctionIR, hfuelEq'', Nat.add_assoc, Nat.add_left_comm, Nat.add_comm]
+      using hsourceMatch
+  simpa [hadequacy] using hfuel'
+theorem supported_function_correct_with_helper_proofs_body_goal_and_helper_ir
+    (model : CompilationModel)
+    (selectors : List Nat)
+    (hSupported : SupportedSpec model selectors)
+    (hHelperProofs : SourceSemantics.SupportedSpecHelperProofs model selectors hSupported)
+    (hvalidateInputs : validateCompileInputs model selectors = Except.ok ())
+    (runtimeContract : IRContract)
+    (fn : FunctionSpec)
+    (selector : Nat)
+    (returns : List ParamType)
+    (bodyStmts : List YulStmt)
+    (irFn : IRFunction)
+    (tx : IRTransaction)
+    (initialWorld : Verity.ContractState)
+    (bindings : List (String × Nat))
+    (hfn : fn ∈ selectorDispatchedFunctions model)
+    (hvalidate : validateFunctionSpec fn = Except.ok ())
+    (hreturns : functionReturns fn = Except.ok returns)
+    (hbodyCompile :
+      compileStmtList model.fields model.events model.errors .calldata [] false
+        (fn.params.map (·.name)) [] fn.body = Except.ok bodyStmts)
+    (hcompile :
+      compileFunctionSpec model.fields model.events model.errors [] selector fn = Except.ok irFn)
+    (hbind : SourceSemantics.bindSupportedParams fn.params tx.args = some bindings)
+    (htxNormalized : TxContextNormalized tx)
+    (extraFuel : Nat)
+    (hcompiledBodyFuel :
+      (genParamLoads fn.params ++ bodyStmts).length + extraFuel =
+        sizeOf (compiledFunctionIR selector fn returns bodyStmts).body)
+    (hbodyCorrect :
+      SupportedFunctionBodyWithHelpersAndHelperIRPreservationGoal
+        runtimeContract
+        model fn bodyStmts hSupported.helperFuel tx initialWorld
+        (ParamLoading.applyBindingsToIRState
+          (prebindRawArgs
+            (FunctionBody.initialIRStateForTx model tx initialWorld) fn.params)
+          bindings)
+        bindings extraFuel)
+    (hbodyDisjoint :
+      YulStmtListCallsDisjointFromInternalTable runtimeContract bodyStmts)
+    (hhelperIR :
+      execIRFunctionWithInternals runtimeContract 0 irFn tx.args
+        (FunctionBody.initialIRStateForTx model tx initialWorld) =
+      execIRFunction irFn tx.args
+        (FunctionBody.initialIRStateForTx model tx initialWorld))
+    (hcalldataSizeFits : TxCalldataSizeFitsEvm tx) :
+    FunctionBody.sourceResultMatchesIRResult
+      (supportedSourceFunctionSemantics model selectors hSupported fn tx initialWorld)
+      (execIRFunctionWithInternals runtimeContract 0 irFn tx.args
+        (FunctionBody.initialIRStateForTx model tx initialWorld)) := by
+  have hlegacyBody :
+      SupportedFunctionBodyWithHelpersIRPreservationGoal
+        model fn bodyStmts hSupported.helperFuel tx initialWorld
+        (ParamLoading.applyBindingsToIRState
+          (prebindRawArgs
+            (FunctionBody.initialIRStateForTx model tx initialWorld) fn.params)
+          bindings)
+        bindings extraFuel :=
+    supported_function_body_with_helpers_ir_goal_of_helper_ir_goal_callsDisjoint
+      runtimeContract
+      model fn bodyStmts hSupported.helperFuel tx initialWorld
+      (ParamLoading.applyBindingsToIRState
+        (prebindRawArgs
+          (FunctionBody.initialIRStateForTx model tx initialWorld) fn.params)
+        bindings)
+      bindings extraFuel
+      hbodyCorrect
+      hbodyDisjoint
+  have hlegacy :=
+    supported_function_correct_with_helper_proofs_body_goal
+      model selectors hSupported hHelperProofs hvalidateInputs fn selector returns
+      bodyStmts irFn tx initialWorld bindings hfn hvalidate hreturns hbodyCompile
+      hcompile hbind htxNormalized extraFuel hcompiledBodyFuel hlegacyBody hcalldataSizeFits
+  simpa [hhelperIR] using hlegacy
+
+/-- Structured exact helper-aware function/IR wrapper under compiled-body
+disjointness. The exact helper-aware body theorem can now be reused all the way
+up to function-level results without requiring callers to restate the
+conservative-extension equality manually. -/
+theorem supported_function_correct_with_helper_proofs_body_goal_and_helper_ir_of_bodyCallsDisjoint
+    (model : CompilationModel)
+    (selectors : List Nat)
+    (hSupported : SupportedSpec model selectors)
+    (hHelperProofs : SourceSemantics.SupportedSpecHelperProofs model selectors hSupported)
+    (hvalidateInputs : validateCompileInputs model selectors = Except.ok ())
+    (runtimeContract : IRContract)
+    (fn : FunctionSpec)
+    (selector : Nat)
+    (returns : List ParamType)
+    (bodyStmts : List YulStmt)
+    (irFn : IRFunction)
+    (tx : IRTransaction)
+    (initialWorld : Verity.ContractState)
+    (bindings : List (String × Nat))
+    (hfn : fn ∈ selectorDispatchedFunctions model)
+    (hvalidate : validateFunctionSpec fn = Except.ok ())
+    (hreturns : functionReturns fn = Except.ok returns)
+    (hbodyCompile :
+      compileStmtList model.fields model.events model.errors .calldata [] false
+        (fn.params.map (·.name)) [] fn.body = Except.ok bodyStmts)
+    (hcompile :
+      compileFunctionSpec model.fields model.events model.errors [] selector fn = Except.ok irFn)
+    (hbind : SourceSemantics.bindSupportedParams fn.params tx.args = some bindings)
+    (htxNormalized : TxContextNormalized tx)
+    (extraFuel : Nat)
+    (hcompiledBodyFuel :
+      (genParamLoads fn.params ++ bodyStmts).length + extraFuel =
+        sizeOf (compiledFunctionIR selector fn returns bodyStmts).body)
+    (hbodyCorrect :
+      SupportedFunctionBodyWithHelpersAndHelperIRPreservationGoal
+        runtimeContract
+        model fn bodyStmts hSupported.helperFuel tx initialWorld
+        (ParamLoading.applyBindingsToIRState
+          (prebindRawArgs
+            (FunctionBody.initialIRStateForTx model tx initialWorld) fn.params)
+          bindings)
+        bindings extraFuel)
+    (hfnBodyDisjoint :
+      YulStmtListCallsDisjointFromInternalTable runtimeContract irFn.body)
+    (hcalldataSizeFits : TxCalldataSizeFitsEvm tx) :
+    FunctionBody.sourceResultMatchesIRResult
+      (supportedSourceFunctionSemantics model selectors hSupported fn tx initialWorld)
+      (execIRFunctionWithInternals runtimeContract 0 irFn tx.args
+        (FunctionBody.initialIRStateForTx model tx initialWorld)) := by
+  have hcompiled := compileFunctionSpec_ok_of_components model.fields model.events model.errors
+      selector fn returns bodyStmts hvalidate hreturns hbodyCompile
+  have hirFn : irFn = compiledFunctionIR selector fn returns bodyStmts := by
+    rw [hcompile] at hcompiled
+    injection hcompiled
+  have hbodyDisjoint :
+      YulStmtListCallsDisjointFromInternalTable runtimeContract bodyStmts := by
+    subst hirFn
+    simpa [compiledFunctionIR] using
+      YulStmtListCallsDisjointFromInternalTable.of_append_prefix
+        (contract := runtimeContract)
+        (pre := genParamLoads fn.params)
+        (suf := bodyStmts)
+        hfnBodyDisjoint
+  exact
+    supported_function_correct_with_helper_proofs_body_goal_and_helper_ir
+      model selectors hSupported hHelperProofs hvalidateInputs runtimeContract
+      fn selector returns bodyStmts irFn tx initialWorld bindings hfn hvalidate
+      hreturns hbodyCompile hcompile hbind htxNormalized extraFuel hcompiledBodyFuel hbodyCorrect
+      hbodyDisjoint
+      (execIRFunctionWithInternals_eq_execIRFunction_of_bodyCallsDisjoint
+        runtimeContract
+        irFn
+        tx.args
+        (FunctionBody.initialIRStateForTx model tx initialWorld)
+        hfnBodyDisjoint)
+      hcalldataSizeFits
+
+/-- On the constructor body surface, expression compilation does not depend on
+the dynamic-data source. The only expression forms whose generated Yul differs
+between memory and calldata are excluded by the core/raw-calldata surfaces. -/
+private theorem compileExpr_constructor_mode_eq
+    {fields : List Field} :
+    ∀ {expr : Expr},
+      exprTouchesUnsupportedCoreSurface expr = false →
+      exprTouchesUnsupportedConstructorRawCalldataSurface expr = false →
+      compileExpr fields .memory expr = compileExpr fields .calldata expr
+  | .literal _, _, _ => by simp [compileExpr]
+  | .param _, _, _ => by simp [compileExpr]
+  | .constructorArg _, hcore, _ => by simp [exprTouchesUnsupportedCoreSurface] at hcore
+  | .storage _, _, _ => by simp [compileExpr]
+  | .storageAddr _, _, _ => by simp [compileExpr]
+  | .mapping _ _, hcore, _ => by simp [exprTouchesUnsupportedCoreSurface] at hcore
+  | .mappingWord _ _ _, hcore, _ => by simp [exprTouchesUnsupportedCoreSurface] at hcore
+  | .mappingPackedWord _ _ _ _, hcore, _ => by simp [exprTouchesUnsupportedCoreSurface] at hcore
+  | .mapping2 _ _ _, hcore, _ => by simp [exprTouchesUnsupportedCoreSurface] at hcore
+  | .mapping2Word _ _ _ _, hcore, _ => by simp [exprTouchesUnsupportedCoreSurface] at hcore
+  | .mappingUint _ _, hcore, _ => by simp [exprTouchesUnsupportedCoreSurface] at hcore
+  | .mappingChain _ _, hcore, _ => by simp [exprTouchesUnsupportedCoreSurface] at hcore
+  | .structMember _ _ _, hcore, _ => by simp [exprTouchesUnsupportedCoreSurface] at hcore
+  | .structMember2 _ _ _ _, hcore, _ => by simp [exprTouchesUnsupportedCoreSurface] at hcore
+  | .caller, _, _ => by simp [compileExpr]
+  | .contractAddress, _, _ => by simp [compileExpr]
+  | .chainid, _, _ => by simp [compileExpr]
+  | .msgValue, _, _ => by simp [compileExpr]
+  | .blockTimestamp, _, _ => by simp [compileExpr]
+  | .blockNumber, _, _ => by simp [compileExpr]
+  | .blobbasefee, _, _ => by simp [compileExpr]
+  | .mload _, hcore, hraw => by
+      simp only [exprTouchesUnsupportedCoreSurface] at hcore
+      simp only [exprTouchesUnsupportedConstructorRawCalldataSurface] at hraw
+      simp [compileExpr, compileExpr_constructor_mode_eq hcore hraw]
+  | .tload _, hcore, hraw => by
+      simp only [exprTouchesUnsupportedCoreSurface] at hcore
+      simp only [exprTouchesUnsupportedConstructorRawCalldataSurface] at hraw
+      simp [compileExpr, compileExpr_constructor_mode_eq hcore hraw]
+  | .keccak256 _ _, hcore, _ => by simp [exprTouchesUnsupportedCoreSurface] at hcore
+  | .call .., hcore, _ => by simp [exprTouchesUnsupportedCoreSurface] at hcore
+  | .staticcall .., hcore, _ => by simp [exprTouchesUnsupportedCoreSurface] at hcore
+  | .delegatecall .., hcore, _ => by simp [exprTouchesUnsupportedCoreSurface] at hcore
+  | .calldatasize, _, hraw => by simp [exprTouchesUnsupportedConstructorRawCalldataSurface] at hraw
+  | .calldataload _, _, hraw => by simp [exprTouchesUnsupportedConstructorRawCalldataSurface] at hraw
+  | .returndataSize, hcore, _ => by simp [exprTouchesUnsupportedCoreSurface] at hcore
+  | .extcodesize _, hcore, _ => by simp [exprTouchesUnsupportedCoreSurface] at hcore
+  | .returndataOptionalBoolAt _, hcore, _ => by simp [exprTouchesUnsupportedCoreSurface] at hcore
+  | .localVar _, _, _ => by simp [compileExpr]
+  | .externalCall _ _, hcore, _ => by simp [exprTouchesUnsupportedCoreSurface] at hcore
+  | .internalCall _ _, hcore, _ => by simp [exprTouchesUnsupportedCoreSurface] at hcore
+  | .arrayLength _, hcore, _ => by simp [exprTouchesUnsupportedCoreSurface] at hcore
+  | .arrayElement _ _, hcore, _ => by simp [exprTouchesUnsupportedCoreSurface] at hcore
+  | .storageArrayLength _, hcore, _ => by simp [exprTouchesUnsupportedCoreSurface] at hcore
+  | .storageArrayElement _ _, hcore, _ => by simp [exprTouchesUnsupportedCoreSurface] at hcore
+  | .dynamicBytesEq _ _, hcore, _ => by simp [exprTouchesUnsupportedCoreSurface] at hcore
+  | .add a b, hcore, hraw
+  | .sub a b, hcore, hraw
+  | .mul a b, hcore, hraw
+  | .div a b, hcore, hraw
+  | .sdiv a b, hcore, hraw
+  | .mod a b, hcore, hraw
+  | .smod a b, hcore, hraw
+  | .bitAnd a b, hcore, hraw
+  | .bitOr a b, hcore, hraw
+  | .bitXor a b, hcore, hraw
+  | .shl a b, hcore, hraw
+  | .shr a b, hcore, hraw
+  | .sar a b, hcore, hraw
+  | .signextend a b, hcore, hraw
+  | .eq a b, hcore, hraw
+  | .ge a b, hcore, hraw
+  | .gt a b, hcore, hraw
+  | .sgt a b, hcore, hraw
+  | .lt a b, hcore, hraw
+  | .slt a b, hcore, hraw
+  | .le a b, hcore, hraw
+  | .logicalAnd a b, hcore, hraw
+  | .logicalOr a b, hcore, hraw
+  | .ceilDiv a b, hcore, hraw
+  | .wMulDown a b, hcore, hraw
+  | .wDivUp a b, hcore, hraw
+  | .min a b, hcore, hraw
+  | .max a b, hcore, hraw => by
+      simp only [exprTouchesUnsupportedCoreSurface, Bool.or_eq_false_iff] at hcore
+      simp only [exprTouchesUnsupportedConstructorRawCalldataSurface,
+        Bool.or_eq_false_iff] at hraw
+      rcases hcore with ⟨hcoreA, hcoreB⟩
+      rcases hraw with ⟨hrawA, hrawB⟩
+      simp [compileExpr, compileExpr_constructor_mode_eq hcoreA hrawA,
+        compileExpr_constructor_mode_eq hcoreB hrawB]
+  | .bitNot a, hcore, hraw
+  | .logicalNot a, hcore, hraw => by
+      simp only [exprTouchesUnsupportedCoreSurface] at hcore
+      simp only [exprTouchesUnsupportedConstructorRawCalldataSurface] at hraw
+      simp [compileExpr, compileExpr_constructor_mode_eq hcore hraw]
+  | .mulDivDown a b c, hcore, hraw
+  | .mulDivUp a b c, hcore, hraw
+  | .ite a b c, hcore, hraw => by
+      simp only [exprTouchesUnsupportedCoreSurface, Bool.or_eq_false_iff,
+        Bool.or_assoc] at hcore
+      simp only [exprTouchesUnsupportedConstructorRawCalldataSurface,
+        Bool.or_eq_false_iff, Bool.or_assoc] at hraw
+      rcases hcore with ⟨hcoreA, hcoreB, hcoreC⟩
+      rcases hraw with ⟨hrawA, hrawB, hrawC⟩
+      simp [compileExpr, compileExpr_constructor_mode_eq hcoreA hrawA,
+        compileExpr_constructor_mode_eq hcoreB hrawB,
+        compileExpr_constructor_mode_eq hcoreC hrawC]
+
+private theorem compileExprList_constructor_mode_eq
+    {fields : List Field} :
+    ∀ {exprs : List Expr},
+      exprs.all (fun expr => exprTouchesUnsupportedCoreSurface expr == false) = true →
+      exprListTouchesUnsupportedConstructorRawCalldataSurface exprs = false →
+      compileExprList fields .memory exprs = compileExprList fields .calldata exprs
+  | [], _, _ => by simp [compileExprList]
+  | expr :: rest, hcore, hraw => by
+      simp only [List.all_cons, Bool.and_eq_true, Bool.beq_eq_decide_eq,
+        decide_eq_true_eq] at hcore
+      simp only [exprListTouchesUnsupportedConstructorRawCalldataSurface,
+        Bool.or_eq_false_iff] at hraw
+      rcases hcore with ⟨hcoreHead, hcoreTail⟩
+      rcases hraw with ⟨hrawHead, hrawTail⟩
+      simp [compileExprList, compileExpr_constructor_mode_eq hcoreHead hrawHead,
+        compileExprList_constructor_mode_eq hcoreTail hrawTail]
+
+private theorem compileRequireFailCond_constructor_mode_eq
+    {fields : List Field}
+    {cond : Expr}
+    (hcoreClosed : exprTouchesUnsupportedCoreSurface cond = false)
+    (hrawClosed : exprTouchesUnsupportedConstructorRawCalldataSurface cond = false) :
+    compileRequireFailCond fields .memory cond =
+      compileRequireFailCond fields .calldata cond := by
+  cases cond <;>
+    try simp_all [compileRequireFailCond, compileExpr_constructor_mode_eq]
+  · simp only [exprTouchesUnsupportedCoreSurface, Bool.or_eq_false_iff] at hcoreClosed
+    simp only [exprTouchesUnsupportedConstructorRawCalldataSurface,
+      Bool.or_eq_false_iff] at hrawClosed
+    simp [
+      compileExpr_constructor_mode_eq hcoreClosed.1 hrawClosed.1,
+      compileExpr_constructor_mode_eq hcoreClosed.2 hrawClosed.2]
+  · simp only [exprTouchesUnsupportedCoreSurface, Bool.or_eq_false_iff] at hcoreClosed
+    simp only [exprTouchesUnsupportedConstructorRawCalldataSurface,
+      Bool.or_eq_false_iff] at hrawClosed
+    simp [
+      compileExpr_constructor_mode_eq hcoreClosed.1 hrawClosed.1,
+      compileExpr_constructor_mode_eq hcoreClosed.2 hrawClosed.2]
+
+mutual
+private theorem compileStmt_constructor_mode_eq
+    {fields : List Field}
+    {events : List EventDef}
+    {errors : List ErrorDef}
+    {scope : List String}
+    {stmt : Stmt}
+    (heffectsClosed : stmtTouchesUnsupportedEffectSurface stmt = false)
+    (hcoreClosed : stmtTouchesUnsupportedCoreSurface stmt = false)
+    (hcallClosed : stmtTouchesUnsupportedCallSurface stmt = false)
+    (hrawClosed : stmtTouchesUnsupportedConstructorRawCalldataSurface stmt = false) :
+      compileStmt fields events errors .memory [] false scope [] stmt =
+        compileStmt fields [] [] .calldata [] false scope [] stmt := by
+  cases stmt <;>
+    try simp [stmtTouchesUnsupportedEffectSurface] at heffectsClosed <;>
+    try simp [stmtTouchesUnsupportedCoreSurface] at hcoreClosed <;>
+    try simp [stmtTouchesUnsupportedCallSurface] at hcallClosed <;>
+    try simp [stmtTouchesUnsupportedConstructorRawCalldataSurface] at hrawClosed <;>
+    simp_all [compileStmt, compileSetStorage, compileStorageArrayPush,
+      compileSetStorageArrayElement, compileSetMapping2, compileSetMapping2Word,
+      compileSetMappingChain, compileSetStructMember, compileSetStructMember2,
+      compileRequireFailCond_constructor_mode_eq, compileExpr_constructor_mode_eq,
+      compileExprList_constructor_mode_eq, compileStmtList_constructor_mode_eq']
+
+private theorem compileStmtList_constructor_mode_eq'
+    {fields : List Field}
+    {events : List EventDef}
+    {errors : List ErrorDef}
+    {scope : List String} :
+    ∀ {body : List Stmt},
+      stmtListTouchesUnsupportedEffectSurface body = false →
+      stmtListTouchesUnsupportedCoreSurface body = false →
+      stmtListTouchesUnsupportedCallSurface body = false →
+      stmtListTouchesUnsupportedConstructorRawCalldataSurface body = false →
+        compileStmtList fields events errors .memory [] false scope [] body =
+          compileStmtList fields [] [] .calldata [] false scope [] body
+  | [], _, _, _, _ => by simp [compileStmtList]
+  | stmt :: rest, heffectsClosed, hcoreClosed, hcallClosed, hrawClosed => by
+      simp only [stmtListTouchesUnsupportedEffectSurface,
+        stmtListTouchesUnsupportedCoreSurface,
+        stmtListTouchesUnsupportedCallSurface,
+        stmtListTouchesUnsupportedConstructorRawCalldataSurface,
+        Bool.or_eq_false_iff] at heffectsClosed hcoreClosed hcallClosed hrawClosed
+      rcases heffectsClosed with ⟨heffectsStmt, heffectsRest⟩
+      rcases hcoreClosed with ⟨hcoreStmt, hcoreRest⟩
+      rcases hcallClosed with ⟨hcallStmt, hcallRest⟩
+      rcases hrawClosed with ⟨hrawStmt, hrawRest⟩
+      simp [compileStmtList,
+        compileStmt_constructor_mode_eq (events := events) (errors := errors)
+          (scope := scope) heffectsStmt hcoreStmt hcallStmt hrawStmt,
+        compileStmtList_constructor_mode_eq' (events := events) (errors := errors)
+          (scope := collectStmtNames stmt ++ scope)
+          heffectsRest hcoreRest hcallRest hrawRest]
+end
+
+/-- For effect-surface-closed + core-surface-closed + raw-calldata-surface-closed
+bodies (which is guaranteed by SupportedConstructor), compilation is independent
+of the events/errors lists and the dynamic source mode.
+
+This holds because:
+- `.emit` is blocked by effect surface → events never consulted
+- `.requireError`/`.revertError` blocked by effect surface → errors never consulted
+- `arrayElement`/`dynamicBytesEq` blocked by core surface → dynamic source never branched on
+- `.calldataload` blocked by raw calldata surface → calldataload compilation path is dead -/
+private theorem compileStmtList_constructor_mode_eq
+    {fields : List Field}
+    {events : List EventDef}
+    {errors : List ErrorDef}
+    {body : List Stmt}
+    (heffectsClosed : stmtListTouchesUnsupportedEffectSurface body = false)
+    (hcoreClosed : stmtListTouchesUnsupportedCoreSurface body = false)
+    (hcallClosed : stmtListTouchesUnsupportedCallSurface body = false)
+    (hrawClosed : stmtListTouchesUnsupportedConstructorRawCalldataSurface body = false) :
+      compileStmtList fields events errors .memory [] false [] [] body =
+        compileStmtList fields [] [] .calldata [] false [] [] body := by
+  exact compileStmtList_constructor_mode_eq' (events := events) (errors := errors)
+    (scope := []) heffectsClosed hcoreClosed hcallClosed hrawClosed
+
+/-- Erase only the transaction calldata-size word from a source runtime state.
+Constructor execution uses deploy-time calldata (`args.length * 32`), while the
+generic function interpreter uses selector-prefixed calldata (`4 + args.length *
+32`). The two states are not judgmentally equal, even for an empty body, so
+constructor bridging must use this observational relation rather than direct
+`StmtResult` equality. -/
+private def eraseRuntimeCalldataSize
+    (state : SourceSemantics.RuntimeState) : SourceSemantics.RuntimeState :=
+  { state with world := { state.world with calldataSize := 0 } }
+
+/-- The constructor/function transaction contexts differ only in calldata size.
+This is the base fact for the calldata-size bridge; a full execution bridge must
+show raw-calldata-surface-closed bodies preserve this erased-state relation. -/
+private theorem constructor_function_contexts_erase_calldataSize_eq
+    {bindings : List (String × Nat)}
+    {selector : Nat}
+    {initialWorld : Verity.ContractState}
+    {tx : IRTransaction} :
+    eraseRuntimeCalldataSize
+        { world := SourceSemantics.withConstructorTransactionContext initialWorld tx
+          bindings := bindings
+          selector := selector } =
+      eraseRuntimeCalldataSize
+        { world := SourceSemantics.withTransactionContext initialWorld tx
+          bindings := bindings
+          selector := selector } := by
+  simp [eraseRuntimeCalldataSize, SourceSemantics.withConstructorTransactionContext,
+    SourceSemantics.withTransactionContext]
+
+private theorem execStmtListWithHelpers_constructor_calldataSize_eq
+    {bindings : List (String × Nat)}
+    {selector : Nat}
+    {initialWorld : Verity.ContractState}
+    {tx : IRTransaction} :
+    eraseRuntimeCalldataSize
+        { world := SourceSemantics.withConstructorTransactionContext initialWorld tx
+          bindings := bindings
+          selector := selector } =
+      eraseRuntimeCalldataSize
+        { world := SourceSemantics.withTransactionContext initialWorld tx
+          bindings := bindings
+          selector := selector } :=
+  constructor_function_contexts_erase_calldataSize_eq
+
+/-- Constructor calldataSize bound implies the stronger runtime calldataSize
+bound because tx.args.length * 32 is a multiple of 32, so adding 4 cannot
+cause overflow given the size of evmModulus (2^256). -/
+private theorem txCalldataSizeFitsEvm_of_constructorCalldataSizeFitsEvm
+    {tx : IRTransaction}
+    (h : TxConstructorCalldataSizeFitsEvm tx) :
+    TxCalldataSizeFitsEvm tx := by
+  -- evmModulus = 2^256 = 2^251 * 32, so strict inequality `n*32 < evmModulus`
+  -- forces `n+1 ≤ 2^251`, hence `4 + n*32 < evmModulus`.
+  simp only [TxCalldataSizeFitsEvm, TxConstructorCalldataSizeFitsEvm,
+    Compiler.Constants.evmModulus] at *
+  have hk : (2 : Nat) ^ 256 = 2 ^ 251 * 32 := by norm_num
+  rw [hk] at h ⊢
+  have hlt : tx.args.length * 32 < 2 ^ 251 * 32 := h
+  have hle : tx.args.length < 2 ^ 251 :=
+    Nat.lt_of_mul_lt_mul_right hlt
+  have : (tx.args.length + 1) * 32 ≤ 2 ^ 251 * 32 :=
+    Nat.mul_le_mul_right 32 hle
+  have hstep : 4 + tx.args.length * 32 < (tx.args.length + 1) * 32 := by
+    omega
+  exact lt_of_lt_of_le hstep this
+
+private theorem bindingsExactlyMatchIRVars_applyBindingsToIRState_self
+    {state : IRState}
+    {bindings : List (String × Nat)}
+    (hinit : FunctionBody.bindingsExactlyMatchIRVars [] state)
+    (hnodup : (bindings.map Prod.fst).Nodup) :
+    FunctionBody.bindingsExactlyMatchIRVars bindings
+      (ParamLoading.applyBindingsToIRState state bindings) := by
+  have hfold :
+      FunctionBody.bindingsExactlyMatchIRVars
+        (bindings.foldl (fun acc entry => SourceSemantics.bindValue acc entry.1 entry.2) [])
+        (ParamLoading.applyBindingsToIRState state bindings) :=
+    FunctionBody.bindingsExactlyMatchIRVars_applyBindingsToIRState hinit
+  intro queryName
+  rw [hfold queryName]
+  by_cases hmem : queryName ∈ bindings.map Prod.fst
+  · exact lookupBinding?_foldl_bindValue_mem bindings [] queryName hmem hnodup
+  · rw [lookupBinding?_foldl_bindValue_not_mem bindings [] queryName hmem]
+    symm
+    exact lookupBinding?_eq_none_of_not_mem bindings queryName hmem
+
+private theorem constructorTouchesUnsupportedRawCalldataSurface_eq_false
+    {model : CompilationModel}
+    {ctor : ConstructorSpec}
+    (hSupported : SupportedConstructor model ctor) :
+    SourceSemantics.constructorTouchesUnsupportedRawCalldataSurface model ctor = false := by
+  have hhelpers :
+      SourceSemantics.helperClosureTouchesUnsupportedConstructorRawCalldataSurface model
+        (model.functions.length + 1) (constructorAsFunctionSpec ctor) = false :=
+    SourceSemantics.helperClosureTouchesUnsupportedConstructorRawCalldataSurface_eq_false_of_no_helper_calls
+      (model.functions.length + 1)
+      hSupported.body.helperCallNames_nil
+  simp [SourceSemantics.constructorTouchesUnsupportedRawCalldataSurface,
+    hSupported.rawCalldataSurfaceClosed, hhelpers]
+
+/-- Constructor-body bridge for the currently proved statement fragment.
+This proves the user-written constructor body after constructor arguments have
+already been decoded into IR locals. The initcode wrapper that materializes
+those locals from deploy-time bytecode is still outside the current proof
+interpreter surface.
+
+## Remaining bridge shape
+Instead of generalizing the 179+ `.calldata`-hardcoded step lemmas to accept
+`.memory` mode, the constructor path first rewrites the compiled body through
+the proven `SupportedConstructor` surface closures:
+
+1. **Compilation mode equivalence** (`compileStmtList_constructor_mode_eq`):
+   For bodies where effect/core/raw-calldata surfaces are all closed,
+   `compileStmtList fields events errors .memory [] false [] body =
+    compileStmtList fields [] [] .calldata [] false [] body`.
+   This holds because emit/requireError/revertError (which use events/errors)
+   are blocked by effect surface, and arrayElement/dynamicBytesEq/calldataload
+   (where .memory≠.calldata) are blocked by core/raw-calldata surfaces.
+
+2. **CalldataSize observation** (`execStmtListWithHelpers_constructor_calldataSize_eq`):
+   Constructor and function transaction contexts differ only in the
+   `calldataSize` word. The supported constructor surface is raw-calldata-closed,
+   so the body bridge reuses the runtime function context while retaining the
+   named erased-calldata fact for the deploy-time context.
+
+3. **Calldata bound lifting** (`txCalldataSizeFitsEvm_of_constructorCalldataSizeFitsEvm`):
+   TxConstructorCalldataSizeFitsEvm ⊂ TxCalldataSizeFitsEvm by simple arithmetic.
+
+These bridges set up reuse of the existing `.calldata` +
+`runtimeStateMatchesIR` + `withTransactionContext` step infrastructure once the
+scope/fuel alignment below is completed. -/
+theorem supported_constructor_body_correct_with_body_interface
+    (model : CompilationModel)
+    (ctor : ConstructorSpec)
+    (helperFuel : Nat)
+    (hnormalized :
+      applySlotAliasRanges model.fields model.slotAliasRanges = model.fields)
+    (hfunctionNamesNodup : (model.functions.map (·.name)).Nodup)
+    (hSupported : SupportedConstructor model ctor)
+    (hnoConflict : firstFieldWriteSlotConflict model.fields = none)
+    (hsafety : ∀ stmt ∈ ctor.body, StmtMappingWriteSlotSafe model.fields stmt)
+    (hnoEvents : model.events = [])
+    (hnoErrors : model.errors = [])
+    (tx : IRTransaction)
+    (initialWorld : Verity.ContractState)
+    (bindings : List (String × Nat))
+    (bodyStmts : List YulStmt)
+      (hbodyCompile :
+        compileStmtList model.fields model.events model.errors .memory [] false
+          (ctor.params.map (·.name)) [] ctor.body = Except.ok bodyStmts)
+    (hbind :
+      SourceSemantics.bindSupportedParams ctor.params (tx.args.take ctor.params.length) =
+        some bindings)
+    (htxNormalized : TxContextNormalized tx)
+    (hcalldataSizeFits : TxConstructorCalldataSizeFitsEvm tx) :
+    FunctionBody.sourceResultMatchesIRResult
+      (SourceSemantics.interpretConstructorWithHelpers model helperFuel ctor tx initialWorld)
+      (execResultToIRResult
+        (FunctionBody.initialIRStateForTx model tx initialWorld)
+        (execIRStmts
+            (sizeOf bodyStmts + 1)
+            (ParamLoading.applyBindingsToIRState
+              (FunctionBody.initialIRStateForTx model tx initialWorld)
+              bindings)
+            bodyStmts)) := by
+    let initialState := FunctionBody.initialIRStateForTx model tx initialWorld
+    let ctorFn := constructorAsFunctionSpec ctor
+    have hrawUnsupported :
+        SourceSemantics.constructorTouchesUnsupportedRawCalldataSurface model ctor = false :=
+      constructorTouchesUnsupportedRawCalldataSurface_eq_false hSupported
+    have hconstructorBindings :
+        SourceSemantics.constructorExecutionBindings ctor tx.args = some bindings := by
+      have hguard :
+          (stmtListTouchesUnsupportedCoreSurface ctor.body ||
+              stmtListTouchesUnsupportedCallSurface ctor.body ||
+            stmtListTouchesUnsupportedEffectSurface ctor.body) = false := by
+        exact Bool.or_eq_false_iff.mpr
+          ⟨Bool.or_eq_false_iff.mpr
+              ⟨hSupported.body.core.surfaceClosed,
+                SupportedBodyCallInterface.surfaceClosed_exceptMappingWrites hSupported.body⟩,
+            hSupported.body.effects.surfaceClosed⟩
+      simp [SourceSemantics.constructorExecutionBindings, hbind, hguard]
+    have hbodyCompileCalldata :
+        compileStmtList model.fields [] [] .calldata [] false
+          (ctor.params.map (·.name)) [] ctor.body = Except.ok bodyStmts := by
+      have hmode :=
+        compileStmtList_constructor_mode_eq' (fields := model.fields)
+          (events := model.events) (errors := model.errors)
+          (scope := ctor.params.map (·.name))
+          (body := ctor.body)
+          hSupported.body.effects.surfaceClosed
+          hSupported.body.core.surfaceClosed
+          (SupportedBodyCallInterface.surfaceClosed_exceptMappingWrites hSupported.body)
+          hSupported.rawCalldataSurfaceClosed
+      rw [hbodyCompile] at hmode
+      exact hmode.symm
+    have hbodyCompileEffective :
+        compileStmtList (SourceSemantics.effectiveFields model) [] [] .calldata [] false
+          (ctor.params.map (·.name)) [] ctor.body = Except.ok bodyStmts := by
+      simpa [SourceSemantics.effectiveFields, hnormalized] using hbodyCompileCalldata
+    have hstateRuntime :
+        FunctionBody.runtimeStateMatchesIR
+          (SourceSemantics.effectiveFields model)
+          { world := SourceSemantics.withTransactionContext initialWorld tx
+            bindings := bindings
+            selector := tx.functionSelector }
+          (ParamLoading.applyBindingsToIRState initialState bindings) := by
+      have hinitRuntime :
+          FunctionBody.runtimeStateMatchesIR
+            (SourceSemantics.effectiveFields model)
+            { world := SourceSemantics.withTransactionContext initialWorld tx
+              bindings := []
+              selector := tx.functionSelector }
+            initialState := by
+        simpa [initialState] using
+          initialIRStateForTx_matches_runtime model tx initialWorld htxNormalized
+            (txCalldataSizeFitsEvm_of_constructorCalldataSizeFitsEvm hcalldataSizeFits)
+      simpa [FunctionBody.runtimeStateMatchesIR] using
+        runtimeStateMatchesIR_applyBindingsToIRState
+          (fields := SourceSemantics.effectiveFields model)
+          (state := initialState)
+          hinitRuntime bindings
+    have hstateBindings :
+        FunctionBody.bindingsExactlyMatchIRVars bindings
+          (ParamLoading.applyBindingsToIRState initialState bindings) := by
+      exact bindingsExactlyMatchIRVars_applyBindingsToIRState_self
+        (state := initialState)
+        (bindings := bindings)
+        (by simpa [initialState] using
+          FunctionBody.bindingsExactlyMatchIRVars_nil_initialIRStateForTx model tx initialWorld)
+        (ParamLoading.bindSupportedParams_names_nodup hSupported.params.namesNodup hbind)
+    have hscope :
+        FunctionBody.scopeNamesPresent (ctor.params.map (·.name)) bindings := by
+      intro name hmem
+      have hmemBindings : name ∈ bindings.map Prod.fst := by
+        rw [ParamLoading.bindSupportedParams_names hbind]
+        simpa using hmem
+      exact lookupBinding?_some_of_mem bindings name hmemBindings
+    have hbounded : FunctionBody.bindingsBounded bindings :=
+      FunctionBody.bindingsBounded_of_bindSupportedParams hbind
+    have hhelperFree :
+        StmtListHelperFreeStepInterface
+          (SourceSemantics.effectiveFields model)
+          (ctor.params.map (·.name))
+          ctor.body := by
+      simpa [SourceSemantics.effectiveFields, hnormalized, ctorFn] using
+        hSupported.body.helperFreeStepInterface_stmtSafety hnoConflict hsafety
+    have hgeneric :
+        StmtListGenericWithHelpers model (SourceSemantics.effectiveFields model)
+          (ctor.params.map (·.name)) ctor.body :=
+      stmtListGenericWithHelpers_of_helperFreeStepInterface_and_helperSurfaceClosed
+        (spec := model)
+        (hhelperFree := hhelperFree)
+        (hnoEvents := hnoEvents)
+        (hnoErrors := hnoErrors)
+        (hsurface := by simpa [ctorFn] using hSupported.body.helperSurfaceClosed)
+    rcases exec_compileStmtList_generic_with_helpers_sizeOf_extraFuel
+        (spec := model)
+        (fields := SourceSemantics.effectiveFields model)
+        (state := ParamLoading.applyBindingsToIRState initialState bindings)
+        (scope := ctor.params.map (·.name))
+        (stmts := ctor.body)
+        (helperFuel := helperFuel)
+        (extraFuel := 0)
+        hgeneric
+        hscope
+        (FunctionBody.bindingsExactlyMatchIRVars_implies_onScope hstateBindings)
+        hbounded
+        hnoEvents
+        hnoErrors
+        hstateRuntime with
+      ⟨bodyIR, hcompileIR, hmatch⟩
+    have hbodyIR : bodyIR = bodyStmts := by
+      rw [hbodyCompileEffective] at hcompileIR
+      injection hcompileIR with hEq
+      exact hEq.symm
+    subst bodyIR
+    have hrollbackStorage :
+        initialState.storage =
+          SourceSemantics.encodeStorage model
+            (SourceSemantics.withTransactionContext initialWorld tx) := by
+      simpa [initialState, FunctionBody.initialIRStateForTx, SourceSemantics.encodeStorage] using
+        (FunctionBody.encodeStorage_withTransactionContext model initialWorld tx).symm
+    have hrollbackEvents :
+        initialState.events =
+          SourceSemantics.encodeEvents
+            (SourceSemantics.withTransactionContext initialWorld tx).events := by
+      simp [initialState, FunctionBody.initialIRStateForTx,
+        SourceSemantics.withTransactionContext]
+    have hpack :=
+      FunctionBody.stmtResultToSourceResult_matches_irExecResult
+        (spec := model)
+        (fields := SourceSemantics.effectiveFields model)
+        (initialWorld := SourceSemantics.withTransactionContext initialWorld tx)
+        (rollback := initialState)
+        (sourceResult := SourceSemantics.execStmtListWithHelpers model
+          (SourceSemantics.effectiveFields model) helperFuel
+          { world := SourceSemantics.withTransactionContext initialWorld tx
+            bindings := bindings
+            selector := tx.functionSelector }
+          ctor.body)
+        (irResult := execIRStmts (sizeOf bodyStmts + 1)
+          (ParamLoading.applyBindingsToIRState initialState bindings) bodyStmts)
+        hrollbackStorage
+        hrollbackEvents
+        rfl
+        hmatch
+    simpa [SourceSemantics.interpretConstructorWithHelpers, hrawUnsupported,
+      hconstructorBindings, FunctionBody.stmtResultToSourceResult,
+      FunctionBody.sourceResultMatchesIRResult, FunctionBody.irResultOfExecResult,
+      execResultToIRResult, initialState, SourceSemantics.effectiveFields] using hpack
+
+
+/-- Function-level Tier 2 bridge for bodies admitted by the alternate
+singleton storage-write state interface. This keeps the theorem local to one
+function: global normalization and no-event/no-error assumptions remain
+explicit, while the body proof can now use the non-vacuous singleton
+mapping-write step interfaces instead of contradiction. -/
+theorem supported_function_correct_with_body_interface_except_mapping_writes
+    (model : CompilationModel)
+    (fn : FunctionSpec)
+    (helperFuel : Nat)
+    (hnormalized :
+      applySlotAliasRanges model.fields model.slotAliasRanges = model.fields)
+    (hnoEvents : model.events = [])
+    (hnoErrors : model.errors = [])
+    (hnoAdtTypes : model.adtTypes = [])
+    (hparams : SupportedParamProfile fn.params)
+    (hBody : SupportedBodyInterfaceExceptMappingWrites model fn)
+    (hnoConflict : firstFieldWriteSlotConflict model.fields = none)
+    (hsafety : SupportedStmtListMappingWriteSlotSafety model.fields)
+    (selector : Nat)
+    (returns : List ParamType)
+    (bodyStmts : List YulStmt)
+    (irFn : IRFunction)
+    (tx : IRTransaction)
+    (initialWorld : Verity.ContractState)
+    (bindings : List (String × Nat))
+    (hvalidate : validateFunctionSpec fn = Except.ok ())
+    (hreturns : functionReturns fn = Except.ok returns)
+    (hbodyCompile :
+      compileStmtList model.fields model.events model.errors .calldata [] false
+        (fn.params.map (·.name)) [] fn.body = Except.ok bodyStmts)
+    (hcompile :
+      compileFunctionSpec model.fields model.events model.errors [] selector fn = Except.ok irFn)
+    (hbind : SourceSemantics.bindSupportedParams fn.params tx.args = some bindings)
+    (htxNormalized : TxContextNormalized tx)
+    (hcalldataSizeFits : TxCalldataSizeFitsEvm tx) :
+    FunctionBody.sourceResultMatchesIRResult
+      (SourceSemantics.interpretFunctionWithHelpers model helperFuel fn tx initialWorld)
+      (execIRFunction irFn tx.args (FunctionBody.initialIRStateForTx model tx initialWorld)) := by
+  let initialState := FunctionBody.initialIRStateForTx model tx initialWorld
+  have hinitBindings :
+      FunctionBody.bindingsExactlyMatchIRVars [] initialState := by
+    simpa [initialState] using
+      FunctionBody.bindingsExactlyMatchIRVars_nil_initialIRStateForTx model tx initialWorld
+  have hparamNamesNodup :
+      (fn.params.map (·.name)).Nodup :=
+    hparams.namesNodup
+  have hbodyStateRuntime :
+      FunctionBody.runtimeStateMatchesIR
+        (SourceSemantics.effectiveFields model)
+        { world := SourceSemantics.withTransactionContext initialWorld tx
+          bindings := []
+          selector := tx.functionSelector }
+        (ParamLoading.applyBindingsToIRState
+          (prebindRawArgs initialState fn.params) bindings) := by
+    have hpreboundRuntime :
+        FunctionBody.runtimeStateMatchesIR
+          (SourceSemantics.effectiveFields model)
+          { world := SourceSemantics.withTransactionContext initialWorld tx
+            bindings := []
+            selector := tx.functionSelector }
+          (prebindRawArgs initialState fn.params) := by
+      simpa [initialState] using
+        runtimeStateMatchesIR_prebindRawArgs
+          (state := initialState)
+          (runtime := { world := SourceSemantics.withTransactionContext initialWorld tx, bindings := [], selector := tx.functionSelector })
+          (fields := SourceSemantics.effectiveFields model)
+          (params := fn.params)
+          (initialIRStateForTx_matches_runtime model tx initialWorld htxNormalized hcalldataSizeFits)
+    exact runtimeStateMatchesIR_applyBindingsToIRState
+      (state := prebindRawArgs initialState fn.params)
+      (runtime := { world := SourceSemantics.withTransactionContext initialWorld tx, bindings := [], selector := tx.functionSelector })
+      (fields := SourceSemantics.effectiveFields model)
+      (bindings := bindings)
+      hpreboundRuntime
+  have hbodyStateBindings :
+      FunctionBody.bindingsExactlyMatchIRVars bindings
+        (ParamLoading.applyBindingsToIRState
+          (prebindRawArgs initialState fn.params) bindings) := by
+    exact supported_function_param_state_exact
+      initialState fn.params bindings hinitBindings hparamNamesNodup hbind
+  have hcompiled := compileFunctionSpec_ok_of_components model.fields model.events model.errors
+      selector fn returns bodyStmts hvalidate hreturns hbodyCompile
+  have hirFn : irFn = compiledFunctionIR selector fn returns bodyStmts := by
+    rw [hcompile] at hcompiled
+    injection hcompiled
+  let extraFuel := sizeOf irFn.body - irFn.body.length
+  have hbodyExtraFuelLower :
+      sizeOf bodyStmts - bodyStmts.length ≤ extraFuel := by
+    subst hirFn
+    dsimp [extraFuel]
+    simpa [compiledFunctionIR] using
+      yulStmtList_extraFuel_append_ge (genParamLoads fn.params) bodyStmts
+  have hcompiledBodyFuel :
+      (genParamLoads fn.params ++ bodyStmts).length + extraFuel =
+        sizeOf (compiledFunctionIR selector fn returns bodyStmts).body := by
+    subst hirFn
+    dsimp [extraFuel]
+    have hlenle :
+        (compiledFunctionIR selector fn returns bodyStmts).body.length ≤
+          sizeOf (compiledFunctionIR selector fn returns bodyStmts).body := by
+      exact Nat.le_of_add_le_add_right
+        (compiledFunctionIR_body_length_le_sizeOf selector fn returns bodyStmts)
+    simpa [compiledFunctionIR] using Nat.add_sub_of_le hlenle
+  have hbodyWithHelpers :
+      SupportedFunctionBodyWithHelpersIRPreservationGoal
+        model fn bodyStmts helperFuel tx initialWorld
+        (ParamLoading.applyBindingsToIRState
+          (prebindRawArgs initialState fn.params) bindings)
+        bindings extraFuel := by
+    by_cases hterminal : FunctionBody.StmtListTerminalCore (fn.params.map (·.name)) fn.body
+    · rcases supported_function_body_correct_from_exact_state_terminal_core_extraFuel
+          (model := model)
+          (fn := fn)
+          (bodyStmts := bodyStmts)
+          (tx := tx)
+          (initialWorld := initialWorld)
+          (state := ParamLoading.applyBindingsToIRState
+            (prebindRawArgs initialState fn.params) bindings)
+          (bindings := bindings)
+          (extraFuel := extraFuel)
+          (hextraFuel := hbodyExtraFuelLower)
+          (hnormalized := by
+            simpa [SourceSemantics.effectiveFields] using hnormalized)
+          (hnoEvents := hnoEvents)
+          (hnoErrors := hnoErrors)
+          hbind
+          hterminal
+          hbodyCompile
+          hbodyStateRuntime
+          hbodyStateBindings with ⟨sourceResult, irExec, hsource, hbodyExec, hmatch⟩
+      refine ⟨sourceResult, irExec, ?_, hbodyExec, hmatch⟩
+      have hhelperGoal :
+          SourceSemantics.ExecStmtListWithHelpersConservativeExtensionGoal
+            model
+            (SourceSemantics.effectiveFields model)
+            helperFuel
+            { world := SourceSemantics.withTransactionContext initialWorld tx
+              bindings := bindings
+              selector := tx.functionSelector }
+            fn.body :=
+        SourceSemantics.execStmtListWithHelpersConservativeExtensionGoal_of_helperSurfaceClosed
+          (spec := model)
+          (fields := SourceSemantics.effectiveFields model)
+          (fuel := helperFuel)
+          (state := { world := SourceSemantics.withTransactionContext initialWorld tx
+                      bindings := bindings
+                      selector := tx.functionSelector })
+          (stmts := fn.body)
+          hBody.helperSurfaceClosed
+      have hsourceWithEvents :
+          SourceSemantics.execStmtListWithEvents (SourceSemantics.effectiveFields model) model.events
+            { world := SourceSemantics.withTransactionContext initialWorld tx
+              bindings := bindings
+              selector := tx.functionSelector }
+            fn.body = sourceResult := by
+        simpa [hnoEvents] using hsource
+      simpa [SourceSemantics.ExecStmtListWithHelpersConservativeExtensionGoal] using
+        hhelperGoal.trans hsourceWithEvents
+    · have hscope :
+          FunctionBody.scopeNamesPresent (fn.params.map (·.name)) bindings := by
+        intro name hmem
+        have hmemBindings : name ∈ bindings.map Prod.fst := by
+          rw [ParamLoading.bindSupportedParams_names hbind]
+          simpa using hmem
+        exact lookupBinding?_some_of_mem bindings name hmemBindings
+      have hbounded : FunctionBody.bindingsBounded bindings :=
+        FunctionBody.bindingsBounded_of_bindSupportedParams hbind
+      have hhelperFree :
+          StmtListHelperFreeStepInterface
+            (SourceSemantics.effectiveFields model)
+            (fn.params.map (·.name))
+            fn.body := by
+        simpa [SourceSemantics.effectiveFields, hnormalized] using
+          hBody.helperFreeStepInterface hnoConflict hsafety
+      exact supported_function_body_correct_from_exact_state_generic_with_helpers
+        model fn bodyStmts helperFuel tx initialWorld
+        (ParamLoading.applyBindingsToIRState
+          (prebindRawArgs initialState fn.params) bindings)
+        bindings extraFuel hbodyExtraFuelLower
+        (by simpa [SourceSemantics.effectiveFields] using hnormalized)
+        hnoEvents
+        hnoErrors
+        hnoAdtTypes
+        hBody.helperSurfaceClosed
+        hhelperFree
+        (by rw [hnoAdtTypes]; exact hbodyCompile)
+        hscope
+        hbounded
+        hbodyStateRuntime
+        hbodyStateBindings
+  rcases hbodyWithHelpers with ⟨sourceResult, irExec, hsource, hbodyExec, hmatch⟩
+  have hhelperGoal :
+      SourceSemantics.ExecStmtListWithHelpersConservativeExtensionGoal
+        model
+        (SourceSemantics.effectiveFields model)
+        helperFuel
+        { world := SourceSemantics.withTransactionContext initialWorld tx
+          bindings := bindings
+          selector := tx.functionSelector }
+        fn.body :=
+    SourceSemantics.execStmtListWithHelpersConservativeExtensionGoal_of_helperSurfaceClosed
+      (spec := model)
+      (fields := SourceSemantics.effectiveFields model)
+      (fuel := helperFuel)
+      (state := { world := SourceSemantics.withTransactionContext initialWorld tx
+                  bindings := bindings
+                  selector := tx.functionSelector })
+      (stmts := fn.body)
+      hBody.helperSurfaceClosed
+  have hsourceLegacy :
+      SourceSemantics.execStmtList (SourceSemantics.effectiveFields model)
+        { world := SourceSemantics.withTransactionContext initialWorld tx
+          bindings := bindings
+          selector := tx.functionSelector }
+        fn.body = sourceResult := by
+    have hsourceWithEvents :=
+      hhelperGoal.symm.trans hsource
+    simpa [hnoEvents] using hsourceWithEvents
+  have hlegacy :
+      FunctionBody.sourceResultMatchesIRResult
+        (SourceSemantics.interpretFunction model fn tx initialWorld)
+        (execIRFunction irFn tx.args (FunctionBody.initialIRStateForTx model tx initialWorld)) := by
+    have hfuel :=
+      compileFunctionSpec_correct_of_body_normalized_extraFuel
+        model
+        hnormalized
+        selector fn irFn returns bodyStmts tx initialWorld sourceResult irExec
+        bindings extraFuel hvalidate hreturns
+        (by simpa [hnormalized] using hbodyCompile)
+        (by simpa [hnormalized] using hcompile)
+        hparams.supported
+        hcalldataSizeFits
+        hbind
+        hnoEvents
+        hsourceLegacy
+        hbodyExec
+        hmatch
+    subst hirFn
+    have hbodyFuel :
+        (genParamLoads fn.params ++ bodyStmts).length + extraFuel =
+          sizeOf (compiledFunctionIR selector fn returns bodyStmts).body := by
+      have hlenle :
+          (compiledFunctionIR selector fn returns bodyStmts).body.length ≤
+            sizeOf (compiledFunctionIR selector fn returns bodyStmts).body := by
+        exact Nat.le_of_add_le_add_right
+          (compiledFunctionIR_body_length_le_sizeOf selector fn returns bodyStmts)
+      dsimp [extraFuel]
+      simpa [compiledFunctionIR] using Nat.add_sub_of_le hlenle
+    have hfuelEq' :
+        bodyStmts.length + (1 + ((genParamLoads fn.params).length + extraFuel)) =
+          1 + sizeOf (genParamLoads fn.params ++ bodyStmts) := by
+      have hbodyFuel' :
+          (genParamLoads fn.params ++ bodyStmts).length + extraFuel =
+            sizeOf (genParamLoads fn.params ++ bodyStmts) := by
+        simpa [compiledFunctionIR] using hbodyFuel
+      calc
+        bodyStmts.length + (1 + ((genParamLoads fn.params).length + extraFuel))
+            = ((genParamLoads fn.params ++ bodyStmts).length + extraFuel) + 1 := by
+                simp [List.length_append, Nat.add_assoc, Nat.add_left_comm, Nat.add_comm]
+        _ = sizeOf (genParamLoads fn.params ++ bodyStmts) + 1 := by rw [hbodyFuel']
+        _ = 1 + sizeOf (genParamLoads fn.params ++ bodyStmts) := by omega
+    have hadequacy :
+        Compiler.Proofs.YulGeneration.execIRFunctionFuel
+            (sizeOf (compiledFunctionIR selector fn returns bodyStmts).body + 1)
+            (compiledFunctionIR selector fn returns bodyStmts) tx.args initialState =
+          execIRFunction (compiledFunctionIR selector fn returns bodyStmts) tx.args initialState := by
+      simpa [Compiler.Proofs.YulGeneration.execIRFunctionFuel_adequate_goal] using
+        (Compiler.Proofs.YulGeneration.execIRFunctionFuel_adequate
+          (compiledFunctionIR selector fn returns bodyStmts) tx.args initialState)
+    have hfuel' :
+        FunctionBody.sourceResultMatchesIRResult
+          (SourceSemantics.interpretFunction model fn tx initialWorld)
+          (Compiler.Proofs.YulGeneration.execIRFunctionFuel
+            (sizeOf (compiledFunctionIR selector fn returns bodyStmts).body + 1)
+            (compiledFunctionIR selector fn returns bodyStmts) tx.args initialState) := by
+      simpa [compiledFunctionIR, List.length_append, Nat.add_assoc, Nat.add_left_comm, Nat.add_comm,
+        hfuelEq'] using hfuel
+    simpa [hadequacy] using hfuel'
+  simpa [SourceSemantics.interpretFunctionWithHelpers_eq_interpretFunction_of_helperSurfaceClosed
+    model helperFuel fn tx initialWorld hBody.helperSurfaceClosed] using hlegacy
+
+/-- Body-local variant of
+`supported_function_correct_with_body_interface_except_mapping_writes`.
+This keeps the alternate Tier 2 theorem usable for concrete contracts whose
+mapping-write safety argument is only available for the statements that
+actually occur in the current body. -/
+theorem supported_function_correct_with_body_interface_except_mapping_writes_stmtSafety
+    (model : CompilationModel)
+    (fn : FunctionSpec)
+    (helperFuel : Nat)
+    (hnormalized :
+      applySlotAliasRanges model.fields model.slotAliasRanges = model.fields)
+    (hnoEvents : model.events = [])
+    (hnoErrors : model.errors = [])
+    (hnoAdtTypes : model.adtTypes = [])
+    (hparams : SupportedParamProfile fn.params)
+    (hBody : SupportedBodyInterfaceExceptMappingWrites model fn)
+    (hnoConflict : firstFieldWriteSlotConflict model.fields = none)
+    (hsafety : ∀ stmt ∈ fn.body, StmtMappingWriteSlotSafe model.fields stmt)
+    (selector : Nat)
+    (returns : List ParamType)
+    (bodyStmts : List YulStmt)
+    (irFn : IRFunction)
+    (tx : IRTransaction)
+    (initialWorld : Verity.ContractState)
+    (bindings : List (String × Nat))
+    (hvalidate : validateFunctionSpec fn = Except.ok ())
+    (hreturns : functionReturns fn = Except.ok returns)
+    (hbodyCompile :
+      compileStmtList model.fields model.events model.errors .calldata [] false
+        (fn.params.map (·.name)) [] fn.body = Except.ok bodyStmts)
+    (hcompile :
+      compileFunctionSpec model.fields model.events model.errors [] selector fn = Except.ok irFn)
+    (hbind : SourceSemantics.bindSupportedParams fn.params tx.args = some bindings)
+    (htxNormalized : TxContextNormalized tx)
+    (hcalldataSizeFits : TxCalldataSizeFitsEvm tx) :
+    FunctionBody.sourceResultMatchesIRResult
+      (SourceSemantics.interpretFunctionWithHelpers model helperFuel fn tx initialWorld)
+      (execIRFunction irFn tx.args (FunctionBody.initialIRStateForTx model tx initialWorld)) := by
+  let initialState := FunctionBody.initialIRStateForTx model tx initialWorld
+  have hinitBindings :
+      FunctionBody.bindingsExactlyMatchIRVars [] initialState := by
+    simpa [initialState] using
+      FunctionBody.bindingsExactlyMatchIRVars_nil_initialIRStateForTx model tx initialWorld
+  have hparamNamesNodup :
+      (fn.params.map (·.name)).Nodup :=
+    hparams.namesNodup
+  have hbodyStateRuntime :
+      FunctionBody.runtimeStateMatchesIR
+        (SourceSemantics.effectiveFields model)
+        { world := SourceSemantics.withTransactionContext initialWorld tx
+          bindings := []
+          selector := tx.functionSelector }
+        (ParamLoading.applyBindingsToIRState
+          (prebindRawArgs initialState fn.params) bindings) := by
+    have hpreboundRuntime :
+        FunctionBody.runtimeStateMatchesIR
+          (SourceSemantics.effectiveFields model)
+          { world := SourceSemantics.withTransactionContext initialWorld tx
+            bindings := []
+            selector := tx.functionSelector }
+          (prebindRawArgs initialState fn.params) := by
+      simpa [initialState] using
+        runtimeStateMatchesIR_prebindRawArgs
+          (state := initialState)
+          (runtime := { world := SourceSemantics.withTransactionContext initialWorld tx, bindings := [], selector := tx.functionSelector })
+          (fields := SourceSemantics.effectiveFields model)
+          (params := fn.params)
+          (initialIRStateForTx_matches_runtime model tx initialWorld htxNormalized hcalldataSizeFits)
+    exact runtimeStateMatchesIR_applyBindingsToIRState
+      (state := prebindRawArgs initialState fn.params)
+      (runtime := { world := SourceSemantics.withTransactionContext initialWorld tx, bindings := [], selector := tx.functionSelector })
+      (fields := SourceSemantics.effectiveFields model)
+      (bindings := bindings)
+      hpreboundRuntime
+  have hbodyStateBindings :
+      FunctionBody.bindingsExactlyMatchIRVars bindings
+        (ParamLoading.applyBindingsToIRState
+          (prebindRawArgs initialState fn.params) bindings) := by
+    exact supported_function_param_state_exact
+      initialState fn.params bindings hinitBindings hparamNamesNodup hbind
+  have hcompiled := compileFunctionSpec_ok_of_components model.fields model.events model.errors
+      selector fn returns bodyStmts hvalidate hreturns hbodyCompile
+  have hirFn : irFn = compiledFunctionIR selector fn returns bodyStmts := by
+    rw [hcompile] at hcompiled
+    injection hcompiled
+  let extraFuel := sizeOf irFn.body - irFn.body.length
+  have hbodyExtraFuelLower :
+      sizeOf bodyStmts - bodyStmts.length ≤ extraFuel := by
+    subst hirFn
+    dsimp [extraFuel]
+    simpa [compiledFunctionIR] using
+      yulStmtList_extraFuel_append_ge (genParamLoads fn.params) bodyStmts
+  have hbodyWithHelpers :
+      SupportedFunctionBodyWithHelpersIRPreservationGoal
+        model fn bodyStmts helperFuel tx initialWorld
+        (ParamLoading.applyBindingsToIRState
+          (prebindRawArgs initialState fn.params) bindings)
+        bindings extraFuel := by
+    by_cases hterminal : FunctionBody.StmtListTerminalCore (fn.params.map (·.name)) fn.body
+    · rcases supported_function_body_correct_from_exact_state_terminal_core_extraFuel
+          (model := model)
+          (fn := fn)
+          (bodyStmts := bodyStmts)
+          (tx := tx)
+          (initialWorld := initialWorld)
+          (state := ParamLoading.applyBindingsToIRState
+            (prebindRawArgs initialState fn.params) bindings)
+          (bindings := bindings)
+          (extraFuel := extraFuel)
+          (hextraFuel := hbodyExtraFuelLower)
+          (hnormalized := by
+            simpa [SourceSemantics.effectiveFields] using hnormalized)
+          (hnoEvents := hnoEvents)
+          (hnoErrors := hnoErrors)
+          hbind
+          hterminal
+          hbodyCompile
+          hbodyStateRuntime
+          hbodyStateBindings with ⟨sourceResult, irExec, hsource, hbodyExec, hmatch⟩
+      refine ⟨sourceResult, irExec, ?_, hbodyExec, hmatch⟩
+      have hhelperGoal :
+          SourceSemantics.ExecStmtListWithHelpersConservativeExtensionGoal
+            model
+            (SourceSemantics.effectiveFields model)
+            helperFuel
+            { world := SourceSemantics.withTransactionContext initialWorld tx
+              bindings := bindings
+              selector := tx.functionSelector }
+            fn.body :=
+        SourceSemantics.execStmtListWithHelpersConservativeExtensionGoal_of_helperSurfaceClosed
+          (spec := model)
+          (fields := SourceSemantics.effectiveFields model)
+          (fuel := helperFuel)
+          (state := { world := SourceSemantics.withTransactionContext initialWorld tx
+                      bindings := bindings
+                      selector := tx.functionSelector })
+          (stmts := fn.body)
+          hBody.helperSurfaceClosed
+      have hsourceWithEvents :
+          SourceSemantics.execStmtListWithEvents (SourceSemantics.effectiveFields model) model.events
+            { world := SourceSemantics.withTransactionContext initialWorld tx
+              bindings := bindings
+              selector := tx.functionSelector }
+            fn.body = sourceResult := by
+        simpa [hnoEvents] using hsource
+      simpa [SourceSemantics.ExecStmtListWithHelpersConservativeExtensionGoal] using
+        hhelperGoal.trans hsourceWithEvents
+    · have hscope :
+          FunctionBody.scopeNamesPresent (fn.params.map (·.name)) bindings := by
+        intro name hmem
+        have hmemBindings : name ∈ bindings.map Prod.fst := by
+          rw [ParamLoading.bindSupportedParams_names hbind]
+          simpa using hmem
+        exact lookupBinding?_some_of_mem bindings name hmemBindings
+      have hbounded : FunctionBody.bindingsBounded bindings :=
+        FunctionBody.bindingsBounded_of_bindSupportedParams hbind
+      have hhelperFree :
+          StmtListHelperFreeStepInterface
+            (SourceSemantics.effectiveFields model)
+            (fn.params.map (·.name))
+            fn.body := by
+        simpa [SourceSemantics.effectiveFields, hnormalized] using
+          hBody.helperFreeStepInterface_stmtSafety hnoConflict hsafety
+      exact supported_function_body_correct_from_exact_state_generic_with_helpers
+        model fn bodyStmts helperFuel tx initialWorld
+        (ParamLoading.applyBindingsToIRState
+          (prebindRawArgs initialState fn.params) bindings)
+        bindings extraFuel hbodyExtraFuelLower
+        (by simpa [SourceSemantics.effectiveFields] using hnormalized)
+        hnoEvents
+        hnoErrors
+        hnoAdtTypes
+        hBody.helperSurfaceClosed
+        hhelperFree
+        (by rw [hnoAdtTypes]; exact hbodyCompile)
+        hscope
+        hbounded
+        hbodyStateRuntime
+        hbodyStateBindings
+  rcases hbodyWithHelpers with ⟨sourceResult, irExec, hsource, hbodyExec, hmatch⟩
+  have hhelperGoal :
+      SourceSemantics.ExecStmtListWithHelpersConservativeExtensionGoal
+        model
+        (SourceSemantics.effectiveFields model)
+        helperFuel
+        { world := SourceSemantics.withTransactionContext initialWorld tx
+          bindings := bindings
+          selector := tx.functionSelector }
+        fn.body :=
+    SourceSemantics.execStmtListWithHelpersConservativeExtensionGoal_of_helperSurfaceClosed
+      (spec := model)
+      (fields := SourceSemantics.effectiveFields model)
+      (fuel := helperFuel)
+      (state := { world := SourceSemantics.withTransactionContext initialWorld tx
+                  bindings := bindings
+                  selector := tx.functionSelector })
+      (stmts := fn.body)
+      hBody.helperSurfaceClosed
+  have hsourceLegacy :
+      SourceSemantics.execStmtList (SourceSemantics.effectiveFields model)
+        { world := SourceSemantics.withTransactionContext initialWorld tx
+          bindings := bindings
+          selector := tx.functionSelector }
+        fn.body = sourceResult := by
+    have hsourceWithEvents :=
+      hhelperGoal.symm.trans hsource
+    simpa [hnoEvents] using hsourceWithEvents
+  have hlegacy :
+      FunctionBody.sourceResultMatchesIRResult
+        (SourceSemantics.interpretFunction model fn tx initialWorld)
+        (execIRFunction irFn tx.args (FunctionBody.initialIRStateForTx model tx initialWorld)) := by
+    have hfuel :=
+      compileFunctionSpec_correct_of_body_normalized_extraFuel
+        model
+        hnormalized
+        selector fn irFn returns bodyStmts tx initialWorld sourceResult irExec
+        bindings extraFuel hvalidate hreturns
+        (by simpa [hnormalized] using hbodyCompile)
+        (by simpa [hnormalized] using hcompile)
+        hparams.supported
+        hcalldataSizeFits
+        hbind
+        hnoEvents
+        hsourceLegacy
+        hbodyExec
+        hmatch
+    subst hirFn
+    have hbodyFuel :
+        (genParamLoads fn.params ++ bodyStmts).length + extraFuel =
+          sizeOf (compiledFunctionIR selector fn returns bodyStmts).body := by
+      have hlenle :
+          (compiledFunctionIR selector fn returns bodyStmts).body.length ≤
+            sizeOf (compiledFunctionIR selector fn returns bodyStmts).body := by
+        exact Nat.le_of_add_le_add_right
+          (compiledFunctionIR_body_length_le_sizeOf selector fn returns bodyStmts)
+      dsimp [extraFuel]
+      simpa [compiledFunctionIR] using Nat.add_sub_of_le hlenle
+    have hfuelEq' :
+        bodyStmts.length + (1 + ((genParamLoads fn.params).length + extraFuel)) =
+          1 + sizeOf (genParamLoads fn.params ++ bodyStmts) := by
+      have hbodyFuel' :
+          (genParamLoads fn.params ++ bodyStmts).length + extraFuel =
+            sizeOf (genParamLoads fn.params ++ bodyStmts) := by
+        simpa [compiledFunctionIR] using hbodyFuel
+      calc
+        bodyStmts.length + (1 + ((genParamLoads fn.params).length + extraFuel))
+            = ((genParamLoads fn.params ++ bodyStmts).length + extraFuel) + 1 := by
+                simp [List.length_append, Nat.add_assoc, Nat.add_left_comm, Nat.add_comm]
+        _ = sizeOf (genParamLoads fn.params ++ bodyStmts) + 1 := by rw [hbodyFuel']
+        _ = 1 + sizeOf (genParamLoads fn.params ++ bodyStmts) := by omega
+    have hadequacy :
+        Compiler.Proofs.YulGeneration.execIRFunctionFuel
+            (sizeOf (compiledFunctionIR selector fn returns bodyStmts).body + 1)
+            (compiledFunctionIR selector fn returns bodyStmts) tx.args initialState =
+          execIRFunction (compiledFunctionIR selector fn returns bodyStmts) tx.args initialState := by
+      simpa [Compiler.Proofs.YulGeneration.execIRFunctionFuel_adequate_goal] using
+        (Compiler.Proofs.YulGeneration.execIRFunctionFuel_adequate
+          (compiledFunctionIR selector fn returns bodyStmts) tx.args initialState)
+    have hfuel' :
+        FunctionBody.sourceResultMatchesIRResult
+          (SourceSemantics.interpretFunction model fn tx initialWorld)
+          (Compiler.Proofs.YulGeneration.execIRFunctionFuel
+            (sizeOf (compiledFunctionIR selector fn returns bodyStmts).body + 1)
+            (compiledFunctionIR selector fn returns bodyStmts) tx.args initialState) := by
+      simpa [compiledFunctionIR, List.length_append, Nat.add_assoc, Nat.add_left_comm, Nat.add_comm,
+        hfuelEq'] using hfuel
+    simpa [hadequacy] using hfuel'
+  simpa [SourceSemantics.interpretFunctionWithHelpers_eq_interpretFunction_of_helperSurfaceClosed
+    model helperFuel fn tx initialWorld hBody.helperSurfaceClosed] using hlegacy
+
+/-- Function-level Tier 2 bridge from the alternate contract support witness.
+This is the selector-dispatched analogue of `supported_function_correct`,
+reusing the weakened body interface instead of the default fail-closed state
+surface. -/
+theorem supported_function_correct_except_mapping_writes
+    (model : CompilationModel)
+    (selectors : List Nat)
+    (hSupported : SupportedSpecExceptMappingWrites model selectors)
+    (fn : FunctionSpec)
+    (selector : Nat)
+    (irFn : IRFunction)
+    (tx : IRTransaction)
+    (initialWorld : Verity.ContractState)
+    (bindings : List (String × Nat))
+    (hfn : fn ∈ selectorDispatchedFunctions model)
+    (hcompileFn :
+      compileFunctionSpec model.fields model.events model.errors [] selector fn = Except.ok irFn)
+    (hbind : SourceSemantics.bindSupportedParams fn.params tx.args = some bindings)
+    (hnoConflict : firstFieldWriteSlotConflict model.fields = none)
+    (hsafety : SupportedStmtListMappingWriteSlotSafety model.fields)
+    (htxNormalized : TxContextNormalized tx)
+    (hcalldataSizeFits : TxCalldataSizeFitsEvm tx) :
+    FunctionBody.sourceResultMatchesIRResult
+      (SourceSemantics.interpretFunction model fn tx initialWorld)
+      (execIRFunction irFn tx.args (FunctionBody.initialIRStateForTx model tx initialWorld)) := by
+  rcases compileFunctionSpec_ok_components
+      model.fields model.events model.errors selector fn irFn hcompileFn with
+    ⟨returns, bodyStmts, hvalidate, hreturns, hbodyCompile, hirFn⟩
+  subst hirFn
+  have hcorrect :=
+    supported_function_correct_with_body_interface_except_mapping_writes
+      (model := model)
+      (fn := fn)
+      (helperFuel := hSupported.helperFuel)
+      (hnormalized := hSupported.normalizedFields)
+      (hnoEvents := hSupported.noEvents)
+      (hnoErrors := hSupported.noErrors)
+      (hnoAdtTypes := hSupported.noAdtTypes)
+      (hparams := (hSupported.supportedFunctionOfSelectorDispatched hfn).params)
+      (hBody := (hSupported.supportedFunctionOfSelectorDispatched hfn).body)
+      (hnoConflict := hnoConflict)
+      (hsafety := hsafety)
+      (selector := selector)
+      (returns := returns)
+      (bodyStmts := bodyStmts)
+      (irFn := compiledFunctionIR selector fn returns bodyStmts)
+      (tx := tx)
+      (initialWorld := initialWorld)
+      (bindings := bindings)
+      (hvalidate := hvalidate)
+      (hreturns := hreturns)
+      (hbodyCompile := hbodyCompile)
+      (hcompile := by simpa using hcompileFn)
+      (hbind := hbind)
+      (htxNormalized := htxNormalized)
+      (hcalldataSizeFits := hcalldataSizeFits)
+  simpa [SourceSemantics.interpretFunctionWithHelpers_eq_interpretFunction_of_helperSurfaceClosed
+    model hSupported.helperFuel fn tx initialWorld
+    (hSupported.supportedFunctionOfSelectorDispatched hfn).body.helperSurfaceClosed] using hcorrect
+
+theorem supported_function_correct_except_mapping_writes_stmtSafety
+    (model : CompilationModel)
+    (selectors : List Nat)
+    (hSupported : SupportedSpecExceptMappingWrites model selectors)
+    (fn : FunctionSpec)
+    (selector : Nat)
+    (irFn : IRFunction)
+    (tx : IRTransaction)
+    (initialWorld : Verity.ContractState)
+    (bindings : List (String × Nat))
+    (hfn : fn ∈ selectorDispatchedFunctions model)
+    (hcompileFn :
+      compileFunctionSpec model.fields model.events model.errors [] selector fn = Except.ok irFn)
+    (hbind : SourceSemantics.bindSupportedParams fn.params tx.args = some bindings)
+    (hnoConflict : firstFieldWriteSlotConflict model.fields = none)
+    (hsafety : ∀ stmt ∈ fn.body, StmtMappingWriteSlotSafe model.fields stmt)
+    (htxNormalized : TxContextNormalized tx)
+    (hcalldataSizeFits : TxCalldataSizeFitsEvm tx) :
+    FunctionBody.sourceResultMatchesIRResult
+      (SourceSemantics.interpretFunction model fn tx initialWorld)
+      (execIRFunction irFn tx.args (FunctionBody.initialIRStateForTx model tx initialWorld)) := by
+  rcases compileFunctionSpec_ok_components
+      model.fields model.events model.errors selector fn irFn hcompileFn with
+    ⟨returns, bodyStmts, hvalidate, hreturns, hbodyCompile, hirFn⟩
+  subst hirFn
+  have hcorrect :=
+    supported_function_correct_with_body_interface_except_mapping_writes_stmtSafety
+      (model := model)
+      (fn := fn)
+      (helperFuel := hSupported.helperFuel)
+      (hnormalized := hSupported.normalizedFields)
+      (hnoEvents := hSupported.noEvents)
+      (hnoErrors := hSupported.noErrors)
+      (hnoAdtTypes := hSupported.noAdtTypes)
+      (hparams := (hSupported.supportedFunctionOfSelectorDispatched hfn).params)
+      (hBody := (hSupported.supportedFunctionOfSelectorDispatched hfn).body)
+      (hnoConflict := hnoConflict)
+      (hsafety := hsafety)
+      (selector := selector)
+      (returns := returns)
+      (bodyStmts := bodyStmts)
+      (irFn := compiledFunctionIR selector fn returns bodyStmts)
+      (tx := tx)
+      (initialWorld := initialWorld)
+      (bindings := bindings)
+      (hvalidate := hvalidate)
+      (hreturns := hreturns)
+      (hbodyCompile := hbodyCompile)
+      (hcompile := by simpa using hcompileFn)
+      (hbind := hbind)
+      (htxNormalized := htxNormalized)
+      (hcalldataSizeFits := hcalldataSizeFits)
+  simpa [SourceSemantics.interpretFunctionWithHelpers_eq_interpretFunction_of_helperSurfaceClosed
+    model hSupported.helperFuel fn tx initialWorld
+    (hSupported.supportedFunctionOfSelectorDispatched hfn).body.helperSurfaceClosed] using hcorrect
+
+/-- Goal-based helper-proof-carrying variant of `supported_function_correct`.
+This keeps the current helper-free source-side conservative-extension premise
+available as a wrapper, but the exact future helper seam is now the direct
+helper-aware body/IR goal exposed by
+`supported_function_correct_with_helper_proofs_body_goal`. -/
+theorem supported_function_correct_with_helper_proofs_goal
+    (model : CompilationModel)
+    (selectors : List Nat)
+    (hSupported : SupportedSpec model selectors)
+    (hHelperProofs : SourceSemantics.SupportedSpecHelperProofs model selectors hSupported)
+    (hvalidateInputs : validateCompileInputs model selectors = Except.ok ())
+    (fn : FunctionSpec)
+    (selector : Nat)
+    (returns : List ParamType)
+    (bodyStmts : List YulStmt)
+    (irFn : IRFunction)
+    (tx : IRTransaction)
+    (initialWorld : Verity.ContractState)
+    (bindings : List (String × Nat))
+    (hfn : fn ∈ selectorDispatchedFunctions model)
+    (hvalidate : validateFunctionSpec fn = Except.ok ())
+    (hreturns : functionReturns fn = Except.ok returns)
+    (hbodyCompile :
+      compileStmtList model.fields model.events model.errors .calldata [] false
+        (fn.params.map (·.name)) [] fn.body = Except.ok bodyStmts)
+    (hcompile :
+      compileFunctionSpec model.fields model.events model.errors [] selector fn = Except.ok irFn)
+    (hbind : SourceSemantics.bindSupportedParams fn.params tx.args = some bindings)
+    (htxNormalized : TxContextNormalized tx)
+    (hbodyHelperGoal :
+      SourceSemantics.ExecStmtListWithHelpersConservativeExtensionGoal
+        model
+        (SourceSemantics.effectiveFields model)
+        hSupported.helperFuel
+        { world := SourceSemantics.withTransactionContext initialWorld tx
+          bindings := bindings
+          selector := tx.functionSelector }
+        fn.body)
+    (hcalldataSizeFits : TxCalldataSizeFitsEvm tx) :
+    FunctionBody.sourceResultMatchesIRResult
+      (supportedSourceFunctionSemantics model selectors hSupported fn tx initialWorld)
+      (execIRFunction irFn tx.args (FunctionBody.initialIRStateForTx model tx initialWorld)) := by
+  classical
+  let _ := hvalidateInputs
+  have hsupportedFn := hSupported.supportedFunctionOfSelectorDispatched hfn
+  let initialState := FunctionBody.initialIRStateForTx model tx initialWorld
+  have hinitBindings :
+      FunctionBody.bindingsExactlyMatchIRVars [] initialState := by
+    simpa [initialState] using
+      FunctionBody.bindingsExactlyMatchIRVars_nil_initialIRStateForTx model tx initialWorld
+  have hparamNamesNodup :
+      (fn.params.map (·.name)).Nodup :=
+    hSupported.selectorFunctionParamNamesNodup hfn
+  have hbodyStateRuntime :
+      FunctionBody.runtimeStateMatchesIR
+        (SourceSemantics.effectiveFields model)
+        { world := SourceSemantics.withTransactionContext initialWorld tx
+          bindings := []
+          selector := tx.functionSelector }
+        (ParamLoading.applyBindingsToIRState
+          (prebindRawArgs initialState fn.params) bindings) := by
+    have hpreboundRuntime :
+        FunctionBody.runtimeStateMatchesIR
+          (SourceSemantics.effectiveFields model)
+          { world := SourceSemantics.withTransactionContext initialWorld tx
+            bindings := []
+            selector := tx.functionSelector }
+          (prebindRawArgs initialState fn.params) := by
+      simpa [initialState] using
+        runtimeStateMatchesIR_prebindRawArgs
+          (state := initialState)
+          (runtime := { world := SourceSemantics.withTransactionContext initialWorld tx, bindings := [], selector := tx.functionSelector })
+          (fields := SourceSemantics.effectiveFields model)
+          (params := fn.params)
+          (initialIRStateForTx_matches_runtime model tx initialWorld htxNormalized
+            hcalldataSizeFits)
+    exact runtimeStateMatchesIR_applyBindingsToIRState
+      (state := prebindRawArgs initialState fn.params)
+      (runtime := { world := SourceSemantics.withTransactionContext initialWorld tx, bindings := [], selector := tx.functionSelector })
+      (fields := SourceSemantics.effectiveFields model)
+      (bindings := bindings)
+      hpreboundRuntime
+  have hbodyStateBindings :
+      FunctionBody.bindingsExactlyMatchIRVars bindings
+        (ParamLoading.applyBindingsToIRState
+          (prebindRawArgs initialState fn.params) bindings) := by
+    exact supported_function_param_state_exact
+      initialState fn.params bindings hinitBindings hparamNamesNodup hbind
+  have hcompiled := compileFunctionSpec_ok_of_components model.fields model.events model.errors
+      selector fn returns bodyStmts hvalidate hreturns hbodyCompile
+  have hirFn : irFn = compiledFunctionIR selector fn returns bodyStmts := by
+    rw [hcompile] at hcompiled
+    injection hcompiled
+  let extraFuel := sizeOf irFn.body - irFn.body.length
+  have hbodyExtraFuelLower :
+      sizeOf bodyStmts - bodyStmts.length ≤ extraFuel := by
+    subst hirFn
+    dsimp [extraFuel]
+    simpa [compiledFunctionIR] using
+      yulStmtList_extraFuel_append_ge (genParamLoads fn.params) bodyStmts
+  have hbodyWithHelpers :
+      SupportedFunctionBodyWithHelpersIRPreservationGoal
+        model fn bodyStmts hSupported.helperFuel tx initialWorld
+        (ParamLoading.applyBindingsToIRState
+          (prebindRawArgs initialState fn.params) bindings)
+        bindings extraFuel := by
+    by_cases hterminal : FunctionBody.StmtListTerminalCore (fn.params.map (·.name)) fn.body
+    · rcases supported_function_body_correct_from_exact_state_terminal_core_extraFuel
+          (model := model)
+          (fn := fn)
+          (bodyStmts := bodyStmts)
+          (tx := tx)
+          (initialWorld := initialWorld)
+          (state := ParamLoading.applyBindingsToIRState
+            (prebindRawArgs initialState fn.params) bindings)
+          (bindings := bindings)
+          (extraFuel := extraFuel)
+          (hextraFuel := hbodyExtraFuelLower)
+          (hnormalized := by
+            simpa [SourceSemantics.effectiveFields] using hSupported.normalizedFields)
+          (hnoEvents := hSupported.noEvents)
+          (hnoErrors := hSupported.noErrors)
+          hbind
+          hterminal
+          hbodyCompile
+          hbodyStateRuntime
+          hbodyStateBindings with ⟨sourceResult, irExec, hsource, hbodyExec, hmatch⟩
+      refine ⟨sourceResult, irExec, ?_, hbodyExec, hmatch⟩
+      have hsourceWithEvents :
+          SourceSemantics.execStmtListWithEvents (SourceSemantics.effectiveFields model) model.events
+            { world := SourceSemantics.withTransactionContext initialWorld tx
+              bindings := bindings
+              selector := tx.functionSelector }
+            fn.body = sourceResult := by
+        simpa [hSupported.noEvents] using hsource
+      simpa [SourceSemantics.ExecStmtListWithHelpersConservativeExtensionGoal] using
+        hbodyHelperGoal.trans hsourceWithEvents
+    · have hscope :
+          FunctionBody.scopeNamesPresent (fn.params.map (·.name)) bindings := by
+        intro name hmem
+        have hmemBindings : name ∈ bindings.map Prod.fst := by
+          rw [ParamLoading.bindSupportedParams_names hbind]
+          simpa using hmem
+        exact lookupBinding?_some_of_mem bindings name hmemBindings
+      have hbounded : FunctionBody.bindingsBounded bindings :=
+        FunctionBody.bindingsBounded_of_bindSupportedParams hbind
+      have hnoConflict :
+          firstFieldWriteSlotConflict model.fields = none := by
+        simpa [hSupported.normalizedFields] using
+          firstFieldWriteSlotConflict_eq_none_of_validateCompileInputs
+            (spec := model)
+            (selectors := selectors)
+            hvalidateInputs
+      have hhelperFreeFields :
+          StmtListHelperFreeStepInterface
+            model.fields
+            (fn.params.map (·.name))
+            fn.body :=
+        hsupportedFn.body.helperFreeStepInterface hnoConflict
+      have hhelperFree :
+          StmtListHelperFreeStepInterface
+            (SourceSemantics.effectiveFields model)
+            (fn.params.map (·.name))
+            fn.body := by
+        simpa [SourceSemantics.effectiveFields, hSupported.normalizedFields] using hhelperFreeFields
+      exact supported_function_body_correct_from_exact_state_generic_with_helpers
+        model fn bodyStmts hSupported.helperFuel tx initialWorld
+        (ParamLoading.applyBindingsToIRState
+          (prebindRawArgs initialState fn.params) bindings)
+        bindings extraFuel hbodyExtraFuelLower
+        (by simpa [SourceSemantics.effectiveFields] using hSupported.normalizedFields)
+        hSupported.noEvents
+        hSupported.noErrors
+        hSupported.noAdtTypes
+        hsupportedFn.body.helperSurfaceClosed
+        hhelperFree
+        (hSupported.noAdtTypes ▸ hbodyCompile)
+        hscope
+        hbounded
+        hbodyStateRuntime
+        hbodyStateBindings
+  have hbodyFuel :
+      (genParamLoads fn.params ++ bodyStmts).length + extraFuel =
+        sizeOf (compiledFunctionIR selector fn returns bodyStmts).body := by
+    subst hirFn
+    dsimp [extraFuel]
+    have hlenle :
+        (compiledFunctionIR selector fn returns bodyStmts).body.length ≤
+          sizeOf (compiledFunctionIR selector fn returns bodyStmts).body := by
+      exact Nat.le_of_add_le_add_right
+        (compiledFunctionIR_body_length_le_sizeOf selector fn returns bodyStmts)
+    simpa [compiledFunctionIR] using Nat.add_sub_of_le hlenle
+  exact supported_function_correct_with_helper_proofs_body_goal
+    model selectors hSupported hHelperProofs hvalidateInputs fn selector returns
+    bodyStmts irFn tx initialWorld bindings hfn hvalidate hreturns hbodyCompile
+    hcompile hbind htxNormalized extraFuel hbodyFuel hbodyWithHelpers hcalldataSizeFits
+theorem supported_function_correct_with_helper_proofs
+    (model : CompilationModel)
+    (selectors : List Nat)
+    (hSupported : SupportedSpec model selectors)
+    (hHelperProofs : SourceSemantics.SupportedSpecHelperProofs model selectors hSupported)
+    (hvalidateInputs : validateCompileInputs model selectors = Except.ok ())
+    (fn : FunctionSpec)
+    (selector : Nat)
+    (returns : List ParamType)
+    (bodyStmts : List YulStmt)
+    (irFn : IRFunction)
+    (tx : IRTransaction)
+    (initialWorld : Verity.ContractState)
+    (bindings : List (String × Nat))
+    (hfn : fn ∈ selectorDispatchedFunctions model)
+    (hvalidate : validateFunctionSpec fn = Except.ok ())
+    (hreturns : functionReturns fn = Except.ok returns)
+    (hbodyCompile :
+      compileStmtList model.fields model.events model.errors .calldata [] false
+        (fn.params.map (·.name)) [] fn.body = Except.ok bodyStmts)
+    (hcompile :
+      compileFunctionSpec model.fields model.events model.errors [] selector fn = Except.ok irFn)
+    (hbind : SourceSemantics.bindSupportedParams fn.params tx.args = some bindings)
+    (htxNormalized : TxContextNormalized tx)
+    (hcalldataSizeFits : TxCalldataSizeFitsEvm tx) :
+    FunctionBody.sourceResultMatchesIRResult
+      (supportedSourceFunctionSemantics model selectors hSupported fn tx initialWorld)
+      (execIRFunction irFn tx.args (FunctionBody.initialIRStateForTx model tx initialWorld)) := by
+  classical
+  let _ := hvalidateInputs
+  have hsupportedFn := hSupported.supportedFunctionOfSelectorDispatched hfn
+  have hbodyHelperGoal :
+      SourceSemantics.ExecStmtListWithHelpersConservativeExtensionGoal
+        model
+        (SourceSemantics.effectiveFields model)
+        hSupported.helperFuel
+        { world := SourceSemantics.withTransactionContext initialWorld tx
+          bindings := bindings
+          selector := tx.functionSelector }
+        fn.body :=
+    SourceSemantics.execStmtListWithHelpersConservativeExtensionGoal_of_helperSurfaceClosed
+      (spec := model)
+      (fields := SourceSemantics.effectiveFields model)
+      (fuel := hSupported.helperFuel)
+      (state := { world := SourceSemantics.withTransactionContext initialWorld tx
+                  bindings := bindings
+                  selector := tx.functionSelector })
+      (stmts := fn.body)
+      hsupportedFn.body.helperSurfaceClosed
+  exact supported_function_correct_with_helper_proofs_goal
+    model selectors hSupported hHelperProofs hvalidateInputs fn selector returns
+    bodyStmts irFn tx initialWorld bindings hfn hvalidate hreturns hbodyCompile
+    hcompile hbind htxNormalized hbodyHelperGoal hcalldataSizeFits

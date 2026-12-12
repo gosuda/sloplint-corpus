@@ -1,0 +1,37 @@
+# nim-eth enode
+# Copyright (c) 2025-2026 Status Research & Development GmbH
+# Licensed under either of
+#  * Apache License, version 2.0, ([LICENSE-APACHE](LICENSE-APACHE))
+#  * MIT license ([LICENSE-MIT](LICENSE-MIT))
+# at your option.
+# This file may not be copied, modified, or distributed except according to
+# those terms
+
+{.push raises: [].}
+
+import
+  ./enode,
+  ../net/utils,
+  ../enr/enr
+
+export
+  enr.Record, enr.fromURI, enode
+
+func fromEnr*(T: type ENode, r: enr.Record): ENodeResult[ENode] =
+  let tr = TypedRecord.fromRecord(r)
+
+  if tr.ip.isNone():
+    return err(IncorrectIP)
+  if tr.udp.isNone():
+    return err(IncorrectDiscPort)
+  if tr.tcp.isNone():
+    return err(IncorrectPort)
+
+  ok(ENode(
+    pubkey: r.publicKey,
+    address: enode.Address(
+      ip: utils.ipv4(tr.ip.get()),
+      udpPort: Port(tr.udp.get()),
+      tcpPort: Port(tr.tcp.get())
+    )
+  ))
