@@ -1595,7 +1595,7 @@ class TestAddLocal(unittest.TestCase):
     def test_add_rejects_unidentified_root_license_file(self):
         upstream, rev = self._nest_upstream({
             "LICENSE": MIT_TEXT,
-            "LICENSE-vendor.txt": "Use of this code requires a signed agreement.\n",
+            "LICENSE-Third Party (vendor).txt": "Use of this code requires a signed agreement.\n",
             "src/lib.rs": "pub fn f() {}\n",
         })
         self.addCleanup(shutil.rmtree, upstream, True)
@@ -1605,7 +1605,7 @@ class TestAddLocal(unittest.TestCase):
                         "--lang", "rust", "--spdx", "MIT", "--name", "second-terms",
                         "--paths", "src/**", "--reason", "second license file")
         self.assertNotEqual(proc.returncode, 0)
-        self.assertIn("license file LICENSE-vendor.txt unidentified", proc.stdout)
+        self.assertIn("license file LICENSE-Third Party (vendor).txt unidentified", proc.stdout)
 
     @unittest.skipUnless(HAS_GIT, "needs git")
     def test_add_rejects_nested_notice(self):

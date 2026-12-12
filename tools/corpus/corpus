@@ -70,7 +70,7 @@ EXTENSIONS = {
 }
 STARLARK_SPECIAL = frozenset({"BUILD", "WORKSPACE"})
 
-LICENSE_FILE_RE = re.compile(r"(?:licen[cs]e|copying|unlicense)(?:[-._][A-Za-z0-9._+-]*)?",
+LICENSE_FILE_RE = re.compile(r"(?:licen[cs]e|copying|unlicense)(?:[^A-Za-z0-9].*)?",
                              re.IGNORECASE)
 NOTICE_NAMES = ("NOTICE", "NOTICE.txt", "NOTICE.md")
 LICENSE_LIKE_RE = re.compile(r"(?:licen[cs]e|copying|copyright|notice|unlicense)"
