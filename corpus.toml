@@ -5536,3 +5536,241 @@ added_by = "PopGo6Public"
 added_on = "2026-12-12"
 reason = "kit: MIT (LICENSE), latest release v0.13.0"
 notice_present_upstream = false
+
+[[project]]
+name = "buger-jsonparser"
+language = "go"
+url = "https://github.com/buger/jsonparser"
+rev = "5663ba4b4f9836695ac8a47d213dd3052583abf9"
+spdx = "MIT"
+storage = "copied"
+paths = ["aliases.go", "aliases_test.go", "append.go", "append_test.go", "array_each_err_test.go", "bytes.go", "bytes_safe.go", "bytes_test.go", "bytes_unsafe.go", "bytes_unsafe_test.go", "config.go", "config_test.go", "coverage_closure_test.go", "dead_code_audit_oob_test.go", "dead_code_audit_test.go", "deep_spec_test.go", "empty_key_path_test.go", "encoding_json_fuzz_test.go", "escape.go", "escape_test.go", "fuzz.go", "fuzz_native_test.go", "issues_56_107_229_test.go", "json_fuzz_test.go", "len_uint_test.go", "mcdc_code_supplement_test.go", "mcdc_spec_witnesses_test.go", "mcdc_supplement_test.go", "obligation_evidence_test.go", "obligation_property_test.go", "optimization_bench_test.go", "optimization_equiv_test.go", "parser.go", "parser_error_test.go", "parser_test.go", "path_compiler.go", "path_compiler_test.go", "path_fuzz_test.go", "property_test.go", "reader_parser.go", "reader_parser_test.go", "reference_oracle_test.go", "set_spec_test.go", "sys_req_110_111_witness_test.go", "v131_regression_test.go", "v150_mcdc_witness_test.go", "wildcard.go", "wildcard_test.go"]
+tree_hash = "sha256:b10336a1e6ff38a3c0c89c6697c4f12aee6e4824130d7a935bb91978b8a05581"
+added_by = "metaphoric-dev"
+added_on = "2026-12-13"
+reason = "Go root package github.com/buger/jsonparser@v1.6.1 from the module cache: 48 root .go files, 36 test files"
+notice_present_upstream = false
+
+[[project]]
+name = "cockroachdb-logtags"
+language = "go"
+url = "https://github.com/cockroachdb/logtags"
+rev = "21c54148d20b46d658d4cf001e85302739a698d1"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["buffer.go", "buffer_test.go", "context.go", "context_test.go", "tag.go"]
+tree_hash = "sha256:5deea5b96b88aac8e1126d5314445b19c50c72ee66c1587eea8ac0f534d6075a"
+added_by = "metaphoric-dev"
+added_on = "2026-12-13"
+reason = "Go root package github.com/cockroachdb/logtags@v0.0.0-20230118201751-21c54148d20b from the module cache: 5 root .go files, 2 test files"
+notice_present_upstream = false
+
+[[project]]
+name = "cockroachdb-tokenbucket"
+language = "go"
+url = "https://github.com/cockroachdb/tokenbucket"
+rev = "cc333fc44b06d2f30c5a42d29645699e6ae89859"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["token_bucket.go", "token_bucket_test.go"]
+tree_hash = "sha256:0995291c5067f6aaecb3cc1dd61d277d86d5eac4c0971a878a8c357b862a426f"
+added_by = "metaphoric-dev"
+added_on = "2026-12-13"
+reason = "Go root package github.com/cockroachdb/tokenbucket@v0.0.0-20230807174530-cc333fc44b06 from the module cache: 2 root .go files, 1 test files"
+notice_present_upstream = false
+
+[[project]]
+name = "containerd-errdefs"
+language = "go"
+url = "https://github.com/containerd/errdefs"
+rev = "4817405e4a3caeb7aee9dac68ed55339c59cb635"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["errors.go", "errors_test.go", "resolve.go", "resolve_test.go"]
+tree_hash = "sha256:a3792fd851968578515abf8272969acddd3da897a1793133118319c392def613"
+added_by = "metaphoric-dev"
+added_on = "2026-12-13"
+reason = "Go root package github.com/containerd/errdefs@v1.0.0 from the module cache: 4 root .go files, 2 test files"
+notice_present_upstream = false
+
+[[project]]
+name = "coreequip-mermaidascii"
+language = "go"
+url = "https://github.com/coreequip/mermaidascii"
+rev = "660ccb3634314762fed34cc1f17c3926ec0489a7"
+spdx = "MIT"
+storage = "copied"
+paths = ["bundle.go", "canvas.go", "charset.go", "fit.go", "fit_test.go", "golden_test.go", "label_test.go", "layout.go", "mermaidascii.go", "parse.go", "parse_test.go", "render.go", "route.go", "sequence.go", "sequence_render.go", "sequence_test.go", "shape.go", "shape_test.go", "types.go"]
+tree_hash = "sha256:d2c74ee0952f17dcd166369bc38a93179ab06bd4f24ca4dd9895ac983fd5e1ea"
+added_by = "metaphoric-dev"
+added_on = "2026-12-13"
+reason = "Go root package github.com/coreequip/mermaidascii@v0.3.1 from the module cache: 19 root .go files, 6 test files"
+notice_present_upstream = true
+
+[[project]]
+name = "d2lang-dagro"
+language = "go"
+url = "https://github.com/d2lang/dagro"
+rev = "da9ba3e7cd6a0275caf861e6d230eb80ef98a68b"
+spdx = "MIT"
+storage = "copied"
+paths = ["doc.go", "golden_test.go", "nan_platform_test.go", "oracle_test.go", "race_off_test.go", "race_on_test.go", "single_node_test.go", "slow_test.go", "testgen_test.go", "typed_api.go", "typed_errors_test.go", "typed_graph.go", "typed_layout.go", "typed_order.go", "typed_pool_test.go", "typed_position.go", "typed_rank.go", "typed_repair_test.go", "typed_retain.go", "typed_retain_gc.go", "typed_retain_test.go", "typed_retain_tinygo.go", "typed_util.go", "version.go", "version_test.go"]
+tree_hash = "sha256:d38d98581256eb6582d07ec94d00695d9e59768ffd7afe1e9166c198efd09717"
+added_by = "metaphoric-dev"
+added_on = "2026-12-13"
+reason = "Go root package github.com/d2lang/dagro@v0.4.1 from the module cache: 25 root .go files, 13 test files"
+notice_present_upstream = true
+
+[[project]]
+name = "d2lang-rough-go"
+language = "go"
+url = "https://github.com/d2lang/rough-go"
+rev = "e7169d56ddc67985d9397e11035a0e9e4f6de2a6"
+spdx = "MIT"
+storage = "copied"
+paths = ["core.go", "differential_test.go", "filler.go", "filler_dashed.go", "filler_dot.go", "filler_hachure.go", "filler_hatch.go", "filler_patterns_test.go", "filler_scan_line_hachure.go", "filler_scan_line_hachure_test.go", "filler_zigzag.go", "filler_zigzag_line.go", "generator.go", "generator_test.go", "geometry.go", "math.go", "number.go", "number_test.go", "path.go", "path_test.go", "renderer.go", "renderer_test.go"]
+tree_hash = "sha256:2c960b54f6d773d3b3243a619903e68b92316ead661364dd7f4e8bf2cb1578cf"
+added_by = "metaphoric-dev"
+added_on = "2026-12-13"
+reason = "Go root package github.com/d2lang/rough-go@v0.2.0 from the module cache: 22 root .go files, 7 test files"
+notice_present_upstream = true
+
+[[project]]
+name = "ettle-strcase"
+language = "go"
+url = "https://github.com/ettle/strcase"
+rev = "38713c761e5266d3f216d955c109504e01feb8d9"
+spdx = "MIT"
+storage = "copied"
+paths = ["assert.go", "assert_test.go", "caser.go", "caser_test.go", "convert.go", "doc.go", "initialism.go", "split.go", "strcase.go", "strcase_test.go", "unicode.go", "unicode_test.go"]
+tree_hash = "sha256:13004f3c6dd64ba6f2c85f5cdcdb915567cf11860b5757f7a51a442bdd3446b4"
+added_by = "metaphoric-dev"
+added_on = "2026-12-13"
+reason = "Go root package github.com/ettle/strcase@v0.2.0 from the module cache: 12 root .go files, 4 test files"
+notice_present_upstream = false
+
+[[project]]
+name = "golangci-revgrep"
+language = "go"
+url = "https://github.com/golangci/revgrep"
+rev = "43995b04fc9795de8791e8a9d82206f95d8acaf1"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["issue.go", "patch.go", "patch_test.go", "revgrep.go", "revgrep_test.go"]
+tree_hash = "sha256:b65fd736e7336d9349f9e8027810e6712fc1c23ce46e91111ddc9e9fcbba8d5f"
+added_by = "metaphoric-dev"
+added_on = "2026-12-13"
+reason = "Go root package github.com/golangci/revgrep@v0.8.0 from the module cache: 5 root .go files, 2 test files"
+notice_present_upstream = false
+
+[[project]]
+name = "jgautheron-goconst"
+language = "go"
+url = "https://github.com/jgautheron/goconst"
+rev = "5723736bb5ce628b8a55d098d96b2036de7987c7"
+spdx = "MIT"
+storage = "copied"
+paths = ["api.go", "api_test.go", "benchmarks_test.go", "integration_test.go", "match_constant_test.go", "parser.go", "parser_test.go", "visitor.go", "visitor_test.go"]
+tree_hash = "sha256:047ec32b7d4f8031e3ad73ab9bfd4f7183366b6b0e982143bad674bba89f83fd"
+added_by = "metaphoric-dev"
+added_on = "2026-12-13"
+reason = "Go root package github.com/jgautheron/goconst@v1.11.0 from the module cache: 9 root .go files, 6 test files"
+notice_present_upstream = false
+
+[[project]]
+name = "jonboulle-clockwork"
+language = "go"
+url = "https://github.com/jonboulle/clockwork"
+rev = "6d8d032a18422c2e3ef651170a8a55012d1f704c"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["clockwork.go", "clockwork_test.go", "context.go", "context_test.go", "example_test.go", "ticker.go", "ticker_test.go", "timer.go", "timer_test.go"]
+tree_hash = "sha256:87bef6171f6a44faa720f99e23df538412ade6bfff7cd9737d2fd24abc695ed6"
+added_by = "metaphoric-dev"
+added_on = "2026-12-13"
+reason = "Go root package github.com/jonboulle/clockwork@v0.5.0 from the module cache: 9 root .go files, 5 test files"
+notice_present_upstream = false
+
+[[project]]
+name = "lucasb-eyer-go-colorful"
+language = "go"
+url = "https://github.com/lucasb-eyer/go-colorful"
+rev = "315b48282c63bac7b48ba128d0c87b7f827b2285"
+spdx = "MIT"
+storage = "copied"
+paths = ["colorgens.go", "colorgens_test.go", "colors.go", "colors_test.go", "happy_palettegen.go", "hexcolor.go", "hexcolor_test.go", "hsluv.go", "hsluv_test.go", "rand.go", "soft_palettegen.go", "soft_palettegen_test.go", "sort.go", "sort_test.go", "warm_palettegen.go", "widegamut.go", "widegamut_test.go"]
+tree_hash = "sha256:db937ccccacd460b8bcd50f3fd9a1f75b8ef4d1e68286121ac94681abc646d00"
+added_by = "metaphoric-dev"
+added_on = "2026-12-13"
+reason = "Go root package github.com/lucasb-eyer/go-colorful@v1.4.1 from the module cache: 17 root .go files, 7 test files"
+notice_present_upstream = false
+
+[[project]]
+name = "ncruces-julianday"
+language = "go"
+url = "https://github.com/ncruces/julianday"
+rev = "54331a5a2efc22d133e0b8b037af8f72fba35b96"
+spdx = "MIT"
+storage = "copied"
+paths = ["fuzz_test.go", "julianday.go", "julianday_test.go"]
+tree_hash = "sha256:dfe302cb16a866099c2c553364ba9b52387626a7fe4f00cd100e598901d7d1d2"
+added_by = "metaphoric-dev"
+added_on = "2026-12-13"
+reason = "Go root package github.com/ncruces/julianday@v1.0.0 from the module cache: 3 root .go files, 2 test files"
+notice_present_upstream = false
+
+[[project]]
+name = "raduberinde-btreemap"
+language = "go"
+url = "https://github.com/RaduBerinde/btreemap"
+rev = "3d62b7205d54d97e055bf9d165f42fc398abeaa8"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["btreemap.go", "btreemap_btree_test.go", "btreemap_test.go", "free_list.go", "node.go"]
+tree_hash = "sha256:c959755ebc8d681200e199ec88c4e1f8faf9708e71878da45a09c14848d752f3"
+added_by = "metaphoric-dev"
+added_on = "2026-12-13"
+reason = "Go root package github.com/RaduBerinde/btreemap@v0.0.0-20250419174037-3d62b7205d54 from the module cache: 5 root .go files, 2 test files"
+notice_present_upstream = false
+
+[[project]]
+name = "tidwall-jsonc"
+language = "go"
+url = "https://github.com/tidwall/jsonc"
+rev = "dc53f1e3b8d444d81a1fbdcea6fdb56d7868759c"
+spdx = "MIT"
+storage = "copied"
+paths = ["jsonc.go", "jsonc_test.go"]
+tree_hash = "sha256:a9e32c23312db1edbf8c5383ae4976bc9e0a0d812332df602e4acfbdc17ce428"
+added_by = "metaphoric-dev"
+added_on = "2026-12-13"
+reason = "Go root package github.com/tidwall/jsonc@v0.3.4 from the module cache: 2 root .go files, 1 test files"
+notice_present_upstream = false
+
+[[project]]
+name = "tidwall-match"
+language = "go"
+url = "https://github.com/tidwall/match"
+rev = "afc69bce52e08c02e78156a7697bd808fc868ec5"
+spdx = "MIT"
+storage = "copied"
+paths = ["match.go", "match_test.go"]
+tree_hash = "sha256:a3e42fcd002d5d11406d417bddb540aa521033eaa05d049e8c5d09dd55096045"
+added_by = "metaphoric-dev"
+added_on = "2026-12-13"
+reason = "Go root package github.com/tidwall/match@v1.2.0 from the module cache: 2 root .go files, 1 test files"
+notice_present_upstream = false
+
+[[project]]
+name = "tidwall-pretty"
+language = "go"
+url = "https://github.com/tidwall/pretty"
+rev = "84e153edda59912489febeddce9685faccd9604d"
+spdx = "MIT"
+storage = "copied"
+paths = ["pretty.go", "pretty_test.go"]
+tree_hash = "sha256:2c7977c565702c0272d85c1a4863384f4e9cab5dfd8559edf9c0c0bf80e9aea0"
+added_by = "metaphoric-dev"
+added_on = "2026-12-13"
+reason = "Go root package github.com/tidwall/pretty@v1.3.0 from the module cache: 2 root .go files, 1 test files"
+notice_present_upstream = false
