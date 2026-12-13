@@ -69,8 +69,7 @@ Every pull request runs `corpus verify --offline --expect-mode public`. It fails
 - a missing `UPSTREAM.md`, `LICENSE`/`COPYING`, or a required `NOTICE`;
 - nested license files that differ from the project license (vendored code);
 - submodules, symlinks, binaries, generated files, secret patterns
-  (token and key shapes), files above 1 MiB, projects above 50 MiB,
-  languages above 500 MiB;
+  (token and key shapes);
 - a content hash mismatch, a non-40-hex rev, or a non-https URL.
 
 If the `askalono` binary is missing from `PATH` (or `CORPUS_ASKALONO`), the
