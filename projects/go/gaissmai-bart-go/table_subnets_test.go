@@ -1,0 +1,395 @@
+// Copyright (c) 2026 Karl Gaissmaier
+// SPDX-License-Identifier: MIT
+
+package bart
+
+import (
+	"math/rand/v2"
+	"net/netip"
+	"slices"
+	"testing"
+
+	"github.com/gaissmai/bart/internal/tests/golden"
+	"github.com/gaissmai/bart/internal/tests/oracle"
+)
+
+func checkSuperSub(t *testing.T, tbl *Table[int], model golden.Table[int], pfx netip.Prefix) {
+	t.Helper()
+	if got, want := collect(tbl.Supernets(pfx)), withValues(model, model.Supernets(pfx)); !slices.Equal(got, want) {
+		t.Fatalf("Supernets(%v):\n got %v\nwant %v", pfx, got, want)
+	}
+	if got, want := collect(tbl.Subnets(pfx)), withValues(model, model.Subnets(pfx)); !slices.Equal(got, want) {
+		t.Fatalf("Subnets(%v):\n got %v\nwant %v", pfx, got, want)
+	}
+}
+
+// TestTableSuperSubRandom: clustered prefixes with many jumps against the
+// model, for random queries and every length of the stored prefixes.
+func TestTableSuperSubRandom(t *testing.T) {
+	t.Parallel()
+	seeds := uint64(10)
+	if testing.Short() {
+		seeds = 2
+	}
+	for seed := range seeds {
+		prng := rand.New(rand.NewPCG(seed, 77))
+		tbl := new(Table[int])
+		model := golden.Table[int]{}
+		var stored []netip.Prefix
+		for i := range 300 {
+			pfx := clusterPfx(prng)
+			tbl.Insert(pfx, i)
+			model[pfx] = i
+			stored = append(stored, pfx)
+		}
+		for _, pfx := range stored[:100] {
+			tbl.Delete(pfx)
+			delete(model, pfx)
+		}
+
+		for range 500 {
+			checkSuperSub(t, tbl, model, clusterPfx(prng))
+		}
+		for _, pfx := range stored[100:150] {
+			for bits := range pfx.Addr().BitLen() + 1 {
+				q, _ := pfx.Addr().Prefix(bits)
+				checkSuperSub(t, tbl, model, q)
+			}
+		}
+		// the whole table
+		checkSuperSub(t, tbl, model, mpp("0.0.0.0/0"))
+		checkSuperSub(t, tbl, model, mpp("::/0"))
+	}
+}
+
+// TestTableSuperSubTier1: real routes against the oracle.
+func TestTableSuperSubTier1(t *testing.T) {
+	t.Parallel()
+	routes := append(append([]netip.Prefix{}, tier1.routes4()[:100_000]...), tier1.routes6()[:50_000]...)
+	routes = append(routes, mapRoutes4in6(tier1.routes4()[:10_000])...)
+	if testing.Short() {
+		routes = routes[:20_000]
+	}
+
+	want, tbl := oracle.New(nil), new(Table[int])
+	for i, pfx := range routes {
+		want.Insert(pfx, i)
+		tbl.Insert(pfx, i)
+	}
+
+	prng := rand.New(rand.NewPCG(9, 9))
+	for range 20_000 {
+		r := routes[prng.IntN(len(routes))]
+		// shorter queries make big subnet sets, keep most of them long
+		bits := r.Bits() - prng.IntN(min(r.Bits(), 8)+1)
+		if prng.IntN(4) == 0 {
+			bits = prng.IntN(r.Addr().BitLen() + 1)
+		}
+		q, _ := randomAddrIn(prng, r).Prefix(bits)
+
+		if got, w := collect(tbl.Supernets(q)), want.Supernets(q); !slices.Equal(got, w) {
+			t.Fatalf("Supernets(%v):\n got %v\nwant %v", q, got, w)
+		}
+		if got, w := collect(tbl.Subnets(q)), want.Subnets(q); !slices.Equal(got, w) {
+			t.Fatalf("Subnets(%v): %d results, want %d", q, len(got), len(w))
+		}
+	}
+}
+
+func TestTableSuperSubEdgeCases(t *testing.T) {
+	t.Parallel()
+
+	var empty Table[int]
+	for range empty.Supernets(mpp("10.0.0.0/8")) {
+		t.Fatal("empty table: Supernets yields")
+	}
+	for range empty.Subnets(mpp("::/0")) {
+		t.Fatal("empty table: Subnets yields")
+	}
+
+	tbl := new(Table[int])
+	model := golden.Table[int]{}
+	for i, s := range []string{
+		"0.0.0.0/0", "10.0.0.0/8", "10.1.0.0/16", "10.1.2.0/23", "10.1.2.128/25",
+		"10.1.3.0/24", "10.2.0.0/16", "192.168.1.1/32", "172.16.0.0/12",
+		// a jump from depth 4 to depth 9, see the dump in the LookupPrefix test
+		"2001:db8::/32", "2001:db8:1:2:3::/80", "2001:db8:1:2:4::/80", "2001:db8:1:2:3:4:5:6/128",
+	} {
+		pfx := mpp(s)
+		tbl.Insert(pfx, i)
+		model[pfx] = i
+	}
+
+	for _, s := range []string{
+		"0.0.0.0/0", "10.0.0.0/8", "10.0.0.0/7", "10.1.0.0/16", "10.1.2.0/24",
+		"10.1.2.0/23", "10.1.2.0/22", "10.1.2.200/32", "10.1.3.0/24", "10.1.0.0/15",
+		"192.168.1.1/32", "192.168.1.0/24", "172.16.1.0/24", "172.0.0.0/8",
+		"::/0", "2001:db8::/32", "2001:db8::/31",
+		"2001:db8:1::/48",   // the jump goes past it, its target is inside
+		"2001:db8:2::/48",   // the jump goes past it, its target is outside
+		"2001:db8:1:2::/64", // at the jump source
+		"2001:db8:1:2::/72", // the target itself
+		"2001:db8:1:2:3::/80", "2001:db8:1:2:3::/96",
+		"2001:db8:1:2:3:4:5:6/128", "2001:db8:1:2:5::/80",
+	} {
+		checkSuperSub(t, tbl, model, netip.MustParsePrefix(s))
+	}
+
+	// invalid prefix
+	for range tbl.Supernets(netip.Prefix{}) {
+		t.Fatal("invalid prefix: Supernets yields")
+	}
+	for range tbl.Subnets(netip.Prefix{}) {
+		t.Fatal("invalid prefix: Subnets yields")
+	}
+
+	// early break
+	n := 0
+	for range tbl.Supernets(mpp("10.1.2.128/25")) {
+		n++
+		break
+	}
+	for range tbl.Subnets(mpp("0.0.0.0/0")) {
+		n++
+		break
+	}
+	if n != 2 {
+		t.Fatalf("early break: %d yields, want 2", n)
+	}
+}
+
+func TestTableSuperSubAllocs(t *testing.T) {
+	tbl := new(Table[int])
+	for i, pfx := range tier1.routes4()[:10_000] {
+		tbl.Insert(pfx, i)
+	}
+	q := mpp("10.0.0.0/8")
+	if a := testing.AllocsPerRun(20, func() {
+		for range tbl.Supernets(q) {
+		}
+		for range tbl.Subnets(q) {
+		}
+	}); a != 0 {
+		t.Errorf("Supernets/Subnets: %v allocations, want 0", a)
+	}
+}
+
+func TestTableOverlapsPrefixRandom(t *testing.T) {
+	t.Parallel()
+	seeds := uint64(20)
+	if testing.Short() {
+		seeds = 4
+	}
+	for seed := range seeds {
+		prng := rand.New(rand.NewPCG(seed, 88))
+		tbl := new(Table[int])
+		model := golden.Table[int]{}
+		var stored []netip.Prefix
+		// few prefixes, so that the answer is often false
+		for i := range 40 {
+			pfx := clusterPfx(prng)
+			tbl.Insert(pfx, i)
+			model[pfx] = i
+			stored = append(stored, pfx)
+		}
+		for _, pfx := range stored[:10] {
+			tbl.Delete(pfx)
+			delete(model, pfx)
+		}
+
+		check := func(q netip.Prefix) {
+			t.Helper()
+			if got, want := tbl.OverlapsPrefix(q), model.OverlapsPrefix(q); got != want {
+				t.Fatalf("seed %d: OverlapsPrefix(%v) = %v, want %v", seed, q, got, want)
+			}
+			// the definition: LookupPrefix finds or Subnets yields
+			_, lp := tbl.LookupPrefix(q)
+			sub := false
+			for range tbl.Subnets(q) {
+				sub = true
+				break
+			}
+			if tbl.OverlapsPrefix(q) != (lp || sub) {
+				t.Fatalf("seed %d: OverlapsPrefix(%v) != LookupPrefix || Subnets", seed, q)
+			}
+		}
+		for range 2000 {
+			check(clusterPfx(prng))
+		}
+		for _, pfx := range stored {
+			for bits := range pfx.Addr().BitLen() + 1 {
+				q, _ := pfx.Addr().Prefix(bits)
+				check(q)
+			}
+		}
+	}
+}
+
+// TestTableOverlapsPrefixTier1: real routes against the oracle.
+func TestTableOverlapsPrefixTier1(t *testing.T) {
+	t.Parallel()
+	routes4 := tier1.routes4()[:100_000]
+	routes6 := append(append([]netip.Prefix{}, tier1.routes6()[:50_000]...), mapRoutes4in6(tier1.routes4()[:10_000])...)
+	routes := append(append([]netip.Prefix{}, routes4...), routes6...)
+	want, tbl := oracle.New(nil), new(Table[int])
+	for i, pfx := range routes {
+		want.Insert(pfx, i)
+		tbl.Insert(pfx, i)
+	}
+	prng := rand.New(rand.NewPCG(11, 11))
+	for range 100_000 {
+		// random addresses and lengths, about as many misses as hits
+		// IPv4: random addresses; IPv6: addresses in native and mapped IPv6
+		// routes, an IPv4 route would give an IPv4 address and, with a
+		// length above 32, no prefix at all
+		var q netip.Prefix
+		var err error
+		if prng.IntN(2) == 0 {
+			q, err = netip.AddrFrom4([4]byte{byte(prng.Uint32()), byte(prng.Uint32()), byte(prng.Uint32()), byte(prng.Uint32())}).Prefix(prng.IntN(33))
+		} else {
+			r := routes6[prng.IntN(len(routes6))]
+			q, err = randomAddrIn(prng, r).Prefix(prng.IntN(129))
+		}
+		if err != nil {
+			t.Fatalf("probe: %v", err)
+		}
+		if got, w := tbl.OverlapsPrefix(q), want.OverlapsPrefix(q); got != w {
+			t.Fatalf("OverlapsPrefix(%v) = %v, want %v", q, got, w)
+		}
+	}
+}
+
+func TestTableOverlapsPrefixEdgeCases(t *testing.T) {
+	t.Parallel()
+	var empty Table[int]
+	if empty.OverlapsPrefix(mpp("0.0.0.0/0")) {
+		t.Fatal("empty table overlaps")
+	}
+
+	tbl := new(Table[int])
+	model := golden.Table[int]{}
+	for i, s := range []string{
+		"10.1.0.0/16", "10.1.2.128/25", "192.168.1.1/32", "172.16.0.0/12",
+		// the jump from depth 4 to depth 9
+		"2001:db8::/32", "2001:db8:1:2:3::/80", "2001:db8:1:2:4::/80",
+		// a jump without any prefix above it: from the root to depth 9
+		"2a00:1:2:3:4::/80", "2a00:1:2:3:5::/80",
+	} {
+		tbl.Insert(mpp(s), i)
+		model[mpp(s)] = i
+	}
+	for _, s := range []string{
+		"0.0.0.0/0", "10.0.0.0/8", "10.1.0.0/16", "10.1.2.0/24", "10.1.2.0/25",
+		"10.1.2.128/26", "10.2.0.0/16", "11.0.0.0/8", "192.168.1.0/24", "192.168.1.2/32",
+		"172.16.1.0/24", "172.0.0.0/11", "172.32.0.0/11",
+		"::/0", "2001:db8:1::/48", "2001:db8:2::/48", "2001:db8:1:2::/72",
+		"2a00::/16",         // the jump target is inside
+		"2a01::/16",         // disjoint
+		"2a00:1:2:3::/64",   // past the stride of pfx, the target is inside
+		"2a00:1:2:4::/64",   // the skipped octets differ
+		"2a00:1:2:3:4::/96", // below a stored prefix
+		"2a00:1:2:3:6::/80", // at the target, disjoint
+	} {
+		q := netip.MustParsePrefix(s)
+		if got, want := tbl.OverlapsPrefix(q), model.OverlapsPrefix(q); got != want {
+			t.Errorf("OverlapsPrefix(%v) = %v, want %v", q, got, want)
+		}
+	}
+	if tbl.OverlapsPrefix(netip.Prefix{}) {
+		t.Error("invalid prefix overlaps")
+	}
+}
+
+func TestTableAll(t *testing.T) {
+	t.Parallel()
+	routes := append(append([]netip.Prefix{}, tier1.routes4()[:50_000]...), tier1.routes6()[:20_000]...)
+	tbl := new(Table[int])
+	model := golden.Table[int]{}
+	for i, pfx := range routes {
+		tbl.Insert(pfx, i)
+		model[pfx] = i
+	}
+
+	for name, seq := range map[string]func(func(netip.Prefix, int) bool){
+		"All": tbl.All(), "All4": tbl.All4(), "All6": tbl.All6(),
+	} {
+		got := map[netip.Prefix]int{}
+		for p, v := range seq {
+			if _, dup := got[p]; dup {
+				t.Fatalf("%s: %v twice", name, p)
+			}
+			got[p] = v
+		}
+		want := 0
+		for p, v := range model {
+			if name == "All4" && !p.Addr().Is4() || name == "All6" && p.Addr().Is4() {
+				continue
+			}
+			want++
+			// two results: a missing prefix with the value 0 would look
+			// right, and with one wrong prefix instead the count too
+			if g, ok := got[p]; !ok || g != v {
+				t.Fatalf("%s: %v = %d, %v, want %d, true", name, p, g, ok, v)
+			}
+		}
+		if len(got) != want {
+			t.Fatalf("%s: %d prefixes, want %d", name, len(got), want)
+		}
+	}
+
+	// All yields IPv4 first
+	seen6 := false
+	for p := range tbl.All() {
+		if p.Addr().Is6() {
+			seen6 = true
+		} else if seen6 {
+			t.Fatal("All: IPv4 after IPv6")
+		}
+	}
+
+	// empty, early break, allocations
+	var empty Table[int]
+	for range empty.All() {
+		t.Fatal("empty table: All yields")
+	}
+	n := 0
+	for range tbl.All() {
+		n++
+		if n == 3 {
+			break
+		}
+	}
+	if n != 3 {
+		t.Fatalf("early break: %d", n)
+	}
+}
+
+// TestTableAllAllocs is not parallel: AllocsPerRun counts the allocations
+// of the whole process, also those of tests running at the same time.
+func TestTableAllAllocs(t *testing.T) {
+	tbl := new(Table[int])
+	for i, pfx := range tier1.routes4()[:10_000] {
+		tbl.Insert(pfx, i)
+	}
+	if a := testing.AllocsPerRun(5, func() {
+		for range tbl.All() {
+		}
+		tbl.OverlapsPrefix(mpp("10.0.0.0/8"))
+	}); a != 0 {
+		t.Errorf("All/OverlapsPrefix: %v allocations, want 0", a)
+	}
+
+	// Lite.All passes an adapter closure to the walk, it must not escape
+	lite := new(Lite)
+	for _, pfx := range tier1.routes4()[:10_000] {
+		lite.Insert(pfx)
+	}
+	if a := testing.AllocsPerRun(5, func() {
+		for range lite.All() {
+		}
+		for range lite.All4() {
+		}
+	}); a != 0 {
+		t.Errorf("Lite.All: %v allocations, want 0", a)
+	}
+}

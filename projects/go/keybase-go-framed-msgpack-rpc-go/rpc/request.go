@@ -1,0 +1,197 @@
+package rpc
+
+import (
+	"context"
+)
+
+type request interface {
+	rpcMessage
+	CancelFunc() context.CancelFunc
+	Context() context.Context
+	Reply(*framedMsgpackEncoder, any, any) error
+	Serve(*framedMsgpackEncoder, *ServeHandlerDescription, WrapErrorFunc)
+	LogInvocation(err error)
+	LogCompletion(res any, err error)
+}
+
+type requestImpl struct {
+	ctx        context.Context
+	cancelFunc context.CancelFunc
+	log        LogInterface
+}
+
+func (req *requestImpl) CancelFunc() context.CancelFunc {
+	return req.cancelFunc
+}
+
+func (req *requestImpl) Context() context.Context {
+	return req.ctx
+}
+
+type callRequest struct {
+	*rpcCallMessage
+	requestImpl
+}
+
+func newCallRequest(rpc *rpcCallMessage, log LogInterface) *callRequest {
+	//nolint:gosec // G118: Cancel called by receiver lifecycle management in receiver.go
+	ctx, cancel := context.WithCancel(rpc.Context())
+	return &callRequest{
+		rpcCallMessage: rpc,
+		requestImpl: requestImpl{
+			ctx:        ctx,
+			cancelFunc: cancel,
+			log:        log,
+		},
+	}
+}
+
+func (r *callRequest) LogInvocation(err error) {
+	r.log.ServerCall(r.SeqNo(), r.Name(), err, r.Arg())
+}
+
+func (r *callRequest) LogCompletion(res any, err error) {
+	r.log.ServerReply(r.SeqNo(), r.Name(), err, res)
+}
+
+func (r *callRequest) Reply(enc *framedMsgpackEncoder, res any, errArg any) (err error) {
+	v := []any{
+		MethodResponse,
+		r.SeqNo(),
+		errArg,
+		res,
+	}
+
+	size, errCh := enc.EncodeAndWrite(r.ctx, v, nil)
+	defer func() { _ = r.RecordAndFinish(r.ctx, size) }()
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			r.log.Warning("Reply error for %d: %s", r.SeqNo(), err.Error())
+		}
+	case <-r.ctx.Done():
+		r.log.Info("Call canceled after reply sent. Seq: %d", r.SeqNo())
+	}
+	return err
+}
+
+func (r *callRequest) Serve(transmitter *framedMsgpackEncoder, handler *ServeHandlerDescription, wrapErrorFunc WrapErrorFunc) {
+	prof := r.log.StartProfiler("serve %s", r.Name())
+	arg := r.Arg()
+
+	r.LogInvocation(nil)
+	res, err := handler.Handler(r.ctx, arg)
+	prof.Stop()
+	r.LogCompletion(res, err)
+
+	if err := r.Reply(transmitter, res, wrapError(wrapErrorFunc, err)); err != nil {
+		r.log.Info("Unable to reply: %v", err)
+	}
+}
+
+type callCompressedRequest struct {
+	*rpcCallCompressedMessage
+	requestImpl
+}
+
+func newCallCompressedRequest(rpc *rpcCallCompressedMessage, log LogInterface) *callCompressedRequest {
+	//nolint:gosec // G118: Cancel called by receiver lifecycle management in receiver.go
+	ctx, cancel := context.WithCancel(rpc.Context())
+	return &callCompressedRequest{
+		rpcCallCompressedMessage: rpc,
+		requestImpl: requestImpl{
+			ctx:        ctx,
+			cancelFunc: cancel,
+			log:        log,
+		},
+	}
+}
+
+func (r *callCompressedRequest) LogInvocation(err error) {
+	r.log.ServerCallCompressed(r.SeqNo(), r.Name(), err, r.Arg(), r.Compression())
+}
+
+func (r *callCompressedRequest) LogCompletion(res any, err error) {
+	r.log.ServerReplyCompressed(r.SeqNo(), r.Name(), err, res, r.Compression())
+}
+
+func (r *callCompressedRequest) Reply(enc *framedMsgpackEncoder, res any, errArg any) (err error) {
+	res, err = enc.compressData(r.Compression(), res)
+	if err != nil {
+		return err
+	}
+	v := []any{
+		MethodResponse,
+		r.SeqNo(),
+		errArg,
+		res,
+	}
+
+	size, errCh := enc.EncodeAndWrite(r.ctx, v, nil)
+	defer func() { _ = r.RecordAndFinish(r.ctx, size) }()
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			r.log.Warning("Reply error for %d: %s", r.SeqNo(), err.Error())
+		}
+	case <-r.ctx.Done():
+		r.log.Info("Call canceled after reply sent. Seq: %d", r.SeqNo())
+	}
+	return err
+}
+
+func (r *callCompressedRequest) Serve(transmitter *framedMsgpackEncoder, handler *ServeHandlerDescription, wrapErrorFunc WrapErrorFunc) {
+	prof := r.log.StartProfiler("serve-compressed %s", r.Name())
+	arg := r.Arg()
+
+	r.LogInvocation(nil)
+	res, err := handler.Handler(r.ctx, arg)
+	prof.Stop()
+	r.LogCompletion(res, err)
+
+	if err := r.Reply(transmitter, res, wrapError(wrapErrorFunc, err)); err != nil {
+		r.log.Info("Unable to reply: %v", err)
+	}
+}
+
+type notifyRequest struct {
+	*rpcNotifyMessage
+	requestImpl
+}
+
+func newNotifyRequest(rpc *rpcNotifyMessage, log LogInterface) *notifyRequest {
+	//nolint:gosec // G118: Cancel called by receiver lifecycle management in receiver.go
+	ctx, cancel := context.WithCancel(rpc.Context())
+	return &notifyRequest{
+		rpcNotifyMessage: rpc,
+		requestImpl: requestImpl{
+			ctx:        ctx,
+			cancelFunc: cancel,
+			log:        log,
+		},
+	}
+}
+
+func (r *notifyRequest) LogInvocation(err error) {
+	r.log.ServerNotifyCall(r.Name(), err, r.Arg())
+}
+
+func (r *notifyRequest) LogCompletion(_ any, err error) {
+	r.log.ServerNotifyComplete(r.Name(), err)
+}
+
+func (r *notifyRequest) Serve(_ *framedMsgpackEncoder, handler *ServeHandlerDescription, _ WrapErrorFunc) {
+	prof := r.log.StartProfiler("serve-notify %s", r.Name())
+	arg := r.Arg()
+
+	r.LogInvocation(nil)
+	_, err := handler.Handler(r.ctx, arg)
+	prof.Stop()
+	r.LogCompletion(nil, err)
+}
+
+func (r *notifyRequest) Reply(_ *framedMsgpackEncoder, _ any, _ any) (err error) {
+	return nil
+}

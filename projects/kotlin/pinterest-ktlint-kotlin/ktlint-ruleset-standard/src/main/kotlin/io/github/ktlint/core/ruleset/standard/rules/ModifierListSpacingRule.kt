@@ -1,0 +1,107 @@
+package io.github.ktlint.core.ruleset.standard.rules
+
+import com.intellij.lang.ASTNode
+import io.github.ktlint.core.rule.engine.core.api.ElementType.ANNOTATION
+import io.github.ktlint.core.rule.engine.core.api.ElementType.ANNOTATION_ENTRY
+import io.github.ktlint.core.rule.engine.core.api.ElementType.CONTEXT_PARAMETER_LIST
+import io.github.ktlint.core.rule.engine.core.api.ElementType.MODIFIER_LIST
+import io.github.ktlint.core.rule.engine.core.api.IndentConfig
+import io.github.ktlint.core.rule.engine.core.api.IndentConfig.Companion.DEFAULT_INDENT_CONFIG
+import io.github.ktlint.core.rule.engine.core.api.RuleId
+import io.github.ktlint.core.rule.engine.core.api.SinceKtlint
+import io.github.ktlint.core.rule.engine.core.api.SinceKtlint.Status.EXPERIMENTAL
+import io.github.ktlint.core.rule.engine.core.api.SinceKtlint.Status.STABLE
+import io.github.ktlint.core.rule.engine.core.api.editorconfig.EditorConfig
+import io.github.ktlint.core.rule.engine.core.api.editorconfig.INDENT_SIZE_PROPERTY
+import io.github.ktlint.core.rule.engine.core.api.editorconfig.INDENT_STYLE_PROPERTY
+import io.github.ktlint.core.rule.engine.core.api.isPartOfComment
+import io.github.ktlint.core.rule.engine.core.api.isWhiteSpace
+import io.github.ktlint.core.rule.engine.core.api.nextLeaf
+import io.github.ktlint.core.rule.engine.core.api.nextSibling
+import io.github.ktlint.core.rule.engine.core.api.parent
+import io.github.ktlint.core.rule.engine.core.api.prevLeaf
+import io.github.ktlint.core.rule.engine.core.api.replaceTextWith
+import io.github.ktlint.core.ruleset.standard.StandardRule
+
+/**
+ * Lint and format the spacing between the modifiers in and after the last modifier in a modifier list.
+ */
+@SinceKtlint("0.45", EXPERIMENTAL)
+@SinceKtlint("0.49", STABLE)
+public class ModifierListSpacingRule :
+    StandardRule(
+        id = "modifier-list-spacing",
+        usesEditorConfigProperties =
+            setOf(
+                INDENT_SIZE_PROPERTY,
+                INDENT_STYLE_PROPERTY,
+            ),
+    ) {
+    private var indentConfig = DEFAULT_INDENT_CONFIG
+
+    override fun beforeFirstNode(editorConfig: EditorConfig) {
+        indentConfig =
+            IndentConfig(
+                indentStyle = editorConfig[INDENT_STYLE_PROPERTY],
+                tabWidth = editorConfig[INDENT_SIZE_PROPERTY],
+            )
+    }
+
+    override fun beforeVisitChildNodes(node: ASTNode) {
+        if (node.parent?.elementType == MODIFIER_LIST) {
+            if (node == node.parent!!.lastChildNode) {
+                // The whitespace/comment after the last modifier is actually placed outside the modifier list
+                node.parent!!.visitModifierChild()
+            } else {
+                node.visitModifierChild()
+            }
+        }
+    }
+
+    private fun ASTNode.visitModifierChild() {
+        if (isWhiteSpace) {
+            return
+        }
+        nextSibling { it.isWhiteSpace && it.nextLeaf?.isPartOfComment != true }
+            ?.takeUnless {
+                // A single newline after a comment is always ok and does not need further checking.
+                it.text.trim(' ', '\t').contains('\n') && it.prevLeaf?.isPartOfComment == true
+            }?.let { whitespace ->
+                when {
+                    isAnnotation() -> {
+                        if (whitespace.text.contains("\n\n")) {
+                            emit(whitespace.startOffset, "Single newline expected after annotation") {
+                                whitespace.replaceTextWith("\n".plus(whitespace.text.substringAfterLast("\n")))
+                            }
+                        } else if (!whitespace.text.contains('\n') && whitespace.text != " ") {
+                            emit(whitespace.startOffset, "Single whitespace or newline expected after annotation") {
+                                whitespace.replaceTextWith(" ")
+                            }
+                        }
+                    }
+
+                    isContextReceiverList() -> {
+                        if (!whitespace.text.contains("\n")) {
+                            emit(whitespace.startOffset, "Single newline expected after context receiver list") {
+                                whitespace.replaceTextWith(indentConfig.parentIndentOf(this))
+                            }
+                        }
+                    }
+
+                    whitespace.text != " " -> {
+                        emit(whitespace.startOffset, "Single whitespace expected after modifier") { whitespace.replaceTextWith(" ") }
+                    }
+                }
+            }
+    }
+
+    private fun ASTNode.isAnnotation(): Boolean =
+        isAnnotationElement() || (elementType == MODIFIER_LIST && lastChildNode.isAnnotationElement())
+
+    private fun ASTNode?.isAnnotationElement() = this != null && (elementType == ANNOTATION || elementType == ANNOTATION_ENTRY)
+
+    private fun ASTNode.isContextReceiverList(): Boolean =
+        elementType == CONTEXT_PARAMETER_LIST || (elementType == MODIFIER_LIST && lastChildNode.isContextReceiverList())
+}
+
+public val MODIFIER_LIST_SPACING_RULE_ID: RuleId = ModifierListSpacingRule().ruleId

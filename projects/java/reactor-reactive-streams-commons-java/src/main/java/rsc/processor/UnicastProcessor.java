@@ -1,0 +1,386 @@
+package rsc.processor;
+
+import java.util.Objects;
+import java.util.Queue;
+import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
+import java.util.concurrent.atomic.AtomicLongFieldUpdater;
+import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
+
+import org.reactivestreams.Processor;
+import org.reactivestreams.Subscriber;
+import org.reactivestreams.Subscription;
+import rsc.documentation.BackpressureMode;
+import rsc.documentation.BackpressureSupport;
+import rsc.documentation.FusionMode;
+import rsc.documentation.FusionSupport;
+import rsc.flow.Disposable;
+import rsc.flow.Fuseable;
+import rsc.flow.Producer;
+import rsc.flow.Receiver;
+import rsc.publisher.Px;
+
+import rsc.flow.Trackable;
+import rsc.subscriber.SubscriptionHelper;
+import rsc.util.BackpressureHelper;
+import rsc.util.UnsignalledExceptions;
+
+/**
+ * A Processor implementation that takes a custom queue and allows
+ * only a single subscriber.
+ * 
+ * <p>
+ * The implementation keeps the order of signals.
+ *
+ * @param <T> the input and output type
+ */
+@BackpressureSupport(input = BackpressureMode.UNBOUNDED, output = BackpressureMode.BOUNDED)
+@FusionSupport(input = { FusionMode.NONE }, output = { FusionMode.ASYNC })
+public final class UnicastProcessor<T> 
+extends Px<T>
+implements Processor<T, T>, Fuseable.QueueSubscription<T>, Fuseable, Producer, Receiver,
+           Trackable {
+
+    final Queue<T> queue;
+    
+    volatile Disposable onTerminate;
+    @SuppressWarnings("rawtypes")
+    static final AtomicReferenceFieldUpdater<UnicastProcessor, Disposable> ON_TERMINATE =
+            AtomicReferenceFieldUpdater.newUpdater(UnicastProcessor.class, Disposable.class, "onTerminate");
+    
+    volatile boolean done;
+    Throwable error;
+    
+    volatile Subscriber<? super T> actual;
+    @SuppressWarnings("rawtypes")
+    static final AtomicReferenceFieldUpdater<UnicastProcessor, Subscriber> ACTUAL =
+            AtomicReferenceFieldUpdater.newUpdater(UnicastProcessor.class, Subscriber.class, "actual");
+    
+    volatile boolean cancelled;
+    
+    volatile int once;
+    @SuppressWarnings("rawtypes")
+    static final AtomicIntegerFieldUpdater<UnicastProcessor> ONCE =
+            AtomicIntegerFieldUpdater.newUpdater(UnicastProcessor.class, "once");
+
+    volatile int wip;
+    @SuppressWarnings("rawtypes")
+    static final AtomicIntegerFieldUpdater<UnicastProcessor> WIP =
+            AtomicIntegerFieldUpdater.newUpdater(UnicastProcessor.class, "wip");
+
+    volatile long requested;
+    @SuppressWarnings("rawtypes")
+    static final AtomicLongFieldUpdater<UnicastProcessor> REQUESTED =
+            AtomicLongFieldUpdater.newUpdater(UnicastProcessor.class, "requested");
+    
+    volatile boolean enableOperatorFusion;
+
+    public UnicastProcessor(Queue<T> queue) {
+        this.queue = Objects.requireNonNull(queue, "queue");
+        this.onTerminate = null;
+    }
+
+    public UnicastProcessor(Queue<T> queue, Disposable onTerminate) {
+        this.queue = Objects.requireNonNull(queue, "queue");
+        this.onTerminate = Objects.requireNonNull(onTerminate, "onTerminate");
+    }
+    
+    void doTerminate() {
+        Disposable r = onTerminate;
+        if (r != null && ON_TERMINATE.compareAndSet(this, r, null)) {
+            r.dispose();
+        }
+    }
+    
+    void drainRegular(Subscriber<? super T> a) {
+        int missed = 1;
+        
+        final Queue<T> q = queue;
+        
+        for (;;) {
+
+            long r = requested;
+            long e = 0L;
+            
+            while (r != e) {
+                boolean d = done;
+                
+                T t = q.poll();
+                boolean empty = t == null;
+                
+                if (checkTerminated(d, empty, a, q)) {
+                    return;
+                }
+                
+                if (empty) {
+                    break;
+                }
+                
+                a.onNext(t);
+                
+                e++;
+            }
+            
+            if (r == e) {
+                if (checkTerminated(done, q.isEmpty(), a, q)) {
+                    return;
+                }
+            }
+            
+            if (e != 0 && r != Long.MAX_VALUE) {
+                REQUESTED.addAndGet(this, -e);
+            }
+            
+            missed = WIP.addAndGet(this, -missed);
+            if (missed == 0) {
+                break;
+            }
+        }
+    }
+    
+    void drainFused(Subscriber<? super T> a) {
+        int missed = 1;
+        
+        final Queue<T> q = queue;
+        
+        for (;;) {
+            
+            if (cancelled) {
+                q.clear();
+                actual = null;
+                return;
+            }
+            
+            boolean d = done;
+            
+            a.onNext(null);
+            
+            if (d) {
+                actual = null;
+                
+                Throwable ex = error;
+                if (ex != null) {
+                    a.onError(ex);
+                } else {
+                    a.onComplete();
+                }
+                return;
+            }
+            
+            missed = WIP.addAndGet(this, -missed);
+            if (missed == 0) {
+                break;
+            }
+        }
+    }
+    
+    void drain() {
+        if (WIP.getAndIncrement(this) != 0) {
+            return;
+        }
+
+        int missed = 1;
+        
+        for (;;) {
+            Subscriber<? super T> a = actual;
+            if (a != null) {
+    
+                if (enableOperatorFusion) {
+                    drainFused(a);
+                } else {
+                    drainRegular(a);
+                }
+                return;
+            }
+            
+            missed = WIP.addAndGet(this, -missed);
+            if (missed == 0) {
+                break;
+            }
+        }
+    }
+    
+    boolean checkTerminated(boolean d, boolean empty, Subscriber<? super T> a, Queue<T> q) {
+        if (cancelled) {
+            q.clear();
+            actual = null;
+            return true;
+        }
+        if (d && empty) {
+            Throwable e = error;
+            actual = null;
+            if (e != null) {
+                a.onError(e);
+            } else {
+                a.onComplete();
+            }
+            return true;
+        }
+        
+        return false;
+    }
+    
+    @Override
+    public void onSubscribe(Subscription s) {
+        if (done || cancelled) {
+            s.cancel();
+        } else {
+            s.request(Long.MAX_VALUE);
+        }
+    }
+
+    @Override
+    public long getPrefetch() {
+        return Long.MAX_VALUE;
+    }
+
+    @Override
+    public void onNext(T t) {
+        if (done || cancelled) {
+            UnsignalledExceptions.onNextDropped(t);
+            return;
+        }
+        
+        if (!queue.offer(t)) {
+            onError(new IllegalStateException("The queue is full"));
+            return;
+        }
+        drain();
+    }
+    
+    @Override
+    public void onError(Throwable t) {
+        if (done || cancelled) {
+            UnsignalledExceptions.onErrorDropped(t);
+            return;
+        }
+        
+        error = t;
+        done = true;
+
+        doTerminate();
+        
+        drain();
+    }
+    
+    @Override
+    public void onComplete() {
+        if (done || cancelled) {
+            return;
+        }
+        
+        done = true;
+
+        doTerminate();
+        
+        drain();
+    }
+    
+    @Override
+    public void subscribe(Subscriber<? super T> s) {
+        if (once == 0 && ONCE.compareAndSet(this, 0, 1)) {
+            
+            s.onSubscribe(this);
+            actual = s;
+            if (cancelled) {
+                actual = null;
+            } else {
+                drain();
+            }
+        } else {
+            SubscriptionHelper.error(s, new IllegalStateException("This processor allows only a single Subscriber"));
+        }
+    }
+
+    @Override
+    public void request(long n) {
+        if (SubscriptionHelper.validate(n)) {
+            BackpressureHelper.getAndAddCap(REQUESTED, this, n);
+            drain();
+        }
+    }
+    
+    @Override
+    public void cancel() {
+        if (cancelled) {
+            return;
+        }
+        cancelled = true;
+
+        doTerminate();
+
+        if (!enableOperatorFusion) {
+            if (WIP.getAndIncrement(this) == 0) {
+                queue.clear();
+            }
+        }
+    }
+    
+    @Override
+    public T poll() {
+        return queue.poll();
+    }
+
+    @Override
+    public int size() {
+        return queue.size();
+    }
+
+    @Override
+    public boolean isEmpty() {
+        return queue.isEmpty();
+    }
+
+    @Override
+    public void clear() {
+        queue.clear();
+    }
+
+    @Override
+    public int requestFusion(int requestedMode) {
+        if ((requestedMode & Fuseable.ASYNC) != 0) {
+            enableOperatorFusion = true;
+            return Fuseable.ASYNC;
+        }
+        return Fuseable.NONE;
+    }
+    
+    @Override
+    public boolean isCancelled() {
+        return cancelled;
+    }
+
+    @Override
+    public boolean isStarted() {
+        return once == 1 && !done && !cancelled;
+    }
+
+    @Override
+    public boolean isTerminated() {
+        return done;
+    }
+
+    @Override
+    public Throwable getError() {
+        return error;
+    }
+
+    @Override
+    public Object downstream() {
+        return actual;
+    }
+
+    @Override
+    public Object upstream() {
+        return onTerminate;
+    }
+
+    @Override
+    public long getCapacity() {
+        return Long.MAX_VALUE;
+    }
+
+    @Override
+    public long requestedFromDownstream() {
+        return requested;
+    }
+}

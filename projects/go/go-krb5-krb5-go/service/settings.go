@@ -1,0 +1,300 @@
+package service
+
+import (
+	"log"
+	"net/http"
+	"time"
+
+	"github.com/go-krb5/krb5/gssapi"
+	"github.com/go-krb5/krb5/keytab"
+	"github.com/go-krb5/krb5/types"
+)
+
+// Settings defines service side configuration settings.
+type Settings struct {
+	Keytab                *keytab.Keytab
+	ktprinc               *types.PrincipalName
+	sname                 string
+	requireHostAddr       bool
+	disablePACDecoding    bool
+	cAddr                 types.HostAddress
+	maxClockSkew          time.Duration
+	logger                *log.Logger
+	sessionMgr            SessionMgr
+	channelBinding        *gssapi.ChannelBinding
+	channelBindingSupport bool
+
+	acceptPACWithoutLogonInfo                 bool
+	ignoreTicketAddressesWithoutClientAddress bool
+	assertAcceptorSubkey                      bool
+}
+
+// NewSettings creates a new service Settings.
+func NewSettings(kt *keytab.Keytab, settings ...func(*Settings)) *Settings {
+	s := new(Settings)
+
+	s.Keytab = kt
+	for _, set := range settings {
+		set(s)
+	}
+
+	return s
+}
+
+// RequireHostAddr used to configure service side to required host addresses to be specified in Kerberos tickets.
+//
+// s := NewSettings(kt, RequireHostAddr(true)).
+func RequireHostAddr(b bool) func(*Settings) {
+	return func(s *Settings) {
+		s.requireHostAddr = b
+	}
+}
+
+// RequireHostAddr indicates if the service should require the host address to be included in the ticket.
+func (s *Settings) RequireHostAddr() bool {
+	return s.requireHostAddr
+}
+
+// DecodePAC used to configure service side to enable/disable PAC decoding if the PAC is present.
+// Defaults to enabled if not specified.
+//
+// s := NewSettings(kt, DecodePAC(false)).
+func DecodePAC(b bool) func(*Settings) {
+	return func(s *Settings) {
+		s.disablePACDecoding = !b
+	}
+}
+
+// DecodePAC indicates whether the service should decode any PAC information present in the ticket.
+func (s *Settings) DecodePAC() bool {
+	return !s.disablePACDecoding
+}
+
+// AcceptPACWithoutLogonInfo configures the service to accept a PAC that carries no logon information
+// (KERB_VALIDATION_INFO) buffer. It is false unless set, and a ticket with such a PAC is then refused while PAC
+// decoding is enabled.
+//
+// This is an interoperability option, not part of the specification. MS-PAC Section 2.4 requires the buffer: "PAC
+// structures MUST contain one buffer of this type", https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-pac/3341cfa2-6ef5-42e0-b7bc-4544884bf399
+//
+// MIT krb5 KDCs from release 1.20 put a PAC with no logon information in every ticket, so a service that decodes PACs
+// refuses every ticket from such a realm unless this is set, or PAC decoding is disabled with DecodePAC. The
+// credentials of a ticket accepted this way carry no ADCredentials from the logon information.
+//
+// s := NewSettings(kt, AcceptPACWithoutLogonInfo(true)).
+func AcceptPACWithoutLogonInfo(b bool) func(*Settings) {
+	return func(s *Settings) {
+		s.acceptPACWithoutLogonInfo = b
+	}
+}
+
+// AcceptPACWithoutLogonInfo indicates whether the service accepts a PAC that carries no logon information buffer.
+func (s *Settings) AcceptPACWithoutLogonInfo() bool {
+	return s.acceptPACWithoutLogonInfo
+}
+
+// IgnoreTicketAddressesWithoutClientAddress configures the service to skip the check of a ticket's addresses when no
+// client address has been set with ClientAddress. It is false unless set, and a ticket that carries addresses is then
+// refused with KRB_AP_ERR_BADADDR when the client's address is not known.
+//
+// This is an interoperability option, not part of the specification. RFC 4120 Section 3.2.3 has the addresses in the
+// ticket "searched for an address matching the operating-system reported address of the client" and the
+// KRB_AP_ERR_BADADDR error returned if "no match is found", https://www.rfc-editor.org/rfc/rfc4120#section-3.2.3
+//
+// MIT krb5 compares the addresses only when the application has given it the client's address, so it accepts such
+// tickets from a client whose address it does not know.
+//
+// s := NewSettings(kt, IgnoreTicketAddressesWithoutClientAddress(true)).
+func IgnoreTicketAddressesWithoutClientAddress(b bool) func(*Settings) {
+	return func(s *Settings) {
+		s.ignoreTicketAddressesWithoutClientAddress = b
+	}
+}
+
+// IgnoreTicketAddressesWithoutClientAddress indicates whether the service skips the check of a ticket's addresses
+// when the client's address is not known.
+func (s *Settings) IgnoreTicketAddressesWithoutClientAddress() bool {
+	return s.ignoreTicketAddressesWithoutClientAddress
+}
+
+// AssertAcceptorSubkey configures the service to assert a subkey of its own in the AP-REP it returns when the AP-REQ
+// asks for mutual authentication. It is false unless set, and the AP-REP then carries no subkey.
+//
+// Both behaviours meet the specification. RFC 4121 Section 2 says "the acceptor MAY assert a subkey in the AP-REP
+// message. If the acceptor asserts a subkey, the base key is the acceptor-asserted subkey and subsequent per-message
+// tokens MUST be flagged with "AcceptorSubkey"", https://www.rfc-editor.org/rfc/rfc4121#section-2, and RFC 4120
+// Section 3.2.4 says "A subkey MAY be included if the server desires to negotiate a different subkey",
+// https://www.rfc-editor.org/rfc/rfc4120#section-3.2.4
+//
+// MIT krb5 and Windows assert one whenever mutual authentication is requested. The subkey is a random key of the
+// encryption type of the initiator's subkey, or of the ticket session key when the initiator sent none, and is only
+// asserted for the AES encryption types, which RFC 4121 Section 1 counts as newer encryption types,
+// https://www.rfc-editor.org/rfc/rfc4121#section-1, as MIT krb5 asserts none for triple DES or RC4-HMAC. The
+// mechListMIC the service returns is then protected with the subkey. This library offers no per-message protection
+// on the acceptor's side of a context, so the subkey serves only that mechListMIC and the initiator's later tokens,
+// and the reply carrying the AP-REP must reach the initiator for it to learn the key.
+//
+// s := NewSettings(kt, AssertAcceptorSubkey(true)).
+func AssertAcceptorSubkey(b bool) func(*Settings) {
+	return func(s *Settings) {
+		s.assertAcceptorSubkey = b
+	}
+}
+
+// AssertAcceptorSubkey indicates whether the service asserts a subkey in the AP-REP it returns.
+func (s *Settings) AssertAcceptorSubkey() bool {
+	return s.assertAcceptorSubkey
+}
+
+// ClientAddress used to configure service side with the clients host address to be used during validation.
+//
+// s := NewSettings(kt, ClientAddress(h)).
+func ClientAddress(h types.HostAddress) func(*Settings) {
+	return func(s *Settings) {
+		s.cAddr = h
+	}
+}
+
+// ClientAddress returns the client host address which has been provided to the service.
+func (s *Settings) ClientAddress() types.HostAddress {
+	return s.cAddr
+}
+
+// Logger used to configure service side with a logger.
+//
+// s := NewSettings(kt, Logger(l)).
+func Logger(l *log.Logger) func(*Settings) {
+	return func(s *Settings) {
+		s.logger = l
+	}
+}
+
+// Logger returns the logger instances configured for the service. If none is configured nill will be returned.
+func (s *Settings) Logger() *log.Logger {
+	return s.logger
+}
+
+// KeytabPrincipal used to override the principal name used to find the key in the keytab.
+//
+// s := NewSettings(kt, KeytabPrincipal("someaccount")).
+func KeytabPrincipal(p string) func(*Settings) {
+	return func(s *Settings) {
+		pn, _ := types.ParseSPNString(p)
+		s.ktprinc = &pn
+	}
+}
+
+// KeytabPrincipal returns the principal name used to find the key in the keytab if it has been overridden.
+func (s *Settings) KeytabPrincipal() *types.PrincipalName {
+	return s.ktprinc
+}
+
+// MaxClockSkew used to configure service side with the maximum acceptable clock skew
+// between the service and the issue time of kerberos tickets
+//
+// s := NewSettings(kt, MaxClockSkew(d)).
+func MaxClockSkew(d time.Duration) func(*Settings) {
+	return func(s *Settings) {
+		s.maxClockSkew = d
+	}
+}
+
+// MaxClockSkew returns the maximum acceptable clock skew between the service and the issue time of kerberos tickets.
+// If none is defined a duration of 5 minutes is returned.
+func (s *Settings) MaxClockSkew() time.Duration {
+	if s.maxClockSkew.Nanoseconds() == 0 {
+		return time.Duration(5) * time.Minute
+	}
+
+	return s.maxClockSkew
+}
+
+// SName used provide a specific service name to the service settings.
+//
+// s := NewSettings(kt, SName("HTTP/some.service.com")).
+func SName(sname string) func(*Settings) {
+	return func(s *Settings) {
+		s.sname = sname
+	}
+}
+
+// SName returns the specific service name to the service.
+func (s *Settings) SName() string {
+	return s.sname
+}
+
+// SessionManager configures a session manager to establish sessions with clients to avoid excessive authentication challenges.
+//
+// s := NewSettings(kt, SessionManager(sm)).
+func SessionManager(sm SessionMgr) func(*Settings) {
+	return func(s *Settings) {
+		s.sessionMgr = sm
+	}
+}
+
+// SessionManager returns any configured session manager.
+func (s *Settings) SessionManager() SessionMgr {
+	return s.sessionMgr
+}
+
+// RequireChannelBinding used to configure the service to require the GSS-API channel binding provided. The binding
+// is compared against the Bnd field of the AP_REQ authenticator checksum described by RFC 4121 Section 4.1.1.
+//
+// When configured, a request that carries no channel binding is rejected: requiring a binding means requiring it.
+// When left unset no verification is performed, which is the default.
+//
+// Passing a nil binding disables verification exactly as if this option were never supplied: there is no error and
+// no log line, the service simply accepts requests without checking a binding. The gssapi.NewChannelBinding*
+// constructors return a nil binding alongside a non-nil error in some cases (for example, no mTLS on the
+// connection, or a certificate whose signature algorithm such as Ed25519 has no single hash to bind to), so callers
+// must check that error rather than discarding it before passing the result here.
+//
+// s := NewSettings(kt, RequireChannelBinding(cb)).
+func RequireChannelBinding(cb *gssapi.ChannelBinding) func(*Settings) {
+	return func(s *Settings) {
+		s.channelBinding = cb
+	}
+}
+
+// RequireChannelBinding returns the channel binding the service requires, or nil if it does not require one.
+func (s *Settings) RequireChannelBinding() *gssapi.ChannelBinding {
+	return s.channelBinding
+}
+
+// RequireChannelBindingSupport applies the weaker rule MS-KILE Section 3.4.5.3 gives an application server whose
+// ApplicationRequiresCBT parameter is set: reject a request whose channel binding is all zero AND which does not
+// advertise KERB_AP_OPTIONS_CBT, and accept everything else.
+//
+// This is deliberately NOT what RequireChannelBinding does, and the two are not interchangeable.
+// RequireChannelBinding demands that the binding match, so a stripped binding is refused. This setting only
+// demands that the peer be capable of binding, so a client that advertises KERB_AP_OPTIONS_CBT and then sends no
+// binding is accepted; which is the stripped-binding downgrade RequireChannelBinding exists to prevent. It is
+// offered for parity with Windows deployments that must still admit such clients, and is the weaker of the two.
+//
+// Prefer RequireChannelBinding. Reach for this one only when a peer you cannot change forces it.
+//
+// If both are configured RequireChannelBinding is applied and this is ignored, since a binding that must match
+// already satisfies a rule asking only that the peer could have bound.
+//
+//	s := NewSettings(kt, RequireChannelBindingSupport(true)).
+func RequireChannelBindingSupport(b bool) func(*Settings) {
+	return func(s *Settings) {
+		s.channelBindingSupport = b
+	}
+}
+
+// RequireChannelBindingSupport indicates whether the service requires peers to advertise channel binding support.
+func (s *Settings) RequireChannelBindingSupport() bool {
+	return s.channelBindingSupport
+}
+
+// SessionMgr must provide a ways to:
+//
+// - Create new sessions and in the process add a value to the session under the key provided.
+//
+// - Get an existing session returning the value in the session under the key provided.
+// Return nil bytes and/or error if there is no session.
+type SessionMgr interface {
+	New(w http.ResponseWriter, r *http.Request, k any, v []byte) error
+	Get(r *http.Request, k any) ([]byte, error)
+}

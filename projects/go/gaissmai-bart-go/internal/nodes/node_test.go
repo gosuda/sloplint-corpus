@@ -1,0 +1,359 @@
+// Copyright (c) 2026 Karl Gaissmaier
+// SPDX-License-Identifier: MIT
+
+package nodes
+
+import (
+	"fmt"
+	"math/rand/v2"
+	"net/netip"
+	"strings"
+	"testing"
+
+	"github.com/gaissmai/bart/internal/tests/golden"
+	"github.com/gaissmai/bart/internal/tests/random"
+)
+
+var (
+	mpp = netip.MustParsePrefix
+	mpa = netip.MustParseAddr
+)
+
+// ---- reference model, the set of prefixes ----
+
+// model is the expected content of a trie. golden.Table is a map, so the
+// tests insert and delete with m[p] = v and delete(m, p) and ask golden
+// for the brute force answers.
+type model = golden.Table[int]
+
+// ---- structural invariants ----
+
+// checkInvariants verifies the structure with CheckInvariants and returns
+// the number of stored prefixes.
+func checkInvariants[T any](t *testing.T, root *Node[T], is4 bool) int {
+	t.Helper()
+	count, err := root.CheckInvariants(is4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return count
+}
+
+// dump renders the structure, used to compare shapes.
+func dump[T any](root *Node[T], is4 bool) string {
+	var sb strings.Builder
+	var walk func(n *Node[T], d int, base U128, indent string)
+	walk = func(n *Node[T], d int, base U128, indent string) {
+		fmt.Fprintf(&sb, "%s%v pfxs=%v", indent, netip.PrefixFrom(base.addr(is4), d*8), n.Prefixes.Bits())
+		var subs []func()
+		for octet, anyKid := range n.Children.All() {
+			path := base.withOctet(d, octet)
+			switch kid := anyKid.(type) {
+			case *Node[T]:
+				subs = append(subs, func() { walk(kid, d+1, path.mask(d+1), indent+"  ") })
+			case *Skip[T]:
+				subs = append(subs, func() { walk(kid.node, kid.depth, kid.base, indent+"  ~") })
+			case *Leaf[T]:
+				fmt.Fprintf(&sb, " leaf=%v", kid.Prefix())
+			case *Fringe[T]:
+				fmt.Fprintf(&sb, " fringe=%v", netip.PrefixFrom(path.addr(is4), (d+1)*8))
+			}
+		}
+		sb.WriteString("\n")
+		for _, f := range subs {
+			f()
+		}
+	}
+	walk(root, 0, U128{}, "")
+	return sb.String()
+}
+
+// contents renders all prefixes with their values in canonical order. dump
+// shows only the structure, contents also the values: a persistent update
+// must not change a value shared with an older version.
+func contents[T any](root *Node[T], is4 bool) string {
+	var sb strings.Builder
+	for pfx, val := range root.AllSorted(is4) {
+		fmt.Fprintf(&sb, "%v=%v\n", pfx, val)
+	}
+	return sb.String()
+}
+
+// ---- random generators, clustered to provoke splits and merges ----
+
+// ---- tests ----
+
+// TestRandomInsertDelete checks Insert and Delete against a model: the
+// reported existence, the prefix count and the structural invariants.
+// Lookup and Contains are tested in the bart package, where they live.
+func TestRandomInsertDelete(t *testing.T) {
+	t.Parallel()
+	seeds, steps := uint64(40), 3000
+	if testing.Short() {
+		seeds = 5
+	}
+
+	for seed := range seeds {
+		r := rand.New(rand.NewPCG(seed, 42))
+		roots := [2]*Node[int]{new(Node[int]), new(Node[int])}
+		models := [2]model{{}, {}}
+		var inserted [2][]netip.Prefix
+
+		for step := range steps {
+			v := r.IntN(2)
+			is4 := v == 0
+			root, m := roots[v], models[v]
+
+			switch {
+			case len(inserted[v]) > 0 && r.IntN(3) == 0: // delete existing
+				i := r.IntN(len(inserted[v]))
+				p := inserted[v][i]
+				inserted[v][i] = inserted[v][len(inserted[v])-1]
+				inserted[v] = inserted[v][:len(inserted[v])-1]
+				if !root.Delete(p) {
+					t.Fatalf("seed %d step %d: Delete(%v) not found", seed, step, p)
+				}
+				delete(m, p)
+			case r.IntN(10) == 0: // delete, probably missing
+				p := random.ClusterPrefix(r, is4)
+				_, want := m[p]
+				if got := root.Delete(p); got != want {
+					t.Fatalf("seed %d step %d: Delete(%v) = %v, want %v", seed, step, p, got, want)
+				}
+				delete(m, p)
+				if want { // keep the list of inserted prefixes in sync
+					for i, q := range inserted[v] {
+						if q == p {
+							inserted[v] = append(inserted[v][:i], inserted[v][i+1:]...)
+							break
+						}
+					}
+				}
+			default:
+				p := random.ClusterPrefix(r, is4)
+				_, want := m[p]
+				if !want {
+					inserted[v] = append(inserted[v], p)
+				}
+				if got := root.Insert(p, step); got != want {
+					t.Fatalf("seed %d step %d: Insert(%v) exists = %v, want %v", seed, step, p, got, want)
+				}
+				m[p] = step
+			}
+
+			if step%50 != 0 {
+				continue
+			}
+			for i, is4 := range []bool{true, false} {
+				if got := checkInvariants(t, roots[i], is4); got != len(models[i]) {
+					t.Fatalf("seed %d step %d: counted %d prefixes, want %d", seed, step, got, len(models[i]))
+				}
+			}
+		}
+
+		// delete everything, the roots must be empty again
+		for v := range 2 {
+			for p := range models[v] {
+				roots[v].Delete(p)
+			}
+			if !roots[v].IsEmpty() {
+				t.Fatalf("seed %d: root not empty after deleting all prefixes", seed)
+			}
+		}
+	}
+}
+
+// TestCanonical: the structure depends only on the prefix set.
+func TestCanonical(t *testing.T) {
+	t.Parallel()
+	for seed := range uint64(100) {
+		r := rand.New(rand.NewPCG(seed, 99))
+		is4 := seed%2 == 0
+
+		var set []netip.Prefix
+		seen := map[netip.Prefix]bool{}
+		for len(set) < 300 {
+			if p := random.ClusterPrefix(r, is4); !seen[p] {
+				seen[p] = true
+				set = append(set, p)
+			}
+		}
+
+		ref := new(Node[int])
+		for _, p := range set {
+			ref.Insert(p, 1)
+		}
+		want := dump(ref, is4)
+
+		for range 5 {
+			// shuffled order plus noise prefixes, deleted again afterwards
+			n := new(Node[int])
+			var noise []netip.Prefix
+			for i, j := range r.Perm(len(set)) {
+				n.Insert(set[j], 1)
+				if i%3 == 0 {
+					if p := random.ClusterPrefix(r, is4); !seen[p] {
+						n.Insert(p, 1)
+						noise = append(noise, p)
+					}
+				}
+			}
+			for _, p := range noise {
+				n.Delete(p)
+			}
+			if got := dump(n, is4); got != want {
+				t.Fatalf("seed %d: structure depends on history\nwant:\n%s\ngot:\n%s", seed, want, got)
+			}
+		}
+	}
+}
+
+// TestNoChains: the motivating case, two IPv6 host routes that differ only
+// in the last octet need a single node, not a chain of 16.
+func TestNoChains(t *testing.T) {
+	t.Parallel()
+	n := new(Node[int])
+	n.Insert(mpp("2001:db8::1/128"), 1)
+	n.Insert(mpp("2001:db8::2/128"), 2)
+
+	want := "::/0 pfxs=[]\n  ~2001:db8::/120 pfxs=[] fringe=2001:db8::1/128 fringe=2001:db8::2/128\n"
+	if got := dump(n, false); got != want {
+		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
+	}
+
+	n.Delete(mpp("2001:db8::2/128"))
+	want = "::/0 pfxs=[] leaf=2001:db8::1/128\n"
+	if got := dump(n, false); got != want {
+		t.Fatalf("after delete got:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+// TestDocJumpSplit keeps the jump split example in doc.go honest.
+func TestDocJumpSplit(t *testing.T) {
+	t.Parallel()
+	n := new(Node[int])
+	n.Insert(mpp("2001:c00::/24"), 1)         // forces a node at depth 2, base 2001::/16
+	n.Insert(mpp("2001:db8:1:0:100::/72"), 2) // two prefixes below 2001:db8:1::/64,
+	n.Insert(mpp("2001:db8:1:0:200::/72"), 3) // a node at depth 8 behind a jump
+
+	want := "::/0 pfxs=[]\n" +
+		"  ~2001::/16 pfxs=[] fringe=2001:c00::/24\n" +
+		"  ~  ~2001:db8:1::/64 pfxs=[] fringe=2001:db8:1:0:100::/72 fringe=2001:db8:1:0:200::/72\n"
+	if got := dump(n, false); got != want {
+		t.Fatalf("before split, got:\n%s\nwant:\n%s", got, want)
+	}
+
+	// the jump from depth 2 to depth 8 is split at depth 5, the old skip
+	// object hangs below the new node mid
+	n.Insert(mpp("2001:db8:9::/64"), 4)
+	want = "::/0 pfxs=[]\n" +
+		"  ~2001::/16 pfxs=[] fringe=2001:c00::/24\n" +
+		"  ~  ~2001:db8::/40 pfxs=[] leaf=2001:db8:9::/64\n" +
+		"  ~  ~  ~2001:db8:1::/64 pfxs=[] fringe=2001:db8:1:0:100::/72 fringe=2001:db8:1:0:200::/72\n"
+	if got := dump(n, false); got != want {
+		t.Fatalf("after split, got:\n%s\nwant:\n%s", got, want)
+	}
+
+	// and back: deleting the new prefix merges mid away again
+	n.Delete(mpp("2001:db8:9::/64"))
+	want = "::/0 pfxs=[]\n" +
+		"  ~2001::/16 pfxs=[] fringe=2001:c00::/24\n" +
+		"  ~  ~2001:db8:1::/64 pfxs=[] fringe=2001:db8:1:0:100::/72 fringe=2001:db8:1:0:200::/72\n"
+	if got := dump(n, false); got != want {
+		t.Fatalf("after merge, got:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestEdgeCases(t *testing.T) {
+	t.Parallel()
+	n4, n6 := new(Node[int]), new(Node[int])
+
+	// default routes go into the root prefix table
+	n4.Insert(mpp("0.0.0.0/0"), 1)
+	n6.Insert(mpp("::/0"), 2)
+	if n4.Prefixes.Len() != 1 || n6.Prefixes.Len() != 1 {
+		t.Error("default routes not in the root prefix tables")
+	}
+
+	// /32 and /31 on the same path: the /32 ends as fringe at depth 3
+	n4.Insert(mpp("10.0.0.0/32"), 3)
+	n4.Insert(mpp("10.0.0.0/31"), 4)
+	want := "0.0.0.0/0 pfxs=[1]\n  ~10.0.0.0/24 pfxs=[128] fringe=10.0.0.0/32\n"
+	if got := dump(n4, true); got != want {
+		t.Errorf("/31 and /32, got:\n%s\nwant:\n%s", got, want)
+	}
+
+	// update reports existence and keeps the structure
+	if !n4.Insert(mpp("10.0.0.0/31"), 5) || !n4.Insert(mpp("10.0.0.0/32"), 6) {
+		t.Error("update reported as new")
+	}
+	if got := dump(n4, true); got != want {
+		t.Errorf("after update, got:\n%s\nwant:\n%s", got, want)
+	}
+
+	// deleting a missing prefix below an existing jump or leaf
+	if n4.Delete(mpp("10.0.1.0/32")) || n4.Delete(mpp("10.0.0.0/30")) {
+		t.Error("missing prefix reported as deleted")
+	}
+
+	checkInvariants(t, n4, true)
+	checkInvariants(t, n6, false)
+}
+
+func TestU128(t *testing.T) {
+	t.Parallel()
+	a := ToU128(mpa("2001:db8:1:2:3:4:5:6"))
+	for d := range 17 {
+		hi, lo := masks(d)
+		ones := 0
+		for _, w := range []uint64{hi, lo} {
+			for i := range 64 {
+				if w>>i&1 == 1 {
+					ones++
+				}
+			}
+		}
+		if ones != d*8 {
+			t.Fatalf("masks(%d) has %d ones", d, ones)
+		}
+	}
+	if got := a.addr(false); got != mpa("2001:db8:1:2:3:4:5:6") {
+		t.Fatalf("roundtrip v6: %v", got)
+	}
+	if got := ToU128(mpa("192.0.2.1")).addr(true); got != mpa("192.0.2.1") {
+		t.Fatalf("roundtrip v4: %v", got)
+	}
+	if got := a.octet(1); got != 0x01 {
+		t.Fatalf("octet(1) = %#x", got)
+	}
+	if got := a.withOctet(15, 0xff).octet(15); got != 0xff {
+		t.Fatalf("withOctet = %#x", got)
+	}
+	if got := commonOctets(a, a); got != 16 {
+		t.Fatalf("commonOctets equal = %d", got)
+	}
+	if got := commonOctets(a, a.withOctet(9, 0xaa)); got != 9 {
+		t.Fatalf("commonOctets = %d", got)
+	}
+}
+
+// TestOctetsToU128 checks the conversions from octets against the ones
+// from netip.Addr.
+func TestOctetsToU128(t *testing.T) {
+	t.Parallel()
+	r := rand.New(rand.NewPCG(7, 7))
+	for range 10_000 {
+		var a16 [16]byte
+		for i := range a16 {
+			a16[i] = byte(r.Uint32())
+		}
+		ip6 := netip.AddrFrom16(a16)
+		if got, want := OctetsToU128(ip6.AsSlice()), ToU128v6(ip6); got != want {
+			t.Fatalf("OctetsToU128(%v) = %v, want %v", ip6, got, want)
+		}
+		ip4 := netip.AddrFrom4([4]byte(a16[:4]))
+		if got, want := OctetsToU128(ip4.AsSlice()), ToU128v4(ip4); got != want {
+			t.Fatalf("OctetsToU128(%v) = %v, want %v", ip4, got, want)
+		}
+	}
+}
