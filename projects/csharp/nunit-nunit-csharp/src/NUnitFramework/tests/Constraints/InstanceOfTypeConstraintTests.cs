@@ -1,0 +1,107 @@
+// Copyright (c) Charlie Poole, Rob Prouse and Contributors. MIT License - see LICENSE.txt
+
+using System.Collections.Generic;
+using NUnit.Framework.Constraints;
+using NUnit.Framework.Internal;
+using NUnit.TestData;
+
+namespace NUnit.Framework.Tests.Constraints
+{
+    [TestFixtureSource(nameof(GetInstanceOfTypeConstraints))]
+    public class InstanceOfTypeConstraintTests : ConstraintTestBase
+    {
+        private static IEnumerable<TestFixtureData> GetInstanceOfTypeConstraints()
+        {
+            yield return new TestFixtureData(new InstanceOfTypeConstraint<D1>())
+                .SetArgDisplayNames("generic");
+            yield return new TestFixtureData(new InstanceOfTypeConstraint(typeof(D1)))
+                .SetArgDisplayNames("non-generic");
+        }
+
+        public InstanceOfTypeConstraintTests(Constraint constraint)
+        {
+            TheConstraint = constraint;
+        }
+
+        protected override Constraint TheConstraint { get; }
+
+        [SetUp]
+        public void SetUp()
+        {
+            ExpectedDescription = $"instance of <{typeof(D1)}>";
+            StringRepresentation = $"<instanceof {typeof(D1)}>";
+        }
+
+#pragma warning disable IDE0052 // Remove unread private members
+        private static readonly object[] SuccessData = new object[] { new D1(), new D2() };
+        private static readonly object[] FailureData = new object[]
+        {
+            new TestCaseData(new B(), $"<{typeof(B).FullName}>")
+        };
+#pragma warning restore IDE0052 // Remove unread private members
+
+        private class B
+        {
+        }
+
+        private class D1 : B
+        {
+        }
+
+        private class D2 : D1
+        {
+        }
+    }
+
+    [TestFixture]
+    public class InstanceOfTypeConstraintTests_GeneralCases
+    {
+        [TestCaseSource(typeof(UnionTestData), nameof(UnionTestData.InitializedWithDerivedUnionMemberTestCases))]
+        public void CanUseWithUnions<TUnion>(TUnion u)
+        {
+            Assert.That(u, Is.InstanceOf<UnionMember>());
+            Assert.That(u, Is.Not.InstanceOf<TUnion>());
+            Assert.That(u, Is.Not.InstanceOf<int>());
+
+            Assert.That(u, Is.InstanceOf(typeof(UnionMember)));
+            Assert.That(u, Is.Not.InstanceOf(typeof(TUnion)));
+            Assert.That(u, Is.Not.InstanceOf(typeof(int)));
+        }
+
+        [TestCaseSource(typeof(UnionTestData), nameof(UnionTestData.InitializedWithDerivedUnionMemberTestCases))]
+        public void CanUseWithUnionsOfDerivedTypes<TUnion>(TUnion u)
+        {
+            Assert.That(u, Is.InstanceOf<UnionMember>());
+            Assert.That(u, Is.InstanceOf<DerivedUnionMember>());
+
+            Assert.That(u, Is.InstanceOf(typeof(UnionMember)));
+            Assert.That(u, Is.InstanceOf(typeof(DerivedUnionMember)));
+        }
+
+        [TestCaseSource(typeof(UnionTestData), nameof(UnionTestData.InitializedWithInt32TestCases))]
+        public void CanUseWithUnionsValueType<TUnion>(TUnion u)
+        {
+            Assert.That(u, Is.Not.InstanceOf<UnionMember>());
+            Assert.That(u, Is.Not.InstanceOf<TUnion>());
+            Assert.That(u, Is.InstanceOf<int>());
+
+            Assert.That(u, Is.Not.InstanceOf(typeof(UnionMember)));
+            Assert.That(u, Is.Not.InstanceOf(typeof(TUnion)));
+            Assert.That(u, Is.InstanceOf(typeof(int)));
+        }
+
+        [TestCaseSource(typeof(UnionTestData), nameof(UnionTestData.InitializedWithUnionMemberTestCases))]
+        public void FailureMessagesUseContainedUnionType<TUnion>(TUnion u)
+        {
+            ConstraintAssert.MatchesFailureMessage(
+                u,
+                Is.InstanceOf<int>(),
+                Does.Contain(typeof(UnionMember).Name).And.Not.Contain(typeof(TUnion).Name));
+
+            ConstraintAssert.MatchesFailureMessage(
+                u,
+                Is.InstanceOf(typeof(int)),
+                Does.Contain(typeof(UnionMember).Name).And.Not.Contain(typeof(TUnion).Name));
+        }
+    }
+}

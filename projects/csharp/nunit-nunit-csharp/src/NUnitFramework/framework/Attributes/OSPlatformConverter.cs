@@ -1,0 +1,87 @@
+// Copyright (c) Charlie Poole, Rob Prouse and Contributors. MIT License - see LICENSE.txt
+
+#if !NETFRAMEWORK
+
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Reflection;
+using System.Runtime.Versioning;
+using NUnit.Framework.Interfaces;
+
+namespace NUnit.Framework
+{
+    /// <summary>
+    /// Converts <see cref="OSPlatformAttribute"/> to <see cref="NetPlatformAttribute"/>
+    /// which can be applied to tests.
+    /// </summary>
+    internal static class OSPlatformConverter
+    {
+        /// <summary>
+        /// Converts one or more .NET 5+ <see cref="OSPlatformAttribute"/>s into a single NUnit <see cref="NetPlatformAttribute"/>.
+        /// </summary>
+        /// <remarks>
+        /// Other <see cref="IApplyToTest"/> attributes are passed through unconverted.
+        /// </remarks>
+        /// <param name="provider">The type we want the attributes from.</param>
+        /// <returns>All attributes with <see cref="OSPlatformAttribute"/>s translated into <see cref="NetPlatformAttribute"/>.</returns>
+        public static IEnumerable<IApplyToTest> RetrieveAndConvert(this ICustomAttributeProvider provider)
+        {
+            IApplyToTest[] applyToTestAttributes = provider.GetAttributes<IApplyToTest>(inherit: true);
+
+            OSPlatformAttribute[] osPlatformAttributes = provider.GetAttributes<OSPlatformAttribute>(inherit: true);
+
+            return Convert(osPlatformAttributes, applyToTestAttributes);
+        }
+
+        internal static IEnumerable<IApplyToTest> Convert(OSPlatformAttribute[] osPlatformAttributes, IApplyToTest[] applyToTestAttributes)
+        {
+            var includes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var excludes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            // Filter out the NetPlatform Attributes
+            foreach (var attribute in applyToTestAttributes)
+            {
+                if (attribute is NetPlatformAttribute netPlatformAttribute)
+                {
+                    includes.UnionWith(netPlatformAttribute.Includes);
+                    excludes.UnionWith(netPlatformAttribute.Excludes);
+                }
+                else
+                {
+                    // Return others
+                    yield return attribute;
+                }
+            }
+
+            // Translate OSPlatformAttribute
+            foreach (var osPlatformAttribute in osPlatformAttributes)
+            {
+                string platformName = osPlatformAttribute.PlatformName;
+
+                if (osPlatformAttribute is SupportedOSPlatformAttribute)
+                {
+                    includes.Add(platformName);
+                }
+                else if (osPlatformAttribute is UnsupportedOSPlatformAttribute)
+                {
+                    excludes.Add(platformName);
+                }
+
+                // Ignore others, e.g. SupportedOSPlatformGuard
+            }
+
+            // Compile all platform attributes into a single one
+            if (includes.Count > 0 || excludes.Count > 0)
+            {
+                yield return new NetPlatformAttribute
+                {
+                    Includes = includes.ToArray(),
+                    Excludes = excludes.ToArray(),
+                };
+            }
+        }
+    }
+}
+
+#endif

@@ -1,0 +1,76 @@
+// Copyright (c) Charlie Poole, Rob Prouse and Contributors. MIT License - see LICENSE.txt
+
+// ReSharper disable CheckNamespace
+namespace NUnit.Framework
+{
+    /// <summary>
+    /// Abstract base for attributes that are used to include tests in
+    /// the test run based on environmental settings.
+    /// </summary>
+    public abstract class IncludeExcludeAttribute : NUnitAttribute
+    {
+        /// <summary>
+        /// Constructor with no included items specified, for use
+        /// with named property syntax.
+        /// </summary>
+        protected IncludeExcludeAttribute()
+        {
+        }
+
+        /// <summary>
+        /// Constructor taking one or more included items
+        /// </summary>
+        /// <param name="include">Comma-delimited list of included items</param>
+        protected IncludeExcludeAttribute(string? include)
+        {
+            Include = include;
+        }
+
+        /// <summary>
+        /// Constructor taking an array of included items
+        /// </summary>
+        /// <param name="includes">Array included items</param>
+        protected IncludeExcludeAttribute(string[] includes)
+        {
+            Includes = includes;
+        }
+
+        private static readonly char[] CommaCharacter = [','];
+
+        /// <summary>
+        /// Name of the item that is needed in order for
+        /// a test to run. Multiple items may be given,
+        /// separated by a comma.
+        /// </summary>
+        public string? Include
+        {
+            get => Includes.Length > 0 ? string.Join(",", Includes) : null;
+            set => Includes = value?.Split(CommaCharacter) ?? [];
+        }
+
+        /// <summary>
+        /// Name of the item to be excluded. Multiple items
+        /// may be given, separated by a comma.
+        /// </summary>
+        public string? Exclude
+        {
+            get => Excludes.Length > 0 ? string.Join(",", Excludes) : null;
+            set => Excludes = value?.Split(CommaCharacter) ?? [];
+        }
+
+        /// <summary>
+        /// An array of items to be included.
+        /// </summary>
+        public string[] Includes { get; set; } = [];
+
+        /// <summary>
+        /// An array of items to be excluded.
+        /// </summary>
+        public string[] Excludes { get; set; } = [];
+
+        /// <summary>
+        /// The reason for including or excluding the test
+        /// </summary>
+        public string? Reason { get; set; }
+    }
+}
