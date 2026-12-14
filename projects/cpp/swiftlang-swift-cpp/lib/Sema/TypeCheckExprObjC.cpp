@@ -1,0 +1,368 @@
+//===--- TypeCheckExprObjC.cpp - Type Checking for ObjC Expressions -------===//
+//
+// This source file is part of the Swift.org open source project
+//
+// Copyright (c) 2014 - 2017 Apple Inc. and the Swift project authors
+// Licensed under Apache License v2.0 with Runtime Library Exception
+//
+// See https://swift.org/LICENSE.txt for license information
+// See https://swift.org/CONTRIBUTORS.txt for the list of Swift project authors
+//
+//===----------------------------------------------------------------------===//
+//
+// This file implements semantic analysis for Objective-C-specific
+// expressions.
+//
+//===----------------------------------------------------------------------===//
+#include "TypeChecker.h"
+#include "TypoCorrection.h"
+#include "swift/AST/TypeCheckRequests.h"
+#include "swift/Basic/Assertions.h"
+
+using namespace swift;
+
+Expr *
+ObjCKeyPathStringRequest::evaluate(Evaluator &evaluator, KeyPathExpr *expr,
+                                   DeclContext *dc) const {
+  ASSERT(expr->isObjC() && "native keypaths not type-checked this way");
+
+  // ObjC #keyPath only makes sense when we have the Objective-C runtime.
+  auto &Context = dc->getASTContext();
+  auto &diags = Context.Diags;
+  if (!Context.LangOpts.EnableObjCInterop) {
+    diags.diagnose(expr->getLoc(), diag::expr_keypath_no_objc_runtime);
+
+    return new (Context) StringLiteralExpr("", expr->getSourceRange(),
+                                           /*Implicit=*/true);
+  }
+
+  // The key path string we're forming.
+  SmallString<32> keyPathScratch;
+  llvm::raw_svector_ostream keyPathOS(keyPathScratch);
+
+  // Captures the state of semantic resolution.
+  enum State {
+    Beginning,
+    ResolvingType,
+    ResolvingProperty,
+    ResolvingDictionary,
+  } state = Beginning;
+  
+  /// Determine whether we are currently resolving a property.
+  auto isResolvingProperty = [&] {
+    switch (state) {
+    case Beginning:
+    case ResolvingType:
+      return false;
+
+    case ResolvingProperty:
+    case ResolvingDictionary:
+      return true;
+    }
+
+    llvm_unreachable("Unhandled State in switch.");
+  };
+
+  // The type of AnyObject, which is used whenever we don't have
+  // sufficient type information.
+  Type anyObjectType = Context.getAnyObjectType();
+
+  // Local function to update the state after we've resolved a
+  // component.
+  Type currentType;
+  auto updateState = [&](bool isProperty, Type newType) {
+    // Strip off optionals.
+    newType = newType->lookThroughAllOptionalTypes();
+
+    // If updating to a type, just set the new type; there's nothing
+    // more to do.
+    if (!isProperty) {
+      assert(state == Beginning || state == ResolvingType);
+      state = ResolvingType;
+      currentType = newType;
+      return;
+    }
+
+    // We're updating to a property. Determine whether we're looking
+    // into a bridged Swift collection of some sort.
+    if (auto boundGeneric = newType->getAs<NominalType>()) {
+      if (boundGeneric->isArray() || boundGeneric->isSet()) {
+        // Further lookups into the element type.
+        state = ResolvingProperty;
+        currentType = boundGeneric->getGenericArgs()[0];
+        return;
+      }
+
+      // Dictionary<K, V>
+      if (boundGeneric->isDictionary()) {
+        // Key paths look into the keys of a dictionary; further
+        // lookups into the value type.
+        state = ResolvingDictionary;
+        currentType = boundGeneric->getGenericArgs()[1];
+        return;
+      }
+    }
+
+    // Determine whether we're looking into a Foundation collection.
+    if (auto classDecl = newType->getClassDecl()) {
+      if (classDecl->isObjC() && classDecl->hasClangNode()) {
+        SmallString<32> scratch;
+        StringRef objcClassName = classDecl->getObjCRuntimeName(scratch);
+
+        if (objcClassName == "NSArray" || objcClassName == "NSSet") {
+          // The element type is unknown, so use AnyObject.
+          state = ResolvingProperty;
+          currentType = anyObjectType;
+          return;
+        }
+
+        // NSDictionary
+        if (objcClassName == "NSDictionary") {
+          // Key paths look into the keys of a dictionary; there's no
+          // type to help us here.
+          state = ResolvingDictionary;
+          currentType = anyObjectType;
+          return;
+        }
+      }
+    }
+
+    // It's just a property.
+    state = ResolvingProperty;
+    currentType = newType;
+  };
+  
+  // Local function to perform name lookup for the current index.
+  auto performLookup = [&](DeclNameRef componentName,
+                           SourceLoc componentNameLoc,
+                           Type &lookupType) -> LookupResult {
+    if (state == Beginning) {
+      return TypeChecker::lookupUnqualified(dc, componentName,
+                                            componentNameLoc);
+    }
+    assert(currentType && "Non-beginning state must have a type");
+    if (!currentType->mayHaveMembers())
+      return LookupResult();
+
+    // Determine the type in which the lookup should occur. If we have
+    // a bridged value type, this will be the Objective-C class to
+    // which it is bridged.
+    if (auto bridgedClass = Context.getBridgedToObjC(dc, currentType))
+      lookupType = bridgedClass;
+    else
+      lookupType = currentType;
+
+    // Look for a member with the given name within this type.
+    return TypeChecker::lookupMember(dc, lookupType, componentName);
+  };
+
+  // Local function to print a component to the string.
+  bool needDot = false;
+  auto printComponent = [&](DeclName component) {
+    if (needDot)
+      keyPathOS << ".";
+    else
+      needDot = true;
+
+    keyPathOS << component;
+  };
+
+  bool isInvalid = false;
+  SmallVector<KeyPathExpr::Component, 4> resolvedComponents;
+  
+  for (auto &component : expr->getComponents()) {
+    ASSERT(component.getKind() ==
+               KeyPathExpr::Component::Kind::UnresolvedMember &&
+           "#keyPath is parsed as a sequence of names");
+
+    auto componentNameLoc = component.getLoc();
+    auto componentName = component.getUnresolvedDeclName();
+    if (!componentName.isSimpleName()) {
+      diags.diagnose(componentNameLoc,
+                     diag::expr_unsupported_objc_key_path_compound_name);
+      isInvalid = true;
+      break;
+    }
+
+    // If we are resolving into a dictionary, any component is
+    // well-formed because the keys are unknown dynamically.
+    if (state == ResolvingDictionary) {
+      // Just print the component unchanged; there's no checking we
+      // can do here.
+      printComponent(componentName.getBaseName());
+
+      // From here, we're resolving a property. Use the current type.
+      updateState(/*isProperty=*/true, currentType);
+
+      auto resolved = KeyPathExpr::Component::
+        forDictionaryKey(componentName, currentType, componentNameLoc);
+      resolvedComponents.push_back(resolved);
+      continue;
+    }
+
+    // Look for this component.
+    Type lookupType;
+    LookupResult lookup = performLookup(componentName, componentNameLoc,
+                                        lookupType);
+
+    // If we didn't find anything, try to apply typo-correction.
+    bool resultsAreFromTypoCorrection = false;
+    if (!lookup) {
+      TypoCorrectionResults corrections(componentName,
+                                        DeclNameLoc(componentNameLoc));
+      TypeChecker::performTypoCorrection(dc, DeclRefKind::Ordinary, lookupType,
+                            (lookupType ? defaultMemberTypeLookupOptions
+                                        : defaultUnqualifiedLookupOptions),
+                            corrections);
+
+      if (currentType)
+        diags.diagnose(componentNameLoc, diag::could_not_find_type_member,
+                       currentType, componentName);
+      else
+        diags.diagnose(componentNameLoc, diag::cannot_find_in_scope,
+                       componentName, false);
+
+      // Note all the correction candidates.
+      corrections.noteAllCandidates();
+      corrections.addAllCandidatesToLookup(lookup);
+
+      isInvalid = true;
+      if (!lookup) break;
+
+      // Remember that these are from typo correction.
+      resultsAreFromTypoCorrection = true;
+    }
+
+    // If we have more than one result, filter out unavailable or
+    // obviously unusable candidates.
+    if (lookup.size() > 1) {
+      lookup.filter([&](LookupResultEntry result, bool isOuter) -> bool {
+          // Drop unavailable candidates.
+          if (result.getValueDecl()->isUnavailable())
+            return false;
+
+          // Drop non-property, non-type candidates.
+          if (!isa<VarDecl>(result.getValueDecl()) &&
+              !isa<TypeDecl>(result.getValueDecl()))
+            return false;
+
+          return true;
+      });
+    }
+
+    // If we *still* have more than one result, fail.
+    if (lookup.size() > 1) {
+      // Don't diagnose ambiguities if the results are from typo correction.
+      if (resultsAreFromTypoCorrection)
+        break;
+
+      if (lookupType)
+        diags.diagnose(componentNameLoc, diag::ambiguous_member_overload_set,
+                       componentName);
+      else
+        diags.diagnose(componentNameLoc, diag::ambiguous_decl_ref,
+                       componentName);
+
+      for (auto result : lookup) {
+        diags.diagnose(result.getValueDecl(), diag::decl_declared_here,
+                       result.getValueDecl());
+      }
+      isInvalid = true;
+      break;
+    }
+
+    auto found = lookup.front().getValueDecl();
+
+    // Handle property references.
+    if (auto var = dyn_cast<VarDecl>(found)) {
+      // Resolve this component to the variable we found.
+      auto varRef = ConcreteDeclRef(var);
+      Type varTy = var->getInterfaceType();
+
+      // Updates currentType
+      updateState(/*isProperty=*/true, varTy);
+
+      auto resolved = KeyPathExpr::Component::forMember(varRef, currentType,
+                                                        componentNameLoc);
+      resolvedComponents.push_back(resolved);
+
+      // Check that the property is @objc.
+      if (!var->isObjC()) {
+        diags.diagnose(componentNameLoc, diag::expr_keypath_non_objc_property,
+                       var->getName());
+        if (var->getLoc().isValid() && var->getDeclContext()->isTypeContext()) {
+          diags.diagnose(var, diag::make_decl_objc, var)
+              .fixItInsert(var->getAttributeInsertionLoc(false), "@objc ");
+        }
+      } else {
+        // FIXME: Warn about non-KVC-compliant getter/setter names?
+      }
+
+      // Print the Objective-C property name.
+      printComponent(var->getObjCPropertyName());
+      continue;
+    }
+
+    // Handle type references.
+    if (auto type = dyn_cast<TypeDecl>(found)) {
+      // We cannot refer to a type via a property.
+      if (isResolvingProperty()) {
+        diags.diagnose(componentNameLoc, diag::expr_keypath_type_of_property,
+                       componentName, currentType);
+        isInvalid = true;
+        break;
+      }
+
+      // We cannot refer to a generic type.
+      if (type->getDeclaredInterfaceType()->hasTypeParameter()) {
+        diags.diagnose(componentNameLoc, diag::expr_keypath_generic_type,
+                       type->getName());
+        isInvalid = true;
+        break;
+      }
+
+      Type newType;
+      if (lookupType && !lookupType->isAnyObject()) {
+        newType = type->getDeclaredInterfaceType().subst(
+            lookupType->getContextSubstitutionMap(
+                type->getDeclContext()));
+      } else {
+        newType = type->getDeclaredInterfaceType();
+      }
+      if (!newType) {
+        isInvalid = true;
+        break;
+      }
+
+      // Updates currentType based on newType.
+      updateState(/*isProperty=*/false, newType);
+
+      // Resolve this component to the type we found.
+      auto typeRef = ConcreteDeclRef(type);
+      auto resolved = KeyPathExpr::Component::forMember(typeRef, currentType,
+                                                        componentNameLoc);
+      resolvedComponents.push_back(resolved);
+
+      continue;
+    }
+
+    // Declarations that cannot be part of a key-path.
+    diags.diagnose(componentNameLoc, diag::expr_keypath_not_property, found,
+                   /*isForDynamicKeyPathMemberLookup=*/false);
+    isInvalid = true;
+    break;
+  }
+  // A successful check of an ObjC keypath shouldn't add or remove components,
+  // currently.
+  if (resolvedComponents.size() == expr->getComponents().size())
+    expr->setComponents(Context, resolvedComponents);
+
+  // Check for an empty key-path string.
+  auto keyPathString = keyPathOS.str();
+  if (keyPathString.empty() && !isInvalid)
+    diags.diagnose(expr->getLoc(), diag::expr_keypath_empty);
+
+  return new (Context) StringLiteralExpr(Context.AllocateCopy(keyPathString),
+                                         expr->getSourceRange(),
+                                         /*Implicit=*/true);
+}

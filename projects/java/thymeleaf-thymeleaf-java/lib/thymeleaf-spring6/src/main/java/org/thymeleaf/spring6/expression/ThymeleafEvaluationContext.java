@@ -1,0 +1,544 @@
+/*
+ * =============================================================================
+ *
+ *   Copyright (c) 2011-2026 Thymeleaf (http://www.thymeleaf.org)
+ *
+ *   Licensed under the Apache License, Version 2.0 (the "License");
+ *   you may not use this file except in compliance with the License.
+ *   You may obtain a copy of the License at
+ *
+ *       http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *   Unless required by applicable law or agreed to in writing, software
+ *   distributed under the License is distributed on an "AS IS" BASIS,
+ *   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *   See the License for the specific language governing permissions and
+ *   limitations under the License.
+ *
+ * =============================================================================
+ */
+package org.thymeleaf.spring6.expression;
+
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.List;
+
+import java.util.Set;
+import java.util.stream.Collectors;
+import org.springframework.beans.factory.BeanFactory;
+import org.springframework.context.ApplicationContext;
+import org.springframework.context.expression.BeanFactoryResolver;
+import org.springframework.context.expression.MapAccessor;
+import org.springframework.core.convert.ConversionService;
+import org.springframework.core.convert.TypeDescriptor;
+import org.springframework.util.ClassUtils;
+import org.springframework.expression.AccessException;
+import org.springframework.expression.BeanResolver;
+import org.springframework.expression.ConstructorResolver;
+import org.springframework.expression.EvaluationContext;
+import org.springframework.expression.EvaluationException;
+import org.springframework.expression.MethodExecutor;
+import org.springframework.expression.MethodResolver;
+import org.springframework.expression.PropertyAccessor;
+import org.springframework.expression.TypeLocator;
+import org.springframework.expression.TypedValue;
+import org.springframework.expression.spel.support.ReflectiveMethodResolver;
+import org.springframework.expression.spel.support.ReflectivePropertyAccessor;
+import org.springframework.expression.spel.support.SimpleEvaluationContext;
+import org.springframework.expression.spel.support.StandardEvaluationContext;
+import org.springframework.expression.spel.support.StandardTypeConverter;
+import org.springframework.expression.spel.support.StandardTypeLocator;
+import org.thymeleaf.context.IContext;
+import org.thymeleaf.expression.IExpressionObjects;
+import org.thymeleaf.spring6.view.ThymeleafView;
+import org.thymeleaf.standard.expression.StandardExpressionObjectFactory;
+import org.thymeleaf.util.ExpressionUtils;
+import org.thymeleaf.util.Validate;
+
+/**
+ * <p>
+ *   Thymeleaf's basic implementation of the {@link IThymeleafEvaluationContext} interface, which in turn extends
+ *   from Spring's {@link org.springframework.expression.EvaluationContext} interface.
+ * </p>
+ * <p>
+ *   This implementation adds Thymeleaf's own property accessors
+ *   (see {@link org.springframework.expression.PropertyAccessor}) for accessing
+ *   the {@link org.thymeleaf.context.IContext} object in which variables are stored.
+ * </p>
+ * <p>
+ *   Also, this evaluation context (which is usually instanced at the
+ *   {@link ThymeleafView} initialization) links the execution of expressions
+ *   with the available {@link BeanFactory} and {@link ConversionService} instances, used during evaluation.
+ * </p>
+ * <p>
+ *   Before executing a Spring EL expression using this evaluation context, it should be enriched with the
+ *   variables to be made accessible (like {@code #variableName}), using a
+ *   {@link ThymeleafEvaluationContextWrapper} object.
+ * </p>
+ *
+ * @author Daniel Fern&aacute;ndez
+ *
+ * @since 3.0.3
+ *
+ */
+public final class ThymeleafEvaluationContext
+            extends StandardEvaluationContext
+            implements IThymeleafEvaluationContext {
+
+    public static final String THYMELEAF_EVALUATION_CONTEXT_CONTEXT_VARIABLE_NAME = "thymeleaf::EvaluationContext";
+
+    static final Set<String> RESTRICTED_VARIABLE_NAMES =
+            Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
+                    StandardExpressionObjectFactory.CONTEXT_EXPRESSION_OBJECT_NAME,
+                    StandardExpressionObjectFactory.VARIABLES_EXPRESSION_OBJECT_NAME,
+                    StandardExpressionObjectFactory.ROOT_EXPRESSION_OBJECT_NAME,
+                    StandardExpressionObjectFactory.THIS_EXPRESSION_OBJECT_NAME,
+                    StandardExpressionObjectFactory.EXECUTION_INFO_OBJECT_NAME)));
+
+    // In restricted mode, these are only available through their restricted variant (if provided at all)
+    static final Set<String> RESTRICTED_VARIANT_VARIABLE_NAMES =
+            Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
+                    StandardExpressionObjectFactory.CONVERSIONS_EXPRESSION_OBJECT_NAME)));
+
+    private static final ReflectivePropertyAccessor REFLECTIVE_PROPERTY_ACCESSOR_INSTANCE =
+            new ThymeleafEvaluationContextACLPropertyAccessor();
+    private static final MapAccessor MAP_ACCESSOR_INSTANCE = new MapAccessor();
+    private static final TypeLocator TYPE_LOCATOR = new ThymeleafEvaluationContextACLTypeLocator();
+    private static final List<MethodResolver> METHOD_RESOLVERS =
+            Collections.singletonList(new ThymeleafEvaluationContextACLMethodResolver());
+
+
+    private final ApplicationContext applicationContext;
+    private final Set<Class<?>> allowedClassOverridesForViews;
+    private final String allowedClassOverridesKey;
+    private final SimpleEvaluationContext restrictedModeContext;
+
+    private IExpressionObjects expressionObjects = null;
+    private boolean variableAccessRestricted = false;
+
+
+
+    public ThymeleafEvaluationContext(final ApplicationContext applicationContext, final ConversionService conversionService) {
+        this(applicationContext, conversionService, null);
+    }
+
+
+    public ThymeleafEvaluationContext(final ApplicationContext applicationContext,
+                                      final ConversionService conversionService,
+                                      final Collection<Class<?>> allowedClassOverridesForViews) {
+
+        super();
+
+        Validate.notNull(applicationContext, "Application Context cannot be null");
+        // ConversionService CAN be null
+
+        this.applicationContext = applicationContext;
+        this.allowedClassOverridesForViews =
+                (allowedClassOverridesForViews != null && !allowedClassOverridesForViews.isEmpty()) ?
+                        Collections.unmodifiableSet(new HashSet<>(allowedClassOverridesForViews)) : Collections.emptySet();
+        this.allowedClassOverridesKey =
+                (this.allowedClassOverridesForViews.isEmpty() ?
+                        null :
+                        this.allowedClassOverridesForViews.stream().map(Class::getName).sorted().collect(Collectors.joining(",")));
+
+        this.setBeanResolver(new BeanFactoryResolver(applicationContext));
+        if (conversionService != null) {
+            this.setTypeConverter(new StandardTypeConverter(conversionService));
+        }
+
+        final List<PropertyAccessor> propertyAccessors = new ArrayList<>(5);
+        propertyAccessors.add(SPELContextPropertyAccessor.INSTANCE);
+        propertyAccessors.add(MAP_ACCESSOR_INSTANCE);
+
+        // Depending on whether custom class overrides are allowed, we will establish a custom type locator in order to
+        // forbid access to certain dangerous classes in expressions, as well as matching method resolver and property
+        // accessor instances.
+        final List<MethodResolver> aclMethodResolvers;
+        if (!this.allowedClassOverridesForViews.isEmpty()) {
+            propertyAccessors.add(new ThymeleafEvaluationContextACLPropertyAccessor(this.allowedClassOverridesForViews));
+            this.setTypeLocator(new ThymeleafEvaluationContextACLTypeLocator(this.allowedClassOverridesForViews));
+            aclMethodResolvers = Collections.singletonList(new ThymeleafEvaluationContextACLMethodResolver(this.allowedClassOverridesForViews));
+        } else {
+            propertyAccessors.add(REFLECTIVE_PROPERTY_ACCESSOR_INSTANCE);
+            this.setTypeLocator(TYPE_LOCATOR);
+            aclMethodResolvers = METHOD_RESOLVERS;
+        }
+        this.setMethodResolvers(aclMethodResolvers);
+        this.setPropertyAccessors(propertyAccessors);
+
+        // Build the SimpleEvaluationContext used in restricted mode: an empty evaluation context. This is because
+        // resolution of property accessors and ACL method resolvers will be delegated to the superclass to allow for
+        // customization by devs, and at the same time providing no constructor resolution at all, no type
+        // references (T(...)) and no bean references (@bean), all of which are already blocked by the
+        // expression-level checks but will also be blocked here, at the evaluation-context level.
+        this.restrictedModeContext = SimpleEvaluationContext.forPropertyAccessors().build();
+
+    }
+
+
+    public ApplicationContext getApplicationContext() {
+        return this.applicationContext;
+    }
+
+
+    /**
+     * <p>
+     *   Returns the classes that will be allowed to be used in SpEL expressions in views,
+     *   explicitly overriding the standard set of forbidden classes.
+     * </p>
+     *
+     * @return the classes that will be allowed to be used in expressions in views even if forbidden by default.
+     *
+     * @since 3.1.4
+     */
+    public Collection<Class<?>> getAllowedClassOverridesForViews() {
+        return this.allowedClassOverridesForViews;
+    }
+
+
+    /*
+     * Identifies the set of allowed class overrides (null if none), so that parsed expressions are only shared
+     * between evaluation contexts that allow the same classes.
+     */
+    String getAllowedClassOverridesKey() {
+        return this.allowedClassOverridesKey;
+    }
+
+
+
+
+    static Object lookupRestrictedVariant(final IExpressionObjects expressionObjects, final String name) {
+        final String restrictedName = name + IExpressionObjects.RESTRICTED_NAME_MODIFIER;
+        return (expressionObjects != null && expressionObjects.containsObject(restrictedName) ?
+                    expressionObjects.getObject(restrictedName) : null);
+    }
+
+
+    @Override
+    public Object lookupVariable(final String name) {
+        if (this.variableAccessRestricted) {
+            if (RESTRICTED_VARIABLE_NAMES.contains(name)) {
+                throw new EvaluationException(
+                        String.format("Access to variable '%s' is forbidden in this context.", name));
+            }
+            if (RESTRICTED_VARIANT_VARIABLE_NAMES.contains(name)) {
+                return lookupRestrictedVariant(this.expressionObjects, name);
+            }
+        }
+        if (this.expressionObjects != null && this.expressionObjects.containsObject(name)) {
+            final Object result = this.expressionObjects.getObject(name);
+            if (result != null) {
+                return result;
+            }
+        }
+        // fall back to superclass
+        return super.lookupVariable(name);
+    }
+
+
+
+
+    public boolean isVariableAccessRestricted() {
+        return this.variableAccessRestricted;
+    }
+
+    public void setVariableAccessRestricted(final boolean restricted) {
+        this.variableAccessRestricted = restricted;
+    }
+
+    public IExpressionObjects getExpressionObjects() {
+        return this.expressionObjects;
+    }
+
+    public void setExpressionObjects(final IExpressionObjects expressionObjects) {
+        this.expressionObjects = expressionObjects;
+    }
+
+
+    @Override
+    public List<ConstructorResolver> getConstructorResolvers() {
+        if (this.variableAccessRestricted) {
+            return this.restrictedModeContext.getConstructorResolvers();
+        }
+        return super.getConstructorResolvers();
+    }
+
+    @Override
+    public List<MethodResolver> getMethodResolvers() {
+        // We are not checking for variable access restrictions here as they are
+        // already handled at the expression level, and we need to allow method resolvers
+        // to be customizable.
+        return super.getMethodResolvers();
+    }
+
+    @Override
+    public List<PropertyAccessor> getPropertyAccessors() {
+        // We are not checking for variable access restrictions here as they are
+        // already handled at the expression level, and we need to allow property accessors
+        // to be customizable.
+        return super.getPropertyAccessors();
+    }
+
+    @Override
+    public TypeLocator getTypeLocator() {
+        if (this.variableAccessRestricted) {
+            return this.restrictedModeContext.getTypeLocator();
+        }
+        return super.getTypeLocator();
+    }
+
+    @Override
+    public BeanResolver getBeanResolver() {
+        if (this.variableAccessRestricted) {
+            return this.restrictedModeContext.getBeanResolver();
+        }
+        return super.getBeanResolver();
+    }
+
+
+    static final class ThymeleafEvaluationContextACLTypeLocator implements TypeLocator {
+
+        private final TypeLocator typeLocator;
+        private final boolean usesDynamicClassLoaderResolution;
+        private final Set<String> allowedClassOverridesForViews;
+
+        ThymeleafEvaluationContextACLTypeLocator() {
+            this(new StandardTypeLocator(), null);
+        }
+
+        ThymeleafEvaluationContextACLTypeLocator(final Set<Class<?>> allowedClassOverridesForViews) {
+            this(new StandardTypeLocator(), allowedClassOverridesForViews);
+        }
+
+        ThymeleafEvaluationContextACLTypeLocator(final TypeLocator typeLocator) {
+            this(typeLocator, null);
+        }
+
+        ThymeleafEvaluationContextACLTypeLocator(final TypeLocator typeLocator, final Set<Class<?>> allowedClassOverridesForViews) {
+            super();
+            // When wrapping a StandardTypeLocator, we bypass it at findType() time and resolve types using the
+            // thread's current context classloader instead. This avoids capturing a stale classloader at
+            // construction time, which may cause issues with environments providing dynamic class loading.
+            this.usesDynamicClassLoaderResolution = (typeLocator instanceof StandardTypeLocator);
+            this.typeLocator = this.usesDynamicClassLoaderResolution ? null : typeLocator;
+            this.allowedClassOverridesForViews =
+                    (allowedClassOverridesForViews == null || allowedClassOverridesForViews.isEmpty())?
+                            null : allowedClassOverridesForViews.stream().map(Class::getName).collect(Collectors.toSet());
+        }
+
+        @Override
+        public Class<?> findType(final String typeName) throws EvaluationException {
+            if (isTypeForbidden(typeName)) {
+                throw new EvaluationException(
+                        String.format("Access is forbidden for type '%s' in this expression context.", typeName));
+            }
+            if (this.usesDynamicClassLoaderResolution) {
+                try {
+                    return ClassUtils.forName(typeName, Thread.currentThread().getContextClassLoader());
+                } catch (final ClassNotFoundException e) {
+                    throw new EvaluationException("Type cannot be found '" + typeName + "'", e);
+                }
+            }
+            if (this.typeLocator == null) {
+                throw new EvaluationException("Type could not be located (no type locator configured): " + typeName);
+            }
+            return this.typeLocator.findType(typeName);
+        }
+
+        private boolean isTypeForbidden(final String typeName) {
+            if (!ExpressionUtils.isTypeForbidden(typeName)) {
+                return false;
+            }
+            if (this.allowedClassOverridesForViews == null) {
+                return true;
+            }
+            return !this.allowedClassOverridesForViews.contains(typeName);
+        }
+
+    }
+
+
+
+    static final class ThymeleafEvaluationContextACLPropertyAccessor extends ReflectivePropertyAccessor {
+
+        private final ReflectivePropertyAccessor propertyAccessor;
+        private final Set<Class<?>> allowedClassOverridesForViews;
+
+        ThymeleafEvaluationContextACLPropertyAccessor() {
+            this(null, null);
+        }
+
+        ThymeleafEvaluationContextACLPropertyAccessor(final Set<Class<?>> allowedClassOverridesForViews) {
+            this(null, allowedClassOverridesForViews);
+        }
+
+        ThymeleafEvaluationContextACLPropertyAccessor(final ReflectivePropertyAccessor propertyAccessor) {
+            this(propertyAccessor, null);
+        }
+
+        ThymeleafEvaluationContextACLPropertyAccessor(final ReflectivePropertyAccessor propertyAccessor,
+                                                      final Set<Class<?>> allowedClassOverridesForViews) {
+            super(false); // allowWrite = false
+            // propertyAccessor CAN be null
+            this.propertyAccessor = propertyAccessor;
+            this.allowedClassOverridesForViews =
+                    allowedClassOverridesForViews == null || allowedClassOverridesForViews.isEmpty() ?
+                            null : allowedClassOverridesForViews;
+        }
+
+
+        @Override
+        public boolean canRead(final EvaluationContext context, final Object targetObject, final String name) throws AccessException {
+
+            final boolean canRead;
+            if (this.propertyAccessor != null) {
+                canRead =  this.propertyAccessor.canRead(context, targetObject, name);
+            } else {
+                canRead = super.canRead(context, targetObject, name);
+            }
+
+            if (canRead) {
+                // We need to perform the check on the getter equivalent to the member being called
+                final String methodEquiv =
+                        ("empty".equals(name) || "blank".equals(name)) ?
+                            "is" + Character.toUpperCase(name.charAt(0)) + name.substring(1) :
+                            "get" + Character.toUpperCase(name.charAt(0)) + name.substring(1);
+
+                if (isMemberForbidden(targetObject, methodEquiv)) {
+                    throw new EvaluationException(
+                            String.format(
+                                    "Accessing member '%s' is forbidden for type '%s' in this expression context.",
+                                    name, targetObject.getClass()));
+                }
+            }
+
+            return canRead;
+
+        }
+
+        private boolean isMemberForbidden(final Object target, final String memberName) {
+            if (target == null || !ExpressionUtils.isMemberForbidden(target, memberName)) {
+                return false;
+            }
+            if (this.allowedClassOverridesForViews == null) {
+                return true;
+            }
+            for (final Class<?> clazz : this.allowedClassOverridesForViews) {
+                if (clazz.isInstance(target) || (target instanceof Class<?> && clazz.equals(target))) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+    }
+
+
+
+    static final class ThymeleafEvaluationContextACLMethodResolver extends ReflectiveMethodResolver {
+
+        private final ReflectiveMethodResolver methodResolver;
+        private final Set<Class<?>> allowedClassOverridesForViews;
+
+        ThymeleafEvaluationContextACLMethodResolver() {
+            this(null, null);
+        }
+
+        ThymeleafEvaluationContextACLMethodResolver(final Set<Class<?>> allowedClassOverridesForViews) {
+            this(null, allowedClassOverridesForViews);
+        }
+
+        ThymeleafEvaluationContextACLMethodResolver(final ReflectiveMethodResolver methodResolver) {
+            this(methodResolver, null);
+        }
+
+        ThymeleafEvaluationContextACLMethodResolver(final ReflectiveMethodResolver methodResolver,
+                                                    final Set<Class<?>> allowedClassOverridesForViews) {
+            super();
+            // methodResolver CAN be null
+            this.methodResolver = methodResolver;
+            this.allowedClassOverridesForViews =
+                    allowedClassOverridesForViews == null || allowedClassOverridesForViews.isEmpty() ?
+                            null : allowedClassOverridesForViews;
+        }
+
+        @Override
+        public MethodExecutor resolve(
+                final EvaluationContext context, final Object targetObject,
+                final String name, final List<TypeDescriptor> argumentTypes) throws AccessException {
+
+            final MethodExecutor methodExecutor;
+            if (this.methodResolver != null) {
+                methodExecutor = this.methodResolver.resolve(context, targetObject, name, argumentTypes);
+            } else {
+                methodExecutor = super.resolve(context, targetObject, name, argumentTypes);
+            }
+
+            if (methodExecutor != null) {
+                if (isMemberForbidden(targetObject, name)) {
+                    throw new EvaluationException(
+                            String.format(
+                                    "Calling method '%s' is forbidden for type '%s' in this expression context.",
+                                    name, targetObject.getClass()));
+                }
+                if (targetObject instanceof IContext) {
+                    checkContextMemberCallAllowed(context, name);
+                    // Resolved executors are cached in parsed expressions, which can be executed in different modes
+                    return new ContextMethodExecutor(methodExecutor, name);
+                }
+            }
+
+            return methodExecutor;
+
+        }
+
+        private static void checkContextMemberCallAllowed(final EvaluationContext context, final String name) {
+            if (!(context instanceof IThymeleafEvaluationContext)
+                    || ((IThymeleafEvaluationContext) context).isVariableAccessRestricted()) {
+                throw new EvaluationException(
+                        String.format(
+                                "Calling method '%s' of the context object is forbidden in this context.", name));
+            }
+        }
+
+        private static final class ContextMethodExecutor implements MethodExecutor {
+
+            private final MethodExecutor methodExecutor;
+            private final String name;
+
+            ContextMethodExecutor(final MethodExecutor methodExecutor, final String name) {
+                super();
+                this.methodExecutor = methodExecutor;
+                this.name = name;
+            }
+
+            @Override
+            public TypedValue execute(
+                    final EvaluationContext context, final Object target, final Object... arguments) throws AccessException {
+                checkContextMemberCallAllowed(context, this.name);
+                return this.methodExecutor.execute(context, target, arguments);
+            }
+
+        }
+
+        private boolean isMemberForbidden(final Object target, final String memberName) {
+            if (target == null || !ExpressionUtils.isMemberForbidden(target, memberName)) {
+                return false;
+            }
+            if (this.allowedClassOverridesForViews == null) {
+                return true;
+            }
+            for (final Class<?> clazz : this.allowedClassOverridesForViews) {
+                if (clazz.isInstance(target) || (target instanceof Class<?> && clazz.equals(target))) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+    }
+
+}
