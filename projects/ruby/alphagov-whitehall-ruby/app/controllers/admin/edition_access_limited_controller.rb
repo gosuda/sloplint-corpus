@@ -1,0 +1,65 @@
+class Admin::EditionAccessLimitedController < Admin::BaseController
+  before_action :find_edition
+  before_action :enforce_permissions!
+  before_action :clean_organisation_params, only: %i[update]
+
+  def edit; end
+
+  def update
+    @editorial_remark = edition_params.delete(:editorial_remark)
+    @edition.assign_attributes(edition_params)
+
+    if @editorial_remark.blank?
+      @edition.errors.add(:editorial_remark, t("errors.messages.blank"))
+      return render :edit
+    end
+
+    if updater.can_perform? && @edition.save
+      updater.perform!
+
+      EditorialRemark.create!(
+        edition: @edition,
+        body: "Access options updated by GDS Admin: #{@editorial_remark}",
+        author: current_user,
+        created_at: Time.zone.now,
+        updated_at: Time.zone.now,
+      )
+      redirect_to parent_or_document_search_path(@edition), notice: "Access updated for #{@edition.title}"
+    else
+      flash.now[:alert] = updater.failure_reason
+      render :edit
+    end
+  end
+
+private
+
+  def find_edition
+    @edition = Edition.find(params[:id])
+  end
+
+  def enforce_permissions!
+    enforce_permission!(:perform_administrative_tasks, Edition)
+  end
+
+  def edition_params
+    @edition_params ||= params
+      .fetch(:edition, {})
+      .permit(
+        :access_limiting,
+        :access_limiting_individual_emails,
+        :editorial_remark,
+        {
+          access_limiting_organisation_ids: [],
+        },
+      )
+  end
+
+  def clean_organisation_params
+    edition_params[:access_limiting_organisation_ids] = [] unless edition_params[:access_limiting] == "organisations"
+    edition_params[:access_limiting_individual_emails] = [] unless edition_params[:access_limiting] == "individuals"
+  end
+
+  def updater
+    @updater ||= Whitehall.edition_services.draft_updater(@edition)
+  end
+end

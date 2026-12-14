@@ -1,0 +1,92 @@
+require "gds_api/publishing_api"
+
+namespace :reslug do
+  desc "Change a person slug.\n
+
+  This rake task changes a person's slug in whitehall.
+
+  It performs the following steps:
+  - changes the person's slug
+  - republishes the person to Publishing API (automatically handles the redirect)"
+  task :person, %i[old_slug new_slug] => :environment do |_task, args|
+    person = Person.find_by!(slug: args[:old_slug])
+    DataHygiene::PersonReslugger.new(person, args[:new_slug]).run!
+  end
+
+  desc "Change a role slug (DANGER!).\n
+
+  This rake task changes a roles's slug in whitehall.
+
+  It performs the following steps:
+  - changes the role's slug
+  - republishes the role to Publishing API (automatically handles the redirect)"
+  task :role, %i[old_slug new_slug] => :environment do |_task, args|
+    role = Role.find_by!(slug: args[:old_slug])
+    DataHygiene::RoleReslugger.new(role, args[:new_slug]).run!
+  end
+
+  desc "Change a html attachment's slug in whitehall and redirect old slug\n
+  It performs the following steps:
+  - changes a html attachment slug
+  - republishes the document and attachment to Publishing API (automatically handles the redirect)"
+  task :html_attachment, %i[publication_document_id old_attachment_slug] => :environment do |_task, args|
+    document = Document.find(args.publication_document_id)
+    edition = document.editions.published.last
+    html_attachment = edition.attachments.find_by(slug: args.old_attachment_slug)
+
+    raise "Could not find existing attachment with slug /#{args.old_attachment_slug}" unless html_attachment
+
+    new_attachment_slug = html_attachment.title.to_slug.normalize.to_s
+
+    existing_attachment_with_slug = edition.attachments.find_by(slug: new_attachment_slug)
+
+    raise "Attachment with slug '#{new_attachment_slug}' already exists and has been not deleted. Delete this attachment first." if existing_attachment_with_slug
+
+    # need to hard delete attachment with the new slug if exists
+    # as FriendlyID will identify it as a conflict and append an
+    # index to the slug we want to use
+    edition.attachments.unscoped.deleted.delete_by(slug: new_attachment_slug)
+
+    html_attachment.update!(safely_resluggable: true)
+    html_attachment.update!(safely_resluggable: false)
+
+    Whitehall::PublishingApi.republish_async(html_attachment)
+
+    # send edition to publishing api
+    PublishingApiDocumentRepublishingJob.new.perform(document.id)
+  end
+
+  desc "Change the slug of a PolicyGroup"
+  task :policy_group, %i[old_slug new_slug] => :environment do |_task, args|
+    policy_group = PolicyGroup.find_by!(slug: args.old_slug)
+
+    policy_group.update!(slug: args.new_slug)
+
+    Whitehall::PublishingApi.republish_async(policy_group)
+  end
+
+  desc "Change the slug of a WorldLocation"
+  task :world_location, %i[old_slug new_slug] => :environment do |_task, args|
+    world_location = WorldLocation.find_by!(slug: args.old_slug)
+    world_location.update!(slug: args.new_slug)
+  end
+
+  desc "Change an organisation slug (DANGER!).\n
+
+  This rake task changes the slug of an organisation in whitehall.
+
+  It performs the following steps:
+  - updates the Organisation's slug
+  - republishes the org to Publishing API (which creates a redirect)
+  - republishes the org's corporate information pages"
+  task :organisation, %i[old_slug new_slug] => :environment do |_task, args|
+    organisation = Organisation.find_by!(slug: args[:old_slug])
+    DataHygiene::OrganisationReslugger.new(organisation, args[:new_slug]).run!
+  end
+
+  desc "Change the slug of a StatisticsAnnouncement"
+  task :statistics_annoucement, %i[old_slug new_slug] => :environment do |_task, args|
+    statistics_announcement = StatisticsAnnouncement.find_by!(slug: args.old_slug)
+    statistics_announcement.update!(slug: args.new_slug)
+  end
+end

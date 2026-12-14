@@ -1,0 +1,372 @@
+require "test_helper"
+
+class Admin::EditionAccessLimitedControllerTest < ActionController::TestCase
+  setup do
+    login_as :gds_admin
+  end
+
+  should_be_an_admin_controller
+
+  test "GET :edit should be forbidden unless user is a GDS Admin" do
+    edition = create(:consultation)
+    login_as :gds_editor
+    get :edit, params: { id: edition }
+    assert_response :forbidden
+  end
+
+  view_test "GET :edit should show radio buttons instead of checkbox" do
+    organisation = create(:organisation)
+    edition = create(
+      :consultation,
+      access_limiting: "none",
+      create_default_organisation: false,
+      lead_organisations: [organisation],
+    )
+
+    get :edit, params: { id: edition }
+
+    assert_select "input[name='edition[access_limiting]'][type=radio][value=none]"
+    assert_select "input[name='edition[access_limiting]'][type=radio][value=organisations]"
+    assert_select "input[name='edition[access_limiting]'][type=radio][value=individuals]"
+    assert_select "input[name='edition[access_limited]'][type=checkbox]", count: 0
+  end
+
+  view_test "GET :edit shows the persisted editions's access limiting value" do
+    organisation = create(:organisation)
+    edition = create(
+      :consultation,
+      access_limiting: "organisations",
+      create_default_organisation: false,
+      lead_organisations: [organisation],
+      access_limiting_organisation_ids: [organisation.id],
+    )
+
+    get :edit, params: { id: edition }
+
+    assert_select "input[name='edition[access_limiting]'][value='organisations'][checked=checked]"
+    assert_select "select[name='edition[access_limiting_organisation_ids][]']" do
+      assert_select "option[selected='selected'][value='#{organisation.id}']"
+    end
+  end
+
+  test "PATCH :update should be forbidden unless user is a GDS Admin" do
+    edition = create(:consultation)
+    login_as :gds_editor
+    patch :update, params: { id: edition }
+    assert_response :forbidden
+  end
+
+  test "PATCH :update changes access limiting from 'none' to 'organisations' and creates an editorial remark" do
+    organisation = create(:organisation)
+    edition = create(
+      :consultation,
+      access_limiting: "none",
+      create_default_organisation: false,
+      lead_organisations: [organisation],
+    )
+
+    editorial_remark = "Update access limiting to custom organisations."
+
+    patch :update,
+          params: {
+            id: edition,
+            edition: {
+              access_limiting: "organisations",
+              access_limiting_organisation_ids: [organisation.id.to_s],
+              editorial_remark: editorial_remark,
+            },
+          }
+
+    assert_redirected_to admin_editions_path
+    assert_equal "organisations", edition.reload.access_limiting
+    assert edition.access_limiting_organisations.exists?(id: organisation.id)
+    assert_equal "Access updated for #{edition.title}", flash[:notice]
+    assert_equal "Access options updated by GDS Admin: #{editorial_remark}", edition.editorial_remarks.last.body
+  end
+
+  test "PATCH :update changes access limiting from 'organisations' to 'none', clears access limiting organisations, and creates an editorial remark" do
+    organisation = create(:organisation)
+    edition = create(
+      :consultation,
+      access_limiting: "organisations",
+      create_default_organisation: false,
+      lead_organisations: [organisation],
+      access_limiting_organisation_ids: [organisation.id],
+    )
+    editorial_remark = "Removing access limited at the users request."
+
+    patch :update,
+          params: {
+            id: edition,
+            edition: {
+              access_limiting: "none",
+              access_limiting_organisation_ids: [organisation.id],
+              editorial_remark: editorial_remark,
+            },
+          }
+
+    assert_redirected_to admin_editions_path
+    assert_equal "none", edition.reload.access_limiting
+    assert_empty edition.access_limiting_organisations
+    assert_equal "Access updated for #{edition.title}", flash[:notice]
+    assert_equal "Access options updated by GDS Admin: #{editorial_remark}", edition.editorial_remarks.last.body
+  end
+
+  test "PATCH :update fails and re-renders edit template when editorial remark is not provided" do
+    organisation = create(:organisation)
+    edition = create(
+      :consultation,
+      access_limiting: "organisations",
+      create_default_organisation: false,
+      lead_organisations: [organisation],
+      access_limiting_organisation_ids: [organisation.id],
+    )
+
+    patch :update,
+          params: {
+            id: edition,
+            edition: {
+              editorial_remark: "",
+              access_limiting: "none",
+            },
+          }
+
+    assert_template :edit
+    assert_equal "organisations", edition.reload.access_limiting
+    assert_equal ["Editorial remark cannot be blank"], assigns(:edition).errors.full_messages
+  end
+
+  view_test "PATCH :update fails and renders edit template with submitted access limiting organisations, when access limiting organisations empty" do
+    organisation = create(:organisation)
+    edition = create(
+      :consultation,
+      access_limiting: "organisations",
+      create_default_organisation: false,
+      lead_organisations: [organisation],
+      access_limiting_organisation_ids: [organisation.id],
+    )
+
+    patch :update,
+          params: {
+            id: edition,
+            edition: {
+              access_limiting: "organisations",
+              access_limiting_organisation_ids: [""],
+              editorial_remark: "Test",
+            },
+          }
+
+    assert_template :edit
+    assert_select ".govuk-error-summary a", text: "Access limiting organisations must include at least one organisation", href: "#access_limiting_organisation_ids"
+    assert_select "form#edit_edition" do
+      assert_select "input[name='edition[access_limiting]'][value='organisations'][checked=checked]"
+      assert_select "select[name='edition[access_limiting_organisation_ids][]']" do
+        refute_select "option[selected='selected'][value='#{organisation.id}']"
+      end
+    end
+    assert_equal "organisations", edition.reload.access_limiting
+    assert edition.access_limiting_organisations.exists?(id: organisation.id)
+  end
+
+  test "PATCH :update clears access_limiting_organisations when switching to individuals" do
+    organisation = create(:organisation)
+    create(:user, email: "user@example.com")
+    edition = create(
+      :consultation,
+      access_limiting: :organisations,
+      access_limiting_organisation_ids: [organisation.id],
+    )
+
+    # The form resubmits the values of the other radio buttons. They get cleared in the controller.
+    put :update,
+        params: {
+          id: edition,
+          edition: {
+            access_limiting: "individuals",
+            access_limiting_individual_emails: "user@example.com",
+            access_limiting_organisation_ids: [organisation.id],
+            editorial_remark: "Switching to individual access limiting",
+          },
+        }
+
+    assert_redirected_to admin_editions_path
+    assert edition.reload.access_limited?
+    assert_empty edition.access_limiting_organisations
+    assert edition.access_limiting_individuals.exists?(email: "user@example.com")
+  end
+
+  test "PATCH :update clears access_limiting_individuals when switching to organisations" do
+    organisation = create(:organisation)
+    create(:user, email: "user@example.com")
+    edition = create(
+      :consultation,
+      access_limiting: :individuals,
+      access_limiting_individual_emails: "user@example.com",
+    )
+
+    # The form resubmits the values of the other radio buttons. They get cleared in the controller.
+    put :update,
+        params: {
+          id: edition,
+          edition: {
+            access_limiting: "organisations",
+            access_limiting_individual_emails: "user@example.com",
+            access_limiting_organisation_ids: [organisation.id.to_s],
+            editorial_remark: "Switching to organisation access limiting",
+          },
+        }
+
+    assert_redirected_to admin_editions_path
+    assert edition.reload.access_limited?
+    assert edition.access_limiting_organisations.exists?(id: organisation.id)
+    assert_empty edition.access_limiting_individuals
+  end
+
+  test "PATCH :update clears both access_limiting_organisations and access_limiting_individuals when switching to none" do
+    organisation = create(:organisation)
+    create(:user, email: "user@example.com")
+    edition = create(
+      :consultation,
+      access_limiting: :individuals,
+      access_limiting_individual_emails: "user@example.com",
+    )
+
+    # The form resubmits the values of the other radio buttons. They get cleared in the controller.
+    put :update,
+        params: {
+          id: edition,
+          edition: {
+            access_limiting: "none",
+            access_limiting_individual_emails: "user@example.com",
+            access_limiting_organisation_ids: [organisation.id],
+            editorial_remark: "Removing all access limiting",
+          },
+        }
+
+    assert_redirected_to admin_editions_path
+    assert_not edition.reload.access_limited?
+    assert_empty edition.access_limiting_organisations
+    assert_empty edition.access_limiting_individuals
+  end
+
+  view_test "PATCH :update re-renders the edit template with error and the submitted values, but does not persist the association, when access limiting individuals invalid" do
+    create(:user, email: "user@example.com")
+    edition = create(
+      :consultation,
+      access_limiting: :individuals,
+      access_limiting_individual_emails: "user@example.com",
+    )
+
+    put :update,
+        params: {
+          id: edition,
+          edition: {
+            access_limiting: "individuals",
+            access_limiting_individual_emails: "user@example.com, another_user@example.com, notanemail",
+            editorial_remark: "Test",
+          },
+        }
+
+    assert_template :edit
+    assert_select ".govuk-error-summary a", text: "Access limiting individual emails must contain valid email addresses separated with commas", href: "#access_limiting_individuals_emails"
+    assert_select "textarea[name='edition[access_limiting_individual_emails]']", text: "user@example.com, another_user@example.com, notanemail"
+    assert_select "textarea[name='edition[editorial_remark]']", text: "Test"
+
+    assert edition.reload.access_limiting_individuals.exists?(email: "user@example.com")
+    assert_not edition.access_limiting_individuals.exists?(email: "another_user@example.com")
+  end
+
+  test "PATCH :update should enqueue the edition draft updater" do
+    first_organisation = create(:organisation)
+
+    edition = create(
+      :consultation,
+      :access_limited_by_organisations,
+      create_default_organisation: false,
+      lead_organisations: [first_organisation],
+    )
+
+    draft_updater = mock("draft_updater")
+    Whitehall.edition_services.expects(:draft_updater).with(edition).returns(draft_updater)
+    draft_updater.expects(:can_perform?).returns(true)
+    draft_updater.expects(:perform!).once
+
+    patch :update,
+          params: {
+            id: edition,
+            edition: {
+              access_limiting: "organisations",
+              access_limiting_organisation_ids: [first_organisation.id],
+              editorial_remark: "Updating lead organisations.",
+            },
+          }
+
+    assert_equal [first_organisation], edition.access_limiting_organisations
+  end
+
+  test "PATCH :update should enqueue the attachment updater" do
+    first_organisation = create(:organisation)
+
+    edition = create(
+      :consultation,
+      :with_file_attachment,
+      :access_limited_by_organisations,
+      create_default_organisation: false,
+      lead_organisations: [first_organisation],
+    )
+
+    AssetManager::AttachmentUpdater.expects(:call).with(edition.attachments.first.attachment_data)
+
+    patch :update,
+          params: {
+            id: edition,
+            edition: {
+              access_limiting: "organisations",
+              access_limiting_organisation_ids: [first_organisation.id],
+              editorial_remark: "Updating lead organisations.",
+            },
+          }
+
+    assert_equal [first_organisation], edition.access_limiting_organisations
+
+    AssetManagerAttachmentMetadataJob.drain
+  end
+
+  test "PATCH :update does not change edition if in unmodifiable state" do
+    first_organisation = create(:organisation)
+    edition = create(:published_consultation, create_default_organisation: true)
+
+    patch :update,
+          params: {
+            id: edition,
+            edition: {
+              access_limiting: "organisations",
+              access_limiting_organisation_ids: [first_organisation.id],
+              editorial_remark: "Updating access limiting",
+            },
+          }
+
+    assert_template :edit
+    assert_equal "A published edition may not be updated.", flash[:alert]
+  end
+
+  test "PATCH :update redirects a child edition to its parent" do
+    ConfigurableDocumentType.setup_test_types(build_configurable_document_type("test_type", {
+      "settings" => { "allowed_child_document_types" => [{ "document_type" => "test_type" }] },
+    }))
+    parent_edition = create(:draft_standard_edition)
+    child_edition = create(:draft_standard_edition)
+    ParentChildRelationship.create!(parent_edition:, child_document: child_edition.document)
+
+    patch :update,
+          params: {
+            id: child_edition,
+            edition: {
+              access_limiting: "none",
+              editorial_remark: "Updating access limiting",
+            },
+          }
+
+    assert_redirected_to admin_standard_edition_path(parent_edition)
+  end
+end
