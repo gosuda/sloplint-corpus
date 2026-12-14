@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/cli/go-gh
+rev: 23185debd028cc1336f7c99f05cebd2401ef0c4b
+retrieved: 2026-12-14
+spdx: MIT
+subset: example_gh_test.go, gh.go, gh_test.go, internal/git/git.go, internal/git/git_test.go, internal/git/remote.go, internal/git/remote_test.go, internal/git/url.go, internal/git/url_test.go, internal/set/string_set.go, internal/testutils/config_stub.go, internal/testutils/ssh_stub.go, internal/yamlmap/yaml_map.go, internal/yamlmap/yaml_map_test.go, pkg/api/api_host_test.go, pkg/api/cache.go, pkg/api/cache_rename_other.go, pkg/api/cache_rename_windows.go, pkg/api/cache_rename_windows_test.go, pkg/api/cache_test.go, pkg/api/client_options.go, pkg/api/client_options_test.go, pkg/api/errors.go, pkg/api/errors_test.go, pkg/api/graphql_client.go, pkg/api/graphql_client_test.go, pkg/api/host.go, pkg/api/host_test.go, pkg/api/http_client.go, pkg/api/http_client_test.go, pkg/api/log_formatter.go, pkg/api/rest_client.go, pkg/api/rest_client_test.go, pkg/asciisanitizer/sanitizer.go, pkg/asciisanitizer/sanitizer_test.go, pkg/auth/auth.go, pkg/auth/auth_test.go, pkg/browser/browser.go, pkg/browser/browser_test.go, pkg/config/config.go, pkg/config/config_test.go, pkg/config/errors.go, pkg/jq/jq.go, pkg/jq/jq_test.go, pkg/jsonpretty/format.go, pkg/jsonpretty/format_test.go, pkg/markdown/markdown.go, pkg/markdown/markdown_test.go, pkg/prompter/mock.go, pkg/prompter/prompter.go, pkg/prompter/prompter_test.go, pkg/repository/repository.go, pkg/repository/repository_test.go, pkg/ssh/ssh.go, pkg/ssh/ssh_test.go, pkg/tableprinter/table.go, pkg/tableprinter/table_test.go, pkg/template/template.go, pkg/template/template_test.go, pkg/term/console.go, pkg/term/console_windows.go, pkg/term/env.go, pkg/term/env_test.go, pkg/text/text.go, pkg/text/text_test.go, pkg/x/color/accessibility.go, pkg/x/color/accessibility_test.go, pkg/x/color/color.go, pkg/x/markdown/accessibility.go, pkg/x/markdown/accessibility_test.go, pkg/x/markdown/markdown.go, pkg/x/x.go, tools.go
+added_by: sloplint-corpus
+reason: cli/go-gh go source for syntax and diagnostic coverage
+modifications: unmodified subset copy

@@ -1,0 +1,20 @@
+package subnets
+
+import "github.com/selectel/go-selvpcclient/v5/selvpcclient"
+
+// SubnetOpts represents options for the subnets Create request.
+type SubnetOpts struct {
+	// Region represents a region of where the subnet should reside.
+	Region string `json:"region"`
+
+	// Type represents ip version type.
+	Type selvpcclient.IPVersion `json:"type"`
+
+	// PrefixLength represents length of the subnet prefix.
+	PrefixLength int `json:"prefix_length"`
+}
+
+// ListOpts represents options for the licenses List request.
+type ListOpts struct {
+	Detailed bool `url:"detailed"`
+}

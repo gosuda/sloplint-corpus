@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/kubernetes-csi/external-snapshot-metadata
+rev: 4255d73c8525a5d5dd1b0619321a2b614dd0f4eb
+retrieved: 2026-12-14
+spdx: Apache-2.0
+subset: client/apis/snapshotmetadataservice/v1beta1/doc.go, client/apis/snapshotmetadataservice/v1beta1/register.go, client/apis/snapshotmetadataservice/v1beta1/types.go, client/hack/tools.go, cmd/csi-snapshot-metadata/main.go, pkg/csiclientmocks/client.go, pkg/internal/authn/token_auth.go, pkg/internal/authn/token_auth_test.go, pkg/internal/authz/sar_authorizer.go, pkg/internal/authz/sar_authorizer_test.go, pkg/internal/runtime/runtime.go, pkg/internal/runtime/runtime_test.go, pkg/internal/runtime/test_harness.go, pkg/internal/runtime/test_harness_test.go, pkg/internal/runtime/util_metrics.go, pkg/internal/server/grpc/auth.go, pkg/internal/server/grpc/auth_test.go, pkg/internal/server/grpc/common_test.go, pkg/internal/server/grpc/get_metadata_allocated.go, pkg/internal/server/grpc/get_metadata_allocated_test.go, pkg/internal/server/grpc/get_metadata_delta.go, pkg/internal/server/grpc/get_metadata_delta_test.go, pkg/internal/server/grpc/health.go, pkg/internal/server/grpc/health_test.go, pkg/internal/server/grpc/log_safety_test.go, pkg/internal/server/grpc/server.go, pkg/internal/server/grpc/server_test.go, pkg/internal/server/grpc/snapshot.go, pkg/internal/server/grpc/status.go, pkg/internal/server/grpc/status_test.go, pkg/internal/tlsconfig/tlsconfig.go, pkg/internal/tlsconfig/tlsconfig_test.go, pkg/iterator/clients.go, pkg/iterator/clients_test.go, pkg/iterator/common_test.go, pkg/iterator/emitters.go, pkg/iterator/emitters_test.go, pkg/iterator/iter.go, pkg/iterator/iter_test.go, pkg/k8sclientmocks/client.go, pkg/sidecar/sidecar.go, pkg/sidecar/sidecar_test.go, tools/snapshot-metadata-lister/main.go, tools/snapshot-metadata-verifier/main.go
+added_by: sloplint-corpus
+reason: kubernetes-csi/external-snapshot-metadata go source for syntax and diagnostic coverage
+modifications: unmodified subset copy

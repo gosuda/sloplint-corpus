@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/chromedp/chromedp
+rev: 1c8f47d55984f286b06f754ecfa7775933c4dbe4
+retrieved: 2026-12-14
+spdx: MIT
+subset: action.go, allocate.go, allocate_darwin.go, allocate_detach_unix.go, allocate_detach_windows.go, allocate_linux.go, allocate_linux_test.go, allocate_other.go, allocate_pipe.go, allocate_test.go, attach_dom_test.go, browser.go, browser_test.go, call.go, chromedp.go, chromedp_test.go, console.go, console_test.go, docs/docs_test.go, drag.go, drag_test.go, emulate.go, emulate_test.go, errors.go, eval.go, eval_test.go, event_test.go, example_test.go, execpath_test.go, expose.go, expose_test.go, frame.go, input.go, input_test.go, internal/chromedptest/chromedptest.go, internal/testenv/testenv.go, js.go, kb/event.go, keepopen.go, keepopen_linux_test.go, keepopen_test.go, listen_test.go, nav.go, nav_test.go, newwindow_test.go, node.go, pdf.go, pdf_test.go, pipe.go, pipe_test.go, pipe_unix.go, pipe_unix_test.go, pipe_windows.go, pipe_windows_test.go, poll.go, poll_test.go, query.go, query_lock_test.go, query_test.go, remote/address_test.go, remote/allocator.go, remote/allocator_test.go, remote/conn.go, remote/conn_test.go, remote/example_test.go, remote/internal/websocket/bench_test.go, remote/internal/websocket/close.go, remote/internal/websocket/conn.go, remote/internal/websocket/conn_test.go, remote/internal/websocket/doc.go, remote/internal/websocket/frame.go, remote/internal/websocket/frame_test.go, remote/internal/websocket/fuzz_test.go, remote/internal/websocket/handshake.go, remote/internal/websocket/handshake_test.go, remote/internal/wstest/wstest.go, remote/keepopen.go, remote/keepopen_linux_test.go, remote/keepopen_other_test.go, remote/keepopen_test.go, remote/main_test.go, remote/util.go, remote/websocket.go, remote/websocket_test.go, runtime_disabled_test.go, screenshot.go, session.go, target.go, target_test.go, test/doc.go, test/main_test.go, test/pdf_test.go, test/screenshot_test.go, util.go, util_test.go, visible_test.go
+added_by: sloplint-corpus
+reason: chromedp/chromedp go source for syntax and diagnostic coverage
+modifications: unmodified subset copy

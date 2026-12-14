@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/elastic/elastic-transport-go
+rev: ad8151de669d8dc99b84acffd3b1af891153a1ad
+retrieved: 2026-12-14
+spdx: Apache-2.0
+subset: _examples/logging/adapters/adapters_test.go, _examples/logging/adapters/logradapter.go, _examples/logging/adapters/logrusadapter.go, _examples/logging/adapters/slogadapter.go, _examples/logging/adapters/zapadapter.go, _examples/logging/adapters/zerologadapter.go, _examples/logging/main.go, elastictransport/client_pool_benchmark_test.go, elastictransport/close_internal_test.go, elastictransport/connection.go, elastictransport/connection_benchmark_test.go, elastictransport/connection_integration_test.go, elastictransport/connection_internal_test.go, elastictransport/discovery.go, elastictransport/discovery_internal_test.go, elastictransport/doc.go, elastictransport/elastictransport.go, elastictransport/elastictransport_benchmark_test.go, elastictransport/elastictransport_integration_multinode_test.go, elastictransport/elastictransport_integration_test.go, elastictransport/elastictransport_internal_test.go, elastictransport/example_option_test.go, elastictransport/gzip.go, elastictransport/gzip_internal_test.go, elastictransport/instrumentation.go, elastictransport/instrumentation_test.go, elastictransport/interceptor.go, elastictransport/interceptor_test.go, elastictransport/logger.go, elastictransport/logger_benchmark_test.go, elastictransport/logger_internal_test.go, elastictransport/metrics.go, elastictransport/metrics_internal_test.go, elastictransport/option.go, elastictransport/option_test.go, elastictransport/options.go, elastictransport/options_test.go, elastictransport/sloghandler/doc.go, elastictransport/sloghandler/handler_color.go, elastictransport/sloghandler/handler_curl.go, elastictransport/sloghandler/handler_json.go, elastictransport/sloghandler/handler_test.go, elastictransport/sloghandler/handler_text.go, elastictransport/sloghandler/helpers.go, elastictransport/version/version.go
+added_by: sloplint-corpus
+reason: elastic/elastic-transport-go go source for syntax and diagnostic coverage
+modifications: unmodified subset copy

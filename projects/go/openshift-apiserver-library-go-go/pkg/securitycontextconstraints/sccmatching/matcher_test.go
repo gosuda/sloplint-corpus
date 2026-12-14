@@ -1,0 +1,693 @@
+package sccmatching
+
+import (
+	"strings"
+	"testing"
+
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	kapi "k8s.io/kubernetes/pkg/apis/core"
+
+	securityv1 "github.com/openshift/api/security/v1"
+	"github.com/openshift/library-go/pkg/security/uid"
+)
+
+func TestAssignSecurityContext(t *testing.T) {
+	// set up test data
+	// scc that will deny privileged container requests and has a default value for a field (uid)
+	var uid int64 = 9999
+	fsGroup := int64(1)
+	scc := &securityv1.SecurityContextConstraints{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "test scc",
+		},
+		SELinuxContext: securityv1.SELinuxContextStrategyOptions{
+			Type: securityv1.SELinuxStrategyRunAsAny,
+		},
+		RunAsUser: securityv1.RunAsUserStrategyOptions{
+			Type: securityv1.RunAsUserStrategyMustRunAs,
+			UID:  &uid,
+		},
+
+		// require allocation for a field in the psc as well to test changes/no changes
+		FSGroup: securityv1.FSGroupStrategyOptions{
+			Type: securityv1.FSGroupStrategyMustRunAs,
+			Ranges: []securityv1.IDRange{
+				{Min: fsGroup, Max: fsGroup},
+			},
+		},
+		SupplementalGroups: securityv1.SupplementalGroupsStrategyOptions{
+			Type: securityv1.SupplementalGroupsStrategyRunAsAny,
+		},
+	}
+	provider, err := NewSimpleProvider(scc)
+	if err != nil {
+		t.Fatalf("failed to create provider: %v", err)
+	}
+
+	createContainer := func(priv bool) kapi.Container {
+		return kapi.Container{
+			SecurityContext: &kapi.SecurityContext{
+				Privileged: &priv,
+			},
+		}
+	}
+
+	testCases := map[string]struct {
+		pod            *kapi.Pod
+		shouldValidate bool
+		expectedUID    *int64
+	}{
+		"pod and container SC is not changed when invalid": {
+			pod: &kapi.Pod{
+				Spec: kapi.PodSpec{
+					SecurityContext: &kapi.PodSecurityContext{},
+					Containers:      []kapi.Container{createContainer(true)},
+				},
+			},
+			shouldValidate: false,
+		},
+		"must validate all containers": {
+			pod: &kapi.Pod{
+				Spec: kapi.PodSpec{
+					// good pod and bad pod
+					SecurityContext: &kapi.PodSecurityContext{},
+					Containers:      []kapi.Container{createContainer(false), createContainer(true)},
+				},
+			},
+			shouldValidate: false,
+		},
+		"pod validates": {
+			pod: &kapi.Pod{
+				Spec: kapi.PodSpec{
+					SecurityContext: &kapi.PodSecurityContext{},
+					Containers:      []kapi.Container{createContainer(false)},
+				},
+			},
+			shouldValidate: true,
+		},
+		"init containers are being checked - fail": {
+			pod: &kapi.Pod{
+				Spec: kapi.PodSpec{
+					SecurityContext: &kapi.PodSecurityContext{},
+					Containers:      []kapi.Container{createContainer(false)},
+					InitContainers:  []kapi.Container{createContainer(false), createContainer(true)},
+				},
+			},
+			shouldValidate: false,
+		},
+		"init containers are being checked - pass": {
+			pod: &kapi.Pod{
+				Spec: kapi.PodSpec{
+					SecurityContext: &kapi.PodSecurityContext{},
+					Containers:      []kapi.Container{createContainer(false)},
+					InitContainers:  []kapi.Container{createContainer(false), createContainer(false)},
+				},
+			},
+			shouldValidate: true,
+		},
+		"ephemeral containers are being checked - fail": {
+			pod: &kapi.Pod{
+				Spec: kapi.PodSpec{
+					SecurityContext: &kapi.PodSecurityContext{},
+					Containers:      []kapi.Container{createContainer(false)},
+					EphemeralContainers: []kapi.EphemeralContainer{
+						{EphemeralContainerCommon: kapi.EphemeralContainerCommon(createContainer(false))},
+						{EphemeralContainerCommon: kapi.EphemeralContainerCommon(createContainer(true))},
+					},
+				},
+			},
+			shouldValidate: false,
+		},
+		"ephemeral containers are being checked - pass": {
+			pod: &kapi.Pod{
+				Spec: kapi.PodSpec{
+					SecurityContext: &kapi.PodSecurityContext{},
+					Containers:      []kapi.Container{createContainer(false)},
+					EphemeralContainers: []kapi.EphemeralContainer{
+						{EphemeralContainerCommon: kapi.EphemeralContainerCommon(createContainer(false))},
+						{EphemeralContainerCommon: kapi.EphemeralContainerCommon(createContainer(false))},
+					},
+				},
+			},
+			shouldValidate: true,
+		},
+	}
+
+	for i := 0; i < 2; i++ {
+		for k, v := range testCases {
+			t.Run(k, func(t *testing.T) {
+				v.pod.Spec.Containers, v.pod.Spec.InitContainers = v.pod.Spec.InitContainers, v.pod.Spec.Containers
+
+				errs := AssignSecurityContext(provider, v.pod, nil)
+				if v.shouldValidate && len(errs) > 0 {
+					t.Fatalf("%s expected to validate but received errors %v", k, errs)
+				}
+				if !v.shouldValidate && len(errs) == 0 {
+					t.Fatalf("%s expected validation errors but received none", k)
+				}
+			})
+		}
+	}
+}
+
+func TestRequiresPreAllocatedUIDRange(t *testing.T) {
+	var uid int64 = 1
+
+	testCases := map[string]struct {
+		scc      *securityv1.SecurityContextConstraints
+		requires bool
+	}{
+		"must run as": {
+			scc: &securityv1.SecurityContextConstraints{
+				RunAsUser: securityv1.RunAsUserStrategyOptions{
+					Type: securityv1.RunAsUserStrategyMustRunAs,
+				},
+			},
+		},
+		"run as any": {
+			scc: &securityv1.SecurityContextConstraints{
+				RunAsUser: securityv1.RunAsUserStrategyOptions{
+					Type: securityv1.RunAsUserStrategyRunAsAny,
+				},
+			},
+		},
+		"run as non-root": {
+			scc: &securityv1.SecurityContextConstraints{
+				RunAsUser: securityv1.RunAsUserStrategyOptions{
+					Type: securityv1.RunAsUserStrategyMustRunAsNonRoot,
+				},
+			},
+		},
+		"run as range": {
+			scc: &securityv1.SecurityContextConstraints{
+				RunAsUser: securityv1.RunAsUserStrategyOptions{
+					Type: securityv1.RunAsUserStrategyMustRunAsRange,
+				},
+			},
+			requires: true,
+		},
+		"run as range with specified params": {
+			scc: &securityv1.SecurityContextConstraints{
+				RunAsUser: securityv1.RunAsUserStrategyOptions{
+					Type:        securityv1.RunAsUserStrategyMustRunAsRange,
+					UIDRangeMin: &uid,
+					UIDRangeMax: &uid,
+				},
+			},
+		},
+	}
+
+	for k, v := range testCases {
+		result := requiresPreAllocatedUIDRange(v.scc)
+		if result != v.requires {
+			t.Errorf("%s expected result %t but got %t", k, v.requires, result)
+		}
+	}
+}
+
+func TestRequiresPreAllocatedSELinuxLevel(t *testing.T) {
+	testCases := map[string]struct {
+		scc      *securityv1.SecurityContextConstraints
+		requires bool
+	}{
+		"must run as": {
+			scc: &securityv1.SecurityContextConstraints{
+				SELinuxContext: securityv1.SELinuxContextStrategyOptions{
+					Type: securityv1.SELinuxStrategyMustRunAs,
+				},
+			},
+			requires: true,
+		},
+		"must with level specified": {
+			scc: &securityv1.SecurityContextConstraints{
+				SELinuxContext: securityv1.SELinuxContextStrategyOptions{
+					Type: securityv1.SELinuxStrategyMustRunAs,
+					SELinuxOptions: &corev1.SELinuxOptions{
+						Level: "foo",
+					},
+				},
+			},
+		},
+		"run as any": {
+			scc: &securityv1.SecurityContextConstraints{
+				SELinuxContext: securityv1.SELinuxContextStrategyOptions{
+					Type: securityv1.SELinuxStrategyRunAsAny,
+				},
+			},
+		},
+	}
+
+	for k, v := range testCases {
+		result := requiresPreAllocatedSELinuxLevel(v.scc)
+		if result != v.requires {
+			t.Errorf("%s expected result %t but got %t", k, v.requires, result)
+		}
+	}
+}
+
+func TestRequiresPreallocatedSupplementalGroups(t *testing.T) {
+	testCases := map[string]struct {
+		scc      *securityv1.SecurityContextConstraints
+		requires bool
+	}{
+		"must run as": {
+			scc: &securityv1.SecurityContextConstraints{
+				SupplementalGroups: securityv1.SupplementalGroupsStrategyOptions{
+					Type: securityv1.SupplementalGroupsStrategyMustRunAs,
+				},
+			},
+			requires: true,
+		},
+		"must with range specified": {
+			scc: &securityv1.SecurityContextConstraints{
+				SupplementalGroups: securityv1.SupplementalGroupsStrategyOptions{
+					Type: securityv1.SupplementalGroupsStrategyMustRunAs,
+					Ranges: []securityv1.IDRange{
+						{Min: 1, Max: 1},
+					},
+				},
+			},
+		},
+		"run as any": {
+			scc: &securityv1.SecurityContextConstraints{
+				SupplementalGroups: securityv1.SupplementalGroupsStrategyOptions{
+					Type: securityv1.SupplementalGroupsStrategyRunAsAny,
+				},
+			},
+		},
+	}
+	for k, v := range testCases {
+		result := requiresPreallocatedSupplementalGroups(v.scc)
+		if result != v.requires {
+			t.Errorf("%s expected result %t but got %t", k, v.requires, result)
+		}
+	}
+}
+
+func TestRequiresPreallocatedFSGroup(t *testing.T) {
+	testCases := map[string]struct {
+		scc      *securityv1.SecurityContextConstraints
+		requires bool
+	}{
+		"must run as": {
+			scc: &securityv1.SecurityContextConstraints{
+				FSGroup: securityv1.FSGroupStrategyOptions{
+					Type: securityv1.FSGroupStrategyMustRunAs,
+				},
+			},
+			requires: true,
+		},
+		"must with range specified": {
+			scc: &securityv1.SecurityContextConstraints{
+				FSGroup: securityv1.FSGroupStrategyOptions{
+					Type: securityv1.FSGroupStrategyMustRunAs,
+					Ranges: []securityv1.IDRange{
+						{Min: 1, Max: 1},
+					},
+				},
+			},
+		},
+		"run as any": {
+			scc: &securityv1.SecurityContextConstraints{
+				FSGroup: securityv1.FSGroupStrategyOptions{
+					Type: securityv1.FSGroupStrategyRunAsAny,
+				},
+			},
+		},
+	}
+	for k, v := range testCases {
+		result := requiresPreallocatedFSGroup(v.scc)
+		if result != v.requires {
+			t.Errorf("%s expected result %t but got %t", k, v.requires, result)
+		}
+	}
+}
+
+func TestParseSupplementalGroupAnnotation(t *testing.T) {
+	tests := map[string]struct {
+		groups     string
+		expected   []uid.Block
+		shouldFail bool
+	}{
+		"single block slash": {
+			groups: "1/5",
+			expected: []uid.Block{
+				{Start: 1, End: 5},
+			},
+		},
+		"single block dash": {
+			groups: "1-5",
+			expected: []uid.Block{
+				{Start: 1, End: 5},
+			},
+		},
+		"multiple blocks": {
+			groups: "1/5,6/5,11/5",
+			expected: []uid.Block{
+				{Start: 1, End: 5},
+				{Start: 6, End: 10},
+				{Start: 11, End: 15},
+			},
+		},
+		"dash format": {
+			groups: "1-5,6-10,11-15",
+			expected: []uid.Block{
+				{Start: 1, End: 5},
+				{Start: 6, End: 10},
+				{Start: 11, End: 15},
+			},
+		},
+		"no blocks": {
+			groups:     "",
+			shouldFail: true,
+		},
+	}
+	for k, v := range tests {
+		blocks, err := parseSupplementalGroupAnnotation(v.groups)
+
+		if v.shouldFail && err == nil {
+			t.Errorf("%s was expected to fail but received no error and blocks %v", k, blocks)
+			continue
+		}
+
+		if !v.shouldFail && err != nil {
+			t.Errorf("%s had an unexpected error %v", k, err)
+			continue
+		}
+
+		if len(blocks) != len(v.expected) {
+			t.Errorf("%s received unexpected number of blocks expected: %v, actual %v", k, v.expected, blocks)
+		}
+
+		for _, b := range v.expected {
+			if !hasBlock(b, blocks) {
+				t.Errorf("%s was missing block %v", k, b)
+			}
+		}
+	}
+}
+
+func hasBlock(block uid.Block, blocks []uid.Block) bool {
+	for _, b := range blocks {
+		if b.Start == block.Start && b.End == block.End {
+			return true
+		}
+	}
+	return false
+}
+
+func TestGetPreallocatedFSGroup(t *testing.T) {
+	ns := func() *corev1.Namespace {
+		return &corev1.Namespace{
+			ObjectMeta: metav1.ObjectMeta{
+				Annotations: map[string]string{},
+			},
+		}
+	}
+
+	fallbackNS := ns()
+	fallbackNS.Annotations[securityv1.UIDRangeAnnotation] = "1/5"
+
+	emptyAnnotationNS := ns()
+	emptyAnnotationNS.Annotations[securityv1.SupplementalGroupsAnnotation] = ""
+
+	badBlockNS := ns()
+	badBlockNS.Annotations[securityv1.SupplementalGroupsAnnotation] = "foo"
+
+	goodNS := ns()
+	goodNS.Annotations[securityv1.SupplementalGroupsAnnotation] = "1/5"
+
+	tests := map[string]struct {
+		ns         *corev1.Namespace
+		expected   []securityv1.IDRange
+		shouldFail bool
+	}{
+		"fall back to uid if sup group doesn't exist": {
+			ns: fallbackNS,
+			expected: []securityv1.IDRange{
+				{Min: 1, Max: 1},
+			},
+		},
+		"no annotation": {
+			ns:         ns(),
+			shouldFail: true,
+		},
+		"empty annotation": {
+			ns:         emptyAnnotationNS,
+			shouldFail: true,
+		},
+		"bad block": {
+			ns:         badBlockNS,
+			shouldFail: true,
+		},
+		"good sup group annotation": {
+			ns: goodNS,
+			expected: []securityv1.IDRange{
+				{Min: 1, Max: 1},
+			},
+		},
+	}
+
+	for k, v := range tests {
+		ranges, err := getPreallocatedFSGroup(v.ns)
+		if v.shouldFail && err == nil {
+			t.Errorf("%s was expected to fail but received no error and ranges %v", k, ranges)
+			continue
+		}
+
+		if !v.shouldFail && err != nil {
+			t.Errorf("%s had an unexpected error %v", k, err)
+			continue
+		}
+
+		if len(ranges) != len(v.expected) {
+			t.Errorf("%s received unexpected number of ranges expected: %v, actual %v", k, v.expected, ranges)
+		}
+
+		for _, r := range v.expected {
+			if !hasRange(r, ranges) {
+				t.Errorf("%s was missing range %v", k, r)
+			}
+		}
+	}
+}
+
+func TestGetPreallocatedSupplementalGroups(t *testing.T) {
+	ns := func() *corev1.Namespace {
+		return &corev1.Namespace{
+			ObjectMeta: metav1.ObjectMeta{
+				Annotations: map[string]string{},
+			},
+		}
+	}
+
+	fallbackNS := ns()
+	fallbackNS.Annotations[securityv1.UIDRangeAnnotation] = "1/5"
+
+	emptyAnnotationNS := ns()
+	emptyAnnotationNS.Annotations[securityv1.SupplementalGroupsAnnotation] = ""
+
+	badBlockNS := ns()
+	badBlockNS.Annotations[securityv1.SupplementalGroupsAnnotation] = "foo"
+
+	goodNS := ns()
+	goodNS.Annotations[securityv1.SupplementalGroupsAnnotation] = "1/5"
+
+	tests := map[string]struct {
+		ns         *corev1.Namespace
+		expected   []securityv1.IDRange
+		shouldFail bool
+	}{
+		"fall back to uid if sup group doesn't exist": {
+			ns: fallbackNS,
+			expected: []securityv1.IDRange{
+				{Min: 1, Max: 5},
+			},
+		},
+		"no annotation": {
+			ns:         ns(),
+			shouldFail: true,
+		},
+		"empty annotation": {
+			ns:         emptyAnnotationNS,
+			shouldFail: true,
+		},
+		"bad block": {
+			ns:         badBlockNS,
+			shouldFail: true,
+		},
+		"good sup group annotation": {
+			ns: goodNS,
+			expected: []securityv1.IDRange{
+				{Min: 1, Max: 5},
+			},
+		},
+	}
+
+	for k, v := range tests {
+		ranges, err := getPreallocatedSupplementalGroups(v.ns)
+		if v.shouldFail && err == nil {
+			t.Errorf("%s was expected to fail but received no error and ranges %v", k, ranges)
+			continue
+		}
+
+		if !v.shouldFail && err != nil {
+			t.Errorf("%s had an unexpected error %v", k, err)
+			continue
+		}
+
+		if len(ranges) != len(v.expected) {
+			t.Errorf("%s received unexpected number of ranges expected: %v, actual %v", k, v.expected, ranges)
+		}
+
+		for _, r := range v.expected {
+			if !hasRange(r, ranges) {
+				t.Errorf("%s was missing range %v", k, r)
+			}
+		}
+	}
+}
+
+func hasRange(rng securityv1.IDRange, ranges []securityv1.IDRange) bool {
+	for _, r := range ranges {
+		if r.Min == rng.Min && r.Max == rng.Max {
+			return true
+		}
+	}
+	return false
+}
+
+// TestAssignSecurityContextErrorFieldPaths verifies that error messages from
+// AssignSecurityContext contain correct field paths. This is a regression test
+// to ensure that:
+//   - pod-level fields (hostUsers, hostNetwork, hostPID, hostIPC) use .spec.<field>
+//     paths rather than .spec.securityContext.<field>
+//   - flexVolume driver errors use .spec.volumes[].flexVolume.driver path
+func TestAssignSecurityContextErrorFieldPaths(t *testing.T) {
+	// Base SCC that denies host-level access.
+	baseSCC := func() *securityv1.SecurityContextConstraints {
+		return &securityv1.SecurityContextConstraints{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "test-scc",
+			},
+			SELinuxContext: securityv1.SELinuxContextStrategyOptions{
+				Type: securityv1.SELinuxStrategyRunAsAny,
+			},
+			RunAsUser: securityv1.RunAsUserStrategyOptions{
+				Type: securityv1.RunAsUserStrategyRunAsAny,
+			},
+			FSGroup: securityv1.FSGroupStrategyOptions{
+				Type: securityv1.FSGroupStrategyRunAsAny,
+			},
+			SupplementalGroups: securityv1.SupplementalGroupsStrategyOptions{
+				Type: securityv1.SupplementalGroupsStrategyRunAsAny,
+			},
+			AllowHostNetwork: false,
+			AllowHostPID:     false,
+			AllowHostIPC:     false,
+		}
+	}
+
+	basePod := func() *kapi.Pod {
+		return &kapi.Pod{
+			Spec: kapi.PodSpec{
+				SecurityContext: &kapi.PodSecurityContext{},
+			},
+		}
+	}
+
+	testCases := []struct {
+		name              string
+		scc               *securityv1.SecurityContextConstraints
+		pod               *kapi.Pod
+		expectedFieldPath string
+	}{
+		{
+			name: "hostNetwork error uses spec.hostNetwork path",
+			scc:  baseSCC(),
+			pod: func() *kapi.Pod {
+				p := basePod()
+				p.Spec.HostNetwork = true
+				return p
+			}(),
+			expectedFieldPath: "spec.hostNetwork",
+		},
+		{
+			name: "hostPID error uses spec.hostPID path",
+			scc:  baseSCC(),
+			pod: func() *kapi.Pod {
+				p := basePod()
+				p.Spec.HostPID = true
+				return p
+			}(),
+			expectedFieldPath: "spec.hostPID",
+		},
+		{
+			name: "hostIPC error uses spec.hostIPC path",
+			scc:  baseSCC(),
+			pod: func() *kapi.Pod {
+				p := basePod()
+				p.Spec.HostIPC = true
+				return p
+			}(),
+			expectedFieldPath: "spec.hostIPC",
+		},
+		{
+			name: "hostUsers error uses spec.hostUsers path",
+			scc: func() *securityv1.SecurityContextConstraints {
+				s := baseSCC()
+				s.UserNamespaceLevel = securityv1.NamespaceLevelRequirePod
+				return s
+			}(),
+			pod:               basePod(), // hostUsers is nil, which fails RequirePod
+			expectedFieldPath: "spec.hostUsers",
+		},
+		{
+			name: "flexVolume driver error uses spec.volumes[].flexVolume.driver path",
+			scc: func() *securityv1.SecurityContextConstraints {
+				s := baseSCC()
+				s.Volumes = []securityv1.FSType{securityv1.FSTypeFlexVolume}
+				s.AllowedFlexVolumes = []securityv1.AllowedFlexVolume{
+					{Driver: "example/allowed"},
+				}
+				return s
+			}(),
+			pod: func() *kapi.Pod {
+				p := basePod()
+				p.Spec.Volumes = []kapi.Volume{
+					{
+						Name: "flex",
+						VolumeSource: kapi.VolumeSource{
+							FlexVolume: &kapi.FlexVolumeSource{
+								Driver: "example/notallowed",
+							},
+						},
+					},
+				}
+				return p
+			}(),
+			expectedFieldPath: "spec.volumes[0].flexVolume.driver",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			provider, err := NewSimpleProvider(tc.scc)
+			if err != nil {
+				t.Fatalf("Failed to create provider: %v", err)
+			}
+
+			errs := AssignSecurityContext(provider, tc.pod, nil)
+			if len(errs) == 0 {
+				t.Fatal("Expected validation errors but got none")
+			}
+
+			errString := errs.ToAggregate().Error()
+
+			if !strings.Contains(errString, tc.expectedFieldPath) {
+				t.Errorf("Expected error to contain field path %q, got: %s", tc.expectedFieldPath, errString)
+			}
+		})
+	}
+}
