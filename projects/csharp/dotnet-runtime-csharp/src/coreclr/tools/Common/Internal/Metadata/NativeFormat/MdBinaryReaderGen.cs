@@ -1,0 +1,553 @@
+// Licensed to the .NET Foundation under one or more agreements.
+// The .NET Foundation licenses this file to you under the MIT license.
+
+// NOTE: This is a generated file - do not manually edit!
+
+#pragma warning disable 649, SA1121, IDE0036, SA1129
+
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Reflection;
+using Internal.NativeFormat;
+using Debug = System.Diagnostics.Debug;
+
+namespace Internal.Metadata.NativeFormat
+{
+    internal static partial class MdBinaryReader
+    {
+        public static unsafe uint Read(this NativeReader reader, uint offset, out ByteCollection values)
+        {
+            values = new ByteCollection(reader, offset);
+            uint count;
+            offset = reader.DecodeUnsigned(offset, out count);
+            offset = checked(offset + count * sizeof(byte));
+            return offset;
+        } // Read
+
+        public static unsafe uint Read(this NativeReader reader, uint offset, out Int32Collection values)
+        {
+            values = new Int32Collection(reader, offset);
+            uint count;
+            offset = reader.DecodeUnsigned(offset, out count);
+            offset = checked(offset + count * sizeof(int));
+            return offset;
+        } // Read
+
+        public static uint Read(this NativeReader reader, uint offset, out AssemblyFlags value)
+        {
+            uint ivalue;
+            offset = reader.DecodeUnsigned(offset, out ivalue);
+            value = (AssemblyFlags)ivalue;
+            return offset;
+        } // Read
+
+        public static uint Read(this NativeReader reader, uint offset, out CallingConventions value)
+        {
+            uint ivalue;
+            offset = reader.DecodeUnsigned(offset, out ivalue);
+            value = (CallingConventions)ivalue;
+            return offset;
+        } // Read
+
+        public static uint Read(this NativeReader reader, uint offset, out ConstantTypeCode value)
+        {
+            uint ivalue;
+            offset = reader.DecodeUnsigned(offset, out ivalue);
+            value = (ConstantTypeCode)ivalue;
+            return offset;
+        } // Read
+
+        public static uint Read(this NativeReader reader, uint offset, out EventAttributes value)
+        {
+            uint ivalue;
+            offset = reader.DecodeUnsigned(offset, out ivalue);
+            value = (EventAttributes)ivalue;
+            return offset;
+        } // Read
+
+        public static uint Read(this NativeReader reader, uint offset, out FieldAttributes value)
+        {
+            uint ivalue;
+            offset = reader.DecodeUnsigned(offset, out ivalue);
+            value = (FieldAttributes)ivalue;
+            return offset;
+        } // Read
+
+        public static uint Read(this NativeReader reader, uint offset, out GenericParameterAttributes value)
+        {
+            uint ivalue;
+            offset = reader.DecodeUnsigned(offset, out ivalue);
+            value = (GenericParameterAttributes)ivalue;
+            return offset;
+        } // Read
+
+        public static uint Read(this NativeReader reader, uint offset, out GenericParameterKind value)
+        {
+            uint ivalue;
+            offset = reader.DecodeUnsigned(offset, out ivalue);
+            value = (GenericParameterKind)ivalue;
+            return offset;
+        } // Read
+
+        public static uint Read(this NativeReader reader, uint offset, out MethodAttributes value)
+        {
+            uint ivalue;
+            offset = reader.DecodeUnsigned(offset, out ivalue);
+            value = (MethodAttributes)ivalue;
+            return offset;
+        } // Read
+
+        public static uint Read(this NativeReader reader, uint offset, out MethodImplAttributes value)
+        {
+            uint ivalue;
+            offset = reader.DecodeUnsigned(offset, out ivalue);
+            value = (MethodImplAttributes)ivalue;
+            return offset;
+        } // Read
+
+        public static uint Read(this NativeReader reader, uint offset, out MethodSemanticsAttributes value)
+        {
+            uint ivalue;
+            offset = reader.DecodeUnsigned(offset, out ivalue);
+            value = (MethodSemanticsAttributes)ivalue;
+            return offset;
+        } // Read
+
+        public static uint Read(this NativeReader reader, uint offset, out ParameterAttributes value)
+        {
+            uint ivalue;
+            offset = reader.DecodeUnsigned(offset, out ivalue);
+            value = (ParameterAttributes)ivalue;
+            return offset;
+        } // Read
+
+        public static uint Read(this NativeReader reader, uint offset, out PInvokeAttributes value)
+        {
+            uint ivalue;
+            offset = reader.DecodeUnsigned(offset, out ivalue);
+            value = (PInvokeAttributes)ivalue;
+            return offset;
+        } // Read
+
+        public static uint Read(this NativeReader reader, uint offset, out PropertyAttributes value)
+        {
+            uint ivalue;
+            offset = reader.DecodeUnsigned(offset, out ivalue);
+            value = (PropertyAttributes)ivalue;
+            return offset;
+        } // Read
+
+        public static uint Read(this NativeReader reader, uint offset, out TypeAttributes value)
+        {
+            uint ivalue;
+            offset = reader.DecodeUnsigned(offset, out ivalue);
+            value = (TypeAttributes)ivalue;
+            return offset;
+        } // Read
+
+        public static uint Read(this NativeReader reader, uint offset, out HandleCollection values)
+        {
+            values = new HandleCollection(reader, offset);
+            uint count;
+            offset = reader.DecodeUnsigned(offset, out count);
+            for (uint i = 0; i < count; ++i)
+            {
+                offset = reader.SkipInteger(offset);
+            }
+            return offset;
+        } // Read
+
+        public static uint Read(this NativeReader reader, uint offset, out ConstantHandle handle)
+        {
+            uint value;
+            offset = reader.DecodeUnsigned(offset, out value);
+            handle = new ConstantHandle((int)value);
+            handle._Validate();
+            return offset;
+        } // Read
+
+        public static uint Read(this NativeReader reader, uint offset, out ConstantStringArrayHandle handle)
+        {
+            uint value;
+            offset = reader.DecodeUnsigned(offset, out value);
+            handle = new ConstantStringArrayHandle((int)value);
+            handle._Validate();
+            return offset;
+        } // Read
+
+        public static uint Read(this NativeReader reader, uint offset, out ConstantStringValueHandle handle)
+        {
+            uint value;
+            offset = reader.DecodeUnsigned(offset, out value);
+            handle = new ConstantStringValueHandle((int)value);
+            handle._Validate();
+            return offset;
+        } // Read
+
+        public static uint Read(this NativeReader reader, uint offset, out CustomAttributeHandle handle)
+        {
+            uint value;
+            offset = reader.DecodeUnsigned(offset, out value);
+            handle = new CustomAttributeHandle((int)value);
+            handle._Validate();
+            return offset;
+        } // Read
+
+        public static uint Read(this NativeReader reader, uint offset, out EventHandle handle)
+        {
+            uint value;
+            offset = reader.DecodeUnsigned(offset, out value);
+            handle = new EventHandle((int)value);
+            handle._Validate();
+            return offset;
+        } // Read
+
+        public static uint Read(this NativeReader reader, uint offset, out FieldHandle handle)
+        {
+            uint value;
+            offset = reader.DecodeUnsigned(offset, out value);
+            handle = new FieldHandle((int)value);
+            handle._Validate();
+            return offset;
+        } // Read
+
+        public static uint Read(this NativeReader reader, uint offset, out FieldSignatureHandle handle)
+        {
+            uint value;
+            offset = reader.DecodeUnsigned(offset, out value);
+            handle = new FieldSignatureHandle((int)value);
+            handle._Validate();
+            return offset;
+        } // Read
+
+        public static uint Read(this NativeReader reader, uint offset, out GenericParameterHandle handle)
+        {
+            uint value;
+            offset = reader.DecodeUnsigned(offset, out value);
+            handle = new GenericParameterHandle((int)value);
+            handle._Validate();
+            return offset;
+        } // Read
+
+        public static uint Read(this NativeReader reader, uint offset, out MemberReferenceHandle handle)
+        {
+            uint value;
+            offset = reader.DecodeUnsigned(offset, out value);
+            handle = new MemberReferenceHandle((int)value);
+            handle._Validate();
+            return offset;
+        } // Read
+
+        public static uint Read(this NativeReader reader, uint offset, out MethodHandle handle)
+        {
+            uint value;
+            offset = reader.DecodeUnsigned(offset, out value);
+            handle = new MethodHandle((int)value);
+            handle._Validate();
+            return offset;
+        } // Read
+
+        public static uint Read(this NativeReader reader, uint offset, out MethodInstantiationHandle handle)
+        {
+            uint value;
+            offset = reader.DecodeUnsigned(offset, out value);
+            handle = new MethodInstantiationHandle((int)value);
+            handle._Validate();
+            return offset;
+        } // Read
+
+        public static uint Read(this NativeReader reader, uint offset, out MethodSemanticsHandle handle)
+        {
+            uint value;
+            offset = reader.DecodeUnsigned(offset, out value);
+            handle = new MethodSemanticsHandle((int)value);
+            handle._Validate();
+            return offset;
+        } // Read
+
+        public static uint Read(this NativeReader reader, uint offset, out MethodSignatureHandle handle)
+        {
+            uint value;
+            offset = reader.DecodeUnsigned(offset, out value);
+            handle = new MethodSignatureHandle((int)value);
+            handle._Validate();
+            return offset;
+        } // Read
+
+        public static uint Read(this NativeReader reader, uint offset, out NamespaceDefinitionHandle handle)
+        {
+            uint value;
+            offset = reader.DecodeUnsigned(offset, out value);
+            handle = new NamespaceDefinitionHandle((int)value);
+            handle._Validate();
+            return offset;
+        } // Read
+
+        public static uint Read(this NativeReader reader, uint offset, out NamespaceReferenceHandle handle)
+        {
+            uint value;
+            offset = reader.DecodeUnsigned(offset, out value);
+            handle = new NamespaceReferenceHandle((int)value);
+            handle._Validate();
+            return offset;
+        } // Read
+
+        public static uint Read(this NativeReader reader, uint offset, out ParameterHandle handle)
+        {
+            uint value;
+            offset = reader.DecodeUnsigned(offset, out value);
+            handle = new ParameterHandle((int)value);
+            handle._Validate();
+            return offset;
+        } // Read
+
+        public static uint Read(this NativeReader reader, uint offset, out PropertyHandle handle)
+        {
+            uint value;
+            offset = reader.DecodeUnsigned(offset, out value);
+            handle = new PropertyHandle((int)value);
+            handle._Validate();
+            return offset;
+        } // Read
+
+        public static uint Read(this NativeReader reader, uint offset, out PropertySignatureHandle handle)
+        {
+            uint value;
+            offset = reader.DecodeUnsigned(offset, out value);
+            handle = new PropertySignatureHandle((int)value);
+            handle._Validate();
+            return offset;
+        } // Read
+
+        public static uint Read(this NativeReader reader, uint offset, out QualifiedFieldHandle handle)
+        {
+            uint value;
+            offset = reader.DecodeUnsigned(offset, out value);
+            handle = new QualifiedFieldHandle((int)value);
+            handle._Validate();
+            return offset;
+        } // Read
+
+        public static uint Read(this NativeReader reader, uint offset, out QualifiedMethodHandle handle)
+        {
+            uint value;
+            offset = reader.DecodeUnsigned(offset, out value);
+            handle = new QualifiedMethodHandle((int)value);
+            handle._Validate();
+            return offset;
+        } // Read
+
+        public static uint Read(this NativeReader reader, uint offset, out ScopeDefinitionHandle handle)
+        {
+            uint value;
+            offset = reader.DecodeUnsigned(offset, out value);
+            handle = new ScopeDefinitionHandle((int)value);
+            handle._Validate();
+            return offset;
+        } // Read
+
+        public static uint Read(this NativeReader reader, uint offset, out ScopeReferenceHandle handle)
+        {
+            uint value;
+            offset = reader.DecodeUnsigned(offset, out value);
+            handle = new ScopeReferenceHandle((int)value);
+            handle._Validate();
+            return offset;
+        } // Read
+
+        public static uint Read(this NativeReader reader, uint offset, out TypeDefinitionHandle handle)
+        {
+            uint value;
+            offset = reader.DecodeUnsigned(offset, out value);
+            handle = new TypeDefinitionHandle((int)value);
+            handle._Validate();
+            return offset;
+        } // Read
+
+        public static uint Read(this NativeReader reader, uint offset, out TypeForwarderHandle handle)
+        {
+            uint value;
+            offset = reader.DecodeUnsigned(offset, out value);
+            handle = new TypeForwarderHandle((int)value);
+            handle._Validate();
+            return offset;
+        } // Read
+
+        public static uint Read(this NativeReader reader, uint offset, out TypeReferenceHandle handle)
+        {
+            uint value;
+            offset = reader.DecodeUnsigned(offset, out value);
+            handle = new TypeReferenceHandle((int)value);
+            handle._Validate();
+            return offset;
+        } // Read
+
+        public static uint Read(this NativeReader reader, uint offset, out TypeSpecificationHandle handle)
+        {
+            uint value;
+            offset = reader.DecodeUnsigned(offset, out value);
+            handle = new TypeSpecificationHandle((int)value);
+            handle._Validate();
+            return offset;
+        } // Read
+
+        public static uint Read(this NativeReader reader, uint offset, out ConstantStringValueHandleCollection values)
+        {
+            values = new ConstantStringValueHandleCollection(reader, offset);
+            uint count;
+            offset = reader.DecodeUnsigned(offset, out count);
+            for (uint i = 0; i < count; ++i)
+            {
+                offset = reader.SkipInteger(offset);
+            }
+            return offset;
+        } // Read
+
+        public static uint Read(this NativeReader reader, uint offset, out MethodSemanticsHandleCollection values)
+        {
+            values = new MethodSemanticsHandleCollection(reader, offset);
+            uint count;
+            offset = reader.DecodeUnsigned(offset, out count);
+            for (uint i = 0; i < count; ++i)
+            {
+                offset = reader.SkipInteger(offset);
+            }
+            return offset;
+        } // Read
+
+        public static uint Read(this NativeReader reader, uint offset, out CustomAttributeHandleCollection values)
+        {
+            values = new CustomAttributeHandleCollection(reader, offset);
+            uint count;
+            offset = reader.DecodeUnsigned(offset, out count);
+            for (uint i = 0; i < count; ++i)
+            {
+                offset = reader.SkipInteger(offset);
+            }
+            return offset;
+        } // Read
+
+        public static uint Read(this NativeReader reader, uint offset, out ParameterHandleCollection values)
+        {
+            values = new ParameterHandleCollection(reader, offset);
+            uint count;
+            offset = reader.DecodeUnsigned(offset, out count);
+            for (uint i = 0; i < count; ++i)
+            {
+                offset = reader.SkipInteger(offset);
+            }
+            return offset;
+        } // Read
+
+        public static uint Read(this NativeReader reader, uint offset, out GenericParameterHandleCollection values)
+        {
+            values = new GenericParameterHandleCollection(reader, offset);
+            uint count;
+            offset = reader.DecodeUnsigned(offset, out count);
+            for (uint i = 0; i < count; ++i)
+            {
+                offset = reader.SkipInteger(offset);
+            }
+            return offset;
+        } // Read
+
+        public static uint Read(this NativeReader reader, uint offset, out TypeDefinitionHandleCollection values)
+        {
+            values = new TypeDefinitionHandleCollection(reader, offset);
+            uint count;
+            offset = reader.DecodeUnsigned(offset, out count);
+            for (uint i = 0; i < count; ++i)
+            {
+                offset = reader.SkipInteger(offset);
+            }
+            return offset;
+        } // Read
+
+        public static uint Read(this NativeReader reader, uint offset, out MethodHandleCollection values)
+        {
+            values = new MethodHandleCollection(reader, offset);
+            uint count;
+            offset = reader.DecodeUnsigned(offset, out count);
+            for (uint i = 0; i < count; ++i)
+            {
+                offset = reader.SkipInteger(offset);
+            }
+            return offset;
+        } // Read
+
+        public static uint Read(this NativeReader reader, uint offset, out FieldHandleCollection values)
+        {
+            values = new FieldHandleCollection(reader, offset);
+            uint count;
+            offset = reader.DecodeUnsigned(offset, out count);
+            for (uint i = 0; i < count; ++i)
+            {
+                offset = reader.SkipInteger(offset);
+            }
+            return offset;
+        } // Read
+
+        public static uint Read(this NativeReader reader, uint offset, out PropertyHandleCollection values)
+        {
+            values = new PropertyHandleCollection(reader, offset);
+            uint count;
+            offset = reader.DecodeUnsigned(offset, out count);
+            for (uint i = 0; i < count; ++i)
+            {
+                offset = reader.SkipInteger(offset);
+            }
+            return offset;
+        } // Read
+
+        public static uint Read(this NativeReader reader, uint offset, out EventHandleCollection values)
+        {
+            values = new EventHandleCollection(reader, offset);
+            uint count;
+            offset = reader.DecodeUnsigned(offset, out count);
+            for (uint i = 0; i < count; ++i)
+            {
+                offset = reader.SkipInteger(offset);
+            }
+            return offset;
+        } // Read
+
+        public static uint Read(this NativeReader reader, uint offset, out TypeForwarderHandleCollection values)
+        {
+            values = new TypeForwarderHandleCollection(reader, offset);
+            uint count;
+            offset = reader.DecodeUnsigned(offset, out count);
+            for (uint i = 0; i < count; ++i)
+            {
+                offset = reader.SkipInteger(offset);
+            }
+            return offset;
+        } // Read
+
+        public static uint Read(this NativeReader reader, uint offset, out ScopeDefinitionHandleCollection values)
+        {
+            values = new ScopeDefinitionHandleCollection(reader, offset);
+            uint count;
+            offset = reader.DecodeUnsigned(offset, out count);
+            for (uint i = 0; i < count; ++i)
+            {
+                offset = reader.SkipInteger(offset);
+            }
+            return offset;
+        } // Read
+
+        public static uint Read(this NativeReader reader, uint offset, out TypeDefinitionHandleHashtable values)
+        {
+            NativeParser parser = new NativeParser(reader, offset);
+            values = new TypeDefinitionHandleHashtable(new NativeHashtable(parser.GetParserFromRelativeOffset()));
+            return parser.Offset;
+        } // Read
+
+        public static uint Read(this NativeReader reader, uint offset, out TypeForwarderHandleHashtable values)
+        {
+            NativeParser parser = new NativeParser(reader, offset);
+            values = new TypeForwarderHandleHashtable(new NativeHashtable(parser.GetParserFromRelativeOffset()));
+            return parser.Offset;
+        } // Read
+    } // MdBinaryReader
+} // Internal.Metadata.NativeFormat
