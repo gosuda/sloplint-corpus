@@ -1,0 +1,75 @@
+// Copyright 2018 Google Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//go:build !windows
+
+package renameio
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestSymlink(t *testing.T) {
+	d := t.TempDir()
+
+	want := []byte("Hello World")
+	if err := os.WriteFile(filepath.Join(d, "hello.txt"), want, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	for range 2 {
+		if err := Symlink("hello.txt", filepath.Join(d, "hi.txt")); err != nil {
+			t.Fatal(err)
+		}
+
+		got, err := os.ReadFile(filepath.Join(d, "hi.txt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("unexpected content: got %q, want %q", string(got), string(want))
+		}
+	}
+}
+
+func TestSymlinkRoot(t *testing.T) {
+	tmp := t.TempDir()
+	root, err := os.OpenRoot(tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+
+	want := []byte("Hello World")
+	if err := root.WriteFile("hello.txt", want, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	for range 2 {
+		if err := SymlinkRoot(root, "hello.txt", "hi.txt"); err != nil {
+			t.Fatal(err)
+		}
+
+		got, err := root.ReadFile("hi.txt")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("unexpected content: got %q, want %q", string(got), string(want))
+		}
+	}
+}

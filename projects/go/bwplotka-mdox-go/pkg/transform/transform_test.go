@@ -1,0 +1,98 @@
+// Copyright (c) Bartłomiej Płotka @bwplotka
+// Licensed under the Apache License 2.0.
+
+package transform
+
+import (
+	"errors"
+	"fmt"
+	"testing"
+
+	"github.com/efficientgo/core/testutil"
+)
+
+func TestNewTargetRelPath(t *testing.T) {
+	const testFile = "testdata/file.md"
+
+	for _, tcase := range []struct {
+		glob    string
+		relPath string
+		path    string
+
+		expected    string
+		expectedErr error
+	}{
+		{
+			relPath: testFile, glob: testFile,
+			path:     "",
+			expected: testFile,
+		},
+		{
+			relPath: testFile, glob: testFile,
+			path:     "yolo.ext",
+			expected: "testdata/yolo.ext",
+		},
+		{
+			relPath: testFile, glob: testFile,
+			path:     "/yolo.ext",
+			expected: "yolo.ext",
+		},
+		{
+			relPath: testFile, glob: testFile,
+			path:     "/*",
+			expected: "file.md",
+		},
+		{
+			relPath: testFile, glob: testFile,
+			path:     "/boom/*",
+			expected: "boom/file.md",
+		},
+		{
+			relPath: testFile, glob: testFile,
+			path:     "boom/*",
+			expected: "testdata/boom/file.md",
+		},
+		{
+			relPath: testFile, glob: testFile,
+			path:     "/boom/**",
+			expected: "boom/testdata/file.md",
+		},
+		{
+			relPath: testFile, glob: testFile,
+			path:        "boom/**",
+			expectedErr: errors.New("path has to be absolute if suffix /** is used, got boom/**"),
+		},
+		{
+			relPath: testFile, glob: testFile,
+			path:     "/../1static/**",
+			expected: "../1static/testdata/file.md",
+		},
+		{
+			relPath: "../teststatic/logo4.png", glob: "../teststatic/**",
+			path:     "/favicons/**",
+			expected: "favicons/logo4.png",
+		},
+		{
+			relPath: testFile, glob: "testdata/**",
+			path:     "yolo/*",
+			expected: "yolo/file.md",
+		},
+		{
+			relPath: "testdata/diff/file.md", glob: "testdata/**",
+			path:     "yolo/*",
+			expected: "diff/yolo/file.md",
+		},
+	} {
+		t.Run(fmt.Sprintf("%+v", tcase), func(t *testing.T) {
+			o, err := TransformationConfig{Glob: tcase.glob, Path: tcase.path}.targetRelPath(tcase.relPath)
+			if tcase.expectedErr != nil {
+				testutil.NotOk(t, err)
+				testutil.Equals(t, tcase.expectedErr.Error(), err.Error())
+				return
+			}
+			testutil.Ok(t, err)
+			testutil.Equals(t, tcase.expected, o)
+		})
+	}
+
+}

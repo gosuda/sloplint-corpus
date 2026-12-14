@@ -1,0 +1,52 @@
+// File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
+
+package openai_test
+
+import (
+	"context"
+	"errors"
+	"os"
+	"testing"
+
+	"github.com/openai/openai-go/v4"
+	"github.com/openai/openai-go/v4/internal/testutil"
+	"github.com/openai/openai-go/v4/option"
+)
+
+func TestBetaAgentSessionEventNewWithOptionalParams(t *testing.T) {
+	baseURL := "http://localhost:4010"
+	if envURL, ok := os.LookupEnv("TEST_API_BASE_URL"); ok {
+		baseURL = envURL
+	}
+	if !testutil.CheckTestServer(t, baseURL) {
+		return
+	}
+	client := openai.NewClient(
+		option.WithUnsafeAllowHTTP(),
+		option.WithBaseURL(baseURL),
+		option.WithAPIKey("My API Key"),
+		option.WithAdminAPIKey("My Admin API Key"),
+	)
+	err := client.Beta.Agents.Sessions.Events.New(
+		context.TODO(),
+		"session_id",
+		openai.BetaAgentSessionEventNewParams{
+			Events: []openai.AgentSessionInputParamUnion{{
+				OfParamAgentSessionInputMcpApprovalRequestResult: &openai.AgentSessionInputParamAgentSessionInputMcpApprovalRequestResult{
+					RequestID: "request_id",
+					Response: openai.AgentSessionInputParamAgentSessionInputMcpApprovalRequestResultResponse{
+						Decision: "approve",
+					},
+				},
+			}},
+			IdempotencyKey: openai.String("x"),
+		},
+	)
+	if err != nil {
+		var apierr *openai.Error
+		if errors.As(err, &apierr) {
+			t.Log(string(apierr.DumpRequest(true)))
+		}
+		t.Fatalf("err should be nil: %s", err.Error())
+	}
+}

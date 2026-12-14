@@ -1,0 +1,3384 @@
+package avro
+
+import (
+	"bytes"
+	"encoding"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"go/types"
+	"math"
+	"math/big"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+)
+
+// avroTypeReads names every expression in the package that reads an avroType
+// out of a fieldMeta, and says what is doing the reading.
+//
+// A record field does not store its Avro type. It asks its fieldMeta through
+// serRecordField.avroType / deserRecordField.avroType, which answer "" when
+// there is no meta to ask. That accessor is why the compilers can dispatch
+// before proving meta non-nil. A site that reaches around it and writes
+// f.meta.avroType faults exactly where the accessor declines, and the two
+// spellings differ by four characters.
+//
+// Reads off a bare *fieldMeta are a different thing, so we row them as such.
+// The walkers already hold the meta, and there is no field indirection to go
+// around.
+var avroTypeReads = map[string]string{
+	"avroType: f.meta.avroType": "the encode accessor itself",
+	// The decode accessor's body is spelled identically and collapses into
+	// the row above. We name both here so a reader is not left hunting.
+
+	"ifaceFnForPrimitive: meta.avroType":                   "bare *fieldMeta",
+	"tryCompileFieldSer: inner.avroType":                   "bare *fieldMeta",
+	"tryCompileFieldDeser: inner.avroType":                 "bare *fieldMeta",
+	"finalize: m.nd.serRecord.fields[m.idx].meta.avroType": "names the resolved type on the fieldMeta the encode and decode entries share",
+}
+
+// TestAvroTypeReadsAreRowed derives from source every read of a fieldMeta's
+// avroType and requires each to be rowed. It reds in both directions, so a
+// new site that reaches past the accessor fails here, and a row whose site
+// has vanished fails too.
+func TestAvroTypeReadsAreRowed(t *testing.T) {
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatalf("reading package dir: %v", err)
+	}
+	fset := token.NewFileSet()
+	found := map[string]bool{}
+	for _, e := range entries {
+		n := e.Name()
+		if e.IsDir() || !strings.HasSuffix(n, ".go") || strings.HasSuffix(n, "_test.go") {
+			continue
+		}
+		f, err := parser.ParseFile(fset, n, nil, 0)
+		if err != nil {
+			t.Fatalf("parsing %s: %v", n, err)
+		}
+		for _, d := range f.Decls {
+			fd, ok := d.(*ast.FuncDecl)
+			if !ok || fd.Body == nil {
+				continue
+			}
+			// A CallExpr is visited before its Fun, so recording call
+			// targets on the way down is enough. We can then tell the
+			// accessor call f.avroType() from a field read f.meta.avroType.
+			callTargets := map[ast.Node]bool{}
+			ast.Inspect(fd.Body, func(n ast.Node) bool {
+				if ce, ok := n.(*ast.CallExpr); ok {
+					callTargets[ce.Fun] = true
+					return true
+				}
+				sel, ok := n.(*ast.SelectorExpr)
+				if !ok || sel.Sel.Name != "avroType" || callTargets[sel] {
+					return true
+				}
+				found[fd.Name.Name+": "+types.ExprString(sel)] = true
+				return true
+			})
+		}
+	}
+	if len(found) == 0 {
+		t.Fatal("derivation found no avroType read; the walk is broken, not the package")
+	}
+	for site := range found {
+		if _, ok := avroTypeReads[site]; !ok {
+			t.Errorf("%s reads a fieldMeta's avroType; a record field must ask through its avroType() accessor, or row this as a bare-meta read", site)
+		}
+	}
+	for site := range avroTypeReads {
+		if !found[site] {
+			t.Errorf("avroTypeReads rows %s, which the source no longer contains", site)
+		}
+	}
+}
+
+// ---------- ser_test.go ----------
+
+type Superhero struct {
+	ID            int32         `avro:"id"`
+	AffiliationID int32         `avro:"affiliation_id"`
+	Name          string        `avro:"name"`
+	Life          float32       `avro:"life"`
+	Energy        float32       `avro:"energy"`
+	Powers        []*Superpower `avro:"powers"`
+}
+
+type Superpower struct {
+	ID      int32   `avro:"id"`
+	Name    string  `avro:"name"`
+	Damage  float32 `avro:"damage"`
+	Energy  float32 `avro:"energy"`
+	Passive bool    `avro:"passive"`
+}
+
+func BenchmarkSerialize(b *testing.B) {
+	superhero := Superhero{
+		ID:            234765,
+		AffiliationID: 9867,
+		Name:          "Wolverine",
+		Life:          85.25,
+		Energy:        32.75,
+		Powers: []*Superpower{
+			{ID: 2345, Name: "Bone Claws", Damage: 5, Energy: 1.15, Passive: false},
+			{ID: 2346, Name: "Regeneration", Damage: -2, Energy: 0.55, Passive: true},
+			{ID: 2347, Name: "Adamant skeleton", Damage: -10, Energy: 0, Passive: true},
+		},
+	}
+
+	s, err := Parse(superheroUnionSchema)
+	if err != nil {
+		b.Fatalf("unable to prime serializer: %v", err)
+	}
+
+	dst, _ := s.AppendEncode(nil, &superhero)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		dst, err = s.AppendEncode(dst[:0], &superhero)
+		if err != nil {
+			b.Fatalf("unable to encode: %v", err)
+		}
+	}
+}
+
+func BenchmarkRecursive(b *testing.B) {
+	llist := LongList{
+		Value: 1,
+		Next: &LongList{
+			Value: 2,
+			Next: &LongList{
+				Value: 3,
+				Next:  nil,
+			},
+		},
+	}
+
+	s, err := Parse(longListAliasSchema)
+	if err != nil {
+		b.Fatalf("unable to prime serializer: %v", err)
+	}
+
+	dst, _ := s.AppendEncode(nil, &llist)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		dst, err = s.AppendEncode(dst[:0], &llist)
+		if err != nil {
+			b.Fatalf("unable to encode: %v", err)
+		}
+	}
+}
+
+func encodeErr(t *testing.T, schema string, v any) {
+	t.Helper()
+	s := mustParse(t, schema)
+	_, err := s.AppendEncode(nil, v)
+	if err == nil {
+		t.Fatal("expected encode error, got nil")
+	}
+}
+
+func TestSerNilPointer(t *testing.T) {
+	encodeErr(t, `"int"`, ptr((*int32)(nil)))
+}
+
+func TestSerNilInterface(t *testing.T) {
+	var v fmt.Stringer
+	encodeErr(t, `"string"`, &v)
+}
+
+func TestSerRecordMapNullField(t *testing.T) {
+	t.Run("nil value for non-nullable field returns error not panic", func(t *testing.T) {
+		schema := `{"type":"record","name":"r","fields":[
+			{"name":"id","type":"int"},
+			{"name":"name","type":"string"}
+		]}`
+		s := mustParse(t, schema)
+		m := map[string]any{"id": int32(1), "name": nil}
+		_, err := s.AppendEncode(nil, &m)
+		if err == nil {
+			t.Fatal("expected error encoding nil into non-nullable string field, got nil")
+		}
+	})
+
+	t.Run("nil value for nullable union field encodes as null branch", func(t *testing.T) {
+		schema := `{"type":"record","name":"r","fields":[
+			{"name":"id","type":"int"},
+			{"name":"name","type":["null","string"]}
+		]}`
+		s := mustParse(t, schema)
+		m := map[string]any{"id": int32(1), "name": nil}
+		dst := mustAppendEncode(t, s, nil, &m)
+		var got map[string]any
+		mustDecode(t, s, dst, &got)
+		if got["name"] != nil {
+			t.Fatalf("expected nil, got %v", got["name"])
+		}
+	})
+}
+
+// TestParseDeeplyNestedSchema exercises the schema-parse depth bound. A
+// schema nested past maxDepth must error rather than recurse the parser
+// to stack overflow.
+func TestParseDeeplyNestedSchema(t *testing.T) {
+	var b strings.Builder
+	const n = maxDepth + 50
+	for range n {
+		b.WriteString(`{"type":"array","items":`)
+	}
+	b.WriteString(`"int"`)
+	for range n {
+		b.WriteString(`}`)
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			t.Fatalf("panicked: %v", r)
+		}
+	}()
+	_, err := Parse(b.String())
+	if err == nil {
+		t.Fatal("expected parse error on deeply nested schema, got nil")
+	}
+	if !strings.Contains(err.Error(), "deeper than the supported limit") {
+		t.Fatalf("expected depth-limit error, got %v", err)
+	}
+}
+
+// TestIndirectCyclicInterfaceDoesntLoop ensures every pointer/interface
+// unwrap loop in the library caps at maxIndirectDepth. Those loops are
+// indirect, indirectAlloc, isNilValue, appendAvroJSON's deref, and
+// customEncode's deref. With the cap, `var p any; p = &p`, a real cycle
+// through the empty interface, terminates instead of spinning forever.
+func TestIndirectCyclicInterfaceDoesntLoop(t *testing.T) {
+	s := mustParse(t, `"int"`)
+	var p any
+	p = &p
+	t.Run("binary", func(t *testing.T) {
+		defer func() {
+			if r := recover(); r != nil {
+				t.Fatalf("panicked: %v", r)
+			}
+		}()
+		if _, err := s.AppendEncode(nil, p); err == nil {
+			t.Fatal("expected error, got nil")
+		}
+	})
+	t.Run("json", func(t *testing.T) {
+		defer func() {
+			if r := recover(); r != nil {
+				t.Fatalf("panicked: %v", r)
+			}
+		}()
+		if _, err := s.AppendEncodeJSON(nil, p); err == nil {
+			t.Fatal("expected error, got nil")
+		}
+	})
+	// Nullable union: encoder consults isNilValue first, which has its
+	// own unwrap loop. Without the cap this hangs.
+	t.Run("nullable_union", func(t *testing.T) {
+		s2 := mustParse(t, `["null","int"]`)
+		defer func() {
+			if r := recover(); r != nil {
+				t.Fatalf("panicked: %v", r)
+			}
+		}()
+		if _, err := s2.AppendEncode(nil, p); err == nil {
+			t.Fatal("expected error, got nil")
+		}
+	})
+}
+
+// TestSerArrayNilAnyElement covers the specialized serArray fast paths
+// (string/boolean/int/long/float/double item types). A nil interface element
+// in []any unwraps to an invalid reflect.Value; calling .Type() / .Bool() /
+// .Int() on it panics. Each path must return an error, not crash.
+func TestSerArrayNilAnyElement(t *testing.T) {
+	cases := []struct {
+		name   string
+		schema string
+		v      any
+	}{
+		{"string", `{"type":"array","items":"string"}`, []any{"a", nil}},
+		{"boolean", `{"type":"array","items":"boolean"}`, []any{true, nil}},
+		{"int", `{"type":"array","items":"int"}`, []any{int32(1), nil}},
+		{"long", `{"type":"array","items":"long"}`, []any{int64(1), nil}},
+		{"float", `{"type":"array","items":"float"}`, []any{float32(1), nil}},
+		{"double", `{"type":"array","items":"double"}`, []any{float64(1), nil}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			defer func() {
+				if r := recover(); r != nil {
+					t.Fatalf("panic: %v", r)
+				}
+			}()
+			encodeErr(t, tc.schema, tc.v)
+		})
+	}
+}
+
+func TestSerUnionAllFail(t *testing.T) {
+	encodeErr(t, `["null","int"]`, ptr("hello"))
+}
+
+func TestSerNullGenericUnionNonNilable(t *testing.T) {
+	// 3-branch union takes the generic serUnion.ser path, which tries
+	// serNull first. We pin that serNull tolerates non-nilable types
+	// (e.g. int32) without panicking, falling through to the int branch.
+	s := mustParse(t, `["null","int","string"]`)
+	// int32 is non-nilable; serNull must not panic, and the int branch should match.
+	dst := mustAppendEncode(t, s, nil, ptr(int32(42)))
+	if len(dst) == 0 {
+		t.Fatal("expected non-empty output")
+	}
+}
+
+func TestSerTaggedUnionMap(t *testing.T) {
+	// Encode should accept the tagged union format {"typeName": value}
+	// that Decode with TaggedUnions produces.
+	s := mustParse(t, `["null","string","int"]`)
+
+	for _, tt := range []struct {
+		name  string
+		input any
+		want  any
+	}{
+		{"tagged string", map[string]any{"string": "hello"}, "hello"},
+		{"tagged int", map[string]any{"int": int32(42)}, int32(42)},
+		{"tagged null", map[string]any{"null": nil}, nil},
+		{"bare string", "hello", "hello"},
+		{"bare int", int32(42), int32(42)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			bin := mustEncode(t, s, tt.input)
+			var out any
+			mustDecode(t, s, bin, &out)
+			if out != tt.want {
+				t.Fatalf("got %v (%T), want %v (%T)", out, out, tt.want, tt.want)
+			}
+		})
+	}
+}
+
+func TestSerTaggedUnionNullUnion(t *testing.T) {
+	// The common ["null", T] fast path should also handle tagged maps.
+	s, err := Parse(`["null","string"]`)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tagged := map[string]any{"string": "hello"}
+	bin, err := s.Encode(tagged)
+	if err != nil {
+		t.Fatalf("encode tagged: %v", err)
+	}
+	var out any
+	mustDecode(t, s, bin, &out)
+	if out != "hello" {
+		t.Fatalf("got %v, want hello", out)
+	}
+
+	tagged = map[string]any{"null": nil}
+	bin, err = s.Encode(tagged)
+	if err != nil {
+		t.Fatalf("encode tagged null: %v", err)
+	}
+	mustDecode(t, s, bin, &out)
+	if out != nil {
+		t.Fatalf("got %v, want nil", out)
+	}
+}
+
+func TestSerTaggedUnionRoundTrip(t *testing.T) {
+	// Decode with TaggedUnions, then Encode, should round-trip.
+	schema := `{"type":"record","name":"R","fields":[
+		{"name":"id","type":"long"},
+		{"name":"payload","type":["null","string","int"]}
+	]}`
+	s, err := Parse(schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := map[string]any{"id": int64(1), "payload": "hello"}
+	bin1, err := s.Encode(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var native any
+	mustDecode(t, s, bin1, &native, TaggedUnions())
+	// native.payload is now map[string]any{"string": "hello"}, and we must
+	// be able to re-encode it.
+	bin2, err := s.Encode(native)
+	if err != nil {
+		t.Fatalf("re-encode: %v", err)
+	}
+	if string(bin1) != string(bin2) {
+		t.Fatalf("round-trip mismatch: %x vs %x", bin1, bin2)
+	}
+}
+
+func TestSerTaggedUnionNullSecondUnion(t *testing.T) {
+	// The ["T", "null"] fast path should also handle tagged maps.
+	s := mustParse(t, `["string","null"]`)
+	for _, tt := range []struct {
+		name  string
+		input any
+		want  any
+	}{
+		{"tagged string", map[string]any{"string": "hello"}, "hello"},
+		{"tagged null", map[string]any{"null": nil}, nil},
+		{"bare string", "hello", "hello"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			bin := mustEncode(t, s, tt.input)
+			var out any
+			mustDecode(t, s, bin, &out)
+			if out != tt.want {
+				t.Fatalf("got %v (%T), want %v (%T)", out, out, tt.want, tt.want)
+			}
+		})
+	}
+}
+
+// TestMatrix_TaggedUnionEncodeIndirection locks in that the binary
+// union encoder peels Pointer/Interface chains before recognizing a
+// tagged-union map, matching the JSON encoder's entry-peel
+// (appendAvroJSON at json_codec.go) and isNilValue's loop (ser.go).
+// serUnion.tryUnwrapTagged must peel every Pointer and Interface layer:
+// &m and any(&m) wrapping a tagged-form map must encode identically to m
+// and any(m). We pin binary/JSON parity at top level, inside arrays of
+// unions, and inside record fields of union type.
+func TestMatrix_TaggedUnionEncodeIndirection(t *testing.T) {
+	m := map[string]any{"int": int32(42)}
+	wantInt32 := int32(42)
+
+	t.Run("2-branch top-level", func(t *testing.T) {
+		s := MustParse(`["null","int"]`)
+		for _, tc := range []struct {
+			name string
+			in   any
+		}{
+			{"map (baseline)", m},
+			{"any(map) (baseline)", any(m)},
+			{"*map (was rejected)", &m},
+			{"any(*map) (was rejected)", any(&m)},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				bin := mustAppendEncode(t, s, nil, tc.in)
+				jsonOut := mustAppendEncodeJSON(t, s, nil, tc.in)
+				// Binary round-trip: decode should produce the same int.
+				var out any
+				mustDecode(t, s, bin, &out)
+				if out != wantInt32 {
+					t.Fatalf("binary round-trip: got %v (%T), want %v", out, out, wantInt32)
+				}
+				// JSON parity: same byte output regardless of indirection.
+				if string(jsonOut) != "42" {
+					t.Fatalf("JSON: got %s, want 42", jsonOut)
+				}
+			})
+		}
+	})
+
+	t.Run("3-branch top-level", func(t *testing.T) {
+		s := MustParse(`["null","int","string"]`)
+		// 3-branch goes through the generic serUnion.ser path; 2-branch
+		// goes through serNullUnionAt. Both share tryUnwrapTagged, so a
+		// single fix closes both. We lock both explicitly anyway.
+		bin, err := s.AppendEncode(nil, &m)
+		if err != nil {
+			t.Fatalf("3-branch AppendEncode(&m): %v", err)
+		}
+		var out any
+		mustDecode(t, s, bin, &out)
+		if out != wantInt32 {
+			t.Fatalf("got %v, want %v", out, wantInt32)
+		}
+	})
+
+	t.Run("array of unions", func(t *testing.T) {
+		s := MustParse(`{"type":"array","items":["null","int"]}`)
+		arr := []any{&m, m, any(&m)}
+		bin := mustAppendEncode(t, s, nil, arr)
+		var out any
+		mustDecode(t, s, bin, &out)
+		got, ok := out.([]any)
+		if !ok || len(got) != 3 {
+			t.Fatalf("got %v, want []any{42, 42, 42}", out)
+		}
+		for i, v := range got {
+			if v != wantInt32 {
+				t.Errorf("item %d: got %v (%T)", i, v, v)
+			}
+		}
+	})
+
+	t.Run("record field of union type", func(t *testing.T) {
+		s := MustParse(`{"type":"record","name":"R","fields":[{"name":"u","type":["null","int"]}]}`)
+		rec := map[string]any{"u": &m}
+		bin := mustAppendEncode(t, s, nil, rec)
+		var out any
+		mustDecode(t, s, bin, &out)
+		got, ok := out.(map[string]any)
+		if !ok || got["u"] != wantInt32 {
+			t.Fatalf("got %v, want map{u:42}", out)
+		}
+	})
+
+	t.Run("nil cases still picked up by nil-first dispatch", func(t *testing.T) {
+		// The peel-before-tagged-check must NOT route a nil pointer or
+		// interface into the tagged-map branch; it must fall through to
+		// the nil-first dispatch and pick the null branch. We pin that the
+		// peel never hijacks nil into try-each.
+		s := MustParse(`["null","int"]`)
+		var nilMap *map[string]any
+		bin, err := s.AppendEncode(nil, nilMap)
+		if err != nil {
+			t.Fatalf("AppendEncode(nilMap): %v", err)
+		}
+		// varint(0) = byte 0x00, the null branch.
+		if len(bin) != 1 || bin[0] != 0x00 {
+			t.Fatalf("nil *map: got %x, want [00] (null branch)", bin)
+		}
+		var ifaceNil any
+		bin, err = s.AppendEncode(nil, ifaceNil)
+		if err != nil {
+			t.Fatalf("AppendEncode(any(nil)): %v", err)
+		}
+		if len(bin) != 1 || bin[0] != 0x00 {
+			t.Fatalf("any(nil): got %x, want [00]", bin)
+		}
+	})
+
+	t.Run("non-tagged map shapes still rejected", func(t *testing.T) {
+		// A pointer to a map whose key matches no branch must still
+		// fail, not silently match the wrong branch.
+		s := MustParse(`["null","int"]`)
+		unknown := map[string]any{"notABranch": int32(42)}
+		if _, err := s.AppendEncode(nil, &unknown); err == nil {
+			t.Fatalf("expected rejection for unknown branch key, got nil")
+		}
+		// A pointer to a multi-key map (Len != 1) must still fail.
+		multi := map[string]any{"int": int32(1), "x": int32(2)}
+		if _, err := s.AppendEncode(nil, &multi); err == nil {
+			t.Fatalf("expected rejection for multi-key map, got nil")
+		}
+	})
+}
+
+// TestJsonNumberFractionalRejected locks in that fractional json.Number
+// values are rejected consistently across scalar, array, and map encoders.
+func TestJsonNumberFractionalRejected(t *testing.T) {
+	cases := []struct {
+		name  string
+		sch   string
+		value any
+	}{
+		{"scalar int", `"int"`, json.Number("1.5")},
+		{"scalar long", `"long"`, json.Number("1.5")},
+		{"array int", `{"type":"array","items":"int"}`, []any{json.Number("1.5")}},
+		{"array long", `{"type":"array","items":"long"}`, []any{json.Number("1.5")}},
+		{"map int", `{"type":"map","values":"int"}`, map[string]any{"k": json.Number("1.5")}},
+		{"map long", `{"type":"map","values":"long"}`, map[string]any{"k": json.Number("1.5")}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := mustParse(t, tc.sch)
+			if _, err := s.AppendEncode(nil, tc.value); err == nil {
+				t.Fatal("expected error for fractional json.Number")
+			}
+		})
+	}
+}
+
+type testTextMarshaler struct{ val string }
+
+func (tm testTextMarshaler) MarshalText() ([]byte, error) { return []byte(tm.val), nil }
+
+var _ encoding.TextMarshaler = testTextMarshaler{}
+
+type textMarshalerErr struct{}
+
+func (textMarshalerErr) MarshalText() ([]byte, error) { return nil, fmt.Errorf("marshal error") }
+
+var _ encoding.TextMarshaler = textMarshalerErr{}
+
+type testTextAppender struct{ val string }
+
+func (ta testTextAppender) AppendText(b []byte) ([]byte, error) { return append(b, ta.val...), nil }
+
+var _ encoding.TextAppender = testTextAppender{}
+
+type textAppenderErr struct{}
+
+func (textAppenderErr) AppendText([]byte) ([]byte, error) { return nil, fmt.Errorf("append error") }
+
+var _ encoding.TextAppender = textAppenderErr{}
+
+type valStringer struct{ v string }
+
+func (vs valStringer) String() string { return vs.v }
+
+func TestSerStringRejectsStringer(t *testing.T) {
+	s := mustParse(t, `"string"`)
+	v := valStringer{v: "hello"}
+	_, err := s.AppendEncode(nil, &v)
+	if err == nil {
+		t.Fatal("expected error: Stringer should not be accepted for string fields")
+	}
+}
+
+func TestSerStringRejectsJsonNumber(t *testing.T) {
+	s := mustParse(t, `"string"`)
+	_, err := s.AppendEncode(nil, json.Number("42"))
+	if err == nil {
+		t.Fatal("expected error: json.Number should not be accepted for string fields")
+	}
+}
+
+func TestSerStringRejectsJsonNumberInArray(t *testing.T) {
+	s := mustParse(t, `{"type":"array","items":"string"}`)
+	_, err := s.Encode([]any{json.Number("42")})
+	if err == nil {
+		t.Fatal("expected error: json.Number should not be accepted for string array items")
+	}
+}
+
+func TestSerStringRejectsJsonNumberInMap(t *testing.T) {
+	s := mustParse(t, `{"type":"map","values":"string"}`)
+	_, err := s.Encode(map[string]any{"k": json.Number("42")})
+	if err == nil {
+		t.Fatal("expected error: json.Number should not be accepted for string map values")
+	}
+}
+
+func TestSerBytesNonAddressable(t *testing.T) {
+	s := mustParse(t, `"bytes"`)
+	v := [3]byte{0xAA, 0xBB, 0xCC}
+	dst := mustAppendEncode(t, s, nil, &v)
+	if len(dst) == 0 {
+		t.Fatal("expected non-empty output")
+	}
+}
+
+func TestSerRecordFieldError(t *testing.T) {
+	schema := recIntBSchema
+	type R struct {
+		A int32 `avro:"a"`
+		B int32 `avro:"b"`
+	}
+	encodeErr(t, schema, &R{A: 1, B: 2})
+}
+
+func TestSerIndirectNilPointer(t *testing.T) {
+	v := reflect.ValueOf((*int)(nil))
+	_, err := indirect(v)
+	if err == nil {
+		t.Fatal("expected error for nil pointer")
+	}
+}
+
+func TestSerIndirectNilInterface(t *testing.T) {
+	var iface fmt.Stringer
+	v := reflect.ValueOf(&iface).Elem()
+	_, err := indirect(v)
+	if err == nil {
+		t.Fatal("expected error for nil interface")
+	}
+}
+
+func TestSerNilPointerPrimitives(t *testing.T) {
+	// Indirect nil error in each primitive serializer.
+	tests := []struct {
+		name   string
+		schema string
+		val    any
+	}{
+		{"boolean", `"boolean"`, ptr((*bool)(nil))},
+		{"int", `"int"`, ptr((*int32)(nil))},
+		{"long", `"long"`, ptr((*int64)(nil))},
+		{"float", `"float"`, ptr((*float32)(nil))},
+		{"double", `"double"`, ptr((*float64)(nil))},
+		{"bytes", `"bytes"`, ptr((*[]byte)(nil))},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			encodeErr(t, tt.schema, tt.val)
+		})
+	}
+}
+
+func TestSerNilPointerComplex(t *testing.T) {
+	tests := []struct {
+		name   string
+		schema string
+		val    any
+	}{
+		{"array", `{"type":"array","items":"int"}`, ptr((*[]int32)(nil))},
+		{"map", `{"type":"map","values":"int"}`, ptr((*map[string]int32)(nil))},
+		{"enum", `{"type":"enum","name":"e","symbols":["a"]}`, ptr((*string)(nil))},
+		{"fixed", `{"type":"fixed","name":"f","size":4}`, ptr((*[4]byte)(nil))},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			encodeErr(t, tt.schema, tt.val)
+		})
+	}
+}
+
+func TestSerRecordIndirectError(t *testing.T) {
+	schema := `{"type":"record","name":"r","fields":[{"name":"a","type":"int"}]}`
+	type R struct {
+		A int32 `avro:"a"`
+	}
+	encodeErr(t, schema, ptr((*R)(nil)))
+}
+
+func TestSerRecordMapFieldError(t *testing.T) {
+	// Record-as-map where the value is wrong type, triggering fn error.
+	schema := recIntBSchema
+	m := map[string]any{"a": int32(1), "b": 42} // b should be string
+	encodeErr(t, schema, &m)
+}
+
+func TestSerRecordMissingFieldInStruct(t *testing.T) {
+	schema := `{"type":"record","name":"r","fields":[
+		{"name":"a","type":"int"},
+		{"name":"missing","type":"string"}
+	]}`
+	type R struct {
+		A int32 `avro:"a"`
+	}
+	encodeErr(t, schema, &R{A: 1})
+}
+
+func TestSerArrayItemError(t *testing.T) {
+	schema := `{"type":"array","items":"string"}`
+	// Items are int, not string.
+	v := []int{1, 2, 3}
+	encodeErr(t, schema, &v)
+}
+
+func TestSerMapValueError(t *testing.T) {
+	schema := `{"type":"map","values":"string"}`
+	// Values are int, not string.
+	v := map[string]int{"a": 1}
+	encodeErr(t, schema, &v)
+}
+
+func TestSerBytesNonAddressableValue(t *testing.T) {
+	// Pass byte array by value to exercise non-addressable doSerBytes path.
+	s := mustParse(t, `"bytes"`)
+	var v any = [3]byte{0xAA, 0xBB, 0xCC}
+	dst := mustAppendEncode(t, s, nil, v)
+	if len(dst) == 0 {
+		t.Fatal("expected non-empty output")
+	}
+}
+
+type IfaceF struct {
+	F int `avro:"f"`
+}
+
+func (*IfaceF) String() string { return "f" }
+
+func TestInterface(t *testing.T) {
+	type Iface struct {
+		S fmt.Stringer `avro:"s"`
+	}
+
+	s, err := Parse(ifaceFoobarSchema)
+	if err != nil {
+		t.Fatalf("unable to prime serializer: %v", err)
+	}
+
+	u := Iface{
+		S: &IfaceF{
+			3,
+		},
+	}
+
+	dst, err := s.AppendEncode(nil, &u)
+	if err != nil {
+		t.Fatalf("AppendEncode: %v", err)
+	}
+	if len(dst) == 0 {
+		t.Fatal("expected non-empty output")
+	}
+}
+
+func TestSerIntOverflow(t *testing.T) {
+	schema := `"int"`
+	// int64 that overflows int32.
+	var big int64 = 1 << 33
+	encodeErr(t, schema, &big)
+
+	// Negative overflow.
+	var neg int64 = -(1 << 33)
+	encodeErr(t, schema, &neg)
+
+	// uint64 that overflows int32.
+	var ubig uint64 = 1 << 33
+	encodeErr(t, schema, &ubig)
+
+	// Values within range should succeed.
+	var ok int64 = 42
+	s := mustParse(t, schema)
+	if _, err := s.AppendEncode(nil, &ok); err != nil {
+		t.Fatalf("expected success for in-range int, got %v", err)
+	}
+}
+
+func TestSerFixedFromSlice(t *testing.T) {
+	schema := `{"type":"fixed","name":"f","size":4}`
+	s, err := Parse(schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// []byte of correct length should work now.
+	input := []byte{1, 2, 3, 4}
+	dst, err := s.AppendEncode(nil, &input)
+	if err != nil {
+		t.Fatalf("expected success for []byte fixed, got %v", err)
+	}
+	if len(dst) != 4 || dst[0] != 1 || dst[3] != 4 {
+		t.Fatalf("unexpected encoding: %v", dst)
+	}
+
+	// Wrong size should still error.
+	bad := []byte{1, 2, 3}
+	if _, err := s.AppendEncode(nil, &bad); err == nil {
+		t.Fatal("expected error for wrong-size slice")
+	}
+}
+
+func TestSerNullableRecordUnion(t *testing.T) {
+	schema := `{
+		"type":"record","name":"event",
+		"fields":[
+			{"name":"id","type":"string"},
+			{"name":"metadata","type":["null",{
+				"type":"record","name":"meta",
+				"fields":[
+					{"name":"source","type":"string"},
+					{"name":"ts","type":{"type":"long","logicalType":"timestamp-millis"}}
+				]
+			}]}
+		]
+	}`
+	s, err := Parse(schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Non-null branch: plain map (not pre-wrapped).
+	input := `{"id":"abc","metadata":{"source":"cdc","ts":"2026-03-19T10:00:00Z"}}`
+	var native any
+	mustUnmarshal(t, []byte(input), &native)
+	binary, err := s.Encode(native)
+	if err != nil {
+		t.Fatalf("encode non-null: %v", err)
+	}
+	var decoded any
+	if _, err := s.Decode(binary, &decoded); err != nil {
+		t.Fatalf("decode non-null: %v", err)
+	}
+	m := decoded.(map[string]any)
+	meta := m["metadata"].(map[string]any)
+	if meta["source"] != "cdc" {
+		t.Errorf("source: got %v", meta["source"])
+	}
+	want := time.Date(2026, 3, 19, 10, 0, 0, 0, time.UTC)
+	got, ok := meta["ts"].(time.Time)
+	if !ok {
+		t.Errorf("ts: expected time.Time, got %T: %v", meta["ts"], meta["ts"])
+	} else if !got.Equal(want) {
+		t.Errorf("ts: got %v, want %v", got, want)
+	}
+
+	// Null branch.
+	inputNull := `{"id":"abc","metadata":null}`
+	var nativeNull any
+	mustUnmarshal(t, []byte(inputNull), &nativeNull)
+	binaryNull, err := s.Encode(nativeNull)
+	if err != nil {
+		t.Fatalf("encode null: %v", err)
+	}
+	var decodedNull any
+	if _, err := s.Decode(binaryNull, &decodedNull); err != nil {
+		t.Fatalf("decode null: %v", err)
+	}
+	mNull := decodedNull.(map[string]any)
+	if mNull["metadata"] != nil {
+		t.Errorf("metadata: got %v, want nil", mNull["metadata"])
+	}
+}
+
+func TestSerErrorDottedPath(t *testing.T) {
+	schema := `{
+		"type":"record","name":"outer",
+		"fields":[
+			{"name":"id","type":"string"},
+			{"name":"address","type":{
+				"type":"record","name":"addr",
+				"fields":[
+					{"name":"city","type":"string"},
+					{"name":"zip","type":"int"}
+				]
+			}}
+		]
+	}`
+	s := mustParse(t, schema)
+	// zip is a string, should be int; the error must show "address.zip".
+	input := map[string]any{
+		"id": "abc",
+		"address": map[string]any{
+			"city": "Seattle",
+			"zip":  "not-a-number",
+		},
+	}
+	_, err := s.Encode(input)
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	var se *SemanticError
+	if !errors.As(err, &se) {
+		t.Fatalf("expected SemanticError, got %T: %v", err, err)
+	}
+	if se.Field != "address.zip" {
+		t.Errorf("field path: got %q, want %q", se.Field, "address.zip")
+	}
+}
+
+func TestSerJSONNumberOverflowInCollections(t *testing.T) {
+	// json.Number that overflows int32 in array of int.
+	s, _ := Parse(`{"type":"array","items":"int"}`)
+	_, err := s.AppendEncode(nil, []any{json.Number("3000000000")})
+	if err == nil {
+		t.Fatal("expected overflow error for array of int")
+	}
+
+	// json.Number that overflows int32 in map of int.
+	s2, _ := Parse(`{"type":"map","values":"int"}`)
+	_, err = s2.AppendEncode(nil, map[string]any{"k": json.Number("3000000000")})
+	if err == nil {
+		t.Fatal("expected overflow error for map of int")
+	}
+}
+
+func TestSerDecimalCoercion(t *testing.T) {
+	bytesSchema := `{"type":"bytes","logicalType":"decimal","precision":10,"scale":2}`
+	fixedSchema := `{"type":"fixed","name":"dec","size":8,"logicalType":"decimal","precision":10,"scale":2}`
+
+	for _, schema := range []string{bytesSchema, fixedSchema} {
+		s, err := Parse(schema)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Reference: encode *big.Rat directly.
+		want := new(big.Rat).SetFrac64(314, 100) // 3.14
+		refDst, err := s.AppendEncode(nil, want)
+		if err != nil {
+			t.Fatalf("encode *big.Rat: %v", err)
+		}
+
+		for _, tt := range []struct {
+			name  string
+			input any
+		}{
+			{"float64", float64(3.14)},
+			{"json.Number", json.Number("3.14")},
+			{"string", "3.14"},
+		} {
+			t.Run(schema[:5]+"/"+tt.name, func(t *testing.T) {
+				dst := mustAppendEncode(t, s, nil, &tt.input)
+				// Decode both and compare as *big.Rat.
+				var got, ref big.Rat
+				mustDecode(t, s, dst, &got)
+				if _, err := s.Decode(refDst, &ref); err != nil {
+					t.Fatalf("decode ref: %v", err)
+				}
+				// float64(3.14) has precision loss, so we compare
+				// decoded values rather than exact bytes.
+				if tt.name == "float64" {
+					// Just verify it decodes without error and is close.
+					f, _ := got.Float64()
+					if f < 3.13 || f > 3.15 {
+						t.Errorf("got %v, want ~3.14", f)
+					}
+				} else {
+					if got.Cmp(&ref) != 0 {
+						t.Errorf("got %s, want %s", got.RatString(), ref.RatString())
+					}
+				}
+			})
+		}
+	}
+
+	// Invalid json.Number should error, not panic.
+	t.Run("invalid", func(t *testing.T) {
+		s, _ := Parse(`"int"`)
+		bad := json.Number("not_a_number")
+		if _, err := s.AppendEncode(nil, &bad); err == nil {
+			t.Fatal("expected error for invalid json.Number")
+		}
+	})
+}
+
+func TestSerDateBadString(t *testing.T) {
+	s, _ := Parse(`{"type":"int","logicalType":"date"}`)
+	bad := "not-a-date"
+	if _, err := s.AppendEncode(nil, &bad); err == nil {
+		t.Fatal("expected error for non-date string")
+	}
+}
+
+func TestSerTimestampNanosOverflow(t *testing.T) {
+	schema := `{"type":"long","logicalType":"timestamp-nanos"}`
+	s := mustParse(t, schema)
+	// int64 nanoseconds since epoch span roughly 1677-09-21 to 2262-04-11.
+	// Times within that window encode cleanly; times outside it must
+	// return an error rather than silently wrap.
+	inRangePast := time.Date(1800, 1, 1, 0, 0, 0, 0, time.UTC)
+	if _, err := s.AppendEncode(nil, &inRangePast); err != nil {
+		t.Fatalf("1800 is within the nanosecond range, got %v", err)
+	}
+	inRangeFuture := time.Date(2200, 1, 1, 0, 0, 0, 0, time.UTC)
+	if _, err := s.AppendEncode(nil, &inRangeFuture); err != nil {
+		t.Fatalf("2200 is within the nanosecond range, got %v", err)
+	}
+
+	// Year 2300 is past 2262-04-11, must error.
+	farFuture := time.Date(2300, 1, 1, 0, 0, 0, 0, time.UTC)
+	if _, err := s.AppendEncode(nil, &farFuture); err == nil {
+		t.Fatal("expected overflow error for year 2300")
+	}
+	// Year 1600 is before 1677-09-21, must error.
+	farPast := time.Date(1600, 1, 1, 0, 0, 0, 0, time.UTC)
+	if _, err := s.AppendEncode(nil, &farPast); err == nil {
+		t.Fatal("expected overflow error for year 1600")
+	}
+}
+
+func TestSerFloat64CoercionLong(t *testing.T) {
+	s, err := Parse(`"long"`)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Whole float64 should encode as long.
+	v := float64(123456789)
+	dst, err := s.AppendEncode(nil, &v)
+	if err != nil {
+		t.Fatalf("encode float64 as long: %v", err)
+	}
+
+	var got int64
+	mustDecode(t, s, dst, &got)
+	if got != 123456789 {
+		t.Fatalf("expected 123456789, got %d", got)
+	}
+
+	// Non-whole float64 should error.
+	bad := float64(1.5)
+	if _, err := s.AppendEncode(nil, &bad); err == nil {
+		t.Fatal("expected error for non-whole float64")
+	}
+
+	// NaN should error.
+	nan := math.NaN()
+	if _, err := s.AppendEncode(nil, &nan); err == nil {
+		t.Fatal("expected error for NaN")
+	}
+
+	// Inf should error.
+	inf := math.Inf(1)
+	if _, err := s.AppendEncode(nil, &inf); err == nil {
+		t.Fatal("expected error for Inf")
+	}
+}
+
+// TestSerIntCoercionToFloatPrecision verifies the lossy-destination
+// policy for int-to-float encode: values within the target's mantissa
+// preserve precision exactly, values beyond silently IEEE-round. Matches
+// Java's Number.floatValue()/doubleValue() and fastavro's float()
+// coercion; see [appendAvroFloat32] / [appendAvroFloat64].
+func TestSerIntCoercionToFloatPrecision(t *testing.T) {
+	sf := mustParse(t, `"float"`)
+	sd := mustParse(t, `"double"`)
+
+	// float32: exact range is [-2^24, 2^24].
+	atFloat32Limit := int64(1 << 24)
+	if _, err := sf.AppendEncode(nil, atFloat32Limit); err != nil {
+		t.Fatalf("float32 at limit: %v", err)
+	}
+	if _, err := sf.AppendEncode(nil, -atFloat32Limit); err != nil {
+		t.Fatalf("float32 at negative limit: %v", err)
+	}
+	// One past the boundary silently IEEE-rounds.
+	if _, err := sf.AppendEncode(nil, atFloat32Limit+1); err != nil {
+		t.Fatalf("expected lossy round for int64 beyond float32 precision, got: %v", err)
+	}
+	if _, err := sf.AppendEncode(nil, -atFloat32Limit-1); err != nil {
+		t.Fatalf("expected lossy round for negative int64 beyond float32 precision, got: %v", err)
+	}
+	if _, err := sf.AppendEncode(nil, uint64(1<<24+1)); err != nil {
+		t.Fatalf("expected lossy round for uint64 beyond float32 precision, got: %v", err)
+	}
+
+	// float64: exact range is [-2^53, 2^53].
+	atFloat64Limit := int64(1 << 53)
+	if _, err := sd.AppendEncode(nil, atFloat64Limit); err != nil {
+		t.Fatalf("float64 at limit: %v", err)
+	}
+	if _, err := sd.AppendEncode(nil, -atFloat64Limit); err != nil {
+		t.Fatalf("float64 at negative limit: %v", err)
+	}
+	if _, err := sd.AppendEncode(nil, atFloat64Limit+1); err != nil {
+		t.Fatalf("expected lossy round for int64 beyond float64 precision, got: %v", err)
+	}
+	if _, err := sd.AppendEncode(nil, uint64(1<<53+1)); err != nil {
+		t.Fatalf("expected lossy round for uint64 beyond float64 precision, got: %v", err)
+	}
+}
+
+func TestSerLongUint64Overflow(t *testing.T) {
+	// Top-level long: uint64 > MaxInt64.
+	var big uint64 = math.MaxInt64 + 1
+	encodeErr(t, `"long"`, &big)
+
+	// Array of longs: uint64 > MaxInt64 in element.
+	schema := `{"type":"array","items":"long"}`
+	s := mustParse(t, schema)
+	arr := []uint64{big}
+	if _, err := s.AppendEncode(nil, &arr); err == nil {
+		t.Fatal("expected overflow error for uint64 in array long")
+	}
+
+	// Map of longs: uint64 > MaxInt64 in value.
+	schema = `{"type":"map","values":"long"}`
+	s = mustParse(t, schema)
+	m := map[string]uint64{"k": big}
+	if _, err := s.AppendEncode(nil, &m); err == nil {
+		t.Fatal("expected overflow error for uint64 in map long")
+	}
+}
+
+func TestDurationString(t *testing.T) {
+	tests := []struct {
+		d    Duration
+		want string
+	}{
+		{Duration{}, "P0D"},
+		{Duration{Days: 30}, "P30D"},
+		{Duration{Months: 15, Days: 10}, "P1Y3M10D"},
+		{Duration{Milliseconds: 3600000}, "PT1H"},
+		{Duration{Milliseconds: 5400500}, "PT1H30M0.500S"},
+		{Duration{Milliseconds: 1000}, "PT1S"},
+		{Duration{Milliseconds: 61000}, "PT1M1S"},
+		{Duration{Months: 1, Days: 2, Milliseconds: 3723500}, "P1M2DT1H2M3.500S"},
+		{Duration{Milliseconds: 500}, "PT0.500S"},
+	}
+	for _, tt := range tests {
+		got := tt.d.String()
+		if got != tt.want {
+			t.Errorf("Duration%+v.String() = %q, want %q", tt.d, got, tt.want)
+		}
+	}
+}
+
+func TestDurationBytesRoundTrip(t *testing.T) {
+	d := Duration{Months: 3, Days: 15, Milliseconds: 86400000}
+	b := d.Bytes()
+	got := DurationFromBytes(b[:])
+	if got != d {
+		t.Errorf("round-trip: got %+v, want %+v", got, d)
+	}
+}
+
+// TestSafeUnsafeFloat32OverflowParity locks in that the safe and unsafe
+// encode paths agree on the lossy-destination policy: float64 to float32
+// narrowing produces ±Inf on the wire without error, matching Java's
+// (float)doubleValue() silent narrowing.
+func TestSafeUnsafeFloat32OverflowParity(t *testing.T) {
+	s := mustParse(t, `{"type":"record","name":"R","fields":[{"name":"v","type":"float"}]}`)
+	const huge = math.MaxFloat64
+
+	// Safe path via map[string]any.
+	if _, err := s.AppendEncode(nil, map[string]any{"v": huge}); err != nil {
+		t.Fatalf("safe path: expected lossy narrow to +Inf, got error: %v", err)
+	}
+
+	// Unsafe fast path via struct.
+	type R struct {
+		V float64 `avro:"v"`
+	}
+	if _, err := s.AppendEncode(nil, &R{V: huge}); err != nil {
+		t.Fatalf("unsafe path: expected lossy narrow to +Inf, got error: %v", err)
+	}
+}
+
+// TestSafeUnsafeUint64LongOverflowParity locks in that the unsafe fast path
+// rejects uint64 values that exceed math.MaxInt64 when encoding to Avro
+// long, matching serLong. Without the parity, the unsafe path would
+// silently wrap to a negative int64 while the safe path rejected.
+func TestSafeUnsafeUint64LongOverflowParity(t *testing.T) {
+	s := mustParse(t, `{"type":"record","name":"R","fields":[{"name":"v","type":"long"}]}`)
+
+	// Safe path: map[string]any with uint64 value.
+	if _, err := s.AppendEncode(nil, map[string]any{"v": uint64(math.MaxUint64)}); err == nil {
+		t.Fatalf("safe path: expected overflow error for MaxUint64, got nil")
+	}
+
+	// Unsafe fast path: struct field uint64.
+	type R struct {
+		V uint64 `avro:"v"`
+	}
+	if _, err := s.AppendEncode(nil, &R{V: math.MaxUint64}); err == nil {
+		t.Fatalf("unsafe path: expected overflow error for MaxUint64 (parity with safe path), got nil")
+	}
+}
+
+// A nil pointer field with ,omitzero whose element type implements
+// IsZero() (e.g. *time.Time) must encode as the null branch, not panic.
+// valueIsZero must not call the promoted IsZero() on a nil pointer (the
+// value-receiver method dereferences nil). Covers the slow, unsafe, and
+// JSON encode paths, which all route zero-checks through valueIsZero.
+func TestRegression_OmitzeroNilPointerIsZero(t *testing.T) {
+	type R struct {
+		T *time.Time `avro:"t,omitzero"`
+	}
+	s := MustParse(`{"type":"record","name":"R","fields":[
+		{"name":"t","type":["null",{"type":"long","logicalType":"timestamp-millis"}],"default":null}]}`)
+	v := R{T: nil}
+
+	// unsafe (addressable) + slow (non-addressable) + JSON encode paths.
+	wireAddr, err := s.AppendEncode(nil, &v)
+	if err != nil {
+		t.Fatalf("encode &v (unsafe path): %v", err)
+	}
+	wireVal, err := s.AppendEncode(nil, v)
+	if err != nil {
+		t.Fatalf("encode v (reflect path): %v", err)
+	}
+	if !bytes.Equal(wireAddr, wireVal) {
+		t.Errorf("unsafe vs reflect wire differ: % x vs % x", wireAddr, wireVal)
+	}
+	mustEncodeJSON(t, s, &v)
+	// The null branch is index 0, a single 0x00 byte.
+	if len(wireAddr) != 1 || wireAddr[0] != 0x00 {
+		t.Errorf("nil omitzero field: got wire % x, want 00 (null branch)", wireAddr)
+	}
+	// A non-nil pointer to a zero time still takes the null branch (the
+	// pre-existing correct behavior).
+	var zero time.Time
+	w2, err := s.AppendEncode(nil, R{T: &zero})
+	if err != nil {
+		t.Fatalf("encode non-nil zero time: %v", err)
+	}
+	if len(w2) != 1 || w2[0] != 0x00 {
+		t.Errorf("non-nil zero time omitzero: got % x, want 00", w2)
+	}
+}
+
+// ozPtrCounter has a pointer-receiver IsZero that treats the sentinel 7 as
+// "zero", a value that disagrees with the structural zero (0). Honoring it is
+// observable in both directions: 7 (structurally non-zero) must be omitted,
+// and 0 (structurally zero) must NOT be omitted.
+type ozPtrCounter int64
+
+func (c *ozPtrCounter) IsZero() bool { return *c == 7 }
+
+// ozValCounter is the value-receiver twin, pinning that the pre-existing
+// value-receiver path still works after the pointer-receiver path was added.
+type ozValCounter int64
+
+func (c ozValCounter) IsZero() bool { return c == 7 }
+
+// omitzero must honor an IsZero() method whether its receiver is a value or
+// a pointer (doc.go: "fields whose IsZero() method returns true"). A
+// value-typed field whose type has a *pointer*-receiver IsZero is addressable
+// when encoding &struct, so (&field).IsZero() is callable. valueIsZero
+// reached only the value method set, silently encoding the value instead of
+// the default or null. The sentinel (7) disagrees with structural zero (0),
+// so we pin both directions. The reflect, unsafe and JSON paths all route
+// through valueIsZero.
+func TestMatrix_OmitzeroPointerReceiverIsZero(t *testing.T) {
+	s := MustParse(`{"type":"record","name":"R","fields":[
+		{"name":"f","type":["null","long"],"default":null}]}`)
+	null := []byte{0x00}      // union index 0 (null branch); omitzero acted
+	longZero := []byte{2, 0}  // union index 1 (long), value 0; not omitted
+	longThree := []byte{2, 6} // union index 1 (long), value 3 (zigzag 6)
+
+	// encodeAll returns the reflect (value) and unsafe (&value, addressable)
+	// wire, asserting they agree, plus the JSON. The addressable path is the
+	// one where a pointer-receiver IsZero is legitimately reachable.
+	encodeAll := func(t *testing.T, v any, pv any) []byte {
+		t.Helper()
+		wireVal, err := s.AppendEncode(nil, v)
+		if err != nil {
+			t.Fatalf("reflect encode: %v", err)
+		}
+		wireAddr, err := s.AppendEncode(nil, pv)
+		if err != nil {
+			t.Fatalf("unsafe encode: %v", err)
+		}
+		if !bytes.Equal(wireVal, wireAddr) {
+			t.Errorf("reflect vs unsafe wire differ: % x vs % x", wireVal, wireAddr)
+		}
+		mustEncodeJSON(t, s, pv)
+		return wireAddr
+	}
+
+	t.Run("ptr-receiver IsZero true omits non-structural-zero", func(t *testing.T) {
+		type R struct {
+			F ozPtrCounter `avro:"f,omitzero"`
+		}
+		v := R{F: 7} // IsZero()==true, structurally non-zero
+		if got := encodeAll(t, v, &v); !bytes.Equal(got, null) {
+			t.Errorf("got % x, want % x (omitzero must honor pointer-receiver IsZero)", got, null)
+		}
+	})
+	t.Run("ptr-receiver IsZero false keeps structural-zero", func(t *testing.T) {
+		type R struct {
+			F ozPtrCounter `avro:"f,omitzero"`
+		}
+		v := R{F: 0} // IsZero()==false, structurally zero
+		if got := encodeAll(t, v, &v); !bytes.Equal(got, longZero) {
+			t.Errorf("got % x, want % x (IsZero()==false must override structural zero)", got, longZero)
+		}
+	})
+	t.Run("ptr-receiver IsZero false keeps nonzero", func(t *testing.T) {
+		type R struct {
+			F ozPtrCounter `avro:"f,omitzero"`
+		}
+		v := R{F: 3}
+		if got := encodeAll(t, v, &v); !bytes.Equal(got, longThree) {
+			t.Errorf("got % x, want % x", got, longThree)
+		}
+	})
+	t.Run("value-receiver IsZero still honored both ways", func(t *testing.T) {
+		type R struct {
+			F ozValCounter `avro:"f,omitzero"`
+		}
+		v7 := R{F: 7}
+		if got := encodeAll(t, v7, &v7); !bytes.Equal(got, null) {
+			t.Errorf("value-receiver IsZero()==true: got % x, want % x", got, null)
+		}
+		v0 := R{F: 0}
+		if got := encodeAll(t, v0, &v0); !bytes.Equal(got, longZero) {
+			t.Errorf("value-receiver IsZero()==false: got % x, want % x", got, longZero)
+		}
+	})
+}
+
+type EmbeddedInner struct {
+	A int32 `avro:"a"`
+}
+
+type withNilEmbedPtr struct {
+	*EmbeddedInner
+	C int32 `avro:"c"`
+}
+
+type unexportedInner struct {
+	A int32 `avro:"a"`
+}
+
+type withUnexportedEmbedPtr struct {
+	*unexportedInner
+	C int32 `avro:"c"`
+}
+
+// A nil anonymous embedded *struct must not panic on encode: its promoted
+// fields encode as zero, symmetric with decode allocating the embedded
+// pointer. Decoding into a struct whose embedded pointer is named via an
+// unexported type must error cleanly, not panic: Go reflection cannot
+// allocate or set through an unexported embedded pointer.
+func TestRegression_EmbeddedPointerStructNoPanic(t *testing.T) {
+	s := MustParse(`{"type":"record","name":"R","fields":[{"name":"a","type":"int"},{"name":"c","type":"int"}]}`)
+
+	t.Run("nil embedded encode zero-fills", func(t *testing.T) {
+		v := withNilEmbedPtr{C: 3}
+		// unsafe (addressable), reflect (value), and JSON encode paths.
+		wAddr, err := s.AppendEncode(nil, &v)
+		if err != nil {
+			t.Fatalf("encode &v: %v", err)
+		}
+		wVal, err := s.AppendEncode(nil, v)
+		if err != nil {
+			t.Fatalf("encode v: %v", err)
+		}
+		if !bytes.Equal(wAddr, wVal) {
+			t.Errorf("unsafe vs reflect: % x vs % x", wAddr, wVal)
+		}
+		mustEncodeJSON(t, s, &v)
+		// a=0 (zero-filled), c=3, so zig-zag 0x00, 0x06.
+		var got withNilEmbedPtr
+		mustDecode(t, s, wAddr, &got)
+		if got.EmbeddedInner == nil || got.A != 0 || got.C != 3 {
+			t.Errorf("round-trip: got %+v (A via embed=%v)", got, got.EmbeddedInner)
+		}
+	})
+
+	t.Run("unexported embedded decode errors cleanly", func(t *testing.T) {
+		wire := mustAppendEncode(t, s, nil, &withNilEmbedPtr{EmbeddedInner: &EmbeddedInner{A: 7}, C: 3})
+		var got withUnexportedEmbedPtr
+		_, err := s.Decode(wire, &got) // must error, not panic
+		if err == nil {
+			t.Fatal("expected clean error decoding into unexported embedded pointer; got nil")
+		}
+	})
+
+	t.Run("unexported embedded decode works when pre-allocated", func(t *testing.T) {
+		// The refusal above is specific to a nil unexported embedded
+		// pointer: reflection cannot allocate it, because writing the
+		// pointer field itself is what is off-limits. Writing a promoted
+		// exported field through a non-nil unexported embed is permitted,
+		// so a caller who allocates the embed first must succeed.
+		wire := mustAppendEncode(t, s, nil, &withNilEmbedPtr{EmbeddedInner: &EmbeddedInner{A: 7}, C: 3})
+		got := withUnexportedEmbedPtr{unexportedInner: &unexportedInner{}}
+		if _, err := s.Decode(wire, &got); err != nil {
+			t.Fatalf("decode into pre-allocated unexported embed: %v", err)
+		}
+		if got.A != 7 || got.C != 3 {
+			t.Errorf("promoted field not filled through pre-allocated embed: got %+v", got)
+		}
+	})
+}
+
+// TestMatrix_TextAppenderHeaderGrowth pins appendAvroString's AppendText
+// inline-write slow path. It reserves a 1-byte length placeholder and lets
+// AppendText write directly into dst. It then grows dst by exactly the
+// difference and shifts the text right, when the real length needs more varint
+// header bytes than the placeholder. Every other AppendText test uses short
+// values that stay on the 1-byte-header fast path, so the grow arithmetic had
+// no wire-level coverage. An over- or under-grow leaves trailing garbage or
+// truncates, corrupting the wire for the next field. We drive text lengths across both
+// varint-width boundaries and assert an exact round trip, standalone and as the
+// first field of a record.
+func TestMatrix_TextAppenderHeaderGrowth(t *testing.T) {
+	s := MustParse(`"string"`)
+	rec := MustParse(`{"type":"record","name":"R","fields":[
+		{"name":"s","type":"string"},{"name":"n","type":"int"}]}`)
+
+	for _, n := range []int{0, 1, 63, 64, 65, 127, 128, 8191, 8192, 8193, 70000} {
+		val := strings.Repeat("x", n)
+
+		// Standalone: encode the TextAppender, decode as a plain string,
+		// and confirm exact value + zero trailing bytes.
+		enc, err := s.AppendEncode(nil, testTextAppender{val: val})
+		if err != nil {
+			t.Fatalf("n=%d: encode: %v", n, err)
+		}
+		// The wire must be exactly varint(n) + n text bytes, nothing more.
+		plain, _ := s.AppendEncode(nil, val)
+		if !bytes.Equal(enc, plain) {
+			t.Fatalf("n=%d: AppendText wire differs from plain string wire:\n ta=%x\n  s=%x", n, enc, plain)
+		}
+		var out string
+		rest, err := s.Decode(enc, &out)
+		if err != nil || out != val || len(rest) != 0 {
+			t.Fatalf("n=%d: decode: err=%v len(out)=%d trailing=%d", n, err, len(out), len(rest))
+		}
+
+		// As the first field of a record: a header-length error here
+		// would desynchronize the following int field.
+		renc, err := rec.AppendEncode(nil, map[string]any{"s": testTextAppender{val: val}, "n": int32(0x2A)})
+		if err != nil {
+			t.Fatalf("n=%d: record encode: %v", n, err)
+		}
+		var rout struct {
+			S string `avro:"s"`
+			N int32  `avro:"n"`
+		}
+		if _, err := rec.Decode(renc, &rout); err != nil {
+			t.Fatalf("n=%d: record decode: %v", n, err)
+		}
+		if rout.S != val || rout.N != 0x2A {
+			t.Fatalf("n=%d: record round-trip corrupted: len(S)=%d N=%#x (want len %d, 0x2a)", n, len(rout.S), rout.N, n)
+		}
+	}
+}
+
+// ---------- array_element_fastpath_test.go ----------
+
+// The array/map primitive encoders fast-path the exact natural Go element
+// type (int32 for "int", int64/int for "long", float32/float64, bool,
+// string) with a direct read+emit loop, bypassing the per-element
+// appendAvro* dispatch. A named element type of the same underlying kind
+// routes through the general appendAvro* path instead. The two must produce
+// byte-identical wire: the fast loop may never diverge from the general
+// path, including at boundary values.
+
+type fpInt32 int32
+type fpInt64 int64
+type fpInt int
+type fpFloat32 float32
+type fpFloat64 float64
+type fpBool bool
+type fpString string
+
+func TestMatrix_ArrayElementFastPathMatchesGeneral(t *testing.T) {
+	cases := []struct {
+		name   string
+		schema string
+		fast   any // builtin element type takes the fast loop
+		gen    any // named element type takes the general appendAvro* path
+	}{
+		{"int", `{"type":"array","items":"int"}`,
+			[]int32{0, 1, -1, math.MaxInt32, math.MinInt32},
+			[]fpInt32{0, 1, -1, math.MaxInt32, math.MinInt32}},
+		{"long_int64", `{"type":"array","items":"long"}`,
+			[]int64{0, 1, -1, math.MaxInt64, math.MinInt64},
+			[]fpInt64{0, 1, -1, math.MaxInt64, math.MinInt64}},
+		{"long_int", `{"type":"array","items":"long"}`,
+			// Platform int extremes: identical to MaxInt64/MinInt64 on
+			// 64-bit, and the representable extremes (so the file still
+			// compiles) on 32-bit platforms.
+			[]int{0, 1, -1, math.MaxInt, math.MinInt},
+			[]fpInt{0, 1, -1, math.MaxInt, math.MinInt}},
+		{"float", `{"type":"array","items":"float"}`,
+			[]float32{0, 1, -1, math.MaxFloat32, float32(math.Inf(1)), float32(math.NaN())},
+			[]fpFloat32{0, 1, -1, math.MaxFloat32, fpFloat32(math.Inf(1)), fpFloat32(math.NaN())}},
+		{"double", `{"type":"array","items":"double"}`,
+			[]float64{0, 1, -1, math.MaxFloat64, math.Inf(-1), math.NaN()},
+			[]fpFloat64{0, 1, -1, math.MaxFloat64, fpFloat64(math.Inf(-1)), fpFloat64(math.NaN())}},
+		{"boolean", `{"type":"array","items":"boolean"}`,
+			[]bool{true, false, true},
+			[]fpBool{true, false, true}},
+		{"string", `{"type":"array","items":"string"}`,
+			[]string{"", "a", "héllo", "x\x00y"},
+			[]fpString{"", "a", "héllo", "x\x00y"}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			s := MustParse(c.schema)
+			fast, err := s.Encode(c.fast)
+			if err != nil {
+				t.Fatalf("fast encode: %v", err)
+			}
+			gen, err := s.Encode(c.gen)
+			if err != nil {
+				t.Fatalf("general encode: %v", err)
+			}
+			if !bytes.Equal(fast, gen) {
+				t.Fatalf("fast-loop wire diverges from general path:\n fast=% x\n gen =% x", fast, gen)
+			}
+			// Round-trip the fast wire back into the builtin slice type.
+			out := reflect.New(reflect.TypeOf(c.fast)).Interface()
+			mustDecode(t, s, fast, out)
+			re, err := s.Encode(reflect.ValueOf(out).Elem().Interface())
+			if err != nil {
+				t.Fatalf("re-encode: %v", err)
+			}
+			if !bytes.Equal(re, fast) {
+				t.Fatalf("round-trip wire mismatch:\n in =% x\n out=% x", fast, re)
+			}
+		})
+	}
+}
+
+// Decode-side native path: a builtin []V decodes via the concrete-slice loop
+// (s[i]=v). A named slice type and a named-element type must fall back to the
+// reflect loop, since the unnamed-[]V assertion returns handled=false. They
+// must still decode correctly, with src untouched on the fallthrough.
+func TestRegression_ArrayDecodeNamedFallback(t *testing.T) {
+	type namedSlice []int32
+	type namedElem int32
+	s := MustParse(`{"type":"array","items":"int"}`)
+	want := []int32{0, 1, -1, math.MaxInt32, math.MinInt32}
+	wire := mustEncode(t, s, want)
+	var builtin []int32 // native loop
+	mustDecode(t, s, wire, &builtin)
+	if !reflect.DeepEqual(builtin, want) {
+		t.Fatalf("native []int32: %v != %v", builtin, want)
+	}
+	var ns namedSlice // named slice type, so the fallback
+	mustDecode(t, s, wire, &ns)
+	if !reflect.DeepEqual([]int32(ns), want) {
+		t.Fatalf("named slice fallback: %v", ns)
+	}
+	var ne []namedElem // named elem type, so the fallback
+	mustDecode(t, s, wire, &ne)
+	if !reflect.DeepEqual(ne, []namedElem{0, 1, -1, math.MaxInt32, math.MinInt32}) {
+		t.Fatalf("named elem fallback: %v", ne)
+	}
+}
+
+// Map builtin-string value fast path must match the general (named-value) path.
+func TestRegression_MapValueFastPathMatchesGeneral(t *testing.T) {
+	s := MustParse(`{"type":"map","values":"string"}`)
+	fast, _ := s.Encode(map[string]string{"k": "v"})
+	gen, _ := s.Encode(map[string]fpString{"k": "v"})
+	if !bytes.Equal(fast, gen) {
+		t.Fatalf("map value fast-loop diverges: fast=% x gen=% x", fast, gen)
+	}
+}
+
+// ---------- array_zerobyte_compat_test.go ----------
+
+// ---------- array_zerobyte_unsafe_test.go ----------
+
+// ---------- empty_bytes_identity_test.go ----------
+
+// ---------- min_bytes_standin_test.go ----------
+
+// A per-element minimum selects which block-count rule applies, and the rules
+// are not ordered: zero takes the zero-byte cap, positive takes the
+// buffer-relative bound, and neither is uniformly looser. So the walk may never
+// round a minimum *up* when it cannot compute one. Reporting 1 for a type whose
+// true minimum is 0 does not loosen the bound, it moves a legitimately
+// zero-byte container onto a rule it cannot satisfy. The walk has two places it
+// cannot compute: an unwired forward reference (nil child) and an exhausted
+// allowance. Both used to report 1.
+
+// standInSCC is a cyclic SCC deep enough that one walk over it exhausts the
+// min-bytes allowance. Defined first and fully wired, so a later container over
+// "L0" resolves to a built node on the build path.
+func standInSCC(levels int) string {
+	inner := `["null","L0"]`
+	for i := levels - 1; i >= 0; i-- {
+		if i == levels-1 {
+			inner = fmt.Sprintf(`{"type":"record","name":"L%d","fields":[{"name":"f0","type":["null","L0"]},{"name":"f1","type":["null","L0"]}]}`, i)
+			continue
+		}
+		inner = fmt.Sprintf(`{"type":"record","name":"L%d","fields":[{"name":"f0","type":["null",%s]},{"name":"f1","type":["null","L%d"]}]}`, i, inner, i+1)
+	}
+	return inner
+}
+
+const standInSCCLevels = 26
+
+// TestMatrix_ZeroMinimumContainerBehindForwardRef pins the nil-child stand-in.
+// The forward reference must sit *below* the container's direct child, and that
+// is the whole shape: do not "simplify" this to an array-of-forward-reference.
+//
+// A container whose direct child is the forward reference is registered in
+// containerFixups. finalize re-derives its minimum once the reference is
+// wired, so the build-time answer is overwritten and the nil stand-in never
+// reaches the wire path. That is the "direct" control below, correct on both
+// declaration orders even without this fix. One level down, nothing
+// re-patches. The array's items is an inline record, immediately resolvable,
+// so the array is NOT a fixup. That record's own field is the forward
+// reference, so the walk sees a nil child at build, and the value it computes
+// there is the value the decoder uses forever.
+func TestMatrix_ZeroMinimumContainerBehindForwardRef(t *testing.T) {
+	const later = `{"type":"record","name":"Later","fields":[]}` // true minimum: 0 wire bytes
+	// nested: items is an inline record whose field is the forward reference.
+	const nested = `{"type":"array","items":{"type":"record","name":"Inner","fields":[{"name":"g","type":"Later"}]}}`
+	// direct: items is the forward reference itself; the fixup re-derives it.
+	const direct = `{"type":"array","items":"Later"}`
+
+	for _, c := range []struct {
+		name    string
+		arr     string
+		elem    func() any
+		fixedUp bool // finalize re-derives the minimum for this shape
+	}{
+		{"nested (forward ref below the container's child)", nested,
+			func() any { return map[string]any{"g": map[string]any{}} }, false},
+		{"direct (forward ref IS the container's child — control)", direct,
+			func() any { return map[string]any{} }, true},
+	} {
+		for _, order := range []struct {
+			name    string
+			forward bool
+		}{{"Later declared after (forward ref)", true}, {"Later declared before (backward ref)", false}} {
+			t.Run(c.name+"/"+order.name, func(t *testing.T) {
+				z := `{"name":"z","type":` + c.arr + `}`
+				d := `{"name":"d","type":` + later + `}`
+				fields := z + "," + d
+				if !order.forward {
+					fields = d + "," + z
+				}
+				s := MustParse(`{"type":"record","name":"Root","fields":[` + fields + `]}`)
+				items := make([]any, maxZeroByteItems)
+				for i := range items {
+					items[i] = c.elem()
+				}
+				wire := mustEncode(t, s, map[string]any{"z": items, "d": map[string]any{}})
+				var out map[string]any
+				if _, err := s.Decode(wire, &out); err != nil {
+					t.Fatalf("own encoder produced %d bytes its own decoder rejects: %v", len(wire), err)
+				}
+				if got := len(out["z"].([]any)); got != maxZeroByteItems {
+					t.Fatalf("decoded %d zero-byte items, want %d", got, maxZeroByteItems)
+				}
+			})
+		}
+	}
+}
+
+// ---- the class matrix ----------------------------------------------------
+
+// standInCase is one cell: a schema whose container's per-element minimum is
+// reached through a named stand-in source, with a known true minimum.
+type standInCase struct {
+	name     string
+	src      string
+	value    func(n int) map[string]any // the record value carrying n elements
+	zeroMin  bool                       // the element's true minimum is 0
+	countKey string                     // field holding the container under test
+}
+
+// standInCases crosses stand-in source x container x element-true-minimum.
+// The stand-in source is the axis the bug turned on; the element's true minimum
+// is the axis that decides which rule is correct, and holding it at "positive"
+// is why an over-reporting stand-in looked harmless.
+func standInCases() []standInCase {
+	scc := standInSCC(standInSCCLevels)
+	drainPrefix := `{"name":"def","type":` + scc + `},{"name":"a","type":{"type":"array","items":"L0"}},`
+	drainVal := func(m map[string]any) map[string]any {
+		m["def"] = map[string]any{"f0": nil, "f1": nil}
+		m["a"] = []any{}
+		return m
+	}
+	emptyRec := `{"type":"record","name":"E","fields":[]}`
+
+	arrVal := func(elem func() any) func(int) map[string]any {
+		return func(n int) map[string]any {
+			items := make([]any, n)
+			for i := range items {
+				items[i] = elem()
+			}
+			return map[string]any{"z": items}
+		}
+	}
+	mapVal := func(elem func() any) func(int) map[string]any {
+		return func(n int) map[string]any {
+			m := make(map[string]any, n)
+			for i := range n {
+				m[fmt.Sprintf("k%d", i)] = elem()
+			}
+			return map[string]any{"z": m}
+		}
+	}
+	nilElem := func() any { return nil }
+	recElem := func() any { return map[string]any{} }
+	intElem := func() any { return int32(1) }
+
+	rec := func(fields string) string {
+		return `{"type":"record","name":"Root","fields":[` + fields + `]}`
+	}
+
+	var cs []standInCase
+	for _, container := range []struct {
+		kind string
+		wrap func(elem string) string
+		val  func(func() any) func(int) map[string]any
+	}{
+		{"array", func(e string) string { return `{"type":"array","items":` + e + `}` }, arrVal},
+		{"map", func(e string) string { return `{"type":"map","values":` + e + `}` }, mapVal},
+	} {
+		for _, elem := range []struct {
+			kind string
+			src  string
+			mk   func() any
+			zero bool
+		}{
+			{"zero-min/null", `"null"`, nilElem, true},
+			{"zero-min/empty-record", emptyRec, recElem, true},
+			{"positive-min/int", `"int"`, intElem, false},
+		} {
+			z := `{"name":"z","type":` + container.wrap(elem.src) + `}`
+			// none: the control, nothing prevents the walk from computing.
+			cs = append(cs, standInCase{
+				name: "none/" + container.kind + "/" + elem.kind, src: rec(z),
+				value: container.val(elem.mk), zeroMin: elem.zero, countKey: "z",
+			})
+			// drained: the container is built after a walk-exhausting sibling.
+			cs = append(cs, standInCase{
+				name: "drained/" + container.kind + "/" + elem.kind, src: rec(drainPrefix + z),
+				value:   func(n int) map[string]any { return drainVal(container.val(elem.mk)(n)) },
+				zeroMin: elem.zero, countKey: "z",
+			})
+		}
+		// nil-child: the element's own subtree holds an unwired forward
+		// reference at build. Crossed against both true minima, because the
+		// stand-in is only wrong for one of them.
+		for _, elem := range []struct {
+			kind   string
+			fields string
+			mk     func() any
+			zero   bool
+		}{
+			{"zero-min/fwd-ref-to-empty", `{"name":"g","type":"Later"}`,
+				func() any { return map[string]any{"g": map[string]any{}} }, true},
+			{"positive-min/fwd-ref-plus-int", `{"name":"p","type":"int"},{"name":"g","type":"Later"}`,
+				func() any { return map[string]any{"p": int32(1), "g": map[string]any{}} }, false},
+		} {
+			inner := `{"type":"record","name":"Inner","fields":[` + elem.fields + `]}`
+			z := `{"name":"z","type":` + container.wrap(inner) + `}`
+			later := `{"name":"d","type":{"type":"record","name":"Later","fields":[]}}`
+			cs = append(cs, standInCase{
+				name: "nil-child/" + container.kind + "/" + elem.kind, src: rec(z + "," + later),
+				value: func(n int) map[string]any {
+					m := container.val(elem.mk)(n)
+					m["d"] = map[string]any{}
+					return m
+				},
+				zeroMin: elem.zero, countKey: "z",
+			})
+		}
+	}
+	return cs
+}
+
+// TestMatrix_MinBytesStandInNeverOverReports is the class net. Its oracle is
+// encode-implies-decode: our own encoder produces the wire, so our own decoder
+// must accept it. That is calibration-free and reads nothing off the walk's
+// current behavior.
+//
+// The DoS half runs on every cell too: a bound that stopped false-rejecting by
+// disappearing would pass the accept half alone.
+func TestMatrix_MinBytesStandInNeverOverReports(t *testing.T) {
+	for _, c := range standInCases() {
+		t.Run(c.name, func(t *testing.T) {
+			s, err := Parse(c.src)
+			if err != nil {
+				t.Fatalf("parse: %v", err)
+			}
+			// A count that exercises the rule: for a zero-minimum element the
+			// documented zero-byte cap is the only thing bounding it, so sit
+			// exactly on the cap.
+			n := maxZeroByteItems
+			if !c.zeroMin {
+				n = 512
+			}
+			wire, err := s.Encode(c.value(n))
+			if err != nil {
+				t.Fatalf("encode %d elements: %v", n, err)
+			}
+			var out map[string]any
+			if _, err := s.Decode(wire, &out); err != nil {
+				t.Fatalf("ACCEPT half: own encoder produced %d bytes its own decoder rejects: %v", len(wire), err)
+			}
+
+			// DoS half: a declared count far past anything the buffer could
+			// hold must still be refused, whatever rule the cell landed on.
+			hostile := append([]byte(nil), wire...)
+			if i := indexOfBlockCount(wire, n); i >= 0 {
+				hostile = append(append(append([]byte(nil), wire[:i]...), dosVarlong(1<<40)...), wire[i+len(appendVarlong(nil, int64(n))):]...)
+				var sink map[string]any
+				if _, err := s.Decode(hostile, &sink); err == nil {
+					t.Fatalf("DoS half: a block count of 2^40 in a %d-byte buffer was accepted", len(hostile))
+				}
+			}
+		})
+	}
+}
+
+// indexOfBlockCount locates the container's block-count varint in the encoded
+// record so the DoS half can overwrite it. The count is the first occurrence of
+// n's own varint encoding, which is unambiguous here because every cell's
+// element count is far larger than any other number in the wire.
+func indexOfBlockCount(wire []byte, n int) int {
+	want := appendVarlong(nil, int64(n))
+	for i := 0; i+len(want) <= len(wire); i++ {
+		if string(wire[i:i+len(want)]) == string(want) {
+			return i
+		}
+	}
+	return -1
+}
+
+// ---------- magnitude_arithmetic_test.go ----------
+
+// ---------------------------------------------------------------------------
+// The producer half of "integer arithmetic over a schema-declared magnitude",
+// and the source-derived registry that keeps the class closed.
+//
+// The behavioral cells live next door (magnitude_arithmetic_matrix_test.go);
+// they can only see arithmetic that reaches an observable outcome. Two things
+// they cannot see are here: the invariant the producer of a derived bound
+// owes its callers, and the enumeration of every site in the package where a
+// magnitude meets an arithmetic operator at all.
+// ---------------------------------------------------------------------------
+
+// TestInvariant_SchemaMinBytesSaturates is what makes a ceiling at the producer
+// sufficient. Two properties, both derived from what a per-element minimum
+// means rather than from what the code returns:
+//
+//   - It is a byte count, so it is never negative, and `1 + it` (which three
+//     callers compute) is never zero: a zero divides, and a negative one turns
+//     a buffer-relative bound into its own opposite.
+//   - A value that provably occupies at least one wire byte must report at
+//     least one. Reporting zero or less is not a loose bound but a
+//     misclassification. The zero-byte element cap and the buffer-relative
+//     bound are different rules with different limits, and a non-positive
+//     minimum silently routes an element through the wrong one. That half is
+//     invisible to a decode test, because both rules end in an error for a
+//     truncated wire.
+//
+// maxIntSchema rewrites the largest int64 in a schema's text, and the value one
+// below it, to the largest int of this build and the value one below. The
+// magnitude tests write a fixed size at the top of the integer range, and that
+// size has to parse where int is 32 bits and still be the top of the range
+// there. On a 64-bit build the text is unchanged.
+func maxIntSchema(schema string) string {
+	schema = strings.ReplaceAll(schema, "9223372036854775807", strconv.Itoa(math.MaxInt))
+	return strings.ReplaceAll(schema, "9223372036854775806", strconv.Itoa(math.MaxInt-1))
+}
+
+func TestInvariant_SchemaMinBytesSaturates(t *testing.T) {
+	const huge = `{"type":"fixed","name":"HF","size":9223372036854775807}`
+	// Sums that wrap: a small lead, then magnitudes large enough to carry the
+	// running total past the top of the range and back around.
+	const sumToZero = `{"type":"record","name":"WZ","fields":[
+		{"name":"lead","type":"long"},
+		{"name":"a","type":{"type":"fixed","name":"WZA","size":9223372036854775807}},
+		{"name":"b","type":{"type":"fixed","name":"WZB","size":9223372036854775807}}]}`
+	const sumToNeg = `{"type":"record","name":"WN","fields":[
+		{"name":"u","type":[{"type":"fixed","name":"WNU","size":9223372036854775807}]},
+		{"name":"a","type":{"type":"fixed","name":"WNA","size":9223372036854775807}}]}`
+
+	type probe struct {
+		name    string
+		schema  string
+		nonZero bool // every value of this schema occupies >= 1 wire byte
+	}
+	probes := []probe{
+		{"huge-fixed", huge, true},
+		{"sum-wraps-to-zero", sumToZero, true},
+		{"sum-wraps-negative", sumToNeg, true},
+		// A union reports one byte for its branch index plus its smallest
+		// branch, so a union carrying a null branch reports 1 no matter what
+		// else is in it. Only a union whose every branch is huge drives the
+		// union arm's own arithmetic; the ["null", huge] shape below looks
+		// like it covers this and does not.
+		{"union-of-huge-only", `[` + huge + `]`, true},
+		{"union-of-two-huge", `[` + huge + `,{"type":"fixed","name":"HF2","size":9223372036854775806}]`, true},
+		{"huge-fixed-in-union", `["null",` + huge + `]`, true},
+		{"huge-fixed-in-array", `{"type":"array","items":` + huge + `}`, true},
+		{"huge-fixed-in-map", `{"type":"map","values":` + huge + `}`, true},
+		{"wrap-nested-in-record", `{"type":"record","name":"NW","fields":[{"name":"in","type":` + sumToZero + `}]}`, true},
+		{"wrap-behind-array", `{"type":"array","items":` + sumToZero + `}`, true},
+		{"wrap-behind-map", `{"type":"map","values":` + sumToZero + `}`, true},
+		{"many-huge-fields", `{"type":"record","name":"MH","fields":[
+			{"name":"a","type":"long"},
+			{"name":"b","type":{"type":"fixed","name":"MHB","size":9223372036854775807}},
+			{"name":"c","type":{"type":"fixed","name":"MHC","size":9223372036854775807}},
+			{"name":"d","type":{"type":"fixed","name":"MHD","size":9223372036854775807}},
+			{"name":"e","type":{"type":"fixed","name":"MHE","size":9223372036854775807}}]}`, true},
+		// Controls: genuinely zero-byte shapes must keep reporting zero, or
+		// the zero-byte element cap stops applying to the elements it exists
+		// for.
+		{"plain-int", `"int"`, true},
+		{"plain-null", `"null"`, false},
+		{"empty-record", `{"type":"record","name":"ER","fields":[]}`, false},
+		{"record-of-null", `{"type":"record","name":"RN","fields":[{"name":"n","type":"null"}]}`, false},
+	}
+	for _, p := range probes {
+		t.Run(p.name, func(t *testing.T) {
+			s := mustParse(t, maxIntSchema(p.schema))
+			got := schemaMinBytes(s.node)
+			if got < 0 {
+				t.Errorf("minimum wire bytes is %d; a byte count cannot be negative, and a negative one inverts every bound derived from it", got)
+			}
+			if 1+got <= 0 {
+				t.Errorf("minimum wire bytes is %d, so a caller's `1 + minimum` is %d; three callers compute that and one divides by it", got, 1+got)
+			}
+			if got > maxSchemaMagnitude {
+				t.Errorf("minimum wire bytes is %d, above the stated ceiling %d; callers add to this value and must not have to re-derive the headroom", got, maxSchemaMagnitude)
+			}
+			if p.nonZero && got < 1 {
+				t.Errorf("every value of this schema occupies at least one wire byte, but the minimum reports %d — "+
+					"a non-positive minimum routes the block bound through the zero-byte element cap instead of the buffer-relative one", got)
+			}
+			if !p.nonZero && got != 0 {
+				t.Errorf("this schema's values occupy no wire bytes, but the minimum reports %d — "+
+					"the zero-byte element cap exists for exactly these and stops applying if they report more", got)
+			}
+		})
+	}
+}
+
+// TestInvariant_UnionMinimumCoversItsBranches catches the one wrong answer a
+// range check cannot. A union arm that scans for the smallest branch starting
+// from a sentinel reports the no-branches answer whenever a branch's own
+// minimum happens to equal that sentinel. The no-branches answer is 1, which
+// is small, plausible, and inside every bound anyone would assert.
+//
+// The property is calibration-free: a union writes a branch index and then a
+// branch, so it cannot cost less than its cheapest branch costs alone.
+func TestInvariant_UnionMinimumCoversItsBranches(t *testing.T) {
+	const huge = `{"type":"fixed","name":"UHF","size":9223372036854775807}`
+	for _, schema := range []string{
+		`[` + huge + `]`,
+		`[` + huge + `,{"type":"fixed","name":"UHF2","size":9223372036854775806}]`,
+		`["null",` + huge + `]`,
+		`["int","string"]`,
+		`["null","int"]`,
+		`[{"type":"fixed","name":"UF3","size":4},{"type":"fixed","name":"UF4","size":9}]`,
+	} {
+		s, err := Parse(maxIntSchema(schema))
+		if err != nil {
+			t.Fatalf("parse %s: %v", schema, err)
+		}
+		got := schemaMinBytes(s.node)
+		cheapest := -1
+		for _, b := range s.node.branches {
+			m := schemaMinBytes(b)
+			if cheapest < 0 || m < cheapest {
+				cheapest = m
+			}
+		}
+		if got < cheapest {
+			t.Errorf("union %s reports a minimum of %d, below its cheapest branch's own %d — "+
+				"a union writes a branch index AND a branch, so it cannot cost less than the branch does alone",
+				schema, got, cheapest)
+		}
+	}
+}
+
+// TestInvariant_SaturateSchemaMagnitudeIsTotal pins the accessor's own
+// contract, which every consumer leans on: the result is in range for any
+// input, including the ones no parse can produce today. A consumer that has
+// to ask whether its input was already validated is a consumer that will
+// eventually guess wrong.
+func TestInvariant_SaturateSchemaMagnitudeIsTotal(t *testing.T) {
+	const maxInt = int(^uint(0) >> 1)
+	const minInt = -maxInt - 1
+	for _, n := range []int{
+		minInt, minInt + 1, -maxSchemaMagnitude, -1, 0, 1,
+		maxSchemaMagnitude - 1, maxSchemaMagnitude, maxSchemaMagnitude + 1,
+		min(1<<40, math.MaxInt>>1), maxInt - 1, maxInt,
+	} {
+		got := saturateSchemaMagnitude(n)
+		if got < 0 || got > maxSchemaMagnitude {
+			t.Errorf("saturateSchemaMagnitude(%d) = %d, outside [0, %d]", n, got, maxSchemaMagnitude)
+		}
+		if n >= 0 && n <= maxSchemaMagnitude && got != n {
+			t.Errorf("saturateSchemaMagnitude(%d) = %d; a value already in range must pass through unchanged", n, got)
+		}
+	}
+}
+
+// TestInvariant_MagnitudeCeilingSurvivesItsLargestMultiplier is the reason
+// the ceiling has the value it does. Our consumers do not just add
+// magnitudes, they scale them. The widest is bits-per-byte in the decimal
+// capacity calculation. The ceiling has to leave that product inside a 32-bit
+// int, so the arithmetic is safe on every build, not just the ones where int
+// happens to be 64 bits.
+func TestInvariant_MagnitudeCeilingSurvivesItsLargestMultiplier(t *testing.T) {
+	const int32Max = 1<<31 - 1
+	if got := int64(maxSchemaMagnitude) * magnitudeWidestMultiplier; got > int32Max {
+		t.Errorf("ceiling %d times the widest multiplier %d is %d, past a 32-bit int's %d — "+
+			"the ceiling no longer covers its own consumers", maxSchemaMagnitude, magnitudeWidestMultiplier, got, int32Max)
+	}
+	// And it must still be generous enough that no real schema is clipped:
+	// the largest fixed anyone writes is orders of magnitude below it.
+	if maxSchemaMagnitude < 1<<24 {
+		t.Errorf("ceiling %d is below 16 MiB; a legitimate large fixed would be clipped, loosening every bound derived from it", maxSchemaMagnitude)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// The enumeration: every site in the package where a schema-declared magnitude
+// meets an arithmetic operator. Three conditions, all required:
+//
+//  1. An operand carries a magnitude the schema text chose. The only primitive
+//     one is a `fixed` size, whose upper bound the parser leaves open;
+//     precision and scale are parse-capped, and counts are bounded by the
+//     input length.
+//     But magnitude propagates: through arithmetic, through a function that
+//     returns it, and through one it is passed into. A per-record sum over field
+//     minimums holds no `.size` anywhere in its expression and is the wrap this
+//     file exists for, which is why a set built by grepping `.size` is wrong.
+//  2. The operator can leave the integer range: + - * / % <<, or a make()
+//     length. Comparisons cannot, since `a < b` has the same answer at every
+//     magnitude, and neither can formatting or assignment. This is why grepping
+//     `.size` over-reports: most of its reads are comparisons.
+//  3. The value is an integer. A magnitude handed on as []byte, string or
+//     *big.Int has left the integer domain.
+//
+// So the rule is reachability, not a pattern, and it is derived below rather
+// than listed: seeds are the magnitude-bearing fields, and taint flows to
+// integer-typed returns and parameters until it stops growing. The derivation
+// deliberately over-approximates, since it has no types and so reads a
+// reflect.Type's Size() as a magnitude; every over-report is a row saying so.
+// ---------------------------------------------------------------------------
+
+type magVerdict string
+
+const (
+	// The magnitude reaching this expression is saturated, so the operator
+	// cannot leave the range.
+	magSaturated magVerdict = "saturated"
+	// Bounded at this site for a reason of its own, stated in the row.
+	magBoundedHere magVerdict = "bounded-here"
+	// An over-report: the operand is not a schema-declared magnitude.
+	magNotAMagnitude magVerdict = "not-a-magnitude"
+	// Wrapping is the operation's definition.
+	magWrapIsTheContract magVerdict = "wrap-is-the-contract"
+)
+
+type magnitudeSite struct {
+	where   string // "file.go::funcName"
+	count   int    // hazardous expressions the derivation finds there
+	verdict magVerdict
+	reason  string
+}
+
+// magnitudeSites classifies every site the derivation reports. A site that
+// appears with no row fails. That is a new consumer of a magnitude, and the
+// point of the table is that someone has to say what happens to it at the top
+// of the range. A row naming no site fails too, so the table cannot go stale
+// while reading as coverage.
+var magnitudeSites = []magnitudeSite{
+	{
+		where: "deser.go::minBytesWalk.minBytesFromChildren", count: 2, verdict: magSaturated,
+		reason: "the producer. `1 + m` over the smallest branch and the running sum over a record's fields; " +
+			"both are clamped by saturateSchemaMagnitude, and the sum is clamped per FIELD so the next addition " +
+			"starts in range. This is the wrap that reached a divisor. The recursion's own `depth+1` is not " +
+			"reported here and must not be: depth counts path length, which the fixpoint does not taint",
+	},
+	{
+		where: "deser.go::mapEntryMinBytes", count: 1, verdict: magSaturated,
+		reason: "`1 + valueMin` — the SINGLE constructor of the per-entry minimum for all four map sites. " +
+			"valueMin is either a saturated minimum or minBytesUnknown, and the unknown is peeled off before " +
+			"the addition, so the operand is in [0, maxSchemaMagnitude] and the sum cannot wrap. Its whole " +
+			"job is that checkMapBlockBounds' divisor is >= 1: routing every site through here is what keeps " +
+			"an unknown from arriving as 1 + (-1) = 0",
+	},
+	{
+		where: "deser.go::checkMapBlockBounds", count: 1, verdict: magSaturated,
+		reason: "divides by minEntryBytes, which is `1 + a saturated minimum` at all four call sites, so it is >= 1. " +
+			"This is the division the wrap turned into a panic",
+	},
+	{
+		where: "deser.go::checkArrayBlockBounds", count: 1, verdict: magSaturated,
+		reason: "divides by minItemBytes only inside `if minItemBytes > 0`; the saturated producer also makes the " +
+			"non-positive branch mean what it says, since only a genuinely zero-byte element can reach it now",
+	},
+	{
+		where: "schema.go::maxDecimalDigits", count: 3, verdict: magSaturated,
+		reason: "`8*size - 1` and the float scale that follows. Asks the shared accessor rather than clamping to a " +
+			"ceiling of its own; magnitudeWidestMultiplier is this site's factor and is what the ceiling is chosen against",
+	},
+	{
+		where: "json_decode.go::jsonDecodeAppliesLogical", count: 1, verdict: magBoundedHere,
+		reason: "`make(_, probeLen)` is an ALLOCATION, not arithmetic: it needs a far tighter bound than the " +
+			"arithmetic ceiling, and caps at the largest length any fixed logical inspects. See the accessor's note " +
+			"on why allocation is a different question",
+	},
+	{
+		where: "unsafe.go::udArrayDirect", count: 1, verdict: magNotAMagnitude,
+		reason: "elemSize is reflect.Type.Size() — a Go type's in-memory width, fixed by the compiler. The " +
+			"derivation has no type information and reads the selector name as a schema size",
+	},
+	{
+		where: "unsafe.go::usArrayDirect", count: 1, verdict: magNotAMagnitude,
+		reason: "elemSize is reflect.Type.Size(); see udArrayDirect",
+	},
+	{
+		where: "unsafe.go::udPtrRecordBlock", count: 1, verdict: magNotAMagnitude,
+		reason: "innerSize is reflect.Type.Size(); see udArrayDirect",
+	},
+	{
+		where: "unsafe.go::udRecordBlock", count: 1, verdict: magNotAMagnitude,
+		reason: "size is reflect.Type.Size(); see udArrayDirect",
+	},
+	{
+		where: "deser.go::deserArray.typedBlock", count: 1, verdict: magNotAMagnitude,
+		reason: "size is reflect.Type.Size(); see udArrayDirect",
+	},
+	{
+		where: "unsafe.go::usArrayRecord", count: 1, verdict: magNotAMagnitude,
+		reason: "elemSize is reflect.Type.Size(); see udArrayDirect",
+	},
+	{
+		where: "ser.go::appendDecimalWords", count: 11, verdict: magBoundedHere,
+		reason: "scale and precision only pick a power of ten here. The arithmetic is on word counts and word " +
+			"indexes of that power and of the numerator, and the gate `len(x)+len(y) > decimalStackWords` runs " +
+			"before any of it, so every index is below 8. A scale or precision past the 1025 shared powers " +
+			"returns before the gate",
+	},
+	{
+		where: "varint.go::appendVarlong", count: 1, verdict: magWrapIsTheContract,
+		reason: "`uint64(i) << 1` is the zigzag transform. It operates on a wire value, not a schema magnitude, and " +
+			"the shift discarding the top bit is what zigzag IS",
+	},
+}
+
+// magSeedFields are the schema-object fields that carry a caller-chosen
+// magnitude. `size` is the one with no parse-time ceiling; precision and scale
+// are capped during validation and are here so a site that starts doing
+// arithmetic on them has to say so rather than inherit the cap silently.
+var magSeedFields = map[string]bool{
+	"size": true, "Size": true,
+	"precision": true, "Precision": true,
+	"scale": true, "Scale": true,
+}
+
+var magArithOps = map[token.Token]bool{
+	token.ADD: true, token.SUB: true, token.MUL: true,
+	token.QUO: true, token.REM: true, token.SHL: true,
+}
+
+var magArithAssign = map[token.Token]bool{
+	token.ADD_ASSIGN: true, token.SUB_ASSIGN: true, token.MUL_ASSIGN: true,
+	token.QUO_ASSIGN: true, token.REM_ASSIGN: true, token.SHL_ASSIGN: true,
+}
+
+var magIntTypes = map[string]bool{
+	"int": true, "int8": true, "int16": true, "int32": true, "int64": true,
+	"uint": true, "uint8": true, "uint16": true, "uint32": true, "uint64": true,
+	"uintptr": true, "byte": true, "rune": true, "laxInt": true,
+}
+
+type magSrcFile struct {
+	name string
+	f    *ast.File
+}
+
+type magTaint struct {
+	fns    map[string]bool            // integer-returning fns that return a magnitude
+	params map[string]map[string]bool // "Recv.Fn" -> integer param names carrying one
+}
+
+// magReturnsInteger reports whether fd has an integer-typed result. Integer
+// overflow is the class, so a function whose results are all slices, strings,
+// errors or structs cannot carry a magnitude onward as an integer.
+func magReturnsInteger(fd *ast.FuncDecl) bool {
+	if fd.Type.Results == nil {
+		return false
+	}
+	for _, r := range fd.Type.Results.List {
+		if id, ok := r.Type.(*ast.Ident); ok && magIntTypes[id.Name] {
+			return true
+		}
+	}
+	return false
+}
+
+func magFuncName(fd *ast.FuncDecl) string {
+	if fd.Recv != nil && len(fd.Recv.List) > 0 {
+		t := fd.Recv.List[0].Type
+		if star, ok := t.(*ast.StarExpr); ok {
+			t = star.X
+		}
+		if id, ok := t.(*ast.Ident); ok {
+			return id.Name + "." + fd.Name.Name
+		}
+	}
+	return fd.Name.Name
+}
+
+func magHasSeed(n ast.Node) bool {
+	found := false
+	ast.Inspect(n, func(x ast.Node) bool {
+		if sel, ok := x.(*ast.SelectorExpr); ok && magSeedFields[sel.Sel.Name] {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+func magCalleeName(call *ast.CallExpr) string {
+	switch fn := call.Fun.(type) {
+	case *ast.Ident:
+		return fn.Name
+	case *ast.SelectorExpr:
+		return fn.Sel.Name
+	}
+	return ""
+}
+
+func magCallsMagnitude(n ast.Node, st *magTaint) bool {
+	found := false
+	ast.Inspect(n, func(x ast.Node) bool {
+		if call, ok := x.(*ast.CallExpr); ok && st.fns[magCalleeName(call)] {
+			found = true
+		}
+		return true
+	})
+	return found
+}
+
+func magUsesIdent(n ast.Node, names map[string]bool) bool {
+	found := false
+	ast.Inspect(n, func(x ast.Node) bool {
+		if id, ok := x.(*ast.Ident); ok && names[id.Name] {
+			found = true
+		}
+		return true
+	})
+	return found
+}
+
+// magTainted returns every identifier in fd carrying a magnitude: its tainted
+// parameters plus locals assigned from a seed, a magnitude-returning call, or
+// another tainted identifier. The local loop runs to a fixpoint so order of
+// assignment inside the function does not matter.
+func magTainted(fd *ast.FuncDecl, st *magTaint) map[string]bool {
+	out := map[string]bool{}
+	for p := range st.params[magFuncName(fd)] {
+		out[p] = true
+	}
+	for {
+		grew := false
+		ast.Inspect(fd, func(n ast.Node) bool {
+			var lhs, rhs []ast.Expr
+			switch s := n.(type) {
+			case *ast.AssignStmt:
+				lhs, rhs = s.Lhs, s.Rhs
+			case *ast.ValueSpec:
+				for _, id := range s.Names {
+					lhs = append(lhs, id)
+				}
+				rhs = s.Values
+			default:
+				return true
+			}
+			hot := false
+			for _, r := range rhs {
+				if magHasSeed(r) || magCallsMagnitude(r, st) || magUsesIdent(r, out) {
+					hot = true
+				}
+			}
+			if !hot {
+				return true
+			}
+			for _, l := range lhs {
+				if id, ok := l.(*ast.Ident); ok && !out[id.Name] && id.Name != "_" {
+					out[id.Name] = true
+					grew = true
+				}
+			}
+			return true
+		})
+		if !grew {
+			return out
+		}
+	}
+}
+
+// magParamNames returns fd's parameter names positionally, blanking any whose
+// declared type is not an integer: a magnitude handed over as []byte, string
+// or *big.Int has left the integer domain and cannot wrap downstream.
+func magParamNames(fd *ast.FuncDecl) []string {
+	if fd.Type.Params == nil {
+		return nil
+	}
+	var out []string
+	for _, f := range fd.Type.Params.List {
+		id, isIdent := f.Type.(*ast.Ident)
+		isInt := isIdent && magIntTypes[id.Name]
+		if len(f.Names) == 0 {
+			out = append(out, "")
+			continue
+		}
+		for _, n := range f.Names {
+			if !isInt {
+				out = append(out, "")
+				continue
+			}
+			out = append(out, n.Name)
+		}
+	}
+	return out
+}
+
+// magScan derives the taint fixpoint and returns hazardous-expression counts
+// keyed "file.go::funcName", plus the magnitude-returning function set.
+func magScan(t *testing.T) (map[string]int, map[string]bool) {
+	t.Helper()
+	var files []magSrcFile
+	for _, dir := range []string{".", "ocf"} {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatalf("read %s: %v", dir, err)
+		}
+		for _, e := range entries {
+			if e.IsDir() || !strings.HasSuffix(e.Name(), ".go") || strings.HasSuffix(e.Name(), "_test.go") {
+				continue
+			}
+			p := filepath.Join(dir, e.Name())
+			f, err := parser.ParseFile(token.NewFileSet(), p, nil, 0)
+			if err != nil {
+				t.Fatalf("parse %s: %v", p, err)
+			}
+			name := e.Name()
+			if dir != "." {
+				name = dir + "/" + name
+			}
+			files = append(files, magSrcFile{name, f})
+		}
+	}
+
+	type decl struct {
+		file string
+		fd   *ast.FuncDecl
+	}
+	var decls []decl
+	byName := map[string]*ast.FuncDecl{}
+	for _, fl := range files {
+		for _, d := range fl.f.Decls {
+			if fd, ok := d.(*ast.FuncDecl); ok && fd.Body != nil {
+				decls = append(decls, decl{fl.name, fd})
+				byName[fd.Name.Name] = fd
+			}
+		}
+	}
+
+	st := &magTaint{fns: map[string]bool{}, params: map[string]map[string]bool{}}
+	for {
+		grew := false
+		for _, d := range decls {
+			local := magTainted(d.fd, st)
+			if magReturnsInteger(d.fd) && !st.fns[d.fd.Name.Name] {
+				ast.Inspect(d.fd.Body, func(n ast.Node) bool {
+					rs, ok := n.(*ast.ReturnStmt)
+					if !ok {
+						return true
+					}
+					for _, r := range rs.Results {
+						if magHasSeed(r) || magCallsMagnitude(r, st) || magUsesIdent(r, local) {
+							st.fns[d.fd.Name.Name] = true
+							grew = true
+						}
+					}
+					return true
+				})
+			}
+			ast.Inspect(d.fd.Body, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				target, known := byName[magCalleeName(call)]
+				if !known {
+					return true
+				}
+				names := magParamNames(target)
+				for i, a := range call.Args {
+					if i >= len(names) || names[i] == "" || names[i] == "_" {
+						continue
+					}
+					if !magHasSeed(a) && !magCallsMagnitude(a, st) && !magUsesIdent(a, local) {
+						continue
+					}
+					key := magFuncName(target)
+					if st.params[key] == nil {
+						st.params[key] = map[string]bool{}
+					}
+					if !st.params[key][names[i]] {
+						st.params[key][names[i]] = true
+						grew = true
+					}
+				}
+				return true
+			})
+		}
+		if !grew {
+			break
+		}
+	}
+
+	counts := map[string]int{}
+	for _, d := range decls {
+		local := magTainted(d.fd, st)
+		ast.Inspect(d.fd.Body, func(n ast.Node) bool {
+			hit := false
+			switch s := n.(type) {
+			case *ast.BinaryExpr:
+				if !magArithOps[s.Op] {
+					return true
+				}
+				hit = magHasSeed(s.X) || magHasSeed(s.Y) ||
+					magCallsMagnitude(s.X, st) || magCallsMagnitude(s.Y, st) ||
+					magUsesIdent(s.X, local) || magUsesIdent(s.Y, local)
+			case *ast.AssignStmt:
+				if !magArithAssign[s.Tok] {
+					return true
+				}
+				for _, r := range s.Rhs {
+					hit = hit || magHasSeed(r) || magCallsMagnitude(r, st) || magUsesIdent(r, local)
+				}
+				for _, l := range s.Lhs {
+					hit = hit || magUsesIdent(l, local)
+				}
+			case *ast.CallExpr:
+				id, ok := s.Fun.(*ast.Ident)
+				if !ok || id.Name != "make" || len(s.Args) < 2 {
+					return true
+				}
+				for _, a := range s.Args[1:] {
+					hit = hit || magHasSeed(a) || magCallsMagnitude(a, st) || magUsesIdent(a, local)
+				}
+			}
+			if hit {
+				counts[d.file+"::"+magFuncName(d.fd)]++
+			}
+			return true
+		})
+	}
+	return counts, st.fns
+}
+
+// TestInvariant_EveryMagnitudeArithmeticSiteIsClassified is the completeness
+// half. A new expression that puts a schema-declared magnitude under an
+// arithmetic operator lands with no row. It fails here until someone says
+// what it does at the top of the range. A row that names no site fails too,
+// so the table cannot quietly describe code that no longer exists.
+func TestInvariant_EveryMagnitudeArithmeticSiteIsClassified(t *testing.T) {
+	counts, magFns := magScan(t)
+
+	// Anti-rot: the derivation is name-based, so a rename of the seed fields
+	// or of the producer would leave it scanning for nothing and reporting a
+	// clean table. These two functions *are* the class; if the fixpoint stops
+	// finding them, the guard is watching an empty set.
+	for _, want := range []string{"minBytesFromChildren", "maxDecimalDigits"} {
+		if !magFns[want] {
+			t.Fatalf("the taint fixpoint no longer reaches %s — the seed fields or the producer were renamed, "+
+				"and this guard is now watching nothing", want)
+		}
+	}
+	if len(counts) == 0 {
+		t.Fatal("the derivation found no arithmetic on any magnitude at all — it has rotted")
+	}
+
+	rows := map[string]magnitudeSite{}
+	for _, r := range magnitudeSites {
+		if _, dup := rows[r.where]; dup {
+			t.Errorf("duplicate row for %s", r.where)
+		}
+		rows[r.where] = r
+	}
+	for where, n := range counts {
+		row, ok := rows[where]
+		if !ok {
+			t.Errorf("%s puts a schema-declared magnitude under an arithmetic operator (%d expression(s)) and has no row.\n"+
+				"  Say what happens at the top of the range: saturated (asks saturateSchemaMagnitude), bounded-here\n"+
+				"  (with the reason its bound differs), not-a-magnitude (with what the operand really is), or\n"+
+				"  wrap-is-the-contract. A count alone is what keeps this class open.", where, n)
+			continue
+		}
+		if row.count != n {
+			t.Errorf("%s now has %d magnitude-arithmetic expression(s), the table says %d.\n"+
+				"  A changed count means an expression was added or removed here; re-read the row's reason (%q)\n"+
+				"  and confirm it still covers every expression at this site.", where, n, row.count, row.reason)
+		}
+	}
+	for where := range rows {
+		if _, ok := counts[where]; !ok {
+			t.Errorf("row %s names no magnitude arithmetic in the sources — the site moved or was deleted, "+
+				"and this row now reads as coverage it does not have", where)
+		}
+	}
+	t.Logf("classified %d sites: %d saturated, %d bounded-here, %d not-a-magnitude, %d wrap-is-the-contract",
+		len(magnitudeSites),
+		magCountVerdict(magSaturated), magCountVerdict(magBoundedHere),
+		magCountVerdict(magNotAMagnitude), magCountVerdict(magWrapIsTheContract))
+}
+
+func magCountVerdict(v magVerdict) int {
+	n := 0
+	for _, r := range magnitudeSites {
+		if r.verdict == v {
+			n++
+		}
+	}
+	return n
+}
+
+// TestInvariant_ClippedMagnitudeStillRejects is the control for the one thing
+// saturation gives up: a magnitude above the ceiling yields a looser
+// buffer-relative bound than the true magnitude would. The bound still has to
+// refuse a block that cannot fit, which for any buffer below the ceiling it
+// does on the bound itself, so the concession costs an error message on absurd
+// schemas and nothing else.
+func TestInvariant_ClippedMagnitudeStillRejects(t *testing.T) {
+	// Each element needs 2^40 bytes, or 2^30 where int is 32 bits; the
+	// ceiling clips that to 2^27.
+	const size = 1 << min(40, strconv.IntSize-2)
+	s := mustParse(t, fmt.Sprintf(`{"type":"array","items":{"type":"fixed","name":"CBF","size":%d}}`, size))
+	for _, count := range []int{1, 4, 1000} {
+		wire := append([]byte{byte(count << 1)}, make([]byte, 1<<16)...)
+		var v any
+		if _, err := s.Decode(wire, &v); err == nil {
+			t.Errorf("a block claiming %d elements of 2^40 bytes was accepted from a 64 KiB buffer", count)
+		}
+	}
+}
+
+// ---------- union_tag_tiers_test.go ----------
+
+// ---------------------------------------------------------------------------
+// The tag namespace's tier set is derived, not listed.
+//
+// Two consumers read it: findUnionBranch resolves a caller-written name, and
+// fillUnionTagTables builds the binary tagged-map lookup. Both walk
+// unionTagTiers, so neither can grow a tier the other lacks. What remains
+// possible is someone adding a tier by hand inside one of them, or adding one
+// to the slice that no test ever reaches; those are what these guards refuse.
+// ---------------------------------------------------------------------------
+
+// unionTagTierCount is the number of tiers the suite knows how to reach. It is
+// stated here so that adding a tier is a decision: the count fails, and the
+// person adding it has to extend the corpus in
+// TestInvariant_EveryUnionTagTierIsReachable rather than let a tier ship
+// unexercised.
+const unionTagTierCount = 3
+
+func TestInvariant_UnionTagTierCountIsStated(t *testing.T) {
+	if len(unionTagTiers) != unionTagTierCount {
+		t.Fatalf("unionTagTiers has %d tiers, the suite is written for %d.\n"+
+			"A tier is a new rule by which a caller's tag names a branch: extend the corpus in "+
+			"TestInvariant_EveryUnionTagTierIsReachable so the new tier is actually exercised on every "+
+			"wire, then raise this count.", len(unionTagTiers), unionTagTierCount)
+	}
+	seen := map[string]bool{}
+	for i, tier := range unionTagTiers {
+		if tier.name == "" {
+			t.Errorf("tier %d has no name; the guards report by name", i)
+		}
+		if seen[tier.name] {
+			t.Errorf("two tiers are both named %q", tier.name)
+		}
+		seen[tier.name] = true
+		if tier.claim == nil {
+			t.Errorf("tier %q has no claim function", tier.name)
+		}
+	}
+}
+
+// funcBody returns the source of the named top-level function in file.
+func funcBody(t *testing.T, file, fn string) string {
+	t.Helper()
+	src, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatalf("read %s: %v", file, err)
+	}
+	start := strings.Index(string(src), "\nfunc "+fn+"(")
+	if start < 0 {
+		t.Fatalf("%s: no top-level func %s", file, fn)
+	}
+	rest := string(src)[start+1:]
+	end := strings.Index(rest, "\n}\n")
+	if end < 0 {
+		t.Fatalf("%s: func %s has no terminator", file, fn)
+	}
+	return rest[:end]
+}
+
+// TestInvariant_UnionTagTiersAreDerived is the source-level half: both
+// consumers must reach the tier set by walking it. A tier open-coded inside
+// either one is invisible to the other. That is the drift this whole
+// structure exists to remove, and it is exactly how the legacy
+// "<kind>.<logicalType>" spelling came to be honored by the resolver and not
+// by the lookup table.
+func TestInvariant_UnionTagTiersAreDerived(t *testing.T) {
+	resolver := funcBody(t, "json_codec.go", "scanUnionBranch")
+	if n := strings.Count(resolver, "range unionTagTiers"); n != 1 {
+		t.Errorf("scanUnionBranch walks the tier slice %d times, want exactly 1", n)
+	}
+	// One scan over the branches, and it must be the one inside the tier walk.
+	// A second scan is a hand-written tier: it answers names the lookup table
+	// will never register.
+	if n := strings.Count(resolver, "range union.branches"); n != 1 {
+		t.Errorf("scanUnionBranch scans union.branches %d times, want exactly 1 (inside the tier walk).\n"+
+			"A scan outside the walk is a tier only the resolver knows about; move it into unionTagTiers "+
+			"so fillUnionTagTables honors it too.", n)
+	}
+	// The name a caller writes is resolved through the parse-time table, not
+	// by re-walking the tiers per value. A tier walk reappearing here is both
+	// a per-value cost linear in the branch count and a second place the tier
+	// rule could be stated.
+	lookup := funcBody(t, "json_codec.go", "findUnionBranch")
+	if n := strings.Count(lookup, "range unionTagTiers"); n != 0 {
+		t.Errorf("findUnionBranch walks the tier slice %d times, want 0 — it must ask the table the walk already built", n)
+	}
+	if !strings.Contains(lookup, "union.tags.byName[name]") {
+		t.Error("findUnionBranch no longer reads unionTags.byName; the per-value question has to be answered by the table")
+	}
+	builder := funcBody(t, "schema.go", "fillUnionTagTables")
+	if n := strings.Count(builder, "range unionTagTiers"); n != 1 {
+		t.Errorf("fillUnionTagTables walks the tier slice %d times, want exactly 1", n)
+	}
+	// The kind vocabulary the logical-qualifier tier is defined over must have
+	// exactly one copy, and it must live in the tier. A second copy is the
+	// same set written twice, which is how the two sides drifted before.
+	const kindList = `case "null", "boolean", "int", "long", "float", "double", "string", "bytes", "fixed":`
+	src, err := os.ReadFile("json_codec.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(string(src), kindList); n != 1 {
+		t.Errorf("the logical-qualifier kind vocabulary appears %d times in json_codec.go, want 1", n)
+	}
+	if !strings.Contains(tierSource(t, "logical qualifier"), kindList) {
+		t.Errorf("the logical-qualifier kind vocabulary is not inside its own tier")
+	}
+}
+
+// tierSource returns the source text of the named tier's literal.
+func tierSource(t *testing.T, name string) string {
+	t.Helper()
+	src, err := os.ReadFile("json_codec.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(src)
+	i := strings.Index(s, "unionTagTiers = []unionTagTier{")
+	if i < 0 {
+		t.Fatal("no unionTagTiers literal")
+	}
+	j := strings.Index(s[i:], "\n}\n")
+	block := s[i : i+j]
+	k := strings.Index(block, "name:    "+`"`+name+`"`)
+	if k < 0 {
+		k = strings.Index(block, "name: "+`"`+name+`"`)
+	}
+	if k < 0 {
+		t.Fatalf("tier %q not found in the literal", name)
+	}
+	return block[k:]
+}
+
+// tierAnswering reports which tier resolves name against union, or -1.
+// It re-walks the tiers the way findUnionBranch does, so it can attribute a
+// resolution rather than guess at it.
+func tierAnswering(union *schemaNode, name string) int {
+	for ti, tier := range unionTagTiers {
+		var match bool
+		var found int
+		for _, b := range union.branches {
+			if b == nil {
+				continue
+			}
+			if !tierMatches(tier, b, name) {
+				continue
+			}
+			if !tier.guarded {
+				return ti
+			}
+			if match {
+				found = -1
+				break
+			}
+			match, found = true, ti
+		}
+		if match && found >= 0 {
+			return ti
+		}
+		if found == -1 {
+			return -1 // refused as ambiguous by this tier
+		}
+	}
+	return -1
+}
+
+// TestInvariant_EveryUnionTagTierIsReachable is the behavioral half: every
+// tier in the slice must actually answer for some (union, tag) in the corpus.
+// A tier nothing reaches is a rule nothing tests, and its guard would neuter
+// green. This is the assertion that has to be extended when a tier is added.
+func TestInvariant_EveryUnionTagTierIsReachable(t *testing.T) {
+	type cell struct{ schema, tag string }
+	corpus := []cell{
+		// exact name
+		{`["null","int"]`, "int"},
+		{`["null",{"type":"record","name":"R","namespace":"ns","fields":[{"name":"x","type":"int"}]}]`, "ns.R"},
+		// logical qualifier, primitive-backed and named-fixed-backed
+		{`["null",{"type":"long","logicalType":"timestamp-millis"}]`, "long.timestamp-millis"},
+		{`["null",{"type":"fixed","name":"F","namespace":"n","size":16,"logicalType":"uuid"}]`, "fixed.uuid"},
+		// unqualified short name
+		{`["null",{"type":"record","name":"R","namespace":"ns","fields":[{"name":"x","type":"int"}]}]`, "R"},
+	}
+	reached := make([]bool, len(unionTagTiers))
+	for _, c := range corpus {
+		s, err := Parse(c.schema)
+		if err != nil {
+			t.Fatalf("%s: %v", c.schema, err)
+		}
+		ti := tierAnswering(s.node, c.tag)
+		if ti < 0 {
+			t.Errorf("no tier answers %q for %s", c.tag, c.schema)
+			continue
+		}
+		reached[ti] = true
+		// The attribution must agree with the real resolver.
+		if got := findUnionBranch(s.node, c.tag); got == nil {
+			t.Errorf("tier %d attributed %q for %s, but findUnionBranch refuses it",
+				ti, c.tag, c.schema)
+		}
+	}
+	for i, ok := range reached {
+		if !ok {
+			t.Errorf("tier %q (index %d) is never reached by the corpus — it ships unexercised",
+				unionTagTiers[i].name, i)
+		}
+	}
+}
+
+// TestInvariant_GuardedTiersRefuseAmbiguity states the rule the guarded flag
+// encodes, over every guarded tier: a name two branches claim within one tier
+// resolves nowhere. Silently taking the first is a coin flip between two
+// branches the caller may have meant either of, and the two wires would have
+// to make the same coin flip to stay in agreement.
+func TestInvariant_GuardedTiersRefuseAmbiguity(t *testing.T) {
+	cells := []struct {
+		tier   string
+		schema string
+		tag    string
+	}{
+		{"logical qualifier",
+			`["null",{"type":"fixed","name":"A","size":16,"logicalType":"uuid"},{"type":"fixed","name":"B","size":16,"logicalType":"uuid"}]`,
+			"fixed.uuid"},
+		{"unqualified short name",
+			`["null",{"type":"record","name":"R","namespace":"n1","fields":[{"name":"x","type":"int"}]},{"type":"record","name":"R","namespace":"n2","fields":[{"name":"y","type":"int"}]}]`,
+			"R"},
+	}
+	guarded := map[string]bool{}
+	for _, tier := range unionTagTiers {
+		if tier.guarded {
+			guarded[tier.name] = true
+		}
+	}
+	covered := map[string]bool{}
+	for _, c := range cells {
+		if !guarded[c.tier] {
+			t.Errorf("cell names tier %q, which is not guarded", c.tier)
+			continue
+		}
+		covered[c.tier] = true
+		s, err := Parse(c.schema)
+		if err != nil {
+			t.Fatalf("%s: %v", c.schema, err)
+		}
+		if b := findUnionBranch(s.node, c.tag); b != nil {
+			t.Errorf("tier %q: %q is claimed by two branches yet resolved to %q — a guarded tier must refuse it",
+				c.tier, c.tag, b.name)
+		}
+		// The other wire has to refuse it too, or a caller gets a value on one
+		// and an error on the other. Probed through the public encoder rather
+		// than the table so the assertion is about what a caller sees.
+		if _, err := s.Encode(map[string]any{c.tag: []byte("0123456789abcdef")}); err == nil {
+			t.Errorf("tier %q: %q is claimed by two branches yet the binary tagged-map encode accepted it — "+
+				"the two wires disagree", c.tier, c.tag)
+		}
+	}
+	for name := range guarded {
+		if !covered[name] {
+			t.Errorf("guarded tier %q has no ambiguity cell; its guard is unexercised", name)
+		}
+	}
+}
+
+// ---------- text_appender_contract_test.go ----------
+
+// freshShortAppender violates the encoding.TextAppender contract by
+// returning a fresh slice instead of appending to its input, the
+// realistic implementation bug `return []byte(s), nil`. Its returned
+// slice is shorter than the accumulated output we handed it.
+type freshShortAppender struct{}
+
+func (freshShortAppender) AppendText(b []byte) ([]byte, error) { return []byte("x"), nil }
+
+// TestRegression_AppendTextShortReturnNamedError pins that a
+// contract-violating TextAppender whose returned slice is shorter than
+// its input surfaces as a named *SemanticError from binary encode, never
+// a slice-bounds panic. appendAvroString's inline-write backfill derives
+// the text length from the returned slice; without the length guard the
+// arithmetic indexes dst[mark:...] past the end of the fresh short slice
+// and panics the calling goroutine. The record's first field makes the
+// accumulated output longer than the fresh return, the shape that drives
+// the arithmetic out of bounds.
+func TestRegression_AppendTextShortReturnNamedError(t *testing.T) {
+	defer func() {
+		if r := recover(); r != nil {
+			t.Fatalf("Encode panicked, want named error: %v", r)
+		}
+	}()
+	s := MustParse(`{"type":"record","name":"R","fields":[
+		{"name":"a","type":"string"},{"name":"b","type":"string"}]}`)
+	_, err := s.Encode(map[string]any{"a": "0123456789", "b": freshShortAppender{}})
+	if err == nil {
+		t.Fatal("want error for AppendText returning a shorter slice, got nil")
+	}
+	var se *SemanticError
+	if !errors.As(err, &se) {
+		t.Fatalf("want *SemanticError, got %T: %v", err, err)
+	}
+	if !strings.Contains(err.Error(), "AppendText returned a slice shorter than its input") {
+		t.Fatalf("error does not name the AppendText contract violation: %v", err)
+	}
+}
+
+// contractAppender's mode selects the return shape of AppendText,
+// covering the legal contract forms and the violating ones.
+type contractAppender struct{ mode string }
+
+func (c contractAppender) AppendText(b []byte) ([]byte, error) {
+	switch c.mode {
+	case "legal-append":
+		return append(b, "hello"...), nil
+	case "legal-zero-append":
+		return b, nil
+	case "fresh-short":
+		return []byte("x"), nil
+	case "fresh-long":
+		return []byte(strings.Repeat("z", 64)), nil
+	case "fresh-equal-len":
+		return bytes.Repeat([]byte{'q'}, len(b)), nil
+	case "error-return":
+		return nil, errors.New("appender boom")
+	}
+	panic("unknown mode " + c.mode)
+}
+
+type appenderStruct struct {
+	A string           `avro:"a"`
+	B contractAppender `avro:"b"`
+}
+
+// TestMatrix_AppendTextReturnShapes crosses every AppendText return shape with
+// every encode position that reaches appendAvroString's inline-write backfill:
+//
+//   - No return shape may panic, anywhere.
+//   - A legal append, including a zero-length one, produces wire bytes
+//     byte-identical to encoding the equivalent plain string.
+//   - A fresh return shorter than the input is the detectable violation, since
+//     the backfill length arithmetic would go negative, and yields the named
+//     *SemanticError at every position.
+//   - A fresh return >= the input length passes the length guard and is NOT
+//     detectable without a per-string memcmp we deliberately do not pay for
+//     the caller's own contract violation, the same way encoding/json/v2's
+//     jsontext.AppendRaw trusts the append contract. Those shapes return nil
+//     with the output replaced by the fresh slice's content and the header
+//     backfilled; the exact bytes are pinned below.
+//   - An error return surfaces the appender's error.
+func TestMatrix_AppendTextReturnShapes(t *testing.T) {
+	recordSchema := `{"type":"record","name":"R","fields":[
+		{"name":"a","type":"string"},{"name":"b","type":"string"}]}`
+	positions := []struct {
+		name   string
+		schema string
+		val    func(v contractAppender) any
+		twin   func(tw string) any // same shape with a plain string standing in for the appender
+	}{
+		{"top-level", `"string"`,
+			func(v contractAppender) any { return v },
+			func(tw string) any { return tw }},
+		{"record-second-field", recordSchema,
+			func(v contractAppender) any { return map[string]any{"a": "0123456789", "b": v} },
+			func(tw string) any { return map[string]any{"a": "0123456789", "b": tw} }},
+		// A struct field routes through the reflect record path (the
+		// unsafe string fast paths exclude text-method types), reaching
+		// the same backfill; must behave identically to the map form.
+		{"record-struct-field", recordSchema,
+			func(v contractAppender) any { return appenderStruct{A: "0123456789", B: v} },
+			func(tw string) any { return map[string]any{"a": "0123456789", "b": tw} }},
+		{"array-element", `{"type":"array","items":"string"}`,
+			func(v contractAppender) any { return []any{"0123456789", v} },
+			func(tw string) any { return []any{"0123456789", tw} }},
+		{"map-value", `{"type":"map","values":"string"}`,
+			func(v contractAppender) any { return map[string]any{"k": v} },
+			func(tw string) any { return map[string]any{"k": tw} }},
+		{"union-branch", `["null","string"]`,
+			func(v contractAppender) any { return v },
+			func(tw string) any { return tw }},
+	}
+
+	// Observed outputs for the undetectable fresh-return shapes
+	// (Documenting, see the test doc): the fresh slice's bytes with the
+	// real length header backfilled at the placeholder offset, plus any
+	// container terminator appended after the corrupted element.
+	rep := strings.Repeat
+	goldens := map[string]string{
+		// Position-dependent detectability (Documenting): at top level
+		// the 1-byte fresh-short return has the same length as its input
+		// (the placeholder is the only accumulated byte), so the
+		// shorter-than-input violation is not length-detectable there.
+		// The cell lands in the documented undetectable class and
+		// encodes the empty string (the backfilled header is the entire
+		// output). At every other position the accumulated output
+		// exceeds the fresh return and the guard names the violation.
+		"top-level/fresh-short":               "00",
+		"top-level/fresh-long":                "7e" + rep("7a", 63),
+		"top-level/fresh-equal-len":           "00",
+		"record-second-field/fresh-long":      rep("7a", 11) + "68" + rep("7a", 52),
+		"record-second-field/fresh-equal-len": rep("71", 11) + "00",
+		"record-struct-field/fresh-long":      rep("7a", 11) + "68" + rep("7a", 52),
+		"record-struct-field/fresh-equal-len": rep("71", 11) + "00",
+		"array-element/fresh-long":            rep("7a", 12) + "66" + rep("7a", 51) + "00",
+		"array-element/fresh-equal-len":       rep("71", 12) + "0000",
+		"map-value/fresh-long":                rep("7a", 3) + "78" + rep("7a", 60) + "00",
+		"map-value/fresh-equal-len":           rep("71", 3) + "0000",
+		"union-branch/fresh-long":             "7a7c" + rep("7a", 62),
+		"union-branch/fresh-equal-len":        "7100",
+	}
+
+	shapes := []struct {
+		mode  string
+		class string // legal | guard | silent | error
+		twin  string // legal only: the plain-string equivalent
+	}{
+		{"legal-append", "legal", "hello"},
+		{"legal-zero-append", "legal", ""},
+		{"fresh-short", "guard", ""},
+		{"fresh-long", "silent", ""},
+		{"fresh-equal-len", "silent", ""},
+		{"error-return", "error", ""},
+	}
+
+	for _, pos := range positions {
+		s := MustParse(pos.schema)
+		for _, sh := range shapes {
+			t.Run(pos.name+"/"+sh.mode, func(t *testing.T) {
+				defer func() {
+					if r := recover(); r != nil {
+						t.Fatalf("Encode panicked: %v", r)
+					}
+				}()
+				out, err := s.Encode(pos.val(contractAppender{mode: sh.mode}))
+				class := sh.class
+				if class == "guard" {
+					// A guard cell whose observed output is pinned in
+					// goldens is a position where the length information
+					// does not exist (see the goldens doc), so it is
+					// silent there.
+					if _, undetectable := goldens[pos.name+"/"+sh.mode]; undetectable {
+						class = "silent"
+					}
+				}
+				switch class {
+				case "legal":
+					if err != nil {
+						t.Fatalf("legal shape errored: %v", err)
+					}
+					want, werr := s.Encode(pos.twin(sh.twin))
+					if werr != nil {
+						t.Fatalf("plain-string twin errored: %v", werr)
+					}
+					if !bytes.Equal(out, want) {
+						t.Fatalf("legal shape diverged from plain-string twin:\n got %x\nwant %x", out, want)
+					}
+				case "guard":
+					if err == nil {
+						t.Fatalf("want named error, got nil (out=%x)", out)
+					}
+					var se *SemanticError
+					if !errors.As(err, &se) {
+						t.Fatalf("want *SemanticError in chain, got %T: %v", err, err)
+					}
+					if !strings.Contains(err.Error(), "AppendText returned a slice shorter than its input") {
+						t.Fatalf("error does not name the violation: %v", err)
+					}
+				case "silent":
+					if err != nil {
+						t.Fatalf("documented-silent shape errored: %v", err)
+					}
+					if got := hex.EncodeToString(out); got != goldens[pos.name+"/"+sh.mode] {
+						t.Fatalf("observed silent output changed:\n got %s\nwant %s", got, goldens[pos.name+"/"+sh.mode])
+					}
+				case "error":
+					if err == nil || !strings.Contains(err.Error(), "appender boom") {
+						t.Fatalf("want appender's own error, got %v", err)
+					}
+				}
+			})
+		}
+	}
+}
+
+// TestMatrix_AppendTextReturnShapesJSONImmunity pins that the JSON
+// encoder cannot be affected by any AppendText return shape. It
+// materializes text via AppendText(nil) (textValue), so the returned
+// bytes simply are the text. There is no backfill arithmetic to corrupt
+// and nothing to guard. Documenting: for contract-violating appenders the
+// two wire formats legitimately differ, since binary rejects the
+// shorter-than-input return via the backfill guard while JSON emits the
+// fresh slice's content verbatim.
+func TestMatrix_AppendTextReturnShapesJSONImmunity(t *testing.T) {
+	recordSchema := `{"type":"record","name":"R","fields":[
+		{"name":"a","type":"string"},{"name":"b","type":"string"}]}`
+	positions := []struct {
+		name   string
+		schema string
+		val    func(v contractAppender) any
+		wrap   func(cell string) string // wraps cell JSON into a document
+	}{
+		{"top-level", `"string"`,
+			func(v contractAppender) any { return v },
+			func(cell string) string { return cell }},
+		{"record-second-field", recordSchema,
+			func(v contractAppender) any { return map[string]any{"a": "0123456789", "b": v} },
+			func(cell string) string { return `{"a":"0123456789","b":` + cell + `}` }},
+	}
+	shapes := []struct {
+		mode string
+		cell string // expected JSON for the appender's field; "" means expect the appender's error
+	}{
+		{"legal-append", `"hello"`},
+		{"legal-zero-append", `""`},
+		// AppendText(nil): a fresh return is the text, verbatim.
+		{"fresh-short", `"x"`},
+		{"fresh-long", `"` + strings.Repeat("z", 64) + `"`},
+		// len(nil) == 0, so the equal-len fresh return is empty.
+		{"fresh-equal-len", `""`},
+		{"error-return", ""},
+	}
+	for _, pos := range positions {
+		s := MustParse(pos.schema)
+		for _, sh := range shapes {
+			t.Run(pos.name+"/"+sh.mode, func(t *testing.T) {
+				defer func() {
+					if r := recover(); r != nil {
+						t.Fatalf("EncodeJSON panicked: %v", r)
+					}
+				}()
+				out, err := s.EncodeJSON(pos.val(contractAppender{mode: sh.mode}))
+				if sh.cell == "" {
+					if err == nil || !strings.Contains(err.Error(), "appender boom") {
+						t.Fatalf("want appender's own error, got %v", err)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if want := pos.wrap(sh.cell); string(out) != want {
+					t.Fatalf("json output:\n got %s\nwant %s", out, want)
+				}
+			})
+		}
+	}
+}
+
+// ---------- text_interface_precedence_test.go ----------
+
+// The text-interface (TextMarshaler / AppendText / TextUnmarshaler) precedence
+// contract, pinned for the string / enum / uuid sites on both wires:
+//
+//   - For a bytes-shaped UUID wire (fixed+uuid), a [16]byte-shaped Go type is
+//     authoritative by its raw bytes and the text interface is NOT consulted.
+//     The 16 bytes are the UUID, so a MarshalText plus parseUUID round trip
+//     would be redundant and would let a non-canonical text method diverge
+//     the wires.
+//   - Everywhere the text interface is consulted, it is tried BEFORE the
+//     reflect.String fast path and, for enum, before the int-ordinal arm,
+//     matching encoding/json's preference for TextMarshaler and Java's
+//     name-based enum matching.
+
+// nonCanonicalArrUUID is a [16]byte that also implements the text
+// interfaces, deliberately non-canonically: MarshalText ignores the bytes
+// and returns the all-zero UUID; UnmarshalText ignores its input and
+// writes all-0xFF. For fixed+uuid the wire is the raw 16 bytes, so if
+// either text method fired the encoded/decoded value would reflect
+// zeros/0xFF and the binary and JSON paths would disagree.
+type nonCanonicalArrUUID [16]byte
+
+func (nonCanonicalArrUUID) MarshalText() ([]byte, error) {
+	return []byte("00000000-0000-0000-0000-000000000000"), nil
+}
+
+func (u *nonCanonicalArrUUID) UnmarshalText([]byte) error {
+	for i := range u {
+		u[i] = 0xFF
+	}
+	return nil
+}
+
+var errUnknownOrdinalColor = errors.New("unknown ordinalColor symbol")
+
+var enumColorNames = [...]string{"RED", "GREEN", "BLUE"}
+
+// ordinalColor is an int-kind enum carrier with name-based text methods.
+// Its Go integer values (ordRed=0, ordGreen=1, ordBlue=2) deliberately do
+// NOT line up with the Avro symbol order used in the test
+// (["BLUE","GREEN","RED"], where RED is ordinal 2). Name-based matching
+// via the text interface must win over trusting the Go int as the ordinal.
+type ordinalColor int
+
+const (
+	ordRed ordinalColor = iota
+	ordGreen
+	ordBlue
+)
+
+func (c ordinalColor) MarshalText() ([]byte, error) {
+	if int(c) < 0 || int(c) >= len(enumColorNames) {
+		return nil, errUnknownOrdinalColor
+	}
+	return []byte(enumColorNames[c]), nil
+}
+
+func (c *ordinalColor) UnmarshalText(b []byte) error {
+	for i, n := range enumColorNames {
+		if n == string(b) {
+			*c = ordinalColor(i)
+			return nil
+		}
+	}
+	return errUnknownOrdinalColor
+}
+
+func TestRegression_EnumTextMarshalerNameMatchOverOrdinal(t *testing.T) {
+	// Avro symbol order differs from the Go int order: "RED" is Avro
+	// ordinal 2 here, while ordRed is Go int 0.
+	s := MustParse(`{"type":"enum","name":"C","symbols":["BLUE","GREEN","RED"]}`)
+	in := ordRed // Go 0; symbol "RED"; Avro ordinal 2
+
+	bin := mustEncode(t, s, in)
+	// zigzag(2) = 0x04. If the encoder trusted the Go int (0) as the
+	// ordinal, the wire would be zigzag(0) = 0x00 = "BLUE".
+	if len(bin) != 1 || bin[0] != 0x04 {
+		t.Fatalf("binary wire = % x, want 04 (RED = Avro ordinal 2, name-matched)", bin)
+	}
+	jsonW := mustEncodeJSON(t, s, in)
+	if string(jsonW) != `"RED"` {
+		t.Fatalf("json wire = %s, want \"RED\"", jsonW)
+	}
+
+	// Round-trip: wire ordinal 2 = "RED" -> UnmarshalText -> ordRed (Go 0).
+	var binBack, jsonBack ordinalColor
+	mustDecode(t, s, bin, &binBack)
+	mustDecodeJSON(t, s, jsonW, &jsonBack)
+	if binBack != ordRed {
+		t.Fatalf("binary decode = %d, want ordRed=0 (name-matched UnmarshalText)", binBack)
+	}
+	if jsonBack != ordRed {
+		t.Fatalf("json decode = %d, want ordRed=0", jsonBack)
+	}
+}
+
+// SchemaFor must infer fixed(16) uuid for a ,uuid-tagged [16]byte even when
+// the type implements a text interface. We trust the raw bytes of a
+// uuid-on-fixed [16]byte and never consult its text method (see
+// TestRegression_FixedUUIDByteArrayTrustsRawBytes). Inferring a plain Avro
+// "string" would silently drop both the fixed(16) shape and the uuid logical
+// type. It would also produce a different wire format and fingerprint than an
+// identical text-less [16]byte field. The text-interface arm in inferType must not
+// intercept a uuid [16]byte headed for the fixed(16) Array case.
+func TestRegression_SchemaForUUIDByteArrayWithTextMethod(t *testing.T) {
+	// Bug case: nonCanonicalArrUUID is a [16]byte with MarshalText +
+	// UnmarshalText (mirrors github.com/google/uuid.UUID).
+	type recTexty struct {
+		ID nonCanonicalArrUUID `avro:"id,uuid"`
+	}
+	s, err := SchemaFor[recTexty]()
+	if err != nil {
+		t.Fatalf("SchemaFor[recTexty]: %v", err)
+	}
+	if ft := s.Root().Fields[0].Type; ft.Type != "fixed" || ft.Size != 16 || ft.LogicalType != "uuid" {
+		t.Fatalf("uuid [16]byte with a text method: want fixed(16) uuid, got Type=%q Size=%d LogicalType=%q",
+			ft.Type, ft.Size, ft.LogicalType)
+	}
+
+	// Boundary-1 control (must still hold): a plain [16]byte with no text
+	// method already infers fixed(16) uuid.
+	type recPlain struct {
+		ID [16]byte `avro:"id,uuid"`
+	}
+	sp, err := SchemaFor[recPlain]()
+	if err != nil {
+		t.Fatalf("SchemaFor[recPlain]: %v", err)
+	}
+	if fp := sp.Root().Fields[0].Type; fp.Type != "fixed" || fp.Size != 16 || fp.LogicalType != "uuid" {
+		t.Fatalf("plain uuid [16]byte: want fixed(16) uuid, got Type=%q Size=%d LogicalType=%q",
+			fp.Type, fp.Size, fp.LogicalType)
+	}
+}
+
+// ---------- decode_reencode_audit_test.go ----------
+
+// TestMapRecordEncodeIgnoresAliases pins that map-record encoding looks up only
+// by canonical field name across every map encode path (binary map[string]any,
+// binary typed-map with a plain string key, binary typed-map with a named
+// string-key subtype, plus the JSON equivalents). Aliases are a reader-side
+// concept, and none of the three reference implementations consult them on
+// encode. So input keyed by an alias hits the missing-field path like any
+// other unrecognized key. A canonical key present alongside an extra alias key
+// is silently accepted, the alias key simply not being consulted.
+func TestMapRecordEncodeIgnoresAliases(t *testing.T) {
+	schema := `{"type":"record","name":"R","fields":[
+		{"name":"new_name","type":"long","aliases":["old_name"]}
+	]}`
+	s := MustParse(schema)
+
+	// --- binary encode ---
+
+	t.Run("binary map[string]any via alias key: missing-field error", func(t *testing.T) {
+		if _, err := s.AppendEncode(nil, map[string]any{"old_name": int64(42)}); err == nil {
+			t.Fatalf("expected missing-key error; encode silently accepted the alias")
+		}
+	})
+
+	t.Run("binary map[string]any via canonical key: succeeds", func(t *testing.T) {
+		if _, err := s.AppendEncode(nil, map[string]any{"new_name": int64(42)}); err != nil {
+			t.Fatalf("binary encode with canonical key: %v", err)
+		}
+	})
+
+	t.Run("binary map[string]any canonical+stray alias: alias silently ignored", func(t *testing.T) {
+		// Canonical present, alias also present; encoder iterates schema
+		// fields by canonical name, so the alias key is a stray and is
+		// simply not consulted. Same contract as any other unrecognized
+		// key in the input map.
+		out, err := s.AppendEncode(nil, map[string]any{"new_name": int64(42), "old_name": int64(99)})
+		if err != nil {
+			t.Fatalf("canonical+stray-alias should succeed: %v", err)
+		}
+		var got map[string]any
+		mustDecode(t, s, out, &got)
+		if got["new_name"] != int64(42) {
+			t.Fatalf("expected new_name=42 (stray old_name ignored); got %v", got)
+		}
+	})
+
+	t.Run("binary map[string]int64 via alias key: missing-field error", func(t *testing.T) {
+		// Exercises the typed-map encode path (map[string]T with a plain
+		// string key, unlike map[string]any).
+		if _, err := s.AppendEncode(nil, map[string]int64{"old_name": 42}); err == nil {
+			t.Fatalf("expected missing-key error on typed-map encode; encode accepted alias")
+		}
+	})
+
+	t.Run("binary map[NK]int64 via alias key: missing-field error", func(t *testing.T) {
+		// Exercises the typed-map encode path with a named-string-key
+		// subtype (forces mapKeyAs.Convert).
+		type NK string
+		if _, err := s.AppendEncode(nil, map[NK]int64{"old_name": 42}); err == nil {
+			t.Fatalf("expected missing-key error on named-key typed-map encode; encode accepted alias")
+		}
+	})
+
+	t.Run("binary map[NK]int64 via canonical key: succeeds", func(t *testing.T) {
+		type NK string
+		if _, err := s.AppendEncode(nil, map[NK]int64{"new_name": 42}); err != nil {
+			t.Fatalf("named-key typed-map encode with canonical key: %v", err)
+		}
+	})
+
+	// --- JSON encode ---
+
+	t.Run("JSON map[string]any via alias key: missing-field error", func(t *testing.T) {
+		if _, err := s.EncodeJSON(map[string]any{"old_name": int64(42)}); err == nil {
+			t.Fatalf("expected missing-field error; JSON encode silently accepted the alias")
+		}
+	})
+
+	t.Run("JSON map[string]int64 via alias key: missing-field error", func(t *testing.T) {
+		// JSON typed-map (non-map[string]any) generic path.
+		if _, err := s.EncodeJSON(map[string]int64{"old_name": 42}); err == nil {
+			t.Fatalf("expected missing-field error on JSON typed-map encode; alias accepted")
+		}
+	})
+}
