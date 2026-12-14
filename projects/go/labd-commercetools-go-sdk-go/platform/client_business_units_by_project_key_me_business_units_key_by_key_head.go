@@ -1,0 +1,106 @@
+package platform
+
+// Generated file, please do not change!!!
+
+import (
+	"context"
+	"encoding/json"
+	"io/ioutil"
+	"net/http"
+	"net/url"
+)
+
+type ByProjectKeyMeBusinessUnitsKeyByKeyRequestMethodHead struct {
+	url     string
+	client  *Client
+	headers http.Header
+}
+
+func (r *ByProjectKeyMeBusinessUnitsKeyByKeyRequestMethodHead) Dump() map[string]interface{} {
+	return map[string]interface{}{
+		"url": r.url,
+	}
+}
+
+func (rb *ByProjectKeyMeBusinessUnitsKeyByKeyRequestMethodHead) WithHeaders(headers http.Header) *ByProjectKeyMeBusinessUnitsKeyByKeyRequestMethodHead {
+	rb.headers = headers
+	return rb
+}
+
+/**
+*	Checks if a BusinessUnit exists with the provided `key`. Returns a `200` status if the Business Unit exists and the Customer has access to it, or a [ResourceNotFound](ctp:api:type:ResourceNotFoundError) error otherwise.
+ */
+func (rb *ByProjectKeyMeBusinessUnitsKeyByKeyRequestMethodHead) Execute(ctx context.Context) error {
+	queryParams := url.Values{}
+	resp, err := rb.client.head(
+		ctx,
+		rb.url,
+		queryParams,
+		rb.headers,
+	)
+
+	if err != nil {
+		return err
+	}
+	content, err := ioutil.ReadAll(resp.Body)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	switch resp.StatusCode {
+	case 200:
+		return nil
+	case 404:
+		return ErrNotFound
+	case 400:
+		errorObj := ErrorResponse{}
+		err = json.Unmarshal(content, &errorObj)
+		if err != nil {
+			return err
+		}
+		return errorObj
+	case 401:
+		errorObj := ErrorResponse{}
+		err = json.Unmarshal(content, &errorObj)
+		if err != nil {
+			return err
+		}
+		return errorObj
+	case 403:
+		errorObj := ErrorResponse{}
+		err = json.Unmarshal(content, &errorObj)
+		if err != nil {
+			return err
+		}
+		return errorObj
+	case 500:
+		errorObj := ErrorResponse{}
+		err = json.Unmarshal(content, &errorObj)
+		if err != nil {
+			return err
+		}
+		return errorObj
+	case 502:
+		errorObj := ErrorResponse{}
+		err = json.Unmarshal(content, &errorObj)
+		if err != nil {
+			return err
+		}
+		return errorObj
+	case 503:
+		errorObj := ErrorResponse{}
+		err = json.Unmarshal(content, &errorObj)
+		if err != nil {
+			return err
+		}
+		return errorObj
+	default:
+		result := GenericRequestError{
+			StatusCode: resp.StatusCode,
+			Content:    content,
+			Response:   resp,
+		}
+		return result
+	}
+
+}

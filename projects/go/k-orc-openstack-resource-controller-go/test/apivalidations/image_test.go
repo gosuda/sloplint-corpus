@@ -1,0 +1,241 @@
+/*
+Copyright The ORC Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+	http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package apivalidations
+
+import (
+	"context"
+	"fmt"
+
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+	"github.com/onsi/gomega/format"
+	corev1 "k8s.io/api/core/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	orcv1alpha1 "github.com/k-orc/openstack-resource-controller/v3/api/v1alpha1"
+	applyconfigv1alpha1 "github.com/k-orc/openstack-resource-controller/v3/pkg/clients/applyconfiguration/api/v1alpha1"
+)
+
+const (
+	imageID = "265c9e4f-0f5a-46e4-9f3f-fb8de25ae12f"
+)
+
+func imageStub(name string, namespace *corev1.Namespace) *orcv1alpha1.Image {
+	obj := &orcv1alpha1.Image{}
+	obj.Name = name
+	obj.Namespace = namespace.Name
+	return obj
+}
+
+func testImageResource() *applyconfigv1alpha1.ImageResourceSpecApplyConfiguration {
+	return applyconfigv1alpha1.ImageResourceSpec().
+		WithContent(applyconfigv1alpha1.ImageContent().
+			WithContainerFormat(orcv1alpha1.ImageContainerFormatBare).
+			WithDiskFormat(orcv1alpha1.ImageDiskFormatQCOW2).
+			WithDownload(applyconfigv1alpha1.ImageContentSourceDownload().
+				WithURL("https://example.com/example.img")))
+
+}
+
+func basePatch(image client.Object) *applyconfigv1alpha1.ImageApplyConfiguration {
+	return applyconfigv1alpha1.Image(image.GetName(), image.GetNamespace()).
+		WithSpec(applyconfigv1alpha1.ImageSpec().
+			WithCloudCredentialsRef(testCredentials()))
+}
+
+func minimalManagedPatch(orcImage client.Object) *applyconfigv1alpha1.ImageApplyConfiguration {
+	patch := basePatch(orcImage)
+	patch.Spec.WithResource(testImageResource())
+	return patch
+}
+
+func testImageImport() *applyconfigv1alpha1.ImageImportApplyConfiguration {
+	return applyconfigv1alpha1.ImageImport().WithID(imageID)
+}
+
+type getWithFn[argType, returnType any] func(*applyconfigv1alpha1.ImageApplyConfiguration) func(argType) returnType
+
+func testMutableField[argType, returnType any](
+	ctx context.Context,
+	namespace *corev1.Namespace,
+	getFn getWithFn[argType, returnType],
+	valueA, valueB argType,
+) {
+	obj := imageStub("modify", namespace)
+	patch := minimalManagedPatch(obj)
+	withFn := getFn(patch)
+
+	withFn(valueA)
+	Expect(applyObj(ctx, obj, patch)).To(Succeed(), fmt.Sprintf("create with value '%v' should succeed: %s", valueA, format.Object(patch, 2)))
+
+	withFn(valueB)
+	Expect(applyObj(ctx, obj, patch)).To(Succeed(), fmt.Sprintf("update with value '%v' should be permitted: %s", valueB, format.Object(patch, 2)))
+}
+
+var _ = Describe("ORC Image API validations", func() {
+	var namespace *corev1.Namespace
+
+	BeforeEach(func() {
+		namespace = createNamespace()
+	})
+
+	runManagementPolicyTests(func() *corev1.Namespace { return namespace }, managementPolicyTestArgs[*applyconfigv1alpha1.ImageApplyConfiguration]{
+		createObject: func(ns *corev1.Namespace) client.Object { return imageStub("image", ns) },
+		basePatch: func(obj client.Object) *applyconfigv1alpha1.ImageApplyConfiguration {
+			return basePatch(obj)
+		},
+		applyResource: func(p *applyconfigv1alpha1.ImageApplyConfiguration) {
+			p.Spec.WithResource(testImageResource())
+		},
+		applyImport: func(p *applyconfigv1alpha1.ImageApplyConfiguration) {
+			p.Spec.WithImport(testImageImport())
+		},
+		applyEmptyImport: func(p *applyconfigv1alpha1.ImageApplyConfiguration) {
+			p.Spec.WithImport(applyconfigv1alpha1.ImageImport())
+		},
+		applyEmptyFilter: func(p *applyconfigv1alpha1.ImageApplyConfiguration) {
+			p.Spec.WithImport(applyconfigv1alpha1.ImageImport().WithFilter(applyconfigv1alpha1.ImageFilter()))
+		},
+		applyValidFilter: func(p *applyconfigv1alpha1.ImageApplyConfiguration) {
+			p.Spec.WithImport(applyconfigv1alpha1.ImageImport().WithFilter(applyconfigv1alpha1.ImageFilter().WithName("foo")))
+		},
+		applyManaged: func(p *applyconfigv1alpha1.ImageApplyConfiguration) {
+			p.Spec.WithManagementPolicy(orcv1alpha1.ManagementPolicyManaged)
+		},
+		applyUnmanaged: func(p *applyconfigv1alpha1.ImageApplyConfiguration) {
+			p.Spec.WithManagementPolicy(orcv1alpha1.ManagementPolicyUnmanaged)
+		},
+		applyManagedOptions: func(p *applyconfigv1alpha1.ImageApplyConfiguration) {
+			p.Spec.WithManagedOptions(applyconfigv1alpha1.ManagedOptions().WithOnDelete(orcv1alpha1.OnDeleteDetach))
+		},
+		getManagementPolicy: func(obj client.Object) orcv1alpha1.ManagementPolicy {
+			return obj.(*orcv1alpha1.Image).Spec.ManagementPolicy
+		},
+		getOnDelete: func(obj client.Object) orcv1alpha1.OnDelete {
+			return obj.(*orcv1alpha1.Image).Spec.ManagedOptions.OnDelete
+		},
+	})
+
+	It("should allow to create a minimal image", func(ctx context.Context) {
+		image := imageStub("image", namespace)
+		minimalPatch := minimalManagedPatch(image)
+
+		Expect(applyObj(ctx, image, minimalPatch)).To(Succeed())
+	})
+
+	It("should require content when not importing", func(ctx context.Context) {
+		image := imageStub("image", namespace)
+		patch := minimalManagedPatch(image)
+		patch.Spec.WithResource(applyconfigv1alpha1.ImageResourceSpec())
+		Expect(applyObj(ctx, image, patch)).NotTo(Succeed())
+	})
+
+	DescribeTable("should permit containerFormat",
+		func(ctx context.Context, containerFormat orcv1alpha1.ImageContainerFormat) {
+			image := imageStub("image", namespace)
+			patch := minimalManagedPatch(image)
+			patch.Spec.Resource.Content.WithContainerFormat(containerFormat)
+			Expect(applyObj(ctx, image, patch)).To(Succeed(), "create image")
+		},
+		Entry(string(orcv1alpha1.ImageContainerFormatAKI), orcv1alpha1.ImageContainerFormatAKI),
+		Entry(string(orcv1alpha1.ImageContainerFormatAMI), orcv1alpha1.ImageContainerFormatAMI),
+		Entry(string(orcv1alpha1.ImageContainerFormatARI), orcv1alpha1.ImageContainerFormatARI),
+		Entry(string(orcv1alpha1.ImageContainerFormatBare), orcv1alpha1.ImageContainerFormatBare),
+		Entry(string(orcv1alpha1.ImageContainerFormatCompressed), orcv1alpha1.ImageContainerFormatCompressed),
+		Entry(string(orcv1alpha1.ImageContainerFormatDocker), orcv1alpha1.ImageContainerFormatDocker),
+		Entry(string(orcv1alpha1.ImageContainerFormatOVA), orcv1alpha1.ImageContainerFormatOVA),
+		Entry(string(orcv1alpha1.ImageContainerFormatOVF), orcv1alpha1.ImageContainerFormatOVF),
+	)
+
+	It("should not permit invalid containerFormat", func(ctx context.Context) {
+		image := imageStub("image", namespace)
+		patch := minimalManagedPatch(image)
+		patch.Spec.Resource.Content.WithContainerFormat("foo")
+		Expect(applyObj(ctx, image, patch)).NotTo(Succeed(), "create image")
+	})
+
+	DescribeTable("should permit diskFormat",
+		func(ctx context.Context, diskFormat orcv1alpha1.ImageDiskFormat) {
+			image := imageStub("image", namespace)
+			patch := minimalManagedPatch(image)
+			patch.Spec.Resource.Content.WithDiskFormat(diskFormat)
+			Expect(applyObj(ctx, image, patch)).To(Succeed(), "create image")
+		},
+		Entry(string(orcv1alpha1.ImageDiskFormatAMI), orcv1alpha1.ImageDiskFormatAMI),
+		Entry(string(orcv1alpha1.ImageDiskFormatARI), orcv1alpha1.ImageDiskFormatARI),
+		Entry(string(orcv1alpha1.ImageDiskFormatAKI), orcv1alpha1.ImageDiskFormatAKI),
+		Entry(string(orcv1alpha1.ImageDiskFormatVHD), orcv1alpha1.ImageDiskFormatVHD),
+		Entry(string(orcv1alpha1.ImageDiskFormatVHDX), orcv1alpha1.ImageDiskFormatVHDX),
+		Entry(string(orcv1alpha1.ImageDiskFormatVMDK), orcv1alpha1.ImageDiskFormatVMDK),
+		Entry(string(orcv1alpha1.ImageDiskFormatRaw), orcv1alpha1.ImageDiskFormatRaw),
+		Entry(string(orcv1alpha1.ImageDiskFormatQCOW2), orcv1alpha1.ImageDiskFormatQCOW2),
+		Entry(string(orcv1alpha1.ImageDiskFormatVDI), orcv1alpha1.ImageDiskFormatVDI),
+		Entry(string(orcv1alpha1.ImageDiskFormatPLoop), orcv1alpha1.ImageDiskFormatPLoop),
+		Entry(string(orcv1alpha1.ImageDiskFormatISO), orcv1alpha1.ImageDiskFormatISO),
+	)
+
+	It("should not permit invalid diskFormat", func(ctx context.Context) {
+		image := imageStub("image", namespace)
+		patch := minimalManagedPatch(image)
+		patch.Spec.Resource.Content.WithDiskFormat("foo")
+		Expect(applyObj(ctx, image, patch)).NotTo(Succeed(), "create image")
+	})
+
+	It("should permit modifying resource.name", func(ctx context.Context) {
+		testMutableField(ctx, namespace,
+			func(applyConfig *applyconfigv1alpha1.ImageApplyConfiguration) func(orcv1alpha1.OpenStackName) *applyconfigv1alpha1.ImageResourceSpecApplyConfiguration {
+				return applyConfig.Spec.Resource.WithName
+			},
+			"foo", "bar",
+		)
+	})
+
+	It("should permit modifying resource.protected", func(ctx context.Context) {
+		testMutableField(ctx, namespace,
+			func(applyConfig *applyconfigv1alpha1.ImageApplyConfiguration) func(bool) *applyconfigv1alpha1.ImageResourceSpecApplyConfiguration {
+				return applyConfig.Spec.Resource.WithProtected
+			}, true, false,
+		)
+	})
+
+	It("should permit modifying resource.tags", func(ctx context.Context) {
+		testMutableField(ctx, namespace,
+			func(applyConfig *applyconfigv1alpha1.ImageApplyConfiguration) func(string) *applyconfigv1alpha1.ImageResourceSpecApplyConfiguration {
+				return func(tag string) *applyconfigv1alpha1.ImageResourceSpecApplyConfiguration {
+					return applyConfig.Spec.Resource.WithTags(orcv1alpha1.ImageTag(tag))
+				}
+			}, "foo", "bar",
+		)
+	})
+
+	It("should permit modifying resource.visibility", func(ctx context.Context) {
+		testMutableField(ctx, namespace,
+			func(applyConfig *applyconfigv1alpha1.ImageApplyConfiguration) func(orcv1alpha1.ImageVisibility) *applyconfigv1alpha1.ImageResourceSpecApplyConfiguration {
+				return applyConfig.Spec.Resource.WithVisibility
+			}, orcv1alpha1.ImageVisibilityPublic, orcv1alpha1.ImageVisibilityPrivate,
+		)
+	})
+
+	It("should not permit changing the managed image download URL", func(ctx context.Context) {
+		obj := imageStub("image", namespace)
+		patch := minimalManagedPatch(obj)
+		Expect(applyObj(ctx, obj, patch)).To(Succeed())
+
+		patch.Spec.Resource.Content.Download.WithURL("https://example.com/other.qcow2")
+		Expect(applyObj(ctx, obj, patch)).To(MatchError(ContainSubstring("content is immutable")))
+	})
+})
