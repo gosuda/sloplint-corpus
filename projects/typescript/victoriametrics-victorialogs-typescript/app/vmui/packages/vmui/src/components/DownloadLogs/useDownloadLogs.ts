@@ -1,0 +1,82 @@
+import { useCallback, useState } from "preact/compat";
+import { TimeParams } from "../../types";
+import { useFetchLogs } from "../../pages/QueryPage/hooks/useFetchLogs";
+import showSaveFilePicker from "../../utils/nativeFileSystemAdapter/showSaveFilePicker";
+import { useExtraFilters } from "../ExtraFilters/hooks/useExtraFilters";
+import { vmDate } from "../../utils/time";
+
+type DownloadLog = {
+  filename: string;
+  queryParams?: Record<string, string>;
+}
+
+const useDownloadLogs = () => {
+  const { isLoading: isFetchingLogs, error: fetchLogsError, fetchLogs } = useFetchLogs();
+  const { extraParams } = useExtraFilters();
+
+  const [saveFileError, setSaveFileError] = useState<string | null>(null);
+  const [isSavingFile, setSavingFile] = useState(false);
+
+  const isLoading = isFetchingLogs || isSavingFile;
+  const error = fetchLogsError || saveFileError;
+
+  const downloadLogs = useCallback(async ({ filename, queryParams, }: DownloadLog) => {
+    setSaveFileError(null);
+
+    const { query, start, end, format } = queryParams || {};
+    const missing = ["query", "start", "end"].filter(k => !({ query, start, end })[k]);
+    if (missing.length) {
+      setSaveFileError(`Download failed: missing required params: ${missing.join(", ")}`);
+      return false;
+    }
+
+    setSavingFile(true);
+    try {
+      const period: TimeParams = {
+        start: vmDate(start).nano().timestamp(),
+        end: vmDate(end).nano().timestamp(),
+      };
+
+      if (format === "csv") {
+        extraParams.set("format", format);
+      } else {
+        extraParams.delete("format");
+      }
+
+      const { response } = await fetchLogs({ query, period, isDownload: true, extraParams });
+      if (!response || !response.body || !response.ok) {
+        if (response instanceof Response) {
+          const errorText = await response.text();
+          setSaveFileError(errorText.trim() || `Download failed: ${response.status} ${response.statusText}`);
+        } else {
+          setSaveFileError("unable to fetch logs");
+        }
+        return false;
+      }
+
+      const handle = await showSaveFilePicker({ suggestedName: filename });
+      const writable = await handle.createWritable();
+
+      await response.body.pipeTo(writable, { preventCancel: true });
+
+      return true;
+    } catch (e) {
+      if (e instanceof Error && e.name !== "AbortError") {
+        setSaveFileError(String(e));
+        console.error(e);
+      }
+      return false;
+    } finally {
+      setSavingFile(false);
+    }
+  }, [fetchLogs, extraParams]);
+
+  return {
+    error,
+    setError: setSaveFileError,
+    isLoading,
+    downloadLogs,
+  };
+};
+
+export default useDownloadLogs;

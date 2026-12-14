@@ -1,0 +1,172 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ *
+ * This source code is licensed under the MIT license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+//! NOTE The unsafe functions below may throw SpeculationSingletonError exception
+use dupe::Dupe;
+use flow_common::reason::Reason;
+use flow_typing_context::Context;
+use flow_typing_context::Cx;
+use flow_typing_flow_common::flow_js_utils::FlowJsException;
+use flow_typing_flow_js::flow_js::FlowJs;
+use flow_typing_flow_js::tvar_resolver;
+use flow_typing_flow_js_env::FlowJsEnv;
+use flow_typing_type::type_::DepthTrace;
+use flow_typing_type::type_::MethodAction;
+use flow_typing_type::type_::MethodTData;
+use flow_typing_type::type_::PropRef;
+use flow_typing_type::type_::Type;
+use flow_typing_type::type_::UseT;
+use flow_typing_type::type_::UseTInner;
+use flow_typing_type::type_::type_collector::TypeCollector;
+use flow_typing_type::type_::unknown_use;
+
+pub fn try_custom<'cx, 'a>(
+    cx: &mut Context<'cx>,
+    env: &FlowJsEnv,
+    use_op: Option<flow_typing_type::type_::UseOp>,
+    use_t: Option<UseT<Cx>>,
+    default_resolve: Option<
+        Box<dyn FnOnce(&mut Context<'cx>, &FlowJsEnv) -> Result<(), FlowJsException> + 'a>,
+    >,
+    no_match_error_loc: flow_aloc::ALoc,
+    cases: Vec<Box<dyn FnOnce(&mut Context<'cx>, &FlowJsEnv) -> Result<(), FlowJsException> + 'a>>,
+) -> Result<(), FlowJsException> {
+    flow_typing_flow_js::speculation_kit::try_custom(
+        cx,
+        env,
+        use_op,
+        use_t,
+        default_resolve,
+        no_match_error_loc,
+        cases,
+    )
+}
+
+pub fn flow_t_unsafe<'cx>(
+    cx: &mut Context<'cx>,
+    env: &FlowJsEnv,
+    (l, u): (Type, Type),
+) -> Result<(), FlowJsException> {
+    let use_t: UseT<Cx> = UseT::new(UseTInner::UseT(unknown_use(), u));
+    flow_typing_flow_js::speculation_kit::try_singleton_throw_on_failure(
+        cx,
+        env,
+        DepthTrace::dummy_trace(),
+        l,
+        use_t,
+    )
+}
+
+pub fn is_flow_successful<'cx>(
+    cx: &mut Context<'cx>,
+    t: Type,
+    u: UseT<Cx>,
+) -> Result<bool, FlowJsException> {
+    is_flow_successful_with_env(cx, &FlowJsEnv::entry(), t, u)
+}
+
+fn is_flow_successful_with_env<'cx>(
+    cx: &mut Context<'cx>,
+    env: &FlowJsEnv,
+    t: Type,
+    u: UseT<Cx>,
+) -> Result<bool, FlowJsException> {
+    match flow_typing_flow_js::speculation_kit::try_singleton_throw_on_failure(
+        cx,
+        env,
+        DepthTrace::dummy_trace(),
+        t,
+        u,
+    ) {
+        Ok(()) => Ok(true),
+        Err(FlowJsException::SpeculationSingletonError) => Ok(false),
+        Err(other) => Err(other),
+    }
+}
+
+pub fn is_subtyping_successful<'cx>(
+    cx: &mut Context<'cx>,
+    l: Type,
+    u: Type,
+) -> Result<bool, FlowJsException> {
+    is_subtyping_successful_with_env(cx, &FlowJsEnv::entry(), l, u)
+}
+
+fn is_subtyping_successful_with_env<'cx>(
+    cx: &mut Context<'cx>,
+    env: &FlowJsEnv,
+    l: Type,
+    u: Type,
+) -> Result<bool, FlowJsException> {
+    let use_t: UseT<Cx> = UseT::new(UseTInner::UseT(unknown_use(), u));
+    is_flow_successful_with_env(cx, env, l, use_t)
+}
+
+pub fn resolved_lower_flow_unsafe<'cx>(
+    cx: &mut Context<'cx>,
+    env: &FlowJsEnv,
+    r: &Reason,
+    (l, u): (&Type, &UseT<Cx>),
+) -> Result<(), FlowJsException> {
+    let concrete_types =
+        FlowJs::possible_concrete_types_for_inspection_with_env(cx, env, None, r, l)?;
+    match concrete_types.as_slice() {
+        [] => Ok(()),
+        [l] => Ok(flow_typing_flow_js::flow_js::flow_with_env(
+            cx,
+            env,
+            (l, u),
+        )?),
+        [l0, ls @ ..] => {
+            let mut successful = is_flow_successful_with_env(cx, env, l0.dupe(), u.dupe())?;
+            for l in ls {
+                let r = is_flow_successful_with_env(cx, env, l.dupe(), u.dupe())?;
+                successful = successful || r;
+            }
+            if !successful {
+                Err(FlowJsException::SpeculationSingletonError)
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
+pub fn get_method_type_unsafe<'cx>(
+    cx: &mut Context<'cx>,
+    env: &FlowJsEnv,
+    t: &Type,
+    reason: Reason,
+    propref: PropRef,
+) -> Result<Type, FlowJsException> {
+    let collector = TypeCollector::create();
+    let use_t = UseT::new(UseTInner::MethodT(Box::new(MethodTData {
+        use_op: unknown_use(),
+        reason: reason.dupe(),
+        prop_reason: reason.dupe(),
+        propref: Box::new(propref),
+        method_action: Box::new(MethodAction::NoMethodAction(collector.dupe())),
+    })));
+    resolved_lower_flow_unsafe(cx, env, &reason, (t, &use_t))?;
+    Ok(collector
+        .union_opt(reason.dupe())
+        .unwrap_or_else(|| tvar_resolver::default_no_lowers(&reason)))
+}
+
+pub fn get_method_type_opt<'cx>(
+    cx: &mut Context<'cx>,
+    env: &FlowJsEnv,
+    t: &Type,
+    reason: Reason,
+    propref: PropRef,
+) -> Result<Option<Type>, FlowJsException> {
+    match get_method_type_unsafe(cx, env, t, reason, propref) {
+        Err(FlowJsException::SpeculationSingletonError) => Ok(None),
+        Ok(t) => Ok(Some(t)),
+        Err(e) => Err(e),
+    }
+}

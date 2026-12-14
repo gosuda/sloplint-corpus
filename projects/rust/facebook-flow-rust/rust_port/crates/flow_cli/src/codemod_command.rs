@@ -1,0 +1,952 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ *
+ * This source code is licensed under the MIT license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::OnceLock;
+
+use clap::Args;
+use clap::Parser;
+use clap::Subcommand;
+use dupe::Dupe;
+use flow_codemods::annotate_exports::AnnotateExportsMapper;
+use flow_codemods::annotate_exports::signature_verification_error_stats::SignatureVerificationErrorStats;
+use flow_codemods::annotate_literal_declarations::AnnotateLiteralDeclarationsMapper;
+use flow_codemods::annotate_literal_declarations::stats::Stats as AnnotateLiteralStats;
+use flow_codemods::annotate_optional_properties::AnnotateOptionalPropertiesMapper;
+use flow_codemods::annotate_optional_properties::error_stats::ErrorStats as AnnotateOptionalPropertiesStats;
+use flow_codemods::remove_react_import::Acc as RemoveReactImportAcc;
+use flow_codemods::remove_react_import::RemoveReactImportMapper;
+use flow_codemods::utils::codemod_report;
+use flow_codemods::utils::codemod_runner;
+use flow_codemods::utils::codemod_runner::SimpleTypedRunnerConfig;
+use flow_codemods::utils::codemod_runner::TypedRunnerWithPrepassConfig;
+use flow_codemods::utils::codemod_runner::UntypedRunnerConfig;
+use flow_codemods::utils::codemod_utils::MakeMain;
+use flow_command_utils::CodemodParams;
+use flow_command_utils::cli::ClapCommand;
+use flow_command_utils::cli::CodemodFlagsArgs;
+use flow_command_utils::cli::Visibility;
+use flow_common::options::Options;
+use flow_common_modulename::HasteModuleInfo;
+use flow_common_modulename::Modulename;
+use flow_parser::ast;
+use flow_parser::file_key::FileKey;
+use flow_parser::loc::Loc;
+use flow_parser_utils::flow_ast_differ;
+use flow_parser_utils_output::js_layout_generator::Opts as LayoutOptions;
+use flow_parser_utils_output::replacement_printer;
+use flow_server_env::monitor_rpc;
+use flow_server_utils::file_input::FileInput;
+use flow_services_autocomplete::module_system_info::LspModuleSystemInfo;
+use flow_services_code_action::code_action_service;
+use flow_typing_context::Context;
+use flow_typing_type::type_::Type;
+
+#[derive(Parser, Debug)]
+#[command(name = "codemod", about = "Runs large-scale codebase refactors")]
+struct CliArgs {
+    #[command(subcommand)]
+    subcommand: CodemodSubcommand,
+}
+
+#[derive(Subcommand, Debug)]
+enum CodemodSubcommand {
+    /// Annotates parts of input that are visible from the exports as required by Flow types-first mode.
+    #[command(name = "annotate-exports")]
+    AnnotateExports(annotate_exports_command::AnnotateExportsArgs),
+
+    /// Annotates literal declaration to fix natural inference errors.
+    #[command(name = "annotate-literal-declaration")]
+    AnnotateLiteralDeclaration(annotate_literal_declaration_command::AnnotateLiteralArgs),
+
+    /// Inserts optional properties on object definitions where properties are missing.
+    #[command(name = "annotate-optional-properties")]
+    AnnotateOptionalProperties(annotate_optional_properties_command::AnnotateOptionalPropsArgs),
+
+    /// Automatically fixes transformable Flow errors.
+    #[command(name = "fix-errors")]
+    FixErrors(fix_errors_command::FixErrorsArgs),
+
+    /// Remove unnecessary imports of React under react.runtime=automatic.
+    #[command(name = "remove-unnecessary-react-import")]
+    RemoveUnnecessaryReactImport(remove_react_import_command::RemoveReactImportArgs),
+}
+
+#[derive(Clone, Debug)]
+struct AnnotateRuntimeConfig {
+    max_type_size: i32,
+    default_any: bool,
+}
+
+#[derive(Clone)]
+pub(crate) struct PreparedCodemod {
+    pub(crate) log_level: Option<flow_hh_logger::Level>,
+    pub(crate) options: Options,
+    pub(crate) project_root_input: bool,
+    pub(crate) repeat: bool,
+    pub(crate) roots: BTreeSet<FileKey>,
+    pub(crate) write: bool,
+}
+
+#[derive(Clone)]
+struct AnnotateLiteralAccumulator {
+    acc: flow_services_code_action::insert_type_utils::Acc<AnnotateLiteralStats>,
+}
+
+impl AnnotateLiteralAccumulator {
+    fn empty() -> Self {
+        Self {
+            acc: flow_services_code_action::insert_type_utils::Acc::empty(),
+        }
+    }
+
+    fn combine(a: Self, b: Self) -> Self {
+        Self {
+            acc: flow_services_code_action::insert_type_utils::Acc::combine(&a.acc, &b.acc),
+        }
+    }
+
+    fn report(&self) -> String {
+        self.acc.report()
+    }
+}
+
+static ENVIRONMENT_INITIALIZED: OnceLock<()> = OnceLock::new();
+
+fn initialize_environment() {
+    ENVIRONMENT_INITIALIZED.get_or_init(|| {
+        // Kickstart daemon processes
+        crate::check_entry_point();
+        // Disable monitor updates as this is a single-use tool
+        monitor_rpc::disable();
+        // Improve backtraces
+        // Mark the environment as initialized
+    });
+}
+
+fn split_csv_flag(value: Option<String>) -> Vec<String> {
+    value
+        .map(|value| {
+            value
+                .split(',')
+                .filter(|part| !part.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn prepare_root(flowconfig_name: &str, root_arg: Option<String>, filenames: &[String]) -> PathBuf {
+    match root_arg {
+        None => flow_command_utils::guess_root(
+            flowconfig_name,
+            filenames.first().map(|filename| filename.as_str()),
+        ),
+        Some(provided_root) => {
+            let dir = PathBuf::from(flow_command_utils::expand_path(&provided_root));
+            if dir.join(flowconfig_name).exists() {
+                dir
+            } else {
+                eprintln!("Invalid root directory {}", provided_root);
+                flow_common_exit_status::exit(
+                    flow_common_exit_status::FlowExitStatus::CouldNotFindFlowconfig,
+                );
+            }
+        }
+    }
+}
+
+fn prepare_codemod_impl(
+    codemod_flags: CodemodParams,
+    default_dot_when_empty: bool,
+    defer_project_root_expansion: bool,
+) -> PreparedCodemod {
+    initialize_environment();
+
+    let CodemodParams {
+        options_flags,
+        saved_state_options_flags,
+        ignore_version,
+        write,
+        repeat,
+        log_level,
+        root: root_arg,
+        input_file,
+        base_flag,
+        anon,
+    } = codemod_flags;
+    let flowconfig_name = base_flag.flowconfig_name;
+    // Normalizes filepaths (symlinks and shortcuts)
+    let mut filenames =
+        flow_command_utils::get_filenames_from_input(false, input_file.as_deref(), anon.as_deref());
+    if default_dot_when_empty && filenames.is_empty() {
+        filenames.push(".".to_string());
+    }
+    if filenames.is_empty() {
+        flow_command_utils::die_bad_args("Error: filenames or --input-file are required");
+    }
+    if !write && repeat {
+        eprintln!("Error: cannot run codemod with --repeat flag unless --write is also passed");
+        flow_common_exit_status::exit(
+            flow_common_exit_status::FlowExitStatus::CommandlineUsageError,
+        );
+    }
+
+    let root = prepare_root(&flowconfig_name, root_arg, &filenames);
+    let flowconfig_path = root.join(&flowconfig_name);
+    let (flowconfig, flowconfig_hash) = flow_command_utils::read_config_and_hash_or_exit(
+        &flowconfig_path.to_string_lossy(),
+        !ignore_version,
+    );
+    let options = flow_command_utils::make_options(
+        flowconfig_name,
+        flowconfig_hash,
+        flowconfig,
+        Some(flow_config::LazyMode::Lazy),
+        root.clone(),
+        options_flags,
+        saved_state_options_flags,
+    );
+
+    let project_root_input = defer_project_root_expansion
+        && filenames.len() == 1
+        && std::path::Path::new(&filenames[0]) == *options.root;
+    let roots = if project_root_input {
+        BTreeSet::new()
+    } else {
+        flow_command_utils::expand_file_list(&filenames, Some(&options.file_options))
+            .into_iter()
+            .map(|filename| {
+                flow_common::files::filename_from_string(&options.file_options, &filename)
+            })
+            .collect()
+    };
+    PreparedCodemod {
+        log_level,
+        options,
+        project_root_input,
+        repeat,
+        roots,
+        write,
+    }
+}
+
+pub(crate) fn prepare_codemod(
+    codemod_flags: CodemodParams,
+    default_dot_when_empty: bool,
+) -> PreparedCodemod {
+    prepare_codemod_impl(codemod_flags, default_dot_when_empty, false)
+}
+
+pub(crate) fn prepare_codemod_for_glean(codemod_flags: CodemodParams) -> PreparedCodemod {
+    prepare_codemod_impl(codemod_flags, false, true)
+}
+
+fn string_reporter<A: Clone + Send + Sync + 'static>(
+    report: impl Fn(&A) -> String + Send + Sync + 'static,
+    combine: impl Fn(A, A) -> A + Send + Sync + 'static,
+    empty: A,
+) -> codemod_report::CodemodReport<A> {
+    codemod_report::CodemodReport {
+        report: codemod_report::Reporter::StringReporter(Box::new(move |_, value| report(value))),
+        combine: Box::new(combine),
+        empty,
+    }
+}
+
+fn insert_type_acc_reporter<Extra>()
+-> codemod_report::CodemodReport<flow_services_code_action::insert_type_utils::Acc<Extra>>
+where
+    Extra: flow_services_code_action::insert_type_utils::BaseStats + Send + Sync + 'static,
+{
+    string_reporter(
+        |value: &flow_services_code_action::insert_type_utils::Acc<Extra>| value.report(),
+        |a, b| flow_services_code_action::insert_type_utils::Acc::combine(&a, &b),
+        flow_services_code_action::insert_type_utils::Acc::empty(),
+    )
+}
+
+fn untyped_acc_reporter<Extra>()
+-> codemod_report::CodemodReport<flow_services_code_action::insert_type_utils::UntypedAcc<Extra>>
+where
+    Extra: flow_services_code_action::insert_type_utils::BaseStats + Send + Sync + 'static,
+{
+    string_reporter(
+        |value: &flow_services_code_action::insert_type_utils::UntypedAcc<Extra>| value.report(),
+        |a, b| flow_services_code_action::insert_type_utils::UntypedAcc::combine(&a, &b),
+        flow_services_code_action::insert_type_utils::UntypedAcc::empty(),
+    )
+}
+
+fn save_ast_diff(
+    options: &Options,
+    file: &FileKey,
+    ast: &ast::Program<Loc, Loc>,
+    ast_prime: &ast::Program<Loc, Loc>,
+) {
+    let diff = flow_ast_differ::program(ast, ast_prime);
+    if diff.is_empty() {
+        return;
+    }
+    let file_input = FileInput::FileName(file.to_absolute());
+    let patch = replacement_printer::mk_patch_ast_differ_unsafe(
+        &LayoutOptions {
+            preserve_formatting: true,
+            ..flow_services_code_action::code_action_utils::layout_options(options)
+        },
+        &diff,
+        &file_input,
+    );
+    flow_codemods::utils::diff_heaps::set_diff(file, &patch);
+}
+
+fn mk_module_system_info(
+    options: &Options,
+    transaction: Arc<flow_heap::parsing_heaps::Transaction>,
+) -> LspModuleSystemInfo {
+    let node_resolver_root_relative_dirnames = if options.node_resolver_allow_root_relative {
+        let root = options.root.to_string_lossy().to_string();
+        options
+            .node_resolver_root_relative_dirnames
+            .iter()
+            .map(|(prefix_opt, root_relative)| {
+                (
+                    prefix_opt.clone(),
+                    flow_common::files::normalize_path(&root, root_relative),
+                )
+            })
+            .collect()
+    } else {
+        vec![]
+    };
+    let transaction_clone = transaction.clone();
+    let transaction_clone2 = transaction.clone();
+    let transaction_clone3 = transaction.clone();
+    LspModuleSystemInfo {
+        file_options: options.file_options.dupe(),
+        haste_module_system: options.module_system == flow_common::options::ModuleSystem::Haste,
+        get_haste_module_info: Arc::new(move |f| transaction_clone.get_haste_module_info(f)),
+        get_package_info: Box::new(move |f| {
+            transaction_clone2
+                .get_package_info(f)
+                .map(|package| Ok((*package).clone()))
+        }),
+        is_package_file: Box::new(move |module_path, module_name| {
+            let _ = module_path;
+            let dependency = transaction_clone3
+                .get_dependency(&Modulename::Haste(HasteModuleInfo::mk(module_name.into())));
+            match dependency.and_then(|dependency| transaction_clone3.get_provider(&dependency)) {
+                Some(addr) => transaction_clone3.is_package_file(&addr),
+                None => false,
+            }
+        }),
+        node_resolver_root_relative_dirnames,
+        resolves_to_real_path: Box::new(|from, to_real_path| {
+            flow_common::files::cached_canonicalize(std::path::Path::new(from))
+                .ok()
+                .map(|path| path.to_string_lossy().to_string())
+                == Some(to_real_path.to_string())
+        }),
+    }
+}
+
+// ***********************
+// Codemod subcommands
+// ***********************
+
+mod annotate_exports_command {
+    use super::*;
+
+    static RUNTIME_CONFIG: OnceLock<AnnotateRuntimeConfig> = OnceLock::new();
+
+    #[derive(Args, Debug)]
+    pub(super) struct AnnotateExportsArgs {
+        #[command(flatten)]
+        pub(super) codemod: CodemodFlagsArgs,
+
+        /// The maximum number of nodes allowed in a single type annotation (default: 100)
+        #[arg(long = "max-type-size", default_value_t = 100)]
+        pub(super) max_type_size: i32,
+
+        /// Adds 'any' to all locations where normalization or validation fails
+        #[arg(long = "default-any")]
+        pub(super) default_any: bool,
+    }
+
+    fn visit<'cx>(
+        options: &Options,
+        ast: &ast::Program<Loc, Loc>,
+        cctx: &mut flow_codemods::utils::codemod_context::typed::TypedCodemodContext<'cx>,
+    ) -> flow_services_code_action::insert_type_utils::Acc<SignatureVerificationErrorStats> {
+        let config = RUNTIME_CONFIG.get().unwrap();
+        let mut mapper = AnnotateExportsMapper::new(config.max_type_size, config.default_any, cctx);
+        let ast_prime = mapper.program(ast);
+        let acc = mapper.acc();
+        save_ast_diff(options, &cctx.file, ast, &ast_prime);
+        acc
+    }
+
+    struct RunnerConfig;
+
+    impl SimpleTypedRunnerConfig for RunnerConfig {
+        type Accumulator =
+            flow_services_code_action::insert_type_utils::Acc<SignatureVerificationErrorStats>;
+
+        fn reporter() -> codemod_report::CodemodReport<Self::Accumulator> {
+            insert_type_acc_reporter()
+        }
+
+        fn expand_roots(
+            _env: &flow_server_env::server_env::Env,
+            _options: &Options,
+            roots: BTreeSet<FileKey>,
+        ) -> BTreeSet<FileKey> {
+            roots
+        }
+
+        fn check_options(options: Options) -> Options {
+            options
+        }
+
+        fn visit(
+            options: &Options,
+            ast: &ast::Program<Loc, Loc>,
+            cctx: &mut flow_codemods::utils::codemod_context::typed::TypedCodemodContext<'_>,
+        ) -> Self::Accumulator {
+            annotate_exports_command::visit(options, ast, cctx)
+        }
+    }
+
+    pub(super) fn main(args: AnnotateExportsArgs) {
+        RUNTIME_CONFIG
+            .set(AnnotateRuntimeConfig {
+                max_type_size: args.max_type_size,
+                default_any: args.default_any,
+            })
+            .expect("annotate-exports config already initialized");
+        let prepared = prepare_codemod(args.codemod.into_codemod_params(), false);
+        MakeMain::<codemod_runner::MakeSimpleTypedRunner<RunnerConfig>>::main(
+            &prepared.options,
+            prepared.write,
+            prepared.repeat,
+            prepared.log_level,
+            prepared.roots,
+        );
+    }
+}
+
+mod annotate_literal_declaration_command {
+    use super::*;
+
+    #[derive(Clone, Debug)]
+    struct RuntimeConfig {
+        max_type_size: i32,
+    }
+
+    static RUNTIME_CONFIG: OnceLock<RuntimeConfig> = OnceLock::new();
+
+    #[derive(Args, Debug)]
+    pub(super) struct AnnotateLiteralArgs {
+        #[command(flatten)]
+        pub(super) codemod: CodemodFlagsArgs,
+
+        // Use 1 to ensure that we only add type aliased object type without intersections.
+        /// The maximum number of nodes allowed in a single type annotation (default: 1, should be increased to at least 2 to insert array annotations.)
+        #[arg(long = "max-type-size", default_value_t = 1)]
+        pub(super) max_type_size: i32,
+    }
+
+    fn visit<'cx>(
+        options: &Options,
+        ast: &ast::Program<Loc, Loc>,
+        cctx: &mut flow_codemods::utils::codemod_context::typed::TypedCodemodContext<'cx>,
+    ) -> AnnotateLiteralAccumulator {
+        let config = RUNTIME_CONFIG.get().unwrap();
+        let mut mapper = AnnotateLiteralDeclarationsMapper::new(config.max_type_size, cctx);
+        let ast_prime = mapper.program(ast.clone());
+        let stats = mapper.post_run();
+        save_ast_diff(options, &cctx.file, ast, &ast_prime);
+        let mut acc = flow_services_code_action::insert_type_utils::Acc::empty();
+        acc.stats.extra = stats;
+        AnnotateLiteralAccumulator { acc }
+    }
+
+    struct RunnerConfig;
+
+    impl SimpleTypedRunnerConfig for RunnerConfig {
+        type Accumulator = AnnotateLiteralAccumulator;
+
+        fn reporter() -> codemod_report::CodemodReport<Self::Accumulator> {
+            string_reporter(
+                |value: &AnnotateLiteralAccumulator| value.report(),
+                AnnotateLiteralAccumulator::combine,
+                AnnotateLiteralAccumulator::empty(),
+            )
+        }
+
+        fn expand_roots(
+            _env: &flow_server_env::server_env::Env,
+            _options: &Options,
+            roots: BTreeSet<FileKey>,
+        ) -> BTreeSet<FileKey> {
+            roots
+        }
+
+        fn check_options(options: Options) -> Options {
+            options
+        }
+
+        fn visit(
+            options: &Options,
+            ast: &ast::Program<Loc, Loc>,
+            cctx: &mut flow_codemods::utils::codemod_context::typed::TypedCodemodContext<'_>,
+        ) -> Self::Accumulator {
+            annotate_literal_declaration_command::visit(options, ast, cctx)
+        }
+    }
+
+    pub(super) fn main(args: AnnotateLiteralArgs) {
+        RUNTIME_CONFIG
+            .set(RuntimeConfig {
+                max_type_size: args.max_type_size,
+            })
+            .expect("annotate-literal-declaration config already initialized");
+        let prepared = prepare_codemod(args.codemod.into_codemod_params(), false);
+        MakeMain::<codemod_runner::MakeSimpleTypedRunner<RunnerConfig>>::main(
+            &prepared.options,
+            prepared.write,
+            prepared.repeat,
+            prepared.log_level,
+            prepared.roots,
+        );
+    }
+}
+
+mod remove_react_import_command {
+    use super::*;
+
+    #[derive(Args, Debug)]
+    pub(super) struct RemoveReactImportArgs {
+        #[command(flatten)]
+        pub(super) codemod: CodemodFlagsArgs,
+    }
+
+    struct RunnerConfig;
+
+    impl UntypedRunnerConfig for RunnerConfig {
+        type Accumulator = RemoveReactImportAcc;
+
+        fn reporter() -> codemod_report::CodemodReport<Self::Accumulator> {
+            untyped_acc_reporter()
+        }
+
+        fn visit(
+            options: &Options,
+            ast: &ast::Program<Loc, Loc>,
+            cctx: flow_codemods::utils::codemod_context::untyped::UntypedCodemodContext,
+        ) -> Self::Accumulator {
+            let mut mapper = RemoveReactImportMapper::new(cctx.file.clone());
+            let ast_prime = mapper.program(ast.clone());
+            save_ast_diff(options, &cctx.file, ast, &ast_prime);
+            mapper.inner.acc
+        }
+    }
+
+    pub(super) fn main(args: RemoveReactImportArgs) {
+        let prepared = prepare_codemod(args.codemod.into_codemod_params(), false);
+        MakeMain::<codemod_runner::MakeUntypedRunner<RunnerConfig>>::main(
+            &prepared.options,
+            prepared.write,
+            prepared.repeat,
+            prepared.log_level,
+            prepared.roots,
+        );
+    }
+}
+
+mod annotate_optional_properties_command {
+    use super::*;
+
+    static RUNTIME_CONFIG: OnceLock<AnnotateRuntimeConfig> = OnceLock::new();
+
+    #[derive(Args, Debug)]
+    pub(super) struct AnnotateOptionalPropsArgs {
+        #[command(flatten)]
+        pub(super) codemod: CodemodFlagsArgs,
+
+        /// The maximum number of nodes allowed in a single type annotation (default: 100)
+        #[arg(long = "max-type-size", default_value_t = 100)]
+        pub(super) max_type_size: i32,
+
+        /// Adds 'any' to all locations where normalization or validation fails
+        #[arg(long = "default-any")]
+        pub(super) default_any: bool,
+    }
+
+    fn visit<'cx>(
+        options: &Options,
+        ast: &ast::Program<Loc, Loc>,
+        cctx: &mut flow_codemods::utils::codemod_context::typed::TypedCodemodContext<'cx>,
+    ) -> flow_services_code_action::insert_type_utils::Acc<AnnotateOptionalPropertiesStats> {
+        let config = RUNTIME_CONFIG.get().unwrap();
+        let mut mapper =
+            AnnotateOptionalPropertiesMapper::new(config.max_type_size, config.default_any, cctx);
+        let ast_prime = mapper.program(ast.clone());
+        let acc = mapper.acc();
+        save_ast_diff(options, &cctx.file, ast, &ast_prime);
+        acc
+    }
+
+    struct RunnerConfig;
+
+    impl SimpleTypedRunnerConfig for RunnerConfig {
+        type Accumulator =
+            flow_services_code_action::insert_type_utils::Acc<AnnotateOptionalPropertiesStats>;
+
+        fn reporter() -> codemod_report::CodemodReport<Self::Accumulator> {
+            insert_type_acc_reporter()
+        }
+
+        fn expand_roots(
+            _env: &flow_server_env::server_env::Env,
+            _options: &Options,
+            roots: BTreeSet<FileKey>,
+        ) -> BTreeSet<FileKey> {
+            roots
+        }
+
+        fn check_options(options: Options) -> Options {
+            options
+        }
+
+        fn visit(
+            options: &Options,
+            ast: &ast::Program<Loc, Loc>,
+            cctx: &mut flow_codemods::utils::codemod_context::typed::TypedCodemodContext<'_>,
+        ) -> Self::Accumulator {
+            annotate_optional_properties_command::visit(options, ast, cctx)
+        }
+    }
+
+    pub(super) fn main(args: AnnotateOptionalPropsArgs) {
+        RUNTIME_CONFIG
+            .set(AnnotateRuntimeConfig {
+                max_type_size: args.max_type_size,
+                default_any: args.default_any,
+            })
+            .expect("annotate-optional-properties config already initialized");
+        let prepared = prepare_codemod(args.codemod.into_codemod_params(), false);
+        MakeMain::<codemod_runner::MakeSimpleTypedRunner<RunnerConfig>>::main(
+            &prepared.options,
+            prepared.write,
+            prepared.repeat,
+            prepared.log_level,
+            prepared.roots,
+        );
+    }
+}
+
+mod fix_errors_command {
+    use super::*;
+
+    #[derive(Clone, Debug)]
+    struct RuntimeConfig {
+        error_codes: Option<BTreeSet<String>>,
+    }
+
+    static RUNTIME_CONFIG: OnceLock<RuntimeConfig> = OnceLock::new();
+
+    // transformable errors are a subset of all errors; specifically,
+    // the errors for which Code_action_service.ast_transforms_of_error is non-empty
+    type TransformableError = flow_typing_errors::error_message::ErrorMessage<Loc>;
+    type TransformableErrorsMap = BTreeMap<FileKey, Vec<TransformableError>>;
+    // Codemod-specific shared mem heap
+    // stores a mapping from a file to all the errors that have transformations in that file
+    static FIX_ERRORS_HEAP: OnceLock<Mutex<TransformableErrorsMap>> = OnceLock::new();
+
+    fn union_transformable_errors_maps(
+        mut left: TransformableErrorsMap,
+        right: TransformableErrorsMap,
+    ) -> TransformableErrorsMap {
+        for (file, mut errors) in right {
+            left.entry(file).or_default().append(&mut errors);
+        }
+        left
+    }
+
+    struct RunnerConfig;
+
+    impl TypedRunnerWithPrepassConfig for RunnerConfig {
+        type Accumulator = ();
+        type PrepassState = ();
+        type PrepassResult = TransformableErrorsMap;
+
+        fn reporter() -> codemod_report::CodemodReport<Self::Accumulator> {
+            codemod_report::unit_reporter()
+        }
+
+        fn expand_roots(
+            _env: &flow_server_env::server_env::Env,
+            _options: &Options,
+            roots: BTreeSet<FileKey>,
+        ) -> BTreeSet<FileKey> {
+            roots
+        }
+
+        fn check_options(options: Options) -> Options {
+            options
+        }
+
+        fn prepass_init() -> Self::PrepassState {}
+
+        fn mod_prepass_options(options: Options) -> Options {
+            options
+        }
+
+        fn include_dependents_in_prepass() -> bool {
+            false
+        }
+
+        fn prepass_run(
+            cx: Context<'_>,
+            _state: &Self::PrepassState,
+            _file: FileKey,
+            _file_options: &Arc<flow_common::files::FileOptions>,
+            reader: &Arc<flow_heap::parsing_heaps::Transaction>,
+            _file_sig: &Arc<flow_parser_utils::file_sig::FileSig>,
+            _typed_ast: &ast::Program<flow_aloc::ALoc, (flow_aloc::ALoc, Type)>,
+        ) -> Self::PrepassResult {
+            let config = RUNTIME_CONFIG.get().unwrap();
+            let loc_of_aloc = {
+                let reader = reader.clone();
+                Arc::new(move |aloc: &flow_aloc::ALoc| reader.loc_of_aloc(aloc))
+            };
+            let get_ast_from_heap = {
+                let reader = reader.clone();
+                Arc::new(move |file: &FileKey| reader.get_ast(file).map(|ast| (*ast).clone()))
+            };
+            let get_type_sig = {
+                let reader = reader.clone();
+                Arc::new(move |file: &FileKey| {
+                    reader.get_type_sig(file).map(|type_sig| {
+                        let bytes =
+                            bincode::serde::encode_to_vec(&*type_sig, bincode::config::legacy())
+                                .expect("get_type_sig: serialize");
+                        bincode::serde::decode_from_slice(&bytes, bincode::config::legacy())
+                            .expect("get_type_sig: deserialize")
+                            .0
+                    })
+                })
+            };
+            let options = Options {
+                file_options: cx.metadata().frozen.file_options.dupe(),
+                root: cx.metadata().frozen.root.dupe(),
+                ..Options::default()
+            };
+            let module_system_info = mk_module_system_info(&options, reader.clone());
+            let include_error: Box<
+                dyn Fn(&flow_typing_errors::error_message::ErrorMessage<Loc>) -> bool,
+            > = match &config.error_codes {
+                None => Box::new(|_| true),
+                Some(codes) if codes.is_empty() => Box::new(|_| true),
+                Some(codes) => {
+                    let codes = codes.clone();
+                    Box::new(
+                        move |error_message| match error_message.error_code_of_message() {
+                            None => false,
+                            Some(error_code) => codes.contains(error_code.as_str()),
+                        },
+                    )
+                }
+            };
+            cx.errors().fold(
+                BTreeMap::new(),
+                |acc: TransformableErrorsMap,
+                 error: flow_typing_errors::flow_error::FlowError<flow_aloc::ALoc>| {
+                    let lazy_error_loc =
+                        flow_typing_errors::intermediate_error::make_intermediate_error(
+                            |aloc: &flow_aloc::ALoc| loc_of_aloc(aloc),
+                            false,
+                            &error,
+                            |file| cx.is_global_libdef(file),
+                        )
+                        .loc;
+                    let error_message =
+                        flow_typing_errors::error_message::ErrorMessage::map_loc_of_error_message(
+                            |aloc: flow_aloc::ALoc| loc_of_aloc(&aloc),
+                            error.msg_of_error().clone(),
+                        );
+                    let transforms = code_action_service::ast_transforms_of_error(
+                        loc_of_aloc.dupe(),
+                        Some(lazy_error_loc),
+                        get_ast_from_heap.dupe(),
+                        module_system_info.get_haste_module_info.dupe(),
+                        get_type_sig.dupe(),
+                        None,
+                        &error_message,
+                    );
+                    match transforms.as_slice() {
+                        // TODO(T138883537): There should be a way to configure which fix to apply
+                        [
+                            flow_services_code_action::code_action_service::AstTransformOfError {
+                                target_loc,
+                                ..
+                            },
+                        ] if include_error(&error_message) => {
+                            match target_loc.source().cloned() {
+                                Some(file_key) => {
+                                    let mut map = acc;
+                                    map.entry(file_key).or_default().push(error_message);
+                                    map
+                                }
+                                None => acc,
+                            }
+                        }
+                        _ => acc,
+                    }
+                },
+            )
+        }
+
+        fn store_precheck_result(
+            results: BTreeMap<
+                FileKey,
+                flow_codemods::utils::codemod_runner::UnitResult<Self::PrepassResult>,
+            >,
+        ) {
+            let merged = results
+                .into_values()
+                .filter_map(Result::ok)
+                .fold(BTreeMap::new(), union_transformable_errors_maps);
+            let heap = FIX_ERRORS_HEAP.get_or_init(|| Mutex::new(BTreeMap::new()));
+            *heap.lock().unwrap() = merged;
+        }
+
+        fn visit(
+            options: &Options,
+            ast: &ast::Program<Loc, Loc>,
+            cctx: &mut flow_codemods::utils::codemod_context::typed::TypedCodemodContext<'_>,
+        ) -> Self::Accumulator {
+            let transformable_errors = FIX_ERRORS_HEAP
+                .get_or_init(|| Mutex::new(BTreeMap::new()))
+                .lock()
+                .unwrap()
+                .get(&cctx.file)
+                .cloned();
+            let Some(transformable_errors) = transformable_errors else {
+                return;
+            };
+            let loc_of_aloc = {
+                let reader = cctx.reader.clone();
+                Arc::new(move |aloc: &flow_aloc::ALoc| reader.loc_of_aloc(aloc))
+            };
+            let get_ast_from_heap = {
+                let reader = cctx.reader.clone();
+                Arc::new(move |file: &FileKey| reader.get_ast(file).map(|ast| (*ast).clone()))
+            };
+            let get_type_sig = {
+                let reader = cctx.reader.clone();
+                Arc::new(move |file: &FileKey| {
+                    reader.get_type_sig(file).map(|type_sig| {
+                        let bytes =
+                            bincode::serde::encode_to_vec(&*type_sig, bincode::config::legacy())
+                                .expect("get_type_sig: serialize");
+                        bincode::serde::decode_from_slice(&bytes, bincode::config::legacy())
+                            .expect("get_type_sig: deserialize")
+                            .0
+                    })
+                })
+            };
+            let module_system_info = mk_module_system_info(options, cctx.reader.clone());
+            let ast_prime =
+                transformable_errors
+                    .into_iter()
+                    .fold(ast.clone(), |current_ast, error_message| {
+                        // TODO(T138883537): There should be a way to configure which fix to apply
+                        let transforms = code_action_service::ast_transforms_of_error(
+                            loc_of_aloc.dupe(),
+                            None,
+                            get_ast_from_heap.dupe(),
+                            module_system_info.get_haste_module_info.dupe(),
+                            get_type_sig.dupe(),
+                            None,
+                            &error_message,
+                        );
+                        let transform = transforms
+                            .into_iter()
+                            .next()
+                            .expect("ast_transforms_of_error returned empty list");
+                        let result = (transform.transform)(
+                            &mut cctx.cx,
+                            cctx.file_sig.dupe(),
+                            &current_ast,
+                            &cctx.typed_ast,
+                            transform.target_loc,
+                        );
+                        result.unwrap_or(current_ast)
+                    });
+            save_ast_diff(options, &cctx.file, ast, &ast_prime);
+        }
+    }
+
+    #[derive(Args, Debug)]
+    pub(super) struct FixErrorsArgs {
+        #[command(flatten)]
+        pub(super) codemod: CodemodFlagsArgs,
+
+        /// Only transform errors with the provided comma-separated error codes
+        #[arg(long = "error-codes")]
+        pub(super) error_codes: Option<String>,
+    }
+
+    pub(super) fn main(args: FixErrorsArgs) {
+        RUNTIME_CONFIG
+            .set(RuntimeConfig {
+                error_codes: {
+                    let codes = split_csv_flag(args.error_codes);
+                    if codes.is_empty() {
+                        None
+                    } else {
+                        Some(codes.into_iter().collect())
+                    }
+                },
+            })
+            .expect("fix-errors config already initialized");
+        let prepared = prepare_codemod(args.codemod.into_codemod_params(), true);
+        MakeMain::<codemod_runner::MakeTypedRunnerWithPrepass<RunnerConfig>>::main(
+            &prepared.options,
+            prepared.write,
+            prepared.repeat,
+            prepared.log_level,
+            prepared.roots,
+        );
+    }
+}
+
+fn main(args: CliArgs) {
+    match args.subcommand {
+        CodemodSubcommand::AnnotateExports(sub_args) => annotate_exports_command::main(sub_args),
+        CodemodSubcommand::AnnotateLiteralDeclaration(sub_args) => {
+            annotate_literal_declaration_command::main(sub_args)
+        }
+        CodemodSubcommand::AnnotateOptionalProperties(sub_args) => {
+            annotate_optional_properties_command::main(sub_args)
+        }
+        CodemodSubcommand::FixErrors(sub_args) => fix_errors_command::main(sub_args),
+        CodemodSubcommand::RemoveUnnecessaryReactImport(sub_args) => {
+            remove_react_import_command::main(sub_args)
+        }
+    }
+}
+
+pub(crate) fn command() -> ClapCommand {
+    ClapCommand::new(Visibility::Public, main)
+}

@@ -1,0 +1,184 @@
+//
+//  NativeRendererStyle.swift
+//  md-preview
+//
+//  The reader style for the native renderer: the same settings and theme
+//  colors the web page gets as CSS, resolved to fonts and colors for one
+//  appearance.
+//
+
+import AppKit
+import MDCore
+
+/// Fonts and colors for one `mdcore_set_style` call. It owns the fonts, so
+/// the pointers in `mdcore_style` stay valid while the call runs.
+///
+/// A value with no actor: the warm-up gives it to its own thread
+/// (`NativeRendererWarmUp`). It is made on the main actor, which the
+/// settings and the appearance need.
+nonisolated struct NativeRendererStyle {
+    private let body: NSFont
+    private let bold: NSFont
+    private let heading: NSFont
+    private let code: NSFont
+    private var style = mdcore_style()
+
+    /// The current reader settings, for a view with the given appearance.
+    @MainActor
+    init(appearance: NSAppearance, zoom: CGFloat) {
+        let isDark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+        let scheme: ThemeColorScheme = isDark ? .dark : .light
+        let theme = ThemeColorsSetting.current
+        let layout = ReaderLayoutSetting.current.effective
+        let face = DocumentFontSetting.current
+        let size = MarkdownHTML.bodyFontSize * zoom
+
+        // "Bold text" in Customize Theme draws the body at weight 600.
+        body = face.nsFont(size: size, weight: layout.boldText ? .semibold : .regular)
+        bold = face.nsFont(size: size, weight: .bold)
+        heading = face.nsFont(size: size, weight: .semibold)
+        code = NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
+
+        style.body_size = size
+        // A diagram is made at the sizes of a page with no zoom and drawn
+        // this much larger, as the web page does.
+        style.zoom = zoom
+        style.line_height = layout.lineSpacing
+        style.column_width = ContentWidthSetting.current == .normal ? Double(MarkdownHTML.contentColumnWidth) : 0
+        // The Margins slider, as `ReaderLayoutSetting.cssVariables` gives it to
+        // the page: above zero it narrows the text inside the column, below
+        // zero it takes away from the padding around the column.
+        style.page_padding = MarkdownHTML.pagePaddingHorizontal * (1 + min(0, layout.marginsPercent) / 100)
+        style.column_inset = CGFloat(layout.pageInset)
+        // Settings → Reading → Text alignment, as the web page gives it
+        // to paragraphs, headings, and list items (`TextAlignmentSetting`).
+        style.text_align = switch TextAlignmentSetting.current {
+        case .automatic: 0
+        case .left: 1
+        case .center: 2
+        case .right: 3
+        case .justified: 4
+        }
+        // Settings → Reading → Strict line breaks: off, a line break of the
+        // source in a paragraph is a line break, as on the web page.
+        style.strict_line_breaks = StrictLineBreaksSetting.current
+        // Customize Theme → character and word spacing, in `em`, as
+        // `ReaderLayoutSetting.cssVariables` gives them to the web page.
+        style.letter_spacing = layout.characterSpacingPercent / 100
+        style.word_spacing = layout.wordSpacingPercent / 100
+        // The colors of alerts, light and dark, as the web page has them
+        // (`.markdown-alert-*` in `MarkdownHTML+Stylesheet.swift`).
+        let alert: [(light: Int, dark: Int)] = [
+            (0x0969da, 0x4493f8), (0x1a7f37, 0x3fb950), (0x8250df, 0xab7df8), (0x9a6700, 0xd29922),
+            (0xd1242f, 0xf85149), (0x1b7c83, 0x39c5cf), (0xbc4c00, 0xdb6d28),
+        ]
+        let a = alert.map { Self.color(hex: isDark ? $0.dark : $0.light) }
+        style.alert = (a[0], a[1], a[2], a[3], a[4], a[5], a[6])
+
+        /// The color's sRGB channels for this appearance; black if it has none.
+        func srgb(_ color: NSColor) -> MarkdownHTML.SRGBColor {
+            var result = MarkdownHTML.SRGBColor(red: 0, green: 0, blue: 0)
+            appearance.performAsCurrentDrawingAppearance {
+                guard let rgb = color.usingColorSpace(.sRGB) else { return }
+                result = MarkdownHTML.SRGBColor(red: rgb.redComponent, green: rgb.greenComponent,
+                                                blue: rgb.blueComponent, alpha: rgb.alphaComponent)
+            }
+            return result
+        }
+        func resolved(_ color: NSColor) -> mdcore_color {
+            let rgb = srgb(color)
+            func byte(_ value: Double) -> UInt8 { UInt8((min(max(value, 0), 1) * 255).rounded()) }
+            return mdcore_color(r: byte(rgb.red), g: byte(rgb.green), b: byte(rgb.blue), a: byte(rgb.alpha))
+        }
+        func gray(_ light: CGFloat, _ dark: CGFloat) -> NSColor { NSColor(white: (isDark ? dark : light) / 255, alpha: 1) }
+
+        // The same values as the page's style sheet (MarkdownHTML+Stylesheet).
+        let textColor = theme.color(.textColor, scheme) ?? (isDark ? .labelColor : .black)
+        style.text = resolved(textColor)
+        style.secondary = resolved(.secondaryLabelColor)
+        style.link = resolved(theme.color(.linkColor, scheme)
+            ?? (isDark ? NSColor(srgbRed: 65 / 255, green: 156 / 255, blue: 1, alpha: 1)
+                       : NSColor(srgbRed: 0, green: 104 / 255, blue: 218 / 255, alpha: 1)))
+        // The series of a chart in a diagram and its critical part, as the
+        // web page's `--pele-series-*` and `--pele-critical` give them: the
+        // link color, then code colors.
+        func codeColor(_ name: String) -> mdcore_color {
+            guard let hex = MarkdownHTML.codeColor(name, dark: isDark) else { return mdcore_color() }
+            return Self.color(hex: hex)
+        }
+        let s = [style.link] + MarkdownHTML.diagramSeriesCodeColors.map(codeColor)
+        style.chart = (s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7])
+        style.critical = codeColor(MarkdownHTML.diagramCriticalCodeColor)
+        // The colors of code, in the order of the core's roles.
+        let c = MarkdownHTML.nativeCodeRoles.map(codeColor)
+        style.code = (c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[11], c[12])
+        let themeCode = theme.color(.codeBlockBackground, scheme)
+        let codeBackground = themeCode ?? gray(0xf9, 0x26)
+        style.code_background = resolved(codeBackground)
+        style.code_border = resolved(gray(0xf0, 0x32))
+        // The page color: the scroll view paints it (`NativeRendererView.applyStyle`).
+        let page = theme.color(.windowBackground, scheme) ?? ThemeColorsSetting.defaultColor(.windowBackground, scheme)
+        let fill = MarkdownHTML.codeBlockFill(text: srgb(textColor), code: srgb(codeBackground),
+                                              themeCode: themeCode.map(srgb), page: srgb(page))
+        style.code_block = mdcore_color(r: fill.red, g: fill.green, b: fill.blue, a: 255)
+        style.rule = resolved(.separatorColor)
+        style.quote_bar = resolved(.quaternaryLabelColor)
+        style.selection = resolved(.selectedTextBackgroundColor)
+        // The line around selected cells of a table: the accent color
+        // of the system, which the selection color is a soft form of.
+        style.selection_edge = resolved(.controlAccentColor)
+        // The token of an item of front matter: a soft blue on a light
+        // page, the color of selected text on a dark one.
+        // The token below the pointer is darker: on a dark page, a
+        // quarter of the way to the accent color.
+        if isDark {
+            func part(_ a: UInt8, _ b: UInt8) -> UInt8 { UInt8((Double(a) + (Double(b) - Double(a)) * 0.25).rounded()) }
+            let from = style.selection, to = style.selection_edge
+            style.token = from
+            style.token_hover = mdcore_color(r: part(from.r, to.r), g: part(from.g, to.g), b: part(from.b, to.b), a: 255)
+        } else {
+            style.token = mdcore_color(r: 0xbf, g: 0xdc, b: 0xff, a: 255)
+            style.token_hover = mdcore_color(r: 0x9b, g: 0xc0, b: 0xfa, a: 255)
+        }
+        // The matches of Find. On a light page, the colors of the web
+        // page's style sheet (`mark.md-search-highlight`). The native page
+        // keeps the color of its text on a match, so a dark page has darker
+        // ones, which light text shows on.
+        func rgb(_ hex: Int) -> NSColor {
+            NSColor(srgbRed: CGFloat((hex >> 16) & 0xff) / 255, green: CGFloat((hex >> 8) & 0xff) / 255,
+                    blue: CGFloat(hex & 0xff) / 255, alpha: 1)
+        }
+        style.find = resolved(rgb(isDark ? 0x6b5a12 : 0xffd84d))
+        style.find_active = resolved(rgb(isDark ? 0xb07500 : 0xffbf00))
+    }
+
+    /// An opaque color of the core from its sRGB hex number (0xRRGGBB).
+    private static func color(hex: Int) -> mdcore_color {
+        mdcore_color(r: UInt8((hex >> 16) & 0xff), g: UInt8((hex >> 8) & 0xff), b: UInt8(hex & 0xff), a: 255)
+    }
+
+    /// A color of the style, as the core has it.
+    private static func color(_ color: mdcore_color) -> NSColor {
+        NSColor(srgbRed: CGFloat(color.r) / 255, green: CGFloat(color.g) / 255, blue: CGFloat(color.b) / 255,
+                alpha: CGFloat(color.a) / 255)
+    }
+
+    /// The colors of the text of the page, for a view of the host that
+    /// stands in the place of text of the page.
+    var textColor: NSColor { Self.color(style.text) }
+    var secondaryColor: NSColor { Self.color(style.secondary) }
+    /// The token of an item of front matter, and of the item below the
+    /// pointer.
+    var tokenColor: NSColor { Self.color(style.token) }
+    var tokenHoverColor: NSColor { Self.color(style.token_hover) }
+
+    /// Gives the style to a renderer of the core.
+    func apply(to renderer: UnsafeMutableRawPointer?) {
+        var style = style
+        style.body_font = UnsafeRawPointer(Unmanaged.passUnretained(body).toOpaque())
+        style.bold_font = UnsafeRawPointer(Unmanaged.passUnretained(bold).toOpaque())
+        style.heading_font = UnsafeRawPointer(Unmanaged.passUnretained(heading).toOpaque())
+        style.code_font = UnsafeRawPointer(Unmanaged.passUnretained(code).toOpaque())
+        mdcore_set_style(renderer, &style)
+    }
+}

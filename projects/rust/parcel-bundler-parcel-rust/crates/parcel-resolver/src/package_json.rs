@@ -1,0 +1,1864 @@
+use std::{
+  borrow::Cow,
+  cmp::Ordering,
+  ops::Range,
+  path::{Component, Path, PathBuf},
+};
+
+use bitflags::bitflags;
+use glob_match::{glob_match, glob_match_with_captures};
+use indexmap::IndexMap;
+use parcel_core::{ExportsCondition, FileSystem, PathId};
+use serde::Deserialize;
+
+use crate::{
+  ResolverError,
+  error::JsonError,
+  specifier::{Specifier, SpecifierType, decode_path},
+};
+
+bitflags! {
+  /// A package.json top-level entry field.
+  #[derive(Clone, Copy)]
+  pub struct Fields: u8 {
+    /// The "main" field.
+    const MAIN = 1 << 0;
+    /// The "module" field.
+    const MODULE = 1 << 1;
+    /// The "source" field.
+    const SOURCE = 1 << 2;
+    /// The "browser" field.
+    const BROWSER = 1 << 3;
+    /// The "alias" field.
+    const ALIAS = 1 << 4;
+    /// The "tsconfig" field.
+    const TSCONFIG = 1 << 5;
+    /// The "types" field.
+    const TYPES = 1 << 6;
+  }
+}
+
+impl serde::Serialize for Fields {
+  fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+  where
+    S: serde::Serializer,
+  {
+    self.bits().serialize(serializer)
+  }
+}
+
+#[derive(serde::Deserialize, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+struct SerializedPackageJson {
+  #[serde(default, deserialize_with = "ok_or_default")]
+  pub name: String,
+  #[serde(rename = "type", default, deserialize_with = "ok_or_default")]
+  pub module_type: ModuleType,
+  #[serde(default, deserialize_with = "ok_or_default")]
+  main: Option<PathBuf>,
+  #[serde(default, deserialize_with = "ok_or_default")]
+  module: Option<PathBuf>,
+  #[serde(default, deserialize_with = "ok_or_default")]
+  tsconfig: Option<PathBuf>,
+  #[serde(default, deserialize_with = "ok_or_default")]
+  types: Option<PathBuf>,
+  #[serde(default, deserialize_with = "ok_or_default")]
+  pub source: SourceField,
+  #[serde(default, deserialize_with = "ok_or_default")]
+  browser: BrowserField,
+  #[serde(default, deserialize_with = "ok_or_default")]
+  alias: IndexMap<Specifier<'static>, AliasValue<'static>>,
+  #[serde(default, deserialize_with = "ok_or_default")]
+  exports: ExportsField,
+  #[serde(default, deserialize_with = "ok_or_default")]
+  imports: IndexMap<ExportsKey<'static>, ExportsField>,
+  #[serde(default, deserialize_with = "ok_or_default")]
+  side_effects: SideEffects,
+  #[serde(default)]
+  pub dependencies: IndexMap<String, String>,
+  #[serde(default)]
+  pub dev_dependencies: IndexMap<String, String>,
+  #[serde(default)]
+  pub peer_dependencies: IndexMap<String, String>,
+}
+
+fn ok_or_default<'de, T, D>(deserializer: D) -> Result<T, D::Error>
+where
+  T: serde::Deserialize<'de> + Default,
+  D: serde::Deserializer<'de>,
+{
+  Ok(T::deserialize(deserializer).unwrap_or_default())
+}
+
+#[derive(Debug)]
+pub struct PackageJson {
+  pub path: PathId,
+  pub name: String,
+  pub module_type: ModuleType,
+  pub main: Option<PathId>,
+  pub module: Option<PathId>,
+  pub tsconfig: Option<PathId>,
+  pub types: Option<PathId>,
+  pub source: SourceField,
+  pub browser: BrowserField,
+  pub alias: IndexMap<Specifier<'static>, AliasValue<'static>>,
+  pub exports: ExportsField,
+  /// Whether `exports` is an object with both keys starting with "." and keys that don't, which
+  /// is invalid. Checked once when the package is read: packages can have tens of thousands of
+  /// exports, and they're resolved many times.
+  has_invalid_exports: bool,
+  pub imports: IndexMap<ExportsKey<'static>, ExportsField>,
+  pub side_effects: SideEffects,
+  pub dependencies: IndexMap<String, String>,
+  pub dev_dependencies: IndexMap<String, String>,
+  pub peer_dependencies: IndexMap<String, String>,
+}
+
+/// Whether the module is ESM, CommonJS, or JSON according to its extension or the package.json "type" field.
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, Default, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum ModuleType {
+  Module,
+  Json,
+  #[default]
+  #[serde(other)]
+  CommonJs,
+}
+
+#[derive(serde::Deserialize, Debug, Default)]
+#[serde(untagged)]
+pub enum BrowserField {
+  #[default]
+  None,
+  String(String),
+  Map(IndexMap<Specifier<'static>, AliasValue<'static>>),
+}
+
+#[derive(serde::Deserialize, Debug, Default)]
+#[serde(untagged)]
+pub enum SourceField {
+  #[default]
+  None,
+  String(String),
+  Map(IndexMap<Specifier<'static>, AliasValue<'static>>),
+  Array(Vec<String>),
+  Bool(bool),
+}
+
+#[derive(serde::Deserialize, Debug, Default)]
+#[serde(untagged)]
+pub enum ExportsField {
+  #[default]
+  None,
+  String(String),
+  #[serde(skip)]
+  Path(PathId),
+  Array(Vec<ExportsField>),
+  Map(IndexMap<ExportsKey<'static>, ExportsField>),
+}
+
+impl ExportsField {
+  fn convert_paths<F: FnMut() -> bool>(&mut self, base: &PathId, is_source: &mut F) {
+    match self {
+      ExportsField::String(target) => {
+        if target.starts_with("./") && !target.contains('*') {
+          // If target split on "/" or "\" contains any "", ".", "..", or "node_modules" segments after
+          // the first "." segment, case insensitive and including percent encoded variants,
+          // throw an Invalid Package Target error.
+          let target_path = decode_path(target.as_ref(), SpecifierType::Esm).0;
+          if target_path
+            .components()
+            .enumerate()
+            .any(|(index, c)| match c {
+              Component::ParentDir => true,
+              Component::CurDir => index > 0,
+              Component::Normal(c) => c.eq_ignore_ascii_case("node_modules"),
+              _ => false,
+            })
+          {
+            return;
+          }
+
+          *self = ExportsField::Path(base.resolve(&target_path));
+        }
+      }
+      ExportsField::Array(arr) => {
+        for item in arr {
+          item.convert_paths(base, is_source);
+        }
+      }
+      ExportsField::Map(map) => {
+        for (key, val) in map.iter_mut() {
+          if matches!(key, ExportsKey::Condition(ExportsCondition::SOURCE)) && !is_source() {
+            *val = ExportsField::None;
+          } else {
+            val.convert_paths(base, is_source);
+          }
+        }
+      }
+      _ => {}
+    }
+  }
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub enum ExportsKey<'a> {
+  Main,
+  Pattern(Cow<'a, str>),
+  Condition(ExportsCondition),
+  CustomCondition(String),
+}
+
+impl<'a> From<&str> for ExportsKey<'a> {
+  fn from(key: &str) -> Self {
+    if key == "." {
+      ExportsKey::Main
+    } else if let Some(key) = key.strip_prefix("./") {
+      ExportsKey::Pattern(Cow::Owned(key.to_owned()))
+    } else if let Some(key) = key.strip_prefix('#') {
+      ExportsKey::Pattern(Cow::Owned(key.to_owned()))
+    } else if let Ok(c) = ExportsCondition::try_from(key) {
+      ExportsKey::Condition(c)
+    } else {
+      ExportsKey::CustomCondition(key.to_owned())
+    }
+  }
+}
+
+impl<'de> Deserialize<'de> for ExportsKey<'static> {
+  fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+  where
+    D: serde::Deserializer<'de>,
+  {
+    let s: &'de str = Deserialize::deserialize(deserializer)?;
+    Ok(ExportsKey::from(s))
+  }
+}
+
+#[derive(serde::Deserialize, Clone, PartialEq, Debug)]
+#[serde(untagged)]
+pub enum AliasValue<'a> {
+  #[serde(bound(deserialize = "'a: 'static"))]
+  Specifier(Specifier<'a>),
+  Bool(bool),
+  Global {
+    global: String,
+  },
+}
+
+#[derive(serde::Deserialize, Clone, Default, PartialEq, Debug)]
+#[serde(untagged)]
+pub enum SideEffects {
+  #[default]
+  None,
+  Boolean(bool),
+  String(String),
+  Array(Vec<String>),
+}
+
+/// An error that occurred in a package.json.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub enum PackageJsonError {
+  /// An invalid package.json "exports" or "imports" target.
+  InvalidPackageTarget,
+  /// The requested subpath of a package.json was not exported.
+  PackagePathNotExported,
+  /// An invalid specifier was requested.
+  InvalidSpecifier,
+  /// A package import was not defined.
+  ImportNotDefined,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum ExportsResolution<'a> {
+  None,
+  Path(PathId),
+  Package(Cow<'a, str>),
+}
+
+impl PackageJson {
+  pub fn read(path: &PathId, fs: &dyn FileSystem) -> Result<PackageJson, ResolverError> {
+    let contents = fs.read_to_string(*path)?;
+    let pkg = PackageJson::parse(path.clone(), contents, fs)
+      .map_err(|e| JsonError::new(path.to_path_buf().into(), e))?;
+    Ok(pkg)
+  }
+
+  pub fn parse(path: PathId, data: String, fs: &dyn FileSystem) -> serde_json::Result<PackageJson> {
+    let parsed: SerializedPackageJson = serde_json::from_str(&data)?;
+    Ok(PackageJson::from_serialized(path, parsed, fs))
+  }
+
+  fn from_serialized(
+    path: PathId,
+    mut parsed: SerializedPackageJson,
+    fs: &dyn FileSystem,
+  ) -> PackageJson {
+    // If the package has a `source` field, make sure
+    // - the package is behind symlinks
+    // - and the realpath to the packages does not includes `node_modules`.
+    // Since such package is likely a pre-compiled module
+    // installed with package managers, rather than including a source code.
+    let mut is_source = None;
+
+    let mut check_in_source = || {
+      if let Some(is_source) = is_source {
+        return is_source;
+      }
+
+      if let Ok(realpath) = fs.canonicalize(path) {
+        let is_src = !realpath.in_node_modules();
+        is_source = Some(is_src);
+        is_src
+      } else {
+        is_source = Some(false);
+        false
+      }
+    };
+
+    if !matches!(parsed.source, SourceField::None) {
+      if !check_in_source() {
+        parsed.source = SourceField::None;
+      }
+    }
+
+    parsed.exports.convert_paths(&path, &mut check_in_source);
+
+    let has_invalid_exports = match &parsed.exports {
+      ExportsField::Map(map) => {
+        let has_conditions = map.keys().any(|key| {
+          matches!(
+            key,
+            ExportsKey::Condition(..) | ExportsKey::CustomCondition(..)
+          )
+        });
+        let has_patterns = map
+          .keys()
+          .any(|key| matches!(key, ExportsKey::Pattern(..) | ExportsKey::Main));
+        has_conditions && has_patterns
+      }
+      _ => false,
+    };
+
+    PackageJson {
+      has_invalid_exports,
+      name: parsed.name,
+      module_type: parsed.module_type,
+      main: parsed.main.map(|main| path.resolve(&main)),
+      module: parsed.module.map(|module| path.resolve(&module)),
+      tsconfig: parsed.tsconfig.map(|tsconfig| path.resolve(&tsconfig)),
+      types: parsed.types.map(|types| path.resolve(&types)),
+      source: parsed.source,
+      browser: parsed.browser,
+      alias: parsed.alias,
+      exports: parsed.exports,
+      imports: parsed.imports,
+      side_effects: parsed.side_effects,
+      path: path,
+      dependencies: parsed.dependencies,
+      dev_dependencies: parsed.dev_dependencies,
+      peer_dependencies: parsed.peer_dependencies,
+    }
+  }
+
+  pub fn entries<'a>(&'a self, fields: Fields) -> EntryIter<'a> {
+    EntryIter {
+      package: self,
+      fields,
+    }
+  }
+
+  pub fn source(&self) -> Option<PathId> {
+    match &self.source {
+      SourceField::None | SourceField::Array(_) | SourceField::Bool(_) => None,
+      SourceField::String(source) => Some(self.path.resolve(Path::new(source))),
+      SourceField::Map(map) => match map.get(&Specifier::Package(
+        Cow::Borrowed(self.name.as_str()),
+        Cow::Borrowed(""),
+      )) {
+        Some(AliasValue::Specifier(Specifier::Relative(s))) => Some(self.path.resolve(s)),
+        _ => None,
+      },
+    }
+  }
+
+  pub fn has_exports(&self) -> bool {
+    !matches!(self.exports, ExportsField::None)
+  }
+
+  pub fn resolve_package_exports(
+    &self,
+    subpath: &str,
+    conditions: ExportsCondition,
+    custom_conditions: &[String],
+  ) -> Result<PathId, PackageJsonError> {
+    // If exports is an Object with both a key starting with "." and a key not starting with ".", throw an Invalid Package Configuration error.
+    if self.has_invalid_exports {
+      return Err(PackageJsonError::InvalidPackageTarget);
+    }
+
+    if subpath.is_empty() {
+      let mut main_export = &ExportsField::None;
+      match &self.exports {
+        ExportsField::None
+        | ExportsField::String(_)
+        | ExportsField::Path(_)
+        | ExportsField::Array(_) => {
+          main_export = &self.exports;
+        }
+        ExportsField::Map(map) => {
+          if let Some(v) = map.get(&ExportsKey::Main) {
+            main_export = v;
+          } else if !map.keys().any(|k| matches!(k, ExportsKey::Pattern(_))) {
+            main_export = &self.exports;
+          }
+        }
+      }
+
+      if !matches!(main_export, ExportsField::None) {
+        match self.resolve_package_target(main_export, "", false, conditions, custom_conditions)? {
+          ExportsResolution::Path(path) => return Ok(path),
+          ExportsResolution::None | ExportsResolution::Package(..) => {}
+        }
+      }
+    } else if let ExportsField::Map(exports) = &self.exports {
+      // All exports must start with "." at this point.
+      match self.resolve_package_imports_exports(
+        subpath,
+        exports,
+        false,
+        conditions,
+        custom_conditions,
+      )? {
+        ExportsResolution::Path(path) => return Ok(path),
+        ExportsResolution::None | ExportsResolution::Package(..) => {}
+      }
+    }
+
+    Err(PackageJsonError::PackagePathNotExported)
+  }
+
+  pub fn resolve_package_imports<'a>(
+    &'a self,
+    specifier: &'a str,
+    conditions: ExportsCondition,
+    custom_conditions: &[String],
+  ) -> Result<ExportsResolution<'a>, PackageJsonError> {
+    if specifier == "#" || specifier.starts_with("#/") {
+      return Err(PackageJsonError::InvalidSpecifier);
+    }
+
+    match self.resolve_package_imports_exports(
+      specifier,
+      &self.imports,
+      true,
+      conditions,
+      custom_conditions,
+    )? {
+      ExportsResolution::None => {}
+      res => return Ok(res),
+    }
+
+    Err(PackageJsonError::ImportNotDefined)
+  }
+
+  fn resolve_package_target<'a>(
+    &'a self,
+    target: &'a ExportsField,
+    pattern_match: &str,
+    is_imports: bool,
+    conditions: ExportsCondition,
+    custom_conditions: &[String],
+  ) -> Result<ExportsResolution<'a>, PackageJsonError> {
+    match target {
+      ExportsField::String(target) => {
+        if !target.starts_with("./") {
+          if !is_imports || target.starts_with("../") || target.starts_with('/') {
+            return Err(PackageJsonError::InvalidPackageTarget);
+          }
+
+          if !pattern_match.is_empty() {
+            let target = target.replace('*', pattern_match);
+            return Ok(ExportsResolution::Package(Cow::Owned(target)));
+          }
+
+          return Ok(ExportsResolution::Package(Cow::Borrowed(target)));
+        }
+
+        let target = if pattern_match.is_empty() {
+          Cow::Borrowed(target.as_str())
+        } else {
+          Cow::Owned(target.replace('*', pattern_match))
+        };
+
+        // If target split on "/" or "\" contains any "", ".", "..", or "node_modules" segments after
+        // the first "." segment, case insensitive and including percent encoded variants,
+        // throw an Invalid Package Target error.
+        let target_path = decode_path(target.as_ref(), SpecifierType::Esm).0;
+        if target_path
+          .components()
+          .enumerate()
+          .any(|(index, c)| match c {
+            Component::ParentDir => true,
+            Component::CurDir => index > 0,
+            Component::Normal(c) => c.eq_ignore_ascii_case("node_modules"),
+            _ => false,
+          })
+        {
+          return Err(PackageJsonError::InvalidPackageTarget);
+        }
+
+        let resolved_target = self.path.resolve(&target_path);
+        return Ok(ExportsResolution::Path(resolved_target));
+      }
+      ExportsField::Path(target) => return Ok(ExportsResolution::Path(*target)),
+      ExportsField::Map(target) => {
+        // We must iterate in object insertion order.
+        for (key, value) in target {
+          let matches = match key {
+            ExportsKey::Condition(key) => {
+              *key == ExportsCondition::DEFAULT || conditions.contains(*key)
+            }
+            ExportsKey::CustomCondition(key) => custom_conditions.iter().any(|k| k == key),
+            _ => false,
+          };
+          if matches {
+            match self.resolve_package_target(
+              value,
+              pattern_match,
+              is_imports,
+              conditions,
+              custom_conditions,
+            )? {
+              ExportsResolution::None => continue,
+              res => return Ok(res),
+            }
+          }
+        }
+      }
+      ExportsField::Array(target) => {
+        if target.is_empty() {
+          return Err(PackageJsonError::PackagePathNotExported);
+        }
+
+        for item in target {
+          match self.resolve_package_target(
+            item,
+            pattern_match,
+            is_imports,
+            conditions,
+            custom_conditions,
+          ) {
+            Err(_) | Ok(ExportsResolution::None) => continue,
+            Ok(res) => return Ok(res),
+          }
+        }
+      }
+      ExportsField::None => return Ok(ExportsResolution::None),
+    }
+
+    Ok(ExportsResolution::None)
+  }
+
+  fn resolve_package_imports_exports<'a>(
+    &'a self,
+    match_key: &'a str,
+    match_obj: &'a IndexMap<ExportsKey, ExportsField>,
+    is_imports: bool,
+    conditions: ExportsCondition,
+    custom_conditions: &[String],
+  ) -> Result<ExportsResolution<'a>, PackageJsonError> {
+    let pattern = ExportsKey::Pattern(Cow::Borrowed(match_key));
+    if let Some(target) = match_obj.get(&pattern) {
+      if !match_key.contains('*') {
+        return self.resolve_package_target(target, "", is_imports, conditions, custom_conditions);
+      }
+    }
+
+    let mut best_key = "";
+    let mut best_match = "";
+    for key in match_obj.keys() {
+      if let ExportsKey::Pattern(key) = key {
+        if let Some((pattern_base, pattern_trailer)) = key.split_once('*') {
+          if match_key.starts_with(pattern_base)
+            && !pattern_trailer.contains('*')
+            && (pattern_trailer.is_empty()
+              || (match_key.len() >= key.len() && match_key.ends_with(pattern_trailer)))
+            && pattern_key_compare(best_key, key) == Ordering::Greater
+          {
+            best_key = key;
+            best_match = &match_key[pattern_base.len()..match_key.len() - pattern_trailer.len()];
+          }
+        }
+      }
+    }
+
+    if !best_key.is_empty() {
+      return self.resolve_package_target(
+        &match_obj[&ExportsKey::Pattern(Cow::Borrowed(best_key))],
+        best_match,
+        is_imports,
+        conditions,
+        custom_conditions,
+      );
+    }
+
+    Ok(ExportsResolution::None)
+  }
+
+  pub fn resolve_aliases<'a>(
+    &'a self,
+    specifier: &Specifier<'a>,
+    fields: Fields,
+  ) -> Option<Cow<'a, AliasValue<'a>>> {
+    if fields.contains(Fields::SOURCE) {
+      if let SourceField::Map(source) = &self.source {
+        match self.resolve_alias(source, specifier) {
+          None => {}
+          res => return res,
+        }
+      }
+    }
+
+    if fields.contains(Fields::ALIAS) {
+      match self.resolve_alias(&self.alias, specifier) {
+        None => {}
+        res => return res,
+      }
+    }
+
+    if fields.contains(Fields::BROWSER) {
+      if let BrowserField::Map(browser) = &self.browser {
+        match self.resolve_alias(browser, specifier) {
+          None => {}
+          res => return res,
+        }
+      }
+    }
+
+    None
+  }
+
+  fn resolve_alias<'a>(
+    &'a self,
+    map: &'a IndexMap<Specifier<'a>, AliasValue<'a>>,
+    specifier: &Specifier<'a>,
+  ) -> Option<Cow<'a, AliasValue<'a>>> {
+    if let Some(alias) = self.lookup_alias(map, specifier) {
+      return Some(alias);
+    }
+
+    if let Specifier::Package(package, subpath) = specifier {
+      if let Some(alias) =
+        self.lookup_alias(map, &Specifier::Package(package.clone(), Cow::Borrowed("")))
+      {
+        match alias.as_ref() {
+          AliasValue::Specifier(base) => {
+            // Join the subpath back onto the resolved alias.
+            match base {
+              Specifier::Package(base_pkg, base_subpath) => {
+                let subpath = if !base_subpath.is_empty() && !subpath.is_empty() {
+                  let mut full_subpath =
+                    String::with_capacity(base_subpath.len() + subpath.len() + 1);
+                  full_subpath.push_str(base_subpath);
+                  full_subpath.push('/');
+                  full_subpath.push_str(subpath);
+                  Cow::Owned(full_subpath)
+                } else if !subpath.is_empty() {
+                  subpath.clone()
+                } else {
+                  return Some(alias);
+                };
+                return Some(Cow::Owned(AliasValue::Specifier(Specifier::Package(
+                  base_pkg.clone(),
+                  subpath,
+                ))));
+              }
+              Specifier::Relative(path) => {
+                if subpath.is_empty() {
+                  return Some(alias);
+                } else {
+                  return Some(Cow::Owned(AliasValue::Specifier(Specifier::Relative(
+                    Cow::Owned(path.join(subpath.as_ref())),
+                  ))));
+                }
+              }
+              Specifier::Absolute(path) => {
+                if subpath.is_empty() {
+                  return Some(alias);
+                } else {
+                  return Some(Cow::Owned(AliasValue::Specifier(Specifier::Absolute(
+                    Cow::Owned(path.join(subpath.as_ref())),
+                  ))));
+                }
+              }
+              Specifier::Tilde(path) => {
+                if subpath.is_empty() {
+                  return Some(alias);
+                } else {
+                  return Some(Cow::Owned(AliasValue::Specifier(Specifier::Tilde(
+                    Cow::Owned(path.join(subpath.as_ref())),
+                  ))));
+                }
+              }
+              _ => return Some(alias),
+            }
+          }
+          _ => return Some(alias),
+        };
+      }
+    }
+
+    None
+  }
+
+  fn lookup_alias<'a>(
+    &'a self,
+    map: &'a IndexMap<Specifier<'a>, AliasValue<'a>>,
+    specifier: &Specifier<'a>,
+  ) -> Option<Cow<'a, AliasValue<'a>>> {
+    if let Some(value) = map.get(specifier) {
+      return Some(Cow::Borrowed(value));
+    }
+
+    // Match glob aliases.
+    for (key, value) in map {
+      let (glob, path) = match (key, specifier) {
+        (Specifier::Relative(glob), Specifier::Relative(path))
+        | (Specifier::Absolute(glob), Specifier::Absolute(path))
+        | (Specifier::Tilde(glob), Specifier::Tilde(path)) => (
+          glob.as_os_str().to_string_lossy(),
+          path.as_os_str().to_string_lossy(),
+        ),
+        (Specifier::Package(module_a, glob), Specifier::Package(module_b, path))
+          if module_a == module_b =>
+        {
+          (Cow::Borrowed(glob.as_ref()), Cow::Borrowed(path.as_ref()))
+        }
+        (pkg_a @ Specifier::Package(..), pkg_b @ Specifier::Package(..)) => {
+          // Glob could be in the package name, e.g. "@internal/*"
+          (pkg_a.to_string(), pkg_b.to_string())
+        }
+        _ => continue,
+      };
+
+      if let Some(captures) = glob_match_with_captures(&glob, &path) {
+        let res = match value {
+          AliasValue::Specifier(specifier) => AliasValue::Specifier(match specifier {
+            Specifier::Relative(r) => {
+              Specifier::Relative(replace_path_captures(r, &path, &captures)?)
+            }
+            Specifier::Absolute(r) => {
+              Specifier::Absolute(replace_path_captures(r, &path, &captures)?)
+            }
+            Specifier::Tilde(r) => Specifier::Tilde(replace_path_captures(r, &path, &captures)?),
+            Specifier::Package(module, subpath) => {
+              Specifier::Package(module.clone(), replace_captures(subpath, &path, &captures))
+            }
+            _ => return Some(Cow::Borrowed(value)),
+          }),
+          _ => return Some(Cow::Borrowed(value)),
+        };
+
+        return Some(Cow::Owned(res));
+      }
+    }
+
+    None
+  }
+
+  pub fn has_side_effects(&self, path: PathId) -> bool {
+    path.with_path(|path| {
+      let path = path
+        .strip_prefix(self.path.parent().unwrap().to_path_buf())
+        .ok()
+        .and_then(|path| path.as_os_str().to_str());
+
+      let path = match path {
+        Some(p) => p,
+        None => return true,
+      };
+
+      fn side_effects_glob_matches(glob: &str, path: &str) -> bool {
+        // Trim leading "./"
+        let glob = glob.strip_prefix("./").unwrap_or(glob);
+
+        // If the glob does not contain any '/' characters, prefix with "**/" to match webpack.
+        let glob = if !glob.contains('/') {
+          Cow::Owned(format!("**/{}", glob))
+        } else {
+          Cow::Borrowed(glob)
+        };
+
+        glob_match(glob.as_ref(), path)
+      }
+
+      match &self.side_effects {
+        SideEffects::None => true,
+        SideEffects::Boolean(b) => *b,
+        SideEffects::String(glob) => side_effects_glob_matches(glob, path),
+        SideEffects::Array(globs) => globs
+          .iter()
+          .any(|glob| side_effects_glob_matches(glob, path)),
+      }
+    })
+  }
+
+  pub fn has_dependency(&self, dep: &str) -> bool {
+    self.dependencies.contains_key(dep)
+      || self.dev_dependencies.contains_key(dep)
+      || self.peer_dependencies.contains_key(dep)
+  }
+
+  pub fn get_dependency_version(&self, dep: &str) -> Option<&str> {
+    self
+      .dependencies
+      .get(dep)
+      .or_else(|| self.dev_dependencies.get(dep))
+      .or_else(|| self.peer_dependencies.get(dep))
+      .map(|s| s.as_str())
+  }
+}
+
+fn replace_path_captures<'a>(
+  s: &'a Path,
+  path: &str,
+  captures: &Vec<Range<usize>>,
+) -> Option<Cow<'a, Path>> {
+  Some(
+    match replace_captures(s.as_os_str().to_str()?, path, captures) {
+      Cow::Borrowed(b) => Cow::Borrowed(Path::new(b)),
+      Cow::Owned(b) => Cow::Owned(PathBuf::from(b)),
+    },
+  )
+}
+
+/// Inserts captures matched in a glob against `path` using a pattern string.
+/// Replacements are inserted using JS-like $N syntax, e.g. $1 for the first capture.
+pub fn replace_captures<'a>(
+  s: &'a str,
+  path: &str,
+  captures: &Vec<Range<usize>>,
+) -> Cow<'a, str> {
+  let mut res = Cow::Borrowed(s);
+  let bytes = s.as_bytes();
+  for (idx, _) in s.match_indices('$').rev() {
+    let mut end = idx;
+    while end + 1 < bytes.len() && bytes[end + 1].is_ascii_digit() {
+      end += 1;
+    }
+
+    if end != idx {
+      if let Ok(capture_index) = s[idx + 1..end + 1].parse::<usize>() {
+        if capture_index > 0 && capture_index - 1 < captures.len() {
+          res
+            .to_mut()
+            .replace_range(idx..end + 1, &path[captures[capture_index - 1].clone()]);
+        }
+      }
+    }
+  }
+
+  res
+}
+
+fn pattern_key_compare(a: &str, b: &str) -> Ordering {
+  let a_pos = a.chars().position(|c| c == '*');
+  let b_pos = b.chars().position(|c| c == '*');
+  let base_length_a = a_pos.map_or(a.len(), |p| p + 1);
+  let base_length_b = b_pos.map_or(b.len(), |p| p + 1);
+  let cmp = base_length_b.cmp(&base_length_a);
+  if cmp != Ordering::Equal {
+    return cmp;
+  }
+
+  if a_pos.is_none() {
+    return Ordering::Greater;
+  }
+
+  if b_pos.is_none() {
+    return Ordering::Less;
+  }
+
+  b.len().cmp(&a.len())
+}
+
+pub struct EntryIter<'a> {
+  package: &'a PackageJson,
+  fields: Fields,
+}
+
+impl<'a> Iterator for EntryIter<'a> {
+  type Item = (PathId, &'static str);
+
+  fn next(&mut self) -> Option<Self::Item> {
+    if self.fields.contains(Fields::SOURCE) {
+      self.fields.remove(Fields::SOURCE);
+      if let Some(source) = self.package.source() {
+        return Some((source, "source"));
+      }
+    }
+
+    if self.fields.contains(Fields::TYPES) {
+      self.fields.remove(Fields::TYPES);
+      if let Some(types) = &self.package.types {
+        return Some((*types, "types"));
+      }
+    }
+
+    if self.fields.contains(Fields::BROWSER) {
+      self.fields.remove(Fields::BROWSER);
+      match &self.package.browser {
+        BrowserField::None => {}
+        BrowserField::String(browser) => {
+          return Some((self.package.path.resolve(Path::new(browser)), "browser"));
+        }
+        BrowserField::Map(map) => {
+          if let Some(AliasValue::Specifier(Specifier::Relative(s))) = map.get(&Specifier::Package(
+            Cow::Borrowed(&self.package.name),
+            Cow::Borrowed(""),
+          )) {
+            return Some((self.package.path.resolve(s), "browser"));
+          }
+        }
+      }
+    }
+
+    if self.fields.contains(Fields::MODULE) {
+      self.fields.remove(Fields::MODULE);
+      if let Some(module) = &self.package.module {
+        return Some((*module, "module"));
+      }
+    }
+
+    if self.fields.contains(Fields::MAIN) {
+      self.fields.remove(Fields::MAIN);
+      if let Some(main) = &self.package.main {
+        return Some((*main, "main"));
+      }
+    }
+
+    if self.fields.contains(Fields::TSCONFIG) {
+      self.fields.remove(Fields::TSCONFIG);
+      if let Some(tsconfig) = &self.package.tsconfig {
+        return Some((*tsconfig, "tsconfig"));
+      }
+    }
+
+    None
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use indexmap::indexmap;
+
+  fn make_pkg(path: PathId, serialized: SerializedPackageJson) -> PackageJson {
+    PackageJson::from_serialized(path, serialized, &crate::OsFileSystem::default())
+  }
+
+  fn get_normalized<P: AsRef<Path>>(path: P) -> PathId {
+    PathId::new(path.as_ref())
+  }
+
+  // Based on https://github.com/lukeed/resolve.exports/blob/master/test/resolve.js,
+  // https://github.com/privatenumber/resolve-pkg-maps/tree/develop/tests, and
+  // https://github.com/webpack/enhanced-resolve/blob/main/test/exportsField.js
+
+  #[test]
+  fn exports_string() {
+    let pkg = make_pkg(
+      get_normalized("/foo/package.json"),
+      SerializedPackageJson {
+        name: "foobar".into(),
+        exports: ExportsField::String("./exports.js".into()),
+        ..Default::default()
+      },
+    );
+
+    assert_eq!(
+      pkg
+        .resolve_package_exports("", ExportsCondition::empty(), &[])
+        .unwrap(),
+      get_normalized("/foo/exports.js")
+    );
+    // assert_eq!(pkg.resolve_package_exports("./exports.js", &[]).unwrap(), get_normalized("/foo/exports.js"));
+    // assert_eq!(pkg.resolve_package_exports("foobar", &[]).unwrap(), get_normalized("/foo/exports.js"));
+  }
+
+  #[test]
+  fn exports_dot() {
+    let pkg = make_pkg(
+      get_normalized("/foo/package.json"),
+      SerializedPackageJson {
+        name: "foobar".into(),
+        exports: ExportsField::Map(indexmap! {
+          ".".into() => ExportsField::String("./exports.js".into())
+        }),
+        ..Default::default()
+      },
+    );
+
+    assert_eq!(
+      pkg
+        .resolve_package_exports("", ExportsCondition::empty(), &[])
+        .unwrap(),
+      get_normalized("/foo/exports.js")
+    );
+    assert!(matches!(
+      pkg.resolve_package_exports(".", ExportsCondition::empty(), &[]),
+      Err(PackageJsonError::PackagePathNotExported)
+    ));
+    // assert_eq!(pkg.resolve_package_exports("foobar", &[]).unwrap(), get_normalized("/foo/exports.js"));
+  }
+
+  #[test]
+  fn exports_dot_conditions() {
+    let pkg = make_pkg(
+      get_normalized("/foo/package.json"),
+      SerializedPackageJson {
+        name: "foobar".into(),
+        exports: ExportsField::Map(indexmap! {
+          ".".into() => ExportsField::Map(indexmap! {
+            "import".into() => ExportsField::String("./import.js".into()),
+            "require".into() => ExportsField::String("./require.js".into())
+          })
+        }),
+        ..Default::default()
+      },
+    );
+
+    assert_eq!(
+      pkg
+        .resolve_package_exports(
+          "",
+          ExportsCondition::IMPORT | ExportsCondition::REQUIRE,
+          &[]
+        )
+        .unwrap(),
+      get_normalized("/foo/import.js")
+    );
+    assert_eq!(
+      pkg
+        .resolve_package_exports("", ExportsCondition::REQUIRE, &[])
+        .unwrap(),
+      get_normalized("/foo/require.js")
+    );
+    assert!(matches!(
+      pkg.resolve_package_exports("", ExportsCondition::empty(), &[]),
+      Err(PackageJsonError::PackagePathNotExported)
+    ));
+    assert!(matches!(
+      pkg.resolve_package_exports("", ExportsCondition::NODE, &[]),
+      Err(PackageJsonError::PackagePathNotExported)
+    ));
+  }
+
+  #[test]
+  fn exports_map_string() {
+    let pkg = make_pkg(
+      get_normalized("/foo/package.json"),
+      SerializedPackageJson {
+        name: "foobar".into(),
+        exports: ExportsField::Map(indexmap! {
+          "./foo".into() => ExportsField::String("./exports.js".into()),
+          "./.invisible".into() => ExportsField::String("./.invisible.js".into()),
+          "./".into() => ExportsField::String("./".into()),
+          "./*".into() => ExportsField::String("./*.js".into())
+        }),
+        ..Default::default()
+      },
+    );
+
+    assert_eq!(
+      pkg
+        .resolve_package_exports("foo", ExportsCondition::empty(), &[])
+        .unwrap(),
+      get_normalized("/foo/exports.js")
+    );
+    assert_eq!(
+      pkg
+        .resolve_package_exports(".invisible", ExportsCondition::empty(), &[])
+        .unwrap(),
+      get_normalized("/foo/.invisible.js")
+    );
+    assert_eq!(
+      pkg
+        .resolve_package_exports("file", ExportsCondition::empty(), &[])
+        .unwrap(),
+      get_normalized("/foo/file.js")
+    );
+  }
+
+  #[test]
+  fn exports_map_conditions() {
+    let pkg = make_pkg(
+      get_normalized("/foo/package.json"),
+      SerializedPackageJson {
+        name: "foobar".into(),
+        exports: ExportsField::Map(indexmap! {
+          "./foo".into() => ExportsField::Map(indexmap! {
+            "import".into() => ExportsField::String("./import.js".into()),
+            "require".into() => ExportsField::String("./require.js".into())
+          })
+        }),
+        ..Default::default()
+      },
+    );
+
+    assert_eq!(
+      pkg
+        .resolve_package_exports(
+          "foo",
+          ExportsCondition::IMPORT | ExportsCondition::REQUIRE,
+          &[]
+        )
+        .unwrap(),
+      get_normalized("/foo/import.js")
+    );
+    assert_eq!(
+      pkg
+        .resolve_package_exports("foo", ExportsCondition::REQUIRE, &[])
+        .unwrap(),
+      get_normalized("/foo/require.js")
+    );
+    assert!(matches!(
+      pkg.resolve_package_exports("foo", ExportsCondition::empty(), &[]),
+      Err(PackageJsonError::PackagePathNotExported)
+    ));
+    assert!(matches!(
+      pkg.resolve_package_exports("foo", ExportsCondition::NODE, &[]),
+      Err(PackageJsonError::PackagePathNotExported)
+    ));
+  }
+
+  #[test]
+  fn nested_conditions() {
+    let pkg = make_pkg(
+      get_normalized("/foo/package.json"),
+      SerializedPackageJson {
+        name: "foobar".into(),
+        exports: ExportsField::Map(indexmap! {
+          "node".into() => ExportsField::Map(indexmap! {
+            "import".into() => ExportsField::String("./import.js".into()),
+            "require".into() => ExportsField::String("./require.js".into())
+          }),
+          "default".into() => ExportsField::String("./default.js".into())
+        }),
+        ..Default::default()
+      },
+    );
+
+    assert_eq!(
+      pkg
+        .resolve_package_exports("", ExportsCondition::NODE | ExportsCondition::IMPORT, &[])
+        .unwrap(),
+      get_normalized("/foo/import.js")
+    );
+    assert_eq!(
+      pkg
+        .resolve_package_exports("", ExportsCondition::NODE | ExportsCondition::REQUIRE, &[])
+        .unwrap(),
+      get_normalized("/foo/require.js")
+    );
+    assert_eq!(
+      pkg
+        .resolve_package_exports("", ExportsCondition::IMPORT, &[])
+        .unwrap(),
+      get_normalized("/foo/default.js")
+    );
+    assert_eq!(
+      pkg
+        .resolve_package_exports("", ExportsCondition::empty(), &[])
+        .unwrap(),
+      get_normalized("/foo/default.js")
+    );
+    assert_eq!(
+      pkg
+        .resolve_package_exports("", ExportsCondition::NODE, &[])
+        .unwrap(),
+      get_normalized("/foo/default.js")
+    );
+  }
+
+  #[test]
+  fn custom_conditions() {
+    let pkg = make_pkg(
+      get_normalized("/foo/package.json"),
+      SerializedPackageJson {
+        name: "foobar".into(),
+        exports: ExportsField::Map(indexmap! {
+          "custom".into() => ExportsField::String("./custom.js".into()),
+          "default".into() => ExportsField::String("./default.js".into())
+        }),
+        ..Default::default()
+      },
+    );
+    assert_eq!(
+      pkg
+        .resolve_package_exports("", ExportsCondition::NODE, &["custom".into()])
+        .unwrap(),
+      get_normalized("/foo/custom.js")
+    );
+    assert_eq!(
+      pkg
+        .resolve_package_exports("", ExportsCondition::NODE, &[])
+        .unwrap(),
+      get_normalized("/foo/default.js")
+    );
+  }
+
+  #[test]
+  fn subpath_nested_conditions() {
+    let pkg = make_pkg(
+      get_normalized("/foo/package.json"),
+      SerializedPackageJson {
+        name: "foobar".into(),
+        exports: ExportsField::Map(indexmap! {
+          "./lite".into() => ExportsField::Map(indexmap! {
+            "node".into() => ExportsField::Map(indexmap! {
+              "import".into() => ExportsField::String("./node_import.js".into()),
+              "require".into() => ExportsField::String("./node_require.js".into())
+            }),
+            "browser".into() => ExportsField::Map(indexmap! {
+              "import".into() => ExportsField::String("./browser_import.js".into()),
+              "require".into() => ExportsField::String("./browser_require.js".into())
+            }),
+          })
+        }),
+        ..Default::default()
+      },
+    );
+
+    assert_eq!(
+      pkg
+        .resolve_package_exports(
+          "lite",
+          ExportsCondition::NODE | ExportsCondition::IMPORT,
+          &[]
+        )
+        .unwrap(),
+      get_normalized("/foo/node_import.js")
+    );
+    assert_eq!(
+      pkg
+        .resolve_package_exports(
+          "lite",
+          ExportsCondition::NODE | ExportsCondition::REQUIRE,
+          &[]
+        )
+        .unwrap(),
+      get_normalized("/foo/node_require.js")
+    );
+    assert_eq!(
+      pkg
+        .resolve_package_exports(
+          "lite",
+          ExportsCondition::BROWSER | ExportsCondition::IMPORT,
+          &[]
+        )
+        .unwrap(),
+      get_normalized("/foo/browser_import.js")
+    );
+    assert_eq!(
+      pkg
+        .resolve_package_exports(
+          "lite",
+          ExportsCondition::BROWSER | ExportsCondition::REQUIRE,
+          &[]
+        )
+        .unwrap(),
+      get_normalized("/foo/browser_require.js")
+    );
+    assert!(matches!(
+      pkg.resolve_package_exports("lite", ExportsCondition::empty(), &[]),
+      Err(PackageJsonError::PackagePathNotExported)
+    ));
+  }
+
+  #[test]
+  fn subpath_star() {
+    let pkg = make_pkg(
+      get_normalized("/foo/package.json"),
+      SerializedPackageJson {
+        name: "foobar".into(),
+        exports: ExportsField::Map(indexmap! {
+          "./*".into() => ExportsField::String("./cheese/*.mjs".into()),
+          "./pizza/*".into() => ExportsField::String("./pizza/*.mjs".into()),
+          "./burritos/*".into() => ExportsField::String("./burritos/*/*.mjs".into()),
+          "./literal".into() => ExportsField::String("./literal/*.js".into()),
+        }),
+        ..Default::default()
+      },
+    );
+
+    assert_eq!(
+      pkg
+        .resolve_package_exports("hello", ExportsCondition::empty(), &[])
+        .unwrap(),
+      get_normalized("/foo/cheese/hello.mjs")
+    );
+    assert_eq!(
+      pkg
+        .resolve_package_exports("hello/world", ExportsCondition::empty(), &[])
+        .unwrap(),
+      get_normalized("/foo/cheese/hello/world.mjs")
+    );
+    assert_eq!(
+      pkg
+        .resolve_package_exports("hello.js", ExportsCondition::empty(), &[])
+        .unwrap(),
+      get_normalized("/foo/cheese/hello.js.mjs")
+    );
+    assert_eq!(
+      pkg
+        .resolve_package_exports("pizza/test", ExportsCondition::empty(), &[])
+        .unwrap(),
+      get_normalized("/foo/pizza/test.mjs")
+    );
+    assert_eq!(
+      pkg
+        .resolve_package_exports("burritos/test", ExportsCondition::empty(), &[])
+        .unwrap(),
+      get_normalized("/foo/burritos/test/test.mjs")
+    );
+    assert_eq!(
+      pkg
+        .resolve_package_exports("literal", ExportsCondition::empty(), &[])
+        .unwrap(),
+      get_normalized("/foo/literal/*.js")
+    );
+
+    let pkg = make_pkg(
+      get_normalized("/foo/package.json"),
+      SerializedPackageJson {
+        name: "foobar".into(),
+        exports: ExportsField::Map(indexmap! {
+          "./*".into() => ExportsField::String("./*.js".into()),
+          "./*.js".into() => ExportsField::None,
+          "./internal/*".into() => ExportsField::None,
+        }),
+        ..Default::default()
+      },
+    );
+    assert_eq!(
+      pkg
+        .resolve_package_exports("file", ExportsCondition::empty(), &[])
+        .unwrap(),
+      get_normalized("/foo/file.js")
+    );
+    assert!(matches!(
+      pkg.resolve_package_exports("file.js", ExportsCondition::empty(), &[]),
+      Err(PackageJsonError::PackagePathNotExported)
+    ));
+    assert!(matches!(
+      pkg.resolve_package_exports("internal/file", ExportsCondition::empty(), &[]),
+      Err(PackageJsonError::PackagePathNotExported)
+    ));
+  }
+
+  #[test]
+  fn exports_null() {
+    let pkg = make_pkg(
+      get_normalized("/foo/package.json"),
+      SerializedPackageJson {
+        name: "foobar".into(),
+        exports: ExportsField::Map(indexmap! {
+          "./features/*.js".into() => ExportsField::String("./src/features/*.js".into()),
+          "./features/private-internal/*".into() => ExportsField::None,
+        }),
+        ..Default::default()
+      },
+    );
+
+    assert_eq!(
+      pkg
+        .resolve_package_exports("features/foo.js", ExportsCondition::empty(), &[])
+        .unwrap(),
+      get_normalized("/foo/src/features/foo.js")
+    );
+    assert_eq!(
+      pkg
+        .resolve_package_exports("features/foo/bar.js", ExportsCondition::empty(), &[])
+        .unwrap(),
+      get_normalized("/foo/src/features/foo/bar.js")
+    );
+    assert!(matches!(
+      pkg.resolve_package_exports(
+        "features/private-internal/foo.js",
+        ExportsCondition::empty(),
+        &[]
+      ),
+      Err(PackageJsonError::PackagePathNotExported)
+    ),);
+  }
+
+  #[test]
+  fn exports_array() {
+    let pkg = make_pkg(
+      get_normalized("/foo/package.json"),
+      SerializedPackageJson {
+        name: "foobar".into(),
+        exports: ExportsField::Map(indexmap! {
+          "./utils/*".into() => ExportsField::Map(indexmap! {
+            "browser".into() => ExportsField::Map(indexmap! {
+              "worklet".into() => ExportsField::Array(vec![ExportsField::String("./*".into()), ExportsField::String("./node/*".into())]),
+              "default".into() => ExportsField::Map(indexmap! {
+                "node".into() => ExportsField::String("./node/*".into())
+              })
+            })
+          }),
+          "./test/*".into() => ExportsField::Array(vec![ExportsField::String("lodash/*".into()), ExportsField::String("./bar/*".into())]),
+          "./file".into() => ExportsField::Array(vec![ExportsField::String("http://a.com".into()), ExportsField::String("./file.js".into())])
+        }),
+        ..Default::default()
+      },
+    );
+
+    assert_eq!(
+      pkg
+        .resolve_package_exports(
+          "utils/index.js",
+          ExportsCondition::BROWSER | ExportsCondition::WORKLET,
+          &[]
+        )
+        .unwrap(),
+      get_normalized("/foo/index.js")
+    );
+    assert_eq!(
+      pkg
+        .resolve_package_exports(
+          "utils/index.js",
+          ExportsCondition::BROWSER | ExportsCondition::NODE,
+          &[]
+        )
+        .unwrap(),
+      get_normalized("/foo/node/index.js")
+    );
+    assert_eq!(
+      pkg
+        .resolve_package_exports("test/index.js", ExportsCondition::empty(), &[])
+        .unwrap(),
+      get_normalized("/foo/bar/index.js")
+    );
+    assert_eq!(
+      pkg
+        .resolve_package_exports("file", ExportsCondition::empty(), &[])
+        .unwrap(),
+      get_normalized("/foo/file.js")
+    );
+    assert!(matches!(
+      pkg.resolve_package_exports("utils/index.js", ExportsCondition::BROWSER, &[]),
+      Err(PackageJsonError::PackagePathNotExported)
+    ));
+    assert!(matches!(
+      pkg.resolve_package_exports("dir/file.js", ExportsCondition::BROWSER, &[]),
+      Err(PackageJsonError::PackagePathNotExported)
+    ));
+
+    let pkg = make_pkg(
+      get_normalized("/foo/package.json"),
+      SerializedPackageJson {
+        name: "foobar".into(),
+        exports: ExportsField::Array(vec![
+          ExportsField::Map(indexmap! {
+            "node".into() => ExportsField::String("./a.js".into())
+          }),
+          ExportsField::String("./b.js".into()),
+        ]),
+        ..Default::default()
+      },
+    );
+
+    assert_eq!(
+      pkg
+        .resolve_package_exports("", ExportsCondition::empty(), &[])
+        .unwrap(),
+      get_normalized("/foo/b.js")
+    );
+    assert_eq!(
+      pkg
+        .resolve_package_exports("", ExportsCondition::NODE, &[])
+        .unwrap(),
+      get_normalized("/foo/a.js")
+    );
+  }
+
+  #[test]
+  fn exports_invalid() {
+    let pkg = make_pkg(
+      get_normalized("/foo/package.json"),
+      SerializedPackageJson {
+        name: "foobar".into(),
+        exports: ExportsField::Map(indexmap! {
+          "./invalid".into() => ExportsField::String("../invalid".into()),
+          "./absolute".into() => ExportsField::String("/absolute".into()),
+          "./package".into() => ExportsField::String("package".into()),
+          "./utils/index".into() => ExportsField::String("./src/../index.js".into()),
+          "./dist/*".into() => ExportsField::String("./src/../../*".into()),
+          "./modules/*".into() => ExportsField::String("./node_modules/*".into()),
+          "./modules2/*".into() => ExportsField::String("./NODE_MODULES/*".into()),
+          "./*/*".into() => ExportsField::String("./file.js".into())
+        }),
+        ..Default::default()
+      },
+    );
+
+    assert!(matches!(
+      pkg.resolve_package_exports("invalid", ExportsCondition::empty(), &[]),
+      Err(PackageJsonError::InvalidPackageTarget)
+    ));
+    assert!(matches!(
+      pkg.resolve_package_exports("absolute", ExportsCondition::empty(), &[]),
+      Err(PackageJsonError::InvalidPackageTarget)
+    ));
+    assert!(matches!(
+      pkg.resolve_package_exports("package", ExportsCondition::empty(), &[]),
+      Err(PackageJsonError::InvalidPackageTarget)
+    ));
+    assert!(matches!(
+      pkg.resolve_package_exports("utils/index", ExportsCondition::empty(), &[]),
+      Err(PackageJsonError::InvalidPackageTarget)
+    ));
+    assert!(matches!(
+      pkg.resolve_package_exports("dist/foo", ExportsCondition::empty(), &[]),
+      Err(PackageJsonError::InvalidPackageTarget)
+    ));
+    assert!(matches!(
+      pkg.resolve_package_exports("modules/foo", ExportsCondition::empty(), &[]),
+      Err(PackageJsonError::InvalidPackageTarget)
+    ));
+    assert!(matches!(
+      pkg.resolve_package_exports("a/b", ExportsCondition::empty(), &[]),
+      Err(PackageJsonError::PackagePathNotExported)
+    ));
+    assert!(matches!(
+      pkg.resolve_package_exports("a/*", ExportsCondition::empty(), &[]),
+      Err(PackageJsonError::PackagePathNotExported)
+    ));
+
+    let pkg = make_pkg(
+      get_normalized("/foo/package.json"),
+      SerializedPackageJson {
+        name: "foobar".into(),
+        exports: ExportsField::Map(indexmap! {
+          ".".into() => ExportsField::String("./foo.js".into()),
+          "node".into() => ExportsField::String("./bar.js".into()),
+        }),
+        ..Default::default()
+      },
+    );
+
+    assert!(matches!(
+      pkg.resolve_package_exports("", ExportsCondition::NODE, &[]),
+      Err(PackageJsonError::InvalidPackageTarget)
+    ));
+    assert!(matches!(
+      pkg.resolve_package_exports("", ExportsCondition::NODE, &[]),
+      Err(PackageJsonError::InvalidPackageTarget)
+    ));
+  }
+
+  #[test]
+  fn imports() {
+    let pkg = make_pkg(
+      get_normalized("/foo/package.json"),
+      SerializedPackageJson {
+        name: "foobar".into(),
+        imports: indexmap! {
+          "#foo".into() => ExportsField::String("./foo.mjs".into()),
+          "#internal/*".into() => ExportsField::String("./src/internal/*.mjs".into()),
+          "#bar".into() => ExportsField::String("bar".into()),
+        },
+        ..Default::default()
+      },
+    );
+
+    assert_eq!(
+      pkg
+        .resolve_package_imports("foo", ExportsCondition::empty(), &[])
+        .unwrap(),
+      ExportsResolution::Path(get_normalized("/foo/foo.mjs"))
+    );
+    assert_eq!(
+      pkg
+        .resolve_package_imports("internal/foo", ExportsCondition::empty(), &[])
+        .unwrap(),
+      ExportsResolution::Path(get_normalized("/foo/src/internal/foo.mjs"))
+    );
+    assert_eq!(
+      pkg
+        .resolve_package_imports("bar", ExportsCondition::empty(), &[])
+        .unwrap(),
+      ExportsResolution::Package("bar".into())
+    );
+  }
+
+  #[test]
+  fn import_conditions() {
+    let pkg = make_pkg(
+      get_normalized("/foo/package.json"),
+      SerializedPackageJson {
+        name: "foobar".into(),
+        imports: indexmap! {
+          "#entry/*".into() => ExportsField::Map(indexmap! {
+            "node".into() => ExportsField::String("./node/*.js".into()),
+            "browser".into() => ExportsField::String("./browser/*.js".into())
+          })
+        },
+        ..Default::default()
+      },
+    );
+    assert_eq!(
+      pkg
+        .resolve_package_imports("entry/foo", ExportsCondition::NODE, &[])
+        .unwrap(),
+      ExportsResolution::Path(get_normalized("/foo/node/foo.js"))
+    );
+    assert_eq!(
+      pkg
+        .resolve_package_imports("entry/foo", ExportsCondition::BROWSER, &[])
+        .unwrap(),
+      ExportsResolution::Path(get_normalized("/foo/browser/foo.js"))
+    );
+    assert_eq!(
+      pkg
+        .resolve_package_imports(
+          "entry/foo",
+          ExportsCondition::NODE | ExportsCondition::BROWSER,
+          &[]
+        )
+        .unwrap(),
+      ExportsResolution::Path(get_normalized("/foo/node/foo.js"))
+    );
+  }
+
+  #[test]
+  fn aliases() {
+    let pkg = make_pkg(
+      get_normalized("/foo/package.json"),
+      SerializedPackageJson {
+        name: "foobar".into(),
+        alias: indexmap! {
+          "./foo.js".into() => AliasValue::Specifier("./foo-alias.js".into()),
+          "bar".into()  => AliasValue::Specifier("./bar-alias.js".into()),
+          "lodash".into()  => AliasValue::Specifier("my-lodash".into()),
+          "lodash/clone".into()  => AliasValue::Specifier("./clone.js".into()),
+          "test".into() => AliasValue::Specifier("./test".into()),
+          "foo/*".into() => AliasValue::Specifier("bar/$1".into()),
+          "./foo/src/**".into() => AliasValue::Specifier("./foo/lib/$1".into()),
+          "/foo/src/**".into() => AliasValue::Specifier("/foo/lib/$1".into()),
+          "~/foo/src/**".into() => AliasValue::Specifier("~/foo/lib/$1".into()),
+          "url".into() => AliasValue::Bool(false),
+          "@internal/**".into() => AliasValue::Specifier("./internal/$1".into()),
+          "@foo/*/bar/*".into() => AliasValue::Specifier("./test/$1/$2".into()),
+        },
+        ..Default::default()
+      },
+    );
+
+    assert_eq!(
+      pkg.resolve_aliases(&"./foo.js".into(), Fields::ALIAS),
+      Some(Cow::Owned(AliasValue::Specifier("./foo-alias.js".into())))
+    );
+    assert_eq!(
+      pkg.resolve_aliases(&"bar".into(), Fields::ALIAS),
+      Some(Cow::Owned(AliasValue::Specifier("./bar-alias.js".into())))
+    );
+    assert_eq!(
+      pkg.resolve_aliases(&"lodash".into(), Fields::ALIAS),
+      Some(Cow::Owned(AliasValue::Specifier("my-lodash".into())))
+    );
+    assert_eq!(
+      pkg.resolve_aliases(&"lodash/foo".into(), Fields::ALIAS),
+      Some(Cow::Owned(AliasValue::Specifier("my-lodash/foo".into())))
+    );
+    assert_eq!(
+      pkg.resolve_aliases(&"lodash/clone".into(), Fields::ALIAS),
+      Some(Cow::Owned(AliasValue::Specifier("./clone.js".into())))
+    );
+    assert_eq!(
+      pkg.resolve_aliases(&"test".into(), Fields::ALIAS),
+      Some(Cow::Owned(AliasValue::Specifier("./test".into())))
+    );
+    assert_eq!(
+      pkg.resolve_aliases(&"test/foo".into(), Fields::ALIAS),
+      Some(Cow::Owned(AliasValue::Specifier("./test/foo".into())))
+    );
+    assert_eq!(
+      pkg.resolve_aliases(&"foo/hi".into(), Fields::ALIAS),
+      Some(Cow::Owned(AliasValue::Specifier("bar/hi".into())))
+    );
+    assert_eq!(
+      pkg.resolve_aliases(&"./foo/src/a/b".into(), Fields::ALIAS),
+      Some(Cow::Owned(AliasValue::Specifier("./foo/lib/a/b".into())))
+    );
+    assert_eq!(
+      pkg.resolve_aliases(&"/foo/src/a/b".into(), Fields::ALIAS),
+      Some(Cow::Owned(AliasValue::Specifier("/foo/lib/a/b".into())))
+    );
+    assert_eq!(
+      pkg.resolve_aliases(&"~/foo/src/a/b".into(), Fields::ALIAS),
+      Some(Cow::Owned(AliasValue::Specifier("~/foo/lib/a/b".into())))
+    );
+    assert_eq!(
+      pkg.resolve_aliases(&"url".into(), Fields::ALIAS),
+      Some(Cow::Owned(AliasValue::Bool(false)))
+    );
+    assert_eq!(
+      pkg.resolve_aliases(&"@internal/foo".into(), Fields::ALIAS),
+      Some(Cow::Owned(AliasValue::Specifier("./internal/foo".into())))
+    );
+    assert_eq!(
+      pkg.resolve_aliases(&"@internal/foo/bar".into(), Fields::ALIAS),
+      Some(Cow::Owned(AliasValue::Specifier(
+        "./internal/foo/bar".into()
+      )))
+    );
+    assert_eq!(
+      pkg.resolve_aliases(&"@foo/a/bar/b".into(), Fields::ALIAS),
+      Some(Cow::Owned(AliasValue::Specifier("./test/a/b".into())))
+    );
+  }
+
+  #[allow(clippy::single_range_in_vec_init)]
+  #[test]
+  fn test_replace_captures() {
+    assert_eq!(
+      replace_captures("test/$1/$2", "foo/bar/baz", &vec![4..7, 8..11]),
+      Cow::Borrowed("test/bar/baz")
+    );
+    assert_eq!(
+      replace_captures("test/$1/$2", "foo/bar/baz", &vec![4..7]),
+      Cow::Borrowed("test/bar/$2")
+    );
+    assert_eq!(
+      replace_captures("test/$1/$2/$3", "foo/bar/baz", &vec![4..7, 8..11]),
+      Cow::Borrowed("test/bar/baz/$3")
+    );
+    assert_eq!(
+      replace_captures("test/$1/$2/$", "foo/bar/baz", &vec![4..7, 8..11]),
+      Cow::Borrowed("test/bar/baz/$")
+    );
+    assert_eq!(
+      replace_captures("te$st/$1/$2", "foo/bar/baz", &vec![4..7, 8..11]),
+      Cow::Borrowed("te$st/bar/baz")
+    );
+  }
+
+  #[test]
+  fn side_effects_none() {
+    let pkg = make_pkg(
+      get_normalized("/foo/package.json"),
+      SerializedPackageJson {
+        name: "foobar".into(),
+        ..Default::default()
+      },
+    );
+
+    assert!(pkg.has_side_effects(PathId::new(Path::new("/foo/index.js"))));
+    assert!(pkg.has_side_effects(PathId::new(Path::new("/foo/bar/index.js"))));
+    assert!(pkg.has_side_effects(PathId::new(Path::new("/index.js"))));
+  }
+
+  #[test]
+  fn side_effects_bool() {
+    let pkg = make_pkg(
+      get_normalized("/foo/package.json"),
+      SerializedPackageJson {
+        name: "foobar".into(),
+        side_effects: SideEffects::Boolean(false),
+        ..Default::default()
+      },
+    );
+
+    assert!(!pkg.has_side_effects(PathId::new(Path::new("/foo/index.js"))));
+    assert!(!pkg.has_side_effects(PathId::new(Path::new("/foo/bar/index.js"))));
+    assert!(pkg.has_side_effects(PathId::new(Path::new("/index.js"))));
+
+    let pkg = PackageJson {
+      side_effects: SideEffects::Boolean(true),
+      ..pkg
+    };
+
+    assert!(pkg.has_side_effects(PathId::new(Path::new("/foo/index.js"))));
+    assert!(pkg.has_side_effects(PathId::new(Path::new("/foo/bar/index.js"))));
+    assert!(pkg.has_side_effects(PathId::new(Path::new("/index.js"))));
+  }
+
+  #[test]
+  fn side_effects_glob() {
+    let pkg = make_pkg(
+      get_normalized("/foo/package.json"),
+      SerializedPackageJson {
+        name: "foobar".into(),
+        side_effects: SideEffects::String("*.css".into()),
+        ..Default::default()
+      },
+    );
+
+    assert!(pkg.has_side_effects(PathId::new(Path::new("/foo/a.css"))));
+    assert!(pkg.has_side_effects(PathId::new(Path::new("/foo/bar/baz.css"))));
+    assert!(pkg.has_side_effects(PathId::new(Path::new("/foo/bar/x/baz.css"))));
+    assert!(!pkg.has_side_effects(PathId::new(Path::new("/foo/a.js"))));
+    assert!(!pkg.has_side_effects(PathId::new(Path::new("/foo/bar/baz.js"))));
+    assert!(pkg.has_side_effects(PathId::new(Path::new("/index.js"))));
+
+    let pkg = PackageJson {
+      side_effects: SideEffects::String("bar/*.css".into()),
+      ..pkg
+    };
+
+    assert!(!pkg.has_side_effects(PathId::new(Path::new("/foo/a.css"))));
+    assert!(pkg.has_side_effects(PathId::new(Path::new("/foo/bar/baz.css"))));
+    assert!(!pkg.has_side_effects(PathId::new(Path::new("/foo/bar/x/baz.css"))));
+    assert!(!pkg.has_side_effects(PathId::new(Path::new("/foo/a.js"))));
+    assert!(!pkg.has_side_effects(PathId::new(Path::new("/foo/bar/baz.js"))));
+    assert!(pkg.has_side_effects(PathId::new(Path::new("/index.js"))));
+
+    let pkg = PackageJson {
+      side_effects: SideEffects::String("./bar/*.css".into()),
+      ..pkg
+    };
+
+    assert!(!pkg.has_side_effects(PathId::new(Path::new("/foo/a.css"))));
+    assert!(pkg.has_side_effects(PathId::new(Path::new("/foo/bar/baz.css"))));
+    assert!(!pkg.has_side_effects(PathId::new(Path::new("/foo/bar/x/baz.css"))));
+    assert!(!pkg.has_side_effects(PathId::new(Path::new("/foo/a.js"))));
+    assert!(!pkg.has_side_effects(PathId::new(Path::new("/foo/bar/baz.js"))));
+    assert!(pkg.has_side_effects(PathId::new(Path::new("/index.js"))));
+  }
+
+  #[test]
+  fn side_effects_array() {
+    let pkg = make_pkg(
+      get_normalized("/foo/package.json"),
+      SerializedPackageJson {
+        name: "foobar".into(),
+        side_effects: SideEffects::Array(vec!["*.css".into(), "*.html".into()]),
+        ..Default::default()
+      },
+    );
+
+    assert!(pkg.has_side_effects(PathId::new(Path::new("/foo/a.css"))));
+    assert!(pkg.has_side_effects(PathId::new(Path::new("/foo/bar/baz.css"))));
+    assert!(pkg.has_side_effects(PathId::new(Path::new("/foo/bar/x/baz.css"))));
+    assert!(pkg.has_side_effects(PathId::new(Path::new("/foo/a.html"))));
+    assert!(pkg.has_side_effects(PathId::new(Path::new("/foo/bar/baz.html"))));
+    assert!(pkg.has_side_effects(PathId::new(Path::new("/foo/bar/x/baz.html"))));
+    assert!(!pkg.has_side_effects(PathId::new(Path::new("/foo/a.js"))));
+    assert!(!pkg.has_side_effects(PathId::new(Path::new("/foo/bar/baz.js"))));
+    assert!(pkg.has_side_effects(PathId::new(Path::new("/index.js"))));
+  }
+
+  #[test]
+  fn parsing() {
+    let pkg: SerializedPackageJson = serde_json::from_str(r#"{"type":"script"}"#).unwrap();
+    assert_eq!(pkg.module_type, ModuleType::CommonJs);
+    let pkg: SerializedPackageJson = serde_json::from_str(r#"{"name":"foo"}"#).unwrap();
+    assert_eq!(pkg.module_type, ModuleType::CommonJs);
+    let pkg: SerializedPackageJson = serde_json::from_str(r#"{"main":false}"#).unwrap();
+    assert_eq!(pkg.main, None);
+  }
+}

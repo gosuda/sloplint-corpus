@@ -1,0 +1,2235 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ *
+ * This source code is licensed under the MIT license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+//! This module describes the subtyping algorithm that forms the core of
+//! typechecking. The algorithm (in its basic form) is described in Francois
+//! Pottier's thesis. The main data structures maintained by the algorithm are:
+//! (1) for every type variable, which type variables form its lower and upper
+//! bounds (i.e., flow in and out of the type variable); and (2) for every type
+//! variable, which concrete types form its lower and upper bounds. Every new
+//! subtyping constraint added to the system is deconstructed into its subparts,
+//! until basic flows between type variables and other type variables or concrete
+//! types remain; these flows are then viewed as links in a chain, bringing
+//! together further concrete types and type variables to participate in
+//! subtyping. This process continues till a fixpoint is reached---which itself
+//! is guaranteed to exist, and is usually reached in very few steps.
+
+use std::cell::RefCell;
+use std::collections::BTreeSet;
+use std::ops::Deref;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use dupe::Dupe;
+use dupe::IterDupedExt;
+use dupe::OptionDupedExt;
+use flow_aloc::ALoc;
+use flow_common::polarity::Polarity;
+use flow_common::reason::Name;
+use flow_common::reason::Reason;
+use flow_common::reason::ReasonDesc;
+use flow_common::reason::VirtualReasonDesc;
+use flow_common::subst_name;
+use flow_common::subst_name::SubstName;
+use flow_data_structure_wrapper::ord_map::FlowOrdMap;
+use flow_data_structure_wrapper::smol_str::FlowSmolStr;
+use flow_lazy::ContextFamily;
+use flow_typing_context::Context;
+use flow_typing_context::Cx;
+use flow_typing_errors::error_message::EInvariantSubtypingWithUseOpData;
+use flow_typing_errors::error_message::EnumErrorKind;
+use flow_typing_errors::error_message::ErrorMessage;
+use flow_typing_errors::error_message::InternalError;
+use flow_typing_errors::error_message::UpperKind;
+use flow_typing_errors::intermediate_error_types::ExpectedModulePurpose;
+use flow_typing_errors::intermediate_error_types::ExplanationWithLazyParts;
+use flow_typing_errors::intermediate_error_types::PropPolarityMismatchObject;
+use flow_typing_flow_common::concrete_type_eq;
+use flow_typing_flow_common::flow_cache;
+use flow_typing_flow_common::flow_js_utils;
+use flow_typing_flow_common::flow_js_utils::FlowJsException;
+use flow_typing_flow_common::flow_js_utils::UnionOptimizationGuardResult;
+use flow_typing_flow_common::flow_js_utils::callee_recorder;
+use flow_typing_flow_common::flow_js_utils::enum_proto;
+use flow_typing_flow_common::flow_js_utils::instantiation_kit::TypeArgCheck;
+use flow_typing_flow_common::flow_js_utils::use_op_of_lookup_action;
+use flow_typing_flow_common::instantiation_utils;
+use flow_typing_flow_common::obj_type;
+use flow_typing_flow_common::type_subst;
+use flow_typing_flow_js_env::FlowJsEnv;
+use flow_typing_flow_js_env::type_app_expansion;
+use flow_typing_generics::GenericId;
+use flow_typing_type::type_::AnyErrorKind;
+use flow_typing_type::type_::AnySource;
+use flow_typing_type::type_::ArrLiteral;
+use flow_typing_type::type_::ArrType;
+use flow_typing_type::type_::ArrayATData;
+use flow_typing_type::type_::CallAction;
+use flow_typing_type::type_::CallArg;
+use flow_typing_type::type_::CallArgInner;
+use flow_typing_type::type_::CanonicalRendersForm;
+use flow_typing_type::type_::ClassBinding;
+use flow_typing_type::type_::ConcretizationKind;
+use flow_typing_type::type_::ConstructorTData;
+use flow_typing_type::type_::Cont;
+use flow_typing_type::type_::DefT;
+use flow_typing_type::type_::DefTInner;
+use flow_typing_type::type_::DepthTrace;
+use flow_typing_type::type_::DerivedType;
+use flow_typing_type::type_::Destructor;
+use flow_typing_type::type_::DictType;
+use flow_typing_type::type_::DroType;
+use flow_typing_type::type_::ElemAction;
+use flow_typing_type::type_::EnumInfo;
+use flow_typing_type::type_::EnumInfoInner;
+use flow_typing_type::type_::FieldData;
+use flow_typing_type::type_::Flags;
+use flow_typing_type::type_::FrameUseOp;
+use flow_typing_type::type_::FunParam;
+use flow_typing_type::type_::FunRestParam;
+use flow_typing_type::type_::FunType;
+use flow_typing_type::type_::FuncallType;
+use flow_typing_type::type_::GenericTData;
+use flow_typing_type::type_::GetPrivatePropTData;
+use flow_typing_type::type_::GetPropTData;
+use flow_typing_type::type_::InstType;
+use flow_typing_type::type_::InstTypeInner;
+use flow_typing_type::type_::InstanceKind;
+use flow_typing_type::type_::InstanceT;
+use flow_typing_type::type_::InstanceTInner;
+use flow_typing_type::type_::LazyHintT;
+use flow_typing_type::type_::Literal;
+use flow_typing_type::type_::LookupAction;
+use flow_typing_type::type_::LookupKind;
+use flow_typing_type::type_::LookupPropsForSubtypingData;
+use flow_typing_type::type_::MappedTypeHomomorphicFlag;
+use flow_typing_type::type_::MatchArgIntersections;
+use flow_typing_type::type_::MethodAction;
+use flow_typing_type::type_::MethodCallType;
+use flow_typing_type::type_::MixedFlavor;
+use flow_typing_type::type_::NominalType;
+use flow_typing_type::type_::NominalTypeInner;
+use flow_typing_type::type_::NumberLiteral;
+use flow_typing_type::type_::ObjKind;
+use flow_typing_type::type_::ObjLiteral;
+use flow_typing_type::type_::ObjType;
+use flow_typing_type::type_::OptionalIndexedAccessIndex;
+use flow_typing_type::type_::PlaceholderTData;
+use flow_typing_type::type_::PolyTData;
+use flow_typing_type::type_::PredicateConcretetizerVariant;
+use flow_typing_type::type_::PrivateMethodTData;
+use flow_typing_type::type_::PropRef;
+use flow_typing_type::type_::Property;
+use flow_typing_type::type_::PropertyInner;
+use flow_typing_type::type_::PropertySource;
+use flow_typing_type::type_::PropertyType;
+use flow_typing_type::type_::ROArrayATData;
+use flow_typing_type::type_::ReactDro;
+use flow_typing_type::type_::ReactEffectType;
+use flow_typing_type::type_::ReadPropData;
+use flow_typing_type::type_::RendersVariant;
+use flow_typing_type::type_::ResolveSpreadType;
+use flow_typing_type::type_::ResolvedParam;
+use flow_typing_type::type_::RootUseOp;
+use flow_typing_type::type_::Selector;
+use flow_typing_type::type_::SetMode;
+use flow_typing_type::type_::SetPrivatePropTData;
+use flow_typing_type::type_::SpreadResolve;
+use flow_typing_type::type_::Targ;
+use flow_typing_type::type_::ThisTypeAppKind;
+use flow_typing_type::type_::TupleATData;
+use flow_typing_type::type_::TupleElement;
+use flow_typing_type::type_::TupleView;
+use flow_typing_type::type_::Type;
+use flow_typing_type::type_::TypeDestructorT;
+use flow_typing_type::type_::TypeDestructorTInner;
+use flow_typing_type::type_::TypeInner;
+use flow_typing_type::type_::TypeMap;
+use flow_typing_type::type_::TypeParam;
+use flow_typing_type::type_::TypeParamInner;
+use flow_typing_type::type_::TypeStrictnessKind;
+use flow_typing_type::type_::TypeTKind;
+use flow_typing_type::type_::UnifyCause;
+use flow_typing_type::type_::UnresolvedParam;
+use flow_typing_type::type_::UnsoundnessKind;
+use flow_typing_type::type_::UseOp;
+use flow_typing_type::type_::UseT;
+use flow_typing_type::type_::UseTInner;
+use flow_typing_type::type_::VirtualFrameUseOp;
+use flow_typing_type::type_::VirtualRootUseOp;
+use flow_typing_type::type_::VirtualUseOp;
+use flow_typing_type::type_::VirtualUseOpInner;
+use flow_typing_type::type_::WriteCtx;
+use flow_typing_type::type_::WritePropData;
+use flow_typing_type::type_::annot;
+use flow_typing_type::type_::any_t;
+use flow_typing_type::type_::call_of_method_app;
+use flow_typing_type::type_::concretize_seen;
+use flow_typing_type::type_::constraint;
+use flow_typing_type::type_::drop_generic;
+use flow_typing_type::type_::dummy_static;
+use flow_typing_type::type_::elemt_of_arrtype;
+use flow_typing_type::type_::empty_t;
+use flow_typing_type::type_::eval;
+use flow_typing_type::type_::global_this;
+use flow_typing_type::type_::hint_unavailable;
+use flow_typing_type::type_::inter_rep;
+use flow_typing_type::type_::mixed_t;
+use flow_typing_type::type_::mk_boundfunctiontype;
+use flow_typing_type::type_::name_of_propref;
+use flow_typing_type::type_::nominal;
+use flow_typing_type::type_::null;
+use flow_typing_type::type_::num_module_t;
+use flow_typing_type::type_::object;
+use flow_typing_type::type_::poly;
+use flow_typing_type::type_::primitive_promoting_use_t;
+use flow_typing_type::type_::properties;
+use flow_typing_type::type_::property;
+use flow_typing_type::type_::react;
+use flow_typing_type::type_::root_of_use_op;
+use flow_typing_type::type_::str_module_t;
+use flow_typing_type::type_::type_collector;
+use flow_typing_type::type_::type_or_type_desc::TypeOrTypeDescT;
+use flow_typing_type::type_::union_rep;
+use flow_typing_type::type_::unknown_use;
+use flow_typing_type::type_::unsoundness;
+use flow_typing_type::type_::void;
+use flow_typing_type::type_util;
+use flow_typing_type::type_util::loc_of_t;
+use flow_typing_type::type_util::mk_named_prop;
+use flow_typing_type::type_util::reason_of_propref;
+use flow_typing_type::type_util::reason_of_t;
+use flow_typing_type::type_util::this_for_unification;
+use flow_typing_type::type_util::tuple_ts_of_elements;
+use flow_typing_type::type_util::use_op_of_use_t;
+use flow_typing_visitors::type_visitor::TypeVisitor;
+use flow_utils_concurrency::job_error::JobError;
+use vec1::Vec1;
+
+use crate::implicit_instantiation;
+use crate::object_kit;
+use crate::react_kit;
+use crate::subtyping_kit;
+use crate::tvar_resolver;
+
+mod any_helpers;
+pub(crate) mod const_fold_expansion;
+mod constraint_helpers;
+mod dispatch;
+mod enum_helpers;
+mod eval_helpers;
+mod get_prop_helpers;
+pub(crate) use get_prop_helpers::prop_typo_suggestion_for_name;
+mod helpers;
+pub(crate) use helpers::mk_react_dro;
+mod inheritance_helpers;
+mod instantiation_helpers;
+pub(crate) mod multi_arg_helpers;
+pub mod recursion_check;
+mod unification_helpers;
+
+/// How many times one stuck evaluation may be flowing its upper bound at once, counting the
+/// innermost: TypeScript's depth for a type it relates through its constraint
+/// (`isDeeplyNestedType`).
+const MAX_STUCK_BOUND_NESTING: usize = 10;
+
+pub struct FlowJs;
+
+impl FlowJs {
+    // Base methods
+    pub fn flow_with_env<'cx>(
+        cx: &mut Context<'cx>,
+        env: &FlowJsEnv,
+        t: &Type,
+        use_t: &UseT<Cx>,
+    ) -> Result<(), FlowJsException> {
+        helpers::flow(cx, env, (t, use_t))
+    }
+
+    pub(super) fn flow_opt_with_env<'cx>(
+        cx: &mut Context<'cx>,
+        env: &FlowJsEnv,
+        trace: Option<DepthTrace>,
+        t: &Type,
+        use_t: &UseT<Cx>,
+    ) -> Result<(), FlowJsException> {
+        helpers::flow_opt(cx, env, trace, (t, use_t))
+    }
+
+    /// Flows the values of one slot into another. An optional slot holds `undefined` anyway, so
+    /// only the type of the first slot is checked against it, and a slot of the same type fits.
+    pub(super) fn flow_slot_with_env<'cx>(
+        cx: &mut Context<'cx>,
+        env: &FlowJsEnv,
+        trace: Option<DepthTrace>,
+        use_op: UseOp,
+        slot1: (&Type, bool),
+        slot2: (&Type, bool),
+    ) -> Result<(), FlowJsException> {
+        helpers::flow_slot(cx, env, trace, use_op, slot1, slot2)
+    }
+
+    fn flow_p_with_env<'cx>(
+        cx: &mut Context<'cx>,
+        env: &FlowJsEnv,
+        use_op: UseOp,
+        lower: PropPolarityMismatchObject<&Type, ALoc>,
+        upper: PropPolarityMismatchObject<&Type, ALoc>,
+        propref: &PropRef,
+        prop1: &PropertyType,
+        prop2: &PropertyType,
+    ) -> Result<(), FlowJsException> {
+        helpers::flow_p(cx, env, use_op, lower, upper, propref, (prop1, prop2))
+    }
+
+    pub fn flow_t_with_env<'cx>(
+        cx: &mut Context<'cx>,
+        env: &FlowJsEnv,
+        t1: &Type,
+        t2: &Type,
+    ) -> Result<(), FlowJsException> {
+        helpers::flow_t(cx, env, (t1, t2))
+    }
+
+    pub fn reposition_with_env<'cx>(
+        cx: &mut Context<'cx>,
+        env: &FlowJsEnv,
+        trace: Option<DepthTrace>,
+        loc: ALoc,
+        desc: Option<Option<&ReasonDesc>>,
+        annot_loc: Option<ALoc>,
+        t: Type,
+    ) -> Result<Type, FlowJsException> {
+        helpers::reposition(cx, env, trace, loc, desc, annot_loc, t)
+    }
+
+    pub(super) fn rec_flow_with_env<'cx>(
+        cx: &mut Context<'cx>,
+        env: &FlowJsEnv,
+        trace: DepthTrace,
+        t: &Type,
+        use_t: &UseT<Cx>,
+    ) -> Result<(), FlowJsException> {
+        helpers::rec_flow(cx, env, trace, (t, use_t))
+    }
+
+    pub(super) fn continue_with_env<'cx>(
+        cx: &mut Context<'cx>,
+        env: &FlowJsEnv,
+        trace: DepthTrace,
+        t: &Type,
+        cont: &Cont<Cx>,
+    ) -> Result<(), FlowJsException> {
+        helpers::continue_(cx, env, trace, t, cont)
+    }
+
+    pub(super) fn rec_flow_t_with_env<'cx>(
+        cx: &mut Context<'cx>,
+        env: &FlowJsEnv,
+        trace: DepthTrace,
+        use_op: UseOp,
+        t1: &Type,
+        t2: &Type,
+    ) -> Result<(), FlowJsException> {
+        helpers::rec_flow_t(cx, env, trace, use_op, (t1, t2))
+    }
+
+    pub(super) fn rec_unify_with_env<'cx>(
+        cx: &mut Context<'cx>,
+        env: &FlowJsEnv,
+        trace: DepthTrace,
+        use_op: UseOp,
+        unify_cause: UnifyCause,
+        unify_any: Option<bool>,
+        t1: &Type,
+        t2: &Type,
+    ) -> Result<(), FlowJsException> {
+        helpers::rec_unify(cx, env, trace, use_op, unify_cause, unify_any, t1, t2)
+    }
+
+    fn unify_with_env<'cx>(
+        cx: &mut Context<'cx>,
+        env: &FlowJsEnv,
+        use_op: Option<UseOp>,
+        unify_cause: UnifyCause,
+        t1: &Type,
+        t2: &Type,
+    ) -> Result<(), FlowJsException> {
+        helpers::unify(cx, env, use_op, unify_cause, t1, t2)
+    }
+
+    /// Unifies two slots, each given as its declared type and whether it is optional.
+    pub(super) fn unify_slots_with_env<'cx>(
+        cx: &mut Context<'cx>,
+        env: &FlowJsEnv,
+        trace: Option<DepthTrace>,
+        use_op: UseOp,
+        unify_cause: UnifyCause,
+        slot1: (&Type, bool),
+        slot2: (&Type, bool),
+    ) -> Result<(), FlowJsException> {
+        let trace = match trace {
+            None => DepthTrace::unit_trace(),
+            Some(trace) => DepthTrace::rec_trace(trace),
+        };
+        unification_helpers::unify_slots(cx, env, trace, use_op, unify_cause, slot1, slot2)
+    }
+
+    /// Speculatively unifies two slots, failing with `SpeculationSingletonError`.
+    pub(super) fn try_unify_slots_with_env<'cx>(
+        cx: &mut Context<'cx>,
+        env: &FlowJsEnv,
+        trace: DepthTrace,
+        slot1: (&Type, bool),
+        use_op: UseOp,
+        slot2: (&Type, bool),
+    ) -> Result<(), FlowJsException> {
+        unification_helpers::try_unify_slots(cx, env, trace, slot1, use_op, slot2)
+    }
+
+    pub(super) fn filter_optional_with_env<'cx>(
+        cx: &mut Context<'cx>,
+        env: &FlowJsEnv,
+        trace: Option<DepthTrace>,
+        reason: &Reason,
+        t: &Type,
+    ) -> Result<Type, FlowJsException> {
+        helpers::filter_optional(cx, env, trace, reason, t)
+    }
+
+    pub(super) fn mk_typeapp_instance_annot_with_env<'cx>(
+        cx: &mut Context<'cx>,
+        env: &FlowJsEnv,
+        trace: Option<DepthTrace>,
+        use_op: UseOp,
+        reason_op: &Reason,
+        reason_tapp: &Reason,
+        from_value: bool,
+        use_desc: Option<bool>,
+        t: &Type,
+        targs: Rc<[Type]>,
+        strictness_kind: TypeStrictnessKind,
+    ) -> Result<Type, FlowJsException> {
+        helpers::mk_typeapp_instance_annot(
+            cx,
+            env,
+            trace,
+            use_op,
+            reason_op,
+            reason_tapp,
+            from_value,
+            use_desc,
+            t,
+            targs,
+            strictness_kind,
+        )
+    }
+
+    pub(super) fn mk_typeapp_instance_with_env<'cx>(
+        cx: &mut Context<'cx>,
+        env: &FlowJsEnv,
+        trace: Option<DepthTrace>,
+        use_op: UseOp,
+        reason_op: &Reason,
+        reason_tapp: &Reason,
+        from_value: bool,
+        t: &Type,
+        targs: Rc<[Type]>,
+        strictness_kind: TypeStrictnessKind,
+    ) -> Result<Type, FlowJsException> {
+        helpers::mk_typeapp_instance(
+            cx,
+            env,
+            trace,
+            use_op,
+            reason_op,
+            reason_tapp,
+            from_value,
+            t,
+            targs,
+            strictness_kind,
+        )
+    }
+
+    // Builtins methods
+    pub fn get_builtin_type_with_env<'cx>(
+        cx: &mut Context<'cx>,
+        env: &FlowJsEnv,
+        trace: Option<DepthTrace>,
+        reason: &Reason,
+        use_desc: Option<bool>,
+        name: &str,
+    ) -> Result<Type, FlowJsException> {
+        helpers::get_builtin_type(cx, env, trace, reason, use_desc, name)
+    }
+
+    pub(super) fn get_builtin_react_type_with_env<'cx>(
+        cx: &mut Context<'cx>,
+        env: &FlowJsEnv,
+        trace: Option<DepthTrace>,
+        reason: &Reason,
+        use_desc: Option<bool>,
+        purpose: ExpectedModulePurpose,
+    ) -> Result<Type, FlowJsException> {
+        helpers::get_builtin_react_type(cx, env, trace, reason, use_desc, purpose)
+    }
+
+    pub(super) fn exit_renders_with_env<'cx>(
+        cx: &mut Context<'cx>,
+        env: &FlowJsEnv,
+        trace: DepthTrace,
+        renders_reason: &Reason,
+        t: &Type,
+        u: &UseT<Cx>,
+    ) -> Result<(), FlowJsException> {
+        helpers::exit_renders(cx, env, trace, renders_reason, t, u)
+    }
+
+    pub fn get_builtin_typeapp_with_env<'cx>(
+        cx: &mut Context<'cx>,
+        env: &FlowJsEnv,
+        reason: &Reason,
+        use_desc: Option<bool>,
+        name: &str,
+        targs: Vec<Type>,
+    ) -> Type {
+        helpers::get_builtin_typeapp(cx, env, reason, use_desc, name, targs)
+    }
+
+    pub(super) fn get_builtin_react_typeapp_with_env<'cx>(
+        cx: &mut Context<'cx>,
+        env: &FlowJsEnv,
+        trace: Option<DepthTrace>,
+        reason: &Reason,
+        use_desc: Option<bool>,
+        purpose: ExpectedModulePurpose,
+        targs: Vec<Type>,
+    ) -> Result<Type, FlowJsException> {
+        helpers::get_builtin_react_typeapp(cx, env, trace, reason, use_desc, purpose, targs)
+    }
+
+    pub(crate) fn perform_read_prop_action<'cx>(
+        cx: &mut Context<'cx>,
+        env: &FlowJsEnv,
+        trace: DepthTrace,
+        use_op: VirtualUseOp<ALoc>,
+        propref: &PropRef,
+        property_type: &PropertyType,
+        reason: &Reason,
+        dro: Option<(ALoc, DroType)>,
+        tout: &type_collector::TypeCollector,
+    ) -> Result<(), FlowJsException> {
+        let react_dro = dro.map(|(loc, dro_type)| ReactDro(loc, dro_type));
+        (flow_js_utils::get_prop_t_kit::perform_read_prop_action::<FlowJs>(
+            cx,
+            env,
+            &trace,
+            use_op,
+            propref,
+            property_type.clone(),
+            reason,
+            &react_dro,
+        )?)(cx, tout.dupe())
+    }
+
+    // Subtyping methods
+    pub fn speculative_subtyping_succeeds_with_env<'cx>(
+        cx: &mut Context<'cx>,
+        env: &FlowJsEnv,
+        t1: &Type,
+        t2: &Type,
+    ) -> Result<bool, JobError> {
+        helpers::speculative_subtyping_succeeds_non_speculating(cx, env, t1, t2)
+    }
+
+    pub fn speculative_subtyping_succeeds_with_flow_errors<'cx>(
+        cx: &mut Context<'cx>,
+        env: &FlowJsEnv,
+        t1: &Type,
+        t2: &Type,
+    ) -> Result<bool, FlowJsException> {
+        helpers::speculative_subtyping_succeeds(cx, env, t1, t2)
+    }
+
+    /// Whether two occurrences of a nominal type have the same type arguments, which identify a
+    /// stuck conditional type met again in its own upper bound.
+    pub fn same_nominal_type_args<'cx>(
+        cx: &mut Context<'cx>,
+        env: &FlowJsEnv,
+        a: &NominalType,
+        b: &NominalType,
+    ) -> bool {
+        (a.nominal_type_args.iter())
+            .zip(b.nominal_type_args.iter())
+            .all(|((_, _, t1, _), (_, _, t2, _))| concrete_type_eq::eq_with_env(cx, env, t1, t2))
+    }
+
+    /// Runs `flow`, which flows the upper bound of `l` in its place into the use `mk_u` makes,
+    /// unless `l` is a stuck conditional type and a stuck evaluation of the same conditional type
+    /// with the same type arguments is already flowing its upper bound into the same use, which
+    /// then holds for `l` too, or unless `l` is a stuck conditional type or a reference to a
+    /// running evaluation that is deeply nested: the same evaluation of the same types is already
+    /// flowing its upper bound `MAX_STUCK_BOUND_NESTING - 1` times, so `l` is a recursive type met
+    /// again within its own upper bound, which a use expands without end. The use then holds for
+    /// `l`, as TypeScript assumes a relation holds for a deeply nested type
+    /// (`isDeeplyNestedType`). A stuck conditional type is identified by its type arguments too,
+    /// as Flow's stuck evaluations have no counterpart of TypeScript's conditional type
+    /// declaration (`root`); a reference to a running evaluation by the evaluation's id, which
+    /// identifies the types it evaluates. Other stuck evaluations hold themselves only through one
+    /// of these.
+    pub fn flow_upper_bound_unless_cycle<'cx>(
+        cx: &mut Context<'cx>,
+        env: &FlowJsEnv,
+        l: &Type,
+        mk_u: impl FnOnce() -> UseT<Cx>,
+        flow: impl FnOnce(&mut Context<'cx>) -> Result<(), FlowJsException>,
+    ) -> Result<(), FlowJsException> {
+        match l.deref() {
+            TypeInner::NominalT { nominal_type, .. }
+                if matches!(
+                    nominal_type.nominal_id,
+                    nominal::Id::StuckEval(
+                        nominal::StuckEvalKind::StuckEvalForConditionalType { .. }
+                            | nominal::StuckEvalKind::StuckEvalForRunningEvaluation(_)
+                    )
+                ) =>
+            {
+                Self::flow_upper_bound_of_recursive_unless_cycle(
+                    cx,
+                    env,
+                    nominal_type,
+                    Box::new(mk_u),
+                    Box::new(flow),
+                )
+            }
+            _ => flow(cx),
+        }
+    }
+
+    /// `flow_upper_bound_unless_cycle` for a stuck conditional type or a reference to a running
+    /// evaluation, kept out of line so that the flows of other types inline only the check of the
+    /// kind.
+    #[inline(never)]
+    fn flow_upper_bound_of_recursive_unless_cycle<'cx, 'a>(
+        cx: &mut Context<'cx>,
+        env: &FlowJsEnv,
+        nominal_type: &Rc<NominalType>,
+        mk_u: Box<dyn FnOnce() -> UseT<Cx> + 'a>,
+        flow: Box<dyn FnOnce(&mut Context<'cx>) -> Result<(), FlowJsException> + 'a>,
+    ) -> Result<(), FlowJsException> {
+        match &nominal_type.nominal_id {
+            nominal::Id::StuckEval(nominal::StuckEvalKind::StuckEvalForConditionalType {
+                ..
+            }) => {
+                let u = flow_cache::flow_constraint::key_of_use_t(&mk_u());
+                let same_args = |cx: &mut Context<'cx>, prev: &NominalType| {
+                    Self::same_nominal_type_args(cx, env, prev, nominal_type)
+                };
+                let same_conditional: Vec<(Rc<NominalType>, bool)> =
+                    (cx.stuck_bound_flows().iter())
+                        .filter(|(prev, _)| prev.nominal_id == nominal_type.nominal_id)
+                        .map(|(prev, prev_u)| (prev.dupe(), *prev_u == u))
+                        .collect();
+                if (same_conditional.iter())
+                    .any(|(prev, same_use)| *same_use && same_args(cx, prev))
+                {
+                    return Ok(());
+                }
+                // Only a conditional type flowing its bound that many times can be nested that
+                // deeply with the same type arguments.
+                if 1 + same_conditional.len() >= MAX_STUCK_BOUND_NESTING
+                    && 1 + (same_conditional.iter())
+                        .filter(|(prev, _)| same_args(cx, prev))
+                        .count()
+                        >= MAX_STUCK_BOUND_NESTING
+                {
+                    return Ok(());
+                }
+                cx.stuck_bound_flows_mut().push((nominal_type.dupe(), u));
+                let result = flow(cx);
+                cx.stuck_bound_flows_mut().pop();
+                result
+            }
+            nominal::Id::StuckEval(nominal::StuckEvalKind::StuckEvalForRunningEvaluation(
+                evaluation,
+            )) => {
+                let (id, _) = &**evaluation;
+                let nesting = cx.running_bound_flows().get(id).copied().unwrap_or(0);
+                if 1 + nesting >= MAX_STUCK_BOUND_NESTING {
+                    return Ok(());
+                }
+                cx.running_bound_flows_mut().insert(id.dupe(), nesting + 1);
+                let result = flow(cx);
+                if nesting == 0 {
+                    cx.running_bound_flows_mut().remove(id);
+                } else {
+                    cx.running_bound_flows_mut().insert(id.dupe(), nesting);
+                }
+                result
+            }
+            _ => flow(cx),
+        }
+    }
+
+    pub(super) fn possible_concrete_types_for_optional_chain_with_env<'cx>(
+        cx: &mut Context<'cx>,
+        env: &FlowJsEnv,
+        trace: Option<DepthTrace>,
+        reason: &Reason,
+        t: &Type,
+    ) -> Result<Vec<Type>, FlowJsException> {
+        helpers::possible_concrete_types_for_optional_chain(cx, env, trace, reason, t)
+    }
+
+    pub fn possible_concrete_types_for_inspection_with_env<'cx>(
+        cx: &mut Context<'cx>,
+        env: &FlowJsEnv,
+        trace: Option<DepthTrace>,
+        reason: &Reason,
+        t: &Type,
+    ) -> Result<Vec<Type>, FlowJsException> {
+        helpers::possible_concrete_types_for_inspection(cx, env, trace, reason, t)
+    }
+
+    pub fn possible_concrete_types_for_walk_with_env<'cx>(
+        cx: &mut Context<'cx>,
+        env: &FlowJsEnv,
+        trace: Option<DepthTrace>,
+        reason: &Reason,
+        t: &Type,
+        markers: Arc<BTreeSet<SubstName>>,
+    ) -> Result<Vec<Type>, FlowJsException> {
+        helpers::possible_concrete_types_for_walk(cx, env, trace, reason, t, markers)
+    }
+
+    pub fn possible_concrete_types_for_enum_exhaustive_check_with_env<'cx>(
+        cx: &mut Context<'cx>,
+        env: &FlowJsEnv,
+        reason: &Reason,
+        t: &Type,
+    ) -> Result<Vec<Type>, FlowJsException> {
+        helpers::possible_concrete_types_for_enum_exhaustive_check(cx, env, None, reason, t)
+    }
+
+    pub fn possible_concrete_types_for_operators_checking_with_env<'cx>(
+        cx: &mut Context<'cx>,
+        env: &FlowJsEnv,
+        reason: &Reason,
+        t: &Type,
+    ) -> Result<Vec<Type>, FlowJsException> {
+        helpers::possible_concrete_types_for_operators_checking(cx, env, None, reason, t)
+    }
+
+    pub fn possible_concrete_types_for_object_assign<'cx>(
+        cx: &mut Context<'cx>,
+        env: &FlowJsEnv,
+        reason: &Reason,
+        t: &Type,
+    ) -> Result<Vec<Type>, FlowJsException> {
+        helpers::possible_concrete_types_for_object_assign(cx, env, None, reason, t)
+    }
+
+    pub fn possible_concrete_types_for_mixin_with_env<'cx>(
+        cx: &mut Context<'cx>,
+        env: &FlowJsEnv,
+        reason: &Reason,
+        t: &Type,
+    ) -> Result<Vec<Type>, FlowJsException> {
+        helpers::possible_concrete_types_for_mixin(cx, env, None, reason, t)
+    }
+
+    pub fn possible_concrete_types_for_object_values<'cx>(
+        cx: &mut Context<'cx>,
+        env: &FlowJsEnv,
+        use_op: UseOp,
+        reason: &Reason,
+        t: &Type,
+    ) -> Result<Vec<Type>, FlowJsException> {
+        helpers::possible_concrete_types_for_object_values(cx, env, None, use_op, reason, t)
+    }
+
+    fn possible_concrete_types_for_destructuring_with_env<'cx>(
+        cx: &mut Context<'cx>,
+        env: &FlowJsEnv,
+        reason: &Reason,
+        t: &Type,
+    ) -> Result<Vec<Type>, FlowJsException> {
+        helpers::possible_concrete_types_for_destructuring(cx, env, None, reason, t)
+    }
+
+    pub(super) fn possible_concrete_types_for_default_props_with_env<'cx>(
+        cx: &mut Context<'cx>,
+        env: &FlowJsEnv,
+        trace: Option<DepthTrace>,
+        reason: &Reason,
+        t: &Type,
+        keep_opaque: bool,
+    ) -> Result<Vec<Type>, FlowJsException> {
+        helpers::possible_concrete_types_for_default_props(cx, env, trace, reason, t, keep_opaque)
+    }
+
+    pub(crate) fn object_spread_with_env<'cx>(
+        cx: &mut Context<'cx>,
+        env: &FlowJsEnv,
+        use_op: UseOp,
+        reason: &Reason,
+        target: &object::spread::Target,
+        state: object::spread::State,
+        t: &Type,
+        tout: &type_collector::TypeCollector,
+    ) -> Result<(), FlowJsException> {
+        match object_kit::spread_with_env(
+            cx,
+            env,
+            DepthTrace::dummy_trace(),
+            use_op.dupe(),
+            reason,
+            target,
+            state,
+            t,
+            tout,
+        ) {
+            Ok(()) => Ok(()),
+            Err(FlowJsException::LimitExceeded) => {
+                let rl = reason_of_t(t).dupe();
+                let ru =
+                    flow_js_utils::primary_reason_of_use_op(&use_op).unwrap_or_else(|| rl.dupe());
+                let loc = helpers::pick_recursion_limit_loc(cx, &rl, &ru);
+                helpers::add_recursion_limit_error(cx, env, loc, Some(use_op))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn possible_concrete_types_for_computed_object_keys_with_env<'cx>(
+        cx: &mut Context<'cx>,
+        env: &FlowJsEnv,
+        reason: &Reason,
+        t: &Type,
+    ) -> Result<Vec<Type>, FlowJsException> {
+        helpers::possible_concrete_types_for_computed_object_keys(cx, env, None, reason, t)
+    }
+
+    pub(crate) fn reposition_for_flow<'cx>(
+        cx: &mut Context<'cx>,
+        env: &FlowJsEnv,
+        trace: Option<DepthTrace>,
+        loc: ALoc,
+        desc: Option<Option<&ReasonDesc>>,
+        annot_loc: Option<ALoc>,
+        t: Type,
+    ) -> Result<Type, FlowJsException> {
+        helpers::reposition_for_flow(cx, env, trace, loc, desc, annot_loc, t)
+    }
+
+    pub fn reposition_reason<'cx>(
+        cx: &mut Context<'cx>,
+        env: &FlowJsEnv,
+        trace: Option<DepthTrace>,
+        reason: &Reason,
+        use_desc: Option<bool>,
+        t: &Type,
+    ) -> Result<Type, FlowJsException> {
+        helpers::reposition_reason(cx, env, trace, reason, use_desc.unwrap_or(false), t)
+    }
+
+    pub fn get_statics_with_env<'cx>(
+        cx: &mut Context<'cx>,
+        env: &FlowJsEnv,
+        trace: Option<DepthTrace>,
+        use_op: &UseOp,
+        reason_op: &Reason,
+        instance: &Type,
+    ) -> Result<Vec<Type>, FlowJsException> {
+        helpers::get_statics(cx, env, trace, use_op, reason_op, instance)
+    }
+
+    pub fn get_keys_with_env<'cx>(
+        cx: &mut Context<'cx>,
+        env: &FlowJsEnv,
+        trace: Option<DepthTrace>,
+        reason_op: &Reason,
+        use_op: &UseOp,
+        t: &Type,
+        keys: &UseT<Cx>,
+        include_symbols: bool,
+    ) -> Result<(), FlowJsException> {
+        dispatch::get_keys(cx, env, trace, reason_op, use_op, t, keys, include_symbols)
+    }
+
+    pub(super) fn multiflow_subtype_with_env<'cx>(
+        cx: &mut Context<'cx>,
+        env: &FlowJsEnv,
+        trace: DepthTrace,
+        use_op: VirtualUseOp<ALoc>,
+        reason: &Reason,
+        call_args: &[CallArg],
+        funtype: &FunType,
+    ) -> Result<(), FlowJsException> {
+        multi_arg_helpers::multiflow_subtype(cx, env, trace, use_op, reason, call_args, funtype)
+    }
+
+    pub(super) fn flow_type_args_with_env<'cx>(
+        cx: &mut Context<'cx>,
+        env: &FlowJsEnv,
+        trace: DepthTrace,
+        use_op: UseOp,
+        reason1: &Reason,
+        reason2: &Reason,
+        targs1: Rc<[(SubstName, Reason, Type, Option<Polarity>)]>,
+        targs2: Rc<[(SubstName, Reason, Type, Option<Polarity>)]>,
+        strictness_kind: TypeStrictnessKind,
+    ) -> Result<(), FlowJsException> {
+        inheritance_helpers::flow_type_args(
+            cx,
+            env,
+            trace,
+            use_op,
+            reason1,
+            reason2,
+            targs1,
+            targs2,
+            strictness_kind,
+        )
+    }
+
+    pub(super) fn check_implements_with_env<'cx>(
+        cx: &mut Context<'cx>,
+        env: &FlowJsEnv,
+        trace: DepthTrace,
+        use_op: &UseOp,
+        interface: &Type,
+        implementor: &Type,
+    ) -> Result<(), FlowJsException> {
+        inheritance_helpers::check_implements(cx, env, trace, use_op, interface, implementor)
+    }
+
+    /// Externally visible check that `implementor` implements the interface `interface`.
+    /// Traps runaway recursion.
+    pub fn check_implements<'cx>(
+        cx: &mut Context<'cx>,
+        use_op: &UseOp,
+        interface: &Type,
+        implementor: &Type,
+    ) -> Result<(), FlowJsException> {
+        let env = FlowJsEnv::entry();
+        match inheritance_helpers::check_implements(
+            cx,
+            &env,
+            DepthTrace::dummy_trace(),
+            use_op,
+            interface,
+            implementor,
+        ) {
+            Ok(()) => Ok(()),
+            Err(FlowJsException::LimitExceeded) => {
+                let reason = type_util::reason_of_t(interface);
+                let use_op_reason = flow_js_utils::primary_reason_of_use_op(use_op)
+                    .unwrap_or_else(|| reason.dupe());
+                let loc = helpers::pick_recursion_limit_loc(cx, reason, &use_op_reason);
+                helpers::add_recursion_limit_error(cx, &env, loc, Some(use_op.dupe()))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    pub(super) fn instantiate_this_class_with_env<'cx>(
+        cx: &mut Context<'cx>,
+        env: &FlowJsEnv,
+        trace: DepthTrace,
+        reason_op: &Reason,
+        reason_tapp: &Reason,
+        this_t: &Type,
+        targs: Option<Rc<[Type]>>,
+        t: &Type,
+        kind: ThisTypeAppKind,
+        cont: &Cont<Cx>,
+    ) -> Result<(), FlowJsException> {
+        instantiation_helpers::instantiate_this_class(
+            cx,
+            env,
+            trace,
+            reason_op,
+            reason_tapp,
+            this_t,
+            targs,
+            t,
+            kind,
+            cont,
+        )
+    }
+
+    pub(super) fn instantiate_poly_with_targs_with_env<'cx>(
+        cx: &mut Context<'cx>,
+        env: &FlowJsEnv,
+        trace: DepthTrace,
+        use_op: UseOp,
+        reason_op: &Reason,
+        reason_tapp: &Reason,
+        unify_bounds: Option<bool>,
+        poly_t: (ALoc, Vec1<TypeParam>, Type),
+        targs: Vec<(Type, Option<ALoc>)>,
+    ) -> Result<(Type, Vec<(Type, SubstName)>), FlowJsException> {
+        let check = if unify_bounds.unwrap_or(false) {
+            TypeArgCheck::Unify
+        } else {
+            TypeArgCheck::Subtype
+        };
+        let (tparams_loc, xs, t) = poly_t;
+        flow_js_utils::instantiation_kit::instantiate_poly_with_targs::<FlowJs>(
+            cx,
+            env,
+            trace,
+            use_op,
+            reason_op,
+            reason_tapp,
+            check,
+            tparams_loc,
+            &xs,
+            t,
+            targs,
+        )
+    }
+
+    pub fn instantiate_poly_call_or_new<'cx>(
+        cx: &mut Context<'cx>,
+        env: &FlowJsEnv,
+        trace: DepthTrace,
+        poly_info: (Reason, ALoc, Vec1<TypeParam>, Type),
+        call_info: (UseOp, Reason, Option<Rc<[Targ]>>, LazyHintT<Cx>),
+        implicit_check: &dyn Fn() -> flow_typing_implicit_instantiation_check::ImplicitInstantiationCheck,
+    ) -> Result<Type, FlowJsException> {
+        instantiation_helpers::instantiate_poly_call_or_new(
+            cx,
+            env,
+            trace,
+            poly_info,
+            call_info,
+            implicit_check,
+        )
+    }
+
+    fn mk_typeapp_of_poly_with_env<'cx>(
+        cx: &mut Context<'cx>,
+        env: &FlowJsEnv,
+        trace: DepthTrace,
+        use_op: UseOp,
+        reason_op: &Reason,
+        reason_tapp: &Reason,
+        poly_id: poly::Id,
+        loc: ALoc,
+        tparams: Vec1<TypeParam>,
+        t: &Type,
+        targs: Rc<[Type]>,
+        strictness_kind: TypeStrictnessKind,
+    ) -> Result<Type, FlowJsException> {
+        flow_js_utils::instantiation_kit::mk_typeapp_of_poly_with_env::<FlowJs>(
+            cx,
+            env,
+            trace,
+            use_op,
+            reason_op,
+            reason_tapp,
+            poly_id,
+            loc,
+            &tparams,
+            t.dupe(),
+            targs,
+            strictness_kind,
+        )
+    }
+
+    // Eval methods
+    fn eval_selector_with_env<'cx>(
+        cx: &mut Context<'cx>,
+        env: &FlowJsEnv,
+        trace: Option<DepthTrace>,
+        annot: bool,
+        reason: &Reason,
+        t: &Type,
+        selector: &Selector,
+        tout: &type_collector::TypeCollector,
+        index: i32,
+    ) -> Result<(), FlowJsException> {
+        eval_helpers::eval_selector(cx, env, trace, annot, reason, t, selector, tout, index)
+    }
+
+    pub(crate) fn mk_type_destructor_with_env<'cx>(
+        cx: &mut Context<'cx>,
+        env: &FlowJsEnv,
+        trace: DepthTrace,
+        use_op: UseOp,
+        reason: &Reason,
+        t: &Type,
+        destructor: &Destructor,
+        eval_id: eval::Id,
+    ) -> Result<Type, FlowJsException> {
+        eval_helpers::mk_type_destructor(cx, env, trace, use_op, reason, t, destructor, eval_id)
+    }
+
+    pub fn mk_possibly_evaluated_destructor_for_annotations<'cx>(
+        cx: &mut Context<'cx>,
+        use_op: UseOp,
+        reason: &Reason,
+        t: &Type,
+        destructor: &Destructor,
+        eval_id: eval::Id,
+    ) -> Result<Type, FlowJsException> {
+        eval_helpers::mk_possibly_evaluated_destructor_for_annotations(
+            cx, use_op, reason, t, destructor, eval_id,
+        )
+    }
+
+    // React methods
+    pub(crate) fn react_subtype_class_component_render<'cx>(
+        cx: &mut Context<'cx>,
+        env: &FlowJsEnv,
+        trace: DepthTrace,
+        use_op: UseOp,
+        t: &Type,
+        reason_op: &Reason,
+        render_t: &Type,
+    ) -> Result<(), FlowJsException> {
+        react_kit::subtype_class_component_render(cx, env, trace, use_op, t, reason_op, render_t)
+    }
+
+    pub(crate) fn react_get_config<'cx>(
+        cx: &mut Context<'cx>,
+        env: &FlowJsEnv,
+        trace: DepthTrace,
+        t: &Type,
+        use_op: VirtualUseOp<ALoc>,
+        reason_op: &Reason,
+        cont: &Cont<Cx>,
+    ) -> Result<(), FlowJsException> {
+        react_kit::get_config(cx, env, trace, t, use_op, reason_op, cont)
+    }
+
+    // ImplicitInstantiationKit methods
+    pub(super) fn run_render_extractor_with_env<'cx>(
+        cx: &mut Context<'cx>,
+        env: &FlowJsEnv,
+        use_op: UseOp,
+        reason: &Reason,
+        t: &Type,
+    ) -> Result<Type, FlowJsException> {
+        implicit_instantiation::kit::run_render_extractor(cx, env, use_op, reason, t)
+    }
+
+    pub fn run_await<'cx>(
+        cx: &mut Context<'cx>,
+        env: &FlowJsEnv,
+        use_op: UseOp,
+        reason: &Reason,
+        t: &Type,
+    ) -> Result<Type, FlowJsException> {
+        implicit_instantiation::kit::run_await(cx, env, use_op, reason, t)
+    }
+
+    // S methods
+    fn resolve_spread_list_with_env<'cx>(
+        cx: &mut Context<'cx>,
+        env: &FlowJsEnv,
+        use_op: UseOp,
+        reason_op: &Reason,
+        unresolved_params: flow_data_structure_wrapper::list::FlowOcamlList<UnresolvedParam>,
+        literal: ArrLiteral,
+        fresh: bool,
+        kind: flow_typing_type::type_::ArrayLiteralKind,
+    ) -> Result<Type, FlowJsException> {
+        multi_arg_helpers::resolve_spread_list(
+            cx,
+            env,
+            use_op,
+            reason_op,
+            unresolved_params,
+            literal,
+            fresh,
+            kind,
+        )
+    }
+
+    pub fn possible_concrete_types_for_predicate<'cx>(
+        predicate_concretizer_variant: PredicateConcretetizerVariant,
+        cx: &mut Context<'cx>,
+        env: &FlowJsEnv,
+        reason: &Reason,
+        t: &Type,
+    ) -> Result<Vec<Type>, FlowJsException> {
+        helpers::possible_concrete_types_for_predicate(
+            predicate_concretizer_variant,
+            cx,
+            env,
+            None,
+            reason,
+            t,
+        )
+    }
+
+    pub fn possible_concrete_types_for_sentinel_prop_test<'cx>(
+        cx: &mut Context<'cx>,
+        env: &FlowJsEnv,
+        reason: &Reason,
+        t: &Type,
+    ) -> Result<Vec<Type>, FlowJsException> {
+        helpers::possible_concrete_types_for_sentinel_prop_test(cx, env, None, reason, t)
+    }
+
+    fn singleton_concrete_type_for_cjs_extract_named_exports_and_type_exports_with_env<'cx>(
+        cx: &mut Context<'cx>,
+        env: &FlowJsEnv,
+        reason: &Reason,
+        t: &Type,
+    ) -> Result<Type, FlowJsException> {
+        helpers::singleton_concrete_type_for_cjs_extract_named_exports_and_type_exports(
+            cx, env, None, reason, t,
+        )
+    }
+
+    pub fn singleton_concretize_type_for_imports_exports_with_env<'cx>(
+        cx: &mut Context<'cx>,
+        env: &FlowJsEnv,
+        reason: &Reason,
+        t: &Type,
+    ) -> Result<Type, FlowJsException> {
+        helpers::singleton_concretize_type_for_imports_exports(cx, env, None, reason, t)
+    }
+
+    fn possible_concrete_types_for_imports_exports_with_env<'cx>(
+        cx: &mut Context<'cx>,
+        env: &FlowJsEnv,
+        reason: &Reason,
+        t: &Type,
+    ) -> Result<Vec<Type>, FlowJsException> {
+        helpers::possible_concrete_types_for_imports_exports(cx, env, None, reason, t)
+    }
+
+    pub fn singleton_concrete_type_for_inspection_with_env<'cx>(
+        cx: &mut Context<'cx>,
+        env: &FlowJsEnv,
+        reason: &Reason,
+        t: &Type,
+    ) -> Result<Type, FlowJsException> {
+        helpers::singleton_concrete_type_for_inspection(cx, env, None, reason, t)
+    }
+
+    pub fn singleton_concrete_type_for_type_cast<'cx>(
+        cx: &mut Context<'cx>,
+        env: &FlowJsEnv,
+        reason: &Reason,
+        t: &Type,
+    ) -> Result<Type, FlowJsException> {
+        helpers::singleton_concrete_type_for_type_cast(cx, env, None, reason, t)
+    }
+
+    fn all_possible_concrete_types_with_env<'cx>(
+        cx: &mut Context<'cx>,
+        env: &FlowJsEnv,
+        reason: &Reason,
+        t: &Type,
+    ) -> Result<Vec<Type>, FlowJsException> {
+        helpers::all_possible_concrete_types(cx, env, None, reason, t)
+    }
+
+    fn possible_concrete_types_for_unused_promise_check_with_env<'cx>(
+        cx: &mut Context<'cx>,
+        env: &FlowJsEnv,
+        reason: &Reason,
+        t: &Type,
+    ) -> Result<Vec<Type>, FlowJsException> {
+        helpers::possible_concrete_types_for_unused_promise_check(cx, env, None, reason, t)
+    }
+
+    fn singleton_concrete_type_for_match_arg_with_env<'cx>(
+        cx: &mut Context<'cx>,
+        env: &FlowJsEnv,
+        keep_bounded: bool,
+        reason: &Reason,
+        t: &Type,
+    ) -> Result<Type, FlowJsException> {
+        helpers::singleton_concrete_type_for_match_arg(cx, env, None, keep_bounded, reason, t)
+    }
+
+    pub fn possible_concrete_types_for_match_arg_with_env<'cx>(
+        cx: &mut Context<'cx>,
+        env: &FlowJsEnv,
+        unions: Option<type_collector::TypeCollector>,
+        keep_bounded: bool,
+        intersections: MatchArgIntersections,
+        reason: &Reason,
+        t: &Type,
+    ) -> Result<Vec<Type>, FlowJsException> {
+        helpers::possible_concrete_types_for_match_arg(
+            cx,
+            env,
+            None,
+            unions,
+            keep_bounded,
+            intersections,
+            reason,
+            t,
+        )
+    }
+}
+
+/// The positions of an `infer` type in the extends type of its conditional type that imply a
+/// bound for it: the type arguments it is (with each type constructor, its type arguments and the
+/// index), whether it is a placeholder of a template literal type, and whether it is the type of
+/// a rest element or a rest parameter. Named definitions are not entered, since an `infer` type
+/// can only be written in the extends type itself.
+struct InferTypePositions<'a> {
+    name: &'a SubstName,
+    type_args: Vec<(Type, Rc<[Type]>, usize)>,
+    in_template_literal: bool,
+    in_rest: bool,
+}
+
+impl InferTypePositions<'_> {
+    fn is_infer_type(&self, t: &Type) -> bool {
+        matches!(t.deref(), TypeInner::GenericT(g) if &g.name == self.name)
+    }
+}
+
+impl TypeVisitor<()> for InferTypePositions<'_> {
+    fn type_<'cx>(&mut self, cx: &mut Context<'cx>, pole: Polarity, acc: (), t: &Type) {
+        match t.deref() {
+            TypeInner::OpenT(_) => return acc,
+            TypeInner::TypeAppT(app) => {
+                for (index, targ) in app.targs.iter().enumerate() {
+                    if self.is_infer_type(targ) {
+                        self.type_args
+                            .push((app.type_.dupe(), app.targs.dupe(), index));
+                    }
+                }
+            }
+            TypeInner::TemplateLiteralT { types, .. } => {
+                if types.iter().any(|t| self.is_infer_type(t)) {
+                    self.in_template_literal = true;
+                }
+            }
+            TypeInner::EvalT {
+                type_, defer_use_t, ..
+            } => {
+                // The first spread of a tuple type is the type the destructor applies to.
+                if let Destructor::SpreadTupleType(spread) = defer_use_t.2.deref()
+                    && (self.is_infer_type(type_)
+                        || spread.unresolved.iter().any(|param| {
+                            matches!(param, UnresolvedParam::UnresolvedSpreadArg(spread) if self.is_infer_type(&spread.0))
+                        }))
+                {
+                    self.in_rest = true;
+                }
+            }
+            TypeInner::DefT(_, def_t) => {
+                if let DefTInner::FunT(_, fun) = def_t.deref()
+                    && let Some(FunRestParam(_, _, t)) = &fun.rest_param
+                    && self.is_infer_type(t)
+                {
+                    self.in_rest = true;
+                }
+            }
+            _ => {}
+        }
+        flow_typing_visitors::type_visitor::type_default(self, cx, pole, acc, t)
+    }
+}
+
+impl FlowJs {
+    pub fn flow_p<'cx>(
+        cx: &mut Context<'cx>,
+        use_op: UseOp,
+        lower: PropPolarityMismatchObject<&Type, ALoc>,
+        upper: PropPolarityMismatchObject<&Type, ALoc>,
+        propref: &PropRef,
+        prop1: &PropertyType,
+        prop2: &PropertyType,
+    ) -> Result<(), FlowJsException> {
+        Self::flow_p_with_env(
+            cx,
+            &FlowJsEnv::entry(),
+            use_op,
+            lower,
+            upper,
+            propref,
+            prop1,
+            prop2,
+        )
+    }
+
+    pub fn get_builtin_typeapp<'cx>(
+        cx: &mut Context<'cx>,
+        reason: &Reason,
+        use_desc: Option<bool>,
+        name: &str,
+        targs: Vec<Type>,
+    ) -> Type {
+        Self::get_builtin_typeapp_with_env(cx, &FlowJsEnv::entry(), reason, use_desc, name, targs)
+    }
+
+    pub fn get_builtin_react_typeapp<'cx>(
+        cx: &mut Context<'cx>,
+        reason: &Reason,
+        use_desc: Option<bool>,
+        purpose: ExpectedModulePurpose,
+        targs: Vec<Type>,
+    ) -> Result<Type, FlowJsException> {
+        Self::get_builtin_react_typeapp_with_env(
+            cx,
+            &FlowJsEnv::entry(),
+            None,
+            reason,
+            use_desc,
+            purpose,
+            targs,
+        )
+    }
+
+    pub fn speculative_subtyping_succeeds<'cx>(
+        cx: &mut Context<'cx>,
+        t1: &Type,
+        t2: &Type,
+    ) -> Result<bool, JobError> {
+        Self::speculative_subtyping_succeeds_with_env(cx, &FlowJsEnv::entry(), t1, t2)
+    }
+
+    pub fn possible_concrete_types_for_inspection<'cx>(
+        cx: &mut Context<'cx>,
+        reason: &Reason,
+        t: &Type,
+    ) -> Result<Vec<Type>, FlowJsException> {
+        Self::possible_concrete_types_for_inspection_with_env(
+            cx,
+            &FlowJsEnv::entry(),
+            None,
+            reason,
+            t,
+        )
+    }
+
+    /// The bound of the type parameter `name`, named at `name_loc`, of an `infer` type whose bound
+    /// is implied by its positions in the extends type of its conditional type (see
+    /// `infer_type_implied_bound`). The extends type is converted after its `infer` types, so the
+    /// bound is computed when it is first needed.
+    pub fn mk_infer_type_implied_bound<'cx>(
+        cx: &mut Context<'cx>,
+        reason: Reason,
+        name_loc: ALoc,
+        name: SubstName,
+    ) -> Type {
+        let extends_t = cx.infer_extends_type_cell(name_loc);
+        flow_typing_tvar::mk_fully_resolved_lazy(cx, reason.dupe(), false, move |cx| {
+            let Some(extends_t) = extends_t.borrow().clone() else {
+                return Ok(mixed_t::why(reason));
+            };
+            flow_js_utils::flow_js_result_to_job_error(Self::infer_type_implied_bound(
+                cx, None, &reason, &name, &extends_t,
+            ))
+        })
+    }
+
+    /// The type parameter named `name` whose bound refers to the parameter itself through deferred
+    /// positions, as `T` in `<T extends Array<T>>`, for the references in bounds made before its
+    /// own. Its bound is a type variable resolved lazily to the type that `bound` holds once that
+    /// bound is made, and forced once the component that makes it is resolved, before anything
+    /// looks into the bound. Like a reference to a recursive type alias, resolving it looks into
+    /// the bound, and into the bounds of the type parameters it is, so a bound that needs itself to
+    /// be looked into, as `T extends Get<T>` with `type Get<X> = X['a']`, or that is a parameter of
+    /// its own cycle, as `T extends Id<T>` with `type Id<X> = X`, is a trivially recursive
+    /// definition.
+    pub fn mk_recursive_tparam<'cx>(
+        cx: &mut Context<'cx>,
+        reason: Reason,
+        name: SubstName,
+        bound: Rc<RefCell<Option<Type>>>,
+    ) -> TypeParam {
+        let bound_reason = reason.dupe();
+        let bound = flow_typing_tvar::mk_fully_resolved_lazy(cx, reason.dupe(), true, move |cx| {
+            let Some(bound) = bound.borrow().dupe() else {
+                return Ok(cx.on_cyclic_tvar_error(bound_reason));
+            };
+            let mut pending = flow_js_utils::flow_js_result_to_job_error(
+                Self::possible_concrete_types_for_inspection(cx, &bound_reason, &bound),
+            )?;
+            let mut seen = BTreeSet::new();
+            while let Some(t) = pending.pop() {
+                if let TypeInner::GenericT(
+                    deref!(GenericTData {
+                        id,
+                        bound: generic_bound,
+                        ..
+                    }),
+                ) = t.deref()
+                    && seen.insert(id.clone())
+                {
+                    pending.extend(flow_js_utils::flow_js_result_to_job_error(
+                        Self::possible_concrete_types_for_inspection(
+                            cx,
+                            &bound_reason,
+                            generic_bound,
+                        ),
+                    )?);
+                }
+            }
+            Ok(bound)
+        });
+        TypeParam::new(TypeParamInner {
+            reason,
+            name,
+            bound,
+            polarity: None,
+            default: None,
+            is_this: false,
+            is_const: false,
+            recursive: true,
+        })
+    }
+
+    /// Whether the bound of the type parameter of an `infer` type is the one made by
+    /// `mk_infer_type_implied_bound`: a type variable with the reason of the type parameter, which
+    /// no written bound has. That bound is computed from the extends type the `infer` type was
+    /// written in, so a conditional type whose extends type is substituted computes it again from
+    /// the substituted one.
+    pub fn is_infer_type_implied_bound(tparam: &TypeParam) -> bool {
+        matches!(tparam.bound.deref(), TypeInner::OpenT(tvar) if tvar.reason() == &tparam.reason)
+    }
+
+    /// The bound that the type parameter `name` of an `infer` type without a bound of its own has
+    /// from its positions in the extends type `extends_t` of its conditional type, as in
+    /// TypeScript: the intersection of the bound of each type parameter it is passed to as a type
+    /// argument, with the other type arguments (or their defaults) in place of their type
+    /// parameters; `string` if it is a placeholder of a template literal type; and
+    /// `ReadonlyArray<mixed>` if it is the type of a rest element or a rest parameter. `mixed` if
+    /// it has none.
+    pub fn infer_type_implied_bound<'cx>(
+        cx: &mut Context<'cx>,
+        use_op: Option<&UseOp>,
+        reason: &Reason,
+        name: &SubstName,
+        extends_t: &Type,
+    ) -> Result<Type, FlowJsException> {
+        let mut positions = InferTypePositions {
+            name,
+            type_args: Vec::new(),
+            in_template_literal: false,
+            in_rest: false,
+        };
+        positions.type_(cx, Polarity::Positive, (), extends_t);
+        let InferTypePositions {
+            type_args,
+            in_template_literal,
+            in_rest,
+            ..
+        } = positions;
+        let mut bounds = Vec::new();
+        if in_template_literal {
+            bounds.push(str_module_t::why(reason.dupe()));
+        }
+        if in_rest {
+            bounds.push(Type::new(TypeInner::DefT(
+                reason.dupe().replace_desc(None),
+                DefT::new(DefTInner::ArrT(Rc::new(ArrType::ROArrayAT(Box::new(
+                    ROArrayATData {
+                        elem_t: mixed_t::why(reason.dupe()),
+                        react_dro: None,
+                        literal: ArrLiteral::NonLiteral,
+                    },
+                ))))),
+            )));
+        }
+        for (c, targs, index) in type_args {
+            let ts = Self::possible_concrete_types_for_inspection(cx, reason, &c)?;
+            let [t] = &ts[..] else { continue };
+            let TypeInner::DefT(_, def_t) = t.deref() else {
+                continue;
+            };
+            let DefTInner::PolyT(poly) = def_t.deref() else {
+                continue;
+            };
+            let Some(tparam) = poly.tparams.get(index) else {
+                continue;
+            };
+            let mut subst_map: FlowOrdMap<SubstName, Type> = FlowOrdMap::new();
+            for (i, tp) in poly.tparams.iter().enumerate() {
+                let targ = match (targs.get(i), &tp.default) {
+                    (Some(targ), _) => targ.dupe(),
+                    (None, Some(default)) => type_subst::subst(
+                        cx,
+                        use_op.duped(),
+                        true,
+                        false,
+                        type_subst::Purpose::Normal,
+                        &subst_map,
+                        default.dupe(),
+                    ),
+                    (None, None) => break,
+                };
+                subst_map.insert(tp.name.dupe(), targ);
+            }
+            let bound = type_subst::subst(
+                cx,
+                use_op.duped(),
+                true,
+                false,
+                type_subst::Purpose::Normal,
+                &subst_map,
+                tparam.bound.dupe(),
+            );
+            // A bound that is the `infer` type itself says nothing about it.
+            if matches!(bound.deref(), TypeInner::GenericT(g) if &g.name == name)
+                || matches!(bound.deref(), TypeInner::DefT(_, def_t)
+                    if matches!(def_t.deref(), DefTInner::MixedT(MixedFlavor::MixedEverything, _)))
+            {
+                continue;
+            }
+            bounds.push(bound);
+        }
+        // As TypeScript reduces the intersection (`string & ("a" | "b")` is `"a" | "b"`), a bound
+        // that another one is a subtype of is left out.
+        let mut narrowest: Vec<Type> = Vec::new();
+        for bound in bounds {
+            let mut is_wider = false;
+            for kept in &narrowest {
+                if helpers::speculative_subtyping_succeeds(cx, &FlowJsEnv::entry(), kept, &bound)? {
+                    is_wider = true;
+                    break;
+                }
+            }
+            if is_wider {
+                continue;
+            }
+            let mut still_narrowest = Vec::with_capacity(narrowest.len() + 1);
+            for kept in narrowest {
+                if !helpers::speculative_subtyping_succeeds(cx, &FlowJsEnv::entry(), &bound, &kept)?
+                {
+                    still_narrowest.push(kept);
+                }
+            }
+            still_narrowest.push(bound);
+            narrowest = still_narrowest;
+        }
+        let mut bounds = narrowest.into_iter();
+        Ok(match (bounds.next(), bounds.next()) {
+            (None, _) => mixed_t::why(reason.dupe()),
+            (Some(bound), None) => bound,
+            (Some(t0), Some(t1)) => Type::new(TypeInner::IntersectionT(
+                reason.dupe(),
+                inter_rep::make(t0, t1, bounds.collect()),
+            )),
+        })
+    }
+
+    pub fn possible_concrete_types_for_enum_exhaustive_check<'cx>(
+        cx: &mut Context<'cx>,
+        reason: &Reason,
+        t: &Type,
+    ) -> Result<Vec<Type>, FlowJsException> {
+        Self::possible_concrete_types_for_enum_exhaustive_check_with_env(
+            cx,
+            &FlowJsEnv::entry(),
+            reason,
+            t,
+        )
+    }
+
+    pub fn possible_concrete_types_for_operators_checking<'cx>(
+        cx: &mut Context<'cx>,
+        reason: &Reason,
+        t: &Type,
+    ) -> Result<Vec<Type>, FlowJsException> {
+        Self::possible_concrete_types_for_operators_checking_with_env(
+            cx,
+            &FlowJsEnv::entry(),
+            reason,
+            t,
+        )
+    }
+
+    pub fn possible_concrete_types_for_destructuring<'cx>(
+        cx: &mut Context<'cx>,
+        reason: &Reason,
+        t: &Type,
+    ) -> Result<Vec<Type>, FlowJsException> {
+        Self::possible_concrete_types_for_destructuring_with_env(cx, &FlowJsEnv::entry(), reason, t)
+    }
+
+    pub fn possible_concrete_types_for_computed_object_keys<'cx>(
+        cx: &mut Context<'cx>,
+        reason: &Reason,
+        t: &Type,
+    ) -> Result<Vec<Type>, FlowJsException> {
+        Self::possible_concrete_types_for_computed_object_keys_with_env(
+            cx,
+            &FlowJsEnv::entry(),
+            reason,
+            t,
+        )
+    }
+
+    pub fn eval_selector<'cx>(
+        cx: &mut Context<'cx>,
+        trace: Option<DepthTrace>,
+        annot: bool,
+        reason: &Reason,
+        t: &Type,
+        selector: &Selector,
+        tout: &type_collector::TypeCollector,
+        index: i32,
+    ) -> Result<(), FlowJsException> {
+        Self::eval_selector_with_env(
+            cx,
+            &FlowJsEnv::entry(),
+            trace,
+            annot,
+            reason,
+            t,
+            selector,
+            tout,
+            index,
+        )
+    }
+
+    pub fn resolve_spread_list<'cx>(
+        cx: &mut Context<'cx>,
+        use_op: UseOp,
+        reason_op: &Reason,
+        unresolved_params: flow_data_structure_wrapper::list::FlowOcamlList<UnresolvedParam>,
+        literal: ArrLiteral,
+        fresh: bool,
+        kind: flow_typing_type::type_::ArrayLiteralKind,
+    ) -> Result<Type, FlowJsException> {
+        Self::resolve_spread_list_with_env(
+            cx,
+            &FlowJsEnv::entry(),
+            use_op,
+            reason_op,
+            unresolved_params,
+            literal,
+            fresh,
+            kind,
+        )
+    }
+
+    pub fn singleton_concrete_type_for_cjs_extract_named_exports_and_type_exports<'cx>(
+        cx: &mut Context<'cx>,
+        reason: &Reason,
+        t: &Type,
+    ) -> Result<Type, FlowJsException> {
+        Self::singleton_concrete_type_for_cjs_extract_named_exports_and_type_exports_with_env(
+            cx,
+            &FlowJsEnv::entry(),
+            reason,
+            t,
+        )
+    }
+
+    pub fn singleton_concretize_type_for_imports_exports<'cx>(
+        cx: &mut Context<'cx>,
+        reason: &Reason,
+        t: &Type,
+    ) -> Result<Type, FlowJsException> {
+        Self::singleton_concretize_type_for_imports_exports_with_env(
+            cx,
+            &FlowJsEnv::entry(),
+            reason,
+            t,
+        )
+    }
+
+    pub fn possible_concrete_types_for_imports_exports<'cx>(
+        cx: &mut Context<'cx>,
+        reason: &Reason,
+        t: &Type,
+    ) -> Result<Vec<Type>, FlowJsException> {
+        Self::possible_concrete_types_for_imports_exports_with_env(
+            cx,
+            &FlowJsEnv::entry(),
+            reason,
+            t,
+        )
+    }
+
+    pub fn singleton_concrete_type_for_inspection<'cx>(
+        cx: &mut Context<'cx>,
+        reason: &Reason,
+        t: &Type,
+    ) -> Result<Type, FlowJsException> {
+        Self::singleton_concrete_type_for_inspection_with_env(cx, &FlowJsEnv::entry(), reason, t)
+    }
+
+    pub fn all_possible_concrete_types<'cx>(
+        cx: &mut Context<'cx>,
+        reason: &Reason,
+        t: &Type,
+    ) -> Result<Vec<Type>, FlowJsException> {
+        Self::all_possible_concrete_types_with_env(cx, &FlowJsEnv::entry(), reason, t)
+    }
+
+    pub fn possible_concrete_types_for_unused_promise_check<'cx>(
+        cx: &mut Context<'cx>,
+        reason: &Reason,
+        t: &Type,
+    ) -> Result<Vec<Type>, FlowJsException> {
+        Self::possible_concrete_types_for_unused_promise_check_with_env(
+            cx,
+            &FlowJsEnv::entry(),
+            reason,
+            t,
+        )
+    }
+
+    pub fn check_super_type<'cx>(
+        cx: &mut Context<'cx>,
+        use_op: UseOp,
+        reason: &Reason,
+        derived: &DerivedType,
+        super_t: &Type,
+    ) -> Result<(), FlowJsException> {
+        inheritance_helpers::check_super_type(
+            cx,
+            &FlowJsEnv::entry(),
+            use_op,
+            reason,
+            derived,
+            super_t,
+        )
+    }
+
+    pub fn singleton_concrete_type_for_match_arg<'cx>(
+        cx: &mut Context<'cx>,
+        keep_bounded: bool,
+        reason: &Reason,
+        t: &Type,
+    ) -> Result<Type, FlowJsException> {
+        Self::singleton_concrete_type_for_match_arg_with_env(
+            cx,
+            &FlowJsEnv::entry(),
+            keep_bounded,
+            reason,
+            t,
+        )
+    }
+
+    pub fn possible_concrete_types_for_match_arg<'cx>(
+        cx: &mut Context<'cx>,
+        keep_bounded: bool,
+        reason: &Reason,
+        t: &Type,
+    ) -> Result<Vec<Type>, FlowJsException> {
+        Self::possible_concrete_types_for_match_arg_with_env(
+            cx,
+            &FlowJsEnv::entry(),
+            None,
+            keep_bounded,
+            MatchArgIntersections::Reduce,
+            reason,
+            t,
+        )
+    }
+}
+
+// ======================================================================
+// Top-level re-exports
+// ======================================================================
+
+pub fn flow_with_env<'cx>(
+    cx: &mut Context<'cx>,
+    env: &FlowJsEnv,
+    (l, u): (&Type, &UseT<Cx>),
+) -> Result<(), FlowJsException> {
+    FlowJs::flow_with_env(cx, env, l, u)
+}
+
+pub fn flow_t_with_env<'cx>(
+    cx: &mut Context<'cx>,
+    env: &FlowJsEnv,
+    (t1, t2): (&Type, &Type),
+) -> Result<(), FlowJsException> {
+    FlowJs::flow_t_with_env(cx, env, t1, t2)
+}
+
+pub fn subst<'cx>(
+    cx: &mut Context<'cx>,
+    use_op: Option<UseOp>,
+    force: Option<bool>,
+    purpose: Option<type_subst::Purpose>,
+    map: &FlowOrdMap<subst_name::SubstName, Type>,
+    t: Type,
+) -> Type {
+    type_subst::subst(
+        cx,
+        use_op,
+        force.unwrap_or(true),
+        false,
+        purpose.unwrap_or(type_subst::Purpose::Normal),
+        map,
+        t,
+    )
+}
+
+fn mk_default<'cx>(
+    cx: &mut Context<'cx>,
+    env: &FlowJsEnv,
+    reason: &Reason,
+    d: &flow_typing_default::Default<Type>,
+) -> Result<Type, FlowJsException> {
+    flow_typing_default::fold(
+        d,
+        &|t: &Type| -> Result<Type, FlowJsException> { Ok(t.dupe()) },
+        &|t1: Result<Type, FlowJsException>,
+          t2: Result<Type, FlowJsException>|
+         -> Result<Type, FlowJsException> {
+            let t1 = t1?;
+            let t2 = t2?;
+            let collector = type_collector::TypeCollector::create();
+            collector.add(t1);
+            collector.add(t2);
+            Ok(collector
+                .union_opt(reason.dupe())
+                .unwrap_or_else(|| tvar_resolver::default_no_lowers(reason)))
+        },
+        &mut |r: Reason,
+              t: Result<Type, FlowJsException>,
+              sel: Selector|
+         -> Result<Type, FlowJsException> {
+            let t = t?;
+            tvar_resolver::collect_and_fully_resolve_where(cx, r.dupe(), |cx, tout| {
+                FlowJs::eval_selector_with_env(
+                    cx,
+                    env,
+                    None,
+                    false,
+                    &r,
+                    &t,
+                    &sel,
+                    tout,
+                    flow_common::reason::mk_id() as i32,
+                )
+            })
+        },
+    )
+}
+
+// Export some functions without the trace parameter
+
+fn get_builtin_type_with_env<'cx>(
+    cx: &mut Context<'cx>,
+    env: &FlowJsEnv,
+    reason: &Reason,
+    use_desc: Option<bool>,
+    x: &str,
+) -> Result<Type, FlowJsException> {
+    FlowJs::get_builtin_type_with_env(cx, env, None, reason, use_desc, x)
+}
+
+fn get_builtin_react_type_with_env<'cx>(
+    cx: &mut Context<'cx>,
+    env: &FlowJsEnv,
+    reason: &Reason,
+    use_desc: Option<bool>,
+    purpose: ExpectedModulePurpose,
+) -> Result<Type, FlowJsException> {
+    FlowJs::get_builtin_react_type_with_env(cx, env, None, reason, use_desc, purpose)
+}
+
+pub fn filter_optional_with_env<'cx>(
+    cx: &mut Context<'cx>,
+    env: &FlowJsEnv,
+    reason: &Reason,
+    opt_t: &Type,
+) -> Result<Type, FlowJsException> {
+    FlowJs::filter_optional_with_env(cx, env, None, reason, opt_t)
+}
+
+pub fn unify_with_env<'cx>(
+    cx: &mut Context<'cx>,
+    env: &FlowJsEnv,
+    use_op: Option<UseOp>,
+    t1: &Type,
+    t2: &Type,
+) -> Result<(), FlowJsException> {
+    FlowJs::unify_with_env(cx, env, use_op, UnifyCause::Uncategorized, t1, t2)
+}
+
+pub fn reposition_with_env<'cx>(
+    cx: &mut Context<'cx>,
+    env: &FlowJsEnv,
+    loc: ALoc,
+    t: Type,
+) -> Result<Type, FlowJsException> {
+    FlowJs::reposition_with_env(cx, env, None, loc, None, None, t)
+}
+
+fn mk_typeapp_instance_annot_with_env<'cx>(
+    cx: &mut Context<'cx>,
+    env: &FlowJsEnv,
+    use_op: UseOp,
+    reason_op: &Reason,
+    reason_tapp: &Reason,
+    from_value: bool,
+    c: &Type,
+    ts: Rc<[Type]>,
+    strictness_kind: TypeStrictnessKind,
+) -> Result<Type, FlowJsException> {
+    FlowJs::mk_typeapp_instance_annot_with_env(
+        cx,
+        env,
+        None,
+        use_op,
+        reason_op,
+        reason_tapp,
+        from_value,
+        None,
+        c,
+        ts,
+        strictness_kind,
+    )
+}
+fn mk_type_destructor_with_env<'cx>(
+    cx: &mut Context<'cx>,
+    env: &FlowJsEnv,
+    use_op: UseOp,
+    reason: &Reason,
+    t: &Type,
+    d: &Destructor,
+    id: eval::Id,
+) -> Result<Type, FlowJsException> {
+    match FlowJs::mk_type_destructor_with_env(
+        cx,
+        env,
+        DepthTrace::dummy_trace(),
+        use_op.dupe(),
+        reason,
+        t,
+        d,
+        id.dupe(),
+    ) {
+        Ok(result) => Ok(result),
+        Err(FlowJsException::LimitExceeded) => {
+            helpers::add_recursion_limit_error(cx, env, reason.loc().dupe(), Some(use_op))?;
+            let result = any_t::why(AnySource::AnyError(None), reason.dupe());
+            cx.add_evaluated(id, result.dupe());
+            Ok(result)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+// exporting this for convenience
+pub fn add_output_with_env<'cx>(
+    cx: &mut Context<'cx>,
+    env: &FlowJsEnv,
+    msg: ErrorMessage<ALoc>,
+) -> Result<(), FlowJsException> {
+    flow_js_utils::add_output_with_env(cx, env, msg)
+}
+
+pub fn flow<'cx>(cx: &mut Context<'cx>, pair: (&Type, &UseT<Cx>)) -> Result<(), FlowJsException> {
+    flow_with_env(cx, &FlowJsEnv::entry(), pair)
+}
+
+pub fn get_builtin_type<'cx>(
+    cx: &mut Context<'cx>,
+    reason: &Reason,
+    use_desc: Option<bool>,
+    x: &str,
+) -> Result<Type, FlowJsException> {
+    get_builtin_type_with_env(cx, &FlowJsEnv::entry(), reason, use_desc, x)
+}
+
+pub fn unify<'cx>(
+    cx: &mut Context<'cx>,
+    use_op: Option<UseOp>,
+    t1: &Type,
+    t2: &Type,
+) -> Result<(), FlowJsException> {
+    unify_with_env(cx, &FlowJsEnv::entry(), use_op, t1, t2)
+}
+
+pub fn mk_type_destructor<'cx>(
+    cx: &mut Context<'cx>,
+    use_op: UseOp,
+    reason: &Reason,
+    t: &Type,
+    d: &Destructor,
+    id: eval::Id,
+) -> Result<Type, FlowJsException> {
+    mk_type_destructor_with_env(cx, &FlowJsEnv::entry(), use_op, reason, t, d, id)
+}
+
+// Non-speculating entry points
+//
+// These wrappers are called from checker entry points (statement.rs, merge.rs,
+// env_resolution.rs, ...), which by definition are not inside a speculation
+// branch: taking no [FlowJsEnv] is what makes that true, so no error can be
+// deferred to a branch. For WorkerCanceled, TimedOut and DebugThrow they
+// propagate via JobError, so the type system enforces propagation up to the
+// per-file boundary in mk_check. Anything else is a bug and panics.
+
+pub fn flow_non_speculating<'cx>(
+    cx: &mut Context<'cx>,
+    (l, u): (&Type, &UseT<Cx>),
+) -> Result<(), JobError> {
+    match flow_with_env(cx, &FlowJsEnv::entry(), (l, u)) {
+        Ok(()) => Ok(()),
+        Err(FlowJsException::WorkerCanceled(c)) => Err(JobError::Canceled(c)),
+        Err(FlowJsException::TimedOut(t)) => Err(JobError::TimedOut(t)),
+        Err(FlowJsException::DebugThrow { loc }) => Err(JobError::DebugThrow { loc }),
+        Err(err) => panic!("Non speculating: {:?}", err),
+    }
+}
+
+pub fn object_spread_non_speculating<'cx>(
+    cx: &mut Context<'cx>,
+    use_op: UseOp,
+    reason: &Reason,
+    target: &object::spread::Target,
+    state: object::spread::State,
+    t: &Type,
+    tout: &type_collector::TypeCollector,
+) -> Result<(), JobError> {
+    flow_js_utils::flow_js_result_to_job_error(FlowJs::object_spread_with_env(
+        cx,
+        &FlowJsEnv::entry(),
+        use_op,
+        reason,
+        target,
+        state,
+        t,
+        tout,
+    ))
+}
+
+pub fn flow_t_non_speculating<'cx>(
+    cx: &mut Context<'cx>,
+    (t1, t2): (&Type, &Type),
+) -> Result<(), JobError> {
+    match flow_t_with_env(cx, &FlowJsEnv::entry(), (t1, t2)) {
+        Ok(()) => Ok(()),
+        Err(FlowJsException::WorkerCanceled(c)) => Err(JobError::Canceled(c)),
+        Err(FlowJsException::TimedOut(t)) => Err(JobError::TimedOut(t)),
+        Err(FlowJsException::DebugThrow { loc }) => Err(JobError::DebugThrow { loc }),
+        Err(err) => panic!("Non speculating: {:?}", err),
+    }
+}
+
+pub fn mk_default_non_speculating<'cx>(
+    cx: &mut Context<'cx>,
+    reason: &Reason,
+    d: &flow_typing_default::Default<Type>,
+) -> Result<Type, JobError> {
+    flow_js_utils::flow_js_result_to_job_error(mk_default(cx, &FlowJsEnv::entry(), reason, d))
+}
+
+pub fn get_builtin_type_non_speculating<'cx>(
+    cx: &mut Context<'cx>,
+    reason: &Reason,
+    use_desc: Option<bool>,
+    x: &str,
+) -> Result<Type, JobError> {
+    flow_js_utils::flow_js_result_to_job_error(get_builtin_type_with_env(
+        cx,
+        &FlowJsEnv::entry(),
+        reason,
+        use_desc,
+        x,
+    ))
+}
+
+pub fn get_builtin_react_type_non_speculating<'cx>(
+    cx: &mut Context<'cx>,
+    reason: &Reason,
+    use_desc: Option<bool>,
+    purpose: ExpectedModulePurpose,
+) -> Result<Type, JobError> {
+    flow_js_utils::flow_js_result_to_job_error(get_builtin_react_type_with_env(
+        cx,
+        &FlowJsEnv::entry(),
+        reason,
+        use_desc,
+        purpose,
+    ))
+}
+
+pub fn unify_non_speculating<'cx>(
+    cx: &mut Context<'cx>,
+    use_op: Option<UseOp>,
+    t1: &Type,
+    t2: &Type,
+) -> Result<(), JobError> {
+    match unify_with_env(cx, &FlowJsEnv::entry(), use_op, t1, t2) {
+        Ok(()) => Ok(()),
+        Err(FlowJsException::WorkerCanceled(c)) => Err(JobError::Canceled(c)),
+        Err(FlowJsException::TimedOut(t)) => Err(JobError::TimedOut(t)),
+        Err(FlowJsException::DebugThrow { loc }) => Err(JobError::DebugThrow { loc }),
+        Err(err) => panic!("Non speculating: {:?}", err),
+    }
+}
+
+pub fn reposition_non_speculating<'cx>(
+    cx: &mut Context<'cx>,
+    loc: ALoc,
+    t: Type,
+) -> Result<Type, JobError> {
+    flow_js_utils::flow_js_result_to_job_error(reposition_with_env(cx, &FlowJsEnv::entry(), loc, t))
+}
+
+pub fn filter_optional_non_speculating<'cx>(
+    cx: &mut Context<'cx>,
+    reason: &Reason,
+    opt_t: &Type,
+) -> Result<Type, JobError> {
+    flow_js_utils::flow_js_result_to_job_error(filter_optional_with_env(
+        cx,
+        &FlowJsEnv::entry(),
+        reason,
+        opt_t,
+    ))
+}
+
+pub fn get_proto_non_speculating<'cx>(
+    cx: &mut Context<'cx>,
+    reason_op: &Reason,
+    t: &Type,
+) -> Result<Vec<Type>, JobError> {
+    let protos = type_collector::TypeCollector::create();
+    flow_js_utils::flow_js_result_to_job_error(helpers::get_proto(
+        cx,
+        &FlowJsEnv::entry(),
+        None,
+        reason_op,
+        t,
+        &protos,
+    ))?;
+    Ok(protos.collect_to_vec())
+}
+
+pub fn mk_typeapp_instance_annot_non_speculating<'cx>(
+    cx: &mut Context<'cx>,
+    use_op: UseOp,
+    reason_op: &Reason,
+    reason_tapp: &Reason,
+    from_value: bool,
+    c: &Type,
+    ts: Rc<[Type]>,
+    strictness_kind: TypeStrictnessKind,
+) -> Result<Type, JobError> {
+    flow_js_utils::flow_js_result_to_job_error(mk_typeapp_instance_annot_with_env(
+        cx,
+        &FlowJsEnv::entry(),
+        use_op,
+        reason_op,
+        reason_tapp,
+        from_value,
+        c,
+        ts,
+        strictness_kind,
+    ))
+}
+
+pub fn add_output_non_speculating<'cx>(cx: &mut Context<'cx>, msg: ErrorMessage<ALoc>) {
+    flow_js_utils::add_output_non_speculating(cx, msg)
+}

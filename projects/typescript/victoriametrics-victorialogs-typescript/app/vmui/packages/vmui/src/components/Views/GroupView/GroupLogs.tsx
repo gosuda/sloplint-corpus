@@ -1,0 +1,165 @@
+import { createPortal, FC, useEffect, useMemo, useState, RefObject } from "preact/compat";
+import "./style.scss";
+import { Logs } from "../../../api/types";
+import { groupByMultipleKeys } from "../../../utils/array";
+import Tooltip from "../../Main/Tooltip/Tooltip";
+import GroupLogsItem from "./GroupLogsItem";
+import Button from "../../Main/Button/Button";
+import { CollapseIcon, ExpandIcon } from "../../Main/Icons";
+import { useSearchParams } from "react-router-dom";
+import { getStreamPairs } from "../../../utils/logs";
+import GroupLogsConfigurators
+  from "./GroupLogsConfigurators/GroupLogsConfigurators";
+import GroupLogsHeader from "./GroupLogsHeader";
+import { LOGS_DISPLAY_FIELDS, LOGS_GROUP_BY, LOGS_URL_PARAMS, WITHOUT_GROUPING } from "../../../constants/logs";
+import Pagination from "../../Main/Pagination/Pagination";
+import SelectLimit from "../../Main/Pagination/SelectLimit/SelectLimit";
+import { usePaginateGroups } from "./hooks/usePaginateGroups";
+import { GroupLogsType } from "../../../types";
+import useDeviceDetect from "../../../hooks/useDeviceDetect";
+import GroupLogsItemWrapper from "./GroupLogsItemWrapper";
+import { TimeParams } from "../../../types";
+import { useGroupExpansion } from "./hooks/useGroupExpansion";
+
+interface Props {
+  logs: Logs[];
+  settingsRef: RefObject<HTMLElement>;
+  period: TimeParams;
+}
+
+const GroupLogs: FC<Props> = ({ logs, settingsRef, period }) => {
+  const { isMobile } = useDeviceDetect();
+  const [searchParams, setSearchParams] = useSearchParams();
+
+  const [page, setPage] = useState(1);
+
+  const groupBy = searchParams.get(LOGS_URL_PARAMS.GROUP_BY) || LOGS_GROUP_BY;
+  const displayFieldsString = searchParams.get(LOGS_URL_PARAMS.DISPLAY_FIELDS) || LOGS_DISPLAY_FIELDS;
+  const displayFields = useMemo(() => displayFieldsString.split(","), [displayFieldsString]);
+
+  const rowsPerPageRaw = searchParams.get(LOGS_URL_PARAMS.ROWS_PER_PAGE);
+  const rowsPerPageNum = rowsPerPageRaw ? Number(rowsPerPageRaw) : 100;
+  const rowsPerPage = isNaN(rowsPerPageNum) ? 0 : rowsPerPageNum;
+
+  const groupData: GroupLogsType[] = useMemo(() => {
+    return groupByMultipleKeys(logs, [groupBy]).map((item) => {
+      const streamValue = item.values[0]?.[groupBy] || "";
+      const pairs = getStreamPairs(streamValue);
+      const values = item.values;
+
+      return {
+        keys: item.keys,
+        keysString: JSON.stringify(item.keys),
+        values,
+        pairs,
+        total: values.length,
+      };
+    }).sort((a, b) => b.total - a.total); // groups sorting
+  }, [logs, groupBy]);
+
+  const {
+    allCollapsed,
+    collapsedGroups,
+    allGroupsExpanded,
+    handleChangeExpand,
+    handleToggleExpandAll,
+  } = useGroupExpansion(groupData);
+
+  const paginatedGroups = usePaginateGroups(groupData, page, rowsPerPage);
+
+  const handleSetRowsPerPage = (limit?: number) => {
+    if (limit) {
+      searchParams.set(LOGS_URL_PARAMS.ROWS_PER_PAGE, String(limit));
+    } else {
+      searchParams.set(LOGS_URL_PARAMS.ROWS_PER_PAGE, "all");
+    }
+
+    setSearchParams(searchParams);
+  };
+
+  const handlePageChange = (newPage: number) => {
+    setPage(newPage);
+    window.scrollTo({ top: 0 });
+  };
+
+  useEffect(() => {
+    setPage(1);
+  }, [rowsPerPage, groupData]);
+
+  return (
+    <>
+      <div className="vm-group-logs">
+        {paginatedGroups.map((group, groupN) => (
+          <div
+            className="vm-group-logs-section"
+            key={group.keysString}
+          >
+            <GroupLogsItemWrapper
+              groupBy={groupBy}
+              expand={!allCollapsed && !collapsedGroups.has(group.keysString)}
+              onExpandChange={handleChangeExpand(group.keysString)}
+              header={(
+                <GroupLogsHeader
+                  group={group}
+                  index={groupN}
+                />
+              )}
+            >
+              <div className="vm-group-logs-section-rows">
+                {group.values.map((log, rowN) => (
+                  <GroupLogsItem
+                    key={`${groupN}_${rowN}_${log._time}`}
+                    log={log}
+                    displayFields={displayFields}
+                  />
+                ))}
+              </div>
+            </GroupLogsItemWrapper>
+          </div>
+        ))}
+
+        <Pagination
+          currentPage={page}
+          totalItems={logs.length}
+          itemsPerPage={rowsPerPage || Infinity}
+          onPageChange={handlePageChange}
+        />
+      </div>
+
+
+      {settingsRef.current && createPortal((
+        <div className="vm-group-logs-header">
+          <div className="vm-bar-hits-stats">
+            {!isMobile && (
+              <>
+                <div className="vm-bar-hits-stats__item">Total logs returned: <b>{logs.length}</b></div>
+                <div className="vm-bar-hits-stats__item">Total groups: <b>{groupData.length}</b></div>
+              </>
+            )}
+            <SelectLimit
+              allowUnlimited
+              limit={rowsPerPage}
+              onChange={handleSetRowsPerPage}
+            />
+          </div>
+          {groupBy !== WITHOUT_GROUPING && (
+            <Tooltip title={allGroupsExpanded ? "Collapse All" : "Expand All"}>
+              <Button
+                variant="text"
+                startIcon={allGroupsExpanded ? <CollapseIcon/> : <ExpandIcon/>}
+                onClick={handleToggleExpandAll}
+                aria-label={allGroupsExpanded ? "Collapse All" : "Expand All"}
+              />
+            </Tooltip>
+          )}
+          <GroupLogsConfigurators
+            logs={logs}
+            period={period}
+          />
+        </div>
+      ), settingsRef.current)}
+    </>
+  );
+};
+
+export default GroupLogs;

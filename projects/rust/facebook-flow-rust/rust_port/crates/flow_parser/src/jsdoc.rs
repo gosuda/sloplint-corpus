@@ -1,0 +1,1117 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ *
+ * This source code is licensed under the MIT license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+use std::ops::Deref;
+use std::sync::Arc;
+
+use dupe::Dupe;
+use flow_data_structure_wrapper::smol_str::FlowSmolStr;
+
+use crate::ast;
+use crate::ast::Identifier;
+use crate::ast::IdentifierInner;
+use crate::ast::Syntax;
+use crate::ast::types;
+use crate::ast::types::Annotation;
+use crate::ast::types::TypeInner;
+use crate::ast_visitor;
+use crate::ast_visitor::AstVisitor;
+use crate::loc::Loc;
+use crate::loc::Position;
+use crate::parser_env::init_jsdoc_type_env;
+use crate::type_parser;
+
+pub mod param {
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum Optionality {
+        NotOptional,
+        Optional,
+        OptionalWithDefault(String),
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Info {
+        pub description: Option<String>,
+        pub optional: Optionality,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum Path {
+        Name,
+        Element(Box<Path>),
+        Member(Box<Path>, String),
+    }
+
+    pub type T = Vec<(Path, Info)>;
+}
+
+pub struct Params(pub Vec<(String, param::T)>);
+
+pub struct UnrecognizedTags(pub Vec<(String, Option<String>)>);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypeTag {
+    pub raw: String,
+    pub line_offset: i32,
+    pub column: i32,
+}
+
+pub enum ParsedType {
+    Type(Annotation<Loc, Loc>),
+    Const,
+}
+
+pub struct Jsdoc {
+    description: Option<String>,
+    params: Params,
+    deprecated: Option<String>,
+    type_tag: Option<TypeTag>,
+    unrecognized_tags: UnrecognizedTags,
+}
+
+// *************
+// * accessors *
+// *************
+
+impl Jsdoc {
+    pub fn description(&self) -> &Option<String> {
+        &self.description
+    }
+
+    pub fn params(&self) -> &Params {
+        &self.params
+    }
+
+    pub fn deprecated(&self) -> Option<&String> {
+        self.deprecated.as_ref()
+    }
+
+    pub fn type_tag(&self) -> Option<&TypeTag> {
+        self.type_tag.as_ref()
+    }
+
+    pub fn unrecognized_tags(&self) -> &UnrecognizedTags {
+        &self.unrecognized_tags
+    }
+
+    pub fn parse_type(&self, comment_loc: &Loc) -> Option<ParsedType> {
+        let tag = self.type_tag.as_ref()?;
+        let trimmed = tag.raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if trimmed == "const" {
+            return Some(ParsedType::Const);
+        }
+        // `comment_loc.start` points to `/*`; `comment.text` starts immediately after `/*`.
+        let start_pos = if tag.line_offset == 0 {
+            Position {
+                line: comment_loc.start.line,
+                column: comment_loc.start.column + 2 + tag.column,
+            }
+        } else {
+            Position {
+                line: comment_loc.start.line + tag.line_offset,
+                column: tag.column,
+            }
+        };
+        let mut env = init_jsdoc_type_env(comment_loc.source.dupe(), &tag.raw, start_pos);
+        let ty = type_parser::parse_jsdoc_type(&mut env).ok()?;
+        if !env.errors().is_empty() {
+            return None;
+        }
+        let mut normalizer = JsdocTypeNormalizer;
+        let ty = normalizer.map_type_(&ty);
+        let loc = ty.loc().dupe();
+        Some(ParsedType::Type(Annotation {
+            loc,
+            annotation: ty,
+        }))
+    }
+}
+
+struct JsdocTypeNormalizer;
+
+impl<'ast> AstVisitor<'ast, Loc, Loc, &'ast Loc, !> for JsdocTypeNormalizer {
+    fn normalize_loc(loc: &'ast Loc) -> &'ast Loc {
+        loc
+    }
+
+    fn normalize_type(type_: &'ast Loc) -> &'ast Loc {
+        type_
+    }
+
+    fn map_type_(&mut self, t: &'ast types::Type<Loc, Loc>) -> types::Type<Loc, Loc> {
+        let mapped = ast_visitor::map_type_default(self, t);
+        match mapped.deref() {
+            TypeInner::Exists { loc, comments } => types::Type::new(TypeInner::Any {
+                loc: loc.dupe(),
+                comments: comments.dupe(),
+            }),
+            TypeInner::Nullable { loc, inner } => {
+                // Keep union member locs in strict source order (`start ASC, end DESC`) so
+                // downstream `packed_locs` consumers can push them in AST order without reordering.
+                let arg_loc = inner.argument.loc();
+                let is_prefix = loc.start < arg_loc.start;
+                let q_loc = if is_prefix {
+                    Loc {
+                        source: loc.source.dupe(),
+                        start: loc.start,
+                        end: Position {
+                            line: loc.start.line,
+                            column: loc.start.column + 1,
+                        },
+                    }
+                } else {
+                    Loc {
+                        source: loc.source.dupe(),
+                        start: arg_loc.end,
+                        end: loc.end,
+                    }
+                };
+                let null_t = types::Type::new(TypeInner::Null {
+                    loc: q_loc,
+                    comments: None,
+                });
+                let (t0, t1) = if is_prefix {
+                    (null_t, inner.argument.dupe())
+                } else {
+                    (inner.argument.dupe(), null_t)
+                };
+                types::Type::new(TypeInner::Union {
+                    loc: loc.dupe(),
+                    inner: Arc::new(types::Union {
+                        types: (t0, t1, Vec::new()),
+                        comments: inner.comments.dupe(),
+                    }),
+                })
+            }
+            TypeInner::ConstructorType {
+                loc,
+                abstract_,
+                from_jsdoc: false,
+                inner,
+            } => types::Type::new(TypeInner::ConstructorType {
+                loc: loc.dupe(),
+                abstract_: *abstract_,
+                from_jsdoc: true,
+                inner: inner.dupe(),
+            }),
+            TypeInner::Generic { loc, inner } => normalize_jsdoc_generic(loc.dupe(), inner),
+            _ => mapped,
+        }
+    }
+
+    fn map_generic_identifier_import_type(
+        &mut self,
+        import_type: &'ast types::generic::ImportType<Loc, Loc>,
+    ) -> types::generic::ImportType<Loc, Loc> {
+        let mut mapped = ast_visitor::map_generic_identifier_import_type_default(self, import_type);
+        mapped.from_jsdoc = true;
+        mapped
+    }
+
+    fn map_typeof_expression(
+        &mut self,
+        target: &'ast types::typeof_::Target<Loc, Loc>,
+    ) -> types::typeof_::Target<Loc, Loc> {
+        let mut mapped = ast_visitor::map_typeof_expression_default(self, target);
+        if let types::typeof_::Target::Import(it) = &mut mapped {
+            let mut updated = (**it).clone();
+            updated.from_jsdoc = true;
+            *it = Arc::new(updated);
+        }
+        mapped
+    }
+}
+
+fn normalize_jsdoc_generic(loc: Loc, g: &Arc<types::Generic<Loc, Loc>>) -> types::Type<Loc, Loc> {
+    if let types::generic::Identifier::Unqualified(ref id) = g.id {
+        if g.targs.is_none() {
+            match id.name.as_str() {
+                "String" => {
+                    return types::Type::new(TypeInner::String {
+                        loc,
+                        comments: g.comments.dupe(),
+                    });
+                }
+                "Number" => {
+                    return types::Type::new(TypeInner::Number {
+                        loc,
+                        comments: g.comments.dupe(),
+                    });
+                }
+                "Boolean" => {
+                    return types::Type::new(TypeInner::Boolean {
+                        loc,
+                        raw: types::BooleanRaw::Boolean,
+                        comments: g.comments.dupe(),
+                    });
+                }
+                "Void" => {
+                    return types::Type::new(TypeInner::Void {
+                        loc,
+                        comments: g.comments.dupe(),
+                    });
+                }
+                "Undefined" => {
+                    return types::Type::new(TypeInner::Undefined {
+                        loc,
+                        comments: g.comments.dupe(),
+                    });
+                }
+                "Null" => {
+                    return types::Type::new(TypeInner::Null {
+                        loc,
+                        comments: g.comments.dupe(),
+                    });
+                }
+                "object" => {
+                    return types::Type::new(TypeInner::Interface {
+                        loc: loc.dupe(),
+                        inner: Arc::new(types::Interface {
+                            extends: Arc::from([]),
+                            body: (
+                                loc,
+                                types::Object {
+                                    exact: false,
+                                    inexact: false,
+                                    properties: Arc::from([]),
+                                    comments: None,
+                                },
+                            ),
+                            comments: g.comments.dupe(),
+                        }),
+                    });
+                }
+                _ => {}
+            }
+        } else if id.name.as_str() == "Object"
+            && let Some(ref targs) = g.targs
+            && matches!(targs.arguments.len(), 1 | 2)
+        {
+            let (key, value) = if targs.arguments.len() == 2 {
+                (targs.arguments[0].dupe(), targs.arguments[1].dupe())
+            } else {
+                (
+                    types::Type::new(TypeInner::String {
+                        loc: loc.dupe(),
+                        comments: None,
+                    }),
+                    targs.arguments[0].dupe(),
+                )
+            };
+            let indexer = types::object::Indexer {
+                loc: loc.dupe(),
+                id: Some(Identifier::new(IdentifierInner {
+                    loc: key.loc().dupe(),
+                    name: FlowSmolStr::new_inline("x"),
+                    comments: None,
+                })),
+                key,
+                value,
+                static_: false,
+                variance: None,
+                optional: false,
+                comments: None,
+            };
+            let obj_comments = g.comments.as_ref().map(|c| Syntax {
+                leading: c.leading.dupe(),
+                trailing: c.trailing.dupe(),
+                internal: Arc::from([]),
+            });
+            return types::Type::new(TypeInner::Object {
+                loc,
+                inner: Arc::new(types::Object {
+                    exact: false,
+                    inexact: false,
+                    properties: Arc::from([types::object::Property::Indexer(indexer)]),
+                    comments: obj_comments,
+                }),
+            });
+        }
+    }
+    types::Type::new(TypeInner::Generic {
+        loc,
+        inner: g.dupe(),
+    })
+}
+
+// ***********
+// * parsing *
+// ***********
+
+mod parser {
+    use super::*;
+
+    fn is_whitespace(c: char) -> bool {
+        matches!(
+            c,
+            '\u{0009}'
+                | '\u{000B}'
+                | '\u{000C}'
+                | '\u{0020}'
+                | '\u{00A0}'
+                | '\u{FEFF}'
+                | '\u{1680}'
+                | '\u{2000}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}'
+        )
+    }
+
+    fn is_line_terminator(c: char) -> bool {
+        matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
+    }
+
+    fn is_identifier_char(c: char) -> bool {
+        !c.is_whitespace() && !matches!(c, '[' | '.' | ']' | '=' | '{')
+    }
+
+    // Helpers
+
+    fn empty() -> Jsdoc {
+        Jsdoc {
+            description: None,
+            params: Params(vec![]),
+            deprecated: None,
+            type_tag: None,
+            unrecognized_tags: UnrecognizedTags(vec![]),
+        }
+    }
+
+    fn trim_end(s: &str) -> &str {
+        s.trim_end_matches([' ', '\x0C', '\n', '\r', '\t'])
+    }
+
+    fn trimmed_string_of_buffer(buffer: &str) -> &str {
+        trim_end(buffer)
+    }
+
+    fn description_of_desc_buf(desc_buf: &str) -> Option<String> {
+        let s = trimmed_string_of_buffer(desc_buf);
+        if s.is_empty() {
+            None
+        } else {
+            Some(s.to_owned())
+        }
+    }
+
+    // like Base.List.Assoc.add, but maintains ordering differently:
+    // - if k is already in the list, keeps it in that position and updates the value
+    // - if k isn't in the list, adds it to the end
+    fn add_assoc<K: PartialEq + Clone, V>(list: &mut Vec<(K, V)>, k: K, v: V) {
+        for entry in list.iter_mut() {
+            if entry.0 == k {
+                entry.1 = v;
+                return;
+            }
+        }
+        list.push((k, v));
+    }
+
+    fn add_param(
+        jsdoc: &mut Jsdoc,
+        name: String,
+        path: param::Path,
+        description: Option<String>,
+        optional: param::Optionality,
+    ) {
+        let old_param_infos: param::T = jsdoc
+            .params
+            .0
+            .iter()
+            .find(|(k, _)| k == &name)
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default();
+        let mut new_param_infos = old_param_infos;
+        add_assoc(
+            &mut new_param_infos,
+            path,
+            param::Info {
+                description,
+                optional,
+            },
+        );
+        add_assoc(&mut jsdoc.params.0, name, new_param_infos);
+    }
+
+    fn add_unrecognized_tag(jsdoc: &mut Jsdoc, name: String, description: Option<String>) {
+        jsdoc.unrecognized_tags.0.push((name, description));
+    }
+
+    fn comment_has_star_margin(text: &str) -> bool {
+        let mut lines = text.split('\n');
+        // Skip first line.
+        lines.next();
+        let mut saw_non_empty = false;
+        for raw_line in lines {
+            let line = raw_line.trim_end_matches('\r');
+            let trimmed = line.trim_start_matches(is_whitespace);
+            if trimmed.is_empty() {
+                continue;
+            }
+            saw_non_empty = true;
+            if !trimmed.starts_with('*') {
+                return false;
+            }
+        }
+        saw_non_empty
+    }
+
+    // A char-by-char lexer state to mimic sedlex
+    struct Lexer<'a> {
+        chars: std::str::Chars<'a>,
+        peeked: Option<Option<char>>,
+        line: i32,
+        column: i32,
+        prev_was_cr: bool,
+        has_star_margin: bool,
+    }
+
+    impl<'a> Lexer<'a> {
+        fn new(s: &'a str) -> Self {
+            Lexer {
+                chars: s.chars(),
+                peeked: None,
+                line: 0,
+                column: 0,
+                prev_was_cr: false,
+                has_star_margin: comment_has_star_margin(s),
+            }
+        }
+
+        fn peek(&mut self) -> Option<char> {
+            if self.peeked.is_none() {
+                self.peeked = Some(self.chars.next());
+            }
+            self.peeked.unwrap()
+        }
+
+        fn next(&mut self) -> Option<char> {
+            let ch = match self.peeked.take() {
+                Some(c) => c,
+                None => self.chars.next(),
+            };
+            if let Some(c) = ch {
+                match c {
+                    '\r' => {
+                        self.line += 1;
+                        self.column = 0;
+                        self.prev_was_cr = true;
+                    }
+                    '\n' => {
+                        if self.prev_was_cr {
+                            self.prev_was_cr = false;
+                        } else {
+                            self.line += 1;
+                            self.column = 0;
+                        }
+                    }
+                    '\u{2028}' | '\u{2029}' => {
+                        self.line += 1;
+                        self.column = 0;
+                        self.prev_was_cr = false;
+                    }
+                    _ => {
+                        self.column += c.len_utf8() as i32;
+                        self.prev_was_cr = false;
+                    }
+                }
+            }
+            ch
+        }
+
+        fn rest_after_peek(&self) -> &'a str {
+            self.chars.as_str()
+        }
+
+        fn read_identifier(&mut self) -> String {
+            let mut buf = String::new();
+            while let Some(c) = self.peek() {
+                if is_identifier_char(c) {
+                    buf.push(c);
+                    self.next();
+                } else {
+                    break;
+                }
+            }
+            buf
+        }
+    }
+
+    fn star_looks_like_wildcard(after_star: &str) -> bool {
+        let trimmed = after_star.trim_start_matches(is_whitespace);
+        match trimmed.chars().next() {
+            None => true,
+            Some(c) if is_line_terminator(c) => true,
+            Some('|' | '&' | '}' | ')' | ',' | '>' | ']') => true,
+            _ => false,
+        }
+    }
+
+    enum BracedMode {
+        Normal(usize),
+        TemplateText,
+    }
+
+    fn skip_crlf_or_eol(lexer: &mut Lexer, first: char, mut out: Option<&mut String>) {
+        lexer.next();
+        if let Some(buf) = out.as_deref_mut() {
+            buf.push(first);
+        }
+        if first == '\r' && lexer.peek() == Some('\n') {
+            lexer.next();
+            if let Some(buf) = out {
+                buf.push('\n');
+            }
+        }
+    }
+
+    fn skip_line_margin(
+        lexer: &mut Lexer,
+        mut out: Option<&mut String>,
+        strip_star: impl FnOnce(&Lexer) -> bool,
+    ) {
+        while let Some(ws) = lexer.peek() {
+            if is_whitespace(ws) {
+                lexer.next();
+                if let Some(buf) = out.as_deref_mut() {
+                    buf.push(ws);
+                }
+            } else {
+                break;
+            }
+        }
+        if lexer.peek() == Some('*') && strip_star(lexer) {
+            lexer.next();
+            if let Some(buf) = out {
+                buf.push(' ');
+            }
+        }
+    }
+
+    /// Reads the body of a `{ ... }` JSDoc type expression with lexer positioned right after `{`.
+    /// Replaces a single leading JSDoc `*` margin on continuation lines with a space so that
+    /// tokens inside the returned string preserve their exact line and column positions.
+    fn read_braced_type(lexer: &mut Lexer) -> Option<String> {
+        let mut out = String::new();
+        let mut stack = vec![BracedMode::Normal(1)];
+
+        while let Some(c) = lexer.peek() {
+            let in_template = matches!(stack.last(), Some(BracedMode::TemplateText));
+            if is_line_terminator(c) {
+                skip_crlf_or_eol(lexer, c, Some(&mut out));
+                if !in_template {
+                    skip_line_margin(lexer, Some(&mut out), |lexer| {
+                        lexer.has_star_margin || !star_looks_like_wildcard(lexer.rest_after_peek())
+                    });
+                }
+                continue;
+            }
+
+            if in_template {
+                let ch = lexer.next()?;
+                match ch {
+                    '\\' => {
+                        out.push(ch);
+                        if let Some(next_ch) = lexer.next() {
+                            out.push(next_ch);
+                            if next_ch == '\r' && lexer.peek() == Some('\n') {
+                                lexer.next();
+                                out.push('\n');
+                            }
+                        }
+                    }
+                    '`' => {
+                        out.push(ch);
+                        stack.pop();
+                    }
+                    '$' if lexer.peek() == Some('{') => {
+                        out.push(ch);
+                        lexer.next();
+                        out.push('{');
+                        stack.push(BracedMode::Normal(1));
+                    }
+                    _ => out.push(ch),
+                }
+                continue;
+            }
+
+            match c {
+                '\'' | '"' => {
+                    let quote = lexer.next()?;
+                    out.push(quote);
+                    while let Some(sc) = lexer.peek() {
+                        if is_line_terminator(sc) {
+                            break;
+                        }
+                        lexer.next();
+                        out.push(sc);
+                        if sc == '\\' {
+                            if let Some(next_ch) = lexer.next() {
+                                out.push(next_ch);
+                            }
+                        } else if sc == quote {
+                            break;
+                        }
+                    }
+                }
+                '`' => {
+                    lexer.next();
+                    out.push('`');
+                    stack.push(BracedMode::TemplateText);
+                }
+                '/' if lexer.rest_after_peek().starts_with('/') => {
+                    while let Some(lc) = lexer.peek() {
+                        if is_line_terminator(lc) {
+                            break;
+                        }
+                        lexer.next();
+                        out.push(lc);
+                    }
+                }
+                '{' => {
+                    lexer.next();
+                    out.push('{');
+                    if let Some(BracedMode::Normal(depth)) = stack.last_mut() {
+                        *depth += 1;
+                    }
+                }
+                '}' => {
+                    lexer.next();
+                    let closed_top = if let Some(BracedMode::Normal(depth)) = stack.last_mut() {
+                        *depth -= 1;
+                        *depth == 0
+                    } else {
+                        false
+                    };
+                    if closed_top {
+                        stack.pop();
+                        if stack.is_empty() {
+                            return Some(out);
+                        }
+                    }
+                    out.push('}');
+                }
+                _ => {
+                    lexer.next();
+                    out.push(c);
+                }
+            }
+        }
+        None
+    }
+
+    // Parsing functions
+
+    // `description`, `description_or_tag`, and `description_startline` are
+    // helpers for parsing descriptions: a description is a possibly-multiline
+    // string terminated by EOF or a new tag. The beginning of each line could
+    // contain whitespace and asterisks, which are stripped out when parsing.
+    fn description(desc_buf: &mut String, lexer: &mut Lexer) -> Option<String> {
+        loop {
+            match lexer.peek() {
+                Some(c) if is_line_terminator(c) => {
+                    lexer.next();
+                    desc_buf.push(c);
+                    if c == '\r' {
+                        if let Some('\n') = lexer.peek() {
+                            lexer.next();
+                            desc_buf.push('\n');
+                        }
+                    }
+                    return description_startline(desc_buf, lexer);
+                }
+                Some(c) => {
+                    lexer.next();
+                    desc_buf.push(c);
+                }
+                None => {
+                    return description_of_desc_buf(desc_buf);
+                }
+            }
+        }
+    }
+
+    fn description_or_tag(desc_buf: &mut String, lexer: &mut Lexer) -> Option<String> {
+        let mut acc = 0;
+        loop {
+            match lexer.peek() {
+                Some(c) if is_whitespace(c) => {
+                    lexer.next();
+                    acc += 1;
+                }
+                Some('@') => {
+                    return description_of_desc_buf(desc_buf);
+                }
+                _ => {
+                    break;
+                }
+            }
+        }
+        for _ in 0..acc {
+            desc_buf.push(' ');
+        }
+        description(desc_buf, lexer)
+    }
+
+    fn description_startline(desc_buf: &mut String, lexer: &mut Lexer) -> Option<String> {
+        loop {
+            match lexer.peek() {
+                Some('*') => {
+                    lexer.next();
+                    return description_or_tag(desc_buf, lexer);
+                }
+                Some(c) if is_whitespace(c) => {
+                    lexer.next();
+                }
+                _ => {
+                    return description_or_tag(desc_buf, lexer);
+                }
+            }
+        }
+    }
+
+    fn param_path(lexer: &mut Lexer, path: param::Path) -> param::Path {
+        match lexer.peek() {
+            Some('[') => {
+                lexer.next();
+                if let Some(']') = lexer.peek() {
+                    lexer.next();
+                    param_path(lexer, param::Path::Element(Box::new(path)))
+                } else {
+                    // Not "[]", just return what we have
+                    path
+                }
+            }
+            Some('.') => {
+                lexer.next();
+                let member = lexer.read_identifier();
+                if member.is_empty() {
+                    return path;
+                }
+                param_path(lexer, param::Path::Member(Box::new(path), member))
+            }
+            _ => path,
+        }
+    }
+
+    fn skip_tag(jsdoc: &mut Jsdoc, lexer: &mut Lexer) {
+        loop {
+            match lexer.peek() {
+                Some('@') => {
+                    return tag(jsdoc, lexer);
+                }
+                Some(_) => {
+                    lexer.next();
+                }
+                None => return,
+            }
+        }
+    }
+
+    fn param_tag_description(
+        jsdoc: &mut Jsdoc,
+        name: String,
+        path: param::Path,
+        optional: param::Optionality,
+        lexer: &mut Lexer,
+    ) {
+        let mut desc_buf = String::new();
+        let desc = description(&mut desc_buf, lexer);
+        add_param(jsdoc, name, path, desc, optional);
+        tag(jsdoc, lexer);
+    }
+
+    fn param_tag_pre_description(
+        jsdoc: &mut Jsdoc,
+        name: String,
+        path: param::Path,
+        optional: param::Optionality,
+        lexer: &mut Lexer,
+    ) {
+        loop {
+            match lexer.peek() {
+                Some(' ') => {
+                    lexer.next();
+                }
+                Some('-') => {
+                    lexer.next();
+                    return param_tag_description(jsdoc, name, path, optional, lexer);
+                }
+                _ => {
+                    return param_tag_description(jsdoc, name, path, optional, lexer);
+                }
+            }
+        }
+    }
+
+    fn param_tag_optional_default(
+        jsdoc: &mut Jsdoc,
+        name: String,
+        path: param::Path,
+        lexer: &mut Lexer,
+    ) {
+        let mut def_buf = String::new();
+        loop {
+            match lexer.peek() {
+                Some(']') => {
+                    lexer.next();
+                    return param_tag_pre_description(
+                        jsdoc,
+                        name,
+                        path,
+                        param::Optionality::OptionalWithDefault(def_buf),
+                        lexer,
+                    );
+                }
+                Some(c) => {
+                    lexer.next();
+                    def_buf.push(c);
+                }
+                None => {
+                    return param_tag_pre_description(
+                        jsdoc,
+                        name,
+                        path,
+                        param::Optionality::OptionalWithDefault(def_buf),
+                        lexer,
+                    );
+                }
+            }
+        }
+    }
+
+    fn param_tag_optional(jsdoc: &mut Jsdoc, lexer: &mut Lexer) {
+        match lexer.peek() {
+            Some(c) if is_identifier_char(c) => {
+                let name = lexer.read_identifier();
+                let path = param_path(lexer, param::Path::Name);
+                match lexer.peek() {
+                    Some(']') => {
+                        lexer.next();
+                        param_tag_pre_description(
+                            jsdoc,
+                            name,
+                            path,
+                            param::Optionality::Optional,
+                            lexer,
+                        );
+                    }
+                    Some('=') => {
+                        lexer.next();
+                        param_tag_optional_default(jsdoc, name, path, lexer);
+                    }
+                    _ => {
+                        param_tag_pre_description(
+                            jsdoc,
+                            name,
+                            path,
+                            param::Optionality::Optional,
+                            lexer,
+                        );
+                    }
+                }
+            }
+            _ => {
+                skip_tag(jsdoc, lexer);
+            }
+        }
+    }
+
+    fn param_tag_type(jsdoc: &mut Jsdoc, lexer: &mut Lexer) {
+        if read_braced_type(lexer).is_some() {
+            param_tag(jsdoc, lexer);
+        }
+    }
+
+    fn param_tag(jsdoc: &mut Jsdoc, lexer: &mut Lexer) {
+        loop {
+            match lexer.peek() {
+                Some(' ') => {
+                    lexer.next();
+                }
+                Some('{') => {
+                    lexer.next();
+                    return param_tag_type(jsdoc, lexer);
+                }
+                Some('[') => {
+                    lexer.next();
+                    return param_tag_optional(jsdoc, lexer);
+                }
+                Some(c) if is_identifier_char(c) => {
+                    let name = lexer.read_identifier();
+                    let path = param_path(lexer, param::Path::Name);
+                    return param_tag_pre_description(
+                        jsdoc,
+                        name,
+                        path,
+                        param::Optionality::NotOptional,
+                        lexer,
+                    );
+                }
+                _ => {
+                    return skip_tag(jsdoc, lexer);
+                }
+            }
+        }
+    }
+
+    fn type_tag(jsdoc: &mut Jsdoc, lexer: &mut Lexer) {
+        let mut at_line_start = false;
+        loop {
+            match lexer.peek() {
+                Some(c) if is_whitespace(c) => {
+                    lexer.next();
+                }
+                Some(c) if is_line_terminator(c) => {
+                    skip_crlf_or_eol(lexer, c, None);
+                    skip_line_margin(lexer, None, |_| true);
+                    at_line_start = true;
+                }
+                Some('{') => {
+                    lexer.next();
+                    let line_offset = lexer.line;
+                    let column = lexer.column;
+                    let raw = read_braced_type(lexer).unwrap_or_default();
+                    jsdoc.type_tag = Some(TypeTag {
+                        raw,
+                        line_offset,
+                        column,
+                    });
+                    let mut desc_buf = String::new();
+                    description(&mut desc_buf, lexer);
+                    return tag(jsdoc, lexer);
+                }
+                next => {
+                    jsdoc.type_tag = Some(TypeTag {
+                        raw: String::new(),
+                        line_offset: lexer.line,
+                        column: lexer.column,
+                    });
+                    if !(at_line_start && next == Some('@')) {
+                        let mut desc_buf = String::new();
+                        description(&mut desc_buf, lexer);
+                    }
+                    return tag(jsdoc, lexer);
+                }
+            }
+        }
+    }
+
+    fn description_tag(jsdoc: &mut Jsdoc, lexer: &mut Lexer) {
+        let mut desc_buf = String::new();
+        let desc = description(&mut desc_buf, lexer);
+        jsdoc.description = desc;
+        tag(jsdoc, lexer);
+    }
+
+    fn deprecated_tag(jsdoc: &mut Jsdoc, lexer: &mut Lexer) {
+        let mut deprecated_tag_buf = String::new();
+        let deprecated = Some(description(&mut deprecated_tag_buf, lexer).unwrap_or_default());
+        jsdoc.deprecated = deprecated;
+        tag(jsdoc, lexer);
+    }
+
+    fn unrecognized_tag(jsdoc: &mut Jsdoc, name: String, lexer: &mut Lexer) {
+        let mut desc_buf = String::new();
+        let desc = description(&mut desc_buf, lexer);
+        add_unrecognized_tag(jsdoc, name, desc);
+        tag(jsdoc, lexer);
+    }
+
+    fn tag(jsdoc: &mut Jsdoc, lexer: &mut Lexer) {
+        // The caller (description_or_tag) already detected '@' but didn't consume it.
+        // We need to consume '@' first.
+        match lexer.peek() {
+            Some('@') => {
+                lexer.next();
+            }
+            _ => {
+                // No more tags
+                return;
+            }
+        }
+        let name = lexer.read_identifier();
+        match name.as_str() {
+            "param" | "arg" | "argument" => {
+                param_tag(jsdoc, lexer);
+            }
+            "type" => {
+                type_tag(jsdoc, lexer);
+            }
+            "description" | "desc" => {
+                description_tag(jsdoc, lexer);
+            }
+            "deprecated" => {
+                deprecated_tag(jsdoc, lexer);
+            }
+            _ if !name.is_empty() => {
+                unrecognized_tag(jsdoc, name, lexer);
+            }
+            _ => {
+                skip_tag(jsdoc, lexer);
+            }
+        }
+    }
+
+    pub fn initial(text: &str) -> Option<Jsdoc> {
+        let mut lexer = Lexer::new(text);
+        match lexer.next() {
+            Some('*') => {}
+            _ => return None,
+        }
+        match lexer.peek() {
+            Some('*') => return None,
+            _ => {}
+        }
+        let mut desc_buf = String::new();
+        let desc = description_or_tag(&mut desc_buf, &mut lexer);
+        let mut jsdoc = empty();
+        jsdoc.description = desc;
+        tag(&mut jsdoc, &mut lexer);
+        Some(jsdoc)
+    }
+}
+
+pub fn parse(text: &str) -> Option<Jsdoc> {
+    parser::initial(text)
+}
+
+/// find and parse the last jsdoc-containing comment in the list if exists
+pub fn of_comments<M: Dupe, T: Dupe>(comments: Option<&ast::Syntax<M, T>>) -> Option<(M, Jsdoc)> {
+    fn of_comment<M: Dupe>(comment: &ast::Comment<M>) -> Option<(M, Jsdoc)> {
+        match comment.kind {
+            ast::CommentKind::Block => parse(&comment.text).map(|d| (comment.loc.dupe(), d)),
+            ast::CommentKind::Line => None,
+        }
+    }
+
+    fn of_comment_list<M: Dupe>(comments: &[ast::Comment<M>]) -> Option<(M, Jsdoc)> {
+        match comments {
+            [] => None,
+            [c, cs @ ..] => match of_comment_list(cs) {
+                some @ Some(_) => some,
+                None => of_comment(c),
+            },
+        }
+    }
+
+    let syntax = comments?;
+    of_comment_list(&syntax.leading)
+}
+
+/// Find and parse the last JSDoc block comment carrying a `@type` tag.
+pub fn find_last_type_tag<M: Dupe>(comments: &[ast::Comment<M>]) -> Option<(&M, Jsdoc)> {
+    comments.iter().rev().find_map(|c| {
+        if c.kind != ast::CommentKind::Block {
+            return None;
+        }
+        let doc = parse(&c.text)?;
+        doc.type_tag()?;
+        Some((&c.loc, doc))
+    })
+}
