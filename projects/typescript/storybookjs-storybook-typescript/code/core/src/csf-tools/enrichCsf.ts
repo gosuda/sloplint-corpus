@@ -1,0 +1,150 @@
+import { type CsfEnricher } from 'storybook/internal/types';
+
+import type { CsfFile } from './CsfFile.ts';
+import type { Docblock } from './jsdoc.ts';
+import { type E, type Node, staticKey } from './estree/ast.ts';
+import {
+  type SourceEditor,
+  appendStatement,
+  prependMembers,
+  triviaBefore,
+} from './estree/editor.ts';
+
+export interface EnrichCsfOptions {
+  disableSource?: boolean;
+  disableDescription?: boolean;
+  enrichCsf?: CsfEnricher;
+}
+
+export const enrichCsfStory = (
+  csf: CsfFile,
+  csfSource: CsfFile,
+  key: string,
+  options?: EnrichCsfOptions
+) => {
+  const storyExport = csfSource.getStoryExport(key);
+  const source = !options?.disableSource && extractSource(storyExport, csfSource._code);
+  const description =
+    !options?.disableDescription &&
+    extractDescription(csfSource._storyStatements[key], csfSource.editor);
+  // in csf 1/2/3 use Story.parameters; CSF factories use Story.input.parameters
+  const originalParameters = csfSource._metaIsFactory
+    ? `${key}.input.parameters`
+    : `${key}.parameters`;
+  const optionalDocs = `${originalParameters}?.docs`;
+  const extraDocsParameters: string[] = [];
+
+  // docs: { source: { originalSource: %%source%% } },
+  if (source) {
+    extraDocsParameters.push(
+      `source: { originalSource: ${JSON.stringify(source)}, ...${optionalDocs}?.source }`
+    );
+  }
+
+  // docs: { description: { story: %%description%% } },
+  if (description) {
+    extraDocsParameters.push(
+      `description: { story: ${JSON.stringify(description)}, ...${optionalDocs}?.description }`
+    );
+  }
+
+  if (extraDocsParameters.length > 0) {
+    appendStatement(
+      csf.editor,
+      `${originalParameters} = { ...${originalParameters}, docs: { ...${optionalDocs}, ${extraDocsParameters.join(', ')} } };`
+    );
+  }
+};
+
+// The description has the lowest priority: it goes before any spread and never replaces a value the
+// author wrote.
+const addComponentDescription = (
+  editor: SourceEditor,
+  node: E.ObjectExpression,
+  [key, ...rest]: string[],
+  value: string
+) => {
+  const existing = node.properties.find(
+    (p): p is E.ObjectProperty => p.type === 'Property' && staticKey(p) === key
+  );
+  if (!existing) {
+    const nested = rest.reduceRight((inner, nestedKey) => `{ ${nestedKey}: ${inner} }`, value);
+    prependMembers(editor, node, [`${key}: ${nested}`]);
+  } else if (rest.length && existing.value.type === 'ObjectExpression') {
+    addComponentDescription(editor, existing.value, rest, value);
+  }
+};
+
+export const enrichCsfMeta = (csf: CsfFile, csfSource: CsfFile, options?: EnrichCsfOptions) => {
+  const description =
+    !options?.disableDescription && extractDescription(csfSource._metaStatement, csfSource.editor);
+  // docs: { description: { component: %%description%% } },
+  if (description) {
+    const metaNode = csf._metaNode;
+    if (metaNode && !csf._metaNodeIsSynthetic) {
+      addComponentDescription(
+        csf.editor,
+        metaNode,
+        ['parameters', 'docs', 'description', 'component'],
+        JSON.stringify(description)
+      );
+    }
+  }
+};
+
+/**
+ * Add `docs.source.originalSource` and JSDoc descriptions to a parsed CSF file. Edits accumulate
+ * on `csf`; print them with `formatCsf(csf, { sourceMaps: true })`.
+ */
+export const enrichCsf = async (csf: CsfFile, csfSource: CsfFile, options?: EnrichCsfOptions) => {
+  enrichCsfMeta(csf, csfSource, options);
+  await options?.enrichCsf?.(csf, csfSource);
+  Object.keys(csf._storyExports).forEach((key) => {
+    enrichCsfStory(csf, csfSource, key, options);
+  });
+};
+
+// The story's own source text: the initializer of `const X = …`, or the function itself.
+export const extractSource = (node: Node, code: string) => {
+  const src = node?.type === 'VariableDeclarator' ? node.init : node;
+  return src ? code.slice(src.start, src.end) : '';
+};
+
+const leadingComments = (node: Node | undefined, editor: SourceEditor) => {
+  const start = (node as { start?: number } | undefined)?.start;
+  return start === undefined ? [] : triviaBefore(editor, start).comments;
+};
+
+/** Each docblock directly above a node, with `\n` line endings and the column it starts at. */
+export const leadingDocblocks = (node: Node | undefined, editor: SourceEditor): Docblock[] => {
+  const source = editor.code;
+  return leadingComments(node, editor).flatMap((comment) =>
+    comment.type === 'Line' || !comment.value.startsWith('*')
+      ? []
+      : [
+          {
+            text: source.slice(comment.start, comment.end),
+            column: comment.start - (source.lastIndexOf('\n', comment.start - 1) + 1),
+          },
+        ]
+  );
+};
+
+export const extractDescription = (node: Node | undefined, editor: SourceEditor) => {
+  const comments = leadingComments(node, editor)
+    .map((comment) => {
+      if (comment.type === 'Line' || !comment.value.startsWith('*')) {
+        return null;
+      }
+      return (
+        comment.value
+          .split('\n')
+          // remove leading *'s and spaces from the beginning of each line
+          .map((line) => line.replace(/^(\s+)?(\*+)?(\s)?/, ''))
+          .join('\n')
+          .trim()
+      );
+    })
+    .filter(Boolean);
+  return comments.join('\n');
+};

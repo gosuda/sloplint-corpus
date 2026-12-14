@@ -1,0 +1,260 @@
+// Copyright 2024 Dolthub, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package function
+
+import (
+	"fmt"
+	"time"
+
+	"github.com/dolthub/vitess/go/mysql"
+
+	"github.com/dolthub/go-mysql-server/sql"
+	"github.com/dolthub/go-mysql-server/sql/expression"
+	"github.com/dolthub/go-mysql-server/sql/types"
+)
+
+// ToDays is a function that converts a date to a number of days since year 0.
+type ToDays struct {
+	*UnaryDatetimeFunc
+}
+
+var _ sql.FunctionExpression = (*ToDays)(nil)
+var _ sql.CollationCoercible = (*ToDays)(nil)
+
+// NewToDays creates a new ToDays function.
+func NewToDays(ctx *sql.Context, date sql.Expression) sql.Expression {
+	return &ToDays{
+		UnaryDatetimeFunc: NewUnaryDatetimeFunc(date, "to_days", types.Int64),
+	}
+}
+
+// CollationCoercibility implements sql.CollationCoercible
+func (t *ToDays) CollationCoercibility(ctx *sql.Context) (collation sql.CollationID, coercibility byte) {
+	return sql.Collation_binary, 5
+}
+
+// Description implements sql.FunctionExpression
+func (t *ToDays) Description() string {
+	return "return the date argument converted to days"
+}
+
+// WithChildren implements sql.Expression
+func (t *ToDays) WithChildren(ctx *sql.Context, children ...sql.Expression) (sql.Expression, error) {
+	if len(children) != 1 {
+		return nil, sql.ErrInvalidChildrenNumber.New(t, len(children), 1)
+	}
+	return NewToDays(ctx, children[0]), nil
+}
+
+// countLeapYears returns the number of leap years between year 0 and the given year
+func countLeapYears(year int) int {
+	if year < 0 {
+		return 0
+	}
+	return year/4 - year/100 + year/400
+}
+
+// Eval implements sql.Expression
+func (t *ToDays) Eval(ctx *sql.Context, row sql.Row) (interface{}, error) {
+	val, err := t.EvalChild(ctx, row)
+	if err != nil {
+		return nil, err
+	}
+	dt, ok := val.(time.Time)
+	if !ok {
+		return nil, nil
+	}
+	if types.ZeroTime.Equal(dt) {
+		return nil, nil
+	}
+
+	// Using zeroTime.Sub(date) doesn't work because it overflows time.Duration
+	// so we need to calculate the number of days manually
+	// Additionally, MySQL states that this function isn't really accurate for dates before the year 1582
+	years := dt.Year()
+
+	// YearDay includes leap day, so we subtract 1 from years to not count it twice
+	res := 365*years + countLeapYears(years-1) + dt.YearDay()
+	return res, nil
+}
+
+// IsNullable implements sql.Expression
+func (t *ToDays) IsNullable(ctx *sql.Context) bool {
+	return true
+}
+
+// FromDays is a function that returns date for a given number of days since year 0.
+type FromDays struct {
+	expression.UnaryExpressionStub
+}
+
+var _ sql.FunctionExpression = (*FromDays)(nil)
+var _ sql.CollationCoercible = (*FromDays)(nil)
+
+// NewFromDays creates a new FromDays function.
+func NewFromDays(ctx *sql.Context, days sql.Expression) sql.Expression {
+	return &FromDays{expression.UnaryExpressionStub{Child: days}}
+}
+
+// CollationCoercibility implements sql.CollationCoercible
+func (f *FromDays) CollationCoercibility(ctx *sql.Context) (collation sql.CollationID, coercibility byte) {
+	return sql.Collation_binary, 5
+}
+
+// String implements sql.Stringer
+func (f *FromDays) String() string {
+	return fmt.Sprintf("%s(%s)", f.FunctionName(), f.Child.String())
+}
+
+// FunctionName implements sql.FunctionExpression
+func (f *FromDays) FunctionName() string {
+	return "from_days"
+}
+
+// Description implements sql.FunctionExpression
+func (f *FromDays) Description() string {
+	return "convert a day number to a date"
+}
+
+// Type implements sql.Expression
+func (f *FromDays) Type(ctx *sql.Context) sql.Type {
+	return types.Date
+}
+
+// WithChildren implements sql.Expression
+func (f *FromDays) WithChildren(ctx *sql.Context, children ...sql.Expression) (sql.Expression, error) {
+	if len(children) != 1 {
+		return nil, sql.ErrInvalidChildrenNumber.New(f, len(children), 1)
+	}
+	return NewFromDays(ctx, children[0]), nil
+}
+
+const (
+	DaysPerYear     = 365
+	DaysPer400Years = 400*DaysPerYear + 97
+	DaysPer100Years = 100*DaysPerYear + 24
+	DaysPer4Years   = 4*DaysPerYear + 1
+)
+
+// daysToYear converts a number of days to number of years since year 0 (including leap years), and the remaining days
+func daysToYear(days int64) (int64, int64) {
+	// Special case for year 0, which is not a leap year
+	years := int64(1)
+	days -= DaysPerYear
+
+	years += 400 * (days / DaysPer400Years)
+	days %= DaysPer400Years
+
+	years += 100 * (days / DaysPer100Years)
+	days %= DaysPer100Years
+
+	years += 4 * (days / DaysPer4Years)
+	days %= DaysPer4Years
+
+	years += days / DaysPerYear
+	days %= DaysPerYear
+
+	return years, days
+}
+
+// daysToMonth converts a number of days to the month and the remaining days in that month
+func daysToMonth(year, days int64) (int64, int64) {
+	for i, m := range types.DaysPerMonth {
+		if i == 1 && types.IsLeapYear(year) {
+			m++ // leap day
+		}
+		if days < m {
+			return int64(i + 1), days
+		}
+		days -= m
+	}
+	return -1, -1 // should be impossible
+}
+
+// Eval implements sql.Expression
+func (f *FromDays) Eval(ctx *sql.Context, row sql.Row) (interface{}, error) {
+	days, ok, err := evalInt64(ctx, f.Child, row)
+	if err != nil || !ok {
+		return nil, err
+	}
+
+	// For some reason, MySQL returns 0000-00-00 for days <= 365
+	if days <= DaysPerYear {
+		return "0000-00-00", nil
+	}
+	years, days := daysToYear(days)
+	months, days := daysToMonth(years, days)
+	return time.Date(int(years), time.Month(months), int(days), 0, 0, 0, 0, time.UTC), nil
+}
+
+// LastDay is a function that returns the date at the last day of the month.
+type LastDay struct {
+	*UnaryDatetimeFunc
+}
+
+var _ sql.FunctionExpression = (*LastDay)(nil)
+var _ sql.CollationCoercible = (*LastDay)(nil)
+
+// NewLastDay creates a new LastDay function.
+func NewLastDay(ctx *sql.Context, date sql.Expression) sql.Expression {
+	return &LastDay{
+		UnaryDatetimeFunc: NewUnaryDatetimeFunc(date, "last_day", types.Date),
+	}
+}
+
+// CollationCoercibility implements sql.CollationCoercible
+func (f *LastDay) CollationCoercibility(ctx *sql.Context) (collation sql.CollationID, coercibility byte) {
+	return sql.Collation_binary, 5
+}
+
+// Description implements sql.FunctionExpression
+func (f *LastDay) Description() string {
+	return "return the last day of the month for date"
+}
+
+// WithChildren implements sql.Expression
+func (f *LastDay) WithChildren(ctx *sql.Context, children ...sql.Expression) (sql.Expression, error) {
+	if len(children) != 1 {
+		return nil, sql.ErrInvalidChildrenNumber.New(f, len(children), 1)
+	}
+	return NewLastDay(ctx, children[0]), nil
+}
+
+// Eval implements sql.Expression
+func (f *LastDay) Eval(ctx *sql.Context, row sql.Row) (any, error) {
+	val, err := f.EvalChild(ctx, row)
+	if err != nil {
+		return nil, err
+	}
+	dt, ok := val.(time.Time)
+	if !ok {
+		return nil, nil
+	}
+	if types.ZeroTime.Equal(dt) {
+		ctx.Warn(mysql.ERTruncatedWrongValue, "%s", sql.ErrIncorrectValue.New("datetime", dt).Error())
+		return nil, nil
+	}
+
+	lDay, ok := types.GetLastDay(dt.Year(), int(dt.Month()))
+	if !ok {
+		return nil, sql.ErrTruncatedIncorrect.New("datetime", val)
+	}
+	return time.Date(dt.Year(), dt.Month(), lDay, 0, 0, 0, 0, time.UTC), nil
+}
+
+// IsNullable implements sql.Expression
+func (f *LastDay) IsNullable(ctx *sql.Context) bool {
+	return true
+}

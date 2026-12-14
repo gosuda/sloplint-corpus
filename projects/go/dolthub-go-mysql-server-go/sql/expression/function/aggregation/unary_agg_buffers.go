@@ -1,0 +1,847 @@
+package aggregation
+
+import (
+	"fmt"
+	"math"
+	"reflect"
+
+	"github.com/cockroachdb/apd/v3"
+
+	"github.com/dolthub/go-mysql-server/sql"
+	"github.com/dolthub/go-mysql-server/sql/expression"
+	"github.com/dolthub/go-mysql-server/sql/hash"
+	"github.com/dolthub/go-mysql-server/sql/types"
+)
+
+type sumBuffer struct {
+	sum   interface{} // sum is either *apd.Decimal or float64
+	expr  sql.Expression
+	isnil bool
+}
+
+func NewSumBuffer(child sql.Expression) *sumBuffer {
+	return &sumBuffer{
+		expr:  child,
+		sum:   float64(0),
+		isnil: true,
+	}
+}
+
+// Update implements the AggregationBuffer interface.
+func (m *sumBuffer) Update(ctx *sql.Context, row sql.Row) error {
+	v, err := m.expr.Eval(ctx, row)
+	if err != nil {
+		return err
+	}
+
+	if v == nil {
+		return nil
+	}
+
+	m.PerformSum(ctx, v)
+
+	return nil
+}
+
+func (m *sumBuffer) PerformSum(ctx *sql.Context, v any) {
+	// TODO: To handle datetime conversions properly this needs to use types.TypeAwareConversion
+	//  Additionally, this could be rewritten to be cleaner and more efficient.
+	//  Tracking issue: https://github.com/dolthub/dolt/issues/10278
+	// *apd.Decimal values are evaluated to string value even though the Literal expr type is Decimal type,
+	// so convert it to the appropriate Decimal type
+	if s, isStr := v.(string); isStr && types.IsDecimal(m.expr.Type(ctx)) {
+		val, _, err := m.expr.Type(ctx).Convert(ctx, s)
+		if err == nil {
+			v = val
+		}
+	}
+	switch n := v.(type) {
+	case float64:
+		if m.isnil {
+			m.sum = float64(0)
+			m.isnil = false
+		}
+		switch sum := m.sum.(type) {
+		case float64:
+		case *apd.Decimal:
+			m.sum, _ = sum.Float64()
+		default:
+			var err error
+			m.sum, _, err = types.Float64.Convert(ctx, sum)
+			if err != nil {
+				m.sum = float64(0)
+			}
+		}
+		m.sum = m.sum.(float64) + n
+	case *apd.Decimal:
+		if m.isnil {
+			m.sum = apd.New(0, 0)
+			m.isnil = false
+		}
+		switch sum := m.sum.(type) {
+		case *apd.Decimal:
+		case float64:
+			m.sum = types.DecimalFromFloat64(sum)
+		default:
+			var err error
+			m.sum, _, err = types.InternalDecimalType.Convert(ctx, sum)
+			if err != nil {
+				m.sum = apd.New(0, 0)
+			}
+		}
+		curSum := m.sum.(*apd.Decimal)
+		_, _ = sql.DecimalCtx.Add(curSum, curSum, n)
+		m.sum = curSum
+	default:
+		val, _, err := types.Float64.Convert(ctx, n)
+		if err != nil {
+			val = float64(0)
+		}
+		if m.isnil {
+			m.sum = float64(0)
+			m.isnil = false
+		}
+		switch sum := m.sum.(type) {
+		case float64:
+		case *apd.Decimal:
+			m.sum, _ = sum.Float64()
+		default:
+			sum, _, err = types.Float64.Convert(ctx, sum)
+			if err != nil {
+				sum = float64(0)
+			}
+		}
+		m.sum = m.sum.(float64) + val.(float64)
+	}
+}
+
+// Eval implements the AggregationBuffer interface.
+func (m *sumBuffer) Eval(ctx *sql.Context) (interface{}, error) {
+	if m.isnil {
+		return nil, nil
+	}
+	return m.sum, nil
+}
+
+// Dispose implements the Disposable interface.
+func (m *sumBuffer) Dispose(ctx *sql.Context) {
+	expression.Dispose(ctx, m.expr)
+}
+
+type lastBuffer struct {
+	val  interface{}
+	expr sql.Expression
+}
+
+func NewLastBuffer(child sql.Expression) *lastBuffer {
+	const (
+		sum  = float64(0)
+		rows = int64(0)
+	)
+
+	return &lastBuffer{nil, child}
+}
+
+// Update implements the AggregationBuffer interface.
+func (l *lastBuffer) Update(ctx *sql.Context, row sql.Row) error {
+	v, err := l.expr.Eval(ctx, row)
+	if err != nil {
+		return err
+	}
+
+	if v == nil {
+		return nil
+	}
+
+	l.val = v
+
+	return nil
+}
+
+// Eval implements the AggregationBuffer interface.
+func (l *lastBuffer) Eval(ctx *sql.Context) (interface{}, error) {
+	return l.val, nil
+}
+
+// Dispose implements the Disposable interface.
+func (l *lastBuffer) Dispose(ctx *sql.Context) {
+	expression.Dispose(ctx, l.expr)
+}
+
+type avgBuffer struct {
+	expr sql.Expression
+	sum  *sumBuffer
+	rows int64
+}
+
+func NewAvgBuffer(child sql.Expression) *avgBuffer {
+	const (
+		rows = int64(0)
+	)
+
+	return &avgBuffer{
+		expr: child,
+		sum:  NewSumBuffer(child),
+		rows: rows,
+	}
+}
+
+// Update implements the AggregationBuffer interface.
+func (a *avgBuffer) Update(ctx *sql.Context, row sql.Row) error {
+	v, err := a.expr.Eval(ctx, row)
+	if err != nil {
+		return err
+	}
+
+	if v == nil {
+		return nil
+	}
+
+	a.sum.PerformSum(ctx, v)
+	a.rows += 1
+
+	return nil
+}
+
+// Eval implements the AggregationBuffer interface.
+func (a *avgBuffer) Eval(ctx *sql.Context) (interface{}, error) {
+	sum, err := a.sum.Eval(ctx)
+	if err != nil {
+		return nil, err
+	}
+	// This case is triggered when no rows exist.
+	switch s := sum.(type) {
+	case float64:
+		if s == 0 && a.rows == 0 {
+			return nil, nil
+		}
+
+		if a.rows == 0 {
+			return float64(0), nil
+		}
+
+		return s / float64(a.rows), nil
+	case *apd.Decimal:
+		if s.IsZero() && a.rows == 0 {
+			return nil, nil
+		}
+		if a.rows == 0 {
+			return apd.New(0, 0), nil
+		}
+		scale := (s.Exponent * -1) + 4
+		return types.DecimalDiv(s, types.DecimalFromInt64(a.rows), scale, false), nil
+	}
+	return nil, nil
+}
+
+// Dispose implements the Disposable interface.
+func (a *avgBuffer) Dispose(ctx *sql.Context) {
+	expression.Dispose(ctx, a.expr)
+}
+
+type bitAndBuffer struct {
+	expr sql.Expression
+	res  uint64
+	rows uint64
+}
+
+func NewBitAndBuffer(child sql.Expression) *bitAndBuffer {
+	const (
+		res  = ^uint64(0) // bitwise not xor, so 0xffff...
+		rows = uint64(0)
+	)
+
+	return &bitAndBuffer{
+		expr: child,
+		res:  res,
+		rows: rows,
+	}
+}
+
+// Update implements the AggregationBuffer interface.
+func (b *bitAndBuffer) Update(ctx *sql.Context, row sql.Row) error {
+	v, err := b.expr.Eval(ctx, row)
+	if err != nil {
+		return err
+	}
+
+	if v == nil {
+		return nil
+	}
+
+	v, _, err = types.Uint64.Convert(ctx, v)
+	if err != nil {
+		v = uint64(0)
+	}
+
+	b.res &= v.(uint64)
+	b.rows += 1
+
+	return nil
+}
+
+// Eval implements the AggregationBuffer interface.
+func (b *bitAndBuffer) Eval(ctx *sql.Context) (interface{}, error) {
+	return b.res, nil
+}
+
+// Dispose implements the Disposable interface.
+func (b *bitAndBuffer) Dispose(ctx *sql.Context) {
+	expression.Dispose(ctx, b.expr)
+}
+
+type bitOrBuffer struct {
+	expr sql.Expression
+	res  uint64
+	rows uint64
+}
+
+func NewBitOrBuffer(child sql.Expression) *bitOrBuffer {
+	const (
+		res  = uint64(0)
+		rows = uint64(0)
+	)
+
+	return &bitOrBuffer{
+		expr: child,
+		res:  res,
+		rows: rows,
+	}
+}
+
+// Update implements the AggregationBuffer interface.
+func (b *bitOrBuffer) Update(ctx *sql.Context, row sql.Row) error {
+	v, err := b.expr.Eval(ctx, row)
+	if err != nil {
+		return err
+	}
+
+	if v == nil {
+		return nil
+	}
+
+	v, _, err = types.Uint64.Convert(ctx, v)
+	if err != nil {
+		v = uint64(0)
+	}
+
+	b.res |= v.(uint64)
+	b.rows += 1
+
+	return nil
+}
+
+// Eval implements the AggregationBuffer interface.
+func (b *bitOrBuffer) Eval(ctx *sql.Context) (interface{}, error) {
+	return b.res, nil
+}
+
+// Dispose implements the Disposable interface.
+func (b *bitOrBuffer) Dispose(ctx *sql.Context) {
+	expression.Dispose(ctx, b.expr)
+}
+
+type bitXorBuffer struct {
+	expr sql.Expression
+	res  uint64
+	rows uint64
+}
+
+func NewBitXorBuffer(child sql.Expression) *bitXorBuffer {
+	const (
+		res  = uint64(0)
+		rows = uint64(0)
+	)
+
+	return &bitXorBuffer{
+		expr: child,
+		res:  res,
+		rows: rows,
+	}
+}
+
+// Update implements the AggregationBuffer interface.
+func (b *bitXorBuffer) Update(ctx *sql.Context, row sql.Row) error {
+	v, err := b.expr.Eval(ctx, row)
+	if err != nil {
+		return err
+	}
+
+	if v == nil {
+		return nil
+	}
+
+	v, _, err = types.Uint64.Convert(ctx, v)
+	if err != nil {
+		v = uint64(0)
+	}
+
+	b.res ^= v.(uint64)
+	b.rows += 1
+
+	return nil
+}
+
+// Eval implements the AggregationBuffer interface.
+func (b *bitXorBuffer) Eval(ctx *sql.Context) (interface{}, error) {
+	// This case is triggered when no rows exist.
+	if b.res == 0 && b.rows == 0 {
+		return uint64(0), nil
+	}
+
+	if b.rows == 0 {
+		return uint64(0), nil
+	}
+
+	return b.res, nil
+}
+
+// Dispose implements the Disposable interface.
+func (b *bitXorBuffer) Dispose(ctx *sql.Context) {
+	expression.Dispose(ctx, b.expr)
+}
+
+type countDistinctBuffer struct {
+	seen    sql.KeyValueCache
+	dispose sql.DisposeFunc
+	exprs   []sql.Expression
+	sch     sql.Schema
+}
+
+func NewCountDistinctBuffer(children []sql.Expression) *countDistinctBuffer {
+	return &countDistinctBuffer{exprs: children}
+}
+
+func (c *countDistinctBuffer) add(ctx *sql.Context, h uint64) error {
+	if c.seen == nil {
+		c.seen, c.dispose = ctx.Memory.NewHistoryCache(ctx)
+	}
+
+	if _, err := c.seen.Get(h); err == nil {
+		return nil
+	}
+
+	return c.seen.Put(h, struct{}{})
+}
+
+// Update implements the AggregationBuffer interface.
+func (c *countDistinctBuffer) Update(ctx *sql.Context, row sql.Row) error {
+	if len(c.exprs) == 0 {
+		return fmt.Errorf("no expressions")
+	}
+
+	if _, ok := c.exprs[0].(*expression.Star); ok {
+		for _, val := range row {
+			if val == nil {
+				return nil
+			}
+		}
+
+		h, err := hash.HashOf(ctx, nil, row)
+		if err != nil {
+			return err
+		}
+
+		return c.add(ctx, h)
+	}
+
+	if c.sch == nil {
+		c.sch = hash.ExprsToSchema(ctx, c.exprs...)
+	}
+
+	val := make(sql.Row, len(c.exprs))
+	for i, expr := range c.exprs {
+		v, err := expr.Eval(ctx, row)
+		if err != nil {
+			return err
+		}
+
+		// skip nil values
+		if v == nil {
+			return nil
+		}
+
+		// Serialized values can differ for values that compare as equal, so we only serialize values that HashOf can't
+		// hash canonically by itself.
+		if extendedType, ok := expr.Type(ctx).(sql.ExtendedType); ok && !hash.HashesCanonically(v) {
+			serializedVal, err := extendedType.SerializeValue(ctx, v)
+			if err != nil {
+				return err
+			}
+			v = string(serializedVal)
+		}
+
+		val[i] = v
+	}
+
+	h, err := hash.HashOf(ctx, c.sch, val)
+	if err != nil {
+		return err
+	}
+
+	return c.add(ctx, h)
+}
+
+// Eval implements the AggregationBuffer interface.
+func (c *countDistinctBuffer) Eval(ctx *sql.Context) (interface{}, error) {
+	if c.seen == nil {
+		return int64(0), nil
+	}
+
+	return int64(c.seen.Size()), nil
+}
+
+func (c *countDistinctBuffer) Dispose(ctx *sql.Context) {
+	if c.dispose != nil {
+		c.dispose()
+		c.dispose = nil
+		c.seen = nil
+	}
+
+	for _, e := range c.exprs {
+		expression.Dispose(ctx, e)
+	}
+}
+
+type countBuffer struct {
+	expr sql.Expression
+	cnt  int64
+}
+
+func NewCountBuffer(child sql.Expression) *countBuffer {
+	return &countBuffer{
+		expr: child,
+	}
+}
+
+// Update implements the AggregationBuffer interface.
+func (c *countBuffer) Update(ctx *sql.Context, row sql.Row) error {
+	var inc bool
+	if _, ok := c.expr.(*expression.Star); ok {
+		inc = true
+	} else {
+		v, err := c.expr.Eval(ctx, row)
+		if v != nil {
+			inc = true
+		}
+
+		if err != nil {
+			return err
+		}
+	}
+
+	if inc {
+		c.cnt += 1
+	}
+
+	return nil
+}
+
+// Eval implements the AggregationBuffer interface.
+func (c *countBuffer) Eval(ctx *sql.Context) (interface{}, error) {
+	return c.cnt, nil
+}
+
+// Dispose implements the Disposable interface.
+func (c *countBuffer) Dispose(ctx *sql.Context) {
+	expression.Dispose(ctx, c.expr)
+}
+
+type firstBuffer struct {
+	val        interface{}
+	expr       sql.Expression
+	writtenNil bool
+}
+
+func NewFirstBuffer(child sql.Expression) *firstBuffer {
+	return &firstBuffer{
+		expr: child,
+	}
+}
+
+// Update implements the AggregationBuffer interface.
+func (f *firstBuffer) Update(ctx *sql.Context, row sql.Row) error {
+	if f.val != nil || f.writtenNil {
+		return nil
+	}
+
+	v, err := f.expr.Eval(ctx, row)
+	if err != nil {
+		return err
+	}
+
+	if v == nil {
+		f.writtenNil = true
+		return nil
+	}
+
+	f.val = v
+
+	return nil
+}
+
+// Eval implements the AggregationBuffer interface.
+func (f *firstBuffer) Eval(ctx *sql.Context) (interface{}, error) {
+	return f.val, nil
+}
+
+// Dispose implements the Disposable interface.
+func (f *firstBuffer) Dispose(ctx *sql.Context) {
+	expression.Dispose(ctx, f.expr)
+}
+
+type maxBuffer struct {
+	val  interface{}
+	expr sql.Expression
+}
+
+func NewMaxBuffer(child sql.Expression) *maxBuffer {
+	return &maxBuffer{nil, child}
+}
+
+// Update implements the AggregationBuffer interface.
+func (m *maxBuffer) Update(ctx *sql.Context, row sql.Row) error {
+	v, err := m.expr.Eval(ctx, row)
+	if err != nil {
+		return err
+	}
+
+	if reflect.TypeOf(v) == nil {
+		return nil
+	}
+
+	if m.val == nil {
+		m.val = v
+		return nil
+	}
+
+	cmp, err := m.expr.Type(ctx).Compare(ctx, v, m.val)
+	if err != nil {
+		return err
+	}
+	if cmp == 1 {
+		m.val = v
+	}
+
+	return nil
+}
+
+// Eval implements the AggregationBuffer interface.
+func (m *maxBuffer) Eval(ctx *sql.Context) (interface{}, error) {
+	return m.val, nil
+}
+
+// Dispose implements the Disposable interface.
+func (m *maxBuffer) Dispose(ctx *sql.Context) {
+	expression.Dispose(ctx, m.expr)
+}
+
+type minBuffer struct {
+	val  interface{}
+	expr sql.Expression
+}
+
+func NewMinBuffer(child sql.Expression) *minBuffer {
+	return &minBuffer{nil, child}
+}
+
+// Update implements the AggregationBuffer interface.
+func (m *minBuffer) Update(ctx *sql.Context, row sql.Row) error {
+	v, err := m.expr.Eval(ctx, row)
+	if err != nil {
+		return err
+	}
+
+	if reflect.TypeOf(v) == nil {
+		return nil
+	}
+
+	if m.val == nil {
+		m.val = v
+		return nil
+	}
+
+	cmp, err := m.expr.Type(ctx).Compare(ctx, v, m.val)
+	if err != nil {
+		return err
+	}
+	if cmp == -1 {
+		m.val = v
+	}
+
+	return nil
+}
+
+// Eval implements the AggregationBuffer interface.
+func (m *minBuffer) Eval(ctx *sql.Context) (interface{}, error) {
+	return m.val, nil
+}
+
+// Dispose implements the Disposable interface.
+func (m *minBuffer) Dispose(ctx *sql.Context) {
+	expression.Dispose(ctx, m.expr)
+}
+
+type jsonArrayBuffer struct {
+	expr sql.Expression
+	vals []interface{}
+}
+
+func NewJsonArrayBuffer(child sql.Expression) *jsonArrayBuffer {
+	return &jsonArrayBuffer{
+		expr: child,
+	}
+}
+
+// Update implements the AggregationBuffer interface.
+func (j *jsonArrayBuffer) Update(ctx *sql.Context, row sql.Row) error {
+	v, err := j.expr.Eval(ctx, row)
+	if err != nil {
+		return err
+	}
+
+	// unwrap wrapper values
+	v, err = sql.UnwrapAny(ctx, v)
+	if err != nil {
+		return err
+	}
+	if js, ok := v.(sql.JSONWrapper); ok {
+		v, err = js.ToInterface(ctx)
+		if err != nil {
+			return err
+		}
+	}
+
+	j.vals = append(j.vals, v)
+
+	return nil
+}
+
+// Eval implements the AggregationBuffer interface.
+func (j *jsonArrayBuffer) Eval(ctx *sql.Context) (interface{}, error) {
+	return types.JSONDocument{Val: j.vals}, nil
+}
+
+// Dispose implements the Disposable interface.
+func (j *jsonArrayBuffer) Dispose(ctx *sql.Context) {
+}
+
+type varBaseBuffer struct {
+	expr  sql.Expression
+	vals  []interface{}
+	count uint64
+	mean  float64
+	std2  float64
+}
+
+// Update implements the AggregationBuffer interface.
+func (vb *varBaseBuffer) Update(ctx *sql.Context, row sql.Row) error {
+	v, err := vb.expr.Eval(ctx, row)
+	if err != nil {
+		return err
+	}
+	v, _, err = types.Float64.Convert(ctx, v)
+	if err != nil {
+		v = 0.0
+		ctx.Warn(1292, "Truncated incorrect DOUBLE value: %s", v)
+	}
+	if v == nil {
+		return nil
+	}
+	val := v.(float64)
+
+	vb.count += 1
+	if vb.count == 1 {
+		vb.mean = val
+		return nil
+	}
+
+	newMean := vb.mean + (val-vb.mean)/float64(vb.count)
+	vb.std2 = vb.std2 + (val-vb.mean)*(val-newMean)
+	vb.mean = newMean
+
+	return nil
+}
+
+// Dispose implements the Disposable interface.
+func (vb *varBaseBuffer) Dispose(ctx *sql.Context) {}
+
+type stdDevPopBuffer struct {
+	varBaseBuffer
+}
+
+func NewStdDevPopBuffer(child sql.Expression) *stdDevPopBuffer {
+	return &stdDevPopBuffer{
+		varBaseBuffer: varBaseBuffer{
+			expr: child,
+		},
+	}
+}
+
+// Eval implements the AggregationBuffer interface.
+func (s *stdDevPopBuffer) Eval(ctx *sql.Context) (interface{}, error) {
+	if s.count == 0 {
+		return nil, nil
+	}
+	return math.Sqrt(s.std2 / float64(s.count)), nil
+}
+
+type stdDevSampBuffer struct {
+	varBaseBuffer
+}
+
+func NewStdDevSampBuffer(child sql.Expression) *stdDevSampBuffer {
+	return &stdDevSampBuffer{
+		varBaseBuffer: varBaseBuffer{
+			expr: child,
+		},
+	}
+}
+
+// Eval implements the AggregationBuffer interface.
+func (s *stdDevSampBuffer) Eval(ctx *sql.Context) (interface{}, error) {
+	if s.count <= 1 {
+		return nil, nil
+	}
+	return math.Sqrt(s.std2 / float64(s.count-1)), nil
+}
+
+type varPopBuffer struct {
+	varBaseBuffer
+}
+
+func NewVarPopBuffer(child sql.Expression) *varPopBuffer {
+	return &varPopBuffer{
+		varBaseBuffer: varBaseBuffer{
+			expr: child,
+		},
+	}
+}
+
+// Eval implements the AggregationBuffer interface.
+func (vp *varPopBuffer) Eval(ctx *sql.Context) (interface{}, error) {
+	if vp.count == 0 {
+		return nil, nil
+	}
+	return vp.std2 / float64(vp.count), nil
+}
+
+type varSampBuffer struct {
+	varBaseBuffer
+}
+
+func NewVarSampBuffer(child sql.Expression) *varSampBuffer {
+	return &varSampBuffer{
+		varBaseBuffer: varBaseBuffer{
+			expr: child,
+		},
+	}
+}
+
+// Eval implements the AggregationBuffer interface.
+func (vp *varSampBuffer) Eval(ctx *sql.Context) (interface{}, error) {
+	if vp.count <= 1 {
+		return nil, nil
+	}
+	return vp.std2 / float64(vp.count-1), nil
+}
