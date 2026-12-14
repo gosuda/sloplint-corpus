@@ -1,0 +1,582 @@
+﻿// Licensed to the .NET Foundation under one or more agreements.
+// The .NET Foundation licenses this file to you under the MIT license.
+// See the LICENSE file in the project root for more information.
+
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using Microsoft.CodeAnalysis.PooledObjects;
+using Roslyn.Utilities;
+
+namespace Microsoft.CodeAnalysis
+{
+    internal sealed class SyntaxNavigator
+    {
+        private const int None = 0;
+
+        public static readonly SyntaxNavigator Instance = new SyntaxNavigator();
+
+        private SyntaxNavigator()
+        {
+        }
+
+        [Flags]
+        private enum SyntaxKinds
+        {
+            DocComments = 1,
+            Directives = 2,
+            SkippedTokens = 4,
+        }
+
+        private static readonly Func<SyntaxTrivia, bool>?[] s_stepIntoFunctions = new Func<SyntaxTrivia, bool>?[]
+        {
+            /* 000 */ null,
+            /* 001 */ t =>                                             t.IsDocumentationCommentTrivia,
+            /* 010 */ t =>                            t.IsDirective,
+            /* 011 */ t =>                            t.IsDirective || t.IsDocumentationCommentTrivia,
+            /* 100 */ t => t.IsSkippedTokensTrivia,
+            /* 101 */ t => t.IsSkippedTokensTrivia                  || t.IsDocumentationCommentTrivia,
+            /* 110 */ t => t.IsSkippedTokensTrivia || t.IsDirective,
+            /* 111 */ t => t.IsSkippedTokensTrivia || t.IsDirective || t.IsDocumentationCommentTrivia,
+        };
+
+        private static Func<SyntaxTrivia, bool>? GetStepIntoFunction(
+            bool skipped, bool directives, bool docComments)
+        {
+            var index = (skipped ? SyntaxKinds.SkippedTokens : 0) |
+                        (directives ? SyntaxKinds.Directives : 0) |
+                        (docComments ? SyntaxKinds.DocComments : 0);
+            return s_stepIntoFunctions[(int)index];
+        }
+
+        private static Func<SyntaxToken, bool> GetPredicateFunction(bool includeZeroWidth)
+        {
+            return includeZeroWidth ? SyntaxToken.Any : SyntaxToken.NonZeroWidth;
+        }
+
+        private static bool Matches(Func<SyntaxToken, bool>? predicate, SyntaxToken token)
+        {
+            return predicate == null || ReferenceEquals(predicate, SyntaxToken.Any) || predicate(token);
+        }
+
+        internal SyntaxToken GetFirstToken(in SyntaxNode current, bool includeZeroWidth, bool includeSkipped, bool includeDirectives, bool includeDocumentationComments)
+        {
+            return GetFirstToken(current, GetPredicateFunction(includeZeroWidth), GetStepIntoFunction(includeSkipped, includeDirectives, includeDocumentationComments));
+        }
+
+        internal SyntaxToken GetLastToken(in SyntaxNode current, bool includeZeroWidth, bool includeSkipped, bool includeDirectives, bool includeDocumentationComments)
+        {
+            return GetLastToken(current, GetPredicateFunction(includeZeroWidth), GetStepIntoFunction(includeSkipped, includeDirectives, includeDocumentationComments));
+        }
+
+        internal SyntaxToken GetPreviousToken(in SyntaxToken current, bool includeZeroWidth, bool includeSkipped, bool includeDirectives, bool includeDocumentationComments)
+        {
+            return GetPreviousToken(current, GetPredicateFunction(includeZeroWidth), GetStepIntoFunction(includeSkipped, includeDirectives, includeDocumentationComments));
+        }
+
+        internal SyntaxToken GetNextToken(in SyntaxToken current, bool includeZeroWidth, bool includeSkipped, bool includeDirectives, bool includeDocumentationComments)
+        {
+            return GetNextToken(current, GetPredicateFunction(includeZeroWidth), GetStepIntoFunction(includeSkipped, includeDirectives, includeDocumentationComments));
+        }
+
+        internal SyntaxToken GetPreviousToken(in SyntaxToken current, Func<SyntaxToken, bool> predicate, Func<SyntaxTrivia, bool>? stepInto)
+        {
+            return GetPreviousToken(current, predicate, stepInto != null, stepInto);
+        }
+
+        internal SyntaxToken GetNextToken(in SyntaxToken current, Func<SyntaxToken, bool> predicate, Func<SyntaxTrivia, bool>? stepInto)
+        {
+            return GetNextToken(current, predicate, stepInto != null, stepInto);
+        }
+
+        private static readonly ObjectPool<Stack<ChildSyntaxList.Enumerator>> s_childEnumeratorStackPool
+            = new ObjectPool<Stack<ChildSyntaxList.Enumerator>>(() => new Stack<ChildSyntaxList.Enumerator>(), 10);
+
+        internal SyntaxToken GetFirstToken(SyntaxNode current, Func<SyntaxToken, bool>? predicate, Func<SyntaxTrivia, bool>? stepInto)
+        {
+            var stack = s_childEnumeratorStackPool.Allocate();
+            try
+            {
+                stack.Push(current.ChildNodesAndTokens().GetEnumerator());
+
+                while (stack.Count > 0)
+                {
+                    var en = stack.Pop();
+                    if (en.MoveNext())
+                    {
+                        var child = en.Current;
+
+                        if (child.IsToken)
+                        {
+                            var token = GetFirstToken(child.AsToken(), predicate, stepInto);
+                            if (token.RawKind != None)
+                            {
+                                return token;
+                            }
+                        }
+
+                        // push this enumerator back, not done yet
+                        stack.Push(en);
+
+                        if (child.IsNode)
+                        {
+                            Debug.Assert(child.IsNode);
+                            stack.Push(child.AsNode()!.ChildNodesAndTokens().GetEnumerator());
+                        }
+                    }
+                }
+
+                return default;
+            }
+            finally
+            {
+                stack.Clear();
+                s_childEnumeratorStackPool.Free(stack);
+            }
+        }
+
+        private static readonly ObjectPool<Stack<ChildSyntaxList.Reversed.Enumerator>> s_childReversedEnumeratorStackPool
+            = new ObjectPool<Stack<ChildSyntaxList.Reversed.Enumerator>>(() => new Stack<ChildSyntaxList.Reversed.Enumerator>(), 10);
+
+        internal SyntaxToken GetLastToken(SyntaxNode current, Func<SyntaxToken, bool> predicate, Func<SyntaxTrivia, bool>? stepInto)
+        {
+            var stack = s_childReversedEnumeratorStackPool.Allocate();
+            try
+            {
+                stack.Push(current.ChildNodesAndTokens().Reverse().GetEnumerator());
+
+                while (stack.Count > 0)
+                {
+                    var en = stack.Pop();
+
+                    if (en.MoveNext())
+                    {
+                        var child = en.Current;
+
+                        if (child.IsToken)
+                        {
+                            var token = GetLastToken(child.AsToken(), predicate, stepInto);
+                            if (token.RawKind != None)
+                            {
+                                return token;
+                            }
+                        }
+
+                        // push this enumerator back, not done yet
+                        stack.Push(en);
+
+                        if (child.IsNode)
+                        {
+                            Debug.Assert(child.IsNode);
+                            stack.Push(child.AsNode()!.ChildNodesAndTokens().Reverse().GetEnumerator());
+                        }
+                    }
+                }
+
+                return default;
+            }
+            finally
+            {
+                stack.Clear();
+                s_childReversedEnumeratorStackPool.Free(stack);
+            }
+        }
+
+        private SyntaxToken GetFirstToken(
+            SyntaxTriviaList triviaList,
+            Func<SyntaxToken, bool>? predicate,
+            Func<SyntaxTrivia, bool> stepInto)
+        {
+            Debug.Assert(stepInto != null);
+            foreach (var trivia in triviaList)
+            {
+                if (trivia.TryGetStructure(out var structure) && stepInto(trivia))
+                {
+                    var token = GetFirstToken(structure, predicate, stepInto);
+                    if (token.RawKind != None)
+                    {
+                        return token;
+                    }
+                }
+            }
+
+            return default;
+        }
+
+        private SyntaxToken GetLastToken(
+            SyntaxTriviaList list,
+            Func<SyntaxToken, bool> predicate,
+            Func<SyntaxTrivia, bool> stepInto)
+        {
+            Debug.Assert(stepInto != null);
+
+            foreach (var trivia in list.Reverse())
+            {
+                SyntaxToken token;
+                if (TryGetLastTokenForStructuredTrivia(trivia, predicate, stepInto, out token))
+                {
+                    return token;
+                }
+            }
+
+            return default;
+        }
+
+        private bool TryGetLastTokenForStructuredTrivia(
+            SyntaxTrivia trivia,
+            Func<SyntaxToken, bool> predicate,
+            Func<SyntaxTrivia, bool>? stepInto,
+            out SyntaxToken token)
+        {
+            token = default;
+
+            if (!trivia.TryGetStructure(out var structure) || stepInto == null || !stepInto(trivia))
+            {
+                return false;
+            }
+
+            token = GetLastToken(structure, predicate, stepInto);
+
+            return token.RawKind != None;
+        }
+
+        private SyntaxToken GetFirstToken(
+            SyntaxToken token,
+            Func<SyntaxToken, bool>? predicate,
+            Func<SyntaxTrivia, bool>? stepInto)
+        {
+            // find first token that matches (either specified token or token inside related trivia)
+            if (stepInto != null)
+            {
+                // search in leading trivia
+                var firstToken = GetFirstToken(token.LeadingTrivia, predicate, stepInto);
+                if (firstToken.RawKind != None)
+                {
+                    return firstToken;
+                }
+            }
+
+            if (Matches(predicate, token))
+            {
+                return token;
+            }
+
+            if (stepInto != null)
+            {
+                // search in trailing trivia
+                var firstToken = GetFirstToken(token.TrailingTrivia, predicate, stepInto);
+                if (firstToken.RawKind != None)
+                {
+                    return firstToken;
+                }
+            }
+
+            return default;
+        }
+
+        private SyntaxToken GetLastToken(
+            SyntaxToken token,
+            Func<SyntaxToken, bool> predicate,
+            Func<SyntaxTrivia, bool>? stepInto)
+        {
+            // find first token that matches (either specified token or token inside related trivia)
+            if (stepInto != null)
+            {
+                // search in leading trivia
+                var lastToken = GetLastToken(token.TrailingTrivia, predicate, stepInto);
+                if (lastToken.RawKind != None)
+                {
+                    return lastToken;
+                }
+            }
+
+            if (Matches(predicate, token))
+            {
+                return token;
+            }
+
+            if (stepInto != null)
+            {
+                // search in trailing trivia
+                var lastToken = GetLastToken(token.LeadingTrivia, predicate, stepInto);
+                if (lastToken.RawKind != None)
+                {
+                    return lastToken;
+                }
+            }
+
+            return default;
+        }
+
+        internal SyntaxToken GetNextToken(
+            SyntaxTrivia current,
+            Func<SyntaxToken, bool>? predicate,
+            Func<SyntaxTrivia, bool>? stepInto)
+        {
+            bool returnNext = false;
+
+            // look inside leading trivia for current & next
+            var token = GetNextToken(current, current.Token.LeadingTrivia, predicate, stepInto, ref returnNext);
+            if (token.RawKind != None)
+            {
+                return token;
+            }
+
+            // consider containing token if current trivia was in the leading trivia
+            if (returnNext && (predicate == null || predicate == SyntaxToken.Any || predicate(current.Token)))
+            {
+                return current.Token;
+            }
+
+            // look inside trailing trivia for current & next (or just next)
+            token = GetNextToken(current, current.Token.TrailingTrivia, predicate, stepInto, ref returnNext);
+            if (token.RawKind != None)
+            {
+                return token;
+            }
+
+            // did not find next inside trivia, try next sibling token 
+            // (don't look in trailing trivia of token since it was already searched above)
+            return GetNextToken(current.Token, predicate, false, stepInto);
+        }
+
+        internal SyntaxToken GetPreviousToken(
+            SyntaxTrivia current,
+            Func<SyntaxToken, bool> predicate,
+            Func<SyntaxTrivia, bool>? stepInto)
+        {
+            bool returnPrevious = false;
+
+            // look inside leading trivia for current & next
+            var token = GetPreviousToken(current, current.Token.TrailingTrivia, predicate, stepInto, ref returnPrevious);
+            if (token.RawKind != None)
+            {
+                return token;
+            }
+
+            // consider containing token if current trivia was in the leading trivia
+            if (returnPrevious && Matches(predicate, current.Token))
+            {
+                return current.Token;
+            }
+
+            // look inside trailing trivia for current & next (or just next)
+            token = GetPreviousToken(current, current.Token.LeadingTrivia, predicate, stepInto, ref returnPrevious);
+            if (token.RawKind != None)
+            {
+                return token;
+            }
+
+            // did not find next inside trivia, try next sibling token 
+            // (don't look in trailing trivia of token since it was already searched above)
+            return GetPreviousToken(current.Token, predicate, false, stepInto);
+        }
+
+        private SyntaxToken GetNextToken(
+            SyntaxTrivia current,
+            SyntaxTriviaList list,
+            Func<SyntaxToken, bool>? predicate,
+            Func<SyntaxTrivia, bool>? stepInto,
+            ref bool returnNext)
+        {
+            foreach (var trivia in list)
+            {
+                if (returnNext)
+                {
+                    if (trivia.TryGetStructure(out var structure) && stepInto != null && stepInto(trivia))
+                    {
+                        var token = GetFirstToken(structure, predicate, stepInto);
+                        if (token.RawKind != None)
+                        {
+                            return token;
+                        }
+                    }
+                }
+                else if (trivia == current)
+                {
+                    returnNext = true;
+                }
+            }
+
+            return default;
+        }
+
+        private SyntaxToken GetPreviousToken(
+            SyntaxTrivia current,
+            SyntaxTriviaList list,
+            Func<SyntaxToken, bool> predicate,
+            Func<SyntaxTrivia, bool>? stepInto,
+            ref bool returnPrevious)
+        {
+            foreach (var trivia in list.Reverse())
+            {
+                if (returnPrevious)
+                {
+                    SyntaxToken token;
+                    if (TryGetLastTokenForStructuredTrivia(trivia, predicate, stepInto, out token))
+                    {
+                        return token;
+                    }
+                }
+                else if (trivia == current)
+                {
+                    returnPrevious = true;
+                }
+            }
+
+            return default;
+        }
+
+        internal SyntaxToken GetNextToken(
+            SyntaxNode node,
+            Func<SyntaxToken, bool>? predicate,
+            Func<SyntaxTrivia, bool>? stepInto)
+        {
+            while (node.Parent != null)
+            {
+                // look at the children of my parent that come after me
+                int index = ChildSyntaxList.IndexOf(node.Parent, node, out ChildSyntaxList.SlotData slotData);
+                SyntaxToken token = TryGetFirstTokenWithinParentAfterChild(node.Parent, index, slotData, predicate, stepInto);
+                if (token.RawKind != None)
+                {
+                    return token;
+                }
+
+                // didn't find the next token in my parent's children, look up the tree
+                node = node.Parent;
+            }
+
+            if (node.IsStructuredTrivia)
+            {
+                return GetNextToken(((IStructuredTriviaSyntax)node).ParentTrivia, predicate, stepInto);
+            }
+
+            return default;
+        }
+
+        internal SyntaxToken GetPreviousToken(
+            SyntaxNode node,
+            Func<SyntaxToken, bool> predicate,
+            Func<SyntaxTrivia, bool>? stepInto)
+        {
+            while (node.Parent != null)
+            {
+                // look at the children of my parent that come before me
+                int index = ChildSyntaxList.IndexOf(node.Parent, node, out ChildSyntaxList.SlotData slotData);
+                SyntaxToken token = TryGetLastTokenWithinParentBeforeChild(node.Parent, index, slotData, predicate, stepInto);
+                if (token.RawKind != None)
+                {
+                    return token;
+                }
+
+                // didn't find the previous token in my parent's children, look up the tree
+                node = node.Parent;
+            }
+
+            if (node.IsStructuredTrivia)
+            {
+                return GetPreviousToken(((IStructuredTriviaSyntax)node).ParentTrivia, predicate, stepInto);
+            }
+
+            return default;
+        }
+
+        internal SyntaxToken GetNextToken(in SyntaxToken current, Func<SyntaxToken, bool>? predicate, bool searchInsideCurrentTokenTrailingTrivia, Func<SyntaxTrivia, bool>? stepInto)
+        {
+            Debug.Assert(searchInsideCurrentTokenTrailingTrivia == false || stepInto != null);
+            if (current.Parent != null)
+            {
+                var slotData = new ChildSyntaxList.SlotData(current.Parent);
+
+                // look inside trailing trivia for structure
+                if (searchInsideCurrentTokenTrailingTrivia)
+                {
+                    var firstToken = GetFirstToken(current.TrailingTrivia, predicate, stepInto!);
+                    if (firstToken.RawKind != None)
+                    {
+                        return firstToken;
+                    }
+                }
+
+                // look at the children of my parent that come after me
+                SyntaxToken token = TryGetFirstTokenWithinParentAfterChild(current.Parent, current.Index, slotData, predicate, stepInto);
+                if (token.RawKind != None)
+                {
+                    return token;
+                }
+
+                // otherwise get next token from the parent's parent, and so on
+                return GetNextToken(current.Parent, predicate, stepInto);
+            }
+
+            return default;
+        }
+
+        internal SyntaxToken GetPreviousToken(in SyntaxToken current, Func<SyntaxToken, bool> predicate, bool searchInsideCurrentTokenLeadingTrivia,
+            Func<SyntaxTrivia, bool>? stepInto)
+        {
+            Debug.Assert(searchInsideCurrentTokenLeadingTrivia == false || stepInto != null);
+            if (current.Parent != null)
+            {
+                var slotData = new ChildSyntaxList.SlotData(current.Parent);
+
+                // look inside trailing trivia for structure
+                if (searchInsideCurrentTokenLeadingTrivia)
+                {
+                    var lastToken = GetLastToken(current.LeadingTrivia, predicate, stepInto!);
+                    if (lastToken.RawKind != None)
+                    {
+                        return lastToken;
+                    }
+                }
+
+                // look at the children of my parent that come before me
+                SyntaxToken token = TryGetLastTokenWithinParentBeforeChild(current.Parent, current.Index, slotData, predicate, stepInto);
+                if (token.RawKind != None)
+                {
+                    return token;
+                }
+
+                // otherwise get next token from the parent's parent, and so on
+                return GetPreviousToken(current.Parent, predicate, stepInto);
+            }
+
+            return default;
+        }
+
+        /// <param name="slotData">The <see cref="ChildSyntaxList.SlotData"/> for the slot that holds the child.</param>
+        private SyntaxToken TryGetFirstTokenWithinParentAfterChild(SyntaxNode parent, int childIndex, ChildSyntaxList.SlotData slotData, Func<SyntaxToken, bool>? predicate, Func<SyntaxTrivia, bool>? stepInto)
+        {
+            for (int i = childIndex + 1; ChildSyntaxList.TryGetItemInternal(parent, i, ref slotData, out SyntaxNodeOrToken child); i++)
+            {
+                SyntaxToken token = child.IsToken
+                    ? GetFirstToken(child.AsToken(), predicate, stepInto)
+                    : GetFirstToken(child.AsNode()!, predicate, stepInto);
+                if (token.RawKind != None)
+                {
+                    return token;
+                }
+            }
+
+            return default;
+        }
+
+        /// <param name="slotData">The <see cref="ChildSyntaxList.SlotData"/> for the slot that holds the child.</param>
+        private SyntaxToken TryGetLastTokenWithinParentBeforeChild(SyntaxNode parent, int childIndex, ChildSyntaxList.SlotData slotData, Func<SyntaxToken, bool> predicate, Func<SyntaxTrivia, bool>? stepInto)
+        {
+            for (int i = childIndex - 1; i >= 0; i--)
+            {
+                SyntaxNodeOrToken child = ChildSyntaxList.ItemInternal(parent, i, ref slotData);
+                SyntaxToken token = child.IsToken
+                    ? GetLastToken(child.AsToken(), predicate, stepInto)
+                    : GetLastToken(child.AsNode()!, predicate, stepInto);
+                if (token.RawKind != None)
+                {
+                    return token;
+                }
+            }
+
+            return default;
+        }
+    }
+}
