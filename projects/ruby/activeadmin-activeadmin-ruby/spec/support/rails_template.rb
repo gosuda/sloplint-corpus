@@ -1,0 +1,117 @@
+# frozen_string_literal: true
+# Rails template to build the sample app for specs
+
+gem "cssbundling-rails"
+
+# Manifest already exists in Rails 7.2
+create_file "app/assets/config/manifest.js", skip: true
+
+rails_command "css:install:tailwind", abort_on_failure: true
+# Remove default configuration generated: https://github.com/rails/cssbundling-rails/blob/v1.4.2/lib/install/tailwind/install.rb#L7
+remove_file "app/assets/stylesheets/application.tailwind.css"
+
+rails_command "importmap:install", abort_on_failure: true
+
+initial_timestamp = Time.now.strftime("%Y%m%d%H%M%S").to_i
+
+template File.expand_path("templates/migrations/create_posts.tt", __dir__), "db/migrate/#{initial_timestamp}_create_posts.rb"
+
+copy_file File.expand_path("templates/models/post.rb", __dir__), "app/models/post.rb"
+copy_file File.expand_path("templates/post_decorator.rb", __dir__), "app/models/post_decorator.rb"
+copy_file File.expand_path("templates/post_poro_decorator.rb", __dir__), "app/models/post_poro_decorator.rb"
+
+template File.expand_path("templates/migrations/create_blog_posts.tt", __dir__), "db/migrate/#{initial_timestamp + 1}_create_blog_posts.rb"
+
+copy_file File.expand_path("templates/models/blog/post.rb", __dir__), "app/models/blog/post.rb"
+
+template File.expand_path("templates/migrations/create_profiles.tt", __dir__), "db/migrate/#{initial_timestamp + 2}_create_profiles.rb"
+
+copy_file File.expand_path("templates/models/user.rb", __dir__), "app/models/user.rb"
+
+template File.expand_path("templates/migrations/create_users.tt", __dir__), "db/migrate/#{initial_timestamp + 3}_create_users.rb"
+
+copy_file File.expand_path("templates/models/profile.rb", __dir__), "app/models/profile.rb"
+
+copy_file File.expand_path("templates/models/publisher.rb", __dir__), "app/models/publisher.rb"
+
+template File.expand_path("templates/migrations/create_categories.tt", __dir__), "db/migrate/#{initial_timestamp + 4}_create_categories.rb"
+
+copy_file File.expand_path("templates/models/category.rb", __dir__), "app/models/category.rb"
+
+copy_file File.expand_path("templates/models/store.rb", __dir__), "app/models/store.rb"
+template File.expand_path("templates/migrations/create_stores.tt", __dir__), "db/migrate/#{initial_timestamp + 5}_create_stores.rb"
+
+template File.expand_path("templates/migrations/create_tags.tt", __dir__), "db/migrate/#{initial_timestamp + 6}_create_tags.rb"
+
+copy_file File.expand_path("templates/models/tag.rb", __dir__), "app/models/tag.rb"
+
+template File.expand_path("templates/migrations/create_taggings.tt", __dir__), "db/migrate/#{initial_timestamp + 7}_create_taggings.rb"
+
+copy_file File.expand_path("templates/models/tagging.rb", __dir__), "app/models/tagging.rb"
+
+copy_file File.expand_path("templates/models/api_post.rb", __dir__), "app/models/api_post.rb"
+
+copy_file File.expand_path("templates/helpers/time_helper.rb", __dir__), "app/helpers/time_helper.rb"
+
+copy_file File.expand_path("templates/models/company.rb", __dir__), "app/models/company.rb"
+template File.expand_path("templates/migrations/create_companies.tt", __dir__), "db/migrate/#{initial_timestamp + 8}_create_companies.rb"
+template File.expand_path("templates/migrations/create_join_table_companies_stores.tt", __dir__), "db/migrate/#{initial_timestamp + 9}_create_join_table_companies_stores.rb"
+
+inject_into_file "app/models/application_record.rb", before: "end" do
+  <<-RUBY
+
+  def self.ransackable_attributes(auth_object=nil)
+    authorizable_ransackable_attributes
+  end
+
+  def self.ransackable_associations(auth_object=nil)
+    authorizable_ransackable_associations
+  end
+  RUBY
+end
+
+environment 'config.hosts << ".ngrok-free.app"', env: :development
+
+# Allow the reloading spec to enable class reloading when its app boots.
+gsub_file "config/environments/test.rb", /config.enable_reloading = false/, "config.enable_reloading = !!ENV['CLASS_RELOADING']"
+environment "config.reload_classes_only_on_change = ENV.fetch('RELOAD_CLASSES_ONLY_ON_CHANGE', 'true') == 'true'", env: :test
+
+environment "config.active_record.maintain_test_schema = false", env: :test
+
+gsub_file "config/boot.rb", /^.*BUNDLE_GEMFILE.*$/, <<-RUBY
+  ENV['BUNDLE_GEMFILE'] = "#{File.expand_path(ENV['BUNDLE_GEMFILE'])}"
+RUBY
+
+# Setup Active Admin
+generate "active_admin:install"
+
+gsub_file "tailwind-active_admin.config.js", /^.*const activeAdminPath.*$/, <<~JS
+  const activeAdminPath = '../../../';
+JS
+gsub_file "tailwind-active_admin.config.js", Regexp.new("@activeadmin/activeadmin/plugin"), "../../../plugin"
+
+# Force strong parameters to raise exceptions
+environment "config.action_controller.action_on_unpermitted_parameters = :raise"
+
+environment "config.active_record.permanent_connection_checkout = :disallowed"
+
+inject_into_file "package.json", after: '"private": "true",' do
+  "\n  \"type\": \"module\",\n"
+end
+
+# Add some translations
+append_file "config/locales/en.yml", File.read(File.expand_path("templates/en.yml", __dir__))
+
+# Add predefined admin resources, override any file that was generated by rails new generator
+directory File.expand_path("templates/admin", __dir__), "app/admin"
+directory File.expand_path("templates/views", __dir__), "app/views"
+directory File.expand_path("templates/policies", __dir__), "app/policies"
+directory File.expand_path("templates/public", __dir__), "public", force: true
+
+route "root to: redirect('admin')" if ENV["RAILS_ENV"] != "test"
+
+rails_command "db:migrate", abort_on_failure: true
+
+if ENV["RAILS_ENV"] == "test"
+  inject_into_file "config/database.yml", "<%= ENV['TEST_ENV_NUMBER'] %>", after: "test.sqlite3"
+end

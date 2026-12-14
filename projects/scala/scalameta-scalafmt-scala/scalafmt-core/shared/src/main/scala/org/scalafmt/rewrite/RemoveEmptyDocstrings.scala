@@ -1,0 +1,36 @@
+package org.scalafmt.rewrite
+
+import org.scalafmt.config.ScalafmtConfig
+import org.scalafmt.internal.*
+
+import scala.meta.*
+import scala.meta.tokens.Token as T
+
+object RemoveEmptyDocstrings
+    extends FormatTokensRewrite.Rule with FormatTokensRewrite.RuleFactory {
+
+  import FormatTokensRewrite.*
+
+  override def enabled(implicit style: ScalafmtConfig): Boolean =
+    style.docstrings.removeEmpty
+
+  override def create(implicit ftoks: FormatTokens): FormatTokensRewrite.Rule =
+    this
+
+  override def onToken(implicit
+      ft: FT,
+      session: Session,
+      style: ScalafmtConfig,
+  ): Replacement = {
+    val skip = ft.right.is[T.Comment] &&
+      FormatWriter.isEmptyDocstring(ft.meta.right.text)
+    if (skip) removeToken else null
+  }
+
+  override def onRight(lt: Replacement, hasFormatOff: Boolean)(implicit
+      ft: FT,
+      session: Session,
+      style: ScalafmtConfig,
+  ): (Replacement, Replacement) = null
+
+}

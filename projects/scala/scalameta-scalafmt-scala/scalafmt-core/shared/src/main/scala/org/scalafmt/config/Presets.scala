@@ -1,0 +1,59 @@
+package org.scalafmt.config
+
+import metaconfig.*
+
+object Presets {
+
+  val presetKey = "preset"
+
+  def contramap[A <: Product](baseDecoder: ConfDecoderEx[A])(
+      f: PartialFunction[Conf, Conf],
+  ): ConfDecoderEx[A] = baseDecoder.contramapPartialOpt { case conf: Conf.Obj =>
+    conf.replaceKeyIfVal(presetKey)(f)
+  }
+
+  def mapDecoder[A <: Product](
+      baseDecoder: ConfDecoderEx[A],
+      sectionName: String = null,
+  )(implicit presets: PartialFunction[Conf, A]): ConfDecoderEx[A] =
+    new ConfDecoderEx[A] {
+      override def read(state: Option[A], conf: Conf): Configured[A] =
+        decodePresets(conf, sectionName, presets) match {
+          case Some(x: Configured.NotOk) => x
+          case Some(Configured.Ok((obj, cfg))) =>
+            if (cfg.values.isEmpty) Configured.ok(obj)
+            else baseDecoder.read(Some(obj), cfg)
+          case _ => baseDecoder.read(state, conf)
+        }
+      override def convert(conf: Conf): Conf = baseDecoder.convert(conf)
+    }
+
+  def contramapDecoder[A <: Product](
+      f: PartialFunction[Conf, Conf],
+  )(baseDecoder: ConfDecoderEx[A], sectionName: String = null)(implicit
+      presets: PartialFunction[Conf, A],
+  ): ConfDecoderEx[A] = contramap(mapDecoder(baseDecoder, sectionName))(f)
+
+  private def decodePresets[A](
+      conf: Conf,
+      sectionName: String,
+      presets: PartialFunction[Conf, A],
+  ): Option[Configured[(A, Conf.Obj)]] = {
+    def me = getClass.getSimpleName
+    conf match {
+      case conf: Conf.Obj => conf.removeKey(presetKey)
+          .map { case (preset, rest) =>
+            presets.lift(preset) match {
+              case None => Configured.error(s"$me: unsupported preset: $preset")
+              case Some(x) => Configured.ok((x, Conf.Obj(rest)))
+            }
+          }
+      case _ if presets.isDefinedAt(conf) => None
+      case _ => Some {
+          val section = Option(sectionName).fold("subsection '")(x => s"'$x.")
+          Configured.error(s"$me: top-level presets removed since v3.0.0; use $section$presetKey = $conf' instead")
+        }
+    }
+  }
+
+}

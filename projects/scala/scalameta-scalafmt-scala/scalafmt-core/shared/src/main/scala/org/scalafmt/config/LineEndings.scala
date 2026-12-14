@@ -1,0 +1,17 @@
+package org.scalafmt.config
+
+import metaconfig.*
+
+sealed abstract class LineEndings
+
+object LineEndings {
+  implicit val reader: ConfCodecEx[LineEndings] = ConfCodecEx
+    .oneOfCustom[LineEndings](unix, windows, keep) {
+      case Conf.Str(str) if str.equalsIgnoreCase("preserve") => Conf.nameOf(keep)
+    }
+  case object unix extends LineEndings
+  case object windows extends LineEndings
+  case object keep extends LineEndings
+
+  def eol(isWin: Boolean): String = if (isWin) "\r\n" else "\n"
+}

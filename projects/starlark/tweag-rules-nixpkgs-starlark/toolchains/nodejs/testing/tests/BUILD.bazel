@@ -1,0 +1,11 @@
+load("@aspect_rules_js//js:defs.bzl", "js_test")
+load(":nodejs-test.bzl", "nodejs_test_suite")
+
+package(default_testonly = 1)
+
+js_test(
+    name = "nodejs-test",
+    entry_point = ":nodejs-test.js",
+)
+
+nodejs_test_suite("nodejs-test-suite")

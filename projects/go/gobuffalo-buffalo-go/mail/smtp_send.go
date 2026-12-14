@@ -1,0 +1,91 @@
+// Portions of this code are derived from the go-mail/mail project.
+// https://github.com/go-mail/mail (MIT License)
+
+package mail
+
+import (
+	"fmt"
+	stdmail "net/mail"
+	"slices"
+)
+
+// sendSMTP sends emails using the given Sender.
+func sendSMTP(s sender, msg ...*smtpMessage) []error {
+	errors := make([]error, len(msg))
+	for i, m := range msg {
+		if err := sendSingle(s, m); err != nil {
+			errors[i] = &sendError{Cause: err, Index: uint(i)}
+		}
+	}
+
+	return errors
+}
+
+func sendSingle(s sender, m *smtpMessage) error {
+	from, err := m.getFrom()
+	if err != nil {
+		return err
+	}
+
+	to, err := m.getRecipients()
+	if err != nil {
+		return err
+	}
+
+	if err := s.Send(from, to, m); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+func (m *smtpMessage) getFrom() (string, error) {
+	from := m.header["Sender"]
+	if len(from) == 0 {
+		from = m.header["From"]
+		if len(from) == 0 {
+			return "", fmt.Errorf(`gomail: invalid message, "From" field is absent`)
+		}
+	}
+
+	return parseAddress(from[0])
+}
+
+func (m *smtpMessage) getRecipients() ([]string, error) {
+	n := 0
+	for _, field := range []string{"To", "Cc", "Bcc"} {
+		if addresses, ok := m.header[field]; ok {
+			n += len(addresses)
+		}
+	}
+	list := make([]string, 0, n)
+
+	for _, field := range []string{"To", "Cc", "Bcc"} {
+		if addresses, ok := m.header[field]; ok {
+			for _, a := range addresses {
+				addr, err := parseAddress(a)
+				if err != nil {
+					return nil, err
+				}
+				list = addAddress(list, addr)
+			}
+		}
+	}
+
+	return list, nil
+}
+
+func addAddress(list []string, addr string) []string {
+	if slices.Contains(list, addr) {
+		return list
+	}
+	return append(list, addr)
+}
+
+func parseAddress(field string) (string, error) {
+	addr, err := stdmail.ParseAddress(field)
+	if err != nil {
+		return "", fmt.Errorf("gomail: invalid address %q: %v", field, err)
+	}
+	return addr.Address, nil
+}

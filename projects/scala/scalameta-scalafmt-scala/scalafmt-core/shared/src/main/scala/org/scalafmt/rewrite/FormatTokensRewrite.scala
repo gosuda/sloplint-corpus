@@ -1,0 +1,631 @@
+package org.scalafmt
+package rewrite
+
+import org.scalafmt.config.ScalafmtConfig
+import org.scalafmt.internal.*
+import org.scalafmt.util.StyleMap
+
+import scala.meta.Tree
+import scala.meta.tokens.Token as T
+
+import scala.annotation.tailrec
+import scala.collection.mutable
+import scala.reflect.ClassTag
+
+class FormatTokensRewrite(
+    ftoks: FormatTokens,
+    styleMap: StyleMap,
+    rules: Seq[FormatTokensRewrite.Rule],
+) {
+
+  import FormatTokensRewrite.*
+
+  private val arr = ftoks.arr
+
+  /*
+   * The algorithm is as follows:
+   * - NB: each rewrite rule acts upon and modifies only the right token
+   * - copy tokens which are not rewritten
+   * - for rewritten tokens
+   *   - add the old token to the lookup map, so we can find the replacement
+   *   - for a replaced token, append it
+   *   - for a removed token, merge whitespace into the next token
+   * - finally, reassign indices and copy left from previous token's right
+   */
+  def rewrite: FormatTokens = {
+    val result = Array.newBuilder[FT]
+    result.sizeHint(arr.length)
+
+    val tokenMap = new FormatTokens.TokenToIndexMapBuilder
+    tokenMap.sizeHint(arr.length)
+
+    val shiftedIndexMap = mutable.Map.empty[Int, Int]
+
+    var remapped = false // tokenMap doesn't have isEmpty
+    var appended = 0 // prior to scala 2.13, result didn't have length
+    var nextidxToCopy = 0
+
+    def copySlice(end: Int): Unit = {
+      val append = end - nextidxToCopy
+      require(append >= -1) // make sure rewritten tokens are sorted
+      if (append > 0) {
+        appended += append
+        result ++= arr.view.slice(nextidxToCopy, end)
+        nextidxToCopy = end
+      }
+    }
+
+    getRewrittenTokens.foreach { repl =>
+      val ft = repl.ft
+      val idx = ft.meta.idx
+      val ftOld = arr(idx)
+      val rtOld = ftOld.right
+
+      copySlice(idx)
+
+      @inline
+      def advance(): Unit = nextidxToCopy += 1 // covers current element
+      @inline
+      def mapOld(dstidx: Int) = {
+        remapped = true
+        tokenMap.add(dstidx)(rtOld)
+      }
+
+      def append(xft: FT): Unit = {
+        appended += 1
+        result += xft
+      }
+      def replace(): Unit = {
+        advance()
+        append(ft)
+        if (rtOld ne ft.right) mapOld(appended)
+      }
+      def remove(dstidx: Int): Unit = {
+        advance()
+        mapOld(dstidx)
+        val nextIdx = idx + 1
+        val nextFt = ftoks.at(nextIdx)
+        val rtMeta = nextFt.meta
+        val bw = mergeWhitespaceLeftToRight(ftOld.meta, rtMeta)
+        if (bw ne null)
+          arr(nextIdx) = nextFt.copy(meta = rtMeta.copy(between = bw))
+      }
+      repl.how match {
+        case ReplacementType.Remove => remove(appended)
+        case ReplacementType.Replace => replace()
+        case r: ReplacementType.RemoveAndResurrect =>
+          if (r.idx == idx) { // we moved here
+            replace()
+            shiftedIndexMap.put(idx, appended)
+          } else // we moved from here
+            remove(shiftedIndexMap.remove(r.idx).getOrElse(appended))
+        case r: ReplacementType.AppendAfter =>
+          if (idx == nextidxToCopy) {
+            advance()
+            append(ftOld)
+          }
+          remapped = true
+          append(r.ft)
+          r.fts.foreach(append)
+        case r: ReplacementType.ReplaceAndAppend =>
+          replace()
+          remapped = true
+          append(r.ft)
+          r.fts.foreach(append)
+      }
+    }
+
+    if (!remapped) ftoks
+    else {
+      copySlice(arr.length)
+      val newarr = result.result()
+      @tailrec
+      def iter(idx: Int): Unit = if (idx < newarr.length) {
+        val ft = newarr(idx)
+        // reset all indices and set left from previous right (or first left)
+        val (left, leftMeta) =
+          if (idx == 0) {
+            val headft = arr(0)
+            headft.left -> headft.meta.left
+          } else {
+            val prevft = newarr(idx - 1)
+            prevft.right -> prevft.meta.right
+          }
+        val newMeta = ft.meta.copy(idx = idx, left = leftMeta)
+        newarr(idx) = ft.copy(left = left, meta = newMeta)
+        tokenMap.add(idx)(left)
+        iter(idx + 1)
+      }
+      iter(0)
+
+      locally {
+        val ft = newarr.last
+        tokenMap.add(ft.meta.idx)(ft.right)
+      }
+      new FormatTokens(tokenMap.result())(newarr)
+    }
+  }
+
+  /*
+   * The algorithm is as follows:
+   * - NB: each rewrite rule acts upon and modifies only the right token
+   * - for every paired token (parens, braces, etc.), keep track of the index
+   *   and the rule which applied to the open token, and use the same rule to
+   *   the close token; if open wasn't rewritten, skip close; if close refuses
+   *   to rewrite, reset the open replacement
+   * - also, for paired tokens, observe if there is any intervening format:off
+   *   and pass that information to the rule processing the close token; e.g.,
+   *   in case of scala3 optional braces, with significant indentation, having
+   *   a format:off anywhere between the two braces makes them non-optional
+   * - for standalone tokens, simply invoke the rule and record any rewrites
+   */
+  private def getRewrittenTokens: Iterable[Replacement] = {
+    implicit val session: Session = new Session(rules, arr)
+    val tokens = session.tokens
+    val leftDelimIndex = new mutable.ListBuffer[Int]()
+    val formatOffStack = new mutable.ListBuffer[Boolean]()
+    val afterRightIdxStack = new mutable.ListBuffer[(Int, Int)]()
+    arr.foreach { implicit ft =>
+      val formatOff = ft.meta.formatOff
+      implicit val style = if (formatOff) null else styleMap.at(ft.right)
+
+      def applyRules: Int = session.applyRules(rules)
+      def afterRight(repl: Replacement, claimedIdx: => Int): Unit = {
+        val fx = repl.afterRight
+        if (fx >= 0) afterRightIdxStack.prepend((claimedIdx, fx))
+      }
+
+      ft.right match {
+        case _: T.OpenDelim =>
+          formatOffStack.prepend(formatOff)
+          val ldelimIdxOpt =
+            if (formatOff) -1
+            else session.claimedRule
+              .nnFold(applyRules)(c => session.applyRule(c.rule))
+          val ldelimIdx =
+            if (ldelimIdxOpt >= 0) ldelimIdxOpt else session.claim(null)
+          leftDelimIndex.prepend(ldelimIdx)
+
+        case _: T.CloseDelim =>
+          val lfmtOff = formatOffStack.remove(0)
+          val ldelimIdx = leftDelimIndex.remove(0)
+          if (lfmtOff && formatOffStack.nonEmpty) formatOffStack.update(0, true)
+          val left = tokens(ldelimIdx)
+          if (left ne null) {
+            val ko = formatOff || session.claimedRule.nnHas(_.rule ne left.rule)
+            if (ko) session(ldelimIdx) = null
+            else left.onRightAndClaim(lfmtOff, ldelimIdx)
+          }
+
+        // above, only paired tokens
+        // below, only non-paired tokens
+
+        case _ if !formatOff =>
+          val tx = applyRules
+          if (tx >= 0) afterRight(tokens(tx), tx)
+
+        case _: T.Comment => // formatOff gets set only by comment
+          if (formatOffStack.nonEmpty) formatOffStack.update(0, true)
+
+        case _ =>
+      }
+
+      session.advanceSpanTo(ft.idx)
+
+      val ftAfterIdx = ft.idx + 1
+      while (
+        afterRightIdxStack.headOption match {
+          case Some((leftIdx, `ftAfterIdx`)) =>
+            afterRightIdxStack.remove(0)
+            val left = tokens(leftIdx)
+            if (left ne null)
+              if (formatOff) session(leftIdx) = null
+              else {
+                val (ltRepl, rtRepl) = left.onRightOrNull(hasFormatOff = false)
+                session(leftIdx) = ltRepl
+                if (rtRepl ne null) {
+                  assert(rtRepl.how.isInstanceOf[ReplacementType.AppendAfter])
+                  session.append(rtRepl)
+                }
+              }
+            true
+          case _ => false
+        }
+      ) {}
+
+      if (!formatOff) session.applyAppendRules(rules).nnFor { repl =>
+        session.append(repl)
+        afterRight(repl, tokens.length - 1)
+      }
+    }
+    tokens.filter(_ != null)
+  }
+
+}
+
+object FormatTokensRewrite {
+
+  private val factories = Seq(
+    RemoveScala3OptionalBraces,
+    ConvertToNewScala3Syntax,
+    RemoveEmptyDocstrings,
+    RewriteTrailingCommas,
+  )
+
+  private[rewrite] trait Rule {
+    def enabled(implicit style: ScalafmtConfig): Boolean
+    // act on or modify only ft.right; process standalone or open (left) delim
+    def onToken(implicit
+        ft: FT,
+        session: Session,
+        style: ScalafmtConfig,
+    ): Replacement
+    // act on or modify only ft.right; process close (right) delim
+    def onRight(left: Replacement, hasFormatOff: Boolean)(implicit
+        ft: FT,
+        session: Session,
+        style: ScalafmtConfig,
+    ): (Replacement, Replacement)
+
+    protected final def removeToken(implicit
+        ft: FT,
+        style: ScalafmtConfig,
+    ): Replacement = removeToken(Nil)
+
+    protected final def removeToken(
+        claim: Iterable[Int] = Nil,
+    )(implicit ft: FT, style: ScalafmtConfig): Replacement =
+      Replacement(this, ft, ReplacementType.Remove, style, claim)
+
+    protected final def appendTokensType(ft: FT, fts: FT*) =
+      new ReplacementType.AppendAfter(ft, fts*)
+
+    protected final def replaceToken(
+        text: String,
+        owner: Tree = null,
+        claim: Iterable[Int] = Nil,
+        rtype: ReplacementType = ReplacementType.Replace,
+        afterRight: Int = -1,
+    )(tok: T)(implicit ft: FT, style: ScalafmtConfig): Replacement = {
+      val mOld = ft.meta.right
+      val mNew = mOld.copy(text = text, owner = owner ?? mOld.owner)
+      val ftNew = ft.copy(right = tok, meta = ft.meta.copy(right = mNew))
+      Replacement(this, ftNew, rtype, style, claim, afterRight)
+    }
+
+    protected final def replaceTokenBy(
+        text: String,
+        owner: Tree = null,
+        claim: Iterable[Int] = Nil,
+        rtype: ReplacementType = ReplacementType.Replace,
+    )(f: T => T)(implicit ft: FT, style: ScalafmtConfig): Replacement =
+      replaceToken(text, owner, claim, rtype)(f(ft.right))
+
+    protected final def replaceTokenIdent(text: String, t: T)(implicit
+        ft: FT,
+        style: ScalafmtConfig,
+    ): Replacement = replaceToken(text)(
+      new T.Ident(t.input, t.dialect, t.start, t.start + text.length, text),
+    )
+
+  }
+
+  private[rewrite] trait RuleWithAppend extends Rule {
+    def appendOnToken(implicit
+        ft: FT,
+        session: Session,
+        style: ScalafmtConfig,
+    ): Replacement
+  }
+
+  private[rewrite] trait RuleFactory {
+    def enabled(implicit style: ScalafmtConfig): Boolean
+    def create(implicit ftoks: FormatTokens): Rule
+    def priority: Int = 0
+  }
+
+  private def getFactories(implicit style: ScalafmtConfig): Seq[RuleFactory] =
+    factories ++ style.rewrite.rules.collect { case x: RuleFactory => x }
+
+  def getEnabledFactories(implicit style: ScalafmtConfig): Seq[RuleFactory] =
+    getFactories.filter(_.enabled)
+
+  def apply(ftoks: FormatTokens, styleMap: StyleMap): FormatTokens = {
+    val enabledFactories = getEnabledFactories(styleMap.init).sortBy(_.priority)
+    val rules = enabledFactories.map(_.create(ftoks))
+    if (rules.isEmpty) ftoks
+    else new FormatTokensRewrite(ftoks, styleMap, rules).rewrite
+  }
+
+  private[rewrite] trait WithSpan {
+    private[FormatTokensRewrite] var spanShift: Int = 0
+    private[FormatTokensRewrite] var blankGapId: Int = 0
+
+    def advanceSpan(implicit ft: FT): Unit = {
+      spanShift += ft.right.len
+      if (ft.hasBlankLine) blankGapId += 1
+    }
+
+    def advanceSpanRange(beg: Int, end: Int, arr: Array[FT]): Int = {
+      var idx = beg
+      while (idx <= end) {
+        advanceSpan(arr(idx))
+        idx += 1
+      }
+      idx
+    }
+  }
+
+  private[rewrite] class Session(rules: Seq[Rule], arr: Array[FT])
+      extends WithSpan {
+
+    private implicit val implicitSession: Session = this
+    // map FT index to index in tokens below
+    private val claimed = new mutable.HashMap[Int, Int]()
+    private[FormatTokensRewrite] val tokens =
+      new mutable.ArrayBuffer[Replacement]()
+    private[FormatTokensRewrite] var maxClaimed = -1
+    private var spanFtIdx: Int = 0
+
+    def spanAt(ftIdx: Int): Int = arr(ftIdx).right.len
+    def getSpan(repl: Replacement) = spanShift - repl.spanShift
+    def getBlankGaps(repl: Replacement) = blankGapId - repl.blankGapId
+
+    private def getSpanDelta(repl: Replacement): Int =
+      if (repl eq null) 0 else repl.getSpanDelta
+
+    def advanceSpanTo(ftIdx: Int): Unit =
+      spanFtIdx = super.advanceSpanRange(spanFtIdx, ftIdx, arr)
+
+    private def mergingBlanks(repl: Replacement) = repl.isRemove && arr(repl.idx)
+      .hasBlankLine && arr(repl.idx + 1).hasBlankLine
+
+    def update(idx: Int, repl: Replacement): Unit = {
+      def getBlankGapDelta(r: Replacement) =
+        if ((r ne null) && mergingBlanks(r)) -1 else 0
+      val orepl = tokens(idx)
+      if (orepl ne repl) {
+        tokens(idx) = repl
+        val delta = getSpanDelta(repl) - getSpanDelta(orepl)
+        val blankGapDelta = getBlankGapDelta(repl) - getBlankGapDelta(orepl)
+        spanShift += delta
+        blankGapId += blankGapDelta
+        if ((repl ne null) && (orepl ne null)) repl
+          .copySpanFrom(orepl, delta, blankGapDelta)
+      }
+    }
+
+    def append(repl: Replacement): Unit = {
+      tokens.append(repl)
+      if (repl ne null) {
+        spanShift += repl.getSpanDelta
+        if (mergingBlanks(repl)) blankGapId -= 1
+        repl.copySpanFrom(this)
+      }
+    }
+
+    def getClaimed(ftIdx: Int): (Int, Replacement) = claimed.get(ftIdx) match {
+      case Some(x) =>
+        val repl = tokens(x)
+        val ok = (repl eq null) || repl.idx == ftIdx
+        if (ok) (x, repl) else null
+      case _ => null
+    }
+
+    @inline
+    def claimedRule(implicit ft: FT): Replacement = claimedRule(ft.meta.idx)
+
+    @inline
+    def claimedRuleOnLeft(ft: FT): Replacement = claimedRule(ft.meta.idx - 1)
+
+    @inline
+    def claimedRule(ftIdx: Int): Replacement = claimed.get(ftIdx) match {
+      case Some(idx) => tokens(idx)
+      case _ => null
+    }
+
+    @inline
+    def claim(repl: Replacement)(implicit ft: FT): Int = {
+      if (repl ne null) repl.how match {
+        case rt: ReplacementType.RemoveAndResurrect =>
+          getClaimed(rt.idx) match {
+            case (oidx, x) if x != null && x.isRemove =>
+              this(oidx) = repl.copy(ft = repl.ft.withIdx(rt.idx))
+            case _ =>
+          }
+        case _ =>
+      }
+      justClaim(ft.idx)(repl)
+    }
+
+    private def justClaim(ftIdx: Int)(repl: Replacement): Int = {
+      advanceSpanTo(ftIdx)
+      val idx = tokens.length
+      val claimedIdx = claimed.getOrElseUpdate(ftIdx, idx)
+      val preClaimed = claimedIdx < idx
+      if (
+        preClaimed && {
+          val oldrepl = tokens(claimedIdx)
+          oldrepl == null || oldrepl.idx == ftIdx
+        }
+      ) {
+        this(claimedIdx) = repl
+        claimedIdx
+      } else {
+        require(ftIdx > maxClaimed, s"claiming token at $ftIdx <= $maxClaimed")
+        maxClaimed = ftIdx
+        if (preClaimed) claimed.update(ftIdx, idx)
+        append(repl)
+        idx
+      }
+    }
+
+    private[FormatTokensRewrite] def applyRule(
+        attemptedRule: Rule,
+    )(implicit ft: FT, style: ScalafmtConfig): Int =
+      if (attemptedRule.enabled) {
+        val repl = attemptedRule.onToken
+        if (repl eq null) -1
+        else {
+          val idx = claim(repl)
+          repl.claim.foreach(claimed.getOrElseUpdate(_, idx))
+          idx
+        }
+      } else -1
+
+    private[FormatTokensRewrite] def applyRules(
+        rules: Seq[Rule],
+    )(implicit ft: FT, style: ScalafmtConfig): Int = {
+      @tailrec
+      def iter(remainingRules: Seq[Rule]): Int = remainingRules match {
+        case r +: rs =>
+          val res = applyRule(r)
+          if (res >= 0) res else iter(rs)
+        case _ => -1
+      }
+      iter(rules)
+    }
+
+    @tailrec
+    private[FormatTokensRewrite] final def applyAppendRules(
+        rules: Seq[Rule],
+    )(implicit ft: FT, style: ScalafmtConfig): Replacement = rules match {
+      case r +: rs => r match {
+          case r: RuleWithAppend if r.enabled =>
+            val res = r.appendOnToken
+            if (res eq null) applyAppendRules(rs) else res
+          case _ => applyAppendRules(rs)
+        }
+      case _ => null
+    }
+
+    def rule[A >: Null <: Rule](implicit
+        tag: ClassTag[A],
+        sc: ScalafmtConfig,
+    ): A = rules.find(tag.runtimeClass.isInstance) match {
+      case Some(x) =>
+        val rule = x.asInstanceOf[A]
+        if (rule.enabled) rule else null
+      case _ => null
+    }
+
+    def isRemovedOnLeftOpt(x: FT): MaybeBool = {
+      val ftIdx = x.meta.idx - 1
+      val repl = claimedRule(ftIdx)
+      if ((repl eq null) || repl.idx != ftIdx) MaybeBool.Maybe
+      else MaybeBool(repl.isRemove)
+    }
+
+    def isRemovedOnLeft(x: FT, ok: Boolean): Boolean = isRemovedOnLeftOpt(x)
+      .getBoolean(!ok) == ok
+
+  }
+
+  private[rewrite] case class Replacement(
+      rule: Rule,
+      ft: FT,
+      how: ReplacementType,
+      style: ScalafmtConfig,
+      // list of FT indices, with the claimed token on the **right**
+      claim: Iterable[Int] = Nil,
+      afterRight: Int = -1,
+  ) extends WithSpan {
+    def getSpanDelta(implicit session: Session): Int = how.getSpanDelta(ft)
+    def copySpanFrom(other: WithSpan, span: Int = 0, gap: Int = 0): Unit = {
+      spanShift = other.spanShift + span
+      blankGapId = other.blankGapId + gap
+    }
+
+    @inline
+    def isRemove: Boolean = how eq ReplacementType.Remove
+    @inline
+    def idx: Int = ft.meta.idx
+
+    def onRight(hasFormatOff: Boolean)(implicit
+        ft: FT,
+        session: Session,
+        style: ScalafmtConfig,
+    ): (Replacement, Replacement) =
+      if (rule.enabled) rule.onRight(this, hasFormatOff) else null
+
+    private[FormatTokensRewrite] def onRightOrNull(
+        hasFormatOff: Boolean,
+    )(implicit
+        ft: FT,
+        session: Session,
+        style: ScalafmtConfig,
+    ): (Replacement, Replacement) = onRight(hasFormatOff) ?? (null, null)
+
+    def onRightAndClaim(hasFormatOff: Boolean, leftIdx: Int)(implicit
+        ft: FT,
+        session: Session,
+        style: ScalafmtConfig,
+    ): Unit = {
+      val (ltRepl, rtRepl) = onRightOrNull(hasFormatOff)
+      session(leftIdx) = ltRepl
+      session.claim(rtRepl)
+    }
+  }
+
+  private[rewrite] sealed trait ReplacementType {
+    def getSpanDelta(xft: FT)(implicit session: Session): Int
+  }
+  private[rewrite] object ReplacementType {
+    object Remove extends ReplacementType {
+      override def toString: String = "REMOVE"
+      def getSpanDelta(xft: FT)(implicit session: Session): Int =
+        -session.spanAt(xft.idx)
+    }
+    object Replace extends ReplacementType {
+      override def toString: String = "REPLACE"
+      def getSpanDelta(xft: FT)(implicit session: Session): Int =
+        -session.spanAt(xft.idx) + xft.right.len
+    }
+    class RemoveAndResurrect(val idx: Int) extends ReplacementType {
+      override def toString: String = s"REMOVE/RESURRECT($idx)"
+      def getSpanDelta(xft: FT)(implicit session: Session): Int =
+        -session.spanAt(idx) + xft.right.len
+    }
+    class AppendAfter(val ft: FT, val fts: FT*) extends ReplacementType {
+      override def toString: String = "APPEND/AFTER"
+      def getSpanDelta(xft: FT)(implicit session: Session): Int = fts
+        .foldLeft(ft.right.len)(_ + _.right.len)
+    }
+    class ReplaceAndAppend(val ft: FT, val fts: FT*) extends ReplacementType {
+      override def toString: String = "REPLACE/APPEND"
+      def getSpanDelta(xft: FT)(implicit session: Session): Int =
+        -session.spanAt(xft.idx) + fts.foldLeft(ft.right.len)(_ + _.right.len)
+    }
+  }
+
+  private def mergeWhitespaceLeftToRight(lt: FT.Meta, rt: FT.Meta): Array[T] = {
+    import FT.isNL
+    val rtBW = rt.between
+    val rtNumNL = rt.newlinesBetween
+    if (rtNumNL >= 2) null // right has a blank line, nothing to get from left
+    else {
+      val ltBW = lt.between
+      if (rtNumNL >= lt.newlinesBetween) null // right has at least as many newlines
+      else {
+        // left has more newlines than right (so it's non-empty)
+        /* for special comment handling: if right ends in a newline, we must
+         * end in a newline as well; otherwise, append at least one space */
+        val rtEndsInNL = rtNumNL != 0 && isNL(rtBW.last)
+        if (rtEndsInNL == isNL(ltBW.last)) ltBW
+        else {
+          val numNL = math.min(2, ltBW.count(isNL))
+          val arr = new Array[T](numNL + (if (rtEndsInNL) 0 else 1))
+          // copy just the newlines from left
+          ltBW.view.filter(isNL).copyToArray(arr, 0, numNL)
+          // copy the space from the right (or create one if rtBW is empty)
+          if (!rtEndsInNL) arr(numNL) = rtBW.lastOption.getOrElse {
+            val lastNL = arr(numNL - 1)
+            new T.Space(lastNL.input, lastNL.dialect, lastNL.start + 1)
+          }
+          arr
+        }
+      }
+    }
+  }
+
+}

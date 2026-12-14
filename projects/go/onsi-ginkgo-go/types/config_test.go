@@ -1,0 +1,366 @@
+package types_test
+
+import (
+	"flag"
+	"net/http"
+	"regexp"
+	"strings"
+
+	. "github.com/onsi/ginkgo/v2"
+	"github.com/onsi/ginkgo/v2/types"
+	. "github.com/onsi/gomega"
+	"github.com/onsi/gomega/ghttp"
+)
+
+var _ = Describe("Config", func() {
+	It("has valid deprecation doc links", func() {
+		flags := types.SuiteConfigFlags
+		flags = flags.CopyAppend(types.ParallelConfigFlags...)
+		flags = flags.CopyAppend(types.ReporterConfigFlags...)
+		flags = flags.CopyAppend(types.GinkgoCLISharedFlags...)
+		flags = flags.CopyAppend(types.GinkgoCLIRunAndWatchFlags...)
+		flags = flags.CopyAppend(types.GinkgoCLIRunFlags...)
+		flags = flags.CopyAppend(types.GinkgoCLIWatchFlags...)
+		flags = flags.CopyAppend(types.GoBuildFlags...)
+		flags = flags.CopyAppend(types.GoRunFlags...)
+		for _, flag := range flags {
+			if flag.DeprecatedDocLink != "" {
+				Ω(anchors.DocAnchors["MIGRATING_TO_V2.md"]).Should(ContainElement(flag.DeprecatedDocLink))
+			}
+		}
+	})
+
+	Describe("the -test.failfast alias on the ginkgo CLI", func() {
+		for name, build := range map[string]func(*types.SuiteConfig) (types.GinkgoFlagSet, error){
+			"run": func(s *types.SuiteConfig) (types.GinkgoFlagSet, error) {
+				r, c, g := types.NewDefaultReporterConfig(), types.NewDefaultCLIConfig(), types.NewDefaultGoFlagsConfig()
+				return types.BuildRunCommandFlagSet(s, &r, &c, &g)
+			},
+			"watch": func(s *types.SuiteConfig) (types.GinkgoFlagSet, error) {
+				r, c, g := types.NewDefaultReporterConfig(), types.NewDefaultCLIConfig(), types.NewDefaultGoFlagsConfig()
+				return types.BuildWatchCommandFlagSet(s, &r, &c, &g)
+			},
+		} {
+			name, build := name, build
+			DescribeTable("for ginkgo "+name, func(args []string, expected bool) {
+				suiteConfig := types.NewDefaultSuiteConfig()
+				flagSet, err := build(&suiteConfig)
+				Ω(err).ShouldNot(HaveOccurred())
+				_, err = flagSet.Parse(args)
+				Ω(err).ShouldNot(HaveOccurred())
+				Ω(suiteConfig.FailFast).Should(Equal(expected))
+			},
+				Entry("--fail-fast", []string{"--fail-fast"}, true),
+				Entry("-test.failfast", []string{"-test.failfast"}, true),
+				Entry("--test.failfast", []string{"--test.failfast"}, true),
+				Entry("-test.failfast=true", []string{"-test.failfast=true"}, true),
+				Entry("-test.failfast=false", []string{"-test.failfast=false"}, false),
+				Entry("nothing", []string{}, false),
+			)
+		}
+
+		It("is not offered by shell completion", func() {
+			suiteConfig := types.NewDefaultSuiteConfig()
+			r, c, g := types.NewDefaultReporterConfig(), types.NewDefaultCLIConfig(), types.NewDefaultGoFlagsConfig()
+			flagSet, err := types.BuildRunCommandFlagSet(&suiteConfig, &r, &c, &g)
+			Ω(err).ShouldNot(HaveOccurred())
+			Ω(flagSet.Completion("--te")).ShouldNot(HaveKey("--test.failfast"))
+			Ω(flagSet.Completion("--fail-f")).Should(HaveKey("--fail-fast"))
+		})
+
+		It("is not advertised in usage as its own flag, nor deprecated, nor passed along to the suite", func() {
+			suiteConfig := types.NewDefaultSuiteConfig()
+			r, c, g := types.NewDefaultReporterConfig(), types.NewDefaultCLIConfig(), types.NewDefaultGoFlagsConfig()
+			flagSet, err := types.BuildRunCommandFlagSet(&suiteConfig, &r, &c, &g)
+			Ω(err).ShouldNot(HaveOccurred())
+			Ω(flagSet.Usage()).Should(ContainSubstring("-test.failfast"))
+			Ω(strings.Count(flagSet.Usage(), "test.failfast")).Should(Equal(1))
+
+			suiteConfig.FailFast = true
+			args, err := types.GenerateGinkgoTestRunArgs(suiteConfig, r, g)
+			Ω(err).ShouldNot(HaveOccurred())
+			Ω(args).Should(ContainElement("--ginkgo.fail-fast"))
+			Ω(strings.Join(args, " ")).ShouldNot(ContainSubstring("failfast"))
+		})
+	})
+
+	Describe("ReporterConfig", func() {
+		Describe("WillGenerateReport", func() {
+			It("returns true if it will generate a report", func() {
+				repConf := types.ReporterConfig{}
+				Ω(repConf.WillGenerateReport()).Should(BeFalse())
+
+				repConf = types.ReporterConfig{JSONReport: "foo"}
+				Ω(repConf.WillGenerateReport()).Should(BeTrue())
+
+				repConf = types.ReporterConfig{GoJSONReport: "foo"}
+				Ω(repConf.WillGenerateReport()).Should(BeTrue())
+
+				repConf = types.ReporterConfig{JUnitReport: "foo"}
+				Ω(repConf.WillGenerateReport()).Should(BeTrue())
+
+				repConf = types.ReporterConfig{TeamcityReport: "foo"}
+				Ω(repConf.WillGenerateReport()).Should(BeTrue())
+			})
+		})
+
+		Describe("Verbosity", func() {
+			It("returns the appropriate verbosity level", func() {
+				repConf := types.ReporterConfig{}
+				Ω(repConf.Verbosity()).Should(Equal(types.VerbosityLevelNormal))
+
+				repConf = types.ReporterConfig{Succinct: true}
+				Ω(repConf.Verbosity()).Should(Equal(types.VerbosityLevelSuccinct))
+
+				repConf = types.ReporterConfig{Verbose: true}
+				Ω(repConf.Verbosity()).Should(Equal(types.VerbosityLevelVerbose))
+
+				repConf = types.ReporterConfig{VeryVerbose: true}
+				Ω(repConf.Verbosity()).Should(Equal(types.VerbosityLevelVeryVerbose))
+			})
+
+			It("can do verbosity math", func() {
+				Ω(types.VerbosityLevelNormal.LT(types.VerbosityLevelVeryVerbose)).Should(BeTrue())
+				Ω(types.VerbosityLevelNormal.LT(types.VerbosityLevelVerbose)).Should(BeTrue())
+				Ω(types.VerbosityLevelNormal.LT(types.VerbosityLevelNormal)).Should(BeFalse())
+				Ω(types.VerbosityLevelNormal.LT(types.VerbosityLevelSuccinct)).Should(BeFalse())
+
+				Ω(types.VerbosityLevelNormal.LTE(types.VerbosityLevelVeryVerbose)).Should(BeTrue())
+				Ω(types.VerbosityLevelNormal.LTE(types.VerbosityLevelVerbose)).Should(BeTrue())
+				Ω(types.VerbosityLevelNormal.LTE(types.VerbosityLevelNormal)).Should(BeTrue())
+				Ω(types.VerbosityLevelNormal.LTE(types.VerbosityLevelSuccinct)).Should(BeFalse())
+
+				Ω(types.VerbosityLevelNormal.GT(types.VerbosityLevelVeryVerbose)).Should(BeFalse())
+				Ω(types.VerbosityLevelNormal.GT(types.VerbosityLevelVerbose)).Should(BeFalse())
+				Ω(types.VerbosityLevelNormal.GT(types.VerbosityLevelNormal)).Should(BeFalse())
+				Ω(types.VerbosityLevelNormal.GT(types.VerbosityLevelSuccinct)).Should(BeTrue())
+
+				Ω(types.VerbosityLevelNormal.GTE(types.VerbosityLevelVeryVerbose)).Should(BeFalse())
+				Ω(types.VerbosityLevelNormal.GTE(types.VerbosityLevelVerbose)).Should(BeFalse())
+				Ω(types.VerbosityLevelNormal.GTE(types.VerbosityLevelNormal)).Should(BeTrue())
+				Ω(types.VerbosityLevelNormal.GTE(types.VerbosityLevelSuccinct)).Should(BeTrue())
+
+				Ω(types.VerbosityLevelNormal.Is(types.VerbosityLevelVeryVerbose)).Should(BeFalse())
+				Ω(types.VerbosityLevelNormal.Is(types.VerbosityLevelVerbose)).Should(BeFalse())
+				Ω(types.VerbosityLevelNormal.Is(types.VerbosityLevelNormal)).Should(BeTrue())
+				Ω(types.VerbosityLevelNormal.Is(types.VerbosityLevelSuccinct)).Should(BeFalse())
+			})
+		})
+	})
+
+	Describe("VetConfig", func() {
+		var suiteConf types.SuiteConfig
+		var repConf types.ReporterConfig
+		var flagSet types.GinkgoFlagSet
+		var goFlagSet *flag.FlagSet
+
+		BeforeEach(func() {
+			var err error
+			goFlagSet = flag.NewFlagSet("test", flag.ContinueOnError)
+			goFlagSet.Int("count", 1, "")
+			goFlagSet.Int("parallel", 0, "")
+			flagSet, err = types.NewAttachedGinkgoFlagSet(goFlagSet, types.GinkgoFlags{}, nil, types.GinkgoFlagSections{}, types.GinkgoFlagSection{})
+			Ω(err).ShouldNot(HaveOccurred())
+
+			suiteConf = types.NewDefaultSuiteConfig()
+			repConf = types.NewDefaultReporterConfig()
+		})
+
+		Context("when all is well", func() {
+			It("returns no errors", func() {
+				errors := types.VetConfig(flagSet, suiteConf, repConf)
+				Ω(errors).Should(BeEmpty())
+			})
+		})
+
+		Context("when unsupported go flags are parsed", func() {
+			BeforeEach(func() {
+				goFlagSet.Parse([]string{"-count=2", "-parallel=2"})
+			})
+
+			It("returns errors when unsupported go flags are set", func() {
+				errors := types.VetConfig(flagSet, suiteConf, repConf)
+				Ω(errors).Should(ConsistOf(types.GinkgoErrors.InvalidGoFlagCount(), types.GinkgoErrors.InvalidGoFlagParallel()))
+			})
+		})
+
+		Describe("errors related to parallelism", func() {
+			Context("when parallel total is less than one", func() {
+				BeforeEach(func() {
+					suiteConf.ParallelTotal = 0
+				})
+
+				It("errors", func() {
+					errors := types.VetConfig(flagSet, suiteConf, repConf)
+					Ω(errors).Should(ContainElement(types.GinkgoErrors.InvalidParallelTotalConfiguration()))
+				})
+			})
+
+			Context("when parallel node is less than one", func() {
+				BeforeEach(func() {
+					suiteConf.ParallelProcess = 0
+				})
+
+				It("errors", func() {
+					errors := types.VetConfig(flagSet, suiteConf, repConf)
+					Ω(errors).Should(ConsistOf(types.GinkgoErrors.InvalidParallelProcessConfiguration()))
+				})
+			})
+
+			Context("when parallel node is greater than parallel total", func() {
+				BeforeEach(func() {
+					suiteConf.ParallelProcess = suiteConf.ParallelTotal + 1
+				})
+
+				It("errors", func() {
+					errors := types.VetConfig(flagSet, suiteConf, repConf)
+					Ω(errors).Should(ConsistOf(types.GinkgoErrors.InvalidParallelProcessConfiguration()))
+				})
+			})
+
+			Context("when running in parallel", func() {
+				var server *ghttp.Server
+				BeforeEach(func() {
+					server = ghttp.NewServer()
+					server.SetAllowUnhandledRequests(true)
+					server.SetUnhandledRequestStatusCode(http.StatusOK)
+
+					suiteConf.ParallelTotal = 2
+					suiteConf.ParallelHost = server.URL()
+				})
+
+				AfterEach(func() {
+					server.Close()
+				})
+
+				Context("and parallel host is not set", func() {
+					BeforeEach(func() {
+						suiteConf.ParallelHost = ""
+					})
+					It("errors", func() {
+						errors := types.VetConfig(flagSet, suiteConf, repConf)
+						Ω(errors).Should(ConsistOf(types.GinkgoErrors.MissingParallelHostConfiguration()))
+					})
+				})
+
+				Context("when trying to dry run in parallel", func() {
+					BeforeEach(func() {
+						suiteConf.DryRun = true
+					})
+					It("errors", func() {
+						errors := types.VetConfig(flagSet, suiteConf, repConf)
+						Ω(errors).Should(ConsistOf(types.GinkgoErrors.DryRunInParallelConfiguration()))
+					})
+				})
+			})
+		})
+
+		Describe("text filter errors", func() {
+			compileError := func(pattern string) error {
+				_, err := regexp.Compile(pattern)
+				return err
+			}
+
+			DescribeTable("should reject invalid text filter regexps", func(focus, skip []string, expected ...error) {
+				suiteConf.FocusStrings = focus
+				suiteConf.SkipStrings = skip
+				errors := types.VetConfig(flagSet, suiteConf, repConf)
+				Ω(errors).Should(Equal(expected))
+			},
+				Entry("with an invalid focus regexp", []string{"["}, []string{}, types.GinkgoErrors.InvalidTextFilterRegularExpression("--focus", compileError("["))),
+				Entry("with a Perl lookahead focus regexp", []string{"(?=foo)"}, []string{}, types.GinkgoErrors.InvalidTextFilterRegularExpression("--focus", compileError("(?=foo)"))),
+				Entry("with an invalid skip regexp", []string{}, []string{"(a"}, types.GinkgoErrors.InvalidTextFilterRegularExpression("--skip", compileError("(a"))),
+				Entry("with invalid focus and skip regexps", []string{"["}, []string{"("},
+					types.GinkgoErrors.InvalidTextFilterRegularExpression("--focus", compileError("[")),
+					types.GinkgoErrors.InvalidTextFilterRegularExpression("--skip", compileError("(")),
+				),
+			)
+
+			It("explains the error, mentions RE2 and links to the docs", func() {
+				suiteConf.FocusStrings = []string{"(?=foo)"}
+				errors := types.VetConfig(flagSet, suiteConf, repConf)
+				Ω(errors).Should(HaveLen(1))
+				Ω(errors[0].Error()).Should(And(
+					ContainSubstring("Invalid Focus/Skip Regular Expression"),
+					ContainSubstring("--focus"),
+					ContainSubstring("invalid or unsupported Perl syntax"),
+					ContainSubstring("RE2"),
+					ContainSubstring("lookaheads"),
+					ContainSubstring("#description-based-filtering"),
+				))
+			})
+
+			It("should accept text filters that form valid regexps when ORed together", func() {
+				suiteConf.FocusStrings = []string{"(dog", "fish)"}
+				suiteConf.SkipStrings = []string{"(cat", "purple)"}
+				Ω(types.VetConfig(flagSet, suiteConf, repConf)).Should(BeEmpty())
+			})
+		})
+
+		Describe("file filter errors", func() {
+			Context("with an invalid --focus-file and/or --skip-file", func() {
+				BeforeEach(func() {
+					suiteConf.FocusFiles = append(suiteConf.FocusFiles, "bloop:123a")
+					suiteConf.SkipFiles = append(suiteConf.SkipFiles, "bloop:123b")
+				})
+
+				It("errors", func() {
+					errors := types.VetConfig(flagSet, suiteConf, repConf)
+					Ω(errors).Should(ConsistOf(types.GinkgoErrors.InvalidFileFilter("bloop:123a"), types.GinkgoErrors.InvalidFileFilter("bloop:123b")))
+				})
+			})
+
+			Context("with an invalid regular expression in --focus-file and/or --skip-file", func() {
+				BeforeEach(func() {
+					suiteConf.FocusFiles = append(suiteConf.FocusFiles, "[")
+					suiteConf.SkipFiles = append(suiteConf.SkipFiles, "(?=foo):12")
+				})
+
+				It("errors", func() {
+					_, focusErr := regexp.Compile("[")
+					_, skipErr := regexp.Compile("(?=foo)")
+					errors := types.VetConfig(flagSet, suiteConf, repConf)
+					Ω(errors).Should(Equal([]error{
+						types.GinkgoErrors.InvalidFileFilterRegularExpression("[", focusErr),
+						types.GinkgoErrors.InvalidFileFilterRegularExpression("(?=foo):12", skipErr),
+					}))
+					Ω(errors[0].Error()).Should(And(ContainSubstring("RE2"), ContainSubstring("#location-based-filtering")))
+				})
+			})
+		})
+
+		Describe("validating --output-interceptor-mode", func() {
+			It("errors if an invalid output interceptor mode is specified", func() {
+				suiteConf.OutputInterceptorMode = "DURP"
+				errors := types.VetConfig(flagSet, suiteConf, repConf)
+				Ω(errors).Should(ConsistOf(types.GinkgoErrors.InvalidOutputInterceptorModeConfiguration("DURP")))
+
+				for _, value := range []string{"", "dup", "DUP", "swap", "SWAP", "none", "NONE"} {
+					suiteConf.OutputInterceptorMode = value
+					errors = types.VetConfig(flagSet, suiteConf, repConf)
+					Ω(errors).Should(BeEmpty())
+				}
+			})
+		})
+
+		Context("when more than one verbosity flag is set", func() {
+			It("errors", func() {
+				repConf.Succinct, repConf.Verbose, repConf.VeryVerbose = true, true, false
+				errors := types.VetConfig(flagSet, suiteConf, repConf)
+				Ω(errors).Should(ConsistOf(types.GinkgoErrors.ConflictingVerbosityConfiguration()))
+
+				repConf.Succinct, repConf.Verbose, repConf.VeryVerbose = true, false, true
+				errors = types.VetConfig(flagSet, suiteConf, repConf)
+				Ω(errors).Should(ConsistOf(types.GinkgoErrors.ConflictingVerbosityConfiguration()))
+
+				repConf.Succinct, repConf.Verbose, repConf.VeryVerbose = false, true, true
+				errors = types.VetConfig(flagSet, suiteConf, repConf)
+				Ω(errors).Should(ConsistOf(types.GinkgoErrors.ConflictingVerbosityConfiguration()))
+
+				repConf.Succinct, repConf.Verbose, repConf.VeryVerbose = true, true, true
+				errors = types.VetConfig(flagSet, suiteConf, repConf)
+				Ω(errors).Should(ConsistOf(types.GinkgoErrors.ConflictingVerbosityConfiguration()))
+			})
+		})
+	})
+})

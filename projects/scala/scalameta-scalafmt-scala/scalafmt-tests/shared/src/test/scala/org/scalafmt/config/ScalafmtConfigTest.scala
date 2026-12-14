@@ -1,0 +1,306 @@
+package org.scalafmt
+package config
+
+import metaconfig.{Conf, Configured}
+
+class ScalafmtConfigTest extends SharedFunSuiteBase {
+
+  test("project.matcher") {
+    val config = ScalafmtConfig.fromHoconString(
+      """|
+         |project.excludeFilters = [
+         |  "scalafmt-benchmarks/src/resources"
+         |  "/sbt-test/"
+         |  "bin/issue"
+         |]
+         |      """.stripMargin,
+    ).get
+    assert(config.project.matcher.matches("qux/Kazbar.scala"))
+    assert(!config.project.matcher.matches("foo/sbt-test/src/main"))
+  }
+
+  test("file overrides") {
+    val config = ScalafmtConfig.fromHoconString {
+      """
+        |newlines.source = fold
+        |newlines.topLevelBodyIfMinStatements = [before,after]
+        |fileOverride {
+        |  "glob:**/src/test/scala/**" {
+        |    newlines.source = unfold
+        |    newlines.topLevelBodyIfMinStatements = []
+        |  }
+        |}
+        |      """.stripMargin
+    }.get
+    val nlCfg1 = config.getConfigFor("/x/src/main/scala/foo.scala").get.newlines
+    val nlCfg2 = config.getConfigFor("/x/src/test/scala/bar.scala").get.newlines
+    assertEquals(nlCfg1.source, Newlines.fold)
+    assertEquals(nlCfg2.source, Newlines.unfold)
+    assertEquals(
+      nlCfg1.topLevelBodyIfMinStatements,
+      Seq(Newlines.before, Newlines.after),
+    )
+    assertEquals(nlCfg2.topLevelBodyIfMinStatements, Seq.empty)
+  }
+
+  test("align preset no override") {
+    val config = ScalafmtConfig.fromHoconString(
+      """|
+         |align = none
+         |align.stripMargin = true
+         |      """.stripMargin,
+    ).get
+    // none was ignored
+    assertEquals(config.align, Align(stripMargin = true))
+  }
+
+  test("align preset with override") {
+    val config = ScalafmtConfig.fromHoconString(
+      """
+        |align.preset = none
+        |align.stripMargin = true
+      """.stripMargin,
+    ).get
+    assertEquals(config.align, Align.none.copy(stripMargin = true))
+  }
+
+  test("dialect override") {
+    val config1 = ScalafmtConfig.fromHoconString(
+      """|
+         |runner.dialect = scala213
+         |""".stripMargin,
+    ).get
+    assert(!config1.runner.getDialect.allowToplevelTerms)
+    val config2 = ScalafmtConfig.fromHoconString(
+      """|
+         |runner.dialectOverride.allowToplevelTerms = true
+         |runner.dialect = scala213
+         |""".stripMargin,
+    ).get
+    assert(config2.runner.getDialect.allowToplevelTerms)
+  }
+
+  test("hasRewriteRules-and-withoutRewriteRules trailingCommas") {
+    val config1 = ScalafmtConfig.fromHoconString(
+      """|
+         |runner.dialect = scala213
+         |rewrite.trailingCommas = never
+         |""".stripMargin,
+    ).get
+    assert(config1.hasRewrites)
+    val config2 = config1.withoutRewrites
+    assert(!config2.hasRewrites)
+  }
+
+  test("hasRewriteRules-and-withoutRewriteRules docstrings") {
+    val config1 = ScalafmtConfig.fromHoconString(
+      """|
+         |runner.dialect = scala213
+         |rewrite.trailingCommas = keep
+         |docstrings.removeEmpty = true
+         |""".stripMargin,
+    ).get
+    assert(config1.hasRewrites)
+    val config2 = config1.withoutRewrites
+    assert(!config2.hasRewrites)
+  }
+
+  test("convert") {
+    ConfParsed.fromString {
+      """|binPack.unsafeCallSite = false # callSite = never
+         |indentOperator.topLevelOnly = true # exemptScope = oldTopLevel
+         |newlines.alwaysBeforeMultilineDef = true # forceBeforeMultilineAssign = def
+         |importSelectors = false # binPack.importSelectors = unfold
+         |fileOverride {
+         |  "pat1": "scala213"
+         |  "pat2" {
+         |    binPack.unsafeCallSite = true # callSite = always
+         |  }
+         |  "pat3" {
+         |    importSelectors = true # binPack.importSelectors = fold
+         |  }
+         |}
+         |""".stripMargin
+    }.conf match {
+      case Configured.Ok(value) => assertEquals(
+          Conf.printHocon(ScalafmtConfig.decoder.convert(value)),
+          """|binPack.callSite = Never
+             |binPack.importSelectors = unfold
+             |fileOverride.pat1 = "scala213"
+             |fileOverride.pat2.binPack.callSite = Always
+             |fileOverride.pat3.binPack.importSelectors = fold
+             |indent.infix = [
+             |  {
+             |    exemptScope = [
+             |      oldTopLevel
+             |    ]
+             |  }
+             |]
+             |newlines.forceBeforeMultilineAssign = def""".stripMargin,
+        )
+      case Configured.NotOk(err) => fail(err.msg)
+    }
+  }
+
+  Seq(
+    """align.tokens = [{code = "=", owners = [{}]}]""",
+    "rewrite.insertBraces.overrideFor = [{owner = [{}]}]",
+    "rewrite.scala3.optionalBraces.insert.excludeOwners = [{}]",
+  ).foreach(conf =>
+    test(s"tree pattern must not be empty: $conf")(
+      ScalafmtConfig.fromHoconString(conf) match {
+        case Configured.Ok(_) => fail("expected an error")
+        case Configured.NotOk(err) =>
+          assert(clue(err.msg).contains("tree pattern must set regex or parents"))
+      },
+    ),
+  )
+
+  for {
+    source <- Seq("fold", "unfold")
+    param <- Seq("beforeBody", "keywordAfterCurly")
+  } test(s"newlines.$param = keep with newlines.source = $source")(
+    ScalafmtConfig.fromHoconString(
+      s"newlines.source = $source\nnewlines.$param = keep",
+    ) match {
+      case Configured.Ok(_) => fail("expected an error")
+      case Configured.NotOk(err) =>
+        assert(clue(err.msg).contains(s"newlines.$param=keep"))
+    },
+  )
+
+  for {
+    source <- Seq("fold", "unfold")
+    style <- Seq("keep", "none")
+  } test(
+    s"newlines.infix.termSite.style = $style with newlines.source = $source",
+  )(
+    ScalafmtConfig.fromHoconString(
+      s"newlines.source = $source\nnewlines.infix.termSite.style = $style",
+    ) match {
+      case Configured.Ok(_) => fail("expected an error")
+      case Configured.NotOk(err) =>
+        assert(clue(err.msg).contains("newlines.infix.XXX.style is keep or none; reduce maxCountPerFileForKeep or maxCountPerFile instead"))
+    },
+  )
+
+  Seq(
+    "newlines.alwaysBeforeElseAfterCurlyIf = true" -> Newlines.unfold,
+    "newlines.alwaysBeforeElseAfterCurlyIf = false" -> Newlines.keep,
+    "newlines.source = fold\nnewlines.alwaysBeforeElseAfterCurlyIf = false" ->
+      Newlines.fold,
+  ).foreach { case (conf, expected) =>
+    test(conf)(assertEquals(
+      ScalafmtConfig.fromHoconString(conf).get.newlines.getKeywordAfterCurly,
+      expected,
+    ))
+  }
+
+  Seq(
+    "" -> Newlines.keep,
+    "newlines.source = keep" -> Newlines.keep,
+    "newlines.source = fold" -> Newlines.fold,
+    "newlines.source = unfold" -> Newlines.fold,
+  ).foreach { case (conf, expected) =>
+    test(s"newlines.keywordAfterCurly default: $conf")(assertEquals(
+      ScalafmtConfig.fromHoconString(conf).get.newlines.getKeywordAfterCurly,
+      expected,
+    ))
+  }
+
+  Seq(
+    "" -> Nil,
+    "runner.ignoreWarnings = false" -> Nil,
+    "runner.ignoreWarnings = no" -> Nil,
+    "runner.ignoreWarnings = off" -> Nil,
+    "runner.ignoreWarnings = \"false\"" -> Nil,
+    "runner.ignoreWarnings = []" -> Nil,
+    "runner.ignoreWarnings = true" -> Seq(FailureKind.parse, FailureKind.format),
+    "runner.ignoreWarnings = yes" -> Seq(FailureKind.parse, FailureKind.format),
+    "runner.ignoreWarnings = on" -> Seq(FailureKind.parse, FailureKind.format),
+    "runner.ignoreWarnings = \"true\"" ->
+      Seq(FailureKind.parse, FailureKind.format),
+    "runner.ignoreWarnings = [parse]" -> Seq(FailureKind.parse),
+    "runner.ignoreWarnings = [parse, format]" ->
+      Seq(FailureKind.parse, FailureKind.format),
+    "runner.ignoreWarnings = all" -> Seq(FailureKind.parse, FailureKind.format),
+  ).foreach { case (conf, expected) =>
+    test(s"runner.ignoreWarnings decoded: $conf")(assertEquals(
+      ScalafmtConfig.fromHoconString(conf).get.runner.ignoreWarnings,
+      expected,
+    ))
+  }
+
+  test("runner.ignoreWarnings with an unknown value")(
+    ScalafmtConfig.fromHoconString("runner.ignoreWarnings = [foo]") match {
+      case x: Configured.NotOk =>
+        assert(clue(x.error.msg).contains("Invalid 'foo'"))
+      case x => fail(s"expected an error: $x")
+    },
+  )
+
+  Seq("true", "yes").foreach(value =>
+    test(s"convert runner.ignoreWarnings = $value") {
+      val conf = ConfParsed.fromString(s"runner.ignoreWarnings = $value").conf
+      assertEquals(
+        conf.map(x => Conf.printHocon(ScalafmtConfig.decoder.convert(x))),
+        Configured.Ok(
+          """|runner.ignoreWarnings = [
+             |  parse
+             |  format
+             |]""".stripMargin,
+        ),
+      )
+    },
+  )
+
+  Seq(
+    "runner.ignoreWarnings = true" ->
+      Some(Right(Seq(FailureKind.parse, FailureKind.format))),
+    "runner.ignoreWarnings = [parse]" -> Some(Right(Seq(FailureKind.parse))),
+    "runner.ignoreWarnings = all" ->
+      Some(Right(Seq(FailureKind.parse, FailureKind.format))),
+    "" -> None,
+  ).foreach { case (conf, expected) =>
+    test(s"ConfParsed.ignoreWarnings: $conf")(
+      assertEquals(ConfParsed.fromString(conf).ignoreWarnings, expected),
+    )
+  }
+
+  test("ConfParsed.ignoreWarnings with an unknown value")(
+    ConfParsed.fromString("runner.ignoreWarnings = [foo]")
+      .ignoreWarnings match {
+      case Some(Left(msg)) => assert(clue(msg).contains("Invalid 'foo'"))
+      case x => fail(s"expected an error: $x")
+    },
+  )
+
+  Seq(Seq(FailureKind.parse) -> Conf.Lst(Conf.Str("parse")), Nil -> Conf.Lst(Nil))
+    .foreach { case (value, expected) =>
+      test(s"runner.ignoreWarnings encoded: $value") {
+        val runner = RunnerSettings.default.copy(ignoreWarnings = value)
+        RunnerSettings.encoder.write(runner) match {
+          case x: Conf.Obj =>
+            assertEquals(x.field("ignoreWarnings"), Some(expected))
+          case x => fail(s"expected an object: $x")
+        }
+      }
+    }
+
+  test("runner.ignoreWarnings in fileOverride") {
+    val config = ScalafmtConfig.fromHoconString(
+      """|fileOverride {
+         |  "glob:**/x.scala" {
+         |    runner.ignoreWarnings = [parse]
+         |  }
+         |}
+         |""".stripMargin,
+    ).get
+    assertEquals(config.runner.ignoreWarnings, Nil)
+    assertEquals(
+      config.getConfigFor("/a/x.scala").get.runner.ignoreWarnings,
+      Seq(FailureKind.parse),
+    )
+  }
+
+}
