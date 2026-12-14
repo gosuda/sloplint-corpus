@@ -1,0 +1,392 @@
+package com.apollographql.apollo.compiler.ir
+
+import com.apollographql.apollo.annotations.ApolloInternal
+import com.apollographql.apollo.ast.ConversionException
+import com.apollographql.apollo.ast.GQLBooleanValue
+import com.apollographql.apollo.ast.GQLDirective
+import com.apollographql.apollo.ast.GQLEnumTypeDefinition
+import com.apollographql.apollo.ast.GQLEnumValue
+import com.apollographql.apollo.ast.GQLEnumValueDefinition
+import com.apollographql.apollo.ast.GQLFieldDefinition
+import com.apollographql.apollo.ast.GQLInputObjectTypeDefinition
+import com.apollographql.apollo.ast.GQLInputValueDefinition
+import com.apollographql.apollo.ast.GQLInterfaceTypeDefinition
+import com.apollographql.apollo.ast.GQLNonNullType
+import com.apollographql.apollo.ast.GQLNullValue
+import com.apollographql.apollo.ast.GQLObjectTypeDefinition
+import com.apollographql.apollo.ast.GQLScalarTypeDefinition
+import com.apollographql.apollo.ast.GQLStringValue
+import com.apollographql.apollo.ast.GQLUnionTypeDefinition
+import com.apollographql.apollo.ast.Schema
+import com.apollographql.apollo.ast.fieldDefinitions
+import com.apollographql.apollo.ast.findDeprecationReason
+import com.apollographql.apollo.ast.findOneOf
+import com.apollographql.apollo.ast.findOptInFeature
+import com.apollographql.apollo.ast.findTargetName
+import com.apollographql.apollo.compiler.UsedCoordinates
+import com.apollographql.apollo.compiler.codegen.keyArgs
+import kotlinx.serialization.Serializable
+
+@Serializable
+internal class DefaultIrSchema(
+    val irScalars: List<IrScalar>,
+    val irEnums: List<IrEnum>,
+    val irInputObjects: List<IrInputObject>,
+    val irUnions: List<IrUnion>,
+    val irInterfaces: List<IrInterface>,
+    val irObjects: List<IrObject>,
+) : IrSchema
+
+interface IrSchema
+
+internal sealed interface IrSchemaType {
+  val name: String
+}
+
+@Serializable
+internal data class IrInputObject(
+    override val name: String,
+    val description: String?,
+    val deprecationReason: String?,
+    val fields: List<IrInputField>,
+    val isOneOf: Boolean,
+) : IrSchemaType
+
+@Serializable
+internal data class IrObject(
+    override val name: String,
+    val implements: List<String>,
+    val keyFields: List<String>,
+    val description: String?,
+    val deprecationReason: String?,
+    val fieldDefinitions: List<IrFieldDefinition>,
+) : IrSchemaType
+
+
+@Serializable
+internal data class IrInterface(
+    override val name: String,
+    val implements: List<String>,
+    val keyFields: List<String>,
+    val description: String?,
+    val deprecationReason: String?,
+    val fieldDefinitions: List<IrFieldDefinition>,
+) : IrSchemaType
+
+@Serializable
+internal data class IrUnion(
+    override val name: String,
+    val members: List<String>,
+    val description: String?,
+    val deprecationReason: String?,
+) : IrSchemaType
+
+@Serializable
+internal data class IrScalar(
+    override val name: String,
+    val description: String?,
+    val deprecationReason: String?,
+    val mapTo: MapTo?,
+    val mapToBuiltIn: MapToBuiltIn?,
+) : IrSchemaType {
+  val type = IrScalarType(name, nullable = true)
+}
+
+@Serializable
+internal data class IrArgumentDefinition(
+    val id: String,
+    val name: String,
+    val propertyName: String,
+    val isKey: Boolean,
+) {
+  companion object {
+    fun id(type: String, field: String, argument: String) = "$type.$field.$argument"
+    fun propertyName(fieldName: String, argumentName: String) = "__${fieldName}_${argumentName}"
+  }
+}
+
+/**
+ * We're not using the field name and type in the codegen.
+ * The field names are directly used in keyFields
+ */
+@Serializable
+internal data class IrFieldDefinition(
+    val argumentDefinitions: List<IrArgumentDefinition>,
+)
+
+@Serializable
+internal data class IrEnum(
+    override val name: String,
+    val description: String?,
+    val values: List<Value>,
+) : IrSchemaType {
+  val type = IrEnumType(name, nullable = true)
+
+  @Serializable
+  data class Value(
+      val name: String,
+      val targetName: String,
+      val description: String?,
+      val deprecationReason: String?,
+      val optInFeature: String?,
+  )
+}
+
+/**
+ * An input field
+ *
+ * Note: [IrInputField], and [IrVariable] are all very similar since they all share
+ * the [com.apollographql.apollo.ast.GQLInputValueDefinition] type, but [IrVariable]
+ * misses description, deprecation and optIn so they are modeled differently in
+ * [IrOperations]
+ */
+@Serializable
+internal data class IrInputField(
+    val name: String,
+    val description: String?,
+    val deprecationReason: String?,
+    val optInFeature: String?,
+    val type: IrType,
+)
+
+internal fun GQLEnumTypeDefinition.toIr(schema: Schema): IrEnum {
+  return IrEnum(
+      name = name,
+      description = description,
+      values = enumValues.map { it.toIr(schema) }
+  )
+}
+
+internal fun GQLEnumValueDefinition.toIr(schema: Schema): IrEnum.Value {
+  return IrEnum.Value(
+      name = name,
+      targetName = directives.findTargetName(schema) ?: name,
+      description = description,
+      deprecationReason = directives.findDeprecationReason(),
+      optInFeature = directives.findOptInFeature(schema),
+  )
+}
+
+internal fun GQLUnionTypeDefinition.toIr(): IrUnion {
+  return IrUnion(
+      name = name,
+      members = memberTypes.map { it.name },
+      description = description,
+      // XXX: this is not spec-compliant. Directive cannot be on union definitions
+      deprecationReason = directives.findDeprecationReason()
+  )
+}
+
+internal fun GQLScalarTypeDefinition.toIr(schema: Schema, usedCoordinates: UsedCoordinates): IrScalar {
+  val mapTo = findMapTo(schema = schema)
+  if (mapTo != null) {
+    /**
+     * Always generate the types for the custom scalars with a mapping, so that users can use `Foo.type` when registering them.
+     */
+    usedCoordinates.putType(name)
+  }
+  return IrScalar(
+      name = name,
+      description = description,
+      // XXX: this is not spec-compliant. Scalar definitions do not have deprecation
+      deprecationReason = directives.findDeprecationReason(),
+      mapTo = mapTo,
+      mapToBuiltIn = directives.findMapToBuiltin(schema),
+  )
+}
+
+
+@Serializable
+internal class MapTo(
+    val name: String,
+    val adapter: String?,
+    val inlineProperty: String?,
+)
+
+@Serializable
+internal enum class BuiltInType {
+  String, Boolean, Int, Long, Float, Double
+}
+
+@Serializable
+internal class MapToBuiltIn(
+    val builtIn: BuiltInType,
+    val inline: Boolean,
+)
+
+@ApolloInternal
+internal fun List<GQLDirective>.findMapToBuiltin(schema: Schema): MapToBuiltIn? {
+  val directive = firstOrNull { schema.originalDirectiveName(it.name) == Schema.MAP_TO }
+  if (directive == null) {
+    return null
+  }
+
+  val builtInValue = directive.arguments.firstOrNull { it.name == "builtIn" }?.value
+  val inlineValue = directive.arguments.firstOrNull { it.name == "inline" }?.value ?: GQLBooleanValue(null, true)
+
+  val builtIn = when (builtInValue) {
+    is GQLEnumValue -> BuiltInType.entries.firstOrNull { it.name == builtInValue.value }
+        ?: throw ConversionException("Apollo: unknown builtin type '${builtInValue.value}'")
+
+    else -> {
+      throw ConversionException("Apollo: 'as' must be an enum (found '${builtInValue}')")
+    }
+  }
+
+  val inline = when (inlineValue) {
+    is GQLBooleanValue -> inlineValue.value
+    else -> {
+      throw ConversionException("Apollo: 'inline' must be a boolean (found '${inlineValue}')")
+    }
+  }
+
+  return MapToBuiltIn(
+      builtIn = builtIn,
+      inline = inline,
+  )
+}
+
+internal fun GQLScalarTypeDefinition.findMapTo(schema: Schema): MapTo? {
+  val directive = directives.firstOrNull { schema.originalDirectiveName(it.name) == Schema.MAP }
+  if (directive == null) {
+    return null
+  }
+
+  val to = directive.arguments.firstOrNull { it.name == "to" }?.value
+  val with = directive.arguments.firstOrNull { it.name == "with" }?.value ?: GQLNullValue()
+  val inlineProperty = directive.arguments.firstOrNull { it.name == "inlineProperty" }?.value ?: GQLNullValue()
+
+  val name = when (to) {
+    is GQLStringValue -> to.value
+    else -> {
+      throw ConversionException("Apollo: 'to' must be a string (found '${to}')")
+    }
+  }
+
+  val adapter = when (with) {
+    is GQLStringValue -> with.value
+    is GQLNullValue -> null
+    else -> {
+      throw ConversionException("Apollo: 'with' must be a String (found '${with}')")
+    }
+  }
+
+  val property = when (inlineProperty) {
+    is GQLStringValue -> inlineProperty.value
+    is GQLNullValue -> null
+    else -> {
+      throw ConversionException("Apollo: 'inlineProperty' must be a string (found '${inlineProperty}')")
+    }
+  }
+
+  return MapTo(
+      name = name,
+      adapter = adapter,
+      inlineProperty = property
+  )
+}
+
+internal fun GQLInputObjectTypeDefinition.toIr(schema: Schema): IrInputObject {
+  return IrInputObject(
+      name = name,
+      description = description,
+      // XXX: this is not spec-compliant. Directive cannot be on input objects definitions
+      deprecationReason = directives.findDeprecationReason(),
+      fields = inputFields.map { it.toIrInputField(schema) },
+      isOneOf = directives.findOneOf(),
+  )
+}
+
+internal fun GQLInterfaceTypeDefinition.toIr(schema: Schema, usedCoordinates: UsedCoordinates, computeKeyArgs: Boolean): IrInterface {
+  return IrInterface(
+      name = name,
+      implements = implementsInterfaces,
+      keyFields = schema.keyFields(name).toList(),
+      description = description,
+      // XXX: this is not spec-compliant. Deprecation directives cannot be on interfaces
+      // See https://spec.graphql.org/draft/#sec--deprecated
+      deprecationReason = directives.findDeprecationReason(),
+      fieldDefinitions = this.fieldDefinitions(schema).filter {
+        usedCoordinates.hasField(type = name, field = it.name)
+      }.mapNotNull {
+        it.toIrFieldDefinition(schema, name, usedCoordinates, computeKeyArgs)
+            // Only include fields that have arguments used in operations
+            .takeIf { it.argumentDefinitions.isNotEmpty() }
+      },
+  )
+}
+
+internal fun GQLObjectTypeDefinition.toIr(schema: Schema, usedCoordinates: UsedCoordinates, computeKeyArgs: Boolean): IrObject {
+  return IrObject(
+      name = name,
+      implements = implementsInterfaces,
+      keyFields = schema.keyFields(name).toList(),
+      description = description,
+      // XXX: this is not spec-compliant. Directive cannot be on object definitions
+      deprecationReason = directives.findDeprecationReason(),
+      fieldDefinitions = this.fieldDefinitions(schema).filter {
+        usedCoordinates.hasField(type = name, field = it.name)
+      }.mapNotNull {
+        it.toIrFieldDefinition(schema, name, usedCoordinates, computeKeyArgs)
+            // Only include fields that have arguments used in operations
+            .takeIf { it.argumentDefinitions.isNotEmpty() }
+      },
+  )
+}
+
+private fun GQLFieldDefinition.toIrFieldDefinition(
+    schema: Schema,
+    parentType: String,
+    usedCoordinates: UsedCoordinates,
+    computeKeyArgs: Boolean,
+): IrFieldDefinition {
+  val typeDefinition = schema.typeDefinition(parentType)
+  val keyArgs = if (computeKeyArgs) typeDefinition.keyArgs(name, schema) else emptyList()
+  return IrFieldDefinition(
+      argumentDefinitions = arguments.mapNotNull {
+        // We only include arguments that are used in operations
+        if (!usedCoordinates.hasArgument(type = parentType, field = name, argument = it.name)) {
+          null
+        } else {
+          IrArgumentDefinition(
+              id = IrArgumentDefinition.id(parentType, name, it.name),
+              propertyName = IrArgumentDefinition.propertyName(name, it.name),
+              name = it.name,
+              isKey = keyArgs.contains(it.name),
+          )
+        }
+      }
+  )
+}
+
+/**
+ * This is not named `toIr` as [GQLInputValueDefinition] also maps to variables and arguments
+ */
+private fun GQLInputValueDefinition.toIrInputField(schema: Schema): IrInputField {
+  var irType = type.toIr(schema)
+  if (type !is GQLNonNullType || defaultValue != null) {
+    /**
+     * Contrary to [IrVariable], we default to making input fields optional as they are out of control of the user, and
+     * we don't want to force users to fill all values to define an input object
+     */
+    irType = irType.optional(true)
+  }
+  return IrInputField(
+      name = name,
+      description = description,
+      deprecationReason = directives.findDeprecationReason(),
+      optInFeature = directives.findOptInFeature(schema),
+      type = irType,
+  )
+}
+
+
+internal fun IrType2.isCompositeOrWrappedComposite(): Boolean {
+  return when (this) {
+    is IrScalarType2 -> false
+    is IrEnumType2 -> false
+    is IrNonNullType2 -> ofType.isCompositeOrWrappedComposite()
+    is IrListType2 -> ofType.isCompositeOrWrappedComposite()
+    else -> true
+  }
+}

@@ -1,0 +1,777 @@
+package gomod
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/caarlos0/log"
+	"github.com/goreleaser/goreleaser/v2/internal/testctx"
+	"github.com/goreleaser/goreleaser/v2/internal/testlib"
+	"github.com/goreleaser/goreleaser/v2/pkg/config"
+	"github.com/goreleaser/goreleaser/v2/pkg/context"
+	"github.com/stretchr/testify/require"
+)
+
+func TestString(t *testing.T) {
+	require.NotEmpty(t, CheckGoModPipe{}.String())
+	require.NotEmpty(t, ProxyPipe{}.String())
+}
+
+func TestCheckGoMod(t *testing.T) {
+	t.Run("replace on snapshot", func(t *testing.T) {
+		dir := testlib.Mktmp(t)
+		dist := filepath.Join(dir, "dist")
+		ctx := testctx.WrapWithCfg(t.Context(), config.Project{
+			Dist: dist,
+			GoMod: config.GoMod{
+				Proxy:    true,
+				GoBinary: "go",
+			},
+			Builds: []config.Build{
+				{
+					ID:     "foo",
+					Goos:   []string{runtime.GOOS},
+					Goarch: []string{runtime.GOARCH},
+					Main:   ".",
+					Dir:    ".",
+				},
+			},
+		}, testctx.Snapshot, withTestModulePath)
+
+		fakeGoModAndSum(t, ctx.ModulePath)
+		require.NoError(t, exec.CommandContext(t.Context(), "go", "mod", "edit", "-replace", "foo=../bar").Run())
+		require.NoError(t, CheckGoModPipe{}.Run(ctx))
+	})
+	t.Run("replace block on snapshot", func(t *testing.T) {
+		dir := testlib.Mktmp(t)
+		dist := filepath.Join(dir, "dist")
+		ctx := testctx.WrapWithCfg(t.Context(), config.Project{
+			Dist: dist,
+			GoMod: config.GoMod{
+				Proxy:    true,
+				GoBinary: "go",
+			},
+			Builds: []config.Build{
+				{
+					ID:     "foo",
+					Goos:   []string{runtime.GOOS},
+					Goarch: []string{runtime.GOARCH},
+					Main:   ".",
+					Dir:    ".",
+				},
+			},
+		}, testctx.Snapshot, withTestModulePath)
+
+		require.NoError(t, os.WriteFile("go.mod", fmt.Appendf(nil, `module %s
+
+replace (
+	example.invalid/dependency => example.invalid/fork v1.0.0
+	example.invalid/other => ../other
+)
+`, ctx.ModulePath), 0o666))
+		require.NoError(t, CheckGoModPipe{}.Run(ctx))
+	})
+	t.Run("no go mod", func(t *testing.T) {
+		dir := testlib.Mktmp(t)
+		dist := filepath.Join(dir, "dist")
+		ctx := testctx.WrapWithCfg(t.Context(), config.Project{
+			Dist: dist,
+			GoMod: config.GoMod{
+				Proxy:    true,
+				GoBinary: "go",
+			},
+			Builds: []config.Build{
+				{
+					ID:     "foo",
+					Goos:   []string{runtime.GOOS},
+					Goarch: []string{runtime.GOARCH},
+					Main:   ".",
+					Dir:    ".",
+				},
+			},
+		}, withTestModulePath)
+
+		require.NoError(t, CheckGoModPipe{}.Run(ctx))
+	})
+	t.Run("unreadable go mod", func(t *testing.T) {
+		dir := testlib.Mktmp(t)
+		dist := filepath.Join(dir, "dist")
+		// Create a directory named "go.mod" so ReadFile fails with a
+		// non-ErrNotExist error.
+		require.NoError(t, os.Mkdir(filepath.Join(dir, "go.mod"), 0o755))
+
+		ctx := testctx.WrapWithCfg(t.Context(), config.Project{
+			Dist: dist,
+			GoMod: config.GoMod{
+				Proxy:    true,
+				GoBinary: "go",
+			},
+			Builds: []config.Build{
+				{
+					ID:     "foo",
+					Goos:   []string{runtime.GOOS},
+					Goarch: []string{runtime.GOARCH},
+					Main:   ".",
+					Dir:    ".",
+				},
+			},
+		}, withTestModulePath)
+
+		require.Error(t, CheckGoModPipe{}.Run(ctx))
+	})
+	t.Run("replace", func(t *testing.T) {
+		dir := testlib.Mktmp(t)
+		dist := filepath.Join(dir, "dist")
+		ctx := testctx.WrapWithCfg(t.Context(), config.Project{
+			Dist: dist,
+			GoMod: config.GoMod{
+				Proxy:    true,
+				GoBinary: "go",
+			},
+			Builds: []config.Build{
+				{
+					ID:     "foo",
+					Goos:   []string{runtime.GOOS},
+					Goarch: []string{runtime.GOARCH},
+					Main:   ".",
+					Dir:    ".",
+				},
+			},
+		}, withTestModulePath)
+
+		fakeGoModAndSum(t, ctx.ModulePath)
+		require.NoError(t, exec.CommandContext(t.Context(), "go", "mod", "edit", "-replace", "foo=../bar").Run())
+		require.ErrorIs(t, CheckGoModPipe{}.Run(ctx), ErrReplaceWithProxy)
+	})
+	t.Run("replace in configured module dir", func(t *testing.T) {
+		dir := testlib.Mktmp(t)
+		dist := filepath.Join(dir, "dist")
+		require.NoError(t, os.Mkdir("src", 0o755))
+		ctx := testctx.WrapWithCfg(t.Context(), config.Project{
+			Dist: dist,
+			GoMod: config.GoMod{
+				Proxy:    true,
+				GoBinary: "go",
+				Dir:      "src",
+			},
+			Builds: []config.Build{
+				{
+					ID:      "foo",
+					Builder: "go",
+					Goos:    []string{runtime.GOOS},
+					Goarch:  []string{runtime.GOARCH},
+					Main:    ".",
+					Dir:     "src",
+				},
+			},
+		}, withTestModulePath)
+
+		require.NoError(t, os.WriteFile(filepath.Join("src", "go.mod"), fmt.Appendf(nil, `module %s
+
+replace example.invalid/dependency => example.invalid/fork v1.0.0
+`, ctx.ModulePath), 0o666))
+		require.ErrorIs(t, CheckGoModPipe{}.Run(ctx), ErrReplaceWithProxy)
+	})
+	t.Run("clean configured module dir ignores root replacement", func(t *testing.T) {
+		dir := testlib.Mktmp(t)
+		dist := filepath.Join(dir, "dist")
+		require.NoError(t, os.Mkdir("src", 0o755))
+		ctx := testctx.WrapWithCfg(t.Context(), config.Project{
+			Dist: dist,
+			GoMod: config.GoMod{
+				Proxy:    true,
+				GoBinary: "go",
+				Dir:      "src",
+			},
+			Builds: []config.Build{
+				{
+					ID:      "foo",
+					Builder: "go",
+					Goos:    []string{runtime.GOOS},
+					Goarch:  []string{runtime.GOARCH},
+					Main:    ".",
+					Dir:     "src",
+				},
+			},
+		}, withTestModulePath)
+
+		require.NoError(t, os.WriteFile("go.mod", []byte(`module example.invalid/root
+
+replace example.invalid/dependency => example.invalid/fork v1.0.0
+`), 0o666))
+		require.NoError(t, os.WriteFile(filepath.Join("src", "go.mod"), fmt.Appendf(nil, `module %s
+`, ctx.ModulePath), 0o666))
+		require.NoError(t, CheckGoModPipe{}.Run(ctx))
+	})
+	t.Run("replace block", func(t *testing.T) {
+		dir := testlib.Mktmp(t)
+		dist := filepath.Join(dir, "dist")
+		ctx := testctx.WrapWithCfg(t.Context(), config.Project{
+			Dist: dist,
+			GoMod: config.GoMod{
+				Proxy:    true,
+				GoBinary: "go",
+			},
+			Builds: []config.Build{
+				{
+					ID:     "foo",
+					Goos:   []string{runtime.GOOS},
+					Goarch: []string{runtime.GOARCH},
+					Main:   ".",
+					Dir:    ".",
+				},
+			},
+		}, withTestModulePath)
+
+		require.NoError(t, os.WriteFile("go.mod", fmt.Appendf(nil, `module %s
+
+replace (
+	example.invalid/dependency => example.invalid/fork v1.0.0
+	example.invalid/other => ../other
+)
+`, ctx.ModulePath), 0o666))
+		require.ErrorIs(t, CheckGoModPipe{}.Run(ctx), ErrReplaceWithProxy)
+	})
+}
+
+func TestGoModProxy(t *testing.T) {
+	t.Run("testmod", func(t *testing.T) {
+		dir := testlib.Mktmp(t)
+		dist := filepath.Join(dir, "dist")
+		ctx := testctx.WrapWithCfg(t.Context(), config.Project{
+			Dist: dist,
+			GoMod: config.GoMod{
+				Proxy:    true,
+				GoBinary: "go",
+			},
+			Builds: []config.Build{
+				{
+					ID:     "foo",
+					Goos:   []string{runtime.GOOS},
+					Goarch: []string{runtime.GOARCH},
+					Main:   "./cmd/fake",
+				},
+			},
+		}, testctx.WithCurrentTag("v0.1.1"), func(ctx *context.Context) {
+			ctx.ModulePath = "github.com/goreleaser/test-mod"
+		})
+
+		fakeGoModAndSum(t, ctx.ModulePath)
+		require.NoError(t, ProxyPipe{}.Run(ctx))
+		requireGoMod(t)
+		require.Equal(t, ctx.ModulePath+"/cmd/fake", ctx.Config.Builds[0].Main)
+		require.Equal(t, filepath.Join(dist, "proxy", "foo"), ctx.Config.Builds[0].Dir)
+	})
+
+	t.Run("testmod variadic main", func(t *testing.T) {
+		dir := testlib.Mktmp(t)
+		dist := filepath.Join(dir, "dist")
+		ctx := testctx.WrapWithCfg(t.Context(), config.Project{
+			Dist: dist,
+			GoMod: config.GoMod{
+				Proxy:    true,
+				GoBinary: "go",
+			},
+			Builds: []config.Build{
+				{
+					ID:     "foo",
+					Goos:   []string{runtime.GOOS},
+					Goarch: []string{runtime.GOARCH},
+					Main:   "./...",
+				},
+			},
+		}, testctx.WithCurrentTag("v0.1.1"), func(ctx *context.Context) {
+			ctx.ModulePath = "github.com/goreleaser/test-mod"
+		})
+
+		fakeGoModAndSum(t, ctx.ModulePath)
+		require.NoError(t, ProxyPipe{}.Run(ctx))
+		requireGoMod(t)
+		require.Equal(t, ctx.ModulePath+"/...", ctx.Config.Builds[0].Main)
+		require.Equal(t, filepath.Join(dist, "proxy", "foo"), ctx.Config.Builds[0].Dir)
+	})
+
+	// this repo does not have a go.sum file, which is ok, a project might not have any dependencies
+	t.Run("no go.sum", func(t *testing.T) {
+		dir := testlib.Mktmp(t)
+		dist := filepath.Join(dir, "dist")
+		ctx := testctx.WrapWithCfg(t.Context(), config.Project{
+			Dist: dist,
+			GoMod: config.GoMod{
+				Proxy:    true,
+				GoBinary: "go",
+			},
+			Builds: []config.Build{
+				{
+					ID:     "foo",
+					Goos:   []string{runtime.GOOS},
+					Goarch: []string{runtime.GOARCH},
+				},
+			},
+		}, testctx.WithCurrentTag("v0.0.1"), func(ctx *context.Context) {
+			ctx.ModulePath = "github.com/goreleaser/example-mod-proxy"
+		})
+
+		fakeGoMod(t, ctx.ModulePath)
+		require.NoError(t, ProxyPipe{}.Run(ctx))
+		requireGoMod(t)
+		require.Equal(t, ctx.ModulePath, ctx.Config.Builds[0].Main)
+		require.Equal(t, filepath.Join(dist, "proxy", "foo"), ctx.Config.Builds[0].Dir)
+	})
+
+	t.Run("goreleaser with main.go", func(t *testing.T) {
+		dir := testlib.Mktmp(t)
+		dist := filepath.Join(dir, "dist")
+		ctx := testctx.WrapWithCfg(t.Context(), config.Project{
+			Dist: dist,
+			GoMod: config.GoMod{
+				Proxy:    true,
+				GoBinary: "go",
+			},
+			Builds: []config.Build{
+				{
+					ID:     "foo",
+					Goos:   []string{runtime.GOOS},
+					Goarch: []string{runtime.GOARCH},
+					Main:   "main.go",
+				},
+			},
+		}, withTestModulePath, testctx.WithCurrentTag("v0.1.1"))
+
+		fakeGoModAndSum(t, ctx.ModulePath)
+		require.NoError(t, ProxyPipe{}.Run(ctx))
+		requireGoMod(t)
+		require.Equal(t, ctx.ModulePath, ctx.Config.Builds[0].Main)
+		require.Equal(t, filepath.Join(dist, "proxy", "foo"), ctx.Config.Builds[0].Dir)
+	})
+
+	t.Run("mixed builders", func(t *testing.T) {
+		dir := testlib.Mktmp(t)
+		dist := filepath.Join(dir, "dist")
+		ctx := testctx.WrapWithCfg(t.Context(), config.Project{
+			Dist: dist,
+			GoMod: config.GoMod{
+				Proxy:    true,
+				GoBinary: fakeGoBinary(t),
+			},
+			Builds: []config.Build{
+				{
+					ID:      "go-app",
+					Builder: "go",
+					Goos:    []string{runtime.GOOS},
+					Goarch:  []string{runtime.GOARCH},
+					Main:    "./cmd/fake",
+				},
+				{
+					ID:      "rust-app",
+					Builder: "rust",
+					Dir:     "rust",
+					Main:    ".",
+				},
+			},
+		}, withTestModulePath, testctx.WithCurrentTag("v0.1.1"))
+
+		fakeGoModAndSum(t, ctx.ModulePath)
+		require.NoError(t, ProxyPipe{}.Run(ctx))
+		require.Equal(t, ctx.ModulePath+"/cmd/fake", ctx.Config.Builds[0].Main)
+		require.Equal(t, filepath.Join(dist, "proxy", "go-app"), ctx.Config.Builds[0].Dir)
+		require.Equal(t, "./cmd/fake", ctx.Config.Builds[0].UnproxiedMain)
+		require.Empty(t, ctx.Config.Builds[0].UnproxiedDir)
+		require.Equal(t, "rust", ctx.Config.Builds[1].Dir)
+		require.Equal(t, ".", ctx.Config.Builds[1].Main)
+		require.Empty(t, ctx.Config.Builds[1].UnproxiedDir)
+		require.Empty(t, ctx.Config.Builds[1].UnproxiedMain)
+	})
+
+	t.Run("uses configured env precedence", func(t *testing.T) {
+		t.Setenv("GOPROXY", "off")
+		dir := testlib.Mktmp(t)
+		dist := filepath.Join(dir, "dist")
+		ctx := testctx.WrapWithCfg(t.Context(), config.Project{
+			Dist: dist,
+			Env: []string{
+				"GOPROXY=https://root.example",
+				"VERIFY_ROOT=from-root",
+				"VERIFY_OVERRIDE=root",
+			},
+			GoMod: config.GoMod{
+				Proxy:    true,
+				GoBinary: fakeGoBinaryExpectingEnv(t),
+				Env: []string{
+					"GOPROXY=https://gomod.example",
+					"VERIFY_OVERRIDE=gomod",
+				},
+			},
+			Builds: []config.Build{
+				{
+					ID:      "foo",
+					Builder: "go",
+					Goos:    []string{runtime.GOOS},
+					Goarch:  []string{runtime.GOARCH},
+					Main:    ".",
+				},
+			},
+		}, withTestModulePath, testctx.WithCurrentTag("v0.1.1"))
+
+		fakeGoModAndSum(t, ctx.ModulePath)
+		require.NoError(t, ProxyPipe{}.Run(ctx))
+	})
+}
+
+func TestProxyDescription(t *testing.T) {
+	require.NotEmpty(t, ProxyPipe{}.String())
+}
+
+func TestSkipProxy(t *testing.T) {
+	t.Run("skip false gomod.proxy", func(t *testing.T) {
+		ctx := testctx.Wrap(t.Context())
+		require.True(t, ProxyPipe{}.Skip(ctx))
+		require.True(t, CheckGoModPipe{}.Skip(ctx))
+	})
+
+	t.Run("skip snapshot", func(t *testing.T) {
+		ctx := testctx.WrapWithCfg(t.Context(), config.Project{
+			GoMod: config.GoMod{
+				Proxy: true,
+			},
+		}, withTestModulePath, testctx.Snapshot)
+
+		require.True(t, ProxyPipe{}.Skip(ctx))
+		require.False(t, CheckGoModPipe{}.Skip(ctx))
+	})
+
+	t.Run("skip not a go module", func(t *testing.T) {
+		ctx := testctx.WrapWithCfg(t.Context(), config.Project{
+			GoMod: config.GoMod{
+				Proxy: true,
+			},
+		}, func(ctx *context.Context) { ctx.ModulePath = "" })
+
+		require.True(t, ProxyPipe{}.Skip(ctx))
+		require.True(t, CheckGoModPipe{}.Skip(ctx))
+	})
+
+	t.Run("dont skip", func(t *testing.T) {
+		ctx := testctx.WrapWithCfg(t.Context(), config.Project{
+			GoMod: config.GoMod{
+				Proxy: true,
+			},
+		}, withTestModulePath)
+
+		require.False(t, ProxyPipe{}.Skip(ctx))
+		require.False(t, CheckGoModPipe{}.Skip(ctx))
+	})
+}
+
+func TestErrors(t *testing.T) {
+	ogerr := errors.New("fake")
+	t.Run("detailed", func(t *testing.T) {
+		err := newDetailedErrProxy(ogerr, "some details")
+		require.ErrorContains(t, err, "failed to proxy module")
+		require.ErrorContains(t, err, "details")
+		require.ErrorIs(t, err, ogerr)
+	})
+
+	t.Run("normal", func(t *testing.T) {
+		err := newErrProxy(ogerr)
+		require.ErrorContains(t, err, "failed to proxy module")
+		require.ErrorIs(t, err, ogerr)
+	})
+}
+
+func TestIsProxyRetriable(t *testing.T) {
+	t.Run("404 not found", func(t *testing.T) {
+		err := newDetailedErrProxy(errors.New("exit status 1"), "go: downloading github.com/foo/bar v1.0.0\nreading https://sum.golang.org/lookup/github.com/foo/bar@v1.0.0: 404 Not Found\n\tserver response: not found: github.com/foo/bar@v1.0.0: invalid version: unknown revision v1.0.0")
+		require.True(t, isProxyRetriable(err))
+	})
+
+	t.Run("other error", func(t *testing.T) {
+		err := newDetailedErrProxy(errors.New("exit status 1"), "go: some other error")
+		require.False(t, isProxyRetriable(err))
+	})
+
+	t.Run("non-proxy error", func(t *testing.T) {
+		err := errors.New("some random error")
+		require.False(t, isProxyRetriable(err))
+	})
+
+	t.Run("no details", func(t *testing.T) {
+		err := newErrProxy(errors.New("exit status 1"))
+		require.False(t, isProxyRetriable(err))
+	})
+}
+
+func requireGoMod(tb testing.TB) {
+	tb.Helper()
+
+	mod, err := os.ReadFile("dist/proxy/foo/go.mod")
+	require.NoError(tb, err)
+	require.Contains(tb, string(mod), fmt.Sprintf(`module foo
+
+go %s
+`, testlib.GoVersion))
+}
+
+func fakeGoModAndSum(tb testing.TB, module string) {
+	tb.Helper()
+
+	fakeGoMod(tb, module)
+	require.NoError(tb, os.WriteFile("go.sum", []byte("\n"), 0o666))
+}
+
+func fakeGoMod(tb testing.TB, module string) {
+	tb.Helper()
+	require.NoError(tb, os.WriteFile("go.mod", fmt.Appendf(nil, "module %s\n", module), 0o666))
+}
+
+func fakeGoBinary(tb testing.TB) string {
+	tb.Helper()
+	bin := filepath.Join(tb.TempDir(), "go.bin")
+	content := []byte("#!/bin/sh\nexit 0")
+	if testlib.IsWindows() {
+		bin = strings.Replace(bin, ".bin", ".bat", 1)
+		content = []byte("@echo off\r\nexit /b 0")
+	}
+	require.NoError(tb, os.WriteFile(bin, content, 0o755))
+	return bin
+}
+
+func fakeGoBinaryExpectingEnv(tb testing.TB) string {
+	tb.Helper()
+	bin := filepath.Join(tb.TempDir(), "go.bin")
+	content := []byte(strings.Join([]string{
+		"#!/bin/sh",
+		`[ "$GOPROXY" = "https://gomod.example" ] || { echo "GOPROXY=$GOPROXY"; exit 1; }`,
+		`[ "$VERIFY_ROOT" = "from-root" ] || { echo "VERIFY_ROOT=$VERIFY_ROOT"; exit 1; }`,
+		`[ "$VERIFY_OVERRIDE" = "gomod" ] || { echo "VERIFY_OVERRIDE=$VERIFY_OVERRIDE"; exit 1; }`,
+		"exit 0",
+	}, "\n"))
+	if testlib.IsWindows() {
+		bin = strings.Replace(bin, ".bin", ".bat", 1)
+		content = []byte(strings.Join([]string{
+			"@echo off",
+			`if not "%GOPROXY%"=="https://gomod.example" (`,
+			`  echo GOPROXY=%GOPROXY%`,
+			`  exit /b 1`,
+			`)`,
+			`if not "%VERIFY_ROOT%"=="from-root" (`,
+			`  echo VERIFY_ROOT=%VERIFY_ROOT%`,
+			`  exit /b 1`,
+			`)`,
+			`if not "%VERIFY_OVERRIDE%"=="gomod" (`,
+			`  echo VERIFY_OVERRIDE=%VERIFY_OVERRIDE%`,
+			`  exit /b 1`,
+			`)`,
+			"exit /b 0",
+		}, "\r\n"))
+	}
+	require.NoError(tb, os.WriteFile(bin, content, 0o755))
+	return bin
+}
+
+func withTestModulePath(ctx *context.Context) {
+	ctx.ModulePath = "github.com/goreleaser/test-mod"
+}
+
+func TestGoModProxyRetriesMasked404(t *testing.T) {
+	testlib.SkipIfWindows(t, "uses sh fake go binary")
+
+	dir := testlib.Mktmp(t)
+	dist := filepath.Join(dir, "dist")
+	marker := filepath.Join(dir, "attempted")
+	bin := filepath.Join(t.TempDir(), "go.bin")
+	script := fmt.Sprintf(`#!/bin/sh
+if [ ! -f %q ]; then
+	touch %q
+	echo "reading https://sum.golang.org/lookup/mod@v1.0.0: 404 Not Found" >&2
+	exit 1
+fi
+exit 0
+`, marker, marker)
+	require.NoError(t, os.WriteFile(bin, []byte(script), 0o755))
+
+	ctx := testctx.WrapWithCfg(t.Context(), config.Project{
+		Dist: dist,
+		Retry: config.Retry{
+			Attempts: 2,
+			Delay:    time.Millisecond,
+			MaxDelay: time.Millisecond,
+		},
+		GoMod: config.GoMod{
+			Proxy:    true,
+			GoBinary: bin,
+		},
+		Builds: []config.Build{
+			{
+				ID:     "foo",
+				Goos:   []string{runtime.GOOS},
+				Goarch: []string{runtime.GOARCH},
+			},
+		},
+	}, testctx.WithCurrentTag("v1.0.0"), testctx.WithEnv(map[string]string{
+		"PROXY_TOKEN": "404",
+	}), withTestModulePath)
+
+	fakeGoMod(t, ctx.ModulePath)
+
+	var logs bytes.Buffer
+	log.Log = log.New(&logs)
+	t.Cleanup(func() { log.Log = log.New(os.Stderr) })
+
+	require.NoError(t, ProxyPipe{}.Run(ctx))
+	require.FileExists(t, marker)
+	require.Contains(t, logs.String(), "$PROXY_TOKEN Not Found")
+	require.NotContains(t, logs.String(), "404")
+}
+
+func TestGoModProxyRetriesTransientErrors(t *testing.T) {
+	testlib.SkipIfWindows(t, "uses sh fake go binary")
+
+	for name, out := range map[string]string{
+		"http2 internal error":  `go: example.com/mod@v1.0.0: reading https://proxy.golang.org/example.com/mod/@v/v1.0.0.zip: stream error: stream ID 1; INTERNAL_ERROR; received from peer`,
+		"tls handshake timeout": "tls handshake timeout",
+		"unexpected eof":        `reading https://proxy.golang.org/example.com/mod/@v/v1.0.0.zip: unexpected EOF`,
+		"http 503":              `reading https://proxy.golang.org/example.com/mod/@v/v1.0.0.zip: 503 Service Unavailable`,
+		"http 429":              `reading https://proxy.golang.org/example.com/mod/@v/v1.0.0.zip: 429 Too Many Requests`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := testlib.Mktmp(t)
+			dist := filepath.Join(dir, "dist")
+			marker := filepath.Join(dir, "attempted")
+			bin := filepath.Join(t.TempDir(), "go.bin")
+			script := fmt.Sprintf(`#!/bin/sh
+if [ ! -f %q ]; then
+	touch %q
+	echo %q >&2
+	exit 1
+fi
+exit 0
+`, marker, marker, out)
+			require.NoError(t, os.WriteFile(bin, []byte(script), 0o755))
+
+			ctx := testctx.WrapWithCfg(t.Context(), config.Project{
+				Dist: dist,
+				Retry: config.Retry{
+					Attempts: 2,
+					Delay:    time.Millisecond,
+					MaxDelay: time.Millisecond,
+				},
+				GoMod: config.GoMod{
+					Proxy:    true,
+					GoBinary: bin,
+				},
+				Builds: []config.Build{
+					{
+						ID:     "foo",
+						Goos:   []string{runtime.GOOS},
+						Goarch: []string{runtime.GOARCH},
+					},
+				},
+			}, testctx.WithCurrentTag("v1.0.0"), withTestModulePath)
+
+			fakeGoMod(t, ctx.ModulePath)
+
+			require.NoError(t, ProxyPipe{}.Run(ctx))
+			require.FileExists(t, marker)
+		})
+	}
+}
+
+func TestGoModProxyDoesNotRetryPermanentError(t *testing.T) {
+	testlib.SkipIfWindows(t, "uses sh fake go binary")
+
+	dir := testlib.Mktmp(t)
+	dist := filepath.Join(dir, "dist")
+	attemptsFile := filepath.Join(dir, "attempts")
+	bin := filepath.Join(t.TempDir(), "go.bin")
+	script := fmt.Sprintf(`#!/bin/sh
+echo x >> %q
+echo "reading https://proxy.golang.org/example.com/mod/@v/v1.0.0.zip: 403 Forbidden" >&2
+exit 1
+`, attemptsFile)
+	require.NoError(t, os.WriteFile(bin, []byte(script), 0o755))
+
+	ctx := testctx.WrapWithCfg(t.Context(), config.Project{
+		Dist: dist,
+		Retry: config.Retry{
+			Attempts: 3,
+			Delay:    time.Millisecond,
+			MaxDelay: time.Millisecond,
+		},
+		GoMod: config.GoMod{
+			Proxy:    true,
+			GoBinary: bin,
+		},
+		Builds: []config.Build{
+			{
+				ID:     "foo",
+				Goos:   []string{runtime.GOOS},
+				Goarch: []string{runtime.GOARCH},
+			},
+		},
+	}, testctx.WithCurrentTag("v1.0.0"), withTestModulePath)
+
+	fakeGoMod(t, ctx.ModulePath)
+
+	err := ProxyPipe{}.Run(ctx)
+	require.ErrorContains(t, err, "403 Forbidden")
+	attempts, readErr := os.ReadFile(attemptsFile)
+	require.NoError(t, readErr)
+	require.Equal(t, "x\n", string(attempts))
+}
+
+func TestGoModProxyDoesNotRetryWhenMaskingIntroduces404(t *testing.T) {
+	testlib.SkipIfWindows(t, "uses sh fake go binary")
+
+	dir := testlib.Mktmp(t)
+	dist := filepath.Join(dir, "dist")
+	attemptsFile := filepath.Join(dir, "attempts")
+	bin := filepath.Join(t.TempDir(), "go.bin")
+	secret := "ghp_synthetic_proxy_secret"
+	script := fmt.Sprintf(`#!/bin/sh
+echo x >> %q
+echo "%s Not Found" >&2
+exit 1
+`, attemptsFile, secret)
+	require.NoError(t, os.WriteFile(bin, []byte(script), 0o755))
+
+	ctx := testctx.WrapWithCfg(t.Context(), config.Project{
+		Dist: dist,
+		Retry: config.Retry{
+			Attempts: 3,
+			Delay:    time.Millisecond,
+			MaxDelay: time.Millisecond,
+		},
+		GoMod: config.GoMod{
+			Proxy:    true,
+			GoBinary: bin,
+		},
+		Builds: []config.Build{
+			{
+				ID:     "foo",
+				Goos:   []string{runtime.GOOS},
+				Goarch: []string{runtime.GOARCH},
+			},
+		},
+	}, testctx.WithCurrentTag("v1.0.0"), testctx.WithEnv(map[string]string{
+		"PROXY404": secret,
+	}), withTestModulePath)
+
+	fakeGoMod(t, ctx.ModulePath)
+
+	err := ProxyPipe{}.Run(ctx)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "$PROXY404 Not Found")
+	require.NotContains(t, err.Error(), secret)
+	attempts, readErr := os.ReadFile(attemptsFile)
+	require.NoError(t, readErr)
+	require.Equal(t, "x\n", string(attempts))
+}

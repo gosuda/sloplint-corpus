@@ -1,0 +1,659 @@
+// Copyright 2019 The Go Cloud Development Kit Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package memdocstore
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"testing"
+
+	"github.com/google/go-cmp/cmp"
+	"gocloud.dev/docstore"
+	"gocloud.dev/docstore/driver"
+	"gocloud.dev/docstore/drivertest"
+	"gocloud.dev/gcerrors"
+)
+
+type harness struct{}
+
+func newHarness(ctx context.Context, t *testing.T) (drivertest.Harness, error) {
+	t.Helper()
+
+	return &harness{}, nil
+}
+
+func (h *harness) MakeCollection(_ context.Context, kind drivertest.CollectionKind) (driver.Collection, error) {
+	switch kind {
+	case drivertest.SingleKey, drivertest.NoRev:
+		return newCollection(drivertest.KeyField, nil, nil)
+	case drivertest.TwoKey:
+		return newCollection("", drivertest.HighScoreKey, nil)
+	case drivertest.AltRev:
+		return newCollection(drivertest.KeyField, nil, &Options{RevisionField: drivertest.AlternateRevisionField})
+	default:
+		panic("bad kind")
+	}
+}
+
+func (*harness) BeforeDoTypes() []any    { return nil }
+func (*harness) BeforeQueryTypes() []any { return nil }
+
+func (*harness) RevisionsEqual(rev1, rev2 any) bool { return rev1 == rev2 }
+
+func (*harness) AtomicWritesKind() drivertest.AtomicWritesSupportKind {
+	return drivertest.MultiplePartitions
+}
+
+func (*harness) Close() {}
+
+func TestConformance(t *testing.T) {
+	// CodecTester is nil because memdocstore has no native representation.
+	drivertest.RunConformanceTests(t, newHarness, nil, nil)
+}
+
+func closeWithErrorCheck(t testing.TB, c io.Closer) {
+	if err := c.Close(); err != nil {
+		t.Errorf("failed to close: %v", err)
+	}
+}
+
+type docmap = map[string]any
+
+// memdocstore-specific tests.
+
+// The following tests test memdocstore's backend implementation.
+
+func TestUpdateEncodesValues(t *testing.T) {
+	// Check that update encodes the values in mods.
+	ctx := context.Background()
+	dc, err := newCollection(drivertest.KeyField, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	coll := docstore.NewCollection(dc)
+	defer closeWithErrorCheck(t, coll)
+	doc := docmap{drivertest.KeyField: "testUpdateEncodes", "a": 1, dc.RevisionField(): nil}
+	if err := coll.Put(ctx, doc); err != nil {
+		t.Fatal(err)
+	}
+	if err := coll.Update(ctx, doc, docstore.Mods{"a": 2}); err != nil {
+		t.Fatal(err)
+	}
+	got := docmap{drivertest.KeyField: doc[drivertest.KeyField]}
+	// This Get will fail if the int value 2 in the above mod was not encoded to an int64.
+	if err := coll.Get(ctx, got); err != nil {
+		t.Fatal(err)
+	}
+	want := docmap{
+		drivertest.KeyField: doc[drivertest.KeyField],
+		"a":                 int64(2),
+		dc.RevisionField():  got[dc.RevisionField()],
+	}
+	if !cmp.Equal(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+}
+
+func TestUpdateAtomic(t *testing.T) {
+	// Check that update is atomic.
+	ctx := context.Background()
+	dc, err := newCollection(drivertest.KeyField, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	coll := docstore.NewCollection(dc)
+	defer closeWithErrorCheck(t, coll)
+	doc := docmap{drivertest.KeyField: "testUpdateAtomic", "a": "A", "b": "B", dc.RevisionField(): nil}
+
+	mods := docstore.Mods{"a": "Y", "b.c": "Z"} // "b" is not a map, so "b.c" is an error
+	if err := coll.Put(ctx, doc); err != nil {
+		t.Fatal(err)
+	}
+	if errs := coll.Actions().Update(doc, mods).Do(ctx); errs == nil {
+		t.Fatal("got nil, want errors")
+	}
+	got := docmap{drivertest.KeyField: doc[drivertest.KeyField]}
+	if err := coll.Get(ctx, got); err != nil {
+		t.Fatal(err)
+	}
+	want := docmap{
+		drivertest.KeyField: doc[drivertest.KeyField],
+		dc.RevisionField():  got[dc.RevisionField()],
+		"a":                 "A",
+		"b":                 "B",
+	}
+	if !cmp.Equal(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+}
+
+func TestAtomicWritesFailureLeavesNoWrites(t *testing.T) {
+	// A failing action in an atomic write must undo the actions that ran
+	// before it.
+	ctx := context.Background()
+	dc, err := newCollection(drivertest.KeyField, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	coll := docstore.NewCollection(dc)
+	defer closeWithErrorCheck(t, coll)
+	for _, doc := range []docmap{
+		{drivertest.KeyField: "b", "n": 1},
+		{drivertest.KeyField: "c", "s": "S"},
+		{drivertest.KeyField: "d", "y": 2},
+	} {
+		if err := coll.Put(ctx, doc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	errs := coll.Actions().AtomicWrites().
+		Put(docmap{drivertest.KeyField: "a", "x": 1}).
+		Update(docmap{drivertest.KeyField: "b"}, docstore.Mods{"n": docstore.Increment(1), "m.k": "K"}).
+		Delete(docmap{drivertest.KeyField: "d"}).
+		Update(docmap{drivertest.KeyField: "c"}, docstore.Mods{"s": docstore.Increment(1)}).
+		Do(ctx)
+	if errs == nil {
+		t.Fatal("got nil, want errors")
+	}
+	if err := coll.Get(ctx, docmap{drivertest.KeyField: "a"}); gcerrors.Code(err) != gcerrors.NotFound {
+		t.Errorf("Get(a): got %v, want NotFound", err)
+	}
+	got := docmap{drivertest.KeyField: "b"}
+	if err := coll.Get(ctx, got); err != nil {
+		t.Fatal(err)
+	}
+	want := docmap{drivertest.KeyField: "b", "n": int64(1)}
+	if diff := cmp.Diff(got, want); diff != "" {
+		t.Errorf("got=-, want=+: %s", diff)
+	}
+	got = docmap{drivertest.KeyField: "d"}
+	if err := coll.Get(ctx, got); err != nil {
+		t.Fatalf("Get(d): %v", err)
+	}
+	want = docmap{drivertest.KeyField: "d", "y": int64(2)}
+	if diff := cmp.Diff(got, want); diff != "" {
+		t.Errorf("got=-, want=+: %s", diff)
+	}
+}
+
+func TestStoredDocCopy(t *testing.T) {
+	d := storedDoc{
+		"m": map[string]any{"k": "v"},
+		"l": []any{map[string]any{"k": "v"}, []any{1}},
+		"b": []byte("b"),
+	}
+	cp := d.copy()
+	cp["m"].(map[string]any)["k"] = "changed"
+	cp["l"].([]any)[0].(map[string]any)["k"] = "changed"
+	cp["l"].([]any)[1].([]any)[0] = 2
+	cp["b"].([]byte)[0] = 'x'
+	want := storedDoc{
+		"m": map[string]any{"k": "v"},
+		"l": []any{map[string]any{"k": "v"}, []any{1}},
+		"b": []byte("b"),
+	}
+	if diff := cmp.Diff(d, want); diff != "" {
+		t.Errorf("changing the copy changed the original (got=-, want=+): %s", diff)
+	}
+}
+
+func TestUpdateCreatesMissingMaps(t *testing.T) {
+	// Check that an update of a nested field creates the maps along the
+	// field path that don't exist yet.
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name   string
+		mods   docstore.Mods
+		atomic bool
+		want   docmap
+	}{
+		{
+			name: "set",
+			mods: docstore.Mods{"a.b": 2},
+			want: docmap{"a": map[string]any{"b": int64(2)}},
+		},
+		{
+			name: "increment",
+			mods: docstore.Mods{"a.b": docstore.Increment(5)},
+			want: docmap{"a": map[string]any{"b": int64(5)}},
+		},
+		{
+			name: "deep",
+			mods: docstore.Mods{"a.b.c": "C", "a.d": "D", "e": "E"},
+			want: docmap{"a": map[string]any{"b": map[string]any{"c": "C"}, "d": "D"}, "e": "E"},
+		},
+		{
+			name: "delete",
+			mods: docstore.Mods{"a.b": nil, "e": "E"},
+			want: docmap{"e": "E"},
+		},
+		{
+			name:   "atomic writes",
+			mods:   docstore.Mods{"a.b": 2},
+			atomic: true,
+			want:   docmap{"a": map[string]any{"b": int64(2)}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dc, err := newCollection(drivertest.KeyField, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			coll := docstore.NewCollection(dc)
+			defer closeWithErrorCheck(t, coll)
+			doc := docmap{drivertest.KeyField: "testUpdateCreatesMissingMaps", dc.RevisionField(): nil}
+			if err := coll.Put(ctx, doc); err != nil {
+				t.Fatal(err)
+			}
+			actions := coll.Actions()
+			if tc.atomic {
+				actions = actions.AtomicWrites()
+			}
+			if err := actions.Update(doc, tc.mods).Do(ctx); err != nil {
+				t.Fatal(err)
+			}
+			got := docmap{drivertest.KeyField: doc[drivertest.KeyField]}
+			if err := coll.Get(ctx, got); err != nil {
+				t.Fatal(err)
+			}
+			tc.want[drivertest.KeyField] = doc[drivertest.KeyField]
+			tc.want[dc.RevisionField()] = got[dc.RevisionField()]
+			if diff := cmp.Diff(got, tc.want); diff != "" {
+				t.Errorf("got=-, want=+: %s", diff)
+			}
+		})
+	}
+
+	t.Run("atomic on error", func(t *testing.T) {
+		// A failing mod must not leave behind maps created for another mod.
+		dc, err := newCollection(drivertest.KeyField, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		coll := docstore.NewCollection(dc)
+		defer closeWithErrorCheck(t, coll)
+		doc := docmap{drivertest.KeyField: "testUpdateCreatesMissingMapsAtomic", "z": "Z", dc.RevisionField(): nil}
+		if err := coll.Put(ctx, doc); err != nil {
+			t.Fatal(err)
+		}
+		mods := docstore.Mods{"a.b": 2, "z.c": "C"} // "z" is not a map, so "z.c" is an error
+		if err := coll.Update(ctx, doc, mods); err == nil {
+			t.Fatal("got nil, want error")
+		}
+		got := docmap{drivertest.KeyField: doc[drivertest.KeyField]}
+		if err := coll.Get(ctx, got); err != nil {
+			t.Fatal(err)
+		}
+		want := docmap{
+			drivertest.KeyField: doc[drivertest.KeyField],
+			dc.RevisionField():  got[dc.RevisionField()],
+			"z":                 "Z",
+		}
+		if diff := cmp.Diff(got, want); diff != "" {
+			t.Errorf("got=-, want=+: %s", diff)
+		}
+	})
+}
+
+func TestQueryNested(t *testing.T) {
+	ctx := context.Background()
+
+	dc, err := newCollection(drivertest.KeyField, nil, &Options{AllowNestedSliceQueries: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	coll := docstore.NewCollection(dc)
+	defer closeWithErrorCheck(t, coll)
+
+	// Set up test documents
+	testDocs := []docmap{{
+		drivertest.KeyField: "TestQueryNested",
+		"list":              []any{docmap{"a": "A"}},
+		"map":               docmap{"b": "B"},
+		"listOfMaps":        []any{docmap{"id": "1"}, docmap{"id": "2"}, docmap{"id": "3"}},
+		"mapOfLists":        docmap{"ids": []any{"1", "2", "3"}},
+		"deep":              []any{docmap{"nesting": []any{docmap{"of": docmap{"elements": "yes"}}}}},
+		"listOfLists":       []any{docmap{"items": []any{docmap{"price": 10}, docmap{"price": 20}}}},
+		dc.RevisionField():  nil,
+	}, {
+		drivertest.KeyField: "CheapItems",
+		"items":             []any{docmap{"price": 10}, docmap{"price": 1}},
+		dc.RevisionField():  nil,
+	}, {
+		drivertest.KeyField: "ExpensiveItems",
+		"items":             []any{docmap{"price": 50}, docmap{"price": 100}},
+		dc.RevisionField():  nil,
+	}}
+
+	for _, testDoc := range testDocs {
+		err = coll.Put(ctx, testDoc)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	tests := []struct {
+		name     string
+		where    []any
+		wantKeys []string
+	}{
+		{
+			name:     "list field match",
+			where:    []any{"list.a", "=", "A"},
+			wantKeys: []string{"TestQueryNested"},
+		}, {
+			name:  "list field no match",
+			where: []any{"list.a", "=", "missing"},
+		}, {
+			name:     "map field match",
+			where:    []any{"map.b", "=", "B"},
+			wantKeys: []string{"TestQueryNested"},
+		}, {
+			name:     "list of maps field match",
+			where:    []any{"listOfMaps.id", "=", "2"},
+			wantKeys: []string{"TestQueryNested"},
+		}, {
+			name:     "map of lists field match",
+			where:    []any{"mapOfLists.ids", "=", "1"},
+			wantKeys: []string{"TestQueryNested"},
+		}, {
+			name:     "deep nested field match",
+			where:    []any{"deep.nesting.of.elements", "=", "yes"},
+			wantKeys: []string{"TestQueryNested"},
+		}, {
+			name:     "list of lists exact price 10",
+			where:    []any{"listOfLists.items.price", "=", 10},
+			wantKeys: []string{"TestQueryNested"},
+		}, {
+			name:     "list of lists exact price 20",
+			where:    []any{"listOfLists.items.price", "=", 20},
+			wantKeys: []string{"TestQueryNested"},
+		}, {
+			name:     "list of lists price less than or equal to 20",
+			where:    []any{"listOfLists.items.price", "<=", 20},
+			wantKeys: []string{"TestQueryNested"},
+		}, {
+			name:     "items price equals 1",
+			where:    []any{"items.price", "=", 1},
+			wantKeys: []string{"CheapItems"},
+		}, {
+			name:  "items price equals 5 (no match)",
+			where: []any{"items.price", "=", 5},
+		}, {
+			name:     "items price greater than or equal to 1",
+			where:    []any{"items.price", ">=", 1},
+			wantKeys: []string{"CheapItems", "ExpensiveItems"},
+		}, {
+			name:     "items price greater than or equal to 5",
+			where:    []any{"items.price", ">=", 5},
+			wantKeys: []string{"CheapItems", "ExpensiveItems"},
+		}, {
+			name:     "items price greater than or equal to 10",
+			where:    []any{"items.price", ">=", 10},
+			wantKeys: []string{"CheapItems", "ExpensiveItems"},
+		}, {
+			name:     "items price less than or equal to 50",
+			where:    []any{"items.price", "<=", 50},
+			wantKeys: []string{"CheapItems", "ExpensiveItems"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			iter := coll.Query().Where(docstore.FieldPath(tc.where[0].(string)), tc.where[1].(string), tc.where[2]).Get(ctx)
+			var got []docmap
+			for {
+				doc := docmap{}
+				err := iter.Next(ctx, doc)
+				if err != nil {
+					if err == io.EOF {
+						break
+					}
+					t.Fatal(err)
+				}
+				got = append(got, doc)
+			}
+
+			// Extract keys from results
+			var gotKeys []string
+			for _, d := range got {
+				if key, ok := d[drivertest.KeyField].(string); ok {
+					gotKeys = append(gotKeys, key)
+				}
+			}
+			slices.Sort(gotKeys)
+
+			diff := cmp.Diff(gotKeys, tc.wantKeys)
+			if diff != "" {
+				t.Errorf("query results mismatch (-got +want):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestSortDocs(t *testing.T) {
+	newDocs := func() []storedDoc {
+		return []storedDoc{
+			{"a": int64(1), "b": "1", "c": 3.0},
+			{"a": int64(2), "b": "2", "c": 4.0},
+			{"a": int64(3), "b": "3"}, // missing "c"
+		}
+	}
+	inorder := newDocs()
+	reversed := newDocs()
+	for i := 0; i < len(reversed)/2; i++ {
+		j := len(reversed) - i - 1
+		reversed[i], reversed[j] = reversed[j], reversed[i]
+	}
+
+	for _, test := range []struct {
+		field     string
+		ascending bool
+		want      []storedDoc
+	}{
+		{"a", true, inorder},
+		{"a", false, reversed},
+		{"b", true, inorder},
+		{"b", false, reversed},
+		{"c", true, inorder},
+		{"c", false, []storedDoc{inorder[1], inorder[0], inorder[2]}},
+	} {
+		got := newDocs()
+		sortDocs(got, test.field, test.ascending)
+		if diff := cmp.Diff(got, test.want); diff != "" {
+			t.Errorf("%q, asc=%t:\n%s", test.field, test.ascending, diff)
+		}
+	}
+}
+
+func TestSaveAndLoad(t *testing.T) {
+	dir := t.TempDir()
+
+	// Load from nonexistent file should return empty data.
+	f := filepath.Join(dir, "saveAndLoad")
+	got, err := loadDocs(f)
+	if err != nil {
+		t.Fatalf("loading from nonexistent file, got %v, want nil", err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("loading from nonexistent file, got %v, want empty map", got)
+	}
+
+	// Save some data into the file.
+	docs := map[any]storedDoc{
+		"k1": {"key": "k1", "a": 1},
+		"k2": {"key": "k2", "b": 2},
+	}
+	if err := saveDocs(f, docs); err != nil {
+		t.Fatal(err)
+	}
+	// File should exist now.
+	if _, err := os.Lstat(f); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reload the data.
+	got, err = loadDocs(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cmp.Equal(got, docs) {
+		t.Errorf("\ngot  %v\nwant %v", got, docs)
+	}
+}
+
+func TestStoredDocsDoNotAliasUserValues(t *testing.T) {
+	// The collection keeps its own copy of each document: changing a value
+	// after Put, or changing a value returned by Get, must not change what
+	// is stored.
+	ctx := context.Background()
+	dc, err := newCollection(drivertest.KeyField, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	coll := docstore.NewCollection(dc)
+	defer closeWithErrorCheck(t, coll)
+
+	b := []byte("abc")
+	if err := coll.Put(ctx, docmap{drivertest.KeyField: "k", "b": b, "m": map[string]any{"x": "y"}}); err != nil {
+		t.Fatal(err)
+	}
+	b[0] = 'X' // change the caller's slice after Put
+
+	got := docmap{drivertest.KeyField: "k"}
+	if err := coll.Get(ctx, got); err != nil {
+		t.Fatal(err)
+	}
+	// Change what Get returned.
+	got["b"].([]byte)[1] = 'Y'
+	got["m"].(map[string]any)["x"] = "changed"
+
+	got2 := docmap{drivertest.KeyField: "k"}
+	if err := coll.Get(ctx, got2); err != nil {
+		t.Fatal(err)
+	}
+	want := docmap{drivertest.KeyField: "k", "b": []byte("abc"), "m": map[string]any{"x": "y"}}
+	if diff := cmp.Diff(got2, want); diff != "" {
+		t.Errorf("stored document changed without a write (got=-, want=+): %s", diff)
+	}
+}
+
+func TestQueryConcurrentWithUpdate(t *testing.T) {
+	// Query results are decoded after RunGetQuery returns, without the
+	// collection's lock. They must not read the stored documents that a
+	// concurrent Update changes in place. Run with -race.
+	ctx := context.Background()
+	dc, err := newCollection(drivertest.KeyField, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	coll := docstore.NewCollection(dc)
+	defer closeWithErrorCheck(t, coll)
+	if err := coll.Put(ctx, docmap{drivertest.KeyField: "k", "n": 0, "m": map[string]any{"a": 0}}); err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := range 200 {
+			mods := docstore.Mods{"n": docstore.Increment(1), "m.a": i, docstore.FieldPath(fmt.Sprintf("m.f%d", i%10)): i}
+			if err := coll.Update(ctx, docmap{drivertest.KeyField: "k"}, mods); err != nil {
+				t.Error(err)
+				return
+			}
+		}
+	}()
+	defer func() { <-done }()
+	for range 200 {
+		iter := coll.Query().Get(ctx)
+		for {
+			got := docmap{}
+			if err := iter.Next(ctx, got); err == io.EOF {
+				break
+			} else if err != nil {
+				t.Fatal(err)
+			}
+		}
+		iter.Stop()
+	}
+}
+
+func TestGetResultConcurrentWithUpdate(t *testing.T) {
+	// A nested map returned by Get must not be the stored map that a
+	// concurrent Update changes in place. Run with -race.
+	ctx := context.Background()
+	dc, err := newCollection(drivertest.KeyField, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	coll := docstore.NewCollection(dc)
+	defer closeWithErrorCheck(t, coll)
+	if err := coll.Put(ctx, docmap{drivertest.KeyField: "k", "m": map[string]any{"a": 0}}); err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := range 200 {
+			if err := coll.Update(ctx, docmap{drivertest.KeyField: "k"}, docstore.Mods{"m.a": i}); err != nil {
+				t.Error(err)
+				return
+			}
+		}
+	}()
+	defer func() { <-done }()
+	for range 200 {
+		got := docmap{drivertest.KeyField: "k"}
+		if err := coll.Get(ctx, got); err != nil {
+			t.Fatal(err)
+		}
+		for range got["m"].(map[string]any) {
+		}
+	}
+}
+
+func TestQueryResultMatchesFilter(t *testing.T) {
+	// A query's results are the documents that matched its filter, as they
+	// were when they matched. An Update before the caller reads them must not
+	// turn a result into a document that fails the filter.
+	ctx := context.Background()
+	dc, err := newCollection(drivertest.KeyField, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	coll := docstore.NewCollection(dc)
+	defer closeWithErrorCheck(t, coll)
+	if err := coll.Put(ctx, docmap{drivertest.KeyField: "k", "n": 1}); err != nil {
+		t.Fatal(err)
+	}
+	iter := coll.Query().Where("n", "=", 1).Get(ctx)
+	defer iter.Stop()
+	if err := coll.Update(ctx, docmap{drivertest.KeyField: "k"}, docstore.Mods{"n": 2}); err != nil {
+		t.Fatal(err)
+	}
+	got := docmap{}
+	if err := iter.Next(ctx, got); err != nil {
+		t.Fatal(err)
+	}
+	if got["n"] != int64(1) {
+		t.Errorf("query for n = 1 returned n = %v", got["n"])
+	}
+}
