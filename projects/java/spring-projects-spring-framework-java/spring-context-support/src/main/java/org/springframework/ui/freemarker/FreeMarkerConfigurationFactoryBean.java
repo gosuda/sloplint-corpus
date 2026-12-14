@@ -1,0 +1,73 @@
+/*
+ * Copyright and licensing information for this source code can be found in
+ * the NOTICE and LICENSE files distributed with this project.
+ */
+
+package org.springframework.ui.freemarker;
+
+import java.io.IOException;
+
+import freemarker.template.Configuration;
+import freemarker.template.TemplateException;
+import org.jspecify.annotations.Nullable;
+
+import org.springframework.beans.factory.FactoryBean;
+import org.springframework.beans.factory.InitializingBean;
+import org.springframework.context.ResourceLoaderAware;
+
+/**
+ * Factory bean that creates a FreeMarker {@link Configuration} and provides it
+ * as a bean reference.
+ *
+ * <p>This bean is intended for any kind of usage of FreeMarker in application
+ * code &mdash; for example, for generating email content. For web views,
+ * {@code FreeMarkerConfigurer} is used to set up a {@link FreeMarkerConfigurationFactory}.
+ *
+ * <p>The simplest way to use this class is to specify just a "templateLoaderPath";
+ * you do not need any further configuration then. For example, in a web
+ * application context:
+ *
+ * <pre class="code"> &lt;bean id="freemarkerConfiguration" class="org.springframework.ui.freemarker.FreeMarkerConfigurationFactoryBean"&gt;
+ *   &lt;property name="templateLoaderPath" value="/WEB-INF/freemarker/"/&gt;
+ * &lt;/bean&gt;</pre>
+ *
+ * <p>See the {@link FreeMarkerConfigurationFactory} base class for configuration
+ * details.
+ *
+ * <p>Note: Spring's FreeMarker support requires FreeMarker 2.3.33 or higher.
+ *
+ * @author Darren Davison
+ * @since 03.03.2004
+ * @see #setConfigLocation
+ * @see #setFreemarkerSettings
+ * @see #setTemplateLoaderPath
+ * @see org.springframework.web.servlet.view.freemarker.FreeMarkerConfigurer
+ */
+public class FreeMarkerConfigurationFactoryBean extends FreeMarkerConfigurationFactory
+		implements FactoryBean<Configuration>, InitializingBean, ResourceLoaderAware {
+
+	private @Nullable Configuration configuration;
+
+
+	@Override
+	public void afterPropertiesSet() throws IOException, TemplateException {
+		this.configuration = createConfiguration();
+	}
+
+
+	@Override
+	public @Nullable Configuration getObject() {
+		return this.configuration;
+	}
+
+	@Override
+	public Class<? extends Configuration> getObjectType() {
+		return Configuration.class;
+	}
+
+	@Override
+	public boolean isSingleton() {
+		return true;
+	}
+
+}

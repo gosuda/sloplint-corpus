@@ -1,0 +1,93 @@
+/*
+ * Copyright and licensing information for this source code can be found in
+ * the NOTICE and LICENSE files distributed with this project.
+ */
+
+package org.springframework.aop.aspectj;
+
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+import org.springframework.aop.aspectj.AdviceBindingTestAspect.AdviceBindingCollaborator;
+import org.springframework.aop.framework.Advised;
+import org.springframework.aop.support.AopUtils;
+import org.springframework.beans.testfixture.beans.ITestBean;
+import org.springframework.beans.testfixture.beans.TestBean;
+import org.springframework.context.support.ClassPathXmlApplicationContext;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+
+/**
+ * Tests for various parameter binding scenarios with before advice.
+ *
+ * @author Adrian Colyer
+ * @author Rod Johnson
+ * @author Chris Beams
+ */
+class BeforeAdviceBindingTests {
+
+	private ClassPathXmlApplicationContext ctx;
+
+	private AdviceBindingCollaborator mockCollaborator = mock();
+
+	private ITestBean testBeanProxy;
+
+	private TestBean testBeanTarget;
+
+
+	@BeforeEach
+	void setup() throws Exception {
+		this.ctx = new ClassPathXmlApplicationContext(getClass().getSimpleName() + ".xml", getClass());
+
+		testBeanProxy = (ITestBean) ctx.getBean("testBean");
+		assertThat(AopUtils.isAopProxy(testBeanProxy)).isTrue();
+
+		// we need the real target too, not just the proxy...
+		testBeanTarget = (TestBean) ((Advised) testBeanProxy).getTargetSource().getTarget();
+
+		AdviceBindingTestAspect beforeAdviceAspect = (AdviceBindingTestAspect) ctx.getBean("testAspect");
+
+		beforeAdviceAspect.setCollaborator(mockCollaborator);
+	}
+
+	@AfterEach
+	void tearDown() {
+		this.ctx.close();
+	}
+
+
+
+	@Test
+	void oneIntArg() {
+		testBeanProxy.setAge(5);
+		verify(mockCollaborator).oneIntArg(5);
+	}
+
+	@Test
+	void oneObjectArgBoundToProxyUsingThis() {
+		testBeanProxy.getAge();
+		verify(mockCollaborator).oneObjectArg(this.testBeanProxy);
+	}
+
+	@Test
+	void oneIntAndOneObjectArgs() {
+		testBeanProxy.setAge(5);
+		verify(mockCollaborator).oneIntAndOneObject(5,this.testBeanTarget);
+	}
+
+	@Test
+	void needsJoinPoint() {
+		testBeanProxy.getAge();
+		verify(mockCollaborator).needsJoinPoint("getAge");
+	}
+
+	@Test
+	void needsJoinPointStaticPart() {
+		testBeanProxy.getAge();
+		verify(mockCollaborator).needsJoinPointStaticPart("getAge");
+	}
+
+}

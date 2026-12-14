@@ -1,0 +1,72 @@
+/*
+ * Copyright and licensing information for this source code can be found in
+ * the NOTICE and LICENSE files distributed with this project.
+ */
+
+package org.springframework.test.context.testng.transaction.ejb;
+
+import jakarta.ejb.EJB;
+import jakarta.persistence.EntityManager;
+import org.testng.annotations.AfterMethod;
+import org.testng.annotations.Test;
+
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.test.annotation.DirtiesContext;
+import org.springframework.test.annotation.DirtiesContext.ClassMode;
+import org.springframework.test.context.testng.AbstractTransactionalTestNGSpringContextTests;
+import org.springframework.test.context.transaction.ejb.dao.TestEntityDao;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/**
+ * Abstract base class for all TestNG-based tests involving EJB transaction
+ * support in the TestContext framework.
+ *
+ * @author Sam Brannen
+ * @author Xavier Detant
+ * @since 4.0.1
+ */
+@DirtiesContext(classMode = ClassMode.AFTER_CLASS)
+abstract class AbstractEjbTxDaoTestNGTests extends AbstractTransactionalTestNGSpringContextTests {
+
+	protected static final String TEST_NAME = "test-name";
+
+	@EJB
+	protected TestEntityDao dao;
+
+	@Autowired
+	protected EntityManager em;
+
+
+	@Test
+	void test1InitialState() {
+		int count = dao.getCount(TEST_NAME);
+		assertThat(count).as("New TestEntity should have count=0.").isEqualTo(0);
+	}
+
+	@Test(dependsOnMethods = "test1InitialState")
+	void test2IncrementCount1() {
+		int count = dao.incrementCount(TEST_NAME);
+		assertThat(count).as("Expected count=1 after first increment.").isEqualTo(1);
+	}
+
+	/**
+	 * The default implementation of this method assumes that the transaction
+	 * for {@link #test2IncrementCount1()} was committed. Therefore, it is
+	 * expected that the previous increment has been persisted in the database.
+	 */
+	@Test(dependsOnMethods = "test2IncrementCount1")
+	void test3IncrementCount2() {
+		int count = dao.getCount(TEST_NAME);
+		assertThat(count).as("Expected count=1 after test2IncrementCount1().").isEqualTo(1);
+
+		count = dao.incrementCount(TEST_NAME);
+		assertThat(count).as("Expected count=2 now.").isEqualTo(2);
+	}
+
+	@AfterMethod(alwaysRun = true)
+	void synchronizePersistenceContext() {
+		em.flush();
+	}
+
+}
