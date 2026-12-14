@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/moby/go-archive
+rev: 90bceaadceb49501a7fb5202f108d7aa6d1ededf
+retrieved: 2026-12-13
+spdx: Apache-2.0
+subset: archive.go, archive_linux.go, archive_linux_chrooted_test.go, archive_linux_test.go, archive_nolinux_test.go, archive_other.go, archive_test.go, archive_unix.go, archive_unix_test.go, archive_windows.go, archive_windows_test.go, changes.go, changes_linux.go, changes_other.go, changes_posix_test.go, changes_test.go, changes_unix.go, changes_windows.go, chmod_linux.go, chmod_unix_nolinux.go, chrootarchive/archive.go, chrootarchive/archive_linux.go, chrootarchive/archive_test.go, chrootarchive/archive_unix.go, chrootarchive/archive_unix_nolinux.go, chrootarchive/archive_unix_nolinux_test.go, chrootarchive/archive_unix_test.go, chrootarchive/archive_windows.go, chrootarchive/chroot_linux.go, chrootarchive/diff.go, chrootarchive/diff_unix.go, chrootarchive/diff_windows.go, compression/compression.go, compression/compression_detect.go, compression/compression_fuzzer_test.go, compression/compression_test.go, copy.go, copy_test.go, copy_unix.go, copy_unix_test.go, copy_windows.go, dev_darwin.go, dev_freebsd.go, dev_unix.go, diff.go, diff_test.go, diff_unix.go, diff_windows.go, example_changes.go, fuzz_test.go, internal/archiveoptions/options.go, internal/mounttree/switchroot_linux.go, internal/unshare/unshare_linux.go, path.go, path_unix.go, path_windows.go, path_windows_test.go, rootpath.go, sequential_other.go, sequential_windows_go126.go, sequential_windows_pre126.go, tarheader/tarheader.go, tarheader/tarheader_test.go, tarheader/tarheader_unix.go, tarheader/tarheader_windows.go, time.go, time_nonwindows.go, time_windows.go, utils_test.go, whiteouts.go, wrap.go, wrap_test.go, xattr_supported.go, xattr_supported_linux.go, xattr_supported_test.go, xattr_supported_unix.go, xattr_unsupported.go
+added_by: sloplint-corpus
+reason: moby/go-archive go source for syntax and diagnostic coverage
+modifications: unmodified subset copy

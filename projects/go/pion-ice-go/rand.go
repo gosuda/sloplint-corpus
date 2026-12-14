@@ -1,0 +1,57 @@
+// SPDX-FileCopyrightText: 2026 The Pion community <https://pion.ly>
+// SPDX-License-Identifier: MIT
+
+package ice
+
+import "github.com/pion/randutil"
+
+const (
+	runesAlpha                 = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+	runesDigit                 = "0123456789"
+	runesCandidateIDFoundation = runesAlpha + runesDigit + "+/"
+
+	lenUFrag = 16
+	lenPwd   = 32
+
+	// https://tools.ietf.org/html/rfc5245#section-15.4 (now RFC 8839 section 5.4):
+	// ufrag = 4*256ice-char, password = 22*256ice-char.
+	minLenUFrag = 4
+	minLenPwd   = 22
+)
+
+// validateLocalCredentials checks caller-supplied ICE credentials.
+// Empty values mean "generate one" to both call sites.
+func validateLocalCredentials(ufrag, pwd string) error {
+	if ufrag != "" && len([]rune(ufrag)) < minLenUFrag {
+		return ErrLocalUfragInsufficientBits
+	}
+	if pwd != "" && len([]rune(pwd)) < minLenPwd {
+		return ErrLocalPwdInsufficientBits
+	}
+
+	return nil
+}
+
+// Seeding random generator each time limits number of generated sequence to 31-bits,
+// and causes collision on low time accuracy environments.
+// Use global random generator seeded by crypto grade random.
+var globalMathRandomGenerator = randutil.NewMathRandomGenerator() //nolint:gochecknoglobals
+
+// generateCandidateID generates a public SDP candidate ID; cryptographic randomness is not required.
+func generateCandidateID() string {
+	// https://tools.ietf.org/html/rfc5245#section-15.1
+	// candidate-id = "candidate" ":" foundation
+	// foundation   = 1*32ice-char
+	// ice-char     = ALPHA / DIGIT / "+" / "/"
+	return "candidate:" + globalMathRandomGenerator.GenerateString(32, runesCandidateIDFoundation)
+}
+
+// GeneratePwd generates a cryptographically random ICE password.
+func GeneratePwd() (string, error) {
+	return randutil.GenerateCryptoRandomString(lenPwd, runesAlpha)
+}
+
+// GenerateUFrag generates a cryptographically random ICE username fragment.
+func GenerateUFrag() (string, error) {
+	return randutil.GenerateCryptoRandomString(lenUFrag, runesAlpha)
+}

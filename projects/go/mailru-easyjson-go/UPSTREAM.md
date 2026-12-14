@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/mailru/easyjson
+rev: 89250dbfdd1c0f261addd23a80f255ea3573a3aa
+retrieved: 2026-12-13
+spdx: MIT
+subset: benchmark/codec_test.go, benchmark/data.go, benchmark/data_ffjson.go, benchmark/data_var.go, benchmark/default_test.go, benchmark/dummy_test.go, benchmark/easyjson_test.go, benchmark/ffjson_test.go, benchmark/jsoniter_test.go, benchmark/tools.go, bootstrap/bootstrap.go, buffer/pool.go, buffer/pool_test.go, easyjson/main.go, gen/decoder.go, gen/encoder.go, gen/generator.go, gen/generator_test.go, helpers.go, helpers_test.go, jlexer/bytestostr.go, jlexer/bytestostr_nounsafe.go, jlexer/error.go, jlexer/lexer.go, jlexer/lexer_test.go, jwriter/writer.go, opt/gotemplate_Bool.go, opt/gotemplate_Float32.go, opt/gotemplate_Float64.go, opt/gotemplate_Int.go, opt/gotemplate_Int16.go, opt/gotemplate_Int32.go, opt/gotemplate_Int64.go, opt/gotemplate_Int8.go, opt/gotemplate_String.go, opt/gotemplate_Uint.go, opt/gotemplate_Uint16.go, opt/gotemplate_Uint32.go, opt/gotemplate_Uint64.go, opt/gotemplate_Uint8.go, opt/optional/opt.go, opt/opts.go, parser/parser.go, parser/pkgpath.go, parser/pkgpath_test.go, raw.go, tests/basic_test.go, tests/custom_map_key_type.go, tests/data.go, tests/disallow_unknown.go, tests/embedded_type.go, tests/errors.go, tests/errors_test.go, tests/escaping.go, tests/escaping_test.go, tests/html.go, tests/html_test.go, tests/intern.go, tests/intern_test.go, tests/key_marshaler_map.go, tests/members_escaped.go, tests/members_escaping_test.go, tests/members_unescaped.go, tests/named_type.go, tests/nested_easy.go, tests/nested_marshaler.go, tests/nocopy.go, tests/nocopy_test.go, tests/nothing.go, tests/omitempty.go, tests/omitzero.go, tests/opt_test.go, tests/reference_to_pointer.go, tests/required_test.go, tests/snake.go, tests/text_marshaler.go, tests/text_marshaler_test.go, tests/type_declaration.go, tests/type_declaration_skip.go, tests/unknown_fields.go, tests/unknown_fields_test.go, unknown_fields.go
+added_by: sloplint-corpus
+reason: mailru/easyjson go source for syntax and diagnostic coverage
+modifications: unmodified subset copy

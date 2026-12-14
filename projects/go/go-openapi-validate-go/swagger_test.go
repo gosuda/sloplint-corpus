@@ -1,0 +1,173 @@
+// SPDX-FileCopyrightText: Copyright 2015-2025 go-swagger maintainers
+// SPDX-License-Identifier: Apache-2.0
+
+package validate
+
+import (
+	"log"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/go-openapi/loads"
+	"github.com/go-openapi/loads/fmts"
+	"github.com/go-openapi/strfmt"
+	"github.com/go-openapi/testify/v2/assert"
+	"github.com/go-openapi/testify/v2/require"
+)
+
+func init() {
+	loads.AddLoader(fmts.YAMLMatcher, fmts.YAMLDoc)
+}
+
+func skipNotifyGoSwagger(t *testing.T) {
+	t.Log("To enable this long running test, use -args -enable-go-swagger in your go test command line")
+}
+
+// Exercise validate will all tests cases from package go-swagger
+// A copy of all fixtures available in go-swagger/go-swagger
+// is maintained in testdata/go-swagger
+//
+// Proposal for enhancement: move this list to a YAML fixture config file.
+func Test_GoSwaggerTestCases(t *testing.T) {
+	if !enableGoSwaggerTests {
+		skipNotifyGoSwagger(t)
+		t.SkipNow()
+	}
+	// A list of test cases which fail on "swagger validate" at spec load time
+	expectedLoadFailures := map[string]bool{
+		"testdata/go-swagger/bugs/342/fixture-342.yaml":   false,
+		"testdata/go-swagger/bugs/342/fixture-342-2.yaml": true,
+	}
+
+	// A list of test cases which fail on "swagger validate"
+	expectedFailures := map[string]bool{
+		"testdata/go-swagger/bugs/1010/swagger.yml":                      true,
+		"testdata/go-swagger/bugs/103/swagger.json":                      true,
+		"testdata/go-swagger/bugs/106/swagger.json":                      true,
+		"testdata/go-swagger/bugs/1171/swagger.yaml":                     true,
+		"testdata/go-swagger/bugs/1238/swagger.yaml":                     true,
+		"testdata/go-swagger/bugs/1289/fixture-1289-2.yaml":              true,
+		"testdata/go-swagger/bugs/1289/fixture-1289.yaml":                true,
+		"testdata/go-swagger/bugs/193/spec2.json":                        true,
+		"testdata/go-swagger/bugs/195/swagger.json":                      true,
+		"testdata/go-swagger/bugs/248/swagger.json":                      true,
+		"testdata/go-swagger/bugs/249/swagger.json":                      true,
+		"testdata/go-swagger/bugs/342/fixture-342-2.yaml":                true,
+		"testdata/go-swagger/bugs/342/fixture-342.yaml":                  true,
+		"testdata/go-swagger/bugs/423/swagger.json":                      true,
+		"testdata/go-swagger/bugs/453/swagger.yml":                       true,
+		"testdata/go-swagger/bugs/455/swagger.yml":                       true,
+		"testdata/go-swagger/bugs/628/swagger.yml":                       true,
+		"testdata/go-swagger/bugs/733/swagger.json":                      false,
+		"testdata/go-swagger/bugs/763/swagger.yml":                       true,
+		"testdata/go-swagger/bugs/774/swagger.yml":                       true,
+		"testdata/go-swagger/bugs/776/error.yaml":                        true,
+		"testdata/go-swagger/bugs/776/item.yaml":                         true,
+		"testdata/go-swagger/bugs/809/swagger.yml":                       true,
+		"testdata/go-swagger/bugs/825/swagger.yml":                       true,
+		"testdata/go-swagger/bugs/890/path/health_check.yaml":            true,
+		"testdata/go-swagger/bugs/981/swagger.json":                      true,
+		"testdata/go-swagger/canary/docker/swagger.json":                 true,
+		"testdata/go-swagger/canary/ms-cog-sci/swagger.json":             true,
+		"testdata/go-swagger/codegen/azure-text-analyis.json":            true,
+		"testdata/go-swagger/codegen/issue72.json":                       true,
+		"testdata/go-swagger/codegen/simplesearch.yml":                   true,
+		"testdata/go-swagger/codegen/swagger-codegen-tests.json":         true,
+		"testdata/go-swagger/codegen/todolist.allparams.yml":             true,
+		"testdata/go-swagger/codegen/todolist.bodyparams.yml":            true,
+		"testdata/go-swagger/codegen/todolist.discriminators.yml":        true,
+		"testdata/go-swagger/codegen/todolist.enums.yml":                 true,
+		"testdata/go-swagger/codegen/todolist.models.yml":                true,
+		"testdata/go-swagger/codegen/todolist.responses.yml":             true,
+		"testdata/go-swagger/codegen/todolist.schemavalidation.yml":      true,
+		"testdata/go-swagger/codegen/todolist.simplepath.yml":            true,
+		"testdata/go-swagger/codegen/todolist.simple.yml":                true,
+		"testdata/go-swagger/codegen/todolist.url.basepath.yml":          true,
+		"testdata/go-swagger/codegen/todolist.url.simple.yml":            true,
+		"testdata/go-swagger/expansion/all-the-things.json":              true,
+		"testdata/go-swagger/expansion/circularRefs.json":                true,
+		"testdata/go-swagger/expansion/invalid-refs.json":                true,
+		"testdata/go-swagger/expansion/params.json":                      true,
+		"testdata/go-swagger/expansion/schemas1.json":                    true,
+		"testdata/go-swagger/expansion/schemas2.json":                    true,
+		"testdata/go-swagger/petstores/petstore-expanded.json":           true,
+		"testdata/go-swagger/petstores/petstore-simple.json":             true,
+		"testdata/go-swagger/petstores/petstore-with-external-docs.json": true,
+		"testdata/go-swagger/remotes/folder/folderInteger.json":          true,
+		"testdata/go-swagger/remotes/integer.json":                       true,
+		"testdata/go-swagger/remotes/subSchemas.json":                    true,
+		"testdata/go-swagger/specs/deeper/arrayProp.json":                true,
+		"testdata/go-swagger/specs/deeper/stringProp.json":               true,
+		"testdata/go-swagger/specs/refed.json":                           true,
+		"testdata/go-swagger/specs/resolution2.json":                     true,
+		"testdata/go-swagger/specs/resolution.json":                      true,
+	}
+
+	testGoSwaggerSpecs(t, filepath.Join(".", "testdata", "go-swagger"), expectedFailures, expectedLoadFailures, true)
+}
+
+func wantSwaggerTest(info os.FileInfo) bool {
+	f := info.Name()
+	return !info.IsDir() && (strings.HasSuffix(f, ".yaml") || strings.HasSuffix(f, ".yml") || strings.HasSuffix(f, ".json"))
+}
+
+// A non regression test re "swagger validate" expectations.
+// Just validates all fixtures in ./testdata/go-swagger (excluded codegen cases).
+func testGoSwaggerSpecs(t *testing.T, path string, expectToFail, expectToFailOnLoad map[string]bool, haltOnErrors bool) {
+	err := filepath.Walk(path,
+		func(path string, info os.FileInfo, _ error) error {
+			t.Run(path, func(t *testing.T) {
+				if !DebugTest { // when running in dev mode, run serially
+					t.Parallel()
+				}
+
+				npath := filepath.ToSlash(path)
+				shouldNotLoad := expectToFailOnLoad[npath]
+				shouldFail := expectToFail[npath]
+				if !wantSwaggerTest(info) {
+					return
+				}
+				if DebugTest {
+					t.Logf("Testing validation status for spec: %s", path)
+				}
+
+				doc, err := loads.Spec(path)
+				if shouldNotLoad {
+					require.Errorf(t, err, "expected this spec not to load: %s", path)
+					return
+				}
+				require.NoErrorf(t, err, "expected this spec to load without error: %s", path)
+
+				if haltOnErrors && t.Failed() {
+					assert.FailNow(t, "test Halted: stop on error mode")
+					return
+				}
+
+				// Validate the spec document
+				validator := NewSpecValidator(doc.Schema(), strfmt.Default)
+				validator.SetContinueOnErrors(true)
+				res, _ := validator.Validate(doc)
+				if shouldFail {
+					assert.FalseTf(t, res.IsValid(), "expected this spec to be invalid: %s", path)
+				} else {
+					assert.TrueTf(t, res.IsValid(), "expected this spec to be valid: %s", path)
+				}
+				t.Logf("Errors reported by validation on %s", path)
+				for _, e := range res.Errors {
+					t.Log(e)
+				}
+
+				if haltOnErrors && t.Failed() {
+					assert.FailNow(t, "Test halted: stop on error mode")
+					return
+				}
+			})
+			return nil
+		})
+	require.NoErrorf(t, err, "walk: %v", err)
+	if t.Failed() {
+		log.Printf("A change in expected validation status has been detected")
+	}
+}

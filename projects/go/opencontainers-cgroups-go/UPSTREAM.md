@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/opencontainers/cgroups
+rev: a6a9e35d047c02a9bdcce4ceb0c4d71dbb1e0f35
+retrieved: 2026-12-13
+spdx: Apache-2.0
+subset: cgroups.go, cgroups_test.go, config_blkio_device.go, config_hugepages.go, config_ifprio_map.go, config_linux.go, config_rdma.go, config_unsupported.go, devices/config/device.go, devices/config/mknod_unix.go, devices/devicefilter.go, devices/devicefilter_test.go, devices/devices.go, devices/devices_emulator.go, devices/devices_emulator_test.go, devices/ebpf_linux.go, devices/signals_linux.go, devices/systemd.go, devices/systemd_test.go, devices/v1.go, devices/v1_test.go, devices/v2.go, file.go, file_test.go, fs/blkio.go, fs/blkio_test.go, fs/cpu.go, fs/cpu_test.go, fs/cpuacct.go, fs/cpuacct_test.go, fs/cpuset.go, fs/cpuset_test.go, fs/devices.go, fs/error.go, fs/freezer.go, fs/freezer_test.go, fs/fs.go, fs/fs_test.go, fs/hugetlb.go, fs/hugetlb_test.go, fs/memory.go, fs/memory_test.go, fs/name.go, fs/net_cls.go, fs/net_cls_test.go, fs/net_prio.go, fs/net_prio_test.go, fs/paths.go, fs/paths_test.go, fs/perf_event.go, fs/pids.go, fs/pids_test.go, fs/rdma.go, fs/stats_util_test.go, fs/util_test.go, fs2/cpu.go, fs2/cpuset.go, fs2/create.go, fs2/defaultpath.go, fs2/defaultpath_test.go, fs2/freezer.go, fs2/fs2.go, fs2/fs2_test.go, fs2/hugetlb.go, fs2/io.go, fs2/io_test.go, fs2/memory.go, fs2/memory_test.go, fs2/misc.go, fs2/misc_test.go, fs2/owner_test.go, fs2/pids.go, fs2/psi.go, fs2/psi_test.go, fscommon/rdma.go, fscommon/rdma_test.go, fscommon/utils.go, fscommon/utils_test.go, getallpids.go, getallpids_test.go, internal/delegate/delegate.go, internal/path/path.go, internal/testutil/cgroup.go, manager/manager_test.go, manager/new.go, stats.go, systemd/common.go, systemd/cpuset.go, systemd/cpuset_test.go, systemd/dbus.go, systemd/dbus_test.go, systemd/devices.go, systemd/freeze_test.go, systemd/systemd_test.go, systemd/user.go, systemd/v1.go, systemd/v2.go, utils.go, utils_test.go, v1_utils.go
+added_by: sloplint-corpus
+reason: opencontainers/cgroups go source for syntax and diagnostic coverage
+modifications: unmodified subset copy

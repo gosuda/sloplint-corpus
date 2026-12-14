@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/prometheus/common
+rev: ea2767a2e338ad072e3c7c5ff4b09ef39d337707
+retrieved: 2026-12-13
+spdx: Apache-2.0
+subset: assets/embed_gzip.go, assets/embed_gzip_test.go, config/config.go, config/config_test.go, config/generate.go, config/headers.go, config/headers_test.go, config/http_config.go, config/http_config_test.go, config/oauth_assertion.go, config/tls_config_test.go, expfmt/bench_test.go, expfmt/benchmark_test.go, expfmt/decode.go, expfmt/decode_test.go, expfmt/encode.go, expfmt/encode_test.go, expfmt/expfmt.go, expfmt/expfmt_test.go, expfmt/fuzz.go, expfmt/openmetrics_2_0_create.go, expfmt/openmetrics_2_0_create_test.go, expfmt/openmetrics_2_0_parse.go, expfmt/openmetrics_2_0_parse_test.go, expfmt/openmetrics_create.go, expfmt/openmetrics_create_test.go, expfmt/openmetrics_parse.go, expfmt/openmetrics_parse_test.go, expfmt/text_create.go, expfmt/text_create_test.go, expfmt/text_parse.go, expfmt/text_parse_test.go, helpers/templates/time.go, helpers/templates/time_test.go, model/alert.go, model/alert_test.go, model/api_bench_test.go, model/fingerprinting.go, model/fingerprinting_test.go, model/fnv.go, model/labels.go, model/labels_test.go, model/labelset.go, model/labelset_string.go, model/labelset_test.go, model/metadata.go, model/metric.go, model/metric_test.go, model/model.go, model/signature.go, model/signature_test.go, model/silence.go, model/silence_test.go, model/time.go, model/time127_test.go, model/time_test.go, model/util127_test.go, model/value.go, model/value127_test.go, model/value_float.go, model/value_float127.go, model/value_float127_test.go, model/value_float_test.go, model/value_histogram.go, model/value_histogram127.go, model/value_histogram127_test.go, model/value_histogram_test.go, model/value_test.go, model/value_type.go, promslog/flag/flag.go, promslog/slog.go, promslog/slog_test.go, route/route.go, route/route_test.go, server/static_file_server.go, server/static_file_server_test.go, version/info.go, version/info_test.go
+added_by: sloplint-corpus
+reason: prometheus/common go source for syntax and diagnostic coverage
+modifications: unmodified subset copy

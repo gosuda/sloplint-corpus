@@ -1,0 +1,74 @@
+// SPDX-FileCopyrightText: 2026 The Pion community <https://pion.ly>
+// SPDX-License-Identifier: MIT
+
+package ice
+
+import (
+	"encoding/binary"
+
+	"github.com/pion/stun/v5"
+)
+
+// DTLSInSTUNAttribute is a STUN attribute for carrying DTLS embedded in STUN.
+type DTLSInSTUNAttribute []byte
+
+// AddTo adds DTLS-in-STUN attribute to message.
+func (d DTLSInSTUNAttribute) AddTo(m *stun.Message) error {
+	m.Add(stun.AttrDtlsInStun, d)
+
+	return nil
+}
+
+// GetFrom decodes DTLS-in-STUN attribute from message.
+func (d *DTLSInSTUNAttribute) GetFrom(m *stun.Message) error {
+	v, err := m.Get(stun.AttrDtlsInStun)
+	if err != nil {
+		return err
+	}
+
+	*d = v
+
+	return nil
+}
+
+// DTLSInSTUNAckAttribute is a STUN attribute for acknowledging the receipt
+// of DTLS packets (embedded in STUN or without embedding).
+type DTLSInSTUNAckAttribute []uint32
+
+// ACKs are 32-bit values, and the attribute can carry up to four of them.
+const (
+	ackSizeValues = 4
+	ackSizeBytes  = ackSizeValues * 4
+)
+
+// AddTo adds DTLS-in-STUN-ACK attribute to message.
+func (a DTLSInSTUNAckAttribute) AddTo(m *stun.Message) error {
+	if len(a) > ackSizeValues {
+		return stun.ErrAttributeSizeInvalid
+	}
+	v := make([]byte, len(a)*4)
+	for i, ack := range a {
+		binary.BigEndian.PutUint32(v[i*4:], ack)
+	}
+	m.Add(stun.AttrDtlsInStunAck, v)
+
+	return nil
+}
+
+// GetFrom decodes DTLS-in-STUN-ACK attribute from message.
+func (a *DTLSInSTUNAckAttribute) GetFrom(m *stun.Message) error {
+	v, err := m.Get(stun.AttrDtlsInStunAck)
+	if err != nil {
+		return err
+	}
+	if len(v) > ackSizeBytes || len(v)%4 != 0 {
+		return stun.ErrAttributeSizeInvalid
+	}
+	u := make([]uint32, len(v)/4)
+	for i := range u {
+		u[i] = binary.BigEndian.Uint32(v[i*4 : (i+1)*4])
+	}
+	*a = DTLSInSTUNAckAttribute(u)
+
+	return nil
+}
