@@ -1,0 +1,298 @@
+// Copyright IBM Corp. All Rights Reserved.
+//
+// SPDX-License-Identifier: Apache-2.0
+//
+
+package bft
+
+import (
+	"testing"
+	"time"
+
+	"github.com/hyperledger/SmartBFT/pkg/types"
+	protos "github.com/hyperledger/SmartBFT/smartbftprotos"
+	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"google.golang.org/protobuf/proto"
+)
+
+func TestControllerDecideViewBookkeeping(t *testing.T) {
+	t.Run("view running", func(t *testing.T) {
+		view := &View{abortChan: make(chan struct{})}
+		controller := newDecidingController(t, view)
+
+		controller.decide(newDecision(t, view))
+		require.Equal(t, uint64(1), controller.getCurrentDecisionsInView())
+		require.Len(t, controller.leaderToken, 1)
+	})
+
+	t.Run("view aborted", func(t *testing.T) {
+		// The decision was made in the current view, so it counts in that view,
+		// but the aborted view must not lead because of it.
+		view := &View{abortChan: make(chan struct{})}
+		controller := newDecidingController(t, view)
+		view.stop()
+
+		controller.decide(newDecision(t, view))
+		require.Equal(t, uint64(1), controller.getCurrentDecisionsInView())
+		require.Empty(t, controller.leaderToken)
+	})
+
+	t.Run("proposal carried from an earlier view", func(t *testing.T) {
+		// The decision doesn't count in the view, so the leader doesn't rotate, and it proposes next.
+		view := &View{Number: 2, LeaderID: 3, abortChan: make(chan struct{})}
+		controller := newRotatingController(t, view)
+
+		controller.decide(decisionInView(t, view, 1, 5))
+		require.Equal(t, uint64(0), controller.getCurrentDecisionsInView())
+		require.Equal(t, uint64(3), controller.leaderID())
+		require.Len(t, controller.leaderToken, 1)
+	})
+
+	t.Run("proposal carried from an earlier view, view aborted", func(t *testing.T) {
+		view := &View{Number: 2, LeaderID: 3, abortChan: make(chan struct{})}
+		controller := newRotatingController(t, view)
+		view.stop()
+
+		controller.decide(decisionInView(t, view, 1, 5))
+		require.Equal(t, uint64(0), controller.getCurrentDecisionsInView())
+		require.Equal(t, uint64(3), controller.leaderID())
+		require.Empty(t, controller.leaderToken)
+	})
+
+	t.Run("proposal of the view after a carried one", func(t *testing.T) {
+		// The decision counts again, so the leader rotates after it.
+		view := &View{Number: 2, LeaderID: 3, abortChan: make(chan struct{})}
+		controller := newRotatingController(t, view)
+		builder := &recordingProposerBuilder{}
+		controller.ProposerBuilder = builder
+		controller.LeaderMonitor = abortTestLeaderMonitor{}
+		controller.RequestPool = timersPool{}
+		t.Cleanup(func() {
+			for _, started := range builder.views {
+				started.Abort()
+			}
+		})
+
+		controller.decide(decisionInView(t, view, 1, 5))
+		controller.decide(decisionInView(t, view, 2, 6))
+		require.Equal(t, uint64(1), controller.getCurrentDecisionsInView())
+		require.Equal(t, uint64(4), controller.leaderID())
+		require.Equal(t, []uint64{2}, builder.started(), "the view must restart with the next leader")
+		restarted := builder.views[0]
+		require.Equal(t, uint64(4), restarted.LeaderID)
+		require.Equal(t, uint64(7), restarted.ProposalSequence)
+		require.Equal(t, uint64(1), restarted.DecisionsInView)
+	})
+
+	t.Run("proposal carried from an earlier view with a blacklist that changes the leader", func(t *testing.T) {
+		// The carried proposal becomes the checkpoint, and with its blacklist node 4 leads view 2, so the view
+		// restarts with node 4 as its leader, at the next sequence and with no decisions.
+		view := &View{Number: 2, LeaderID: 3, abortChan: make(chan struct{})}
+		controller := newRotatingController(t, view)
+		controller.Deliver = applicationFunc(func(proposal types.Proposal, signatures []types.Signature) types.Reconfig {
+			controller.Checkpoint.Set(proposal, signatures)
+			return types.Reconfig{}
+		})
+		builder := &recordingProposerBuilder{}
+		controller.ProposerBuilder = builder
+		controller.LeaderMonitor = abortTestLeaderMonitor{}
+		controller.RequestPool = timersPool{}
+		t.Cleanup(func() {
+			for _, started := range builder.views {
+				started.Abort()
+			}
+		})
+		carried := decisionInView(t, view, 1, 5)
+		metadata, err := proto.Marshal(&protos.ViewMetadata{ViewId: 1, LatestSequence: 5, BlackList: []uint64{3}})
+		require.NoError(t, err)
+		carried.proposal.Metadata = metadata
+
+		controller.decide(carried)
+		require.Equal(t, uint64(0), controller.getCurrentDecisionsInView())
+		require.Equal(t, uint64(4), controller.leaderID())
+		require.Len(t, builder.views, 1)
+		restarted := builder.views[0]
+		require.Equal(t, uint64(2), restarted.Number)
+		require.Equal(t, uint64(4), restarted.LeaderID)
+		require.Equal(t, uint64(6), restarted.ProposalSequence)
+		require.Equal(t, uint64(0), restarted.DecisionsInView)
+		require.Empty(t, controller.leaderToken)
+	})
+
+	t.Run("view replaced", func(t *testing.T) {
+		view := &View{abortChan: make(chan struct{})}
+		view.stop()
+		controller := newDecidingController(t, &View{abortChan: make(chan struct{})})
+
+		controller.decide(newDecision(t, view))
+		require.Equal(t, uint64(0), controller.getCurrentDecisionsInView())
+		require.Empty(t, controller.leaderToken)
+	})
+}
+
+// TestDecideDoesNotDropDecisionOnAbortedView covers the hand-off between the view
+// and the controller: a view that is being aborted must not stay blocked on a full
+// decision channel, but the committed decision must still reach the controller.
+func TestDecideDoesNotDropDecisionOnAbortedView(t *testing.T) {
+	view := &View{abortChan: make(chan struct{})}
+	controller := &Controller{
+		currView:     view,
+		decisionChan: make(chan decision, 1),
+		stopChan:     make(chan struct{}),
+	}
+	controller.decisionChan <- decision{proposal: types.Proposal{Payload: []byte("queued")}}
+
+	decided := make(chan struct{})
+	go func() {
+		controller.Decide(types.Proposal{Payload: []byte("committed")}, nil, nil)
+		close(decided)
+	}()
+
+	select {
+	case <-decided:
+		t.Fatal("Decide returned before the view was aborted")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	view.stop()
+
+	select {
+	case <-decided:
+	case <-time.After(time.Second):
+		t.Fatal("Decide did not return after the view was aborted")
+	}
+
+	queued := <-controller.decisionChan
+	require.Equal(t, []byte("queued"), queued.proposal.Payload)
+
+	select {
+	case committed := <-controller.decisionChan:
+		require.Equal(t, []byte("committed"), committed.proposal.Payload)
+	case <-time.After(time.Second):
+		t.Fatal("the committed decision was dropped")
+	}
+}
+
+// newDecidingController returns a controller whose current view is the given view,
+// and whose own ID is the leader of the current view, so that a delivered decision
+// would normally acquire the leader token.
+func newDecidingController(t *testing.T, currView Proposer) *Controller {
+	metadata, err := proto.Marshal(&protos.ViewMetadata{})
+	require.NoError(t, err)
+
+	checkpoint := &types.Checkpoint{}
+	checkpoint.Set(types.Proposal{Metadata: metadata}, nil)
+
+	return &Controller{
+		ID:          1,
+		N:           4,
+		NodesList:   []uint64{1, 2, 3, 4},
+		Logger:      zap.NewNop().Sugar(),
+		Deliver:     applicationFunc(func(types.Proposal, []types.Signature) types.Reconfig { return types.Reconfig{} }),
+		Verifier:    noopVerifier{},
+		Checkpoint:  checkpoint,
+		currView:    currView,
+		stopChan:    make(chan struct{}),
+		leaderToken: make(chan struct{}, 1),
+	}
+}
+
+// newRotatingController returns a controller in view 2 that rotates the leader after every decision, and whose own ID
+// is the leader of view 2 before any decision in it.
+func newRotatingController(t *testing.T, currView Proposer) *Controller {
+	controller := newDecidingController(t, currView)
+	controller.LeaderRotation = true
+	controller.DecisionsPerLeader = 1
+	controller.currViewNumber = 2
+	controller.ID = 3
+
+	return controller
+}
+
+// decisionInView returns a decision of the given view on a proposal of the given view and sequence.
+func decisionInView(t *testing.T, view Proposer, proposedInView, seq uint64) decision {
+	metadata, err := proto.Marshal(&protos.ViewMetadata{ViewId: proposedInView, LatestSequence: seq})
+	require.NoError(t, err)
+	d := newDecision(t, view)
+	d.proposal.Metadata = metadata
+
+	return d
+}
+
+// removingPool is a request pool that records the requests removed from it.
+type removingPool struct {
+	timersPool
+	removed []types.RequestInfo
+}
+
+func (p *removingPool) RemoveRequest(request types.RequestInfo) error {
+	p.removed = append(p.removed, request)
+	return nil
+}
+
+func isClosed(c chan struct{}) bool {
+	select {
+	case <-c:
+		return true
+	default:
+		return false
+	}
+}
+
+// timersPool is a request pool that only restarts its timers.
+type timersPool struct {
+	RequestPool
+}
+
+func (timersPool) RestartTimers() {}
+
+func newDecision(t *testing.T, view Proposer) decision {
+	metadata, err := proto.Marshal(&protos.ViewMetadata{})
+	require.NoError(t, err)
+
+	return decision{
+		proposal:  types.Proposal{Metadata: metadata},
+		view:      view,
+		delivered: make(chan struct{}),
+	}
+}
+
+// These tests live in package bft to reach the unexported decide, so they
+// cannot use internal/bft/mocks without creating an import cycle.
+
+type applicationFunc func(types.Proposal, []types.Signature) types.Reconfig
+
+func (f applicationFunc) Deliver(proposal types.Proposal, signatures []types.Signature) types.Reconfig {
+	return f(proposal, signatures)
+}
+
+type noopVerifier struct{}
+
+func (noopVerifier) VerificationSequence() uint64 {
+	return 0
+}
+
+func (noopVerifier) VerifyProposal(types.Proposal) ([]types.RequestInfo, error) {
+	panic("unexpected VerifyProposal call")
+}
+
+func (noopVerifier) VerifyRequest([]byte) (types.RequestInfo, error) {
+	panic("unexpected VerifyRequest call")
+}
+
+func (noopVerifier) VerifyConsenterSig(types.Signature, types.Proposal) ([]byte, error) {
+	panic("unexpected VerifyConsenterSig call")
+}
+
+func (noopVerifier) VerifySignature(types.Signature) error {
+	panic("unexpected VerifySignature call")
+}
+
+func (noopVerifier) RequestsFromProposal(types.Proposal) []types.RequestInfo {
+	panic("unexpected RequestsFromProposal call")
+}
+
+func (noopVerifier) AuxiliaryData([]byte) []byte {
+	panic("unexpected AuxiliaryData call")
+}

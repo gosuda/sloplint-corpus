@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/cosmos/iavl
+rev: 6e67caec57aefd1150ea78df81250620ce18ad8d
+retrieved: 2026-12-14
+spdx: Apache-2.0
+subset: basic_test.go, batch.go, batch_test.go, cache/cache.go, cache/cache_bench_test.go, cache/cache_test.go, cmd/iaviewer/main.go, cmd/legacydump/main.go, compress.go, compress_test.go, db/goleveldb.go, db/memdb.go, db/prefixdb.go, db/types.go, diff.go, diff_test.go, doc.go, export.go, export_test.go, fast_iterator.go, fastnode/fast_node.go, fastnode/fast_node_test.go, immutable_tree.go, import.go, import_test.go, internal/bytes/bytes.go, internal/bytes/bytes_test.go, internal/bytes/string.go, internal/bytes/string_test.go, internal/color/colors.go, internal/encoding/bench_test.go, internal/encoding/encoding.go, internal/encoding/encoding_test.go, internal/rand/random.go, internal/rand/random_test.go, iterator.go, iterator_test.go, keyformat/key_format.go, keyformat/key_format_test.go, keyformat/prefix_formatter.go, logger.go, migrate_test.go, mutable_tree.go, mutable_tree_test.go, node.go, node_test.go, nodedb.go, nodedb_test.go, options.go, proof.go, proof_iavl_test.go, proof_ics23.go, proof_ics23_test.go, proof_path.go, proof_test.go, prune_test.go, testutils_test.go, tree_dotgraph.go, tree_dotgraph_test.go, tree_fuzz_test.go, tree_random_test.go, tree_test.go, unsaved_fast_iterator.go, util.go, v2/cmd/bench/bench.go, v2/cmd/gen/gen.go, v2/cmd/latest.go, v2/cmd/main.go, v2/cmd/rollback/rollback.go, v2/cmd/root.go, v2/cmd/scan/scan.go, v2/cmd/snapshot/snapshot.go, v2/export.go, v2/internal/encoding.go, v2/internal/encoding_test.go, v2/iterator.go, v2/iterator_test.go, v2/logger.go, v2/metrics/metrics.go, v2/migrate/core/store.go, v2/migrate/main.go, v2/migrate/v0/migrate_v0.go, v2/migrate/v0/types.go, v2/multitree.go, v2/node.go, v2/pool.go, v2/range.go, v2/range_test.go, v2/snapshot.go, v2/sqlite.go, v2/sqlite_batch.go, v2/sqlite_metadata.go, v2/sqlite_test.go, v2/sqlite_writer.go, v2/testutil/util.go, v2/tree.go, v2/tree_test.go, v2/visualize.go, version.go
+added_by: sloplint-corpus
+reason: cosmos/iavl go source for syntax and diagnostic coverage
+modifications: unmodified subset copy

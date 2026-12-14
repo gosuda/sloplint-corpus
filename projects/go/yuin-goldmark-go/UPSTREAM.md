@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/yuin/goldmark
+rev: 56219fc11c247b5b14212e9aa261c6ac39d590b9
+retrieved: 2026-12-14
+spdx: MIT
+subset: _benchmark/cmark/goldmark_benchmark.go, _benchmark/go/benchmark_test.go, _tools/gen-emb-structs.go, _tools/gen-oss-fuzz-corpus.go, _tools/gen-unicode-case-folding-map.go, _tools/main.go, ast/ast.go, ast/ast_test.go, ast/block.go, ast/inline.go, ast_test.go, cjk_test.go, commonmark_test.go, doc_test.go, extension/ast/definition_list.go, extension/ast/footnote.go, extension/ast/strikethrough.go, extension/ast/table.go, extension/ast_test.go, extension/definition_list.go, extension/definition_list_test.go, extension/extension.go, extension/footnote.go, extension/footnote_test.go, extension/gfm.go, extension/linkify.go, extension/linkify_test.go, extension/package.go, extension/strikethrough.go, extension/strikethrough_test.go, extension/table.go, extension/table_test.go, extension/tasklist.go, extension/tasklist_test.go, extension/typographer.go, extension/typographer_test.go, extra_test.go, options_test.go, package.go, parser/attribute.go, parser/attribute_test.go, parser/attribute_v1.go, parser/attribute_v1_test.go, parser/atx_heading.go, parser/auto_link.go, parser/blockquote.go, parser/code_block.go, parser/code_span.go, parser/delimiter.go, parser/emphasis.go, parser/fcode_block.go, parser/html_block.go, parser/html_scan.go, parser/link.go, parser/link_ref.go, parser/list.go, parser/list_item.go, parser/paragraph.go, parser/parser.go, parser/raw_html.go, parser/scanner.go, parser/setext_headings.go, parser/thematic_break.go, renderer/html/html.go, renderer/html/html_test.go, renderer/renderer.go, testutil/testutil.go, testutil/testutil_test.go, text/decoder.go, text/decoder_test.go, text/package.go, text/reader.go, text/reader_test.go, text/value.go, text/value_v1.go, util/html5entities.go, util/unicode_case_folding.go, util/util.go, util/util_cjk.go, util/util_safe.go, util/util_unsafe.go
+added_by: sloplint-corpus
+reason: yuin/goldmark go source for syntax and diagnostic coverage
+modifications: unmodified subset copy

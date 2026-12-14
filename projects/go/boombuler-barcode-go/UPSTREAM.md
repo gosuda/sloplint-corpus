@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/boombuler/barcode
+rev: bdcdc0b4e4faafc0cbf416356ff4b0049273de46
+retrieved: 2026-12-14
+spdx: MIT
+subset: aztec/aztec_test.go, aztec/azteccode.go, aztec/encoder.go, aztec/encoder_test.go, aztec/errorcorrection.go, aztec/highlevel.go, aztec/highlevel_test.go, aztec/state.go, aztec/token.go, barcode.go, codabar/encoder.go, codabar/encoder_test.go, code128/encode.go, code128/encode_test.go, code128/encodingtable.go, code39/encoder.go, code39/encoder_test.go, code93/encoder.go, code93/encoder_test.go, color_scheme.go, datamatrix/codelayout.go, datamatrix/codesize.go, datamatrix/datamatrix_test.go, datamatrix/datamatrixcode.go, datamatrix/encoder.go, datamatrix/encoder_test.go, datamatrix/errorcorrection.go, datamatrix/errorcorrection_test.go, datamatrix/scan_test.go, ean/encoder.go, ean/encoder_test.go, example_test.go, internal/imagetest/imagetest.go, internal/scantest/dmtx.go, internal/scantest/scantest.go, internal/scantest/scantest_test.go, internal/scantest/zbar.go, internal/scantest/zxing.go, palette_test.go, pdf417/codewords.go, pdf417/dimensions.go, pdf417/dimensions_test.go, pdf417/encoder.go, pdf417/encoder_test.go, pdf417/errorcorrection.go, pdf417/errorcorrection_test.go, pdf417/highlevel.go, pdf417/highlevel_test.go, pdf417/pdfcode.go, pdf417/scan_test.go, qr/alphanumeric.go, qr/alphanumeric_test.go, qr/automatic.go, qr/automatic_test.go, qr/blocks.go, qr/blocks_test.go, qr/encoder.go, qr/encoder_test.go, qr/errorcorrection.go, qr/errorcorrection_test.go, qr/numeric.go, qr/numeric_test.go, qr/qrcode.go, qr/qrcode_test.go, qr/scan_test.go, qr/unicode.go, qr/unicode_test.go, qr/versioninfo.go, qr/versioninfo_test.go, scaledbarcode.go, twooffive/encoder.go, twooffive/encoder_test.go, utils/base1dcode.go, utils/bitlist.go, utils/galoisfield.go, utils/galoisfield_test.go, utils/gfpoly.go, utils/reedsolomon.go, utils/runeint.go, utils/runeint_test.go
+added_by: sloplint-corpus
+reason: boombuler/barcode go source for syntax and diagnostic coverage
+modifications: unmodified subset copy

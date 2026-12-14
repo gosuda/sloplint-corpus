@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/fergusstrange/embedded-postgres
+rev: b505714f34b4ce90788630c5bbcbf9f25b0ce83f
+retrieved: 2026-12-14
+spdx: MIT
+subset: authentication_test.go, cmd/embedded-postgres/main.go, cmd/embedded-postgres/signals_unix.go, cmd/embedded-postgres/signals_windows.go, config.go, coverage_test.go, embedded_postgres.go, embedded_postgres_test.go, eptest/coverage_test.go, eptest/eptest.go, eptest/eptest_test.go, hooks.go, internal/archive/archive.go, internal/archive/archive_test.go, internal/binaries/binaries.go, internal/binaries/binaries_test.go, internal/cli/cli.go, internal/cli/cli_test.go, internal/cli/control.go, internal/cli/coverage_test.go, internal/cli/detach_unix.go, internal/cli/detach_windows.go, internal/cli/detach_windows_test.go, internal/cli/exec_unix.go, internal/cli/exec_unix_test.go, internal/cli/exec_windows.go, internal/cli/exec_windows_test.go, internal/cli/failure_test.go, internal/cli/help.go, internal/cli/options.go, internal/cli/signals.go, internal/filelock/filelock.go, internal/filelock/filelock_test.go, internal/filelock/lock_other.go, internal/filelock/lock_unix.go, internal/filelock/lock_windows.go, internal/platform/platform.go, internal/platform/platform_test.go, internal/platform/process_other.go, internal/platform/process_unix.go, internal/platform/process_unix_test.go, internal/platform/process_windows.go, internal/platform/process_windows_test.go, internal/platform/write_linux.go, internal/platform/write_other.go, internal/supervisor/command.go, internal/supervisor/coverage_test.go, internal/supervisor/failure_test.go, internal/supervisor/supervisor.go, internal/supervisor/supervisor_test.go, leak_test.go, lifecycle_failure_test.go, lifecycle_regression_test.go, ownership_regression_test.go, provider.go, provider_integration_test.go, provider_test.go, review_regression_test.go, supervisor_binary.go, supervisor_binary_test.go
+added_by: sloplint-corpus
+reason: fergusstrange/embedded-postgres go source for syntax and diagnostic coverage
+modifications: unmodified subset copy

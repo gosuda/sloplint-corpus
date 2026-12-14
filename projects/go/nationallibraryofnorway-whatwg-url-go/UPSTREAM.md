@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/nationallibraryofnorway/whatwg-url
+rev: b3e73b2919a6c06710ca8481064182d8ba565958
+retrieved: 2026-12-14
+spdx: Apache-2.0
+subset: canonicalizer/brozzler_test.go, canonicalizer/codesets.go, canonicalizer/example_test.go, canonicalizer/google_safe_browsing.go, canonicalizer/google_safe_browsing_test.go, canonicalizer/ia.go, canonicalizer/iipc_test.go, canonicalizer/java_test.go, canonicalizer/options.go, canonicalizer/options_test.go, canonicalizer/path_dots_test.go, canonicalizer/performance_test.go, canonicalizer/profile.go, canonicalizer/profile_test.go, canonicalizer/profiles.go, canonicalizer/query_helpers_test.go, canonicalizer/rewrite_rules_test.go, canonicalizer/rules.go, canonicalizer/semantic.go, canonicalizer/semantic_edges_test.go, canonicalizer/semantic_test.go, surt/compatibility_test.go, surt/defaults.go, surt/example_test.go, surt/iipc_urlcanon_test.go, surt/ssurt.go, surt/ssurt_test.go, surt/surt.go, surt/surt_test.go, url/canonicalization.go, url/canonicalization_test.go, url/codesets.go, url/codesets_test.go, url/defaults.go, url/dot_segments_test.go, url/error.go, url/errorhandler.go, url/errorhandler_test.go, url/example_test.go, url/helpers_benchmark_test.go, url/helpers_regression_test.go, url/hostparser.go, url/hostparser_test.go, url/hostserializer.go, url/idna_test.go, url/invalid_bytes_test.go, url/ipparser.go, url/lax_host_test.go, url/lax_ipv6_test.go, url/nonutf8_corpus_test.go, url/options.go, url/options_policy_test.go, url/parser.go, url/parser_allocations_test.go, url/parser_conformance_test.go, url/parser_test.go, url/path.go, url/path_test.go, url/performance_test.go, url/query.go, url/query_rewrite_benchmark_test.go, url/query_rewrite_test.go, url/query_test.go, url/rewrites_regression_test.go, url/searchparams.go, url/searchparams_test.go, url/url.go, url/url_test.go, url/validation_matrix_test.go
+added_by: sloplint-corpus
+reason: nationallibraryofnorway/whatwg-url go source for syntax and diagnostic coverage
+modifications: unmodified subset copy
