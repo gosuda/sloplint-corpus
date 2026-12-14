@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/leodido/go-syslog
+rev: 3fd54b1cd30355a667471a294fa4eb981c4eaea1
+retrieved: 2026-12-14
+spdx: MIT
+subset: auto/benchmark_test.go, auto/detect.go, auto/detect_test.go, auto/errors.go, auto/errors_test.go, auto/format.go, auto/format_test.go, auto/machine.go, auto/machine_test.go, auto/options.go, auto/options_test.go, ciscoios/flags.go, common/doc.go, common/facility.go, common/functions.go, common/functions_test.go, common/severity.go, nontransparent/coverage_test.go, nontransparent/doc.go, nontransparent/example_test.go, nontransparent/parser.go, nontransparent/parser_auto.go, nontransparent/parser_auto_test.go, nontransparent/parser_test.go, nontransparent/trailer_type.go, nontransparent/trailer_type_test.go, octetcounting/coverage_test.go, octetcounting/doc.go, octetcounting/example_test.go, octetcounting/issue15_test.go, octetcounting/parser.go, octetcounting/parser_test.go, octetcounting/performance_test.go, octetcounting/scanner.go, octetcounting/scanner_test.go, octetcounting/tokens.go, octetcounting/tokens_test.go, options.go, rfc3164/coverage_test.go, rfc3164/doc.go, rfc3164/example_test.go, rfc3164/machine.go, rfc3164/machine_test.go, rfc3164/optional_priority_test.go, rfc3164/options.go, rfc3164/parser.go, rfc3164/syslog_message.go, rfc3164/year.go, rfc3195/cooked.go, rfc3195/cooked_message.go, rfc3195/cooked_test.go, rfc3195/doc.go, rfc3195/example_test.go, rfc3195/frame.go, rfc3195/frame_test.go, rfc3195/raw.go, rfc3195/raw_test.go, rfc3195/testutil_test.go, rfc5424/builder.go, rfc5424/builder_test.go, rfc5424/coverage_test.go, rfc5424/doc.go, rfc5424/example_test.go, rfc5424/fuzz_test.go, rfc5424/issue32_test.go, rfc5424/machine.go, rfc5424/machine_test.go, rfc5424/optional_priority_test.go, rfc5424/options.go, rfc5424/parser.go, rfc5424/parser_test.go, rfc5424/performance_test.go, rfc5424/syslog_message.go, syslog.go, syslog_test.go, testing/testing.go
+added_by: sloplint-corpus
+reason: leodido/go-syslog go source for syntax and diagnostic coverage
+modifications: unmodified subset copy
