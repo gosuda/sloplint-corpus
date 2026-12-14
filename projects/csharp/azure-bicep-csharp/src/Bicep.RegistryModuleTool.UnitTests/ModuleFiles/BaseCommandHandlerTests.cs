@@ -1,0 +1,147 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+using Bicep.Core.Exceptions;
+using Bicep.RegistryModuleTool.Commands;
+using Bicep.RegistryModuleTool.Extensions;
+using Bicep.RegistryModuleTool.TestFixtures.MockFactories;
+using FluentAssertions;
+using Microsoft.Extensions.Logging;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Moq;
+
+namespace Bicep.RegistryModuleTool.UnitTests.ModuleFiles
+{
+    [TestClass]
+    public class BaseCommandHandlerTests
+    {
+        [TestMethod]
+        public async Task InvokeAsync_NoException_Passthrough()
+        {
+            var exitCode = await InvokeAsync(new PassThroughCommandHandler(100));
+
+            exitCode.Should().Be(100);
+        }
+
+        [TestMethod]
+        [DynamicData(nameof(GetExceptionData))]
+        public async Task InvokeAsync_CaughtException_ReturnsOne(Exception exceptionToThrow)
+        {
+            var exitCode = await InvokeAsync(new ThrowExceptionCommandHandler(exceptionToThrow));
+
+            exitCode.Should().Be(1);
+        }
+
+        [TestMethod]
+        [DynamicData(nameof(GetExpectedExceptionData))]
+        public async Task InvokeAsync_CaughtExpectedException_LogsDebug(Exception exceptionToThrow)
+        {
+            var logger = MockLoggerFactory.CreateLogger();
+
+            await InvokeAsync(new ThrowExceptionCommandHandler(exceptionToThrow, logger));
+
+            Mock.Get(logger).Verify(x => x.Log(
+                LogLevel.Debug,
+                It.IsAny<EventId>(),
+                It.IsAny<It.IsAnyType>(),
+                It.IsAny<Exception>(),
+                It.IsAny<Func<It.IsAnyType, Exception?, string>>()));
+        }
+
+        [TestMethod]
+        [DynamicData(nameof(GetUnexpectedExceptionData))]
+        public async Task InvokeAsync_CaughtUnexpectedException_LogsCritical(Exception exceptionToThrow)
+        {
+            var logger = MockLoggerFactory.CreateLogger();
+
+            await InvokeAsync(new ThrowExceptionCommandHandler(exceptionToThrow, logger));
+
+            Mock.Get(logger).Verify(x => x.Log(
+                LogLevel.Critical,
+                It.IsAny<EventId>(),
+                It.IsAny<It.IsAnyType>(),
+                exceptionToThrow,
+                It.IsAny<Func<It.IsAnyType, Exception?, string>>()));
+        }
+
+        private static Task<int> InvokeAsync(BaseCommandHandler handler)
+        {
+            var console = new StringWriterConsole();
+            return handler.InvokeAsync(console, CancellationToken.None);
+        }
+
+        private static IEnumerable<object[]> GetExceptionData() => GetExpectedExceptionData().Concat(GetUnexpectedExceptionData());
+
+        private static IEnumerable<object[]> GetExpectedExceptionData()
+        {
+            yield return new object[]
+            {
+                new BicepException(""),
+            };
+
+            yield return new object[]
+            {
+                new IOException(),
+            };
+
+            yield return new object[]
+            {
+                new UnauthorizedAccessException(),
+            };
+        }
+
+        private static IEnumerable<object[]> GetUnexpectedExceptionData()
+        {
+            yield return new object[]
+            {
+                new NotImplementedException (),
+            };
+
+            yield return new object[]
+            {
+                new ArgumentException (),
+            };
+
+            yield return new object[]
+            {
+                new InvalidOperationException (),
+            };
+        }
+
+        private sealed class StringWriterConsole : IConsole
+        {
+            public TextWriter Out { get; } = new StringWriter();
+            public TextWriter Error { get; } = new StringWriter();
+        }
+
+        private class PassThroughCommandHandler : BaseCommandHandler
+        {
+            private readonly int exitCode;
+
+            public PassThroughCommandHandler(int exitCode)
+                : base(MockFileSystemFactory.CreateForSample(Sample.Empty), MockLoggerFactory.CreateLogger())
+            {
+                this.exitCode = exitCode;
+            }
+
+            protected override Task<int> InvokeInternalAsync(IConsole console, CancellationToken cancellationToken) => Task.FromResult(this.exitCode);
+        }
+
+        private class ThrowExceptionCommandHandler : BaseCommandHandler
+        {
+            private readonly Exception exceptionToThrow;
+
+            public ThrowExceptionCommandHandler(Exception exceptionToThrow, ILogger? logger = null)
+                : base(MockFileSystemFactory.CreateForSample(Sample.Empty), logger ?? MockLoggerFactory.CreateLogger())
+            {
+                this.exceptionToThrow = exceptionToThrow;
+            }
+
+            protected override Task<int> InvokeInternalAsync(IConsole console, CancellationToken cancellationToken)
+            {
+                throw exceptionToThrow;
+            }
+        }
+    }
+}
+

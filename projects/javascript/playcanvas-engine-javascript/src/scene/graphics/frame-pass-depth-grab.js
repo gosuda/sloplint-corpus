@@ -1,0 +1,148 @@
+import { PIXELFORMAT_DEPTH, PIXELFORMAT_DEPTHSTENCIL, PIXELFORMAT_R32F } from '../../platform/graphics/constants.js';
+import { DebugGraphics } from '../../platform/graphics/debug-graphics.js';
+import { FramePass } from '../../platform/graphics/frame-pass.js';
+import { RenderTarget } from '../../platform/graphics/render-target.js';
+import { SceneDepthMapHandle } from '../../platform/graphics/scene-depth-map-handle.js';
+import { Texture } from '../../platform/graphics/texture.js';
+
+/**
+ * A render pass implementing grab of a depth buffer, used on WebGL 2 and WebGPU devices.
+ *
+ * @ignore
+ */
+class FramePassDepthGrab extends FramePass {
+    depthRenderTarget = null;
+
+    camera = null;
+
+    constructor(device, camera) {
+        super(device);
+        this.camera = camera;
+    }
+
+    destroy() {
+        super.destroy();
+        this.releaseRenderTarget(this.depthRenderTarget);
+    }
+
+    shouldReallocate(targetRT, sourceTexture, format, isDepth) {
+
+        // need to reallocate if dimensions don't match
+        const width = sourceTexture?.width || this.device.width;
+        const height = sourceTexture?.height || this.device.height;
+        if (!targetRT || width !== targetRT.width || height !== targetRT.height) {
+            return true;
+        }
+
+        // or if the texture grabbed into no longer has the format needed: the destination's depth
+        // can change format, or between copied and resolved (multi-sampled), at the same size
+        const texture = isDepth ? targetRT.depthBuffer : targetRT.colorBuffer;
+        return texture?.format !== format;
+    }
+
+    allocateRenderTarget(sourceRenderTarget, device, format, isDepth) {
+
+        // allocate texture buffer
+        const texture = Texture.createDataTexture2D(
+            device,
+            SceneDepthMapHandle.uniformName,
+            sourceRenderTarget ? sourceRenderTarget.colorBuffer.width : device.width,
+            sourceRenderTarget ? sourceRenderTarget.colorBuffer.height : device.height,
+            format
+        );
+
+        // a new render target each time: its depth and stencil flags follow from the buffers it is
+        // created with, and would be stale for a texture of another format swapped into an old one
+        return new RenderTarget({
+            name: 'DepthGrabRT',
+            colorBuffer: isDepth ? null : texture,
+            depthBuffer: isDepth ? texture : null,
+            depth: !isDepth,
+            stencil: device.supportsStencil,
+            autoResolve: false
+        });
+    }
+
+    releaseRenderTarget(rt) {
+
+        if (rt) {
+            rt.destroyTextureBuffers();
+            rt.destroy();
+        }
+    }
+
+    before() {
+
+        const camera = this.camera;
+        const device = this.device;
+        const destinationRt = camera?.renderTarget ?? device.backBuffer;
+
+        // the depth is copied, which needs the format it was allocated with: that of a provided depth
+        // buffer, else the one a render target allocates for its depth - depth24plus-stencil8 when
+        // stencil was requested, else depth32float. A multi-sampled depth is allocated that way on
+        // WebGL2 even with a provided depth buffer.
+        let useDepthBuffer = true;
+        let format = destinationRt.stencil ? PIXELFORMAT_DEPTHSTENCIL : PIXELFORMAT_DEPTH;
+        if (destinationRt.samples > 1) {
+
+            // when depth buffer is multi-sampled on WebGPU, instead of copying it out, we use custom
+            // shader to resolve it to a R32F texture, used as a color attachment of the render target.
+            // WebGL2 resolves the multi-sampled depth, allocated in the format above, by a blit.
+            if (device.isWebGPU) {
+                format = PIXELFORMAT_R32F;
+                useDepthBuffer = false;
+            }
+        } else if (destinationRt.depthBuffer) {
+            format = destinationRt.depthBuffer.format;
+        }
+
+        const sourceTexture = camera.renderTarget?.depthBuffer ?? camera.renderTarget?.colorBuffer;
+
+        // allocate / resize existing RT as needed
+        if (this.shouldReallocate(this.depthRenderTarget, sourceTexture, format, useDepthBuffer)) {
+            this.releaseRenderTarget(this.depthRenderTarget);
+            this.depthRenderTarget = this.allocateRenderTarget(camera.renderTarget, device, format, useDepthBuffer);
+        }
+
+        // publish the depth texture - the grab copies (or resolves) the depth buffer values as they
+        // are, which are not linear
+        const colorBuffer = useDepthBuffer ? this.depthRenderTarget.depthBuffer : this.depthRenderTarget.colorBuffer;
+        camera.publishSceneDepthMap(colorBuffer, device.renderVersion, false, false, false, destinationRt.flipY);
+    }
+
+    precompile() {
+
+        // the copy needs no shaders, but the passes after it read the texture it publishes
+        this.before();
+    }
+
+    execute() {
+
+        const device = this.device;
+        DebugGraphics.pushGpuMarker(device, 'GRAB-DEPTH');
+
+        // WebGL2 multisampling depth handling: we resolve multi-sampled depth buffer to a single-sampled destination buffer.
+        // We could use existing API and resolve depth first and then blit it to destination, but this avoids the extra copy.
+        if (device.isWebGL2 && device.renderTarget.samples > 1) {
+
+            // multi-sampled buffer
+            const src = device.renderTarget.impl._glFrameBuffer;
+
+            // single sampled destination buffer
+            const dest = this.depthRenderTarget;
+            device.renderTarget = dest;
+            device.updateBegin();
+
+            this.depthRenderTarget.impl.internalResolve(device, src, dest.impl._glFrameBuffer, this.depthRenderTarget, device.gl.DEPTH_BUFFER_BIT);
+
+        } else {
+
+            // copy depth
+            device.copyRenderTarget(device.renderTarget, this.depthRenderTarget, false, true);
+        }
+
+        DebugGraphics.popGpuMarker(device);
+    }
+}
+
+export { FramePassDepthGrab };
