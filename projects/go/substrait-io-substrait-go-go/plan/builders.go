@@ -1,0 +1,924 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package plan
+
+import (
+	"fmt"
+	"slices"
+
+	substraitgo "github.com/substrait-io/substrait-go/v9"
+	"github.com/substrait-io/substrait-go/v9/expr"
+	"github.com/substrait-io/substrait-go/v9/extensions"
+	"github.com/substrait-io/substrait-go/v9/types"
+	"google.golang.org/protobuf/types/known/anypb"
+)
+
+// Builder is the base object for constructing the various elements of a plan.
+// The intent is to create a single builder and then utilize it for all
+// necessary constructions while building a full plan.
+//
+// Any extensions that are referenced for functions or user defined types, etc.
+// will be added to the internal extension set so that the final Plan when
+// constructed will have the appropriate extension anchors and definitions.
+// This will maintain consistency across the plan for the user without them
+// having to manually do so.
+type Builder interface {
+	// GetFunctionRef retrieves the function anchor reference for a given
+	// function identified by its namespace and function name. This also
+	// ensures that any plans built from this builder will contain this
+	// function anchor in its extensions section.
+	GetFunctionRef(nameSpace, key string) types.FunctionRef
+
+	// Construct a user-defined type from the extension namespace and typename,
+	// along with optional type parameters. It will add the type to the internal
+	// extension set if it doesn't already exist and assign it a type reference.
+	UserDefinedType(nameSpace, typeName string, params ...types.TypeParam) types.UserDefinedType
+	// RootFieldRef constructs a Root Field Reference to the column of the input
+	// relation indicated by the passed in index. This will ensure the output
+	// type is properly propagated based on the reference.
+	//
+	// Will return an error if the index is < 0 or > the number of output fields.
+	RootFieldRef(input Rel, index int32) (*expr.FieldReference, error)
+	// JoinedRecordFieldRef constructs a root field reference for the full tuple of
+	// the inputs to a join, to construct an expression that is viable to use as
+	// the condition or post join filter for a join relation.
+	JoinedRecordFieldRef(left, right Rel, index int32) (*expr.FieldReference, error)
+	// ScalarFn constructs a ScalarFunction from the passed in namespace and
+	// function name key. This is equivalent to calling expr.NewScalarFunc using
+	// the builder's extension registry. An error will be returned if the indicated
+	// function was not already in the extension collection the builder was created
+	// with or if the arguments of the function don't match the provided argument
+	// types.
+	ScalarFn(nameSpace, key string, opts []*types.FunctionOption, args ...types.FuncArg) (*expr.ScalarFunction, error)
+	// AggregateFn constructs an AggregateFunction from the passed in namespace and
+	// function name key. This is equivalent to calling expr.NewAggregateFunc using
+	// the builder's extension registry. An error will be returned if the indicated
+	// function was not already in the extension collection the builder was created
+	// with or if the arguments of the function don't match the provided argument
+	// types.
+	AggregateFn(nameSpace, key string, opts []*types.FunctionOption, args ...types.FuncArg) (*expr.AggregateFunction, error)
+	// SortFields is a convenience method to construct a list of sort fields
+	// from the column indices of an existing relation. This will return an error
+	// if any of the indices are < 0 or > the number of columns in the output
+	// of the relation. This will use types.SortAscNullsLast as the sort kind
+	// for each field in the returned slice.
+	SortFields(input Rel, indices ...int32) ([]expr.SortField, error)
+	// Measure is a convenience method to construct the input for an Aggregate Rel
+	// Consisting of the provided aggregate function and optional filter expression.
+	Measure(measure *expr.AggregateFunction, filter expr.Expression) AggRelMeasure
+
+	Project(input Rel, exprs ...expr.Expression) (*ProjectRel, error)
+	// Deprecated: Use GetRelBuilder().AggregateRel(...) instead.
+	AggregateColumns(input Rel, measures []AggRelMeasure, groupByCols ...int32) (*AggregateRel, error)
+	// Deprecated: Use GetRelBuilder().AggregateRel(...) instead.
+	AggregateExprs(input Rel, measures []AggRelMeasure, groups ...[]expr.Expression) (*AggregateRel, error)
+	CreateTableAsSelect(input Rel, tableName []string, schema types.NamedStruct) (*NamedTableWriteRel, error)
+	Cross(left, right Rel) (*CrossRel, error)
+	// Fetch constructs a Fetch relation that skips offset rows and returns at most count rows from the input.
+	//
+	// offset must evaluate to a non-negative integer or Substrait null. Pass nil for no offset.
+	// A Substrait null offset is treated as 0.
+	// count must evaluate to a non-negative integer or Substrait null. Pass nil to return all records.
+	// A Substrait null count returns all records.
+	Fetch(input Rel, offset, count expr.Expression) (*FetchRel, error)
+	Filter(input Rel, condition expr.Expression) (*FilterRel, error)
+	Join(left, right Rel, condition expr.Expression, joinType JoinType) (*JoinRel, error)
+	JoinAndFilter(left, right Rel, condition, postJoinFilter expr.Expression, joinType JoinType) (*JoinRel, error)
+	NamedScan(tableName []string, schema types.NamedStruct) *NamedTableReadRel
+	// NamedWrite performs the given write operation from the input relation over a named table.
+	NamedWrite(input Rel, op WriteOp, tableName []string, schema types.NamedStruct) (*NamedTableWriteRel, error)
+	// NamedInsert inserts data from the input relation into a named table.
+	NamedInsert(input Rel, tableName []string, schema types.NamedStruct) (*NamedTableWriteRel, error)
+	// NamedDelete deletes rows from a specified named table based on the
+	// provided input relation, which typically includes conditions that filter
+	// the rows to delete.
+	NamedDelete(input Rel, tableName []string, schema types.NamedStruct) (*NamedTableWriteRel, error)
+	VirtualTable(fields []string, values ...expr.StructLiteralValue) (*VirtualTableReadRel, error)
+	VirtualTableFromExpr(fieldNames []string, values ...expr.VirtualTableExpressionValue) (*VirtualTableReadRel, error)
+	EmptyVirtualTable(fieldNames []string, types []types.Type) (*VirtualTableReadRel, error)
+	ExtensionTable(detail *anypb.Any, schema types.NamedStruct) *ExtensionTableReadRel
+	IcebergTableFromMetadataFile(metadataURI string, snapshot IcebergSnapshot, schema types.NamedStruct) (*IcebergTableReadRel, error)
+	Sort(input Rel, sorts ...expr.SortField) (*SortRel, error)
+	Set(op SetOp, inputs ...Rel) (*SetRel, error)
+
+	// Plan constructs a new plan with the provided root relation and optionally
+	// other relations. It will use the current substrait version of this
+	// library as the plan substrait version.
+	Plan(root Rel, rootNames []string, others ...Rel) (*Plan, error)
+	// PlanWithTypes is the same as Plan, only it provides the ability to set
+	// the list of expectedTypeURLs that indicate the different protobuf types
+	// that may be in use with this plan for advanced extensions, optimizations,
+	// and so on.
+	PlanWithTypes(root Rel, rootNames []string, expectedTypeURLs []string, others ...Rel) (*Plan, error)
+	// PlanWithBindings is the same as PlanWithTypes, but additionally accepts
+	// dynamic parameter bindings. These bind DynamicParameter expressions in
+	// the plan tree to concrete literal values at runtime.
+	PlanWithBindings(root Rel, rootNames []string, expectedTypeURLs []string, bindings []DynamicParameterBinding, others ...Rel) (*Plan, error)
+
+	// GetExprBuilder returns an expr.ExprBuilder that shares the extension
+	// registry that this Builder uses.
+	GetExprBuilder() *expr.ExprBuilder
+
+	// GetRelBuilder returns an expr.RelBuilder that can be used to construct
+	// relations which need multiple stages to build them.
+	GetRelBuilder() *RelBuilder
+
+	// Subquery expression builder methods
+
+	// InPredicateSubquery creates an IN predicate subquery expression that checks
+	// if the needles (left expressions) are contained in the haystack (right subquery).
+	InPredicateSubquery(needles []expr.Expression, haystack Rel) (*InPredicateSubquery, error)
+
+	// SetPredicateSubquery creates a set predicate subquery expression that checks
+	// if the subquery returns any rows.
+	SetPredicateSubquery(input Rel, predicateOp SetPredicateOp) (*SetPredicateSubquery, error)
+
+	// ScalarSubquery creates a scalar subquery expression that returns a single value.
+	ScalarSubquery(input Rel) (*ScalarSubquery, error)
+
+	// SetComparisonSubquery creates a set comparison subquery expression that checks
+	// if the left expression is contained in the right subquery.
+	SetComparisonSubquery(left expr.Expression, right Rel, reductionOp SetComparisonReductionOp, comparisonOp SetComparisonOp) (*SetComparisonSubquery, error)
+
+	// Extension builder methods
+
+	// ExtensionSingle constructs a Relation with a single input built from an Advanced Extension.
+	// A definition of the extension is required for providing the serialized extension itself as well
+	// as the schema and expressions in the relation for maintaining a valid relation tree.
+	ExtensionSingle(input Rel, definition ExtensionRelDefinition) (*ExtensionSingleRel, error)
+
+	// ExtensionMulti constructs a Relation with multiple inputs built from an Advanced Extension.
+	ExtensionMulti(inputs []Rel, definition ExtensionRelDefinition) (*ExtensionMultiRel, error)
+
+	// ExtensionLeaf constructs a Relation with zero inputs (a leaf node) built from an Advanced Extension.
+	ExtensionLeaf(definition ExtensionRelDefinition) (*ExtensionLeafRel, error)
+}
+
+const FETCH_COUNT_ALL_RECORDS = -1
+
+func NewBuilderDefault() Builder {
+	return NewBuilder(extensions.GetDefaultCollectionWithNoError())
+}
+
+func NewBuilder(c *extensions.Collection) Builder {
+	set := extensions.NewSet()
+	return &builder{
+		ext:    c,
+		extSet: set,
+		reg:    expr.NewExtensionRegistry(set, c),
+	}
+}
+
+var (
+	errOutputMappingOutOfRange = fmt.Errorf("%w: output mapping index out of range", substraitgo.ErrInvalidRel)
+	errNilInputRel             = fmt.Errorf("%w: input Relation must not be nil", substraitgo.ErrInvalidRel)
+	errNoGroupingOrMeasure     = fmt.Errorf("%w: must have at least one grouping expression or measure for AggregateRel", substraitgo.ErrInvalidRel)
+	errNoGroupingExpression    = fmt.Errorf("%w: groupings cannot contain empty expression list or nil expression", substraitgo.ErrInvalidRel)
+	errInvalidGroupingIndex    = fmt.Errorf("%w: groupingReferences contains invalid indices", substraitgo.ErrInvalidRel)
+	errCubeGroupingSizeLimit   = fmt.Errorf("cannot exceed %d grouping references for AddCube", maxGroupingSize)
+	errNilDefinition           = fmt.Errorf("%w: definition must not be nil", substraitgo.ErrInvalidArg)
+)
+
+type builder struct {
+	ext    *extensions.Collection
+	extSet extensions.Set
+
+	reg expr.ExtensionRegistry
+}
+
+func (b *builder) GetExprBuilder() *expr.ExprBuilder {
+	return &expr.ExprBuilder{
+		Reg:        b.reg,
+		BaseSchema: nil,
+	}
+}
+
+func (b *builder) GetFunctionRef(nameSpace, key string) types.FunctionRef {
+	return types.FunctionRef(b.extSet.GetFuncAnchor(extensions.FunctionID{URN: nameSpace, Name: key}))
+}
+
+func (b *builder) UserDefinedType(nameSpace, typeName string, params ...types.TypeParam) types.UserDefinedType {
+	id := extensions.TypeID{URN: nameSpace, Name: typeName}
+	return types.UserDefinedType{
+		Nullability:    types.NullabilityNullable,
+		TypeReference:  b.extSet.GetTypeAnchor(id),
+		TypeParameters: params,
+	}
+}
+
+func (b *builder) JoinedRecordFieldRef(left, right Rel, index int32) (*expr.FieldReference, error) {
+	baseTypes := append(left.RecordType().Types(), right.RecordType().Types()...)
+	if index < 0 || index > int32(len(baseTypes)) {
+		return nil, fmt.Errorf("%w: cannot create field ref index %d, only %d fields to reference",
+			substraitgo.ErrInvalidArg, index, len(baseTypes))
+	}
+
+	return expr.NewRootFieldRef(expr.NewStructFieldRef(index), types.NewRecordTypeFromTypes(baseTypes))
+}
+
+func (b *builder) RootFieldRef(input Rel, index int32) (*expr.FieldReference, error) {
+	base := input.RecordType()
+	if index < 0 || index > base.FieldCount() {
+		return nil, fmt.Errorf("%w: cannot create field ref index %d, only %d fields in rel",
+			substraitgo.ErrInvalidArg, index, base.FieldCount())
+	}
+
+	return expr.NewRootFieldRef(expr.NewStructFieldRef(index), &base)
+}
+
+func (b *builder) ScalarFn(nameSpace, key string, opts []*types.FunctionOption, args ...types.FuncArg) (*expr.ScalarFunction, error) {
+	id := extensions.FunctionID{URN: nameSpace, Name: key}
+	return expr.NewScalarFunc(b.reg, id, opts, args...)
+}
+
+func (b *builder) AggregateFn(nameSpace, key string, opts []*types.FunctionOption, args ...types.FuncArg) (*expr.AggregateFunction, error) {
+	id := extensions.FunctionID{URN: nameSpace, Name: key}
+	return expr.NewAggregateFunc(b.reg, id, opts,
+		types.AggregationInvocationAll, types.AggregationPhaseInitialToResult, nil, args...)
+}
+
+func (b *builder) Project(input Rel, exprs ...expr.Expression) (*ProjectRel, error) {
+	if input == nil {
+		return nil, errNilInputRel
+	}
+
+	if len(exprs) == 0 {
+		return nil, fmt.Errorf("%w: must provide at least one expression for project relation", substraitgo.ErrInvalidRel)
+	}
+	return &ProjectRel{
+		RelCommon: RelCommon{mapping: nil},
+		input:     input,
+		exprs:     exprs,
+	}, nil
+}
+
+func (b *builder) Measure(measure *expr.AggregateFunction, filter expr.Expression) AggRelMeasure {
+	return AggRelMeasure{
+		measure: measure,
+		filter:  filter,
+	}
+}
+
+func (b *builder) AggregateColumns(input Rel, measures []AggRelMeasure, groupByCols ...int32) (*AggregateRel, error) {
+	arb := b.GetRelBuilder().AggregateRel(input, measures)
+	if len(groupByCols) > 0 {
+		groupingReferences := []uint32{}
+		for _, c := range groupByCols {
+			ref, err := b.RootFieldRef(input, c)
+			if err != nil {
+				return nil, err
+			}
+			i := arb.AddExpression(ref)
+			groupingReferences = append(groupingReferences, i)
+		}
+		arb.AddGroupingSet(groupingReferences)
+	}
+	return arb.Build()
+}
+
+func (b *builder) AggregateExprs(input Rel, measures []AggRelMeasure, groups ...[]expr.Expression) (*AggregateRel, error) {
+	arb := b.GetRelBuilder().AggregateRel(input, measures)
+	for _, group := range groups {
+		groupingSet := []uint32{}
+		for _, expr := range group {
+			i := arb.AddExpression(expr)
+			groupingSet = append(groupingSet, i)
+		}
+		arb.AddGroupingSet(groupingSet)
+	}
+	return arb.Build()
+}
+
+func (b *builder) CreateTableAsSelect(input Rel, tableName []string, schema types.NamedStruct) (*NamedTableWriteRel, error) {
+	if input == nil {
+		return nil, errNilInputRel
+	}
+
+	return &NamedTableWriteRel{
+		RelCommon:   RelCommon{mapping: nil},
+		names:       tableName,
+		tableSchema: schema,
+		op:          WriteOpCTAS,
+		input:       input,
+		outputMode:  OutputModeModifiedRecords,
+	}, nil
+}
+
+func (b *builder) Cross(left, right Rel) (*CrossRel, error) {
+	if left == nil || right == nil {
+		return nil, errNilInputRel
+	}
+
+	return &CrossRel{
+		RelCommon: RelCommon{mapping: nil},
+		left:      left, right: right,
+	}, nil
+}
+
+func isIntegerType(t types.Type) bool {
+	switch t.(type) {
+	case *types.Int8Type, *types.Int16Type, *types.Int32Type, *types.Int64Type:
+		return true
+	}
+	return false
+}
+
+func (b *builder) Fetch(input Rel, offset, count expr.Expression) (*FetchRel, error) {
+	if input == nil {
+		return nil, errNilInputRel
+	}
+
+	if offset != nil && !isIntegerType(offset.GetType()) {
+		return nil, fmt.Errorf("%w: offset for Fetch Relation must yield an integer type, not %s",
+			substraitgo.ErrInvalidArg, offset.GetType())
+	}
+
+	if count != nil && !isIntegerType(count.GetType()) {
+		return nil, fmt.Errorf("%w: count for Fetch Relation must yield an integer type, not %s",
+			substraitgo.ErrInvalidArg, count.GetType())
+	}
+
+	return &FetchRel{
+		RelCommon: RelCommon{mapping: nil},
+		input:     input,
+		offset:    offset, count: count,
+	}, nil
+}
+
+func (b *builder) Filter(input Rel, condition expr.Expression) (*FilterRel, error) {
+	if input == nil {
+		return nil, errNilInputRel
+	}
+
+	if condition == nil {
+		return nil, fmt.Errorf("%w: cannot use nil condition in filter relation",
+			substraitgo.ErrInvalidRel)
+	}
+
+	if !condition.GetType().WithNullability(types.NullabilityUnspecified).Equals(&types.BooleanType{}) {
+		return nil, fmt.Errorf("%w: condition for Filter Relation must yield boolean, not %s",
+			substraitgo.ErrInvalidArg, condition.GetType())
+	}
+
+	return &FilterRel{
+		RelCommon: RelCommon{mapping: nil},
+		input:     input,
+		cond:      condition,
+	}, nil
+}
+
+func (b *builder) JoinAndFilter(left, right Rel, condition, postJoinFilter expr.Expression, joinType JoinType) (*JoinRel, error) {
+	if left == nil || right == nil {
+		return nil, errNilInputRel
+	}
+
+	if condition == nil {
+		return nil, fmt.Errorf("%w: cannot use nil condition in filter relation",
+			substraitgo.ErrInvalidRel)
+	}
+
+	if !condition.GetType().WithNullability(types.NullabilityUnspecified).Equals(&types.BooleanType{}) {
+		return nil, fmt.Errorf("%w: condition for Join Relation must yield boolean, not %s",
+			substraitgo.ErrInvalidArg, condition.GetType())
+	}
+
+	if joinType == JoinTypeUnspecified {
+		return nil, fmt.Errorf("%w: join type must not be unspecified for Join relations",
+			substraitgo.ErrInvalidArg)
+	}
+
+	if postJoinFilter != nil {
+		if !postJoinFilter.GetType().WithNullability(types.NullabilityUnspecified).Equals(&types.BooleanType{}) {
+			return nil, fmt.Errorf("%w: post join filter must be either nil or yield a boolean, not %s",
+				substraitgo.ErrInvalidArg, postJoinFilter.GetType())
+		}
+	}
+
+	return &JoinRel{
+		RelCommon: RelCommon{mapping: nil},
+		left:      left, right: right,
+		expr: condition, postJoinFilter: postJoinFilter,
+		joinType: joinType,
+	}, nil
+}
+
+func (b *builder) Join(left, right Rel, condition expr.Expression, joinType JoinType) (*JoinRel, error) {
+	return b.JoinAndFilter(left, right, condition, nil, joinType)
+}
+
+func (b *builder) NamedWrite(input Rel, op WriteOp, tableName []string, schema types.NamedStruct) (*NamedTableWriteRel, error) {
+	if input == nil {
+		return nil, errNilInputRel
+	}
+
+	return &NamedTableWriteRel{
+		RelCommon:   RelCommon{mapping: nil},
+		names:       tableName,
+		tableSchema: schema,
+		op:          op,
+		input:       input,
+		outputMode:  OutputModeNoOutput,
+	}, nil
+}
+
+func (b *builder) NamedInsert(input Rel, tableName []string, schema types.NamedStruct) (*NamedTableWriteRel, error) {
+	return b.NamedWrite(input, WriteOpInsert, tableName, schema)
+}
+
+func (b *builder) NamedDelete(input Rel, tableName []string, schema types.NamedStruct) (*NamedTableWriteRel, error) {
+	return b.NamedWrite(input, WriteOpDelete, tableName, schema)
+}
+
+func (b *builder) NamedScan(tableName []string, schema types.NamedStruct) *NamedTableReadRel {
+	return &NamedTableReadRel{
+		baseReadRel: baseReadRel{
+			RelCommon:  RelCommon{mapping: nil},
+			baseSchema: schema,
+		},
+		names: tableName,
+	}
+}
+
+func (b *builder) VirtualTable(fieldNames []string, values ...expr.StructLiteralValue) (*VirtualTableReadRel, error) {
+	// convert Literal to Expression
+	exprs := make([]expr.VirtualTableExpressionValue, 0)
+	for _, row := range values {
+		rowExpr := make(expr.VirtualTableExpressionValue, 0)
+		for _, col := range row {
+			rowExpr = append(rowExpr, col)
+		}
+		exprs = append(exprs, rowExpr)
+	}
+	return b.VirtualTableFromExpr(fieldNames, exprs...)
+}
+
+func (b *builder) VirtualTableFromExpr(fieldNames []string, values ...expr.VirtualTableExpressionValue) (*VirtualTableReadRel, error) {
+	if len(values) == 0 {
+		return nil, fmt.Errorf("%w: must provide at least one set of values. Consider EmptyVirtualTable to construct rowless Virtual Table", substraitgo.ErrInvalidArg)
+	}
+
+	nfields := len(fieldNames)
+	if len(values[0]) != nfields {
+		return nil, fmt.Errorf("%w: mismatched number of fields (%d) and literal values (%d) in virtual table",
+			substraitgo.ErrInvalidRel, nfields, len(values[0]))
+	}
+
+	typeList := make([]types.Type, nfields)
+	for i, v := range values[0] {
+		typeList[i] = v.GetType()
+	}
+
+	for _, row := range values[1:] {
+		for j, v := range row {
+			if !typeList[j].Equals(v.GetType()) {
+				return nil, fmt.Errorf("%w: inconsistent literal types for virtual table, found %s in col %d, expected %s",
+					substraitgo.ErrInvalidRel, v.GetType(), j, typeList[j].GetType())
+			}
+		}
+	}
+
+	baseSchema := types.NamedStruct{
+		Names: fieldNames,
+		Struct: types.StructType{
+			Nullability: types.NullabilityRequired,
+			Types:       typeList,
+		},
+	}
+
+	return &VirtualTableReadRel{
+		baseReadRel: baseReadRel{
+			RelCommon:  RelCommon{mapping: nil},
+			baseSchema: baseSchema,
+		},
+		values: values,
+	}, nil
+}
+
+func (b *builder) EmptyVirtualTable(fieldNames []string, typeList []types.Type) (*VirtualTableReadRel, error) {
+	baseSchema := types.NamedStruct{
+		Names: fieldNames,
+		Struct: types.StructType{
+			Nullability: types.NullabilityRequired,
+			Types:       typeList,
+		},
+	}
+	return &VirtualTableReadRel{
+		baseReadRel: baseReadRel{
+			baseSchema: baseSchema,
+		},
+	}, nil
+}
+
+func (b *builder) ExtensionTable(detail *anypb.Any, schema types.NamedStruct) *ExtensionTableReadRel {
+	return &ExtensionTableReadRel{
+		baseReadRel: baseReadRel{
+			baseSchema: schema,
+		},
+		detail: detail,
+	}
+}
+
+func (b *builder) IcebergTableFromMetadataFile(metadataURI string, snapshot IcebergSnapshot, schema types.NamedStruct) (*IcebergTableReadRel, error) {
+	tableType := &Direct{}
+	tableType.MetadataUri = metadataURI
+
+	if snapshot != nil {
+		if snapshotId, ok := snapshot.(SnapshotId); ok {
+			tableType.SnapshotId = snapshotId
+		} else if snapshotTimestamp, ok := snapshot.(SnapshotTimestamp); ok {
+			tableType.SnapshotTimestamp = snapshotTimestamp
+		}
+	}
+
+	return &IcebergTableReadRel{
+		baseReadRel: baseReadRel{
+			baseSchema: schema,
+		},
+		tableType: tableType,
+	}, nil
+}
+
+func (b *builder) Sort(input Rel, sorts ...expr.SortField) (*SortRel, error) {
+	if input == nil {
+		return nil, errNilInputRel
+	}
+
+	if len(sorts) == 0 {
+		return nil, fmt.Errorf("%w: must provide at least one SortField for sort relation", substraitgo.ErrInvalidRel)
+	}
+
+	return &SortRel{
+		RelCommon: RelCommon{mapping: nil},
+		input:     input,
+		sorts:     sorts,
+	}, nil
+}
+
+func (b *builder) SortFields(input Rel, indices ...int32) ([]expr.SortField, error) {
+	out := make([]expr.SortField, len(indices))
+	for i, idx := range indices {
+		ref, err := b.RootFieldRef(input, idx)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = expr.SortField{Expr: ref, Kind: types.SortAscNullsLast}
+	}
+	return out, nil
+}
+
+func (b *builder) Set(op SetOp, inputs ...Rel) (*SetRel, error) {
+	if op == SetOpUnspecified {
+		return nil, fmt.Errorf("%w: operation for set relation must not be unspecified", substraitgo.ErrInvalidArg)
+	}
+
+	if len(inputs) < 2 {
+		return nil, fmt.Errorf("%w: must have at least 2 relations for a set relation, got %d",
+			substraitgo.ErrInvalidRel, len(inputs))
+	}
+
+	for _, in := range inputs {
+		if in == nil {
+			return nil, errNilInputRel
+		}
+	}
+
+	output := inputs[0].RecordType()
+
+	for _, in := range inputs[1:] {
+		t := in.RecordType()
+		if !output.Equals(&t) {
+			return nil, fmt.Errorf("%w: mismatched column types in set relation, %s vs %s",
+				substraitgo.ErrInvalidRel, &output, &t)
+		}
+	}
+
+	return &SetRel{
+		RelCommon: RelCommon{mapping: nil},
+		op:        op,
+		inputs:    inputs,
+	}, nil
+}
+
+func (b *builder) PlanWithTypes(root Rel, rootNames []string, expectedTypeURLs []string, others ...Rel) (*Plan, error) {
+	return b.PlanWithBindings(root, rootNames, expectedTypeURLs, nil, others...)
+}
+
+// PlanWithBindings constructs a new plan with the provided root relation,
+// expected type URLs, and dynamic parameter bindings. This allows creating
+// parameterized plans where expressions contain DynamicParameter references
+// that are bound to concrete values.
+func (b *builder) PlanWithBindings(root Rel, rootNames []string, expectedTypeURLs []string, bindings []DynamicParameterBinding, others ...Rel) (*Plan, error) {
+	if root == nil {
+		return nil, fmt.Errorf("%w: must provide non-nil root relation for plan",
+			substraitgo.ErrInvalidRel)
+	}
+
+	if err := validateRootNamesForSchema(root.RecordType(), rootNames); err != nil {
+		return nil, err
+	}
+
+	if err := ValidateParameterBindings(root, bindings); err != nil {
+		return nil, err
+	}
+
+	relations := make([]Relation, len(others)+1)
+	relations[0].root = &Root{
+		input: root, names: rootNames,
+	}
+
+	for i, o := range others {
+		relations[i].rel = o
+	}
+
+	reg := b.reg
+	return &Plan{
+		version:           CurrentVersion,
+		reg:               reg,
+		expectedTypeURLs:  expectedTypeURLs,
+		relations:         relations,
+		parameterBindings: bindings,
+	}, nil
+}
+
+func (b *builder) Plan(root Rel, rootNames []string, others ...Rel) (*Plan, error) {
+	return b.PlanWithTypes(root, rootNames, nil, others...)
+}
+
+var (
+	_ Builder = (*builder)(nil)
+)
+
+// RelBuilder is a builder for constructing a plan.Rel expression.
+type RelBuilder struct {
+}
+
+func (b *builder) GetRelBuilder() *RelBuilder {
+	return &RelBuilder{}
+}
+
+// AggregateRel returns a builder for constructing an AggregateRelation
+// expression. The input plan.Rel is the input relation to the aggregation.
+// The measures are the aggregation measures to be computed.
+func (r *RelBuilder) AggregateRel(input Rel, measures []AggRelMeasure) *AggregateRelBuilder {
+	return &AggregateRelBuilder{input: input, measures: measures}
+}
+
+type AggregateRelBuilder struct {
+	input               Rel
+	measures            []AggRelMeasure
+	groupingExpressions []expr.Expression
+	groupingReferences  [][]uint32
+}
+
+// AddExpression adds an expression to the expression map and returns an expression reference.
+func (arb *AggregateRelBuilder) AddExpression(e expr.Expression) uint32 {
+	for idx, expr := range arb.groupingExpressions {
+		if expr == e {
+			return uint32(idx)
+		}
+	}
+
+	arb.groupingExpressions = append(arb.groupingExpressions, e)
+	return uint32(len(arb.groupingExpressions) - 1)
+}
+
+// maxGroupingSize is the maximum allowed size for the grouping references in the AddCube API.
+const maxGroupingSize = 20
+
+// AddCube generates all combinations (subsets) of the group represented by the set of expressionReferences and appends them to groupingReferences.
+// It uses the power set to generate all possible subsets and adds them to the groupingReferences.
+// If the length of expressionReferences exceeds maxGroupingSize, an error is returned to avoid excessive computation.
+func (arb *AggregateRelBuilder) AddCube(expressionReferences []uint32) error {
+	// Ensure the input size is within allowed limits
+	if len(expressionReferences) > maxGroupingSize {
+		return errCubeGroupingSizeLimit
+	}
+
+	// Total combinations in the power set (2^n)
+	totalCombinations := 1 << len(expressionReferences)
+
+	// Generate each subset based on the binary representation of the combination index
+	for combinationIndex := 1; combinationIndex < totalCombinations; combinationIndex++ {
+		group := extractGroup(expressionReferences, combinationIndex)
+		arb.groupingReferences = append(arb.groupingReferences, group)
+	}
+
+	return nil
+}
+
+// extractGroup generates a subset of expressionReferences based on the binary representation of combinationIndex.
+// For each bit set to 1 in combinationIndex, the corresponding element from expressionReferences is included in the subset.
+func extractGroup(expressionReferences []uint32, combinationIndex int) []uint32 {
+	var group []uint32
+	for bit := 0; bit < len(expressionReferences); bit++ {
+		if (combinationIndex & (1 << bit)) != 0 {
+			group = append(group, expressionReferences[bit])
+		}
+	}
+	return group
+}
+
+// AddRollup constructs the rollup grouping strategy from the provided grouping references.
+func (arb *AggregateRelBuilder) AddRollup(groupingReferences []uint32) {
+	for i := len(groupingReferences); i > 0; i-- {
+		rollupSet := groupingReferences[:i]
+		arb.groupingReferences = append(arb.groupingReferences, rollupSet)
+	}
+}
+
+// AddGroupingSet adds a new grouping set based on the provided grouping references.
+func (arb *AggregateRelBuilder) AddGroupingSet(groupingReferences []uint32) {
+	arb.groupingReferences = append(arb.groupingReferences, groupingReferences)
+}
+
+func (arb *AggregateRelBuilder) ReplaceInput(rel *Rel) {
+	arb.input = *rel
+}
+
+func (arb *AggregateRelBuilder) ClearMeasures() {
+	arb.measures = nil
+}
+
+func (arb *AggregateRelBuilder) ClearGrouping() {
+	arb.groupingExpressions = nil
+	arb.groupingReferences = nil
+}
+
+func (arb *AggregateRelBuilder) Build() (*AggregateRel, error) {
+	if err := arb.validate(); err != nil {
+		return nil, err
+	}
+
+	aggregateRel := &AggregateRel{
+		RelCommon: RelCommon{},
+	}
+	aggregateRel.SetInput(arb.input)
+	aggregateRel.SetMeasures(arb.measures)
+	aggregateRel.SetGroupingExpressions(arb.groupingExpressions)
+	aggregateRel.SetGroupingReferences(arb.groupingReferences)
+
+	return aggregateRel, nil
+}
+
+func (arb *AggregateRelBuilder) validate() error {
+	if arb.input == nil {
+		return errNilInputRel
+	}
+
+	if len(arb.measures) == 0 && len(arb.groupingReferences) == 0 {
+		return errNoGroupingOrMeasure
+	}
+
+	if len(arb.measures) == 0 && len(arb.groupingExpressions) == 0 {
+		return errNoGroupingExpression
+	}
+
+	if slices.ContainsFunc(arb.groupingExpressions, func(e expr.Expression) bool {
+		return e == nil
+	}) {
+		return errNoGroupingExpression
+	}
+
+	for _, refList := range arb.groupingReferences {
+		for _, ref := range refList {
+			if ref >= uint32(len(arb.groupingExpressions)) {
+				return errInvalidGroupingIndex
+			}
+		}
+	}
+
+	return nil
+}
+
+func (b *builder) InPredicateSubquery(needles []expr.Expression, haystack Rel) (*InPredicateSubquery, error) {
+	if haystack == nil {
+		return nil, errNilInputRel
+	}
+
+	if len(needles) == 0 {
+		return nil, fmt.Errorf("%w: IN predicate subquery must have at least one needle expression",
+			substraitgo.ErrInvalidExpr)
+	}
+
+	for i, needle := range needles {
+		if needle == nil {
+			return nil, fmt.Errorf("%w: needle expression %d cannot be nil",
+				substraitgo.ErrInvalidExpr, i)
+		}
+	}
+
+	// Validate that the number of needle expressions matches the number of columns in the haystack
+	haystackSchema := haystack.RecordType()
+	if len(needles) != int(haystackSchema.FieldCount()) {
+		return nil, fmt.Errorf("%w: number of needle expressions (%d) must match number of columns in haystack (%d)",
+			substraitgo.ErrInvalidExpr, len(needles), haystackSchema.FieldCount())
+	}
+
+	return NewInPredicateSubquery(needles, haystack), nil
+}
+
+// SetPredicateSubquery creates a subquery that tests for the existence or uniqueness of rows
+// in the input relation.
+func (b *builder) SetPredicateSubquery(input Rel, predicateOp SetPredicateOp) (*SetPredicateSubquery, error) {
+	if input == nil {
+		return nil, errNilInputRel
+	}
+
+	if predicateOp == SetPredicateOpUnspecified {
+		return nil, fmt.Errorf("predicateOp must be specified")
+	}
+
+	return NewSetPredicateSubquery(
+		predicateOp,
+		input,
+	), nil
+}
+
+func (b *builder) ScalarSubquery(input Rel) (*ScalarSubquery, error) {
+	if input == nil {
+		return nil, errNilInputRel
+	}
+
+	return NewScalarSubquery(input), nil
+}
+
+// SetComparisonSubquery creates a subquery that compares a single expression against
+// a set of values from a relation using ANY or ALL operations with comparison operators.
+// The reductionOp determines whether to use ANY or ALL semantics, and the comparisonOp
+// specifies the comparison operator (e.g., =, !=, <, >, <=, >=).
+func (b *builder) SetComparisonSubquery(
+	left expr.Expression,
+	right Rel,
+	reductionOp SetComparisonReductionOp,
+	comparisonOp SetComparisonOp,
+) (*SetComparisonSubquery, error) {
+	if reductionOp == SetComparisonReductionOpUnspecified {
+		return nil, fmt.Errorf("reductionOp must be specified")
+	}
+	if comparisonOp == SetComparisonOpUnspecified {
+		return nil, fmt.Errorf("comparisonOp must be specified")
+	}
+
+	if left == nil {
+		return nil, errNilInputRel
+	}
+	if right == nil {
+		return nil, errNilInputRel
+	}
+
+	return NewSetComparisonSubquery(
+		reductionOp,
+		comparisonOp,
+		left,
+		right,
+	), nil
+}
+
+func (b *builder) ExtensionSingle(input Rel, definition ExtensionRelDefinition) (*ExtensionSingleRel, error) {
+	if input == nil {
+		return nil, errNilInputRel
+	}
+
+	if definition == nil {
+		return nil, errNilDefinition
+	}
+
+	return &ExtensionSingleRel{
+		RelCommon:  RelCommon{},
+		input:      input,
+		definition: definition,
+	}, nil
+}
+
+func (b *builder) ExtensionLeaf(definition ExtensionRelDefinition) (*ExtensionLeafRel, error) {
+	if definition == nil {
+		return nil, errNilDefinition
+	}
+
+	return &ExtensionLeafRel{
+		RelCommon:  RelCommon{},
+		definition: definition,
+	}, nil
+}
+
+func (b *builder) ExtensionMulti(inputs []Rel, definition ExtensionRelDefinition) (*ExtensionMultiRel, error) {
+	if len(inputs) == 0 {
+		return nil, errNilInputRel
+	}
+
+	for _, input := range inputs {
+		if input == nil {
+			return nil, errNilInputRel
+		}
+	}
+
+	if definition == nil {
+		return nil, errNilDefinition
+	}
+
+	return &ExtensionMultiRel{
+		RelCommon:  RelCommon{},
+		inputs:     inputs,
+		definition: definition,
+	}, nil
+}

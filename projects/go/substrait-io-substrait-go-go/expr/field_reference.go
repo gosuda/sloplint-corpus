@@ -1,0 +1,518 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package expr
+
+import (
+	"fmt"
+	"slices"
+	"strings"
+
+	substraitgo "github.com/substrait-io/substrait-go/v9"
+	"github.com/substrait-io/substrait-go/v9/types"
+)
+
+// RootRefType is a marker interface for types that can be used as a Root
+// reference in a FieldReference.
+//
+// A field reference is composed of two parts: a Root reference, which is the
+// output of an expression in this relation or a previous one, and a
+// ReferenceSegment or MaskedExpression, which allows referencing data within
+// that data structure - e.g. a field in a struct, or a value in a list or map.
+type RootRefType interface {
+	isRootRef()
+}
+
+var RootReference RootRefType
+
+// TODO (#198): represent this as a struct to better match format of LambdaParamterReference
+type OuterReference uint32
+
+func (OuterReference) isRootRef() {}
+
+// LambdaParameterReference is a root reference type for accessing lambda parameters
+// within a lambda body expression. StepsOut indicates how many lambda boundaries
+// to traverse up (0 = current lambda, 1 = outer lambda, etc.)
+type LambdaParameterReference struct {
+	StepsOut uint32
+}
+
+func (LambdaParameterReference) isRootRef() {}
+
+type ReferenceSegment interface {
+	Reference
+	fmt.Stringer
+	GetChild() ReferenceSegment
+	GetType(types.Type) (types.Type, error)
+	Equals(ReferenceSegment) bool
+}
+
+func FlattenRefSegments(refs ...ReferenceSegment) ReferenceSegment {
+	if len(refs) == 0 {
+		return nil
+	}
+
+	if len(refs) == 1 {
+		return refs[0]
+	}
+
+	out, cur := refs[0], refs[0]
+	for _, r := range refs[1:] {
+		switch parent := cur.(type) {
+		case *MapKeyRef:
+			parent.Child = r
+		case *StructFieldRef:
+			parent.Child = r
+		case *ListElementRef:
+			parent.Child = r
+		}
+		cur = r
+	}
+
+	return out
+}
+
+type MapKeyRef struct {
+	MapKey Literal
+	Child  ReferenceSegment
+}
+
+func NewMapKeyRef(key Literal) *MapKeyRef { return &MapKeyRef{MapKey: key} }
+
+func (r *MapKeyRef) String() string {
+	var c string
+	if r.Child != nil {
+		c = r.Child.String()
+	}
+	return ".[" + r.MapKey.String() + "]" + c
+}
+
+func (r *MapKeyRef) GetType(parentType types.Type) (types.Type, error) {
+	mt, ok := parentType.(*types.MapType)
+	if !ok {
+		return nil, substraitgo.ErrInvalidType
+	}
+
+	if !r.MapKey.GetType().Equals(mt.Key) {
+		return nil, substraitgo.ErrInvalidType
+	}
+
+	if r.Child != nil {
+		return r.Child.GetType(mt.Value)
+	}
+
+	return mt.Value, nil
+}
+func (r *MapKeyRef) GetChild() ReferenceSegment { return r.Child }
+func (r *MapKeyRef) Equals(rhs ReferenceSegment) bool {
+	if rhs, ok := rhs.(*MapKeyRef); ok {
+		if !r.MapKey.Equals(rhs.MapKey) {
+			return false
+		}
+
+		if r.Child == rhs.Child {
+			// both point to the same object or both are nil
+			return true
+		}
+
+		if (r.Child == nil && rhs.Child != nil) ||
+			(r.Child != nil && rhs.Child == nil) {
+			return false
+		}
+
+		return r.Child.Equals(rhs.Child)
+	}
+	return false
+}
+
+func (*MapKeyRef) isRefType() {}
+
+type StructFieldRef struct {
+	Field int32
+	Child ReferenceSegment
+}
+
+func NewStructFieldRef(field int32) *StructFieldRef { return &StructFieldRef{Field: field} }
+
+func (r *StructFieldRef) String() string {
+	var c string
+	if r.Child != nil {
+		c = r.Child.String()
+	}
+
+	return fmt.Sprintf(".field(%d)%s", r.Field, c)
+}
+
+func (r *StructFieldRef) GetType(parentType types.Type) (types.Type, error) {
+	st, ok := parentType.(*types.StructType)
+	if !ok {
+		return nil, substraitgo.ErrInvalidType
+	}
+
+	if r.Field < 0 || int(r.Field) >= len(st.Types) {
+		return nil, substraitgo.ErrInvalidType
+	}
+
+	if r.Child != nil {
+		return r.Child.GetType(st.Types[r.Field])
+	}
+
+	return st.Types[r.Field], nil
+}
+
+func (r *StructFieldRef) GetChild() ReferenceSegment { return r.Child }
+func (r *StructFieldRef) Equals(rhs ReferenceSegment) bool {
+	if rhs, ok := rhs.(*StructFieldRef); ok {
+		if r.Field != rhs.Field {
+			return false
+		}
+
+		if r.Child == rhs.Child {
+			// both point to the same object or both are nil
+			return true
+		}
+
+		if (r.Child == nil && rhs.Child != nil) ||
+			(r.Child != nil && rhs.Child == nil) {
+			return false
+		}
+
+		return r.Child.Equals(rhs.Child)
+	}
+
+	return false
+}
+
+func (*StructFieldRef) isRefType() {}
+
+type ListElementRef struct {
+	Offset int32
+	Child  ReferenceSegment
+}
+
+func NewListElemRef(offset int32) *ListElementRef { return &ListElementRef{Offset: offset} }
+
+func (r *ListElementRef) String() string {
+	var c string
+	if r.Child != nil {
+		c = r.Child.String()
+	}
+	return fmt.Sprintf(".[%d]%s", r.Offset, c)
+}
+
+func (r *ListElementRef) GetType(parentType types.Type) (types.Type, error) {
+	lt, ok := parentType.(*types.ListType)
+	if !ok {
+		return nil, substraitgo.ErrInvalidType
+	}
+
+	if r.Child != nil {
+		return r.Child.GetType(lt.Type)
+	}
+	return lt.Type, nil
+}
+
+func (r *ListElementRef) GetChild() ReferenceSegment { return r.Child }
+func (r *ListElementRef) Equals(rhs ReferenceSegment) bool {
+	if rhs, ok := rhs.(*ListElementRef); ok {
+		if r.Offset != rhs.Offset {
+			return false
+		}
+
+		if r.Child == rhs.Child {
+			// both point to the same object or both are nil
+			return true
+		}
+
+		if (r.Child == nil && rhs.Child != nil) ||
+			(r.Child != nil && rhs.Child == nil) {
+			return false
+		}
+
+		return r.Child.Equals(rhs.Child)
+	}
+
+	return false
+}
+func (*ListElementRef) isRefType() {}
+
+// MaskExpression is a reference that takes an existing subtype and
+// selectively removes fields from it. For example, one might initially
+// have an inner struct with 100 fields, but a particular operation only
+// needs to interact with 2 of those 100 fields. In this situation, one
+// would use a mask expression to eliminate the 98 fields that are not
+// relevant to the rest of the operations pipeline.
+//
+// Note that this does not fundamentally alter the structure of data
+// beyond the elimination of unnecessary elements.
+type MaskExpression struct {
+	sel              MaskStructSelect
+	maintainSingular bool
+}
+
+func (*MaskExpression) isRefType() {}
+func (e *MaskExpression) MaintainSingularStruct() bool {
+	return e.maintainSingular
+}
+
+func (e *MaskExpression) Select() MaskStructSelect {
+	return slices.Clone(e.sel)
+}
+
+type MaskSelect interface {
+}
+
+type MaskStructSelect []MaskStructItem
+
+type MaskStructItem struct {
+	field int32
+	child MaskSelect
+}
+
+func (m *MaskStructItem) Field() int32      { return m.field }
+func (m *MaskStructItem) Child() MaskSelect { return m.child }
+
+type MaskListSelect struct {
+	selection []MaskListSelectItem
+	child     MaskSelect
+}
+
+func (m *MaskListSelect) Child() MaskSelect { return m.child }
+func (m *MaskListSelect) Selection() []MaskListSelectItem {
+	return slices.Clone(m.selection)
+}
+
+type MaskListSelectItem interface {
+}
+
+// MaskListElement selects a single element of a list by its field index, mirroring the fields of
+// the Substrait mask expression ListElement message.
+type MaskListElement struct {
+	Field int32
+}
+
+func (m *MaskListElement) GetField() int32 {
+	return m.Field
+}
+
+// MaskListSlice selects a contiguous range of list elements by start and end bounds, mirroring the
+// fields of the Substrait mask expression ListSlice message.
+type MaskListSlice struct {
+	Start int32
+	End   int32
+}
+
+func (m *MaskListSlice) GetBounds() (start, end int32) {
+	return m.Start, m.End
+}
+
+type MapSelectKind int8
+
+const (
+	MapSelectKey MapSelectKind = iota
+	MapSelectExpr
+)
+
+type MaskMapSelect struct {
+	child MaskSelect
+	kind  MapSelectKind
+	key   string
+}
+
+func (m *MaskMapSelect) KeyKind() MapSelectKind { return m.kind }
+func (m *MaskMapSelect) Key() string            { return m.key }
+
+func (m *MaskMapSelect) Child() MaskSelect {
+	return m.child
+}
+
+type Reference interface {
+	isRefType()
+}
+
+type FieldReference struct {
+	Reference Reference
+	Root      RootRefType
+
+	knownType types.Type
+}
+
+func NewRootFieldRef(ref Reference, baseSchema *types.RecordType) (*FieldReference, error) {
+	return NewFieldRef(RootReference, ref, baseSchema)
+}
+
+// NewRootFieldRefFromType creates a new field reference with a specific known type.  Prefer using NewRootFieldRef.
+func NewRootFieldRefFromType(ref Reference, t types.Type) (*FieldReference, error) {
+	return NewFieldRefFromType(RootReference, ref, t)
+}
+
+func NewFieldRef(root RootRefType, ref Reference, baseSchema *types.RecordType) (*FieldReference, error) {
+	if ref != nil && root == RootReference && baseSchema == nil {
+		return nil, fmt.Errorf("%w: must provide the base schema to create a root field ref",
+			substraitgo.ErrInvalidExpr)
+	}
+
+	switch rt := ref.(type) {
+	case ReferenceSegment:
+		var rootType types.Type
+		if root == RootReference {
+			rootType = baseSchema.AsStructType()
+		} else if rootExpr, ok := root.(Expression); ok {
+			rootType = rootExpr.GetType()
+		} else {
+			return nil, fmt.Errorf("%w: unknown root reference type %v",
+				substraitgo.ErrInvalidExpr, root)
+		}
+
+		typ, err := rt.GetType(rootType)
+		if err != nil {
+			return nil, fmt.Errorf("error resolving ref type: %w", err)
+		}
+		return &FieldReference{
+			Reference: ref,
+			Root:      root,
+			knownType: typ,
+		}, nil
+	case *MaskExpression:
+	}
+
+	return nil, substraitgo.ErrNotImplemented
+}
+
+// NewFieldRefFromType creates a new field reference with a specific known type.  Prefer using NewFieldRef.
+func NewFieldRefFromType(root RootRefType, ref Reference, t types.Type) (*FieldReference, error) {
+	switch ref.(type) {
+	case ReferenceSegment:
+		if root == RootReference {
+			// Nothing to do.
+		} else if _, ok := root.(Expression); ok {
+			// Nothing to do.
+		} else {
+			return nil, fmt.Errorf("%w: unknown root reference type %v",
+				substraitgo.ErrInvalidExpr, root)
+		}
+
+		return &FieldReference{
+			Reference: ref,
+			Root:      root,
+			knownType: t,
+		}, nil
+	case *MaskExpression:
+	}
+
+	return nil, substraitgo.ErrNotImplemented
+}
+
+func NewFieldReference(root RootRefType, ref Reference, knownType types.Type) *FieldReference {
+	return &FieldReference{Root: root, Reference: ref, knownType: knownType}
+}
+
+// NewMaskExpression rebuilds a MaskExpression from decoded parts. It exists as a
+// construction seam for decoding; there is no builder equivalent. (issue #358)
+func NewMaskExpression(sel MaskStructSelect, maintainSingular bool) *MaskExpression {
+	return &MaskExpression{sel: sel, maintainSingular: maintainSingular}
+}
+
+// NewMaskStructItem rebuilds a MaskStructItem from decoded parts. It exists as a
+// construction seam for decoding; there is no builder equivalent. (issue #358)
+func NewMaskStructItem(field int32, child MaskSelect) MaskStructItem {
+	return MaskStructItem{field: field, child: child}
+}
+
+// NewMaskListSelect rebuilds a MaskListSelect from decoded parts. It exists as a
+// construction seam for decoding; there is no builder equivalent. (issue #358)
+func NewMaskListSelect(selection []MaskListSelectItem, child MaskSelect) *MaskListSelect {
+	return &MaskListSelect{selection: selection, child: child}
+}
+
+// NewMaskMapSelect rebuilds a MaskMapSelect from decoded parts. It exists as a
+// construction seam for decoding; there is no builder equivalent. (issue #358)
+func NewMaskMapSelect(kind MapSelectKind, key string, child MaskSelect) *MaskMapSelect {
+	return &MaskMapSelect{kind: kind, key: key, child: child}
+}
+
+func (*FieldReference) isRootRef() {}
+
+func (f *FieldReference) String() string {
+	var b strings.Builder
+	if rootExpr, ok := f.Root.(Expression); ok {
+		b.WriteString("[root:(")
+		b.WriteString(rootExpr.String())
+		b.WriteString(")]")
+	} else if outerRef, ok := f.Root.(OuterReference); ok {
+		fmt.Fprintf(&b, "[outerRef:%d]", outerRef)
+	} else if lambdaRef, ok := f.Root.(LambdaParameterReference); ok {
+		fmt.Fprintf(&b, "[lambdaParamRef:%d]", lambdaRef.StepsOut)
+	}
+
+	var typ string
+	if f.knownType != nil {
+		typ = " => " + f.knownType.String()
+	}
+	return b.String() + f.Reference.(ReferenceSegment).String() + typ
+}
+
+func (f *FieldReference) Equals(rhs Expression) bool {
+	if rhs, ok := rhs.(*FieldReference); ok {
+		switch root := f.Root.(type) {
+		case OuterReference:
+			rhsRoot, ok := rhs.Root.(OuterReference)
+			if !ok {
+				return false
+			}
+
+			if rhsRoot != root {
+				return false
+			}
+		case LambdaParameterReference:
+			rhsRoot, ok := rhs.Root.(LambdaParameterReference)
+			if !ok {
+				return false
+			}
+			if rhsRoot.StepsOut != root.StepsOut {
+				return false
+			}
+		case Expression:
+			rhsExpr, ok := rhs.Root.(Expression)
+			if !ok {
+				return false
+			}
+
+			if !root.Equals(rhsExpr) {
+				return false
+			}
+		default:
+			if rhs.Root != RootReference {
+				return false
+			}
+		}
+
+		switch ref := f.Reference.(type) {
+		case ReferenceSegment:
+			rhs, ok := rhs.Reference.(ReferenceSegment)
+			if !ok {
+				return false
+			}
+
+			return ref.Equals(rhs)
+		case *MaskExpression:
+			rhs, ok := rhs.Reference.(*MaskExpression)
+			if !ok {
+				return false
+			}
+
+			return ref == rhs
+		}
+	}
+
+	return false
+}
+
+func (f *FieldReference) GetType() types.Type {
+	return f.knownType
+}
+
+func (f *FieldReference) Visit(v VisitFunc) Expression {
+	return f
+}
+
+func (*FieldReference) IsScalar() bool { return true }

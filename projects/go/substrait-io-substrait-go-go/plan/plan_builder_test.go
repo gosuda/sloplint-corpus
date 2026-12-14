@@ -1,0 +1,877 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package plan_test
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	substraitgo "github.com/substrait-io/substrait-go/v9"
+	"github.com/substrait-io/substrait-go/v9/expr"
+	"github.com/substrait-io/substrait-go/v9/extensions"
+	"github.com/substrait-io/substrait-go/v9/plan"
+	"github.com/substrait-io/substrait-go/v9/types"
+	"google.golang.org/protobuf/types/known/anypb"
+	"google.golang.org/protobuf/types/known/wrapperspb"
+)
+
+var baseSchema = types.NamedStruct{Names: []string{"a", "b"},
+	Struct: types.StructType{
+		Nullability: types.NullabilityRequired,
+		Types: []types.Type{
+			&types.StringType{Nullability: types.NullabilityRequired},
+			&types.Float32Type{Nullability: types.NullabilityRequired},
+		},
+	}}
+
+var baseSchema2 = types.NamedStruct{Names: []string{"x", "y"},
+	Struct: types.StructType{
+		Nullability: types.NullabilityRequired,
+		Types: []types.Type{
+			&types.Int32Type{Nullability: types.NullabilityRequired},
+			&types.BooleanType{Nullability: types.NullabilityRequired},
+		},
+	}}
+
+var baseSchemaReverse = types.NamedStruct{Names: []string{"x", "y"},
+	Struct: types.StructType{
+		Nullability: types.NullabilityRequired,
+		Types: []types.Type{
+			&types.Float32Type{Nullability: types.NullabilityRequired},
+			&types.StringType{Nullability: types.NullabilityRequired},
+		},
+	}}
+
+func TestBuildEmitOutOfRangePlan(t *testing.T) {
+	b := plan.NewBuilderDefault()
+	root := b.NamedScan([]string{"test"}, baseSchema)
+	_, err := root.Remap(2)
+	assert.ErrorIs(t, err, substraitgo.ErrInvalidRel)
+	assert.ErrorContains(t, err, "output mapping index out of range")
+}
+
+func TestMappingOfMapping(t *testing.T) {
+	b := plan.NewBuilderDefault()
+	ns := b.NamedScan([]string{"test"}, baseSchema)
+	newRel, err := ns.Remap(1, 0)
+	assert.NoError(t, err)
+	assert.Equal(t, "struct<fp32, string>", newRel.RecordType().String())
+	newRel2, err := newRel.Remap(1)
+	assert.NoError(t, err)
+	assert.Equal(t, "struct<string>", newRel2.RecordType().String())
+}
+
+func TestMappingOfMappingResultingInDirectOrder(t *testing.T) {
+	b := plan.NewBuilderDefault()
+	ns := b.NamedScan([]string{"mystring, myfloat"}, baseSchema)
+	newRel, err := ns.Remap(1, 0)
+	assert.NoError(t, err)
+	assert.Equal(t, "struct<fp32, string>", newRel.RecordType().String())
+	newRel2, err := newRel.Remap(1, 0)
+	assert.NoError(t, err)
+	assert.Equal(t, "struct<string, fp32>", newRel2.RecordType().String())
+	assert.Equal(t, []int32(nil), newRel2.OutputMapping())
+}
+
+func TestFailedMappingOfMapping(t *testing.T) {
+	b := plan.NewBuilderDefault()
+	ns := b.NamedScan([]string{"test"}, baseSchema)
+	newRel, err := ns.Remap(1, 0)
+	assert.NoError(t, err)
+	assert.Equal(t, "struct<fp32, string>", newRel.RecordType().String())
+	_, err = newRel.Remap(-1)
+	assert.ErrorContains(t, err, "output mapping index out of range")
+}
+
+func TestAggregateNoGrouping(t *testing.T) {
+	b := plan.NewBuilderDefault()
+	aggCount, err := b.AggregateFn(extensions.SubstraitDefaultURNPrefix+"functions_aggregate_generic",
+		"count", nil)
+	require.NoError(t, err)
+	scan := b.NamedScan([]string{"test"}, baseSchema)
+
+	root, err := b.AggregateExprs(scan, []plan.AggRelMeasure{b.Measure(aggCount, nil)})
+	require.NoError(t, err)
+
+	p, err := b.Plan(root, []string{"cnt"})
+	require.NoError(t, err)
+	assert.Equal(t, "NSTRUCT<cnt: i64>", p.GetRoots()[0].RecordType().String())
+}
+
+func TestAggregateRelErrors(t *testing.T) {
+	b := plan.NewBuilderDefault()
+	_, err := b.AggregateColumns(nil, nil)
+	assert.ErrorIs(t, err, substraitgo.ErrInvalidRel)
+	assert.ErrorContains(t, err, "input Relation must not be nil")
+
+	_, err = b.AggregateExprs(nil, nil)
+	assert.ErrorIs(t, err, substraitgo.ErrInvalidRel)
+	assert.ErrorContains(t, err, "input Relation must not be nil")
+
+	scan := b.NamedScan([]string{"test"}, baseSchema)
+
+	_, err = b.AggregateColumns(scan, nil)
+	assert.ErrorIs(t, err, substraitgo.ErrInvalidRel)
+	assert.ErrorContains(t, err, "must have at least one grouping expression or measure")
+
+	_, err = b.AggregateExprs(scan, nil)
+	assert.ErrorIs(t, err, substraitgo.ErrInvalidRel)
+	assert.ErrorContains(t, err, "must have at least one grouping expression or measure")
+
+	_, err = b.AggregateExprs(scan, nil, nil)
+	assert.ErrorIs(t, err, substraitgo.ErrInvalidRel)
+	assert.ErrorContains(t, err, "groupings cannot contain empty expression list or nil expression")
+
+	_, err = b.AggregateExprs(scan, nil, []expr.Expression{nil})
+	assert.ErrorIs(t, err, substraitgo.ErrInvalidRel)
+	assert.ErrorContains(t, err, "groupings cannot contain empty expression list or nil expression")
+
+	_, err = b.AggregateColumns(scan, nil, -1)
+	assert.ErrorIs(t, err, substraitgo.ErrInvalidArg)
+	assert.ErrorContains(t, err, "cannot create field ref index -1")
+
+	aggregateRel, err := b.AggregateColumns(scan, nil, 0)
+	assert.NoError(t, err)
+	_, err = aggregateRel.Remap([]int32{-1, 5}...)
+	assert.ErrorIs(t, err, substraitgo.ErrInvalidRel)
+	assert.ErrorContains(t, err, "output mapping index out of range")
+
+	acr, err := b.AggregateColumns(scan, nil, 0)
+	assert.NoError(t, err)
+	_, err = acr.Remap(-1, 5)
+	assert.ErrorIs(t, err, substraitgo.ErrInvalidRel)
+	assert.ErrorContains(t, err, "output mapping index out of range")
+
+	ref, _ := b.RootFieldRef(scan, 0)
+	aggregateRel, err = b.AggregateExprs(scan, nil, []expr.Expression{ref})
+	assert.NoError(t, err)
+	_, err = aggregateRel.Remap([]int32{5, -1}...)
+	assert.ErrorIs(t, err, substraitgo.ErrInvalidRel)
+	assert.ErrorContains(t, err, "output mapping index out of range")
+
+	ref, _ = b.RootFieldRef(scan, 0)
+	ae, err := b.AggregateExprs(scan, nil, []expr.Expression{ref})
+	assert.NoError(t, err)
+	_, err = ae.Remap(5, -1)
+	assert.ErrorIs(t, err, substraitgo.ErrInvalidRel)
+	assert.ErrorContains(t, err, "output mapping index out of range")
+
+	aggregateRel, err = b.AggregateExprs(scan, nil, []expr.Expression{ref})
+	assert.NoError(t, err)
+	_, err = aggregateRel.Remap([]int32{1}...)
+	assert.ErrorIs(t, err, substraitgo.ErrInvalidRel)
+	assert.ErrorContains(t, err, "output mapping index out of range")
+
+	ae, err = b.AggregateExprs(scan, nil, []expr.Expression{ref})
+	assert.NoError(t, err)
+	_, err = ae.Remap(1)
+	assert.ErrorIs(t, err, substraitgo.ErrInvalidRel)
+	assert.ErrorContains(t, err, "output mapping index out of range")
+
+	aggregateRel, err = b.AggregateExprs(scan, nil, []expr.Expression{ref})
+	assert.NoError(t, err)
+	_, err = aggregateRel.Remap([]int32{0}...)
+	assert.NoError(t, err)
+	ae, err = b.AggregateExprs(scan, nil, []expr.Expression{ref})
+	assert.NoError(t, err)
+	_, err = ae.Remap(0)
+	assert.NoError(t, err)
+
+	aggregateRel, err = b.AggregateColumns(scan, nil, 0)
+	assert.NoError(t, err)
+	_, err = aggregateRel.Remap([]int32{0}...)
+	assert.NoError(t, err)
+	ae, err = b.AggregateColumns(scan, nil, 0)
+	assert.NoError(t, err)
+	_, err = ae.Remap(0)
+	assert.NoError(t, err)
+}
+
+func TestCrossRelErrors(t *testing.T) {
+	b := plan.NewBuilderDefault()
+
+	left := b.NamedScan([]string{"test"}, baseSchema)
+	right := b.NamedScan([]string{"test2"}, baseSchema2)
+
+	_, err := b.Cross(nil, right)
+	assert.ErrorIs(t, err, substraitgo.ErrInvalidRel)
+	assert.ErrorContains(t, err, "input Relation must not be nil")
+
+	_, err = b.Cross(left, nil)
+	assert.ErrorIs(t, err, substraitgo.ErrInvalidRel)
+	assert.ErrorContains(t, err, "input Relation must not be nil")
+
+	c, err := b.Cross(left, right)
+	assert.NoError(t, err)
+	_, err = c.Remap(-1)
+	assert.ErrorIs(t, err, substraitgo.ErrInvalidRel)
+	assert.ErrorContains(t, err, "output mapping index out of range")
+
+	c, err = b.Cross(left, right)
+	assert.NoError(t, err)
+	_, err = c.Remap(5)
+	assert.ErrorIs(t, err, substraitgo.ErrInvalidRel)
+	assert.ErrorContains(t, err, "output mapping index out of range")
+
+	// Output is length 2 + 2
+	c, err = b.Cross(left, right)
+	assert.NoError(t, err)
+	_, err = c.Remap(2, 3)
+	assert.NoError(t, err)
+}
+
+func TestFetchRelErrors(t *testing.T) {
+	b := plan.NewBuilderDefault()
+
+	zeroExpr := expr.Expression(expr.NewPrimitiveLiteral(int64(0), false))
+
+	_, err := b.Fetch(nil, zeroExpr, zeroExpr)
+	assert.ErrorIs(t, err, substraitgo.ErrInvalidRel)
+	assert.ErrorContains(t, err, "input Relation must not be nil")
+
+	scan := b.NamedScan([]string{"test"}, types.NamedStruct{
+		Names: []string{"a"},
+		Struct: types.StructType{
+			Nullability: types.NullabilityRequired,
+			Types: []types.Type{
+				&types.StringType{Nullability: types.NullabilityRequired}},
+		},
+	})
+
+	f, err := b.Fetch(scan, zeroExpr, zeroExpr)
+	assert.NoError(t, err)
+	_, err = f.Remap(-1)
+	assert.ErrorIs(t, err, substraitgo.ErrInvalidRel)
+	assert.ErrorContains(t, err, "output mapping index out of range")
+
+	f, err = b.Fetch(scan, zeroExpr, zeroExpr)
+	assert.NoError(t, err)
+	_, err = f.Remap(2)
+	assert.ErrorIs(t, err, substraitgo.ErrInvalidRel)
+	assert.ErrorContains(t, err, "output mapping index out of range")
+}
+
+func TestFetchRelTypeErrors(t *testing.T) {
+	b := plan.NewBuilderDefault()
+	scan := b.NamedScan([]string{"test"}, types.NamedStruct{
+		Names: []string{"a", "b"},
+		Struct: types.StructType{
+			Nullability: types.NullabilityRequired,
+			Types: []types.Type{
+				&types.StringType{Nullability: types.NullabilityRequired},
+				&types.BooleanType{Nullability: types.NullabilityRequired},
+			},
+		},
+	})
+
+	strExpr := expr.Expression(expr.NewPrimitiveLiteral("hello", false))
+
+	_, err := b.Fetch(scan, strExpr, nil)
+	assert.ErrorIs(t, err, substraitgo.ErrInvalidArg)
+	assert.ErrorContains(t, err, "offset for Fetch Relation must yield an integer type")
+
+	_, err = b.Fetch(scan, nil, strExpr)
+	assert.ErrorIs(t, err, substraitgo.ErrInvalidArg)
+	assert.ErrorContains(t, err, "count for Fetch Relation must yield an integer type")
+
+	// All four integer widths should be accepted.
+	i8 := expr.Expression(expr.NewPrimitiveLiteral(int8(1), false))
+	i16 := expr.Expression(expr.NewPrimitiveLiteral(int16(1), false))
+	i32 := expr.Expression(expr.NewPrimitiveLiteral(int32(1), false))
+	i64 := expr.Expression(expr.NewPrimitiveLiteral(int64(10), false))
+
+	for _, e := range []expr.Expression{i8, i16, i32, i64} {
+		_, err = b.Fetch(scan, e, e)
+		assert.NoError(t, err)
+	}
+}
+func TestFilterRelationErrors(t *testing.T) {
+	b := plan.NewBuilderDefault()
+
+	_, err := b.Filter(nil, nil)
+	assert.ErrorIs(t, err, substraitgo.ErrInvalidRel)
+	assert.ErrorContains(t, err, "input Relation must not be nil")
+
+	scan := b.NamedScan([]string{"test"}, types.NamedStruct{
+		Names: []string{"a"},
+		Struct: types.StructType{
+			Nullability: types.NullabilityRequired,
+			Types: []types.Type{
+				&types.StringType{Nullability: types.NullabilityNullable},
+				&types.BooleanType{Nullability: types.NullabilityNullable}},
+		},
+	})
+
+	_, err = b.Filter(scan, nil)
+	assert.ErrorIs(t, err, substraitgo.ErrInvalidRel)
+	assert.ErrorContains(t, err, "cannot use nil condition in filter relation")
+
+	refStr, _ := b.RootFieldRef(scan, 0)
+	refBool, _ := b.RootFieldRef(scan, 1)
+
+	_, err = b.Filter(scan, refStr)
+	assert.ErrorIs(t, err, substraitgo.ErrInvalidArg)
+	assert.ErrorContains(t, err, "condition for Filter Relation must yield boolean, not string")
+
+	f, err := b.Filter(scan, refBool)
+	assert.NoError(t, err)
+	_, err = f.Remap(-1)
+	assert.ErrorIs(t, err, substraitgo.ErrInvalidRel)
+	assert.ErrorContains(t, err, "output mapping index out of range")
+
+	f, err = b.Filter(scan, refBool)
+	assert.NoError(t, err)
+	_, err = f.Remap(3)
+	assert.ErrorIs(t, err, substraitgo.ErrInvalidRel)
+	assert.ErrorContains(t, err, "output mapping index out of range")
+}
+
+func TestJoinAndFilter(t *testing.T) {
+	b := plan.NewBuilderDefault()
+
+	left := b.NamedScan([]string{"left"}, baseSchema)
+	right := b.NamedScan([]string{"right"}, baseSchema2)
+
+	f1, err := b.JoinedRecordFieldRef(left, right, 1)
+	require.NoError(t, err)
+	f3, err := b.JoinedRecordFieldRef(left, right, 3)
+	require.NoError(t, err)
+
+	_, err = b.JoinAndFilter(left, right, f1, nil, plan.JoinTypeInner)
+	assert.ErrorContains(t, err, "condition for Join Relation must yield boolean")
+
+	_, err = b.JoinAndFilter(left, right, f3, f1, plan.JoinTypeInner)
+	assert.ErrorContains(t, err, "post join filter must be either nil or yield a boolean")
+
+	join, err := b.JoinAndFilter(left, right, f3, f3, plan.JoinTypeInner)
+	require.NoError(t, err)
+	assert.Equal(t, "struct<string, fp32, i32, boolean>", join.RecordType().String())
+
+	joinRemap, err := join.Remap(1, 2)
+	require.NoError(t, err)
+	assert.Equal(t, "struct<fp32, i32>", joinRemap.RecordType().String())
+}
+
+func TestJoinRelationError(t *testing.T) {
+	b := plan.NewBuilderDefault()
+	left := b.NamedScan([]string{"test"}, baseSchema)
+	right := b.NamedScan([]string{"test2"}, baseSchema2)
+
+	_, err := b.Join(nil, right, nil, plan.JoinTypeUnspecified)
+	assert.ErrorIs(t, err, substraitgo.ErrInvalidRel)
+	assert.ErrorContains(t, err, "input Relation must not be nil")
+
+	_, err = b.Join(left, nil, nil, plan.JoinTypeUnspecified)
+	assert.ErrorIs(t, err, substraitgo.ErrInvalidRel)
+	assert.ErrorContains(t, err, "input Relation must not be nil")
+
+	_, err = b.Join(left, right, nil, plan.JoinTypeUnspecified)
+	assert.ErrorIs(t, err, substraitgo.ErrInvalidRel)
+	assert.ErrorContains(t, err, "cannot use nil condition in filter relation")
+
+	badcond, _ := b.JoinedRecordFieldRef(left, right, 0)
+	goodcond, _ := b.JoinedRecordFieldRef(left, right, 3)
+
+	_, err = b.Join(left, right, badcond, plan.JoinTypeUnspecified)
+	assert.ErrorIs(t, err, substraitgo.ErrInvalidArg)
+	assert.ErrorContains(t, err, "condition for Join Relation must yield boolean, not string")
+
+	_, err = b.Join(left, right, goodcond, plan.JoinTypeUnspecified)
+	assert.ErrorIs(t, err, substraitgo.ErrInvalidArg)
+	assert.ErrorContains(t, err, "join type must not be unspecified for Join relations")
+
+	j, err := b.Join(left, right, goodcond, plan.JoinTypeInner)
+	assert.NoError(t, err)
+	_, err = j.Remap(-1)
+	assert.ErrorIs(t, err, substraitgo.ErrInvalidRel)
+	assert.ErrorContains(t, err, "output mapping index out of range")
+
+	j, err = b.Join(left, right, goodcond, plan.JoinTypeLeftAnti)
+	assert.NoError(t, err)
+	_, err = j.Remap(2)
+	assert.ErrorIs(t, err, substraitgo.ErrInvalidRel)
+	assert.ErrorContains(t, err, "output mapping index out of range")
+
+	_, err = b.JoinAndFilter(left, right, goodcond, badcond, plan.JoinTypeInner)
+	assert.ErrorIs(t, err, substraitgo.ErrInvalidArg)
+	assert.ErrorContains(t, err, "post join filter must be either nil or yield a boolean, not string")
+}
+
+func TestSortRelationErrors(t *testing.T) {
+	b := plan.NewBuilderDefault()
+	scan := b.NamedScan([]string{"test"}, baseSchema)
+
+	_, err := b.SortFields(scan, -1)
+	assert.ErrorIs(t, err, substraitgo.ErrInvalidArg)
+	assert.ErrorContains(t, err, "cannot create field ref index -1")
+
+	fields, _ := b.SortFields(scan, 1, 0)
+	s, err := b.Sort(scan, fields...)
+	assert.NoError(t, err)
+	_, err = s.Remap(-1)
+	assert.ErrorIs(t, err, substraitgo.ErrInvalidRel)
+	assert.ErrorContains(t, err, "output mapping index out of range")
+
+	_, err = b.Sort(nil)
+	assert.ErrorIs(t, err, substraitgo.ErrInvalidRel)
+	assert.ErrorContains(t, err, "input Relation must not be nil")
+
+	_, err = b.Sort(scan)
+	assert.ErrorIs(t, err, substraitgo.ErrInvalidRel)
+	assert.ErrorContains(t, err, "must provide at least one SortField for sort relation")
+
+	sortRel, err := b.Sort(scan, fields...)
+	assert.NoError(t, err)
+	_, err = sortRel.Remap(3)
+	assert.ErrorIs(t, err, substraitgo.ErrInvalidRel)
+	assert.ErrorContains(t, err, "output mapping index out of range")
+}
+
+func TestProjectErrors(t *testing.T) {
+	b := plan.NewBuilderDefault()
+	scan := b.NamedScan([]string{"test"}, baseSchema)
+
+	_, err := b.Project(nil)
+	assert.ErrorIs(t, err, substraitgo.ErrInvalidRel)
+	assert.ErrorContains(t, err, "input Relation must not be nil")
+
+	_, err = b.Project(scan)
+	assert.ErrorIs(t, err, substraitgo.ErrInvalidRel)
+	assert.ErrorContains(t, err, "must provide at least one expression for project relation")
+
+	ref, err := b.RootFieldRef(scan, 1)
+	require.NoError(t, err)
+
+	p, err := b.Project(scan, ref)
+	assert.NoError(t, err)
+	_, err = p.Remap(-1)
+	assert.ErrorIs(t, err, substraitgo.ErrInvalidRel)
+	assert.ErrorContains(t, err, "output mapping index out of range")
+
+	p, err = b.Project(scan, ref)
+	assert.NoError(t, err)
+	_, err = p.Remap(3)
+	assert.ErrorIs(t, err, substraitgo.ErrInvalidRel)
+	assert.ErrorContains(t, err, "output mapping index out of range")
+
+	p, err = b.Project(scan, ref)
+	assert.NoError(t, err)
+	_, err = p.Remap(2)
+	assert.NoError(t, err, "Expected expression mapping to be in-bounds")
+}
+
+func TestVirtualTable(t *testing.T) {
+	b := plan.NewBuilderDefault()
+	fieldNames := []string{"col0", "col1"}
+	c0 := expr.PrimitiveLiteral[int32]{Value: 1, Type: &types.Int32Type{Nullability: types.NullabilityRequired}}
+	c1 := expr.PrimitiveLiteral[int32]{Value: 'a', Type: &types.StringType{Nullability: types.NullabilityRequired}}
+	row := expr.StructLiteralValue{&c0, &c1}
+
+	vt, err := b.VirtualTable(fieldNames, row, row, row)
+	require.NoError(t, err)
+	assert.Equal(t, 3, len(vt.Values()))
+	assert.Equal(t, fieldNames, vt.BaseSchema().Names)
+	assert.Equal(t, "struct<i32, string>", vt.RecordType().String())
+
+	vtRemap, err := vt.Remap(1)
+	require.NoError(t, err)
+	assert.Equal(t, "struct<string>", vtRemap.RecordType().String())
+}
+
+func TestSetRelErrors(t *testing.T) {
+	b := plan.NewBuilderDefault()
+
+	scan1 := b.NamedScan([]string{"test"}, baseSchema)
+	scan2, err := b.NamedScan([]string{"test2"}, baseSchemaReverse).Remap(1, 0)
+	require.NoError(t, err)
+
+	virtual, err := b.VirtualTable([]string{"c", "d"},
+		expr.StructLiteralValue{expr.NewPrimitiveLiteral("foo", false), expr.NewPrimitiveLiteral(int32(1), false)},
+		expr.StructLiteralValue{expr.NewPrimitiveLiteral("bar", false), expr.NewPrimitiveLiteral(int32(3), false)})
+	require.NoError(t, err)
+
+	_, err = b.Set(plan.SetOpUnionAll)
+	assert.ErrorIs(t, err, substraitgo.ErrInvalidRel)
+	assert.ErrorContains(t, err, "must have at least 2 relations for a set relation, got 0")
+
+	_, err = b.Set(plan.SetOpUnionAll, scan1)
+	assert.ErrorIs(t, err, substraitgo.ErrInvalidRel)
+	assert.ErrorContains(t, err, "must have at least 2 relations for a set relation, got 1")
+
+	_, err = b.Set(plan.SetOpUnspecified, scan1, scan2)
+	assert.ErrorIs(t, err, substraitgo.ErrInvalidArg)
+	assert.ErrorContains(t, err, "operation for set relation must not be unspecified")
+
+	_, err = b.Set(plan.SetOpUnionAll, nil, nil)
+	assert.ErrorIs(t, err, substraitgo.ErrInvalidRel)
+	assert.ErrorContains(t, err, "input Relation must not be nil")
+
+	_, err = b.Set(plan.SetOpUnionDistinct, scan1, nil)
+	assert.ErrorIs(t, err, substraitgo.ErrInvalidRel)
+	assert.ErrorContains(t, err, "input Relation must not be nil")
+
+	_, err = b.Set(plan.SetOpUnionDistinct, nil, scan2)
+	assert.ErrorIs(t, err, substraitgo.ErrInvalidRel)
+	assert.ErrorContains(t, err, "input Relation must not be nil")
+
+	_, err = b.Set(plan.SetOpIntersectionMultiset, scan1, virtual)
+	assert.ErrorIs(t, err, substraitgo.ErrInvalidRel)
+	assert.ErrorContains(t, err, "mismatched column types in set relation, struct<string, fp32> vs struct<string, i32>")
+
+	s, err := b.Set(plan.SetOpMinusMultiset, scan1, scan2)
+	assert.NoError(t, err)
+	_, err = s.Remap(-1)
+	assert.ErrorIs(t, err, substraitgo.ErrInvalidRel)
+	assert.ErrorContains(t, err, "output mapping index out of range")
+
+	s, err = b.Set(plan.SetOpMinusMultiset, scan1, scan2)
+	assert.NoError(t, err)
+	_, err = s.Remap(3)
+	assert.ErrorIs(t, err, substraitgo.ErrInvalidRel)
+	assert.ErrorContains(t, err, "output mapping index out of range")
+}
+
+func TestAggregateRelBuilder(t *testing.T) {
+	addID := extensions.FunctionID{
+		URN:  extensions.SubstraitDefaultURNPrefix + "functions_arithmetic",
+		Name: "add"}
+
+	t.Run("AddExpression adds unique expressions", func(t *testing.T) {
+		b := plan.NewBuilderDefault()
+
+		e := b.GetExprBuilder()
+		expr1, _ := e.ScalarFunc(addID).Args(
+			e.Wrap(expr.NewLiteral(int32(3), false)),
+			e.Wrap(expr.NewLiteral(int32(3), false))).BuildExpr()
+		expr2, _ := e.ScalarFunc(addID).Args(
+			e.Wrap(expr.NewLiteral(int32(3), false)),
+			e.Wrap(expr.NewLiteral(int32(4), false))).BuildExpr()
+
+		aggCount, err := b.AggregateFn(extensions.SubstraitDefaultURNPrefix+"functions_aggregate_generic",
+			"count", nil)
+		require.NoError(t, err)
+		arb := b.GetRelBuilder().AggregateRel(b.NamedScan([]string{"test"}, baseSchema), []plan.AggRelMeasure{b.Measure(aggCount, nil)})
+
+		ref1 := arb.AddExpression(expr1)
+		ref2 := arb.AddExpression(expr2)
+		ref3 := arb.AddExpression(expr1)
+
+		assert.Equal(t, uint32(0), ref1)
+		assert.Equal(t, uint32(1), ref2)
+		assert.Equal(t, uint32(0), ref3)
+		aggregateRel, err := arb.Build()
+		assert.NoError(t, err)
+		assert.Equal(t, 2, len(aggregateRel.GroupingExpressions()))
+	})
+
+	t.Run("AddCube generates all subsets", func(t *testing.T) {
+		b := plan.NewBuilderDefault()
+
+		e := b.GetExprBuilder()
+		expr1, _ := e.ScalarFunc(addID).Args(
+			e.Wrap(expr.NewLiteral(int32(3), false)),
+			e.Wrap(expr.NewLiteral(int32(3), false))).BuildExpr()
+		expr2, _ := e.ScalarFunc(addID).Args(
+			e.Wrap(expr.NewLiteral(int32(3), false)),
+			e.Wrap(expr.NewLiteral(int32(4), false))).BuildExpr()
+		expr3, _ := e.ScalarFunc(addID).Args(
+			e.Wrap(expr.NewLiteral(int32(3), false)),
+			e.Wrap(expr.NewLiteral(int32(4), false))).BuildExpr()
+
+		aggCount, err := b.AggregateFn(extensions.SubstraitDefaultURNPrefix+"functions_aggregate_generic",
+			"count", nil)
+		require.NoError(t, err)
+		arb := b.GetRelBuilder().AggregateRel(b.NamedScan([]string{"test"}, baseSchema), []plan.AggRelMeasure{b.Measure(aggCount, nil)})
+
+		ref1 := arb.AddExpression(expr1)
+		ref2 := arb.AddExpression(expr2)
+		ref3 := arb.AddExpression(expr3)
+
+		expressionReferences := []uint32{ref1, ref2, ref3}
+
+		err = arb.AddCube(expressionReferences)
+		assert.NoError(t, err)
+
+		// Verify that the generated grouping references match the power set of the input
+		expected := [][]uint32{
+			{ref1}, {ref2}, {ref3},
+			{ref1, ref2}, {ref1, ref3}, {ref2, ref3},
+			{ref1, ref2, ref3},
+		}
+		aggregateRel, err := arb.Build()
+		assert.NoError(t, err)
+		assert.ElementsMatch(t, expected, aggregateRel.GroupingReferences())
+	})
+
+	t.Run("AddRollup generates hierarchical groupings", func(t *testing.T) {
+		b := plan.NewBuilderDefault()
+		e := b.GetExprBuilder()
+
+		// Create sample expressions
+		expr1, _ := e.ScalarFunc(addID).Args(
+			e.Wrap(expr.NewLiteral(int32(3), false)),
+			e.Wrap(expr.NewLiteral(int32(3), false))).BuildExpr()
+		expr2, _ := e.ScalarFunc(addID).Args(
+			e.Wrap(expr.NewLiteral(int32(3), false)),
+			e.Wrap(expr.NewLiteral(int32(4), false))).BuildExpr()
+		expr3, _ := e.ScalarFunc(addID).Args(
+			e.Wrap(expr.NewLiteral(int32(3), false)),
+			e.Wrap(expr.NewLiteral(int32(5), false))).BuildExpr()
+
+		aggCount, err := b.AggregateFn(extensions.SubstraitDefaultURNPrefix+"functions_aggregate_generic",
+			"count", nil)
+		require.NoError(t, err)
+
+		arb := b.GetRelBuilder().AggregateRel(b.NamedScan([]string{"test"}, baseSchema), []plan.AggRelMeasure{b.Measure(aggCount, nil)})
+
+		ref1 := arb.AddExpression(expr1)
+		ref2 := arb.AddExpression(expr2)
+		ref3 := arb.AddExpression(expr3)
+
+		groupingReferences := []uint32{ref1, ref2, ref3}
+		arb.AddRollup(groupingReferences)
+
+		expected := [][]uint32{
+			{ref1, ref2, ref3}, // Full set
+			{ref1, ref2},       // Rollup level 1
+			{ref1},             // Rollup level 2
+		}
+
+		aggregateRel, err := arb.Build()
+		assert.NoError(t, err)
+		assert.Equal(t, expected, aggregateRel.GroupingReferences())
+	})
+
+	t.Run("AddGroupingSet appends grouping sets", func(t *testing.T) {
+		b := plan.NewBuilderDefault()
+		e := b.GetExprBuilder()
+
+		// Create sample expressions
+		expr1, _ := e.ScalarFunc(addID).Args(
+			e.Wrap(expr.NewLiteral(int32(3), false)),
+			e.Wrap(expr.NewLiteral(int32(3), false))).BuildExpr()
+		expr2, _ := e.ScalarFunc(addID).Args(
+			e.Wrap(expr.NewLiteral(int32(3), false)),
+			e.Wrap(expr.NewLiteral(int32(4), false))).BuildExpr()
+		expr3, _ := e.ScalarFunc(addID).Args(
+			e.Wrap(expr.NewLiteral(int32(3), false)),
+			e.Wrap(expr.NewLiteral(int32(5), false))).BuildExpr()
+
+		aggCount, err := b.AggregateFn(extensions.SubstraitDefaultURNPrefix+"functions_aggregate_generic",
+			"count", nil)
+		require.NoError(t, err)
+
+		arb := b.GetRelBuilder().AggregateRel(b.NamedScan([]string{"test"}, baseSchema), []plan.AggRelMeasure{b.Measure(aggCount, nil)})
+
+		ref1 := arb.AddExpression(expr1)
+		ref2 := arb.AddExpression(expr2)
+		ref3 := arb.AddExpression(expr3)
+
+		groupingReferences := []uint32{ref1, ref2, ref3}
+		arb.AddGroupingSet(groupingReferences)
+
+		expected := [][]uint32{
+			{ref1, ref2, ref3},
+		}
+
+		aggregateRel, err := arb.Build()
+		assert.NoError(t, err)
+		assert.Equal(t, expected, aggregateRel.GroupingReferences())
+	})
+
+	t.Run("Build fails with no input", func(t *testing.T) {
+		b := plan.NewBuilderDefault()
+		e := b.GetExprBuilder()
+		expr1, _ := e.ScalarFunc(addID).Args(
+			e.Wrap(expr.NewLiteral(int32(3), false)),
+			e.Wrap(expr.NewLiteral(int32(3), false))).BuildExpr()
+		aggCount, err := b.AggregateFn(extensions.SubstraitDefaultURNPrefix+"functions_aggregate_generic",
+			"count", nil)
+		require.NoError(t, err)
+
+		arb := b.GetRelBuilder().AggregateRel(nil, []plan.AggRelMeasure{b.Measure(aggCount, nil)})
+		ref1 := arb.AddExpression(expr1)
+		arb.AddGroupingSet([]uint32{ref1})
+		_, err = arb.Build()
+		assert.Error(t, err)
+	})
+
+	t.Run("Build fails with no measures or groupings", func(t *testing.T) {
+		b := plan.NewBuilderDefault()
+		e := b.GetExprBuilder()
+		expr1, _ := e.ScalarFunc(addID).Args(
+			e.Wrap(expr.NewLiteral(int32(3), false)),
+			e.Wrap(expr.NewLiteral(int32(3), false))).BuildExpr()
+
+		arb := b.GetRelBuilder().AggregateRel(b.NamedScan([]string{"test"}, baseSchema), nil)
+		_ = arb.AddExpression(expr1)
+		_, err := arb.Build()
+		assert.Error(t, err)
+	})
+
+	t.Run("Build fails with invalid groupings", func(t *testing.T) {
+		b := plan.NewBuilderDefault()
+		e := b.GetExprBuilder()
+		expr1, _ := e.ScalarFunc(addID).Args(
+			e.Wrap(expr.NewLiteral(int32(3), false)),
+			e.Wrap(expr.NewLiteral(int32(3), false))).BuildExpr()
+
+		aggCount, err := b.AggregateFn(extensions.SubstraitDefaultURNPrefix+"functions_aggregate_generic",
+			"count", nil)
+		require.NoError(t, err)
+		arb := b.GetRelBuilder().AggregateRel(b.NamedScan([]string{"test"}, baseSchema), []plan.AggRelMeasure{b.Measure(aggCount, nil)})
+		ref1 := arb.AddExpression(expr1)
+		assert.Equal(t, uint32(0), ref1)
+		arb.AddGroupingSet([]uint32{1})
+		_, err = arb.Build()
+		assert.Error(t, err)
+	})
+
+	t.Run("ReplaceInput", func(t *testing.T) {
+		b := plan.NewBuilderDefault()
+
+		e := b.GetExprBuilder()
+		expr1, _ := e.ScalarFunc(addID).Args(
+			e.Wrap(expr.NewLiteral(int32(3), false)),
+			e.Wrap(expr.NewLiteral(int32(3), false))).BuildExpr()
+
+		aggCount, err := b.AggregateFn(extensions.SubstraitDefaultURNPrefix+"functions_aggregate_generic",
+			"count", nil)
+		require.NoError(t, err)
+		arb := b.GetRelBuilder().AggregateRel(b.NamedScan([]string{"test"}, baseSchema), []plan.AggRelMeasure{b.Measure(aggCount, nil)})
+
+		ref1 := arb.AddExpression(expr1)
+		err = arb.AddCube([]uint32{ref1})
+		assert.NoError(t, err)
+
+		newInput := plan.Rel(b.NamedScan([]string{"test"}, baseSchema))
+		arb.ReplaceInput(&newInput)
+
+		aggregateRel, err := arb.Build()
+		assert.NoError(t, err)
+		assert.Equal(t, newInput, aggregateRel.Input())
+	})
+
+	t.Run("CleanGroupings cleans groupings", func(t *testing.T) {
+		b := plan.NewBuilderDefault()
+
+		e := b.GetExprBuilder()
+		expr1, _ := e.ScalarFunc(addID).Args(
+			e.Wrap(expr.NewLiteral(int32(3), false)),
+			e.Wrap(expr.NewLiteral(int32(3), false))).BuildExpr()
+
+		aggCount, err := b.AggregateFn(extensions.SubstraitDefaultURNPrefix+"functions_aggregate_generic",
+			"count", nil)
+		require.NoError(t, err)
+		arb := b.GetRelBuilder().AggregateRel(b.NamedScan([]string{"test"}, baseSchema), []plan.AggRelMeasure{b.Measure(aggCount, nil)})
+
+		ref1 := arb.AddExpression(expr1)
+		err = arb.AddCube([]uint32{ref1})
+		assert.NoError(t, err)
+
+		arb.ClearGrouping()
+
+		aggregateRel, err := arb.Build()
+		assert.NoError(t, err)
+		assert.ElementsMatch(t, [][]uint32{}, aggregateRel.GroupingReferences())
+		assert.ElementsMatch(t, []expr.Expression{}, aggregateRel.GroupingExpressions())
+	})
+
+	t.Run("CleanMeasures cleans measures", func(t *testing.T) {
+		b := plan.NewBuilderDefault()
+
+		e := b.GetExprBuilder()
+		expr1, _ := e.ScalarFunc(addID).Args(
+			e.Wrap(expr.NewLiteral(int32(3), false)),
+			e.Wrap(expr.NewLiteral(int32(3), false))).BuildExpr()
+
+		aggCount, err := b.AggregateFn(extensions.SubstraitDefaultURNPrefix+"functions_aggregate_generic",
+			"count", nil)
+		require.NoError(t, err)
+		arb := b.GetRelBuilder().AggregateRel(b.NamedScan([]string{"test"}, baseSchema), []plan.AggRelMeasure{b.Measure(aggCount, nil)})
+
+		ref1 := arb.AddExpression(expr1)
+		err = arb.AddCube([]uint32{ref1})
+		assert.NoError(t, err)
+
+		arb.ClearMeasures()
+
+		aggregateRel, err := arb.Build()
+		assert.NoError(t, err)
+		assert.ElementsMatch(t, []plan.AggRelMeasure{}, aggregateRel.Measures())
+	})
+}
+
+// TestExtensionDefinition is a simple test implementation of ExtensionRelDefinition
+type TestExtensionDefinition struct {
+	schema types.RecordType
+	detail []byte
+	exprs  []expr.Expression
+}
+
+func (t *TestExtensionDefinition) Schema(inputs []plan.Rel) types.RecordType {
+	return t.schema
+}
+
+func (t *TestExtensionDefinition) Build(inputs []plan.Rel) *anypb.Any {
+	if t.detail == nil {
+		return nil
+	}
+	message := &wrapperspb.StringValue{Value: string(t.detail)}
+	any, _ := anypb.New(message)
+	return any
+}
+
+func (t *TestExtensionDefinition) Expressions(inputs []plan.Rel) []expr.Expression {
+	return t.exprs
+}
+
+func TestExtensionBuildersErrors(t *testing.T) {
+	b := plan.NewBuilderDefault()
+	scan := b.NamedScan([]string{"test"}, baseSchema)
+
+	customSchema := types.StructType{
+		Nullability: types.NullabilityRequired,
+		Types: []types.Type{
+			&types.StringType{Nullability: types.NullabilityRequired},
+		},
+	}
+
+	extensionDef := &TestExtensionDefinition{
+		schema: *types.NewRecordTypeFromStruct(customSchema),
+		detail: []byte("test-config"),
+		exprs:  nil,
+	}
+
+	// Test ExtensionSingle errors
+	_, err := b.ExtensionSingle(nil, extensionDef)
+	assert.ErrorIs(t, err, substraitgo.ErrInvalidRel)
+	assert.ErrorContains(t, err, "input Relation must not be nil")
+
+	_, err = b.ExtensionSingle(scan, nil)
+	assert.ErrorIs(t, err, substraitgo.ErrInvalidArg)
+	assert.ErrorContains(t, err, "definition must not be nil")
+
+	// Test ExtensionLeaf errors
+	_, err = b.ExtensionLeaf(nil)
+	assert.ErrorIs(t, err, substraitgo.ErrInvalidArg)
+	assert.ErrorContains(t, err, "definition must not be nil")
+
+	// Test ExtensionMulti errors
+	_, err = b.ExtensionMulti(nil, extensionDef)
+	assert.ErrorIs(t, err, substraitgo.ErrInvalidRel)
+	assert.ErrorContains(t, err, "input Relation must not be nil")
+
+	_, err = b.ExtensionMulti([]plan.Rel{}, extensionDef)
+	assert.ErrorIs(t, err, substraitgo.ErrInvalidRel)
+	assert.ErrorContains(t, err, "input Relation must not be nil")
+
+	_, err = b.ExtensionMulti([]plan.Rel{scan, nil}, extensionDef)
+	assert.ErrorIs(t, err, substraitgo.ErrInvalidRel)
+	assert.ErrorContains(t, err, "input Relation must not be nil")
+
+	_, err = b.ExtensionMulti([]plan.Rel{scan}, nil)
+	assert.ErrorIs(t, err, substraitgo.ErrInvalidArg)
+	assert.ErrorContains(t, err, "definition must not be nil")
+}

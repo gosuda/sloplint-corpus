@@ -1,0 +1,730 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//lint:file-ignore SA1019 Using a deprecated function, variable, constant or field
+
+package expr
+
+import (
+	"bytes"
+	"encoding/hex"
+	"fmt"
+	"math"
+	"reflect"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	substraitgo "github.com/substrait-io/substrait-go/v9"
+	"github.com/substrait-io/substrait-go/v9/types"
+)
+
+// PrimitiveLiteralValue is a type constraint that represents
+// any of the non-nested literal types which are also easily comparable
+// via ==
+type PrimitiveLiteralValue interface {
+	bool | int8 | int16 | ~int32 | ~int64 | float32 | float64 | ~string
+}
+
+type nestedLiteral interface {
+	StructLiteralValue | ListLiteralValue
+}
+
+type WithTypeLiteral interface {
+	// WithType attempts to convert a literal to a new type while preserving its value
+	WithType(types.Type) (Literal, error)
+}
+
+// Easy type aliases for multi-value types that also
+// saves us having to create new types / new objects at runtime
+// when getting them from protobuf.
+type (
+	// StructLiteralValue is a slice of other literals where each
+	// element in the slice is a different field in the struct
+	StructLiteralValue []Literal
+	// ListLiteralValue is a slice of other literals
+	ListLiteralValue []Literal
+	MapLiteralValue  []struct {
+		Key   Literal
+		Value Literal
+	}
+	// Null is a typed null value so it can be just a Type itself
+	Null types.Type
+)
+
+// Literal represents a specific literal of some type which could also
+// be a typed null or a nested type like a struct/map/list.
+//
+// An empty map/empty list will have len(value) == 0
+type Literal interface {
+	// Literals are also Function arguments
+	types.FuncArg
+	RootRefType
+	fmt.Stringer
+
+	IsScalar() bool
+	// GetType returns the full Type of the literal value
+	GetType() types.Type
+	// Equals only returns true if the rhs is a literal of the exact
+	// same type and value.
+	Equals(Expression) bool
+	Visit(VisitFunc) Expression
+	// ValueString returns a human presentable representation of just the literal's value.
+	ValueString() string
+}
+
+// A NullLiteral is a typed null, so it just contains its type with no value
+type NullLiteral struct {
+	Type types.Type
+}
+
+func NewNullLiteral(t types.Type) *NullLiteral {
+	return &NullLiteral{Type: t.WithNullability(types.NullabilityNullable)}
+}
+
+func (*NullLiteral) IsScalar() bool { return true }
+
+func (*NullLiteral) isRootRef() {}
+func (n *NullLiteral) String() string {
+	return "null(" + n.Type.String() + ")"
+}
+func (n *NullLiteral) ValueString() string {
+	return "null"
+}
+
+func (n *NullLiteral) GetType() types.Type { return n.Type }
+func (n *NullLiteral) Equals(rhs Expression) bool {
+	if nl, ok := rhs.(*NullLiteral); ok {
+		return nl.Type.Equals(n.Type)
+	}
+
+	return false
+}
+
+func (n *NullLiteral) Visit(VisitFunc) Expression {
+	return n
+}
+
+// PrimitiveLiteral represents a non-nested, non-null literal value
+// which can be compared easily using ==
+type PrimitiveLiteral[T PrimitiveLiteralValue] struct {
+	Value T
+	Type  types.Type
+}
+
+func (*PrimitiveLiteral[T]) isRootRef() {}
+func (t *PrimitiveLiteral[T]) String() string {
+	return fmt.Sprintf("%s(%s)", t.Type.String(), t.ValueString())
+}
+
+func (t *PrimitiveLiteral[T]) ValueString() string {
+	if lit, ok := any(t.Value).(types.TimePrinter); ok {
+		return lit.ToTimeString()
+	}
+	return fmt.Sprintf("%v", t.Value)
+}
+
+func (t *PrimitiveLiteral[T]) IsoValueString() string {
+	switch x := any(t.Value).(type) {
+	case types.IsoTimePrinter:
+		return x.ToIsoTimeString()
+	}
+	return t.ValueString()
+}
+
+func (t *PrimitiveLiteral[T]) GetType() types.Type { return t.Type }
+func (t *PrimitiveLiteral[T]) Equals(rhs Expression) bool {
+	if other, ok := rhs.(*PrimitiveLiteral[T]); ok {
+		return t.Type.Equals(other.Type) && t.Value == other.Value
+	}
+	return false
+}
+
+func (t *PrimitiveLiteral[T]) Visit(VisitFunc) Expression { return t }
+func (*PrimitiveLiteral[T]) IsScalar() bool               { return true }
+
+func (t *PrimitiveLiteral[T]) WithType(newType types.Type) (Literal, error) {
+	switch newType.(type) {
+	case *types.FixedLenType[types.FixedChar]:
+		if val, ok := any(t.Value).(types.FixedChar); ok {
+			return &PrimitiveLiteral[types.FixedChar]{
+				Value: val,
+				Type:  newType,
+			}, nil
+		}
+	}
+	return nil, fmt.Errorf("invalid type %T for primitive literal", newType)
+}
+
+// NestedLiteral is either a Struct or List literal, both of which are
+// represented as a slice of other literals.
+type NestedLiteral[T nestedLiteral] struct {
+	Value T
+	Type  types.Type
+}
+
+func (*NestedLiteral[T]) isRootRef() {}
+func (t *NestedLiteral[T]) String() string {
+	return fmt.Sprintf("%s(%v)", t.Type, t.Value)
+}
+func (t *NestedLiteral[T]) ValueString() string {
+	switch x := any(t.Value).(type) {
+	case ListLiteralValue:
+		var items []string
+		for _, item := range x {
+			items = append(items, item.ValueString())
+		}
+		return fmt.Sprintf("[%s]", strings.Join(items, ", "))
+	}
+	return fmt.Sprintf("%v", t.Value)
+}
+func (t *NestedLiteral[T]) GetType() types.Type { return t.Type }
+func (t *NestedLiteral[T]) Equals(rhs Expression) bool {
+	if other, ok := rhs.(*NestedLiteral[T]); ok {
+		return t.Type.Equals(other.Type) && slices.EqualFunc(t.Value, other.Value, func(a, b Literal) bool {
+			return a.Equals(b)
+		})
+	}
+	return false
+}
+
+func (t *NestedLiteral[T]) Visit(VisitFunc) Expression {
+	return t
+}
+func (*NestedLiteral[T]) IsScalar() bool { return true }
+
+func (t *NestedLiteral[T]) WithType(newType types.Type) (Literal, error) {
+	switch newType.(type) {
+	case *types.ListType:
+		return &NestedLiteral[ListLiteralValue]{
+			Value: ListLiteralValue(t.Value),
+			Type:  newType,
+		}, nil
+	}
+	return nil, fmt.Errorf("invalid type %T for nested literal", newType)
+}
+
+// MapLiteral is represented as a slice of Key/Value structs consisting
+// of other literals.
+type MapLiteral struct {
+	Value MapLiteralValue
+	Type  types.Type
+}
+
+func (*MapLiteral) isRootRef() {}
+func (t *MapLiteral) String() string {
+	return fmt.Sprintf("%s(%s)", t.Type, t.ValueString())
+}
+func (t *MapLiteral) ValueString() string {
+	return fmt.Sprintf("%v", t.Value)
+}
+func (t *MapLiteral) GetType() types.Type { return t.Type }
+func (t *MapLiteral) Equals(rhs Expression) bool {
+	if other, ok := rhs.(*MapLiteral); ok {
+		return t.Type.Equals(other.Type) && slices.EqualFunc(t.Value, other.Value,
+			func(a, b struct{ Key, Value Literal }) bool {
+				return a.Key.Equals(b.Key) && a.Value.Equals(b.Value)
+			})
+	}
+	return false
+}
+
+func (t *MapLiteral) Visit(VisitFunc) Expression { return t }
+func (*MapLiteral) IsScalar() bool               { return true }
+
+// ByteSliceLiteral is any literal that is represented as a byte slice.
+// As opposed to a string literal which can be compared with ==, a byte
+// slice needs to use something like bytes.Equal
+type ByteSliceLiteral[T ~[]byte] struct {
+	Value T
+	Type  types.Type
+}
+
+func (*ByteSliceLiteral[T]) isRootRef() {}
+func (t *ByteSliceLiteral[T]) String() string {
+	return fmt.Sprintf("%s(%s)", t.Type, t.ValueString())
+}
+func (t *ByteSliceLiteral[T]) ValueString() string {
+	switch x := any(t.Value).(type) {
+	case types.UUID:
+		u, err := uuid.FromBytes(x[:])
+		if err != nil {
+			return fmt.Sprintf("%v", t.Value)
+		}
+		return u.String()
+	case types.FixedBinary:
+		return "0x" + hex.EncodeToString(x[:])
+	default:
+		return fmt.Sprintf("%v", t.Value)
+	}
+}
+
+func (t *ByteSliceLiteral[T]) GetType() types.Type { return t.Type }
+func (t *ByteSliceLiteral[T]) Equals(rhs Expression) bool {
+	if other, ok := rhs.(*ByteSliceLiteral[T]); ok {
+		return t.Type.Equals(other.Type) &&
+			bytes.Equal(t.Value, other.Value)
+	}
+
+	return false
+}
+
+func (t *ByteSliceLiteral[T]) Visit(VisitFunc) Expression { return t }
+func (*ByteSliceLiteral[T]) IsScalar() bool               { return true }
+
+func (t *ByteSliceLiteral[T]) WithType(newType types.Type) (Literal, error) {
+	switch newType.(type) {
+	case *types.FixedBinaryType:
+		return &ByteSliceLiteral[types.FixedBinary]{
+			Value: types.FixedBinary(t.Value),
+			Type:  newType,
+		}, nil
+	case *types.UUIDType:
+		return &ByteSliceLiteral[types.UUID]{
+			Value: types.UUID(t.Value),
+			Type:  newType,
+		}, nil
+	}
+	return nil, fmt.Errorf("byte slice literal withType is not supported for %T ", newType)
+}
+
+// ProtoLiteral is a literal represented by a structured value such as a
+// decimal or user-defined value.
+type ProtoLiteral struct {
+	Value any
+	Type  types.Type
+}
+
+func (t *ProtoLiteral) WithType(newType types.Type) (Literal, error) {
+	switch typ := newType.(type) {
+	case *types.DecimalType:
+		return newDecimalWithType(t, typ)
+	case *types.VarCharType:
+		return newVarCharWithType(t, typ)
+	case *types.PrecisionTimeType:
+		return newPrecisionTimeWithType(t, typ)
+	case *types.PrecisionTimestampType:
+		return newPrecisionTimestampWithType(t, typ)
+	case *types.PrecisionTimestampTzType:
+		return newPrecisionTimestampTzWithType(t, typ)
+	case *types.IntervalDayType:
+		return newIntervalDayWithType(t, typ)
+	}
+	return nil, fmt.Errorf("protoLiteral withType is not supported for %T ", newType)
+}
+
+func (t *ProtoLiteral) ValueString() string {
+	switch literalType := t.Type.(type) {
+	case *types.PrecisionTimeType:
+		tm := types.Time(t.Value.(int64)).ToPrecisionTime(literalType.Precision)
+		return tm.UTC().Format("15:04:05.999999999")
+	case *types.PrecisionTimestampType:
+		tm := types.Timestamp(t.Value.(int64)).ToPrecisionTime(literalType.Precision)
+		return tm.UTC().Format("2006-01-02 15:04:05.999999999")
+	case *types.PrecisionTimestampTzType:
+		tm := types.TimestampTz(t.Value.(int64)).ToPrecisionTime(literalType.Precision)
+		return tm.UTC().Format(time.RFC3339Nano)
+	case *types.DecimalType:
+		return decimalBytesToString([16]byte(t.Value.([]byte)), literalType.Scale)
+	case *types.IntervalYearType:
+		x, _ := t.Value.(*types.IntervalYearToMonth)
+		// Validity is required by construction.
+		return fmt.Sprintf("%d years, %d months", x.Years, x.Months)
+	case *types.IntervalDayType:
+		x, _ := t.Value.(*types.IntervalDayToSecond)
+		// Validity is required by construction.
+		return fmt.Sprintf("%d days, %d seconds, %d subseconds", x.Days, x.Seconds, x.Subseconds)
+	}
+	return fmt.Sprintf("%s", t.Value)
+}
+
+// IsoValueString handles precision timestamp and interval literals to return a string in ISO 8601 format
+func (t *ProtoLiteral) IsoValueString() string {
+	switch literalType := t.Type.(type) {
+	case *types.PrecisionTimeType:
+		tm := types.Time(t.Value.(int64)).ToPrecisionTime(literalType.Precision)
+		return tm.UTC().Format("15:04:05.999999999")
+	case *types.PrecisionTimestampType:
+		tm := types.Timestamp(t.Value.(int64)).ToPrecisionTime(literalType.Precision)
+		return tm.UTC().Format("2006-01-02T15:04:05.999999999")
+	case *types.PrecisionTimestampTzType:
+		tm := types.TimestampTz(t.Value.(int64)).ToPrecisionTime(literalType.Precision)
+		return tm.UTC().Format("2006-01-02T15:04:05.000-07:00")
+	case *types.IntervalYearType:
+		x, _ := t.Value.(*types.IntervalYearToMonth)
+		// Validity is required by construction.
+		return fmt.Sprintf("P%dY%dM", x.Years, x.Months)
+	case *types.IntervalDayType:
+		x, _ := t.Value.(*types.IntervalDayToSecond)
+		// Validity is required by construction.
+		sb := strings.Builder{}
+		sb.WriteString("P")
+		if x.Days > 0 {
+			sb.WriteString(fmt.Sprintf("%dD", x.Days))
+		}
+		if x.Seconds > 0 || x.Subseconds > 0 {
+			sb.WriteString("T")
+			duration := time.Duration(x.Seconds) * time.Second
+			duration += types.SubSecondsToDuration(x.Subseconds, literalType.Precision)
+			sb.WriteString(strings.ToUpper(duration.String()))
+		}
+		return sb.String()
+	}
+	return t.ValueString()
+}
+
+func (*ProtoLiteral) isRootRef()            {}
+func (t *ProtoLiteral) GetType() types.Type { return t.Type }
+func (t *ProtoLiteral) String() string {
+	return fmt.Sprintf("%s(%s)", t.Type, t.ValueString())
+}
+func (t *ProtoLiteral) Equals(rhs Expression) bool {
+	if other, ok := rhs.(*ProtoLiteral); ok {
+		return t.Type.Equals(other.Type) &&
+			reflect.DeepEqual(t.Value, other.Value)
+	}
+	return false
+}
+
+func (t *ProtoLiteral) Visit(VisitFunc) Expression { return t }
+func (*ProtoLiteral) IsScalar() bool               { return true }
+
+func newDecimalWithType(literal *ProtoLiteral, decType *types.DecimalType) (Literal, error) {
+	litType, ok := literal.GetType().(*types.DecimalType)
+	if !ok {
+		return nil, fmt.Errorf("literal type is not decimal")
+	}
+	inDecimalBytes := [16]byte(literal.Value.([]byte))
+	decimalBytes, precision, scale, err := modifyDecimalPrecisionAndScale(inDecimalBytes, litType.Scale, decType.Precision, decType.Scale)
+	if err != nil {
+		return nil, err
+	}
+	return NewLiteral[*types.Decimal](&types.Decimal{Value: decimalBytes[:16], Precision: precision, Scale: scale}, decType.GetNullability() == types.NullabilityNullable)
+}
+
+func newVarCharWithType(literal *ProtoLiteral, vcharType *types.VarCharType) (Literal, error) {
+	if _, ok := literal.GetType().(*types.VarCharType); !ok {
+		return nil, fmt.Errorf("literal type is not varchar")
+	}
+	if len(literal.Value.(string)) > int(vcharType.GetLength()) {
+		return nil, fmt.Errorf("varchar literal value length is greater than type length")
+	}
+	return &ProtoLiteral{Value: literal.Value, Type: vcharType}, nil
+}
+
+func newPrecisionTimeWithType(literal *ProtoLiteral, ptType *types.PrecisionTimeType) (Literal, error) {
+	if litType, ok := literal.GetType().(*types.PrecisionTimeType); ok {
+		value := types.GetTimeValueByPrecision(types.Time(literal.Value.(int64)).ToPrecisionTime(litType.Precision), ptType.Precision)
+		return &ProtoLiteral{Value: value, Type: ptType}, nil
+	}
+	return nil, fmt.Errorf("literal type is not precision time")
+}
+
+func newPrecisionTimestampWithType(literal *ProtoLiteral, ptsType *types.PrecisionTimestampType) (Literal, error) {
+	if litType, ok := literal.GetType().(*types.PrecisionTimestampType); ok {
+		value := types.GetTimeValueByPrecision(types.Timestamp(literal.Value.(int64)).ToPrecisionTime(litType.Precision), ptsType.Precision)
+		return &ProtoLiteral{Value: value, Type: ptsType}, nil
+	}
+	return nil, fmt.Errorf("literal type is not precision timestamp")
+}
+
+func newPrecisionTimestampTzWithType(literal *ProtoLiteral, ptstzType *types.PrecisionTimestampTzType) (Literal, error) {
+	if litType, ok := literal.GetType().(*types.PrecisionTimestampTzType); ok {
+		value := types.GetTimeValueByPrecision(types.Timestamp(literal.Value.(int64)).ToPrecisionTime(litType.Precision), ptstzType.Precision)
+		return &ProtoLiteral{Value: value, Type: ptstzType}, nil
+	}
+	return nil, fmt.Errorf("literal type is not precision timestamp tz")
+}
+
+func newIntervalDayWithType(literal *ProtoLiteral, intervalDayType *types.IntervalDayType) (Literal, error) {
+	if _, ok := literal.GetType().(*types.IntervalDayType); ok {
+		intervalValue := literal.Value.(*types.IntervalDayToSecond)
+		precisionDiff := intervalValue.Precision.ToProtoVal() - intervalDayType.Precision.ToProtoVal()
+		ss := intervalValue.Subseconds
+		if precisionDiff != 0 {
+			factor := int64(math.Pow10(int(math.Abs(float64(precisionDiff)))))
+			if precisionDiff > 0 {
+				ss /= factor
+			} else {
+				ss *= factor
+			}
+		}
+		return &ProtoLiteral{
+			Value: &types.IntervalDayToSecond{
+				Days:       intervalValue.Days,
+				Seconds:    intervalValue.Seconds,
+				Subseconds: ss,
+				Precision:  intervalDayType.Precision,
+			}, Type: intervalDayType,
+		}, nil
+	}
+	return nil, fmt.Errorf("literal type is not interval day")
+}
+
+func getNullability(nullable bool) types.Nullability {
+	if nullable {
+		return types.NullabilityNullable
+	}
+	return types.NullabilityRequired
+}
+
+// A PrimitiveLiteral is a literal with one of the types specified in this interface
+type newPrimitiveLiteralTypes interface {
+	bool | int8 | int16 | ~int32 | ~int64 | float32 | float64 | string
+}
+
+func NewPrimitiveLiteral[T newPrimitiveLiteralTypes](val T, nullable bool) Literal {
+	return &PrimitiveLiteral[T]{
+		Value: val,
+		Type: &types.PrimitiveType[T]{
+			Nullability: getNullability(nullable),
+		},
+	}
+}
+
+func NewFixedCharLiteral(val types.FixedChar, nullable bool) *PrimitiveLiteral[types.FixedChar] {
+	return &PrimitiveLiteral[types.FixedChar]{
+		Value: val,
+		Type: &types.FixedCharType{
+			Nullability: getNullability(nullable),
+			Length:      int32(len(val)),
+		},
+	}
+}
+
+// Convenience names so that there is StructLiteral, ListLiteral and MapLiteral
+type (
+	StructLiteral = NestedLiteral[StructLiteralValue]
+	ListLiteral   = NestedLiteral[ListLiteralValue]
+)
+
+// NewNestedLiteral constructs a new literal value and marks whether the
+// type should be considered nullable. This assumes that the passed in
+// value is not empty, so len(v) MUST be > 0.
+//
+// For an Empty Map literal or an empty List literal, you need to use the
+// corresponding NewEmptyMapLiteral and NewEmptyListLiteral functions which
+// take the Type of the empty literal as an argument.
+func NewNestedLiteral[T StructLiteralValue | MapLiteralValue | ListLiteralValue](val T, nullable bool) Literal {
+	nullability := getNullability(nullable)
+
+	switch v := any(val).(type) {
+	case StructLiteralValue:
+		typeList := make([]types.Type, len(v))
+		for i, f := range v {
+			typeList[i] = f.GetType()
+		}
+		return &NestedLiteral[StructLiteralValue]{
+			Value: v,
+			Type: &types.StructType{
+				Nullability: nullability,
+				Types:       typeList,
+			}}
+	case MapLiteralValue:
+		return &MapLiteral{
+			Value: v,
+			Type: &types.MapType{
+				Nullability: nullability,
+				Key:         v[0].Key.GetType(),
+				Value:       v[0].Value.GetType(),
+			}}
+	case ListLiteralValue:
+		return &NestedLiteral[ListLiteralValue]{
+			Value: v,
+			Type: &types.ListType{
+				Nullability: nullability,
+				Type:        v[0].GetType(),
+			}}
+	}
+	panic("should not get here")
+}
+
+// NewEmptyMapLiteral creates an empty map literal of the provided key/value
+// types and marks the type as nullable or not.
+func NewEmptyMapLiteral(key, val types.Type, nullable bool) *MapLiteral {
+	return &MapLiteral{
+		Type: &types.MapType{
+			Nullability: getNullability(nullable),
+			Key:         key,
+			Value:       val,
+		},
+	}
+}
+
+// NewEmptyListLiteral creates an empty list literal of the
+// type and marks the type as nullable or not.
+func NewEmptyListLiteral(t types.Type, nullable bool) *ListLiteral {
+	return &NestedLiteral[ListLiteralValue]{
+		Type: &types.ListType{
+			Nullability: getNullability(nullable),
+			Type:        t,
+		}}
+}
+
+func NewByteSliceLiteral[T []byte | types.UUID](val T, nullable bool) *ByteSliceLiteral[T] {
+	return &ByteSliceLiteral[T]{
+		Value: val,
+		Type: &types.PrimitiveType[T]{
+			Nullability: getNullability(nullable),
+		},
+	}
+}
+
+func NewFixedBinaryLiteral(val types.FixedBinary, nullable bool) *ByteSliceLiteral[types.FixedBinary] {
+	return &ByteSliceLiteral[types.FixedBinary]{
+		Value: val,
+		Type: &types.FixedLenType[types.FixedBinary]{
+			Length:      int32(len(val)),
+			Nullability: getNullability(nullable),
+		},
+	}
+}
+
+type allLiteralTypes interface {
+	PrimitiveLiteralValue | nestedLiteral | MapLiteralValue |
+		[]byte | types.UUID | types.FixedBinary | *types.IntervalYearToMonth |
+		*types.IntervalDayToSecond | *types.VarChar | *types.Decimal | *UserDefinedLiteral |
+		*types.PrecisionTime | *types.PrecisionTimestamp | *types.PrecisionTimestampTz
+}
+
+func NewLiteral[T allLiteralTypes](val T, nullable bool) (Literal, error) {
+	switch v := any(val).(type) {
+	case bool:
+		return NewPrimitiveLiteral(v, nullable), nil
+	case int8:
+		return NewPrimitiveLiteral(v, nullable), nil
+	case int16:
+		return NewPrimitiveLiteral(v, nullable), nil
+	case int32:
+		return NewPrimitiveLiteral(v, nullable), nil
+	case int64:
+		return NewPrimitiveLiteral(v, nullable), nil
+	case float32:
+		return NewPrimitiveLiteral(v, nullable), nil
+	case float64:
+		return NewPrimitiveLiteral(v, nullable), nil
+	case string:
+		return NewPrimitiveLiteral(v, nullable), nil
+	case types.Timestamp:
+		return NewPrimitiveLiteral(v, nullable), nil
+	case types.TimestampTz:
+		return NewPrimitiveLiteral(v, nullable), nil
+	case types.Date:
+		return NewPrimitiveLiteral(v, nullable), nil
+	case types.Time:
+		return NewPrimitiveLiteral(v, nullable), nil
+	case types.FixedChar:
+		return NewFixedCharLiteral(v, nullable), nil
+	case types.UUID:
+		return NewByteSliceLiteral(v, nullable), nil
+	case []byte:
+		return NewByteSliceLiteral(v, nullable), nil
+	case types.FixedBinary:
+		return NewFixedBinaryLiteral(v, nullable), nil
+	case StructLiteralValue:
+		return NewNestedLiteral(v, nullable), nil
+	case ListLiteralValue:
+		return NewNestedLiteral(v, nullable), nil
+	case MapLiteralValue:
+		return NewNestedLiteral(v, nullable), nil
+	case *types.IntervalYearToMonth:
+		if v == nil {
+			return nil, fmt.Errorf("interval year to month value must not be nil")
+		}
+		return &ProtoLiteral{
+			Value: v,
+			Type: &types.IntervalYearType{
+				Nullability: getNullability(nullable),
+			},
+		}, nil
+	case *types.IntervalDayToSecond:
+		if v == nil {
+			return nil, fmt.Errorf("interval day to second value must not be nil")
+		}
+		return &ProtoLiteral{
+			Value: v,
+			Type: &types.IntervalDayType{
+				Nullability: getNullability(nullable),
+				Precision:   v.Precision,
+			},
+		}, nil
+	case *types.Decimal:
+		if len(v.Value) != 16 {
+			return nil, fmt.Errorf("decimal value must be 16 bytes")
+		}
+		return &ProtoLiteral{
+			Value: v.Value,
+			Type: &types.DecimalType{
+				Nullability: getNullability(nullable),
+				Precision:   v.Precision,
+				Scale:       v.Scale,
+			},
+		}, nil
+	case *UserDefinedLiteral:
+		params := make([]types.TypeParam, len(v.TypeParameters))
+		copy(params, v.TypeParameters)
+
+		return &ProtoLiteral{
+			Value: v.Val,
+			Type: &types.UserDefinedType{
+				Nullability:    getNullability(nullable),
+				TypeReference:  v.TypeReference,
+				TypeParameters: params,
+			},
+		}, nil
+	case *types.VarChar:
+		return &ProtoLiteral{
+			Value: v.Value,
+			Type: &types.VarCharType{
+				Nullability: getNullability(nullable),
+				Length:      int32(v.Length),
+			},
+		}, nil
+	case *types.PrecisionTime:
+		return NewPrecisionTimeLiteral(v.Value, v.Precision, getNullability(nullable)), nil
+	case *types.PrecisionTimestamp:
+		return NewPrecisionTimestampLiteral(v.Value, v.Precision, getNullability(nullable)), nil
+	case *types.PrecisionTimestampTz:
+		return NewPrecisionTimestampTzLiteral(v.Value, v.Precision, getNullability(nullable)), nil
+	}
+
+	return nil, substraitgo.ErrNotImplemented
+}
+
+// NewPrecisionTimeLiteral creates a new PrecisionTime from an integer value, representing time since
+// midnight, in the specified precision (nanoseconds to seconds).
+func NewPrecisionTimeLiteral(value int64, precision types.TimePrecision, n types.Nullability) Literal {
+	return &ProtoLiteral{
+		Value: value,
+		Type: &types.PrecisionTimeType{
+			Precision:   precision,
+			Nullability: n,
+		},
+	}
+}
+
+// NewPrecisionTimestampLiteral creates a new PrecisionTimestamp from an integer value, representing time since
+// the unix epoch, in the specified precision (nanoseconds to seconds).
+func NewPrecisionTimestampLiteral(value int64, precision types.TimePrecision, n types.Nullability) Literal {
+	return &ProtoLiteral{
+		Value: value,
+		Type: &types.PrecisionTimestampType{
+			Precision:   precision,
+			Nullability: n,
+		},
+	}
+}
+
+// NewPrecisionTimestampTzLiteral it takes timestamp value which is in specified precision
+// and nullable property (n) and returns a PrecisionTimestampTz Literal
+func NewPrecisionTimestampTzLiteral(value int64, precision types.TimePrecision, n types.Nullability) Literal {
+	return &ProtoLiteral{
+		Value: value,
+		Type: &types.PrecisionTimestampTzType{
+			PrecisionTimestampType: types.PrecisionTimestampType{
+				Precision:   precision,
+				Nullability: n,
+			},
+		},
+	}
+}

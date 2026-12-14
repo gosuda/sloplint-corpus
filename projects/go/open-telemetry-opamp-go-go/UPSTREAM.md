@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/open-telemetry/opamp-go
+rev: f9177b70f321b9d9e1f6a0d405402cbaa55ef863
+retrieved: 2026-12-14
+spdx: Apache-2.0
+subset: client/client.go, client/clientimpl_test.go, client/httpclient.go, client/httpclient_test.go, client/internal/clientcommon.go, client/internal/clientstate.go, client/internal/clientstate_test.go, client/internal/consts.go, client/internal/httpsender.go, client/internal/inmempackagestore.go, client/internal/mocksender.go, client/internal/mockserver.go, client/internal/nextmessage.go, client/internal/package_download_details_reporter.go, client/internal/package_download_details_reporter_test.go, client/internal/packagessyncer.go, client/internal/packagessyncer_test.go, client/internal/receivedprocessor.go, client/internal/sender.go, client/internal/utils/httpclient.go, client/internal/ws_conn_errors.go, client/internal/ws_conn_errors_test.go, client/internal/ws_conn_errors_windows.go, client/internal/ws_conn_errors_windows_test.go, client/internal/wsreceiver.go, client/internal/wsreceiver_test.go, client/internal/wssender.go, client/internal/wssender_test.go, client/types/callbacks.go, client/types/callbacks_test.go, client/types/errors.go, client/types/instanceid.go, client/types/logger.go, client/types/packagessyncer.go, client/types/startsettings.go, client/uds_test.go, client/wsclient.go, client/wsclient_test.go, internal/limits.go, internal/limits_test.go, internal/noplogger.go, internal/retryafter.go, internal/retryafter_test.go, internal/testhelpers/nethelpers.go, internal/testhelpers/tcpproxy.go, internal/wsmessage.go, protobufshelpers/anyvaluehelpers.go, protobufshelpers/anyvaluehelpers_test.go, server/httpconnection.go, server/httpconnectioncontext.go, server/server.go, server/serverimpl.go, server/serverimpl_test.go, server/types/callbacks.go, server/types/connection.go, server/wsconnection.go
+added_by: sloplint-corpus
+reason: open-telemetry/opamp-go go source for syntax and diagnostic coverage
+modifications: unmodified subset copy
