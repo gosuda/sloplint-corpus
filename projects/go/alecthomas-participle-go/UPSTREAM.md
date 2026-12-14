@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/alecthomas/participle
+rev: 6a9cbdc28572aaa66f5bda570b4ad07ff0b4a4c2
+retrieved: 2026-12-14
+spdx: MIT
+subset: _examples/basic/ast.go, _examples/basic/eval.go, _examples/basic/main.go, _examples/basic/main_test.go, _examples/ebnf/main.go, _examples/ebnf/main_test.go, _examples/expr/main.go, _examples/expr/main_test.go, _examples/expr2/main.go, _examples/expr2/main_test.go, _examples/expr3/main.go, _examples/expr3/main_test.go, _examples/expr4/main.go, _examples/expr4/main_test.go, _examples/generics/main.go, _examples/graphql/main.go, _examples/graphql/main_test.go, _examples/hcl/main.go, _examples/hcl/main_test.go, _examples/ini/main.go, _examples/ini/main_test.go, _examples/json/main.go, _examples/json/main_test.go, _examples/jsonpath/main.go, _examples/jsonpath/main_test.go, _examples/microc/main.go, _examples/microc/main_test.go, _examples/precedenceclimbing/main.go, _examples/precedenceclimbing/main_test.go, _examples/protobuf/main.go, _examples/protobuf/main_test.go, _examples/simpleexpr/main.go, _examples/sql/main.go, _examples/sql/main_test.go, _examples/stateful/main.go, _examples/stateful/main_test.go, _examples/thrift/main.go, _examples/thrift/main_test.go, _examples/toml/main.go, _examples/toml/main_test.go, api.go, cmd/participle/gen_lexer_cmd.go, cmd/participle/main.go, cmd/railroad/main.go, context.go, doc.go, ebnf.go, ebnf/ebnf.go, ebnf/ebnf_test.go, ebnf_test.go, error.go, error_test.go, grammar.go, grammar_test.go, lexer/api.go, lexer/doc.go, lexer/errors.go, lexer/internal/conformance/conformance_codegen_test.go, lexer/internal/conformance/conformance_test.go, lexer/peek.go, lexer/peek_test.go, lexer/simple.go, lexer/stateful.go, lexer/stateful_test.go, lexer/text_scanner.go, lexer/text_scanner_test.go, lookahead_test.go, map.go, map_bench_test.go, map_test.go, nodes.go, options.go, parser.go, parser_test.go, struct.go, struct_test.go, validate.go, validate_test.go, visit.go
+added_by: sloplint-corpus
+reason: alecthomas/participle go source for syntax and diagnostic coverage
+modifications: unmodified subset copy

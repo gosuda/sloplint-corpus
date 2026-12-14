@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/mkideal/cli
+rev: a8b29b731d720387987a740c3ad0092596916737
+retrieved: 2026-12-14
+spdx: MIT
+subset: _examples/001-hello/main.go, _examples/002-flag/main.go, _examples/003-required-flag/main.go, _examples/004-default-flag/main.go, _examples/005-slice/main.go, _examples/006-map/main.go, _examples/007-force-flag/main.go, _examples/008-child-command/main.go, _examples/009-auto-helper/main.go, _examples/010-validator/main.go, _examples/011-prompt-and-password/main.go, _examples/012-decoder/main.go, _examples/013-pidfile/main.go, _examples/014-time-and-duration/main.go, _examples/015-file/main.go, _examples/016-parser/main.go, _examples/017-jsonfile/main.go, _examples/018-custom-parser/main.go, _examples/019-hooks/main.go, _examples/020-daemon/main.go, _examples/021-editor/main.go, _examples/022-custom-editor/main.go, _examples/023-tree/main.go, _examples/024-multi-command/build.go, _examples/024-multi-command/clean.go, _examples/024-multi-command/doc.go, _examples/024-multi-command/install.go, _examples/024-multi-command/main.go, _examples/024-multi-command/publish.go, _examples/024-multi-command/publish_cn.go, _examples/024-multi-command/publish_us.go, _examples/024-multi-command/test.go, _examples/025-rpc/main.go, _examples/026-http/main.go, _examples/027-global-option/main.go, _examples/028-reader/main.go, _examples/029-writer/main.go, _examples/030-counter/main.go, _examples/031-newline-after-usage/main.go, _examples/032-jsoncfg/main.go, _examples/033-hide-flag/main.go, builtin.go, cli.go, cli_test.go, clis/support.go, cliutil.go, cmd/yocli/main.go, coder.go, command.go, command_test.go, context.go, context_test.go, editor.go, errors.go, example_test.go, ext/decoders.go, ext/decoders_test.go, ext/example_decoders_test.go, ext/pidfile.go, ext/shell.go, flag.go, flag_set.go, flag_test.go, fuzzy.go, fuzzy_test.go, http.go, parser.go, parser_test.go, prompt.go, tag.go, tag_test.go, tagm.go
+added_by: sloplint-corpus
+reason: mkideal/cli go source for syntax and diagnostic coverage
+modifications: unmodified subset copy

@@ -1,0 +1,241 @@
+package mackerel
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"time"
+)
+
+const (
+	defaultBaseURL    = "https://api.mackerelio.com/"
+	defaultUserAgent  = "mackerel-client-go"
+	apiRequestTimeout = 30 * time.Second
+)
+
+// PrioritizedLogger is the interface that groups prioritized logging methods.
+type PrioritizedLogger interface {
+	Tracef(format string, v ...any)
+	Debugf(format string, v ...any)
+	Infof(format string, v ...any)
+	Warningf(format string, v ...any)
+	Errorf(format string, v ...any)
+}
+
+// Client api client for mackerel
+type Client struct {
+	BaseURL           *url.URL
+	APIKey            string
+	Verbose           bool
+	UserAgent         string
+	AdditionalHeaders http.Header
+	HTTPClient        *http.Client
+
+	// Client will send logging events to both Logger and PrioritizedLogger.
+	// When neither Logger or PrioritizedLogger is set, the log package's standard logger will be used.
+	Logger            *log.Logger
+	PrioritizedLogger PrioritizedLogger
+}
+
+// NewClient returns new mackerel.Client
+func NewClient(apikey string) *Client {
+	c, _ := NewClientWithOptions(apikey, defaultBaseURL, false)
+	return c
+}
+
+// NewClientWithOptions returns new mackerel.Client
+func NewClientWithOptions(apikey string, rawurl string, verbose bool) (*Client, error) {
+	u, err := url.Parse(rawurl)
+	if err != nil {
+		return nil, err
+	}
+	client := &http.Client{}
+	client.Timeout = apiRequestTimeout
+	return &Client{
+		BaseURL:           u,
+		APIKey:            apikey,
+		Verbose:           verbose,
+		UserAgent:         defaultUserAgent,
+		AdditionalHeaders: http.Header{},
+		HTTPClient:        client,
+	}, nil
+}
+
+func (c *Client) urlFor(path string, params url.Values) *url.URL {
+	newURL := *c.BaseURL
+	newURL.Path = path
+	newURL.RawQuery = params.Encode()
+	return &newURL
+}
+
+func (c *Client) buildReq(req *http.Request) *http.Request {
+	for header, values := range c.AdditionalHeaders {
+		for _, v := range values {
+			req.Header.Add(header, v)
+		}
+	}
+	req.Header.Set("X-Api-Key", c.APIKey)
+	req.Header.Set("User-Agent", c.UserAgent)
+	return req
+}
+
+func (c *Client) tracef(format string, v ...any) {
+	if c.PrioritizedLogger != nil {
+		c.PrioritizedLogger.Tracef(format, v...)
+	}
+	if c.Logger != nil {
+		c.Logger.Printf(format, v...)
+	}
+	if c.PrioritizedLogger == nil && c.Logger == nil {
+		log.Printf(format, v...)
+	}
+}
+
+// Request request to mackerel and receive response
+func (c *Client) Request(req *http.Request) (resp *http.Response, err error) {
+	req = c.buildReq(req)
+
+	if c.Verbose {
+		dump, err := httputil.DumpRequest(req, true)
+		if err == nil {
+			c.tracef("%s", dump)
+		}
+	}
+
+	resp, err = c.HTTPClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if c.Verbose {
+		dump, err := httputil.DumpResponse(resp, true)
+		if err == nil {
+			c.tracef("%s", dump)
+		}
+	}
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		message, err := extractErrorMessage(resp.Body)
+		defer resp.Body.Close() // nolint
+		if err != nil {
+			message = resp.Status
+		}
+		return nil, &APIError{StatusCode: resp.StatusCode, Message: message, RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After"))}
+	}
+	return resp, nil
+}
+
+func requestGetContext[T any](ctx context.Context, client *Client, path string) (*T, error) {
+	return requestNoBody[T](ctx, client, http.MethodGet, path, nil)
+}
+
+func requestGetWithParamsContext[T any](ctx context.Context, client *Client, path string, params url.Values) (*T, error) {
+	return requestNoBody[T](ctx, client, http.MethodGet, path, params)
+}
+
+func requestGetAndReturnHeaderContext[T any](ctx context.Context, client *Client, path string) (*T, http.Header, error) {
+	return requestInternal[T](ctx, client, http.MethodGet, path, nil, nil)
+}
+
+func requestPostContext[T any](ctx context.Context, client *Client, path string, payload any) (*T, error) {
+	return requestJSON[T](ctx, client, http.MethodPost, path, payload)
+}
+
+func requestPutContext[T any](ctx context.Context, client *Client, path string, payload any) (*T, error) {
+	return requestJSON[T](ctx, client, http.MethodPut, path, payload)
+}
+
+func requestDeleteContext[T any](ctx context.Context, client *Client, path string) (*T, error) {
+	return requestNoBody[T](ctx, client, http.MethodDelete, path, nil)
+}
+
+func requestJSON[T any](ctx context.Context, client *Client, method, path string, payload any) (*T, error) {
+	var body bytes.Buffer
+	err := json.NewEncoder(&body).Encode(payload)
+	if err != nil {
+		return nil, err
+	}
+	data, _, err := requestInternal[T](ctx, client, method, path, nil, &body)
+	return data, err
+}
+
+func requestNoBody[T any](ctx context.Context, client *Client, method, path string, params url.Values) (*T, error) {
+	data, _, err := requestInternal[T](ctx, client, method, path, params, nil)
+	return data, err
+}
+
+func requestInternal[T any](ctx context.Context, client *Client, method, path string, params url.Values, body io.Reader) (*T, http.Header, error) {
+	u := client.urlFor(path, params)
+	var user string
+	if ui := u.User; ui != nil {
+		user = ui.String() + "@"
+	}
+	url := fmt.Sprintf("%s://%s%s%s?%s", u.Scheme, user, u.Host, u.Path, u.RawQuery)
+	req, err := http.NewRequestWithContext(ctx, method, url, body)
+	if err != nil {
+		return nil, nil, err
+	}
+	if body != nil || method != http.MethodGet {
+		req.Header.Add("Content-Type", "application/json")
+	}
+
+	resp, err := client.Request(req)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() {
+		io.Copy(io.Discard, resp.Body) // nolint
+		resp.Body.Close()              // nolint
+	}()
+
+	var data T
+	err = json.NewDecoder(resp.Body).Decode(&data)
+	if err != nil {
+		return nil, nil, err
+	}
+	return &data, resp.Header, nil
+}
+
+func (c *Client) compatRequestJSON(ctx context.Context, method string, path string, payload any) (*http.Response, error) {
+	var body bytes.Buffer
+	err := json.NewEncoder(&body).Encode(payload)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequestWithContext(ctx, method, c.urlFor(path, url.Values{}).String(), &body)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Add("Content-Type", "application/json")
+	return c.Request(req)
+}
+
+// ToPtr returns a pointer to the given value of any type.
+func ToPtr[T any](v T) *T {
+	return new(v)
+}
+
+// Deprecated: use other prefered method.
+func (c *Client) PostJSON(path string, payload any) (*http.Response, error) {
+	return c.compatRequestJSON(context.Background(), http.MethodPost, path, payload)
+}
+
+// PostJSONContext shortcut method for posting json
+func (c *Client) PostJSONContext(ctx context.Context, path string, payload any) (*http.Response, error) {
+	return c.compatRequestJSON(ctx, http.MethodPost, path, payload)
+}
+
+// Deprecated: use other prefered method.
+func (c *Client) PutJSON(path string, payload any) (*http.Response, error) {
+	return c.compatRequestJSON(context.Background(), http.MethodPut, path, payload)
+}
+
+// PutJSONContext shortcut method for putting json
+func (c *Client) PutJSONContext(ctx context.Context, path string, payload any) (*http.Response, error) {
+	return c.compatRequestJSON(ctx, http.MethodPut, path, payload)
+}

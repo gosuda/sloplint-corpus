@@ -1,0 +1,95 @@
+// Copyright 2019 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Package insecurecleartextkeyset provides methods to read or write cleartext
+// keyset material.
+//
+// This package contains dangerous functions, and is separate from the rest of
+// Tink so that its usage can be restricted and audited.
+package insecurecleartextkeyset
+
+import (
+	"errors"
+
+	"google.golang.org/protobuf/proto"
+	"github.com/tink-crypto/tink-go/v2/insecuresecretdataaccess"
+	"github.com/tink-crypto/tink-go/v2/internal/registryconfig"
+	"github.com/tink-crypto/tink-go/v2/keyset"
+	"github.com/tink-crypto/tink-go/v2/protokeysetformat"
+	tinkpb "github.com/tink-crypto/tink-go/v2/proto/tink_go_proto"
+)
+
+var (
+	errInvalidKeyset = errors.New("insecurecleartextkeyset: invalid keyset")
+	errInvalidHandle = errors.New("insecurecleartextkeyset: invalid handle")
+	errInvalidReader = errors.New("insecurecleartextkeyset: invalid reader")
+	errInvalidWriter = errors.New("insecurecleartextkeyset: invalid writer")
+)
+
+// Read creates a keyset.Handle from a cleartext keyset obtained via r.
+func Read(r keyset.Reader, opts ...keyset.Option) (*keyset.Handle, error) {
+	if r == nil {
+		return nil, errInvalidReader
+	}
+	ks, err := r.Read()
+	if err != nil || ks == nil || len(ks.Key) == 0 {
+		return nil, errInvalidKeyset
+	}
+	return keysetHandle(ks, opts...)
+}
+
+// Write exports the keyset from handle to the given writer w without encrypting it.
+//
+// Storing secret key material in an unencrypted fashion is dangerous. If
+// feasible, you should use [keyset.Handle.Write] instead.
+func Write(handle *keyset.Handle, w keyset.Writer) error {
+	if handle == nil {
+		return errInvalidHandle
+	}
+	if w == nil {
+		return errInvalidWriter
+	}
+	return w.Write(KeysetMaterial(handle))
+}
+
+// KeysetMaterial returns the key material contained in a keyset.Handle.
+func KeysetMaterial(handle *keyset.Handle) *tinkpb.Keyset {
+	return keysetMaterial(handle)
+}
+
+func keysetHandle(ks *tinkpb.Keyset, opts ...keyset.Option) (*keyset.Handle, error) {
+	if ks == nil {
+		return nil, errInvalidKeyset
+	}
+	serialized, err := proto.Marshal(ks)
+	if err != nil {
+		return nil, err
+	}
+	return protokeysetformat.Parse(serialized, &registryconfig.RegistryConfig{}, insecuresecretdataaccess.Token{}, opts...)
+}
+
+func keysetMaterial(h *keyset.Handle) *tinkpb.Keyset {
+	if h == nil {
+		return nil
+	}
+	serialized, err := protokeysetformat.Serialize(h, &registryconfig.RegistryConfig{}, insecuresecretdataaccess.Token{})
+	if err != nil {
+		return nil
+	}
+	ks := &tinkpb.Keyset{}
+	if err := proto.Unmarshal(serialized, ks); err != nil {
+		return nil
+	}
+	return ks
+}

@@ -1,0 +1,86 @@
+package utils
+
+import (
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+)
+
+var _ = Describe("lens", func() {
+	var data map[string]any
+	BeforeEach(func() {
+		data = map[string]any{
+			"a": "b",
+			"c": []any{
+				map[string]any{
+					"d": 1,
+				},
+				map[string]any{
+					"d": 2,
+				},
+			},
+		}
+	})
+
+	It("should work for maps", func() {
+		myLens := Lens().M("a").Build()
+		answer, err := myLens.Lookup(data)
+		Expect(err).To(Succeed())
+		Expect(answer).To(Equal("b"))
+
+		myLens = Lens().M("nothere").Build()
+		_, err = myLens.Lookup(data)
+		Expect(err).To(MatchError(ErrNotFound))
+
+		myLens = Lens().M("a").M("deadend").Build()
+		_, err = myLens.Lookup(data)
+		Expect(err).To(MatchError(ErrNotFound))
+	})
+
+	It("should work for lists", func() {
+		myLens := Lens().M("c").L(0).M("d").Build()
+		answer, err := myLens.Lookup(data)
+		Expect(err).To(Succeed())
+		Expect(answer).To(Equal(1))
+
+		myLens = Lens().M("c").L(2).M("d").Build()
+		_, err = myLens.Lookup(data)
+		Expect(err).To(MatchError(ErrNotFound))
+
+		myLens = Lens().M("c").L(-1).M("d").Build()
+		_, err = myLens.Lookup(data)
+		Expect(err).To(MatchError(ErrNotFound))
+
+		myLens = Lens().M("c").L(0).L(0).Build()
+		_, err = myLens.Lookup(data)
+		Expect(err).To(MatchError(ErrNotFound))
+
+		myLens = Lens().M("a").Build()
+		_, err = myLens.L(data)
+		Expect(err).To(HaveOccurred())
+	})
+
+	It("should work for collecting lists", func() {
+		myLens := Lens().M("c").Apply(Lens().M("d").Build()).Build()
+		answer, err := myLens.L(data)
+		Expect(err).To(Succeed())
+		Expect(answer).To(Equal([]any{1, 2}))
+
+		myLens = Lens().M("c").Apply(Lens().M("nothere").Build()).Build()
+		answer, err = myLens.L(data)
+		Expect(err).To(Succeed())
+		Expect(answer).To(HaveLen(0))
+
+		myLens = Lens().M("a").Apply(Lens().M("k").Build()).Build()
+		_, err = myLens.L(data)
+		Expect(err).To(MatchError(ErrNotFound))
+
+		myLens = Lens().M("c").Apply(Lens().M("d").L(0).Build()).Build()
+		answer, err = myLens.L(data)
+		Expect(err).To(Succeed())
+		Expect(answer).To(HaveLen(0))
+
+		myLens = Lens().M("c").Apply(Lens().M("d").L(0).Build()).Build()
+		_, err = myLens.M(data)
+		Expect(err).To(HaveOccurred())
+	})
+})
