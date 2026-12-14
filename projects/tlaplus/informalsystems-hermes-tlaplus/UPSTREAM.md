@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/informalsystems/hermes
+rev: 5e78a424904ff669a787a6c0eda53353c8096c11
+retrieved: 2026-12-13
+spdx: Apache-2.0
+subset: docs/spec/connection-handshake/L2-tla/Environment.tla, docs/spec/connection-handshake/L2-tla/ICS3Module.tla, docs/spec/connection-handshake/L2-tla/ICS3Types.tla, docs/spec/connection-handshake/L2-tla/ICS3Utils.tla, docs/spec/tla/client/Chain.tla, docs/spec/tla/client/ICS02ClientHandlers.tla, docs/spec/tla/client/ICS02Definitions.tla, docs/spec/tla/client/ICS02SingleChainEnvironment.tla, docs/spec/tla/client/ICS02TwoChainsEnvironment.tla, docs/spec/tla/client/MC_SingleChain.tla, docs/spec/tla/client/MC_TwoChains.tla, docs/spec/tla/fungible-token-transfer/Bank.tla, docs/spec/tla/fungible-token-transfer/Chain.tla, docs/spec/tla/fungible-token-transfer/IBCTokenTransfer.tla, docs/spec/tla/fungible-token-transfer/IBCTokenTransferDefinitions.tla, docs/spec/tla/fungible-token-transfer/ICS04PacketHandlers.tla, docs/spec/tla/fungible-token-transfer/ICS20FungibleTokenTransferHandlers.tla, docs/spec/tla/fungible-token-transfer/MC_IBCTokenTransfer.tla, docs/spec/tla/ibc-core/Chain.tla, docs/spec/tla/ibc-core/IBCCore.tla, docs/spec/tla/ibc-core/IBCCoreDefinitions.tla, docs/spec/tla/ibc-core/ICS02ClientHandlers.tla, docs/spec/tla/ibc-core/ICS03ConnectionHandlers.tla, docs/spec/tla/ibc-core/ICS04ChannelHandlers.tla, docs/spec/tla/ibc-core/ICS04PacketHandlers.tla, docs/spec/tla/ibc-core/ICS18Relayer.tla, docs/spec/tla/ibc-core/MC_IBCCore.tla, docs/spec/tla/packet-delay/Chain.tla, docs/spec/tla/packet-delay/IBCPacketDelay.tla, docs/spec/tla/packet-delay/IBCPacketDelayDefinitions.tla, docs/spec/tla/packet-delay/ICS04PacketHandlers.tla, docs/spec/tla/packet-delay/MC_IBCPacketDelay.tla, tools/integration-test/spec/MC_Transfer.tla, tools/integration-test/spec/Transfer.tla, tools/integration-test/spec/Transfer_typedefs.tla
+added_by: sloplint-corpus
+reason: informalsystems/hermes tlaplus source for syntax and diagnostic coverage
+modifications: unmodified subset copy

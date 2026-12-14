@@ -1,0 +1,251 @@
+#Requires -Module @{ ModuleName="Pester"; ModuleVersion="5.0" }
+param(
+    $ModuleName  = "dbatools",
+    $CommandName = "Copy-DbaDbMail",
+    $PSDefaultParameterValues = $TestConfig.Defaults
+)
+
+Describe $CommandName -Tag UnitTests {
+    Context "Parameter validation" {
+        It "Should have the expected parameters" {
+            $hasParameters = (Get-Command $CommandName).Parameters.Values.Name | Where-Object { $PSItem -notin ("WhatIf", "Confirm") }
+            $expectedParameters = $TestConfig.CommonParameters
+            $expectedParameters += @(
+                "Source",
+                "SourceSqlCredential",
+                "Destination",
+                "DestinationSqlCredential",
+                "Credential",
+                "Type",
+                "Force",
+                "ExcludePassword",
+                "EnableException"
+            )
+            Compare-Object -ReferenceObject $expectedParameters -DifferenceObject $hasParameters | Should -BeNullOrEmpty
+        }
+    }
+}
+
+Describe $CommandName -Tag IntegrationTests {
+    BeforeAll {
+        $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+        # TODO: Maybe remove "-EnableException:$false -WarningAction SilentlyContinue" when we can rely on the setting beeing 0 when entering the test
+        $null = Set-DbaSpConfigure -SqlInstance $TestConfig.InstanceCopy1, $TestConfig.InstanceCopy2 -Name "Database Mail XPs" -Value 1 -EnableException:$false -WarningAction SilentlyContinue
+
+        $accountName = "dbatoolsci_test_$(Get-Random)"
+        $profileName = "dbatoolsci_test_$(Get-Random)"
+
+        $splatAccount = @{
+            SqlInstance    = $TestConfig.InstanceCopy1
+            Name           = $accountName
+            Description    = "Mail account for email alerts"
+            EmailAddress   = "dbatoolssci@dbatools.io"
+            DisplayName    = "dbatoolsci mail alerts"
+            ReplyToAddress = "no-reply@dbatools.io"
+            MailServer     = "smtp.dbatools.io"
+        }
+        $null = New-DbaDbMailAccount @splatAccount -Force
+
+        $splatProfile = @{
+            SqlInstance         = $TestConfig.InstanceCopy1
+            Name                = $profileName
+            Description         = "Mail profile for email alerts"
+            MailAccountName     = $accountName
+            MailAccountPriority = 1
+        }
+        $null = New-DbaDbMailProfile @splatProfile
+
+        $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+    }
+
+    AfterAll {
+        $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+        Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy1, $TestConfig.InstanceCopy2 -Query "EXEC msdb.dbo.sysmail_delete_account_sp @account_name = '$accountName';"
+        Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy1, $TestConfig.InstanceCopy2 -Query "EXEC msdb.dbo.sysmail_delete_profile_sp @profile_name = '$profileName';"
+
+        $null = Set-DbaSpConfigure -SqlInstance $TestConfig.InstanceCopy1, $TestConfig.InstanceCopy2 -Name "Database Mail XPs" -Value 0
+
+        $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+    }
+
+    Context "When copying DbMail" {
+        BeforeAll {
+            $results = Copy-DbaDbMail -Source $TestConfig.InstanceCopy1 -Destination $TestConfig.InstanceCopy2
+        }
+
+        It "Should have copied database mail items" {
+            $results | Should -Not -BeNullOrEmpty
+        }
+
+        It "Should have copied Mail Configuration from source to destination" {
+            $result = $results | Where-Object { $_.Type -eq "Mail Configuration" -and $_.Name -eq "Server Configuration" }
+            $result.SourceServer | Should -Be $TestConfig.InstanceCopy1
+            $result.DestinationServer | Should -Be $TestConfig.InstanceCopy2
+            $result.Status | Should -Be "Successful"
+        }
+
+        It "Should have copied Mail Account from source to destination" {
+            $result = $results | Where-Object Type -eq "Mail Account"
+            $result.SourceServer | Should -Be $TestConfig.InstanceCopy1
+            $result.DestinationServer | Should -Be $TestConfig.InstanceCopy2
+            $result.Status | Should -Be "Successful"
+        }
+
+        It "Should have copied Mail Profile from source to destination" {
+            $result = $results | Where-Object Type -eq "Mail Profile"
+            $result.SourceServer | Should -Be $TestConfig.InstanceCopy1
+            $result.DestinationServer | Should -Be $TestConfig.InstanceCopy2
+            $result.Status | Should -Be "Successful"
+        }
+
+        It "Should have copied Mail Server from source to destination" {
+            $result = $results | Where-Object Type -eq "Mail Server"
+            $result.SourceServer | Should -Be $TestConfig.InstanceCopy1
+            $result.DestinationServer | Should -Be $TestConfig.InstanceCopy2
+            $result.Status | Should -Be "Successful"
+        }
+    }
+
+    Context "When copying MailServers specifically" {
+        BeforeAll {
+            $results = Copy-DbaDbMail -Source $TestConfig.InstanceCopy1 -Destination $TestConfig.InstanceCopy2 -Type MailServers
+        }
+
+        It "Should have returned results" {
+            $results | Should -Not -BeNullOrEmpty
+        }
+
+        It "Should have not reported on Mail Configuration" {
+            $result = $results | Where-Object Type -eq "Mail Configuration"
+            $result | Should -BeNullOrEmpty
+        }
+
+        It "Should have not reported on Mail Account" {
+            $result = $results | Where-Object Type -eq "Mail Account"
+            $result | Should -BeNullOrEmpty
+        }
+
+        It "Should have not reported on Mail Profile" {
+            $result = $results | Where-Object Type -eq "Mail Profile"
+            $result | Should -BeNullOrEmpty
+        }
+
+        It "Should have skipped Mail Server" {
+            $result = $results | Where-Object Type -eq "Mail Server"
+            $result.SourceServer | Should -Be $TestConfig.InstanceCopy1
+            $result.DestinationServer | Should -Be $TestConfig.InstanceCopy2
+            $result.Status | Should -Be "Skipped"
+        }
+    }
+
+    Context "When Database Mail XPs status is reported" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+            $null = Set-DbaSpConfigure -SqlInstance $TestConfig.InstanceCopy2 -Name "Database Mail XPs" -Value 0
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            $results = Copy-DbaDbMail -Source $TestConfig.InstanceCopy1 -Destination $TestConfig.InstanceCopy2 -Force
+        }
+
+        It "Should report Database Mail XPs status" {
+            $result = $results | Where-Object Name -eq "Database Mail XPs"
+            $result | Should -Not -BeNullOrEmpty
+            $result.Type | Should -Be "Mail Configuration"
+        }
+
+        It "Should have enabled Database Mail XPs on destination" {
+            $result = $results | Where-Object Name -eq "Database Mail XPs"
+            $result.Status | Should -Be "Successful"
+            $result.Notes | Should -Match "enabled"
+        }
+
+        It "Should verify Database Mail XPs is enabled on destination" {
+            $destConfig = Get-DbaSpConfigure -SqlInstance $TestConfig.InstanceCopy2 -Name "Database Mail XPs"
+            $destConfig.ConfiguredValue | Should -Be 1
+        }
+    }
+
+    Context "When the pipeline ends at the first mail item" {
+        It "Closes the dedicated admin connection" {
+            # The command opens a dedicated admin connection to the source for the passwords of the mail accounts. It was
+            # closed in the end block only, which Select-Object -First 1 skips, and SQL Server allows only one per instance.
+            $firstMailItem = Copy-DbaDbMail -Source $TestConfig.InstanceCopy1 -Destination $TestConfig.InstanceCopy2 | Select-Object -First 1
+            $firstMailItem | Should -Not -BeNullOrEmpty
+
+            $dacSessionQuery = "SELECT COUNT(*) AS DacSessions FROM sys.dm_exec_sessions AS s INNER JOIN sys.endpoints AS e ON e.endpoint_id = s.endpoint_id WHERE e.is_admin_endpoint = 1"
+            # The session can take a moment to end on the server after the client closed the connection.
+            $dacWatch = [System.Diagnostics.Stopwatch]::StartNew()
+            do {
+                $dacSessions = (Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy1 -Query $dacSessionQuery).DacSessions
+                if ($dacSessions -gt 0) {
+                    Start-Sleep -Milliseconds 200
+                }
+            } while ($dacSessions -gt 0 -and $dacWatch.Elapsed.TotalSeconds -lt 5)
+            $dacSessions | Should -Be 0
+        }
+    }
+
+    Context "When the configuration values fail on the destination" {
+        BeforeAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            # sysmail_configure_sp updates this table, so the trigger makes the copy of the configuration values fail.
+            $failTriggerQuery = @"
+CREATE TRIGGER dbo.dbatoolsci_mailconfig_fail ON dbo.sysmail_configuration AFTER UPDATE AS
+RAISERROR (N'dbatoolsci: the configuration cannot be changed', 16, 1);
+"@
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy2 -Database msdb -Query $failTriggerQuery
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+
+            $resultsConfigFailed = Copy-DbaDbMail -Source $TestConfig.InstanceCopy1 -Destination $TestConfig.InstanceCopy2 -Force
+        }
+
+        AfterAll {
+            $PSDefaultParameterValues["*-Dba*:EnableException"] = $true
+
+            $null = Invoke-DbaQuery -SqlInstance $TestConfig.InstanceCopy2 -Database msdb -Query "DROP TRIGGER dbo.dbatoolsci_mailconfig_fail"
+
+            $PSDefaultParameterValues.Remove("*-Dba*:EnableException")
+        }
+
+        It "Should report the configuration values as failed" {
+            $result = $resultsConfigFailed | Where-Object Name -eq "Server Configuration"
+            $result.Status | Should -Be "Failed"
+        }
+
+        It "Should still copy the account, the profile and the mail server" {
+            ($resultsConfigFailed | Where-Object Type -eq "Mail Account").Status | Should -Be "Successful"
+            ($resultsConfigFailed | Where-Object Type -eq "Mail Profile").Status | Should -Be "Successful"
+            ($resultsConfigFailed | Where-Object Type -eq "Mail Server").Status | Should -Be "Successful"
+        }
+
+        It "Should still report Database Mail XPs" {
+            $resultsConfigFailed | Where-Object Name -eq "Database Mail XPs" | Should -Not -BeNullOrEmpty
+        }
+    }
+
+    Context "When the session has variables named like the mail objects" {
+        BeforeAll {
+            # A command in a module sees the global variables of the session.
+            $global:accounts = "dbatoolsci_unrelated"
+            $global:profiles = "dbatoolsci_unrelated"
+            $global:mailServers = "dbatoolsci_unrelated"
+
+            $resultsWithGlobals = Copy-DbaDbMail -Source $TestConfig.InstanceCopy1 -Destination $TestConfig.InstanceCopy2 -Force
+        }
+
+        AfterAll {
+            Remove-Variable -Name accounts, profiles, mailServers -Scope Global -ErrorAction SilentlyContinue
+        }
+
+        It "Should copy every mail object" {
+            ($resultsWithGlobals | Where-Object Name -eq "Server Configuration").Status | Should -Be "Successful"
+            ($resultsWithGlobals | Where-Object Type -eq "Mail Account").Status | Should -Be "Successful"
+            ($resultsWithGlobals | Where-Object Type -eq "Mail Profile").Status | Should -Be "Successful"
+            ($resultsWithGlobals | Where-Object Type -eq "Mail Server").Status | Should -Be "Successful"
+        }
+    }
+}

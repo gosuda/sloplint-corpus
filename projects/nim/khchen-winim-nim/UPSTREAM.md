@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/khchen/winim
+rev: 5c455fc9b78d3e8145bab862101bc537602adb96
+retrieved: 2026-12-13
+spdx: MIT
+subset: config.nims, tests/clr.nim, tests/com.nim, tests/dotnet.nim, tests/variant.nim, tests/winstr.nim, winim.nim, winim/clr.nim, winim/com.nim, winim/core.nim, winim/dotnet.nim, winim/extra.nim, winim/inc/aclapi.nim, winim/inc/commctrl.nim, winim/inc/commdlg.nim, winim/inc/dde.nim, winim/inc/dhcpcsdk.nim, winim/inc/dwmapi.nim, winim/inc/gdiplus.nim, winim/inc/http.nim, winim/inc/imagehlp.nim, winim/inc/imm.nim, winim/inc/iphlpapi.nim, winim/inc/lm.nim, winim/inc/lzexpand.nim, winim/inc/mcx.nim, winim/inc/mmsystem.nim, winim/inc/mscoree.nim, winim/inc/mshtml.nim, winim/inc/msi.nim, winim/inc/nb30.nim, winim/inc/objbase.nim, winim/inc/objext.nim, winim/inc/odbc.nim, winim/inc/powrprof.nim, winim/inc/psapi.nim, winim/inc/ras.nim, winim/inc/regstr.nim, winim/inc/richedit.nim, winim/inc/rpc.nim, winim/inc/security.nim, winim/inc/setupapi.nim, winim/inc/shellapi.nim, winim/inc/snmp.nim, winim/inc/subauth.nim, winim/inc/tlhelp32.nim, winim/inc/uiautomation.nim, winim/inc/usp10.nim, winim/inc/uxtheme.nim, winim/inc/vfw.nim, winim/inc/virtdisk.nim, winim/inc/vssym32.nim, winim/inc/webview2.nim, winim/inc/winbase.nim, winim/inc/wincodec.nim, winim/inc/wincon.nim, winim/inc/wincred.nim, winim/inc/wincrypt.nim, winim/inc/windef.nim, winim/inc/windns.nim, winim/inc/winefs.nim, winim/inc/winerror.nim, winim/inc/wingdi.nim, winim/inc/winhttp.nim, winim/inc/winimbase.nim, winim/inc/wininet.nim, winim/inc/winioctl.nim, winim/inc/winldap.nim, winim/inc/winnetwk.nim, winim/inc/winnls.nim, winim/inc/winperf.nim, winim/inc/winreg.nim, winim/inc/winscard.nim, winim/inc/winsock.nim, winim/inc/winspool.nim, winim/inc/winsvc.nim, winim/inc/wintrust.nim, winim/inc/winuser.nim, winim/inc/winver.nim, winim/lean.nim, winim/mean.nim, winim/net.nim, winim/ole.nim, winim/shell.nim, winim/utils.nim, winim/winstr.nim
+added_by: sloplint-corpus
+reason: khchen/winim nim source for syntax and diagnostic coverage
+modifications: unmodified subset copy

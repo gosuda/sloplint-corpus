@@ -1,0 +1,16 @@
+package ravn_shaderc
+
+_Slang_State :: struct {}
+
+_slang_init :: proc(state: ^_Slang_State) -> bool {
+    return false
+}
+
+_compile_slang :: proc(
+    state:          ^State,
+    name:           string,
+    source:         string,
+    opts:           Options,
+) -> (result: []byte, ok: bool) {
+    return nil, false
+}

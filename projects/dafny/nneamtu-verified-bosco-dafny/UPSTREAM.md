@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/nneamtu/verified-bosco
+rev: 9826543eb4215aa3e3187cf1b6249a026fc9312e
+retrieved: 2026-12-13
+spdx: Apache-2.0
+subset: abstract/bosco.dfy, single-round/bosco.dfy, system/crash-tolerant/Defs.dfy, system/crash-tolerant/LBosco.dfy, system/crash-tolerant/QuorumSystem.dfy, system/crash-tolerant/liveness/DistributedSystem.dfy, system/crash-tolerant/liveness/Execution.dfy, system/crash-tolerant/liveness/Main.dfy, system/crash-tolerant/liveness/Progress.dfy, system/crash-tolerant/liveness/Proof.dfy, system/crash-tolerant/liveness/UBosco.dfy, system/crash-tolerant/safety/DistributedSystem.dfy, system/crash-tolerant/safety/Main.dfy, system/crash-tolerant/safety/Proof.dfy, system/crash-tolerant/safety/UBosco.dfy, system/shared/Types.dfy, system/shared/abstr/Defs_A.dfy, system/shared/abstr/DistributedSystem_A.dfy, system/shared/abstr/LBosco_A.dfy, system/shared/abstr/Network_A.dfy, system/shared/abstr/QuorumSystem_A.dfy, system/shared/abstr/UBosco_A.dfy, system/shared/liveness/Defs_L.dfy, system/shared/liveness/DistributedSystem_L.dfy, system/shared/liveness/Execution_L.dfy, system/shared/liveness/Main_L.dfy, system/shared/liveness/Network_L.dfy, system/shared/liveness/Progress_L.dfy, system/shared/liveness/Proof_L.dfy, system/shared/liveness/UBosco_L.dfy, system/shared/safety/DistributedSystem_S.dfy, system/shared/safety/Main_S.dfy, system/shared/safety/Network_S.dfy, system/shared/safety/Proof_S.dfy, system/shared/safety/UBosco_S.dfy, system/strong/Defs.dfy, system/strong/LBosco.dfy, system/strong/QuorumSystem.dfy, system/strong/liveness/DistributedSystem.dfy, system/strong/safety/DistributedSystem.dfy, system/strong/safety/Main.dfy, system/strong/safety/Proof.dfy, system/strong/safety/ProofUtil.dfy, system/strong/safety/UBosco.dfy, system/weak/Defs.dfy, system/weak/LBosco.dfy, system/weak/QuorumSystem.dfy, system/weak/safety/Main.dfy, system/weak/safety/Proof.dfy, system/weak/safety/ProofUtil.dfy
+added_by: sloplint-corpus
+reason: nneamtu/verified-bosco dafny source for syntax and diagnostic coverage
+modifications: unmodified subset copy
