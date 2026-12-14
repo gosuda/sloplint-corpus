@@ -37260,3 +37260,2131 @@ added_by = "sloplint-corpus"
 added_on = "2026-12-14"
 reason = "TauCetiProject/TauCeti lean source for syntax and diagnostic coverage"
 notice_present_upstream = false
+
+[[project]]
+name = "ipfs-iptb-go"
+language = "go"
+url = "https://github.com/ipfs/iptb"
+rev = "a1e2895ede018fec28b9b5a5ca795aa36124ff49"
+spdx = "MIT"
+storage = "copied"
+paths = ["cli/cli.go", "commands/attr.go", "commands/auto.go", "commands/commands.go", "commands/connect.go", "commands/events.go", "commands/init.go", "commands/logs.go", "commands/metric.go", "commands/restart.go", "commands/run.go", "commands/shell.go", "commands/start.go", "commands/stop.go", "commands/testbed.go", "commands/utils.go", "commands/utils_test.go", "main.go", "testbed/interfaces/node.go", "testbed/interfaces/output.go", "testbed/spec.go", "testbed/testbed.go", "util/output.go", "util/proc_unix.go", "util/proc_windows.go", "util/util.go"]
+tree_hash = "sha256:37ab00e91d6655ce1ab7611fb3e7f2680d581672b2aa5f1b7ab739e056da4c2b"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "ipfs/iptb go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "golangci-golines-go"
+language = "go"
+url = "https://github.com/golangci/golines"
+rev = "7bbbb4f5fbe7882db9429a77f0a462e9884eb06d"
+spdx = "MIT"
+storage = "copied"
+paths = ["doc.go", "ignored_test.go", "internal/diff/diff.go", "internal/diff/diff_test.go", "internal/formatter/executable.go", "main.go", "main_test.go", "shorten/annotations.go", "shorten/format.go", "shorten/internal/annotation/annotation.go", "shorten/internal/annotation/annotation_test.go", "shorten/internal/comments/comments.go", "shorten/internal/comments/comments_test.go", "shorten/internal/generate/graph.go", "shorten/internal/generate/main.go", "shorten/internal/graph/graph.go", "shorten/internal/graph/graph_test.go", "shorten/internal/line.go", "shorten/internal/tags/filler.go", "shorten/internal/tags/tags.go", "shorten/internal/tags/tags_test.go", "shorten/log.go", "shorten/shortener.go", "shorten/shortener_test.go", "version.go"]
+tree_hash = "sha256:094af4667048aeed326a3cefcb4e953ed394ba57c627fa7bdbe3e46654963332"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "golangci/golines go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "niklasfasching-go-org-go"
+language = "go"
+url = "https://github.com/niklasfasching/go-org"
+rev = "2f088a12697ba4dad46c2c2084db3ae1707830fb"
+spdx = "MIT"
+storage = "copied"
+paths = ["blorg/config.go", "blorg/config_test.go", "blorg/page.go", "blorg/util.go", "etc/_wasm.go", "main.go", "org/block.go", "org/document.go", "org/drawer.go", "org/footnote.go", "org/fuzz.go", "org/headline.go", "org/html_entity.go", "org/html_writer.go", "org/html_writer_test.go", "org/inline.go", "org/keyword.go", "org/list.go", "org/org_writer.go", "org/org_writer_test.go", "org/paragraph.go", "org/table.go", "org/util.go", "org/util_test.go", "org/writer.go"]
+tree_hash = "sha256:4eed06d20b0f90cc1d7994f26bed5a1d4ef695ba0ccd38f77216b6312ceebd3f"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "niklasfasching/go-org go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "keybase-go-winio-go"
+language = "go"
+url = "https://github.com/keybase/go-winio"
+rev = "0903bf878a72fe2b9d1459d43026e3e8a3a02d46"
+spdx = "MIT"
+storage = "copied"
+paths = ["backup.go", "backup_test.go", "backuptar/noop.go", "backuptar/tar.go", "backuptar/tar_test.go", "ea.go", "ea_test.go", "file.go", "fileinfo.go", "pipe.go", "pipe_test.go", "privilege.go", "privileges_test.go", "reparse.go", "sd.go", "sd_test.go", "syscall.go", "vhd/vhd.go", "vhd/zvhd.go", "wim/decompress.go", "wim/lzx/lzx.go", "wim/validate/validate.go", "wim/wim.go", "zsyscall_windows.go"]
+tree_hash = "sha256:f78a41fbe66af10fcc863f24f2dcc0f9eb8f33ffcb9805408aff40584644e84c"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "keybase/go-winio go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "golangci-misspell-go"
+language = "go"
+url = "https://github.com/golangci/misspell"
+rev = "0cc19ad5d62ed9448b5761c45f3b62a71747554a"
+spdx = "MIT"
+storage = "copied"
+paths = ["ascii.go", "benchmark_test.go", "case.go", "case_test.go", "cmd/misspell/main.go", "falsepositives_test.go", "ignore/glob.go", "ignore/parse.go", "ignore/parse_test.go", "internal/gen/gen.go", "mime.go", "mime_test.go", "notwords.go", "notwords_test.go", "replace.go", "replace_test.go", "url.go", "url_test.go", "words_test.go"]
+tree_hash = "sha256:2b4aa9066f430fc5a0c55571bff81598eb4242d921cec36c485b310512d5e864"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "golangci/misspell go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "henrybear327-proton-api-bridge-go"
+language = "go"
+url = "https://github.com/henrybear327/Proton-API-Bridge"
+rev = "4ab06a053b2034ea9e3cbe6664620adcc384882d"
+spdx = "MIT"
+storage = "copied"
+paths = ["cache.go", "cache_test.go", "common/config.go", "common/error.go", "common/keyring.go", "common/proton_manager.go", "common/user.go", "constants.go", "crypto.go", "delete.go", "drive.go", "drive_test.go", "drive_test_helper.go", "error.go", "file.go", "file_download.go", "file_upload.go", "folder.go", "folder_recursive.go", "mail.go", "search.go", "search_recursive.go", "shares.go", "utility/init.go", "volumes.go"]
+tree_hash = "sha256:df2fcfdf4085a10a5e9c502f04fec99ad1c113d0ee176f361a472910e2239949"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "henrybear327/Proton-API-Bridge go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "aquasecurity-go-version-go"
+language = "go"
+url = "https://github.com/aquasecurity/go-version"
+rev = "0932f3a79fb393488d46c55128c39dcf6dc57f63"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["cmd/semver/main.go", "cmd/version/main.go", "pkg/part/any.go", "pkg/part/empty.go", "pkg/part/infinity.go", "pkg/part/int.go", "pkg/part/list.go", "pkg/part/part.go", "pkg/part/string.go", "pkg/prerelease/prerelease.go", "pkg/prerelease/prerelease_test.go", "pkg/semver/constraint.go", "pkg/semver/constraint_option.go", "pkg/semver/constraint_test.go", "pkg/semver/version.go", "pkg/semver/version_collection.go", "pkg/semver/version_collection_test.go", "pkg/semver/version_test.go", "pkg/version/constraint.go", "pkg/version/constraint_option.go", "pkg/version/constraint_test.go", "pkg/version/version.go", "pkg/version/version_collection.go", "pkg/version/version_collection_test.go", "pkg/version/version_test.go"]
+tree_hash = "sha256:b0781d2819408c12128b4a2f1e2726f837200f8ad5ed771ee0a35daa082c6745"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "aquasecurity/go-version go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "kubereboot-kured-go"
+language = "go"
+url = "https://github.com/kubereboot/kured"
+rev = "c444c8b9304e9f6f18df55c1dcc5f8b190aadbe5"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["cmd/kured/main.go", "cmd/kured/main_test.go", "cmd/kured/pflags.go", "internal/validators.go", "pkg/blockers/blockers.go", "pkg/blockers/blockers_test.go", "pkg/blockers/kubernetespod.go", "pkg/blockers/prometheus.go", "pkg/blockers/prometheus_test.go", "pkg/checkers/checker.go", "pkg/checkers/checker_test.go", "pkg/daemonsetlock/daemonsetlock.go", "pkg/daemonsetlock/daemonsetlock_test.go", "pkg/delaytick/delaytick.go", "pkg/reboot/command.go", "pkg/reboot/command_test.go", "pkg/reboot/reboot.go", "pkg/reboot/signal.go", "pkg/taints/taints.go", "pkg/timewindow/days.go", "pkg/timewindow/days_test.go", "pkg/timewindow/timewindow.go", "pkg/timewindow/timewindow_test.go", "tests/kind/main_test.go"]
+tree_hash = "sha256:461d94348fc60dae66f7cd8d7d3b916a56dfeff24d0f71542b3af649161902d3"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "kubereboot/kured go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "bep-logg-go"
+language = "go"
+url = "https://github.com/bep/logg"
+rev = "40196696efd02ad7b10ee79431ad287f82b14aa5"
+spdx = "MIT"
+storage = "copied"
+paths = ["doc.go", "entry.go", "entry_test.go", "example_test.go", "handler.go", "handlers/cli/cli.go", "handlers/handlers.go", "handlers/json/json.go", "handlers/json/json_test.go", "handlers/level/level.go", "handlers/level/level_test.go", "handlers/memory/memory.go", "handlers/multi/multi.go", "handlers/multi/multi_test.go", "handlers/text/text.go", "handlers/text/text_test.go", "interfaces.go", "levels.go", "levels_test.go", "logger.go", "logger_test.go", "objectpools.go", "stack.go"]
+tree_hash = "sha256:56d581c154e99bcc10a65f753732e0c8eedd65ab4ba9ee9d7cb1623ad1624848"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "bep/logg go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "gohugoio-go-i18n-go"
+language = "go"
+url = "https://github.com/gohugoio/go-i18n"
+rev = "cfcc22d823c65debe8bab0b73a1057c16e9672b6"
+spdx = "MIT"
+storage = "copied"
+paths = ["example/main.go", "goi18n/extract_command.go", "goi18n/extract_command_test.go", "goi18n/main.go", "goi18n/marshal.go", "goi18n/merge_command.go", "goi18n/merge_command_test.go", "i18n/bundle.go", "i18n/bundle_test.go", "i18n/example_test.go", "i18n/localizer.go", "i18n/localizer_test.go", "i18n/message_template.go", "i18n/message_template_test.go", "i18n/parse.go", "i18n/parse_test.go", "internal/plural/operands.go", "internal/plural/operands_test.go", "internal/plural/rule_gen.go", "internal/plural/rule_gen_test.go", "internal/template.go", "internal/template_test.go"]
+tree_hash = "sha256:5ad01356cf4e26f5e2107aadeecc753f1b4b283f1c359e89ada7c7af2ae3305a"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "gohugoio/go-i18n go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "panjf2000-ants-go"
+language = "go"
+url = "https://github.com/panjf2000/ants"
+rev = "c101e307893f9246aaabc078c8cddaff8884eaec"
+spdx = "MIT"
+storage = "copied"
+paths = ["ants.go", "ants_benchmark_test.go", "ants_test.go", "example_test.go", "multipool.go", "multipool_func.go", "multipool_func_generic.go", "options.go", "pkg/sync/spinlock.go", "pkg/sync/spinlock_test.go", "pkg/sync/sync.go", "pool.go", "pool_func.go", "pool_func_generic.go", "worker.go", "worker_func.go", "worker_func_generic.go", "worker_loop_queue.go", "worker_loop_queue_test.go", "worker_queue.go", "worker_stack.go", "worker_stack_test.go"]
+tree_hash = "sha256:f7e2c8fd5311b233794fe9c83900267dc3d82fbea77771dd4ec664f773adfc49"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "panjf2000/ants go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "alexfalkowski-gocovmerge-go"
+language = "go"
+url = "https://github.com/alexfalkowski/gocovmerge"
+rev = "4df13e12e2f3bf29b01f55db761dbb4492633a16"
+spdx = "MIT"
+storage = "copied"
+paths = ["doc.go", "internal/cmd/cmd.go", "internal/cmd/doc.go", "internal/cover/cover.go", "internal/cover/cover_test.go", "internal/cover/doc.go", "internal/flag/doc.go", "internal/flag/flag.go", "internal/io/doc.go", "internal/io/io.go", "internal/io/io_test.go", "internal/log/doc.go", "internal/log/log.go", "internal/path/doc.go", "internal/path/path.go", "internal/path/path_test.go", "internal/test/cli.go", "internal/test/cover.go", "internal/test/doc.go", "main.go", "main_test.go"]
+tree_hash = "sha256:c51b854958fea491c5f4a4fa4921a0c00899e686410b96cd84a0918bfae66a0a"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "alexfalkowski/gocovmerge go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "skip2-go-qrcode-go"
+language = "go"
+url = "https://github.com/skip2/go-qrcode"
+rev = "da1b6568686e89143e94f980a98bc2dbd5537f13"
+spdx = "MIT"
+storage = "copied"
+paths = ["bitset/bitset.go", "bitset/bitset_test.go", "encoder.go", "encoder_test.go", "example_test.go", "qrcode.go", "qrcode/main.go", "qrcode_decode_test.go", "qrcode_test.go", "reedsolomon/gf2_8.go", "reedsolomon/gf2_8_test.go", "reedsolomon/gf_poly.go", "reedsolomon/gf_poly_test.go", "reedsolomon/reed_solomon.go", "reedsolomon/reed_solomon_test.go", "regular_symbol.go", "regular_symbol_test.go", "symbol.go", "symbol_test.go", "version.go", "version_test.go"]
+tree_hash = "sha256:a2851cab470adb732461bf7495ea28f65ae2c032dcb87910148a8652df146a60"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "skip2/go-qrcode go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "open-telemetry-sig-profiling-go"
+language = "go"
+url = "https://github.com/open-telemetry/sig-profiling"
+rev = "3295443f0c94f0bb73ed59966b546543b5177774"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["otlp-bench/internal/otlpbuild/otlpbuild.go", "otlp-bench/internal/otlpbuild/otlpbuild_test.go", "otlp-bench/internal/otlpgen/main.go", "otlp-bench/internal/otlpversions/main.go", "otlp-bench/main.go", "otlp-bench/main_test.go", "otlp-size-analysis/cmd/otlp-analyze/main.go", "profcheck/check.go", "profcheck/check_test.go", "profcheck/cmd/profcheck/main.go"]
+tree_hash = "sha256:919c0177db80a456a3b55018f04cbba248b327689ec03c2ef53c987b90d6eece"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "open-telemetry/sig-profiling go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "jolestar-go-commons-pool-go"
+language = "go"
+url = "https://github.com/jolestar/go-commons-pool"
+rev = "ba63d65ee6cad9cbf88fbd5a90db129772592f47"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["collections/collections.go", "collections/collections_test.go", "collections/queue.go", "collections/queue_test.go", "concurrent/atomic.go", "concurrent/atomic_test.go", "concurrent/cond.go", "concurrent/cond_test.go", "config.go", "config_test.go", "example__simple_test.go", "example_customFactory_test.go", "example_multipleBorrowers_test.go", "factory.go", "factory_test.go", "object.go", "object_test.go", "pool.go", "pool_abandoned_test.go", "pool_perf_test.go", "pool_test.go"]
+tree_hash = "sha256:cef7d26c6b81524f13792a4c55bc50013e971ab272a8de32eb0492bd89999268"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "jolestar/go-commons-pool go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "georgysavva-scany-go"
+language = "go"
+url = "https://github.com/georgysavva/scany"
+rev = "790ae79cb130aabfcf888b1214626ea2355e40db"
+spdx = "MIT"
+storage = "copied"
+paths = ["dbscan/dbscan.go", "dbscan/dbscan_test.go", "dbscan/doc.go", "dbscan/example_test.go", "dbscan/helpers_test.go", "dbscan/internal_test.go", "dbscan/rowscanner.go", "dbscan/rowscanner_test.go", "dbscan/structref.go", "doc.go", "pgxscan/doc.go", "pgxscan/example_test.go", "pgxscan/pgxscan.go", "pgxscan/pgxscan_test.go", "sqlscan/doc.go", "sqlscan/example_test.go", "sqlscan/sqlscan.go", "sqlscan/sqlscan_ms_test.go", "sqlscan/sqlscan_test.go"]
+tree_hash = "sha256:63bfd3aa5b67ce1d70b9029bfc8128d9e1bdfa6bced6e178e48d192f404df92b"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "georgysavva/scany go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "powershell-powershell-docker-powershell"
+language = "powershell"
+url = "https://github.com/PowerShell/PowerShell-Docker"
+rev = "881f53c652ab4d5723752269cb44da0cd4b69621"
+spdx = "MIT"
+storage = "copied"
+paths = ["EV2Specs/ServiceGroupRoot/Shell/Run/Run.ps1", "build.ps1", "createAllManifests.ps1", "createManifest.ps1", "republish.ps1", "tests/container.tests.ps1", "tests/containerTestCommon.psm1", "tools/buildHelper/buildHelper.psm1", "tools/getDockerTags/getDockerTags.psm1", "tools/updateJson.ps1", "tools/updateScript.ps1", "tools/updateYamls/updateBuildYamls.ps1", "unittests/build.tests.ps1", "unittests/checkForDuplicateTags.tests.ps1", "unittests/generateManifestLists.tests.ps1", "unittests/generateMatrixJson.tests.ps1", "unittests/generateTagsYaml.tests.ps1", "unittests/getTags.tests.ps1", "unittests/test.tests.ps1"]
+tree_hash = "sha256:ee39ff6a67d89c4385b66ca9c487f483f7470e2f52b2da5df8af218c0298e8d3"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "PowerShell/PowerShell-Docker powershell source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "spdx-gordf-go"
+language = "go"
+url = "https://github.com/spdx/gordf"
+rev = "000978ccd6fb94ec9e9ea53571cd8a8429e274ee"
+spdx = "MIT"
+storage = "copied"
+paths = ["main.go", "namespace/namespace.go", "namespace/namespace_test.go", "rdfloader/parser/node.go", "rdfloader/parser/node_test.go", "rdfloader/parser/parser.go", "rdfloader/parser/parser_test.go", "rdfloader/parser/parser_utils.go", "rdfloader/rdfloader.go", "rdfloader/xmlreader/readerUtils.go", "rdfloader/xmlreader/readerUtils_test.go", "rdfloader/xmlreader/xmlreader.go", "rdfloader/xmlreader/xmlreader_test.go", "rdfwriter/rdfwriter.go", "rdfwriter/rdfwriter_test.go", "rdfwriter/utils.go", "rdfwriter/utils_test.go", "uri/uri.go", "uri/uri_test.go"]
+tree_hash = "sha256:1e59be3b1ab82caeae10c927f3868b8e9207da4659388e97192d6fd4bad25a17"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "spdx/gordf go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "gohugoio-gift-go"
+language = "go"
+url = "https://github.com/gohugoio/gift"
+rev = "2032acbbe73d01c3ced39b0afdc7ebcb30e2683f"
+spdx = "MIT"
+storage = "copied"
+paths = ["colors.go", "colors_test.go", "convolution.go", "convolution_test.go", "effects.go", "effects_test.go", "gift.go", "gift_test.go", "pixels.go", "pixels_test.go", "rank.go", "rank_test.go", "resize.go", "resize_test.go", "transform.go", "transform_test.go", "utils.go", "utils_test.go"]
+tree_hash = "sha256:9257737d8c9208d99a70b80e5dd1c4a92eda5f2f24c7e6a425d3137090941e29"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "gohugoio/gift go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "cashapp-turbine-kotlin"
+language = "kotlin"
+url = "https://github.com/cashapp/turbine"
+rev = "4f3a926107b07e68bc2d8ab4a973fc1418ca91dd"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["src/commonMain/kotlin/app/cash/turbine/Event.kt", "src/commonMain/kotlin/app/cash/turbine/ReceiveTurbine.kt", "src/commonMain/kotlin/app/cash/turbine/Turbine.kt", "src/commonMain/kotlin/app/cash/turbine/TurbineAssertionError.kt", "src/commonMain/kotlin/app/cash/turbine/channel.kt", "src/commonMain/kotlin/app/cash/turbine/coroutines.kt", "src/commonMain/kotlin/app/cash/turbine/flow.kt", "src/commonTest/kotlin/app/cash/turbine/ChannelTest.kt", "src/commonTest/kotlin/app/cash/turbine/CustomThrowable.kt", "src/commonTest/kotlin/app/cash/turbine/FlowInScopeTest.kt", "src/commonTest/kotlin/app/cash/turbine/FlowTest.kt", "src/commonTest/kotlin/app/cash/turbine/RecordingExceptionHandler.kt", "src/commonTest/kotlin/app/cash/turbine/TurbineTest.kt", "src/commonTest/kotlin/app/cash/turbine/testUtil.common.kt", "src/jvmTest/kotlin/app/cash/turbine/ChannelJvmTest.kt", "src/jvmTest/kotlin/app/cash/turbine/TurbineJvmTest.kt", "src/jvmTest/kotlin/app/cash/turbine/testUtil.kt", "src/nonJvmTest/kotlin/app/cash/turbine/testUtil.kt"]
+tree_hash = "sha256:a0ed34edec2453320181c3b3a8424933b08d179ba3a9b148276663f721fa74d1"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "cashapp/turbine kotlin source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "xhofe-wopan-sdk-go-go"
+language = "go"
+url = "https://github.com/xhofe/wopan-sdk-go"
+rev = "ee6da25ce5094a40e56ce3ed5ede7cd84e7f391a"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["aes.go", "api-fs.go", "api-user.go", "api-user_test.go", "api-wohome.go", "client.go", "consts.go", "crypto.go", "crypto_test.go", "header.go", "operation.go", "option.go", "req_body.go", "request.go", "types.go", "upload.go", "upload_test.go", "vars.go"]
+tree_hash = "sha256:0155fb6d368684d253637fd09c864c936fe7d0f3a852a4be8a4c98a703b53dce"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "xhofe/wopan-sdk-go go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "go-quicktest-qt-go"
+language = "go"
+url = "https://github.com/go-quicktest/qt"
+rev = "f7183b32ae9cc5a37898f635d2d0964962959144"
+spdx = "MIT"
+storage = "copied"
+paths = ["checker.go", "checker_test.go", "comment.go", "comment_test.go", "error.go", "error_test.go", "example_test.go", "export_test.go", "format.go", "format_test.go", "iter.go", "patch.go", "qtsuite/suite.go", "qtsuite/suite_test.go", "quicktest.go", "quicktest_test.go", "report.go", "report_test.go"]
+tree_hash = "sha256:2416990c6896a51c8e0b6da743b88888d1dfcaade2bad1ee1c9f118c69a89c8c"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "go-quicktest/qt go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "ipfs-shipyard-nopfs-go"
+language = "go"
+url = "https://github.com/ipfs-shipyard/nopfs"
+rev = "9f5e735ad88065efc6d7947ce8008d83cc828ed0"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["blocker.go", "blocksdb.go", "cmd/httpsubs/main.go", "cmd/nopfs/main.go", "denylist.go", "entry.go", "ipfs/blockservice.go", "ipfs/ipfs.go", "ipfs/namesys.go", "ipfs/resolver.go", "nopfs-kubo-plugin/plugin.go", "nopfs.go", "nopfs_test.go", "status.go", "subscription.go", "subscription_test.go", "tester/tester.go", "util.go"]
+tree_hash = "sha256:d2d6481c564222fe06709a2c311654bc4931cd0307dfc39c114a88d9e592858a"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "ipfs-shipyard/nopfs go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "karlseguin-ccache-go"
+language = "go"
+url = "https://github.com/karlseguin/ccache"
+rev = "995392cde869386571041ef469a03ffe2a1253f4"
+spdx = "MIT"
+storage = "copied"
+paths = ["assert/assert.go", "bucket.go", "bucket_test.go", "cache.go", "cache_test.go", "configuration.go", "configuration_test.go", "control.go", "item.go", "item_test.go", "layeredbucket.go", "layeredcache.go", "layeredcache_test.go", "list.go", "list_test.go", "secondarycache.go", "secondarycache_test.go"]
+tree_hash = "sha256:76e673c39262e9fe17863237b631e6bb7e3a63118b1f55ac45f8ee7a2cc5b537"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "karlseguin/ccache go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "karlseguin-websocket-zig-zig"
+language = "zig"
+url = "https://github.com/karlseguin/websocket.zig"
+rev = "b37e0e5e8cb04006494fecc22726f40eb9c23120"
+spdx = "MIT"
+storage = "copied"
+paths = ["build.zig", "src/buffer.zig", "src/client/client.zig", "src/posix.zig", "src/proto.zig", "src/server/fallback_allocator.zig", "src/server/handshake.zig", "src/server/server.zig", "src/server/thread_pool.zig", "src/t.zig", "src/testing.zig", "src/websocket.zig", "src/windows.zig", "support/autobahn/client/build.zig", "support/autobahn/client/main.zig", "support/autobahn/server/build.zig", "support/autobahn/server/main.zig"]
+tree_hash = "sha256:00ae5042f4c32c23835676481bdb851622a0e7aa430cd8e2c4b920728d6d920f"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "karlseguin/websocket.zig zig source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "square-retrofit-kotlin"
+language = "kotlin"
+url = "https://github.com/square/retrofit"
+rev = "4ae48f58fbb8656860615ba6aaeb1ef2fde6f017"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["retrofit-converters/kotlinx-serialization/src/main/java/retrofit2/converter/kotlinx/serialization/DeserializationStrategyConverter.kt", "retrofit-converters/kotlinx-serialization/src/main/java/retrofit2/converter/kotlinx/serialization/Factory.kt", "retrofit-converters/kotlinx-serialization/src/main/java/retrofit2/converter/kotlinx/serialization/SerializationStrategyConverter.kt", "retrofit-converters/kotlinx-serialization/src/main/java/retrofit2/converter/kotlinx/serialization/Serializer.kt", "retrofit-converters/kotlinx-serialization/src/test/java/retrofit2/converter/kotlinx/serialization/KotlinSerializationConverterFactoryBytesTest.kt", "retrofit-converters/kotlinx-serialization/src/test/java/retrofit2/converter/kotlinx/serialization/KotlinSerializationConverterFactoryStringTest.kt", "retrofit-converters/kotlinx-serialization/src/test/java/retrofit2/converter/kotlinx/serialization/KotlinxSerializationConverterFactoryContextualListTest.kt", "retrofit-converters/kotlinx-serialization/src/test/java/retrofit2/converter/kotlinx/serialization/KotlinxSerializationConverterFactoryContextualTest.kt", "retrofit-mock/src/main/java/retrofit2/mock/KotlinExtensions.kt", "retrofit-mock/src/test/java/retrofit2/mock/BehaviorDelegateKotlinTest.kt", "retrofit-response-type-keeper/src/main/kotlin/retrofit2/keeper/RetrofitResponseTypeKeepProcessor.kt", "retrofit-response-type-keeper/src/test/kotlin/retrofit2/keeper/RetrofitResponseTypeKeepProcessorTest.kt", "retrofit/kotlin-test/src/test/java/retrofit2/KotlinExtensionsTest.kt", "retrofit/kotlin-test/src/test/java/retrofit2/KotlinSuspendTest.kt", "retrofit/src/main/java/retrofit2/KotlinExtensions.kt", "samples/src/main/java/com/example/retrofit/ConditionalLoggingInterceptor.kt"]
+tree_hash = "sha256:dd912243c8bbd3b1c6de94f97926170645f091c68e997a4bf9b1914f1d551b3e"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "square/retrofit kotlin source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "rockorager-zeit-zig"
+language = "zig"
+url = "https://github.com/rockorager/zeit"
+rev = "da336369d4e05f9ea38d86c481f269bc2a435560"
+spdx = "MIT"
+storage = "copied"
+paths = ["bench/bench_benjoffe.zig", "bench/bench_days_benjoffe.zig", "bench/bench_days_current.zig", "bench/bench_hinnant.zig", "bench/bench_leap_benjoffe.zig", "bench/bench_leap_current.zig", "bench/bench_time.zig", "bench/bench_weekday_benjoffe.zig", "bench/bench_weekday_current.zig", "bench/test_days.zig", "bench/test_leap.zig", "build.zig", "gen/main.zig", "src/location.zig", "src/timezone.zig", "src/zeit.zig"]
+tree_hash = "sha256:4b88577ff019b03fcfe0a625b9034b3e929d92bd8e3cdf0738585f612f48aaae"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "rockorager/zeit zig source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "kunde21-markdownfmt-go"
+language = "go"
+url = "https://github.com/Kunde21/markdownfmt"
+rev = "4c9b2f91cad1c4e16485b93662ecc803f3e8b66e"
+spdx = "MIT"
+storage = "copied"
+paths = ["cmd/markdownfmt/main.go", "cmd/markdownfmt/main_test.go", "markdown/code_formatter_test.go", "markdown/doc.go", "markdown/em_strong_token_test.go", "markdown/indent.go", "markdown/indent_test.go", "markdown/list_indent_test.go", "markdown/renderer.go", "markdown/renderer_heading.go", "markdown/renderer_table.go", "markdown/renderer_test.go", "markdown/write_clean_fuzz_test.go", "markdown/writer_indent.go", "markdownfmt.go", "markdownfmt_test.go"]
+tree_hash = "sha256:4b6e5a97f14600a2dde0ecbca0c2e43b01b0390939c327f3130bbe6f588f3bde"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "Kunde21/markdownfmt go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "huggingface-safetensors-python"
+language = "python"
+url = "https://github.com/huggingface/safetensors"
+rev = "93e3815fbad0cc7f4df23e8d9c37c47014da8522"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["attacks/numpy_dos_create.py", "attacks/numpy_dos_get_pwned.py", "attacks/paddle_ace_create.py", "attacks/paddle_ace_get_pwned.py", "attacks/safetensors_abuse_attempt_1.py", "attacks/safetensors_abuse_attempt_2.py", "attacks/safetensors_abuse_attempt_3.py", "attacks/tf_ace_create.py", "attacks/tf_ace_get_pwned.py", "attacks/tf_safe_ace_create.py", "attacks/tf_safe_ace_get_pwned.py", "attacks/torch_ace_create.py", "attacks/torch_ace_get_pwned.py", "attacks/torch_dos_create.py", "attacks/torch_dos_get_pwned.py"]
+tree_hash = "sha256:adf0924d40ad74fbece0e6390a4abd9dc41e62e1af050dffdb03cb0b94f01691"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "huggingface/safetensors python source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "grafana-clusterurl-go"
+language = "go"
+url = "https://github.com/grafana/clusterurl"
+rev = "da2aa932c7341e96dabc63e3ee6222d2db0a6299"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["cmd/evaluate/main.go", "cmd/main.go", "pkg/analysis/analysis.go", "pkg/clusterurl/clusterurl.go", "pkg/clusterurl/clusterurl_test.go", "pkg/clusterurl/config.go", "pkg/consts/accepted_characters.go", "pkg/gibberish/gibberish.go", "pkg/persistence/persistence.go", "pkg/structs/structs.go", "pkg/training/training.go", "pkg/trie/config.go", "pkg/trie/metrics.go", "pkg/trie/trie.go", "pkg/trie/trie_test.go"]
+tree_hash = "sha256:8ded258bf574d3ea633ddbe07de44e818269126f418d82b7a37b391513869a6e"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "grafana/clusterurl go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "speakeasy-api-jsonpath-go"
+language = "go"
+url = "https://github.com/speakeasy-api/jsonpath"
+rev = "a36ba4774f7b25423f59fca2ee9bbddce5538526"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["cmd/wasm/functions.go", "integration_test.go", "pkg/jsonpath/config/config.go", "pkg/jsonpath/filter.go", "pkg/jsonpath/jsonpath.go", "pkg/jsonpath/parser.go", "pkg/jsonpath/parser_test.go", "pkg/jsonpath/segment.go", "pkg/jsonpath/selector.go", "pkg/jsonpath/token/token.go", "pkg/jsonpath/token/token_test.go", "pkg/jsonpath/yaml_eval.go", "pkg/jsonpath/yaml_eval_test.go", "pkg/jsonpath/yaml_query.go", "pkg/jsonpath/yaml_query_test.go"]
+tree_hash = "sha256:55f242c624e633be6f9d822d97014df656c93ce51506a5ee61aa68af00c2b369"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "speakeasy-api/jsonpath go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "containerd-otelttrpc-go"
+language = "go"
+url = "https://github.com/containerd/otelttrpc"
+rev = "20107527e80c9bfb4d85c3c0667f2230167cac0d"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["config.go", "doc.go", "example/client/main.go", "example/config/config.go", "example/server/main.go", "example_interceptor_test.go", "interceptor.go", "interceptor_test.go", "internal/parse.go", "metadata_supplier.go", "semconv.go", "version.go"]
+tree_hash = "sha256:2cf976dae7c86e44f26aae19df9dac4378af4fceb8a3087880436db684135d3f"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "containerd/otelttrpc go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "moby-policy-helpers-go"
+language = "go"
+url = "https://github.com/moby/policy-helpers"
+rev = "6acab594b4239f373c314a19e761e7b77b415633"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["cmd/policy-helper/formatter.go", "cmd/policy-helper/main.go", "cmd/policy-helper/utils.go", "errors.go", "githubapi/pull.go", "hashedrecordbundle.go", "image/dhi.go", "image/resolve.go", "roots/dhi/dhiroot.go", "roots/embedded.go", "roots/roots.go", "types/name.go", "types/name_test.go", "types/siginfo.go", "verifier.go"]
+tree_hash = "sha256:e08bf3a49b0f9f972822470110c545b158d869770a8b53786dd13955a8cae321"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "moby/policy-helpers go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "elastic-go-docappender-go"
+language = "go"
+url = "https://github.com/elastic/go-docappender"
+rev = "bee8633e051c0d51f5ebeffbb2bef5231a46aa79"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["appender.go", "appender_bench_test.go", "appender_test.go", "bulk_indexer.go", "bulk_indexer_buffer.go", "bulk_indexer_pool.go", "bulk_indexer_pool_test.go", "bulk_indexer_test.go", "config.go", "doc.go", "docappendertest/docappendertest.go", "index_stats_bench_test.go", "integrationtest/appender_integration_test.go", "metric.go"]
+tree_hash = "sha256:1daa6fc0cea70b96409b9a728f0b30a4ad1ad0c5aa518a2a7973dd6aaf11d990"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "elastic/go-docappender go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "muesli-reflow-go"
+language = "go"
+url = "https://github.com/muesli/reflow"
+rev = "83f63799117108248750298720ed34dd55d5201a"
+spdx = "MIT"
+storage = "copied"
+paths = ["dedent/dedent.go", "dedent/dedent_test.go", "indent/indent.go", "indent/indent_test.go", "margin/margin.go", "margin/margin_test.go", "padding/padding.go", "padding/padding_test.go", "truncate/truncate.go", "truncate/truncate_test.go", "wordwrap/wordwrap.go", "wordwrap/wordwrap_test.go", "wrap/wrap.go", "wrap/wrap_test.go"]
+tree_hash = "sha256:adf896e5f99cf72d8fed3c19e5f7218e6819ca7c16d6b57a21d6cfc63a954221"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "muesli/reflow go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "shellspec-shellbench-bash"
+language = "bash"
+url = "https://github.com/shellspec/shellbench"
+rev = "4b04d18ecd170948fcbb52a130c708fd3e08e1af"
+spdx = "MIT"
+storage = "copied"
+paths = ["sample/assign.sh", "sample/cmp.sh", "sample/count.sh", "sample/eval.sh", "sample/func.sh", "sample/null.sh", "sample/output.sh", "sample/stringop1.sh", "sample/stringop2.sh", "sample/stringop3.sh", "sample/stringop4.sh", "sample/subshell.sh", "spec/shellbench_spec.sh"]
+tree_hash = "sha256:b6f6fbd92019f5f9dc9d76191fd6ced1cf7113c677dcb700889d5048f16965c7"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "shellspec/shellbench bash source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "microsoft-cosesign1go-go"
+language = "go"
+url = "https://github.com/Microsoft/cosesign1go"
+rev = "7f52f97c9e9b6e5564706faf955b64e9ce6e20fb"
+spdx = "MIT"
+storage = "copied"
+paths = ["cmd/attach_receipt/main.go", "cmd/sign1util/ccf_keyfetch.go", "cmd/sign1util/ccf_keyfetch_test.go", "cmd/sign1util/jwks.go", "cmd/sign1util/main.go", "cmd/sign1util/tcb_reference_info.go", "cmd/sign1util/tcb_reference_info_test.go", "pkg/cosesign1/check.go", "pkg/cosesign1/constants.go", "pkg/cosesign1/cosesign1util_test.go", "pkg/cosesign1/create.go", "pkg/cosesign1/keyset.go", "pkg/cosesign1/makedidx509.go", "pkg/cosesign1/misc.go"]
+tree_hash = "sha256:336758310f897f6df2c0deb1a69ba6479d8bbb358f17981a3d9b2b96e58ce101"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "Microsoft/cosesign1go go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "mcuadros-go-version-go"
+language = "go"
+url = "https://github.com/mcuadros/go-version"
+rev = "035f6764e8d2f953ff45797c22f29d20dd99c73b"
+spdx = "MIT"
+storage = "copied"
+paths = ["compare.go", "compare_test.go", "constraint.go", "constraint_test.go", "doc.go", "group.go", "group_test.go", "normalize.go", "normalize_test.go", "sort.go", "sort_test.go", "stability.go", "stability_test.go"]
+tree_hash = "sha256:32ba8fc0ee20948ff691046b9871c66e9e928fb89603ad5733526aed6e245832"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "mcuadros/go-version go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "basgys-goxml2json-go"
+language = "go"
+url = "https://github.com/basgys/goxml2json"
+rev = "e66ee54ceaad218e4aa2bfd7649f0eb67616ba07"
+spdx = "MIT"
+storage = "copied"
+paths = ["converter.go", "converter_test.go", "decoder.go", "decoder_test.go", "doc.go", "encoder.go", "encoder_test.go", "jstype.go", "parse_test.go", "plugins.go", "struct.go", "struct_test.go"]
+tree_hash = "sha256:fd703d52026af05e7f792b97f25c2b71f9723e5a7c3bcd3b0821e3a0b291a74c"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "basgys/goxml2json go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "elastic-go-freelru-go"
+language = "go"
+url = "https://github.com/elastic/go-freelru"
+rev = "ec8d202454748e0c480b8fd27a7e137533b5b644"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["bench/get_test.go", "bench/hash.go", "bench/hash_test.go", "bench/lru_test.go", "bench/parallel_test.go", "cache.go", "lru.go", "lru_test.go", "shardedlru.go", "shardedlru_test.go", "syncedlru.go", "syncedlru_test.go"]
+tree_hash = "sha256:e61fe1e23219ed8d4e4c6a64f89f55f2e49c30fc94dc5e7e6432a0e4ff2e32c9"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "elastic/go-freelru go source for syntax and diagnostic coverage"
+notice_present_upstream = true
+
+[[project]]
+name = "containerd-protobuild-go"
+language = "go"
+url = "https://github.com/containerd/protobuild"
+rev = "96b3c57d963d4513afdee062bcea2577e9a5af1d"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["cmd/go-fix-acronym/main.go", "cmd/go-fix-acronym/rewrite.go", "cmd/go-fix-acronym/rewrite_test.go", "config.go", "config_test.go", "descriptors.go", "internal/emptypb.go", "main.go", "main_test.go", "protoc.go", "protoc_test.go", "protoc_unix.go", "protoc_windows.go"]
+tree_hash = "sha256:aff7980fd413b9ea31a631f77cb6a74c893f6a059cbfbd44a0df9a8f57ef1e73"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "containerd/protobuild go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "xhofe-tache-go"
+language = "go"
+url = "https://github.com/xhofe/tache"
+rev = "eb7466907745ba21c90a23beaa906ebe5a38ad78"
+spdx = "MIT"
+storage = "copied"
+paths = ["able.go", "base.go", "dto.go", "errors.go", "hook.go", "manager.go", "manager_test.go", "option.go", "state.go", "task.go", "utils.go", "worker.go"]
+tree_hash = "sha256:7a0a0b8d61a0c4763dd44fc5fd2eaf03c9ed8eb7b6200c03e9fbf7a2a7fedbeb"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "xhofe/tache go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "milvus-io-milvus-proto-go"
+language = "go"
+url = "https://github.com/milvus-io/milvus-proto"
+rev = "f79a0c827065f637108c02c6e5688204973c453c"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["go-api/hook/hook.go", "go-api/milvuspb/running_request_contract_test.go", "go-api/milvuspb/snapshot_export_contract_test.go"]
+tree_hash = "sha256:d5ae0cb072f8df446d5c90ecd2a4e0ee0e70f5355a5044494fdbe398a9f18193"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "milvus-io/milvus-proto go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "netflix-go-expect-go"
+language = "go"
+url = "https://github.com/Netflix/go-expect"
+rev = "73e0943537d2ba88bdf3f6acec79ca2de1d059df"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["console.go", "doc.go", "expect.go", "expect_opt.go", "expect_opt_test.go", "expect_test.go", "passthrough_pipe.go", "passthrough_pipe_test.go", "reader_lease.go", "reader_lease_test.go", "test_log.go"]
+tree_hash = "sha256:34c2545051ccc96a3b6edb6a22d8733fbe30565a9abd4220dc921695a182f601"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "Netflix/go-expect go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "richardartoul-molecule-go"
+language = "go"
+url = "https://github.com/richardartoul/molecule"
+rev = "e0cb595742e7d5eeaad0c443486cba732c8e2f0b"
+spdx = "MIT"
+storage = "copied"
+paths = ["doc.go", "examples_test.go", "molecule.go", "stream.go", "stream_example_test.go", "tests/molecule_benchmark_test.go", "tests/molecule_test.go", "tests/stream_test.go", "value.go"]
+tree_hash = "sha256:b530149ae25344ac1ddae331455651ff6e9a71fc41dc28ddc79f95031de1dea8"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "richardartoul/molecule go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "winfsp-cgofuse-go"
+language = "go"
+url = "https://github.com/winfsp/cgofuse"
+rev = "2fa812d1bdc77bb86c4bbf17bf4745d11674b85b"
+spdx = "MIT"
+storage = "copied"
+paths = ["fuse/errstr.go", "fuse/fsop.go", "fuse/fsop_cgo.go", "fuse/fsop_nocgo_windows.go", "fuse/host.go", "fuse/host_cgo.go", "fuse/host_nocgo_windows.go", "fuse/host_test.go", "fuse/host_unix_test.go", "fuse/host_windows_test.go", "fuse/opt_test.go"]
+tree_hash = "sha256:a0aef0f97455ed289ee8e9c05fef7f2e8939bb6e9f75b42492182cd1faa0676a"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "winfsp/cgofuse go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "kisielk-gotool-go"
+language = "go"
+url = "https://github.com/kisielk/gotool"
+rev = "80517062f582ea3340cd4baf70e86d539ae7d84d"
+spdx = "MIT"
+storage = "copied"
+paths = ["go13.go", "go14-15.go", "go16-18.go", "tool.go"]
+tree_hash = "sha256:c5a15d95fa2d698c1064f8e7248c3a0d7c4e76f728f9bd1eced2d9b853ba7b49"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "kisielk/gotool go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "akavel-rsrc-go"
+language = "go"
+url = "https://github.com/akavel/rsrc"
+rev = "936343600d578fb5da472acf6987ed76935a389b"
+spdx = "MIT"
+storage = "copied"
+paths = ["binutil/plain.go", "binutil/sizedfile.go", "binutil/walk.go", "binutil/writer.go", "coff/coff.go", "ico/ico.go", "internal/write.go", "rsrc.go", "rsrc/rsrc.go", "rsrc_test.go"]
+tree_hash = "sha256:654de79b81f0caa4e062877cb0d0013be233f03588655f42cf756a6da854a98d"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "akavel/rsrc go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "polyfloyd-go-errorlint-go"
+language = "go"
+url = "https://github.com/polyfloyd/go-errorlint"
+rev = "103b929d8a418bdfe75efadc73b31a5e2492c9a3"
+spdx = "MIT"
+storage = "copied"
+paths = ["errorlint/allowed.go", "errorlint/allowed_test.go", "errorlint/analysis.go", "errorlint/analysis_test.go", "errorlint/lint.go", "errorlint/options.go", "errorlint/options_test.go", "errorlint/printf.go", "errorlint/printf_test.go", "main.go"]
+tree_hash = "sha256:abc32618ccc01d1ef5de88484eb5c79ee2bd42827686999610cf8cac9b00e0c2"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "polyfloyd/go-errorlint go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "weppos-publicsuffix-go-go"
+language = "go"
+url = "https://github.com/weppos/publicsuffix-go"
+rev = "da12cea5dd57bc02343ec65bb4ea86fa378ea27d"
+spdx = "MIT"
+storage = "copied"
+paths = ["cmd/gen/gen.go", "cmd/load/main.go", "net/publicsuffix/publicsuffix.go", "net/publicsuffix/publicsuffix_test.go", "publicsuffix/acceptance_test.go", "publicsuffix/generator/gen.go", "publicsuffix/psl_test.go", "publicsuffix/publicsuffix.go", "publicsuffix/publicsuffix_test.go", "publicsuffix/rules.go"]
+tree_hash = "sha256:33f33ee6bc95d9295d7678cb87bb07efb274f93cbe2f8dfe27edfd893205be63"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "weppos/publicsuffix-go go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "foxxorcat-weiyun-sdk-go-go"
+language = "go"
+url = "https://github.com/foxxorcat/weiyun-sdk-go"
+rev = "928e6e0d93d5533c6a864bee34f4954646098c37"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["api-fs.go", "api-option.go", "api-safebox.go", "api-user.go", "client.go", "errors.go", "helper.go", "login.go", "request.go", "types.go"]
+tree_hash = "sha256:366b7142b51f44846771533e159992e8b3cf71296121468eafa56c30dcb1a060"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "foxxorcat/weiyun-sdk-go go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "yl2chen-cidranger-go"
+language = "go"
+url = "https://github.com/yl2chen/cidranger"
+rev = "d1cb2c52f37ac257db665ddfaf4af22e89863471"
+spdx = "MIT"
+storage = "copied"
+paths = ["brute.go", "brute_test.go", "cidranger.go", "cidranger_test.go", "example/custom-ranger-asn.go", "net/ip.go", "net/ip_test.go", "trie.go", "trie_test.go", "version.go"]
+tree_hash = "sha256:a4cad8d7a344a820e475d3789a9ff1049a8f22b9119fdcaf1fea2e7269435821"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "yl2chen/cidranger go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "ipfs-iptb-plugins-go"
+language = "go"
+url = "https://github.com/ipfs/iptb-plugins"
+rev = "da56fc9623e71424060212c36673e6e40616dc01"
+spdx = "MIT"
+storage = "copied"
+paths = ["browser/browseripfs.go", "browser/plugin/browseripfs.go", "docker/dockeripfs.go", "docker/plugin/dockeripfs.go", "iptb/iptb.go", "local/localipfs.go", "local/plugin/localipfs.go", "localp2pd/localp2pd.go", "localp2pd/plugin/localp2pd.go", "util.go"]
+tree_hash = "sha256:e933014ee66f00e30a58e79685e32a30155a753a52b76cfad274ade7046e0edf"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "ipfs/iptb-plugins go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "smallnest-ringbuffer-go"
+language = "go"
+url = "https://github.com/smallnest/ringbuffer"
+rev = "3bd16e4e9c0df21c80fea0547ed461331dcff4e2"
+spdx = "MIT"
+storage = "copied"
+paths = ["example_test.go", "issue23_test.go", "notify_test.go", "peekat_test.go", "pipe.go", "readfrom_idle_test.go", "ring_buffer.go", "ring_buffer_benchmark_test.go", "ring_buffer_test.go"]
+tree_hash = "sha256:51f488fdeea2ea670d4a6479c24f196dc8231fd794ec82a8b2cd5cb5cc9e9f67"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "smallnest/ringbuffer go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "ysmood-fetchup-go"
+language = "go"
+url = "https://github.com/ysmood/fetchup"
+rev = "1ba581ac4ab30d1988d0c95174a89129b03ca9c6"
+spdx = "MIT"
+storage = "copied"
+paths = ["download.go", "events.go", "examples_test.go", "fetchup.go", "fetchup_test.go", "pkg/golang_migrate/main.go", "pkg/golangci_lint/main.go", "pkg/pkg.go", "setup_test.go", "utils.go"]
+tree_hash = "sha256:45bce27f40fe9337bd937991d52c12ebf82bc63dfb85468467ec89820094edea"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "ysmood/fetchup go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "alingse-nilnesserr-go"
+language = "go"
+url = "https://github.com/alingse/nilnesserr"
+rev = "d29857636722ecdb91739ef3d67fb010a5cabb5f"
+spdx = "MIT"
+storage = "copied"
+paths = ["cmd/nilnesserr/main.go", "linter.go", "linter_test.go", "nilerr.go"]
+tree_hash = "sha256:c0b4d4cbca147a1b5d0fa9c354d174cfc603680ffff98d8827a47ba4076157b5"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "alingse/nilnesserr go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "nginx-nginx-prometheus-exporter-go"
+language = "go"
+url = "https://github.com/nginx/nginx-prometheus-exporter"
+rev = "7f52e47f0d5dc5850c0a5f40b46823e94bbedb87"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["client/nginx.go", "client/nginx_test.go", "collector/helper.go", "collector/helper_test.go", "collector/nginx.go", "collector/nginx_plus.go", "collector/nginx_plus_test.go", "exporter.go", "exporter_test.go"]
+tree_hash = "sha256:6358856a7f728f11d0c62561a4f2c554965f27f50b560d2365c6819b05436ea4"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "nginx/nginx-prometheus-exporter go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "gregdhill-go-openrpc-go"
+language = "go"
+url = "https://github.com/gregdhill/go-openrpc"
+rev = "ae6f44720487f18814fdbf65454928562aec4b3b"
+spdx = "MIT"
+storage = "copied"
+paths = ["generate/generate.go", "generate/generate_test.go", "main.go", "main_test.go", "parse/parse.go", "parse/parse_test.go", "types/objects.go", "types/types.go", "util/common.go"]
+tree_hash = "sha256:5140e913efb534d45a8b99e4fcb9e3f14872af8a485f03426157cf3fba4bb399"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "gregdhill/go-openrpc go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "huml-lang-go-huml-go"
+language = "go"
+url = "https://github.com/huml-lang/go-huml"
+rev = "4e239e4933d5483beafb08bcffab08558bb0df25"
+spdx = "MIT"
+storage = "copied"
+paths = ["decode.go", "decode_test.go", "encode.go", "encode_test.go", "example_test.go", "lexer.go", "parser.go", "struct_test.go", "token.go"]
+tree_hash = "sha256:152fc0e2b6b94d072ac0ada9086fa1ffc1dfd1ebd5b13fde69b1eba830c86034"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "huml-lang/go-huml go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "sqlalchemyorg-changelog-python"
+language = "python"
+url = "https://github.com/sqlalchemyorg/changelog"
+rev = "d5582818885803c82157f6f603a9788c4c4f87b9"
+spdx = "MIT"
+storage = "copied"
+paths = ["changelog/__init__.py", "changelog/cmd.py", "changelog/docutils.py", "changelog/environment.py", "changelog/generate_rst.py", "changelog/mdwriter.py", "changelog/sphinxext.py", "setup.py"]
+tree_hash = "sha256:d26cd496863e5cf6c2efa282b5148e216ba63a4304d690ef8ac92ca7635c2e0a"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "sqlalchemyorg/changelog python source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "buger-goterm-go"
+language = "go"
+url = "https://github.com/buger/goterm"
+rev = "0ebe063d8bfa7f987e2216fa1531485f60c33b71"
+spdx = "MIT"
+storage = "copied"
+paths = ["box.go", "box_test.go", "plot.go", "plot_test.go", "table.go", "terminal.go", "terminal_nosysioctl.go", "terminal_sysioctl.go", "terminal_windows.go"]
+tree_hash = "sha256:2ca51fb911444d4ea6ddd503a6090197120518dc1de1e08a4b143e9af6c0dc4b"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "buger/goterm go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "leanprover-community-leansearchclient-lean"
+language = "lean"
+url = "https://github.com/leanprover-community/LeanSearchClient"
+rev = "ea7f49dfb79d83c4be55752d361cac9a90586fb4"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["LeanSearchClient.lean", "LeanSearchClient/Basic.lean", "LeanSearchClient/LoogleSyntax.lean", "LeanSearchClient/Syntax.lean", "LeanSearchClientTest.lean", "LeanSearchClientTest/Examples.lean", "LeanSearchClientTest/LoogleExamples.lean", "LeanSearchClientTest/StateSearchExamples.lean"]
+tree_hash = "sha256:fc22b6e5ee7a9463d8f1c113d706b2d646ad461d46f85bd0ca9ade43cda8b012"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "leanprover-community/LeanSearchClient lean source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "jaeyo-go-drain3-go"
+language = "go"
+url = "https://github.com/jaeyo/go-drain3"
+rev = "866a5ace4520a7a8082cec0651ce77abd1250395"
+spdx = "MIT"
+storage = "copied"
+paths = ["pkg/drain3/drain.go", "pkg/drain3/drain_test.go", "pkg/drain3/file_persistence.go", "pkg/drain3/log_cluster.go", "pkg/drain3/memory_persistence.go", "pkg/drain3/miner.go", "pkg/drain3/persistence.go", "util/utils.go"]
+tree_hash = "sha256:e36bfa74bcc4ba2922221ceffd7b2a4a5f86683b70f4440b2b06b03571efa19a"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "jaeyo/go-drain3 go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "yuin-goldmark-emoji-go"
+language = "go"
+url = "https://github.com/yuin/goldmark-emoji"
+rev = "5b95ca23bbcfb888d571b713ac74e2a007efaebd"
+spdx = "MIT"
+storage = "copied"
+paths = ["_tools/gen-emb-structs.go", "_tools/gen-github.go", "_tools/main.go", "definition/definition.go", "definition/github.go", "emoji.go", "emoji_test.go"]
+tree_hash = "sha256:3e6f8f8899eb2d2396cbefd9c42ec5ecd265e911eef1d7aeefb531a94fb80a82"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "yuin/goldmark-emoji go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "zig-gamedev-zopenvr-zig"
+language = "zig"
+url = "https://github.com/zig-gamedev/zopenvr"
+rev = "efd5ef3cf19c6b4c9ac94ef51c2e0af3db1662f4"
+spdx = "MIT"
+storage = "copied"
+paths = ["build.zig", "src/applications.zig", "src/chaperone.zig", "src/compositor.zig", "src/input.zig", "src/openvr.zig", "src/render_models.zig", "src/system.zig"]
+tree_hash = "sha256:274ade1f5653545b9098a89e9cd28bffce8a337884c1d85805eb1c5461392fd3"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "zig-gamedev/zopenvr zig source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "pulumi-pulumi-random-go"
+language = "go"
+url = "https://github.com/pulumi/pulumi-random"
+rev = "1f6bc2de4545711461dce3f6254521f9108ef320"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["provider/cmd/pulumi-resource-random/generate.go", "provider/cmd/pulumi-resource-random/main.go", "provider/cmd/pulumi-tfgen-random/main.go", "provider/docs.go", "provider/pkg/version/version.go", "provider/provider_program_test.go", "provider/resources.go", "provider/shim/shim.go"]
+tree_hash = "sha256:9e7f3334b2d2f51ab8cb958dca09654c17bdc7e18c8926952c6e5cccb9c2b9b0"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "pulumi/pulumi-random go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "kristoff-it-supermd-zig"
+language = "zig"
+url = "https://github.com/kristoff-it/supermd"
+rev = "d294f18f05b9f8ca908bbbe3778ae313ace629de"
+spdx = "MIT"
+storage = "copied"
+paths = ["build.zig", "src/Ast.zig", "src/Node.zig", "src/context.zig", "src/context/utils.zig", "src/docgen.zig", "src/doctypes.zig", "src/root.zig"]
+tree_hash = "sha256:d7de03475fe64e979b8e7d4c380aef5c54403e04d9aab51dbb70cebb12bb5e2f"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "kristoff-it/supermd zig source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "leaanthony-winicon-go"
+language = "go"
+url = "https://github.com/leaanthony/winicon"
+rev = "50447c14ddb5177affce201be445d861b02b82f6"
+spdx = "MIT"
+storage = "copied"
+paths = ["cmd/winicon/internal/app/app.go", "cmd/winicon/internal/app/extract.go", "cmd/winicon/internal/app/generate.go", "cmd/winicon/internal/app/info.go", "cmd/winicon/main.go", "generate.go", "info.go", "internal/winicon/structs.go"]
+tree_hash = "sha256:d368abf92470dd84d3fa6b1fb03283582b3cfd8c4932504df1ddeac96a88a553"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "leaanthony/winicon go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "moby-ipvs-go"
+language = "go"
+url = "https://github.com/moby/ipvs"
+rev = "ad9e0c271d4727f15c4b64b8e0cb7fd02339372b"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["constants_linux.go", "doc.go", "ipvs_linux.go", "ipvs_linux_test.go", "netlink_linux.go", "netlink_linux_test.go", "ns/doc.go", "ns/init_linux.go"]
+tree_hash = "sha256:fa675963bef56ca0e2197496c6032df09523fa0acb4e3a2ac6787bea4b1009b7"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "moby/ipvs go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "schollz-closestmatch-go"
+language = "go"
+url = "https://github.com/schollz/closestmatch"
+rev = "1fbe626be92eb4c347d182cae9f8f00a046bf2f4"
+spdx = "MIT"
+storage = "copied"
+paths = ["closestmatch.go", "closestmatch_test.go", "cmclient/client.go", "cmclient/client_test.go", "cmserver/server.go", "levenshtein/levenshtein.go", "levenshtein/levenshtein_test.go", "test/data.go"]
+tree_hash = "sha256:a29c0f17fa6d3553d51603d18555c06130629287c010cbe40f6def4b4f16cd5c"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "schollz/closestmatch go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "pavius-impi-go"
+language = "go"
+url = "https://github.com/pavius/impi"
+rev = "3cdbde3d3cbb0ead2b9491272bccb5c652174656"
+spdx = "MIT"
+storage = "copied"
+paths = ["cmd/impi/main.go", "impi.go", "stdlocalthirdpartyscheme.go", "stdlocalthirdpartyscheme_test.go", "stdthirdpartylocalscheme.go", "stdthirdpartylocalscheme_test.go", "verifier.go"]
+tree_hash = "sha256:ff36a8f0a2399d691f48d98d9e219cbc00d5e9967a3ead767e5b79d6f8124026"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "pavius/impi go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "karlseguin-cache-zig-zig"
+language = "zig"
+url = "https://github.com/karlseguin/cache.zig"
+rev = "b0bc7913a4b428e1b09d26bef0684ac77dc7af3a"
+spdx = "MIT"
+storage = "copied"
+paths = ["build.zig", "src/cache.zig", "src/entry.zig", "src/list.zig", "src/segment.zig", "src/t.zig", "test_runner.zig"]
+tree_hash = "sha256:7e789d7f7c8855c68555f4ead5611991fa7c2aab4efe3612b6dd5ff3104350af"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "karlseguin/cache.zig zig source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "powershell-powershell-native-powershell"
+language = "powershell"
+url = "https://github.com/PowerShell/PowerShell-native"
+rev = "f24d5494b373de20ec3e3d2fdc7c3fc98af1f9f1"
+spdx = "MIT"
+storage = "copied"
+paths = ["build.psm1", "src/PowerShell.Core.Instrumentation/RegisterManifest.ps1", "src/powershell-native/Install-PowerShellRemoting.ps1", "tools/install-powershell.ps1", "tools/releaseBuild/PowershellNative.ps1", "tools/releaseBuild/generatePackgeSigning.ps1", "tools/releaseBuild/vstsBuild.ps1"]
+tree_hash = "sha256:717d1381de4fff148f7c8b7dce0c23931307bdc2acc0121032e87bc5f9df7fb7"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "PowerShell/PowerShell-native powershell source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "antonboom-nilnil-go"
+language = "go"
+url = "https://github.com/Antonboom/nilnil"
+rev = "0c5a687c7fad6f1ed8ea9dac7d0095f260fee634"
+spdx = "MIT"
+storage = "copied"
+paths = ["main.go", "pkg/analyzer/analyzer.go", "pkg/analyzer/analyzer_test.go", "pkg/analyzer/config.go", "pkg/analyzer/config_test.go", "pkg/analyzer/func_type_stack.go", "pkg/analyzer/func_type_stack_test.go"]
+tree_hash = "sha256:d1db887a951e4988135041be64b6acdbd5b6598a39c234beb13f36d3b1ba643c"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "Antonboom/nilnil go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "chavacava-garif-go"
+language = "go"
+url = "https://github.com/chavacava/garif"
+rev = "a028c6981d0bb67a6d07cc1bf429784b0dc54d50"
+spdx = "MIT"
+storage = "copied"
+paths = ["constructors.go", "decorators.go", "decorators_test.go", "doc.go", "enums.go", "io.go", "models.go"]
+tree_hash = "sha256:069e6b4d7980c60ec1d58eb6a597f5d0a70940e78c068455188382287344d2f1"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "chavacava/garif go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "go-chassis-sc-client-go"
+language = "go"
+url = "https://github.com/go-chassis/sc-client"
+rev = "1cf8c04c5ba3d5c8713cc913af570b50e3f06098"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["client.go", "client_test.go", "exception.go", "options.go", "options_test.go", "response.go", "url.go"]
+tree_hash = "sha256:bee504164db5dbc0bdf1c45ee554b61d7d5d74c262c24a4d30e3351ab51f21e4"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "go-chassis/sc-client go source for syntax and diagnostic coverage"
+notice_present_upstream = true
+
+[[project]]
+name = "tonistiigi-vt100-go"
+language = "go"
+url = "https://github.com/tonistiigi/vt100"
+rev = "90bafcd6abab5dc87970f00165ee2022806709fd"
+spdx = "MIT"
+storage = "copied"
+paths = ["command.go", "command_test.go", "export/export.go", "scanner.go", "scanner_test.go", "vt100.go", "vttest/generate.go"]
+tree_hash = "sha256:f3e6bc3931e700b42e16fe199c755e0a6910d7526b9be5c2c9a2cad8fadaa6f9"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "tonistiigi/vt100 go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "bitfield-gotestdox-go"
+language = "go"
+url = "https://github.com/bitfield/gotestdox"
+rev = "a2b7aac12b6ffe070dd2c6eea16b97ebffcdccb6"
+spdx = "MIT"
+storage = "copied"
+paths = ["cmd/gotestdox/main.go", "fuzz_test.go", "gotestdox.go", "gotestdox_test.go", "prettifier.go", "prettifier_test.go"]
+tree_hash = "sha256:81428e65ff71fc1f4d6bb1327e4168ea59fab04d25b904d8319430d1aa907cd6"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "bitfield/gotestdox go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "sclevine-spec-go"
+language = "go"
+url = "https://github.com/sclevine/spec"
+rev = "1a3336281f177d8495942048c06fc46af8ab4d68"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["options.go", "options_test.go", "parser.go", "report/log.go", "report/terminal.go", "spec.go", "spec_test.go"]
+tree_hash = "sha256:c7d2834149856131954b7aabba7d2d617276fa60c2cef73ac1f5053c209e27e9"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "sclevine/spec go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "kvick-org-pkg-go"
+language = "go"
+url = "https://github.com/kvick-org/pkg"
+rev = "132f0b122185bdfb31677bf65d538209b7e1d88a"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["errgroup/errgroup.go", "errgroup/errgroup_test.go", "option/option.go", "option/option_test.go", "version/version.go", "version/version_test.go"]
+tree_hash = "sha256:dcdde6bf676ee2d19c0e1b5abf792b438812ab44c87107c4ffcfc5d1d95c5252"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "kvick-org/pkg go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "eiannone-keyboard-go"
+language = "go"
+url = "https://github.com/eiannone/keyboard"
+rev = "0d226195f2038e282bb90d2e24f7f29aa7c5b210"
+spdx = "MIT"
+storage = "copied"
+paths = ["keyboard.go", "keyboard_common.go", "keyboard_windows.go", "syscalls.go", "syscalls_linux.go", "terminfo.go"]
+tree_hash = "sha256:9b473ec9f0e1433390ff3e42a6c1da814ae2c2d37b17c4e3bbeb6b8079e444a8"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "eiannone/keyboard go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "matryer-is-go"
+language = "go"
+url = "https://github.com/matryer/is"
+rev = "0d9f7ec708a3dd34f83fb87c4e786d0f09b54f54"
+spdx = "MIT"
+storage = "copied"
+paths = ["is-1.7.go", "is-1.7_test.go", "is-before-1.7.go", "is.go", "is_helper_test.go", "is_test.go"]
+tree_hash = "sha256:3c15d57d49d61919a4158aba3d15b21477fce57f46f8407d5b3de5e600951614"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "matryer/is go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "manucorporat-sse-go"
+language = "go"
+url = "https://github.com/manucorporat/sse"
+rev = "ee05b128a739a0fb76c7ebd3ae4810c1de808d6d"
+spdx = "MIT"
+storage = "copied"
+paths = ["sse-decoder.go", "sse-decoder_test.go", "sse-encoder.go", "sse_test.go", "writer.go"]
+tree_hash = "sha256:766e30e13d92509ff15c953ede2f1d8f01418a7cc20f898b4d304076a7051265"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "manucorporat/sse go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "antonboom-errname-go"
+language = "go"
+url = "https://github.com/Antonboom/errname"
+rev = "4265fe188b67f9d9ccdfdf7d6060cc9564aa38d4"
+spdx = "MIT"
+storage = "copied"
+paths = ["main.go", "pkg/analyzer/analyzer.go", "pkg/analyzer/analyzer_test.go", "pkg/analyzer/facts.go", "pkg/analyzer/facts_test.go"]
+tree_hash = "sha256:bbc55a56a92cd0791ca4638cc8c0b917ed094586ba11437190bf0be943b18be6"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "Antonboom/errname go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "ckaznocha-intrange-go"
+language = "go"
+url = "https://github.com/ckaznocha/intrange"
+rev = "3b085f77d60a0988a99b0a6d8d6eb795db27ea3d"
+spdx = "MIT"
+storage = "copied"
+paths = ["analyzer.go", "analyzer_test.go", "cmd/intrange/main.go", "intrange.go", "intrange_test.go"]
+tree_hash = "sha256:76397d326c07a04f161fc631a697fac6d4c6ea625daf3902c14f72bdc27ee438"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "ckaznocha/intrange go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "julz-importas-go"
+language = "go"
+url = "https://github.com/julz/importas"
+rev = "b26b8fc96f8adb46140c92c987e4969711d75f3c"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["analyzer.go", "analyzer_test.go", "cmd/importas/main.go", "config.go", "flags.go"]
+tree_hash = "sha256:392f3b1bfdf1126ccac52c9aef953d9ca6f4b57a691857a79366d37d4147790d"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "julz/importas go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "libp2p-go-nat-go"
+language = "go"
+url = "https://github.com/libp2p/go-nat"
+rev = "01afc089f138bf26b9f467ccba7f53ac34e0c679"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["_examples/nat-tester.go", "gateway.go", "nat.go", "natpmp.go", "upnp.go"]
+tree_hash = "sha256:a381b046d3f781c9fd37c0ca51400772235ee6f6de20ee2b46598c6e44516985"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "libp2p/go-nat go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "bep-goportabletext-go"
+language = "go"
+url = "https://github.com/bep/goportabletext"
+rev = "7e80966932f2bfaee87acbe0ed760c23065d36b9"
+spdx = "MIT"
+storage = "copied"
+paths = ["internal/portabletext/portabletext.go", "internal/portabletext/portabletext_test.go", "internal/ptesting/testhelpers.go", "markdown.go", "markdown_test.go"]
+tree_hash = "sha256:6f171dacd36b861eaee1d6801f71f739cb054880e6c01da36c04fa00c478f48d"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "bep/goportabletext go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "manuelarte-embeddedstructfieldcheck-go"
+language = "go"
+url = "https://github.com/manuelarte/embeddedstructfieldcheck"
+rev = "158972281ea42e43e29625e84b1c09523824d93e"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["analyzer/analyzer.go", "analyzer/analyzer_test.go", "internal/diag.go", "internal/structanalyzer.go", "main.go"]
+tree_hash = "sha256:195c063b1170cf6d4b124e9f4f2901aa33c5297af17080867a2c8fbe944b9073"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "manuelarte/embeddedstructfieldcheck go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "mwitkow-go-http-dialer-go"
+language = "go"
+url = "https://github.com/mwitkow/go-http-dialer"
+rev = "378f744fb2b81a6b96e3f40cde4f3bcab5a9cff0"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["auth.go", "dialer.go", "test/grpc_e2e_test.go", "test/testproto/impl.go", "test/testproto/test.pb.go"]
+tree_hash = "sha256:7da4ae235393eee4aac3f4f60e38e8691fee4936009a084b7d29138d86d45c53"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "mwitkow/go-http-dialer go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "libp2p-go-libp2p-pubsub-router-go"
+language = "go"
+url = "https://github.com/libp2p/go-libp2p-pubsub-router"
+rev = "bcd615215aedd9d2f69002d9ad2745f19a09effa"
+spdx = "MIT"
+storage = "copied"
+paths = ["fetch.go", "fetch_test.go", "pubsub.go", "pubsub_test.go"]
+tree_hash = "sha256:54f050c90d7da6191ba655f70e3fe403ac33a5b958dce10a5cbb40d347377f57"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "libp2p/go-libp2p-pubsub-router go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "bradleyjkemp-cupaloy-go"
+language = "go"
+url = "https://github.com/bradleyjkemp/cupaloy"
+rev = "bae07880a7b7e65701a45ecbb32914e6552626a5"
+spdx = "MIT"
+storage = "copied"
+paths = ["config.go", "cupaloy.go", "doc.go", "internal/errors.go", "util.go"]
+tree_hash = "sha256:35832aefed7061c3ac7048448a58b311711666d21c6b13641294823c2b536fcc"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "bradleyjkemp/cupaloy go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "pkoukk-tiktoken-go-go"
+language = "go"
+url = "https://github.com/pkoukk/tiktoken-go"
+rev = "200cf60c816fc8f524e71c5ef4278e0a53c7b7a3"
+spdx = "MIT"
+storage = "copied"
+paths = ["encoding.go", "load.go", "test/benchmark_test.go", "test/token_num.go", "tiktoken_test.go"]
+tree_hash = "sha256:2c6206ceb48beed36290df26aca21bae16399c3efb1724b89ba607c76df02f21"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "pkoukk/tiktoken-go go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "minio-asm2plan9s-go"
+language = "go"
+url = "https://github.com/minio/asm2plan9s"
+rev = "cdd76441f9d8c17c52d85f7657da5e8ce55f6083"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["asm2plan9s.go", "asm2plan9s_amd64.go", "asm2plan9s_amd64_test.go", "asm2plan9s_arm64.go", "yasm.go"]
+tree_hash = "sha256:796b73c48a207d145ef53b87ad43e2ef79b2c4004fc7fd060349a66dab70edee"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "minio/asm2plan9s go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "lestrrat-go-codegen-go"
+language = "go"
+url = "https://github.com/lestrrat-go/codegen"
+rev = "d2825730cf4d20250bb10b4498a02c8d857b8d18"
+spdx = "MIT"
+storage = "copied"
+paths = ["codegen.go", "codegen_test.go", "errors.go", "object.go", "option.go"]
+tree_hash = "sha256:a9aa19e535b295f7a3d150ff3bd986f9a2e49f501d585f68b42b53d9946f8a27"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "lestrrat-go/codegen go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "keybase-go-triplesec-insecure-go"
+language = "go"
+url = "https://github.com/keybase/go-triplesec-insecure"
+rev = "3fc8cf191c8ea186d9fec922386fc118fded9bcf"
+spdx = "MIT"
+storage = "copied"
+paths = ["errors.go", "robustness_test.go", "triplesec.go", "triplesec_test.go"]
+tree_hash = "sha256:7a9ed740c18bcd2a62e24f71425780a687fbca0618a5b824f74102a507c08370"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "keybase/go-triplesec-insecure go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "palomarregistry-palomartemplate-lean"
+language = "lean"
+url = "https://github.com/PalomarRegistry/PalomarTemplate"
+rev = "2891de4c48955af824969a263d31b25e7a9a1406"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["Challenge.lean", "PalomarTemplate.lean", "PalomarTemplate/Basic.lean", "Solution.lean"]
+tree_hash = "sha256:64e9c87ec22331303d37b3361105cf2db2a2fa24d19d1154a97c1fb3ec9f4d25"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "PalomarRegistry/PalomarTemplate lean source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "abirdcfly-dupword-go"
+language = "go"
+url = "https://github.com/Abirdcfly/dupword"
+rev = "d547fb9ae9b79fc16febf07839713525404f917e"
+spdx = "MIT"
+storage = "copied"
+paths = ["cmd/dupword/main.go", "dupword.go", "dupword_test.go", "version.go"]
+tree_hash = "sha256:f136b25c21ef67ec2b4a07be930f443b9d3d6f3ff4ba63e4bd39d392baa38c66"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "Abirdcfly/dupword go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "bkielbasa-cyclop-go"
+language = "go"
+url = "https://github.com/bkielbasa/cyclop"
+rev = "7d0b0a6286641bb3ef64c466dcf8c49c81f45a12"
+spdx = "MIT"
+storage = "copied"
+paths = ["cmd/cyclop/main.go", "doc.go", "pkg/analyzer/analyzer.go", "pkg/analyzer/analyzer_test.go"]
+tree_hash = "sha256:c90f24fd68782659b6557448a64446e3509802cd5d369fbac69a9e813740cd37"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "bkielbasa/cyclop go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "go-toolsmith-astequal-go"
+language = "go"
+url = "https://github.com/go-toolsmith/astequal"
+rev = "2391511e2b4b84f06869f57b1bd0c34d34d9659d"
+spdx = "MIT"
+storage = "copied"
+paths = ["astequal.go", "astequal_test.go", "diff.go", "example_test.go"]
+tree_hash = "sha256:17fca3cd9e3e2c41c13a3991f650cbaf602310ce7d3dd7a4afbe91a9219f8dbd"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "go-toolsmith/astequal go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "ldez-tagliatelle-go"
+language = "go"
+url = "https://github.com/ldez/tagliatelle"
+rev = "9f2b7f70a3b7a7456c8a5abd6a86ae1b927796c9"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["cmd/tagliatelle/tagliatelle.go", "converter.go", "tagliatelle.go", "tagliatelle_test.go"]
+tree_hash = "sha256:4ca9c00f35f2067ab2d5ec4eeaa4318eeb139e20711e95a9172b559d3be3b16d"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "ldez/tagliatelle go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "sanposhiho-wastedassign-go"
+language = "go"
+url = "https://github.com/sanposhiho/wastedassign"
+rev = "d69511897ec01854a060c58bce11329106e3acd4"
+spdx = "MIT"
+storage = "copied"
+paths = ["cmd/wastedassign/main.go", "plugin/main.go", "wastedassign.go", "wastedassign_test.go"]
+tree_hash = "sha256:cfdd20a9275300f5025030ff52fce69ca7670b7baad5edc1a6644a31406f5991"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "sanposhiho/wastedassign go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "yeya24-promlinter-go"
+language = "go"
+url = "https://github.com/yeya24/promlinter"
+rev = "f4eaf912b682fea27365aebe5d2e296bd9f31e28"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["cmd/promlinter/list_test.go", "cmd/promlinter/main.go", "promlinter.go", "promlinter_test.go"]
+tree_hash = "sha256:c4ff804e69e91e4d02b1cfac66e10f6838a06d53a2e8b2cf0482fae6a3b1a460"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "yeya24/promlinter go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "bep-tmc-go"
+language = "go"
+url = "https://github.com/bep/tmc"
+rev = "d3fc02cc5484002ee76b674d13da329c2b0388a5"
+spdx = "MIT"
+storage = "copied"
+paths = ["adapters.go", "codec.go", "codec_test.go", "examples_test.go"]
+tree_hash = "sha256:915c314038679e743ff946a819513b4628839f4a39622952b3997c9cb7094621"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "bep/tmc go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "google-go-cmdtest-go"
+language = "go"
+url = "https://github.com/google/go-cmdtest"
+rev = "55ab3332a786118933ddf71544aae14951ba9bc5"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["cmdtest.go", "cmdtest_test.go", "tempFileNonWindows.go", "tempFileWindows.go"]
+tree_hash = "sha256:db2fa242c8c36bff0aae4aab7f601c7d549c1959e045659539b5152e3362f96b"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "google/go-cmdtest go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "templexxx-xorsimd-go"
+language = "go"
+url = "https://github.com/templexxx/xorsimd"
+rev = "7c3b0c56892cba53539d99fcbfaa89bb61701a95"
+spdx = "MIT"
+storage = "copied"
+paths = ["xor.go", "xor_amd64.go"]
+tree_hash = "sha256:f0d14093b52a897f54ee68844905b3c07484633ef01e30a5123af1f999b92550"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "templexxx/xorsimd go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "status-im-nim-unittest2-nim"
+language = "nim"
+url = "https://github.com/status-im/nim-unittest2"
+rev = "8740add0086735a2742b676b7cf766497bceb4d2"
+spdx = "MIT"
+storage = "copied"
+paths = ["tests/sampletests.nim", "tests/tcompactdots.nim", "tests/tunittest.nim", "unittest2.nim"]
+tree_hash = "sha256:21e885e7480f9a75df106226e1b5a120988e02030a7acfd9e7978d416631eff8"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "status-im/nim-unittest2 nim source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "ipfs-go-detect-race-go"
+language = "go"
+url = "https://github.com/ipfs/go-detect-race"
+rev = "c1118468e57de285c865319b75a04f285e1d5298"
+spdx = "MIT"
+storage = "copied"
+paths = ["race.go", "race_test.go", "withoutrace.go", "withrace.go"]
+tree_hash = "sha256:3b3132784f133df7988448a5aed609b8b93e7ca00f0ae58777a6d4e8f98593e8"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "ipfs/go-detect-race go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "braspagdevelopers-mock-server-client-go"
+language = "go"
+url = "https://github.com/BraspagDevelopers/mock-server-client"
+rev = "eef4f6b656f7aa2a0acd0ae4bbca88c504b00844"
+spdx = "MIT"
+storage = "copied"
+paths = ["client.go", "expectation.go", "matchers.go", "times.go"]
+tree_hash = "sha256:e99d96a5438e6882757fcfb518f17668fb47203f2f426d0c0754abb126742289"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "BraspagDevelopers/mock-server-client go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "golangci-go-printf-func-name-go"
+language = "go"
+url = "https://github.com/golangci/go-printf-func-name"
+rev = "0a8959f803278750e54afa77f682eec6906455b0"
+spdx = "MIT"
+storage = "copied"
+paths = ["cmd/go-printf-func-name/main.go", "pkg/analyzer/analyzer.go", "pkg/analyzer/analyzer_test.go"]
+tree_hash = "sha256:56bbec132e040448957db2224933e4b424987165a66555986ef03a5c83456c8c"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "golangci/go-printf-func-name go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "jimschubert-stripansi-go"
+language = "go"
+url = "https://github.com/jimschubert/stripansi"
+rev = "aa8a4e43384c165c3f9338a5f78f473d572225d1"
+spdx = "MIT"
+storage = "copied"
+paths = ["example_test.go", "pattern.go", "strip_ansi.go", "strip_ansi_test.go"]
+tree_hash = "sha256:11b057780bf20544bd71301671118e50f2a15b25a621a558c5f6473e90564645"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "jimschubert/stripansi go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "alwxsin-noinlineerr-go"
+language = "go"
+url = "https://github.com/AlwxSin/noinlineerr"
+rev = "06bdacb3a164b63039ffd84650c350cc3a9d92c5"
+spdx = "MIT"
+storage = "copied"
+paths = ["cmd/noinlineerr/main.go", "noinlineerr.go", "noinlineerr_test.go"]
+tree_hash = "sha256:68393a54c5681ceb99cf753944f68f281ae418839c10600bed0b89ba9c0cae41"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "AlwxSin/noinlineerr go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "zig-gamedev-zflecs-zig"
+language = "zig"
+url = "https://github.com/zig-gamedev/zflecs"
+rev = "d753086b63d9e6bffa717281e8e20545d97c8fc9"
+spdx = "MIT"
+storage = "copied"
+paths = ["build.zig", "src/tests.zig", "src/zflecs.zig"]
+tree_hash = "sha256:4f9b9edd319a4e5d242a32f3481ec73033051988c31d6c0b23374e01d0958768"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "zig-gamedev/zflecs zig source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "gordonklaus-ineffassign-go"
+language = "go"
+url = "https://github.com/gordonklaus/ineffassign"
+rev = "44548fda05c113cf0ecbac2921a332c7a13fda51"
+spdx = "MIT"
+storage = "copied"
+paths = ["ineffassign.go", "pkg/ineffassign/ineffassign.go", "pkg/ineffassign/ineffassign_test.go"]
+tree_hash = "sha256:3ee79d56d8d388b8c7dbdc446ed03968dc7ed5b4de64975443931b71bcb60970"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "gordonklaus/ineffassign go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "kunwardeep-paralleltest-go"
+language = "go"
+url = "https://github.com/kunwardeep/paralleltest"
+rev = "d9270449374ac8e03dbf917513f9e99da96c44a5"
+spdx = "MIT"
+storage = "copied"
+paths = ["main.go", "pkg/paralleltest/paralleltest.go", "pkg/paralleltest/paralleltest_test.go"]
+tree_hash = "sha256:58815ff8bbc523dbc6c97334d47ea85e5ec913a85b022b41c63c7fd1d8cf88d5"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "kunwardeep/paralleltest go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "raeperd-recvcheck-go"
+language = "go"
+url = "https://github.com/raeperd/recvcheck"
+rev = "019d15db3dc555b7637f5a55cdac3ca9f0a74c0a"
+spdx = "MIT"
+storage = "copied"
+paths = ["analyzer.go", "analyzer_test.go", "cmd/recvcheck/main.go"]
+tree_hash = "sha256:f92d7752ecce09c4673577a116990747f1b372e2901315fa1d8d6640cb8b98a7"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "raeperd/recvcheck go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "ultraware-funlen-go"
+language = "go"
+url = "https://github.com/ultraware/funlen"
+rev = "955cef7e3e8d12c3f17141072ad57f7fec5a447a"
+spdx = "MIT"
+storage = "copied"
+paths = ["cmd/funlen/main.go", "funlen.go", "funlen_test.go"]
+tree_hash = "sha256:998f04daf1b046d37c1fa94f4e7ae97ff6be5b036909521caeefa77727194576"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "ultraware/funlen go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "crocmagnon-fatcontext-go"
+language = "go"
+url = "https://github.com/Crocmagnon/fatcontext"
+rev = "1007d36b32fbd018203f526e48a07ca261e7571a"
+spdx = "MIT"
+storage = "copied"
+paths = ["cmd/fatcontext/main.go", "pkg/analyzer/analyzer.go", "pkg/analyzer/analyzer_test.go"]
+tree_hash = "sha256:b17e9f9de7dc7a90818bc0c363436e016ba85b48785713db3d723cf397eb40d4"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "Crocmagnon/fatcontext go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "erikdubbelboer-gspt-go"
+language = "go"
+url = "https://github.com/erikdubbelboer/gspt"
+rev = "ce36a512837778923c9202c819eb6a3435f9d21d"
+spdx = "MIT"
+storage = "copied"
+paths = ["example/example.go", "gspt.go", "gspt_test.go"]
+tree_hash = "sha256:7b1906998547a878617c4fdab070d0a8aa15209f47ab6e568051d3e6e25a8941"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "erikdubbelboer/gspt go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "sethvargo-go-password-go"
+language = "go"
+url = "https://github.com/sethvargo/go-password"
+rev = "4be2e3d4456743878b646d8ccfb6c2431e1ca6ff"
+spdx = "MIT"
+storage = "copied"
+paths = ["password/generate.go", "password/generate_test.go", "password/mock.go"]
+tree_hash = "sha256:04bd455eb8859f52828701c0ecff239d0bf830ddb58d421a38d879d0596644f7"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "sethvargo/go-password go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "libp2p-go-socket-activation-go"
+language = "go"
+url = "https://github.com/libp2p/go-socket-activation"
+rev = "c9d13a1366e210f23966dd01ba33b7579c3f7f96"
+spdx = "MIT"
+storage = "copied"
+paths = ["sockets.go", "sockets_linux.go", "sockets_test.go"]
+tree_hash = "sha256:72a1294b148c73db31b23a9da9d2f588f717a9bcaa7508a987b4e44ea2d8813a"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "libp2p/go-socket-activation go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "quic-go-go-ossfuzz-seeds-go"
+language = "go"
+url = "https://github.com/quic-go/go-ossfuzz-seeds"
+rev = "f0f1f0f5f99bf1da2ba2e4a343422a998ef7baad"
+spdx = "MIT"
+storage = "copied"
+paths = ["ossfuzz_seeds.go", "ossfuzz_seeds_test.go", "testing/ossfuzz_seeds_test.go"]
+tree_hash = "sha256:ab73332b1b4e3f8c22ae224fe974680135aed80838d58afa1d979ddad50eef74"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "quic-go/go-ossfuzz-seeds go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "ysmood-gson-go"
+language = "go"
+url = "https://github.com/ysmood/gson"
+rev = "c60042b432eb83a5b356d00e7c2db9813ac7e05f"
+spdx = "MIT"
+storage = "copied"
+paths = ["gson_test.go", "read.go", "write.go"]
+tree_hash = "sha256:842cabbe0fc5f5e6474b5c5ad0c67d283182cbd80add652a531c5a94c0e3ee03"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "ysmood/gson go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "vifraa-gopom-go"
+language = "go"
+url = "https://github.com/vifraa/gopom"
+rev = "f21dc21042a29ea34bf2d0563f72a5794f1a24b6"
+spdx = "MIT"
+storage = "copied"
+paths = ["example_pom.go", "gopom.go", "gopom_test.go"]
+tree_hash = "sha256:eb3ecb6a72a132f5dae1c8f2c86771da87f95fda5817a427cd1fa6af8141b5ec"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "vifraa/gopom go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "oapi-codegen-echo-middleware-go"
+language = "go"
+url = "https://github.com/oapi-codegen/echo-middleware"
+rev = "fd74ac1ebb4b6f8ae0e4be9e178cf12d4004e444"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["oapi_validate.go", "oapi_validate_example_test.go", "oapi_validate_test.go"]
+tree_hash = "sha256:812f8ac581f9dc36c5c76795c20655a653e9be3faa7ea31a0bb3654b5eb63aec"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "oapi-codegen/echo-middleware go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "strib-gomounts-go"
+language = "go"
+url = "https://github.com/strib/gomounts"
+rev = "d9ea4eaa52ca666fc371ec402aa262e908e7fc40"
+spdx = "MIT"
+storage = "copied"
+paths = ["darwin.go", "windows.go"]
+tree_hash = "sha256:54af932dc0daaed990cdfb15f76ad0c712bef856a838ca70ccbe72d462fe9a36"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "strib/gomounts go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "zig-gamedev-zaudio-zig"
+language = "zig"
+url = "https://github.com/zig-gamedev/zaudio"
+rev = "2823eee6d1081703a282e43d1a9439dd1b1ef2d0"
+spdx = "MIT"
+storage = "copied"
+paths = ["build.zig", "src/zaudio.zig"]
+tree_hash = "sha256:4f05c5d4617451becd635a99f2b39d028f33d69d69fac56e34ef296c51791f05"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "zig-gamedev/zaudio zig source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "mohae-deepcopy-go"
+language = "go"
+url = "https://github.com/mohae/deepcopy"
+rev = "c48cc78d482608239f6c4c92a4abd87eb8761c90"
+spdx = "MIT"
+storage = "copied"
+paths = ["deepcopy.go", "deepcopy_test.go"]
+tree_hash = "sha256:d4995421b5f2cb134cae921ec183031a0a40423338904d58696c3dddec278c35"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "mohae/deepcopy go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "go-toolsmith-astcopy-go"
+language = "go"
+url = "https://github.com/go-toolsmith/astcopy"
+rev = "1ed55118e8fc245d5063265e711de4867c202504"
+spdx = "MIT"
+storage = "copied"
+paths = ["astcopy.go", "example_test.go"]
+tree_hash = "sha256:3a3b020fde1e8b8580e13e27e9ddf3310e6c7771cf17a6c387d3ac268f063bca"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "go-toolsmith/astcopy go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "pavolloffay-opentelemetry-mcp-server-go"
+language = "go"
+url = "https://github.com/pavolloffay/opentelemetry-mcp-server"
+rev = "8bb49fd6ccc7a2adccc0369a3971ca0049d4dc0d"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["internal/tools/tools.go", "main.go"]
+tree_hash = "sha256:a883d6e94b0a804c693e69e2220e396e983fe781d89088b3fdf98874b3e1730f"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "pavolloffay/opentelemetry-mcp-server go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "bep-lazycache-go"
+language = "go"
+url = "https://github.com/bep/lazycache"
+rev = "f508da8b3d26fa4a45b3d6aee2915f7edab5be90"
+spdx = "MIT"
+storage = "copied"
+paths = ["lazycache.go", "lazycache_test.go"]
+tree_hash = "sha256:591c84caccb6b957dc66080681097f80b1fcd041c42d73a642ddb27f22fbad3b"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "bep/lazycache go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "zig-gamedev-zstbi-zig"
+language = "zig"
+url = "https://github.com/zig-gamedev/zstbi"
+rev = "6b9bea1fd13eb7c8299f23605b4c6b04fccd9aa7"
+spdx = "MIT"
+storage = "copied"
+paths = ["build.zig", "src/zstbi.zig"]
+tree_hash = "sha256:154ef782746350f3c96e670f20898c4ecbe2a31aa869404c323e68e6a3adf7af"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "zig-gamedev/zstbi zig source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "golangci-canonicalheader-go"
+language = "go"
+url = "https://github.com/golangci/canonicalheader"
+rev = "e18e5c5a078f92690f89f99d5100b14984f48712"
+spdx = "MIT"
+storage = "copied"
+paths = ["analyzer_test.go", "cmd/canonicalheader/main.go"]
+tree_hash = "sha256:4ce264a0123bf1b045fd21aeee22bfb8f95d21e79728d169901d6c5e1ca33668"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "golangci/canonicalheader go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "gohugoio-go-radix-go"
+language = "go"
+url = "https://github.com/gohugoio/go-radix"
+rev = "1cfe634e2b66d80e5ed65b5bda28cd8bc58feba0"
+spdx = "MIT"
+storage = "copied"
+paths = ["radix.go", "radix_test.go"]
+tree_hash = "sha256:f5f0fb882e2d444060094914ad66617de3de2a00f36e412df36fccdcd0e19b45"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "gohugoio/go-radix go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "spf13-fsync-go"
+language = "go"
+url = "https://github.com/spf13/fsync"
+rev = "886be949519919f14c34f49ce5ad5c6728c10fd5"
+spdx = "MIT"
+storage = "copied"
+paths = ["fsync.go", "fsync_test.go"]
+tree_hash = "sha256:45af79619d517fd5023d5d0c64124d1beef2dbccbf4bcd442cc2955adb2f06ad"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "spf13/fsync go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "alist-org-times-go"
+language = "go"
+url = "https://github.com/alist-org/times"
+rev = "efa0c7d3ad9298803e95106774bd367ada3b81d5"
+spdx = "MIT"
+storage = "copied"
+paths = ["example/main.go"]
+tree_hash = "sha256:2116b7e562a638aad33210c1bac97c6e35a2cd100fe10b1264d1222ac2b505df"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "alist-org/times go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "weaviate-fgprof-go"
+language = "go"
+url = "https://github.com/weaviate/fgprof"
+rev = "46f48150555197739b703e14489cb61708cee2cb"
+spdx = "MIT"
+storage = "copied"
+paths = ["fgprof.go", "handler.go"]
+tree_hash = "sha256:96444df2119d1b9d2e73a760c52ee39cde806251030d71bdf9ce5eecc0e2b9e4"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "weaviate/fgprof go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "nitely-nim-normalize-nim"
+language = "nim"
+url = "https://github.com/nitely/nim-normalize"
+rev = "354594fe987c811ba142dddfa0dcef9a5d60273e"
+spdx = "MIT"
+storage = "copied"
+paths = ["src/normalize.nim", "tests/tests.nim"]
+tree_hash = "sha256:03cc6cda6e34d39c05d50f91876629470185b2c5f3376d114c1d3337383d244d"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "nitely/nim-normalize nim source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "ryszard-goskiplist-go"
+language = "go"
+url = "https://github.com/ryszard/goskiplist"
+rev = "2dfbae5fcf46374f166f8969cb07e167f1be6273"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["skiplist/skiplist.go", "skiplist/skiplist_test.go"]
+tree_hash = "sha256:a425b489197e273ca82f7daebeceed26294b932c3414e12e8c4270629aad8de5"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "ryszard/goskiplist go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "ipfs-go-ds-leveldb-go"
+language = "go"
+url = "https://github.com/ipfs/go-ds-leveldb"
+rev = "cee999af6b7f6b3b8480838894c3a98c290dba20"
+spdx = "MIT"
+storage = "copied"
+paths = ["datastore.go", "ds_test.go"]
+tree_hash = "sha256:e78727732438605ded92d8a7629d567becd81f149110686b40410c639b490b63"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "ipfs/go-ds-leveldb go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "raulk-clock-go"
+language = "go"
+url = "https://github.com/raulk/clock"
+rev = "fdf52aadffc6ba6ccaddfbb695e589ba540a2594"
+spdx = "MIT"
+storage = "copied"
+paths = ["clock.go", "clock_test.go"]
+tree_hash = "sha256:5defa7cb53cc9bd9f96e9cf7a9fdf62da46d97545c9a659e28fbfbda4315a153"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "raulk/clock go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "ipfs-go-ipfs-pq-go"
+language = "go"
+url = "https://github.com/ipfs/go-ipfs-pq"
+rev = "c20de64c419e2630d56d26d4cf66e5893ffe2561"
+spdx = "MIT"
+storage = "copied"
+paths = ["pq.go", "pq_test.go"]
+tree_hash = "sha256:83f348e41ead89676a0b59dbb50b9572f3f9cd252dd52c71507186140d4f5765"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "ipfs/go-ipfs-pq go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "ucarion-urlpath-go"
+language = "go"
+url = "https://github.com/ucarion/urlpath"
+rev = "7ccc79b76bbb8235c4fb3da11c4bc35af899456f"
+spdx = "MIT"
+storage = "copied"
+paths = ["urlpath.go", "urlpath_test.go"]
+tree_hash = "sha256:06f8210ecc1ddd6a5ba78a3b1ea7fa18e4e9f8464eae6510f893251cbc5f5679"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "ucarion/urlpath go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "anchore-packageurl-go-go"
+language = "go"
+url = "https://github.com/anchore/packageurl-go"
+rev = "771b7bbc3772a83ab91a8f0aa322048be47b6087"
+spdx = "MIT"
+storage = "copied"
+paths = ["packageurl.go", "packageurl_test.go"]
+tree_hash = "sha256:1e51bd808404c79a91158d933f60e409c54e61a399e19294442807efbaa68701"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "anchore/packageurl-go go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "mgechev-dots-go"
+language = "go"
+url = "https://github.com/mgechev/dots"
+rev = "bc53765297172a1407b8bc599ed620a92f29322a"
+spdx = "MIT"
+storage = "copied"
+paths = ["resolve.go", "resolve_test.go"]
+tree_hash = "sha256:046a273aee18aae95a0b5f2a38b7ac852d45a6c6186c78437a800e2f5c59ed7e"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "mgechev/dots go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "wzshiming-winseq-go"
+language = "go"
+url = "https://github.com/wzshiming/winseq"
+rev = "7fa652d2b50e778ad01183d43246cc91d261841b"
+spdx = "MIT"
+storage = "copied"
+paths = ["winseq_other.go", "winseq_windows.go"]
+tree_hash = "sha256:d023f45a9ad96d4e2afc667b2d206f61cbfcaf0e6e7d1b1cc64fc935f2e3e4b1"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "wzshiming/winseq go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "microsoft-didx509go-go"
+language = "go"
+url = "https://github.com/Microsoft/didx509go"
+rev = "c79d04d72c20cacd1751fee166b6634fac469d6a"
+spdx = "MIT"
+storage = "copied"
+paths = ["pkg/did-x509-resolver/resolver.go", "pkg/did-x509-resolver/resolver_test.go"]
+tree_hash = "sha256:e69c34866c657e16607479f3f8a6fdc7f08119549aa353cb1aeb5a0c5fef85f1"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "Microsoft/didx509go go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "oapi-codegen-fiber-v3-middleware-go"
+language = "go"
+url = "https://github.com/oapi-codegen/fiber-v3-middleware"
+rev = "293060e9fbe36559a26496fed8f099cb277f2ba7"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["oapi_validate.go", "oapi_validate_test.go"]
+tree_hash = "sha256:1ece40604bed54fce4a1cb1e7289a6f7a8bdffda20c144703003288a9b0bbc84"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "oapi-codegen/fiber-v3-middleware go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "kkdai-maglev-go"
+language = "go"
+url = "https://github.com/kkdai/maglev"
+rev = "5814394cb69e8541c9d0808c9b73f413260cec73"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["maglev.go", "maglev_test.go"]
+tree_hash = "sha256:f8561f960541d7af006996c522cf00e7bba0175789fe682fc89849d2a8fbecdc"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "kkdai/maglev go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "tv42-httpunix-go"
+language = "go"
+url = "https://github.com/tv42/httpunix"
+rev = "2ba4b9c3382c77e7b9ea89d00746e6111d142a22"
+spdx = "MIT"
+storage = "copied"
+paths = ["httpunix.go", "httpunix_test.go"]
+tree_hash = "sha256:fb01defa5eaf007f8acbab7df14e734f31e89515c2fad9d05c06bbb1a6ffc2a9"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "tv42/httpunix go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "google-go-pkcs11-go"
+language = "go"
+url = "https://github.com/google/go-pkcs11"
+rev = "c6f79328ddf90f25424ecb6e874c109718883daa"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["pkcs11/pkcs11.go", "pkcs11/pkcs11_test.go"]
+tree_hash = "sha256:b6dffb5c35cfc2abcc1af3e3daceacc4db28b7be358a7c911d93c6a32a2dc8a6"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "google/go-pkcs11 go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "libp2p-go-maddr-filter-go"
+language = "go"
+url = "https://github.com/libp2p/go-maddr-filter"
+rev = "29ae22964ec36caf9476678993c708d608be83df"
+spdx = "MIT"
+storage = "copied"
+paths = ["filter.go"]
+tree_hash = "sha256:6958972194d7521b676516cc6c7b40c99039b44b350ebfe2f2c524ffe080269f"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "libp2p/go-maddr-filter go source for syntax and diagnostic coverage"
+notice_present_upstream = false
