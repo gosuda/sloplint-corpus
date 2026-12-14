@@ -1,0 +1,305 @@
+[System.Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseDeclaredVarsMoreThanAssignments', '', Justification = 'Suppressing this rule because Script Analyzer does not understand Pester syntax.')]
+param ()
+
+BeforeDiscovery {
+    try
+    {
+        if (-not (Get-Module -Name 'DscResource.Test'))
+        {
+            # Assumes dependencies have been resolved, so if this module is not available, run 'noop' task.
+            if (-not (Get-Module -Name 'DscResource.Test' -ListAvailable))
+            {
+                # Redirect all streams to $null, except the error stream (stream 2)
+                & "$PSScriptRoot/../../../build.ps1" -Tasks 'noop' 3>&1 4>&1 5>&1 6>&1 > $null
+            }
+
+            # If the dependencies have not been resolved, this will throw an error.
+            Import-Module -Name 'DscResource.Test' -Force -ErrorAction 'Stop'
+        }
+    }
+    catch [System.IO.FileNotFoundException]
+    {
+        throw 'DscResource.Test module dependency not found. Please run ".\build.ps1 -ResolveDependency -Tasks noop" first.'
+    }
+}
+
+BeforeAll {
+    $script:moduleName = 'SqlServerDsc'
+
+    $env:SqlServerDscCI = $true
+
+    # Do not use -Force. Doing so, or unloading the module in AfterAll, causes
+    # PowerShell class types to get new identities, breaking type comparisons.
+    Import-Module -Name $script:moduleName -ErrorAction 'Stop'
+
+    # Loading mocked classes
+    Add-Type -Path (Join-Path -Path (Join-Path -Path $PSScriptRoot -ChildPath '../Stubs') -ChildPath 'SMO.cs')
+
+    $PSDefaultParameterValues['InModuleScope:ModuleName'] = $script:moduleName
+    $PSDefaultParameterValues['Mock:ModuleName'] = $script:moduleName
+    $PSDefaultParameterValues['Should-Invoke:ModuleName'] = $script:moduleName
+    $PSDefaultParameterValues['Should-NotInvoke:ModuleName'] = $script:moduleName
+}
+
+AfterAll {
+    $PSDefaultParameterValues.Remove('InModuleScope:ModuleName')
+    $PSDefaultParameterValues.Remove('Mock:ModuleName')
+    $PSDefaultParameterValues.Remove('Should-Invoke:ModuleName')
+    $PSDefaultParameterValues.Remove('Should-NotInvoke:ModuleName')
+
+    Remove-Item -Path 'env:SqlServerDscCI'
+}
+
+Describe 'Get-SqlDscStartupParameter' -Tag 'Public' {
+    It 'Should have the correct parameters in parameter set <MockParameterSetName>' -ForEach @(
+        @{
+            MockParameterSetName = 'ByServiceObject'
+            MockExpectedParameters = '-ServiceObject <Service> [<CommonParameters>]'
+        }
+        @{
+            MockParameterSetName = 'ByServerName'
+            MockExpectedParameters = '[-ServerName <string>] [-InstanceName <string>] [<CommonParameters>]'
+        }
+    ) {
+        $result = (Get-Command -Name 'Get-SqlDscStartupParameter').ParameterSets |
+            Where-Object -FilterScript {
+                $_.Name -eq $mockParameterSetName
+            } |
+            Select-Object -Property @(
+                @{
+                    Name = 'ParameterSetName'
+                    Expression = { $_.Name }
+                },
+                @{
+                    Name = 'ParameterListAsString'
+                    Expression = { $_.ToString() }
+                }
+            )
+
+        $result.ParameterSetName | Should-Be $MockParameterSetName
+        $result.ParameterListAsString | Should-Be $MockExpectedParameters
+    }
+
+    Context 'When passing $null as ServiceObject' {
+        It 'Should throw the correct error' {
+            $mockErrorMessage = 'Cannot bind argument to parameter ''ServiceObject'' because it is null.'
+
+            { Get-SqlDscStartupParameter -ServiceObject $null } | Should-Throw -ExceptionMessage $mockErrorMessage
+        }
+    }
+
+    Context 'When passing a ServiceObject with wrong service type' {
+        BeforeAll {
+            $mockServiceObject = [Microsoft.SqlServer.Management.Smo.Wmi.Service]::CreateTypeInstance()
+            $mockServiceObject.Type = 'SqlAgent'
+
+            Mock -CommandName Assert-ElevatedUser
+        }
+
+        Context 'When passing the value Stop for parameter ErrorAction' {
+            It 'Should throw the correct error' {
+                $mockErrorMessage = InModuleScope -ScriptBlock {
+                    $script:localizedData.TraceFlag_Get_WrongServiceType
+                }
+
+                $mockErrorMessage = $mockErrorMessage -f 'SqlServer', 'SqlAgent'
+
+                { Get-SqlDscStartupParameter -ServiceObject $mockServiceObject -ErrorAction 'Stop' } |
+                    Should-Throw -ExceptionMessage $mockErrorMessage
+            }
+        }
+
+        Context 'When passing the value SilentlyContinue for parameter ErrorAction' {
+            It 'Should still throw the correct terminating error' {
+                $mockErrorMessage = InModuleScope -ScriptBlock {
+                    $script:localizedData.TraceFlag_Get_WrongServiceType
+                }
+
+                $mockErrorMessage = $mockErrorMessage -f 'SqlServer', 'SqlAgent'
+
+                { Get-SqlDscStartupParameter -ServiceObject $mockServiceObject -ErrorAction 'SilentlyContinue' } |
+                    Should-Throw -ExceptionMessage $mockErrorMessage
+            }
+        }
+    }
+
+    Context 'When passing server name but an Managed Computer Service object is not returned' {
+        BeforeAll {
+            Mock -CommandName Assert-ElevatedUser
+            Mock -CommandName Get-SqlDscManagedComputerService -MockWith {
+                return $null
+            }
+        }
+
+        Context 'When passing SilentlyContinue to ErrorAction' {
+            It 'Should not throw and return an empty array' {
+                $result = Get-SqlDscStartupParameter -ServerName 'localhost' -ErrorAction 'SilentlyContinue'
+
+                $result | Should-BeFalsy
+
+                Should-Invoke -CommandName Get-SqlDscManagedComputerService -Exactly -Scope It -Times 1
+            }
+        }
+
+        Context 'When passing Stop to ErrorAction' {
+            It 'Should throw the correct error' {
+                $mockErrorMessage = InModuleScope -ScriptBlock {
+                    $script:localizedData.TraceFlag_Get_FailedToFindServiceObject
+                }
+
+                { Get-SqlDscStartupParameter -ServerName 'localhost' -ErrorAction 'Stop' } | Should-Throw -ExceptionMessage $mockErrorMessage
+
+                Should-Invoke -CommandName Get-SqlDscManagedComputerService -Exactly -Scope It -Times 1
+            }
+        }
+    }
+
+    Context 'When only default startup parameters exist' {
+        BeforeAll {
+            $mockStartupParameters = '-dC:\Program Files\Microsoft SQL Server\MSSQL16.SQL2022\MSSQL\DATA\master.mdf;-eC:\Program Files\Microsoft SQL Server\MSSQL16.SQL2022\MSSQL\Log\ERRORLOG;-lC:\Program Files\Microsoft SQL Server\MSSQL16.SQL2022\MSSQL\DATA\log.ldf'
+
+            $mockServiceObject = [Microsoft.SqlServer.Management.Smo.Wmi.Service]::CreateTypeInstance()
+            $mockServiceObject.StartupParameters = $mockStartupParameters
+            $mockServiceObject.Type = 'SqlServer'
+
+            Mock -CommandName Assert-ElevatedUser
+
+            Mock -CommandName Get-SqlDscManagedComputerService -MockWith {
+                return $mockServiceObject
+            }
+        }
+
+        Context 'When passing no parameters' {
+            It 'Should return an empty array' {
+                $result = Get-SqlDscStartupParameter
+
+                Should-HaveType (InModuleScope -ScriptBlock { [StartupParameters] }) -Actual $result
+
+                Should-HaveType 'System.UInt32[]' -Actual $result.TraceFlag
+                Should-HaveType 'System.String[]' -Actual $result.DataFilePath
+                Should-HaveType 'System.String[]' -Actual $result.LogFilePath
+                Should-HaveType 'System.String[]' -Actual $result.ErrorLogPath
+
+                $result.DataFilePath | Should-Be 'C:\Program Files\Microsoft SQL Server\MSSQL16.SQL2022\MSSQL\DATA\master.mdf'
+                $result.LogFilePath | Should-Be 'C:\Program Files\Microsoft SQL Server\MSSQL16.SQL2022\MSSQL\DATA\log.ldf'
+                $result.ErrorLogPath | Should-Be 'C:\Program Files\Microsoft SQL Server\MSSQL16.SQL2022\MSSQL\Log\ERRORLOG'
+                $result.TraceFlag | Should-BeFalsy
+
+                Should-Invoke -CommandName Get-SqlDscManagedComputerService -Exactly -Scope It -Times 1
+            }
+        }
+
+        Context 'When passing specific server name' {
+            It 'Should return an empty array' {
+                $result = Get-SqlDscStartupParameter -ServerName 'localhost'
+
+                Should-HaveType (InModuleScope -ScriptBlock { [StartupParameters] }) -Actual $result
+
+                Should-HaveType 'System.UInt32[]' -Actual $result.TraceFlag
+                Should-HaveType 'System.String[]' -Actual $result.DataFilePath
+                Should-HaveType 'System.String[]' -Actual $result.LogFilePath
+                Should-HaveType 'System.String[]' -Actual $result.ErrorLogPath
+
+                $result.DataFilePath | Should-Be 'C:\Program Files\Microsoft SQL Server\MSSQL16.SQL2022\MSSQL\DATA\master.mdf'
+                $result.LogFilePath | Should-Be 'C:\Program Files\Microsoft SQL Server\MSSQL16.SQL2022\MSSQL\DATA\log.ldf'
+                $result.ErrorLogPath | Should-Be 'C:\Program Files\Microsoft SQL Server\MSSQL16.SQL2022\MSSQL\Log\ERRORLOG'
+                $result.TraceFlag | Should-BeFalsy
+
+                Should-Invoke -CommandName Get-SqlDscManagedComputerService -Exactly -ParameterFilter {
+                    $ServerName -eq 'localhost'
+                } -Scope It -Times 1
+            }
+        }
+
+        Context 'When passing specific instance name' {
+            It 'Should return an empty array' {
+                $result = Get-SqlDscStartupParameter -InstanceName 'SQL2022'
+
+                Should-HaveType (InModuleScope -ScriptBlock { [StartupParameters] }) -Actual $result
+
+                Should-HaveType 'System.UInt32[]' -Actual $result.TraceFlag
+                Should-HaveType 'System.String[]' -Actual $result.DataFilePath
+                Should-HaveType 'System.String[]' -Actual $result.LogFilePath
+                Should-HaveType 'System.String[]' -Actual $result.ErrorLogPath
+
+                $result.DataFilePath | Should-Be 'C:\Program Files\Microsoft SQL Server\MSSQL16.SQL2022\MSSQL\DATA\master.mdf'
+                $result.LogFilePath | Should-Be 'C:\Program Files\Microsoft SQL Server\MSSQL16.SQL2022\MSSQL\DATA\log.ldf'
+                $result.ErrorLogPath | Should-Be 'C:\Program Files\Microsoft SQL Server\MSSQL16.SQL2022\MSSQL\Log\ERRORLOG'
+                $result.TraceFlag | Should-BeFalsy
+
+                Should-Invoke -CommandName Get-SqlDscManagedComputerService -Exactly -ParameterFilter {
+                    $InstanceName -eq 'SQL2022'
+                } -Scope It -Times 1
+            }
+        }
+
+        Context 'When passing a service object' {
+            It 'Should return an empty array' {
+                $result = Get-SqlDscStartupParameter -ServiceObject $mockServiceObject
+
+                Should-HaveType (InModuleScope -ScriptBlock { [StartupParameters] }) -Actual $result
+
+                Should-HaveType 'System.UInt32[]' -Actual $result.TraceFlag
+                Should-HaveType 'System.String[]' -Actual $result.DataFilePath
+                Should-HaveType 'System.String[]' -Actual $result.LogFilePath
+                Should-HaveType 'System.String[]' -Actual $result.ErrorLogPath
+
+                $result.DataFilePath | Should-Be 'C:\Program Files\Microsoft SQL Server\MSSQL16.SQL2022\MSSQL\DATA\master.mdf'
+                $result.LogFilePath | Should-Be 'C:\Program Files\Microsoft SQL Server\MSSQL16.SQL2022\MSSQL\DATA\log.ldf'
+                $result.ErrorLogPath | Should-Be 'C:\Program Files\Microsoft SQL Server\MSSQL16.SQL2022\MSSQL\Log\ERRORLOG'
+                $result.TraceFlag | Should-BeFalsy
+
+                Should-Invoke -CommandName Get-SqlDscManagedComputerService -Exactly -Scope It -Times 0
+            }
+        }
+
+        Context 'When passing a service object via pipeline' {
+            It 'Should accept ServiceObject from pipeline and return correct results' {
+                $result = $mockServiceObject | Get-SqlDscStartupParameter
+
+                Should-HaveType (InModuleScope -ScriptBlock { [StartupParameters] }) -Actual $result
+
+                Should-HaveType 'System.UInt32[]' -Actual $result.TraceFlag
+                Should-HaveType 'System.String[]' -Actual $result.DataFilePath
+                Should-HaveType 'System.String[]' -Actual $result.LogFilePath
+                Should-HaveType 'System.String[]' -Actual $result.ErrorLogPath
+
+                $result.DataFilePath | Should-Be 'C:\Program Files\Microsoft SQL Server\MSSQL16.SQL2022\MSSQL\DATA\master.mdf'
+                $result.LogFilePath | Should-Be 'C:\Program Files\Microsoft SQL Server\MSSQL16.SQL2022\MSSQL\DATA\log.ldf'
+                $result.ErrorLogPath | Should-Be 'C:\Program Files\Microsoft SQL Server\MSSQL16.SQL2022\MSSQL\Log\ERRORLOG'
+                $result.TraceFlag | Should-BeFalsy
+
+                Should-Invoke -CommandName Get-SqlDscManagedComputerService -Exactly -Scope It -Times 0
+            }
+        }
+    }
+
+    Context 'When one trace flag exist' {
+        BeforeAll {
+            $mockStartupParameters = '-dC:\Program Files\Microsoft SQL Server\MSSQL16.SQL2022\MSSQL\DATA\master.mdf;-eC:\Program Files\Microsoft SQL Server\MSSQL16.SQL2022\MSSQL\Log\ERRORLOG;-lC:\Program Files\Microsoft SQL Server\MSSQL16.SQL2022\MSSQL\DATA\log.ldf;-T4199'
+
+            $mockServiceObject = [Microsoft.SqlServer.Management.Smo.Wmi.Service]::CreateTypeInstance()
+            $mockServiceObject.StartupParameters = $mockStartupParameters
+            $mockServiceObject.Type = 'SqlServer'
+
+            Mock -CommandName Assert-ElevatedUser
+        }
+
+        It 'Should return the correct values' {
+            $result = Get-SqlDscStartupParameter -ServiceObject $mockServiceObject
+
+            Should-HaveType (InModuleScope -ScriptBlock { [StartupParameters] }) -Actual $result
+
+            Should-HaveType 'System.UInt32[]' -Actual $result.TraceFlag
+            Should-HaveType 'System.String[]' -Actual $result.DataFilePath
+            Should-HaveType 'System.String[]' -Actual $result.LogFilePath
+            Should-HaveType 'System.String[]' -Actual $result.ErrorLogPath
+
+            $result.DataFilePath | Should-Be 'C:\Program Files\Microsoft SQL Server\MSSQL16.SQL2022\MSSQL\DATA\master.mdf'
+            $result.LogFilePath | Should-Be 'C:\Program Files\Microsoft SQL Server\MSSQL16.SQL2022\MSSQL\DATA\log.ldf'
+            $result.ErrorLogPath | Should-Be 'C:\Program Files\Microsoft SQL Server\MSSQL16.SQL2022\MSSQL\Log\ERRORLOG'
+            $result.TraceFlag | Should-BeCollection -Count 1
+            $result.TraceFlag | Should-ContainCollection 4199
+        }
+    }
+}

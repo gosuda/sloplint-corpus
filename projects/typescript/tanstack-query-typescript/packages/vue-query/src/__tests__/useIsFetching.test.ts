@@ -1,0 +1,108 @@
+import { createKey, sleep } from '@tanstack/query-test-utils'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { onScopeDispose, reactive, ref } from 'vue-demi'
+import { useIsFetching } from '../useIsFetching'
+import { useQuery } from '../useQuery'
+
+vi.mock(import('../useQueryClient'))
+
+describe('useIsFetching', () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('should properly return isFetching state', async () => {
+    const key1 = createKey()
+    const key2 = createKey()
+    const { isFetching: isFetchingQuery } = useQuery({
+      queryKey: key1,
+      queryFn: () => sleep(0).then(() => 'Some data'),
+    })
+    useQuery({
+      queryKey: key2,
+      queryFn: () => sleep(0).then(() => 'Some data'),
+    })
+    const isFetching = useIsFetching()
+
+    expect(isFetchingQuery.value).toBe(true)
+    expect(isFetching.value).toBe(2)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(isFetchingQuery.value).toBe(false)
+    expect(isFetching.value).toBe(0)
+  })
+
+  it('should stop listening to changes on onScopeDispose', async () => {
+    const key = createKey()
+    const onScopeDisposeMock = vi.mocked(onScopeDispose)
+    onScopeDisposeMock.mockImplementation((fn) => fn())
+
+    const { status } = useQuery({
+      queryKey: key,
+      queryFn: () => sleep(0).then(() => 'Some data'),
+    })
+    const isFetching = useIsFetching()
+
+    expect(status.value).toBe('pending')
+    expect(isFetching.value).toBe(1)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(status.value).toBe('pending')
+    expect(isFetching.value).toBe(1)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(status.value).toBe('pending')
+    expect(isFetching.value).toBe(1)
+
+    onScopeDisposeMock.mockReset()
+  })
+
+  it('should properly update filters', async () => {
+    const key = createKey()
+    const filter = reactive({ stale: false, queryKey: key })
+    useQuery({
+      queryKey: key,
+      queryFn: () => sleep(10).then(() => 'Some data'),
+    })
+    const isFetching = useIsFetching(filter)
+
+    expect(isFetching.value).toBe(0)
+
+    filter.stale = true
+    await vi.advanceTimersByTimeAsync(0)
+    expect(isFetching.value).toBe(1)
+  })
+
+  it('should work with options getter and be reactive', async () => {
+    const key = createKey()
+    const staleRef = ref(false)
+    useQuery({
+      queryKey: key,
+      queryFn: () => sleep(10).then(() => 'Some data'),
+    })
+    const isFetching = useIsFetching(() => ({
+      stale: staleRef.value,
+      queryKey: key,
+    }))
+
+    expect(isFetching.value).toBe(0)
+
+    staleRef.value = true
+    await vi.advanceTimersByTimeAsync(0)
+    expect(isFetching.value).toBe(1)
+  })
+
+  it('should warn when used outside of setup function in development mode', () => {
+    vi.stubEnv('NODE_ENV', 'development')
+    const consoleWarnMock = vi
+      .spyOn(console, 'warn')
+      .mockImplementation(() => {})
+
+    useIsFetching()
+
+    expect(consoleWarnMock).toHaveBeenCalledWith(
+      'vue-query composable like "useQuery()" should only be used inside a "setup()" function or a running effect scope. They might otherwise lead to memory leaks.',
+    )
+  })
+})

@@ -1,0 +1,1587 @@
+<#
+    .SYNOPSIS
+        Unit test for SqlRSSetup DSC resource.
+#>
+
+# Suppressing this rule because Script Analyzer does not understand Pester's syntax.
+[System.Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseDeclaredVarsMoreThanAssignments', '', Justification = 'Suppressing this rule because Script Analyzer does not understand Pester syntax.')]
+param ()
+
+BeforeDiscovery {
+    try
+    {
+        if (-not (Get-Module -Name 'DscResource.Test'))
+        {
+            # Assumes dependencies have been resolved, so if this module is not available, run 'noop' task.
+            if (-not (Get-Module -Name 'DscResource.Test' -ListAvailable))
+            {
+                # Redirect all streams to $null, except the error stream (stream 2)
+                & "$PSScriptRoot/../../../build.ps1" -Tasks 'noop' 3>&1 4>&1 5>&1 6>&1 > $null
+            }
+
+            # If the dependencies have not been resolved, this will throw an error.
+            Import-Module -Name 'DscResource.Test' -Force -ErrorAction 'Stop'
+        }
+    }
+    catch [System.IO.FileNotFoundException]
+    {
+        throw 'DscResource.Test module dependency not found. Please run ".\build.ps1 -ResolveDependency -Tasks noop" first.'
+    }
+}
+
+BeforeAll {
+    $script:moduleName = 'SqlServerDsc'
+
+    $env:SqlServerDscCI = $true
+
+    # Do not use -Force. Doing so, or unloading the module in AfterAll, causes
+    # PowerShell class types to get new identities, breaking type comparisons.
+    Import-Module -Name $script:moduleName -ErrorAction 'Stop'
+
+    $PSDefaultParameterValues['InModuleScope:ModuleName'] = $script:moduleName
+    $PSDefaultParameterValues['Mock:ModuleName'] = $script:moduleName
+    $PSDefaultParameterValues['Should-Invoke:ModuleName'] = $script:moduleName
+    $PSDefaultParameterValues['Should-NotInvoke:ModuleName'] = $script:moduleName
+}
+
+AfterAll {
+    $PSDefaultParameterValues.Remove('InModuleScope:ModuleName')
+    $PSDefaultParameterValues.Remove('Mock:ModuleName')
+    $PSDefaultParameterValues.Remove('Should-Invoke:ModuleName')
+    $PSDefaultParameterValues.Remove('Should-NotInvoke:ModuleName')
+
+    Remove-Item -Path 'env:SqlServerDscCI'
+}
+
+Describe 'SqlRSSetup' {
+    Context 'When class is instantiated' {
+        It 'Should not throw an exception' {
+            InModuleScope -ScriptBlock {
+                Set-StrictMode -Version 1.0
+
+                $null = [SqlRSSetup]::new()
+            }
+        }
+
+        It 'Should have a default or empty constructor' {
+            InModuleScope -ScriptBlock {
+                Set-StrictMode -Version 1.0
+
+                $instance = [SqlRSSetup]::new()
+                $instance | Should-BeTruthy
+            }
+        }
+
+        It 'Should be the correct type' {
+            InModuleScope -ScriptBlock {
+                Set-StrictMode -Version 1.0
+
+                $instance = [SqlRSSetup]::new()
+                $instance.GetType().Name | Should-Be 'SqlRSSetup'
+            }
+        }
+    }
+}
+
+Describe 'SqlRSSetup\Get()' -Tag 'Get' {
+    Context 'When the system is in the desired state' {
+        Context 'When the instance is installed' {
+            BeforeAll {
+                InModuleScope -ScriptBlock {
+                    $script:mockSqlRSSetupInstance = [SqlRSSetup] @{
+                        InstanceName = 'SSRS'
+                        Edition      = 'Developer'
+                        Action       = 'Install'
+                    }
+
+                    <#
+                        This mocks the method GetCurrentState().
+
+                        Method Get() will call the base method Get() which will
+                        call back to the derived class method GetCurrentState()
+                        to get the result to return from the derived method Get().
+                    #>
+                    $script:mockSqlRSSetupInstance |
+                        Add-Member -Force -MemberType 'ScriptMethod' -Name 'GetCurrentState' -Value {
+                            return [System.Collections.Hashtable] @{
+                                InstanceName = 'SSRS'
+                            }
+                        } -PassThru |
+                        Add-Member -Force -MemberType 'ScriptMethod' -Name 'Assert' -Value {
+                            return
+                        } -PassThru |
+                        Add-Member -Force -MemberType 'ScriptMethod' -Name 'Normalize' -Value {
+                            return
+                        } -PassThru
+                }
+            }
+
+            It 'Should return the correct values' {
+                InModuleScope -ScriptBlock {
+                    Set-StrictMode -Version 1.0
+
+                    $currentState = $script:mockSqlRSSetupInstance.Get()
+
+                    $currentState.InstanceName | Should-Be 'SSRS'
+                    $currentState.Timeout | Should-Be 7200
+                    # Returns 0, that means no value was set by GetCurrentState() from the enum InstallAction
+                    $currentState.Action | Should-Be 0
+                    $currentState.AcceptLicensingTerms | Should-BeFalse
+                    $currentState.MediaPath | Should-BeFalsy
+                    $currentState.ProductKey | Should-BeFalsy
+                    $currentState.EditionUpgrade | Should-BeFalsy
+                    # Returns 0, that means no value was set by GetCurrentState() from the enum ReportServerEdition
+                    $currentState.Edition | Should-Be 0
+                    $currentState.LogPath | Should-BeFalsy
+                    $currentState.InstallFolder | Should-BeFalsy
+                    $currentState.SuppressRestart | Should-BeNull
+                    $currentState.ForceRestart | Should-BeNull
+                    $currentState.VersionUpgrade | Should-BeFalsy
+                }
+            }
+        }
+    }
+
+    Context 'When the system is not in the desired state' {
+        Context 'When the instance is not installed' {
+            BeforeAll {
+                InModuleScope -ScriptBlock {
+                    $script:mockSqlRSSetupInstance = [SqlRSSetup] @{
+                        InstanceName = 'SSRS'
+                        Edition      = 'Developer'
+                        Action       = 'Install'
+                    }
+
+                    <#
+                        This mocks the method GetCurrentState().
+
+                        Method Get() will call the base method Get() which will
+                        call back to the derived class method GetCurrentState()
+                        to get the result to return from the derived method Get().
+                    #>
+                    $script:mockSqlRSSetupInstance |
+                        Add-Member -Force -MemberType 'ScriptMethod' -Name 'GetCurrentState' -Value {
+                            return [System.Collections.Hashtable] @{
+                                InstanceName = $null
+                            }
+                        } -PassThru |
+                        Add-Member -Force -MemberType 'ScriptMethod' -Name 'Assert' -Value {
+                            return
+                        } -PassThru |
+                        Add-Member -Force -MemberType 'ScriptMethod' -Name 'Normalize' -Value {
+                            return
+                        } -PassThru
+                }
+            }
+
+            It 'Should return the correct values' {
+                InModuleScope -ScriptBlock {
+                    Set-StrictMode -Version 1.0
+
+                    $currentState = $script:mockSqlRSSetupInstance.Get()
+
+                    $currentState.InstanceName | Should-BeFalsy
+                    $currentState.Installed | Should-BeNull
+                    $currentState.Timeout | Should-Be 7200
+                    # Returns 0, that means no value was set by GetCurrentState() from the enum InstallAction
+                    $currentState.Action | Should-Be 0
+                    $currentState.AcceptLicensingTerms | Should-BeFalse
+                    $currentState.MediaPath | Should-BeFalsy
+                    $currentState.ProductKey | Should-BeFalsy
+                    $currentState.EditionUpgrade | Should-BeFalsy
+                    # Returns 0, that means no value was set by GetCurrentState() from the enum ReportServerEdition
+                    $currentState.Edition | Should-Be 0
+                    $currentState.LogPath | Should-BeFalsy
+                    $currentState.InstallFolder | Should-BeFalsy
+                    $currentState.SuppressRestart | Should-BeNull
+                    $currentState.ForceRestart | Should-BeNull
+                    $currentState.VersionUpgrade | Should-BeFalsy
+                }
+            }
+        }
+    }
+}
+
+Describe 'SqlRSSetup\Test()' -Tag 'Test' {
+    BeforeEach {
+        InModuleScope -ScriptBlock {
+            Set-StrictMode -Version 1.0
+
+            $script:mockMethodGetCallCount = 0
+        }
+    }
+
+    Context 'When the system is in the desired state' {
+        Context 'When the parameter action is set to Install' {
+            BeforeAll {
+                InModuleScope -ScriptBlock {
+                    $script:mockSqlRSSetupInstance = [SqlRSSetup] @{
+                        InstanceName = 'SSRS'
+                        Edition      = 'Developer'
+                        Action       = 'Install'
+                    }
+
+                    $script:mockSqlRSSetupInstance |
+                        # Mock method Get() which is called by the base method Test()
+                        Add-Member -Force -MemberType 'ScriptMethod' -Name 'Get' -Value {
+                            $script:mockMethodGetCallCount += 1
+                        }
+                }
+            }
+
+            It 'Should return $true' {
+                InModuleScope -ScriptBlock {
+                    Set-StrictMode -Version 1.0
+
+                    $script:mockSqlRSSetupInstance.Test() | Should-BeTrue
+
+                    $script:mockMethodGetCallCount | Should-Be 1
+                }
+            }
+        }
+
+        Context 'When the parameter action is set to Uninstall' {
+            BeforeAll {
+                InModuleScope -ScriptBlock {
+                    $script:mockSqlRSSetupInstance = [SqlRSSetup] @{
+                        InstanceName = 'SSRS'
+                        Edition      = 'Developer'
+                        Action       = 'Uninstall'
+                    }
+
+                    $script:mockSqlRSSetupInstance |
+                        # Mock method Get() which is called by the base method Test()
+                        Add-Member -Force -MemberType 'ScriptMethod' -Name 'Get' -Value {
+                            $script:mockMethodGetCallCount += 1
+                        }
+
+                    $script:mockSqlRSSetupInstance.PropertiesNotInDesiredState = @(
+                        @{
+                            Property      = 'InstanceName'
+                            ExpectedValue = 'SSRS'
+                            ActualValue   = $null
+                        }
+                    )
+                }
+            }
+
+            It 'Should return $true' {
+                InModuleScope -ScriptBlock {
+                    Set-StrictMode -Version 1.0
+
+                    $script:mockSqlRSSetupInstance.Test() | Should-BeTrue
+
+                    $script:mockMethodGetCallCount | Should-Be 1
+                }
+            }
+        }
+
+        Context 'When the parameter action is set to Repair' {
+            BeforeAll {
+                InModuleScope -ScriptBlock {
+                    $script:mockSqlRSSetupInstance = [SqlRSSetup] @{
+                        InstanceName = 'SSRS'
+                        Edition      = 'Developer'
+                        Action       = 'Repair'
+                    }
+
+                    $script:mockSqlRSSetupInstance |
+                        # Mock method Get() which is called by the base method Test()
+                        Add-Member -Force -MemberType 'ScriptMethod' -Name 'Get' -Value {
+                            $script:mockMethodGetCallCount += 1
+                        }
+
+                    $script:mockSqlRSSetupInstance.PropertiesNotInDesiredState = @(
+                        @{
+                            Property      = 'InstanceName'
+                            ExpectedValue = 'SSRS'
+                            ActualValue   = $null
+                        }
+                    )
+                }
+            }
+
+            It 'Should return $true' {
+                InModuleScope -ScriptBlock {
+                    Set-StrictMode -Version 1.0
+
+                    $script:mockSqlRSSetupInstance.Test() | Should-BeTrue
+
+                    $script:mockMethodGetCallCount | Should-Be 1
+                }
+            }
+        }
+
+        Context 'When the parameter action is set to Install and VersionUpgrade is set to $true' {
+            BeforeAll {
+                InModuleScope -ScriptBlock {
+                    $script:mockSqlRSSetupInstance = [SqlRSSetup] @{
+                        InstanceName   = 'SSRS'
+                        Edition        = 'Developer'
+                        Action         = 'Install'
+                        VersionUpgrade = $true
+                        MediaPath      = $TestDrive
+                    }
+
+                    $script:mockSqlRSSetupInstance |
+                        # Mock method Get() which is called by the base method Test()
+                        Add-Member -Force -MemberType 'ScriptMethod' -Name 'Get' -Value {
+                            $script:mockMethodGetCallCount += 1
+                        }
+                }
+
+                Mock -CommandName Get-FileProductVersion -MockWith {
+                    return [System.Version] '9.9.99'
+                }
+
+                Mock -CommandName Get-SqlDscRSSetupConfiguration -MockWith {
+                    return [System.Collections.Hashtable] @{
+                        InstanceName   = 'SSRS'
+                        ProductVersion = '9.9.99'
+                    }
+                }
+            }
+
+            It 'Should return $true' {
+                InModuleScope -ScriptBlock {
+                    Set-StrictMode -Version 1.0
+
+                    $script:mockSqlRSSetupInstance.Test() | Should-BeTrue
+
+                    $script:mockMethodGetCallCount | Should-Be 1
+                }
+            }
+        }
+    }
+
+    Context 'When the system is not in the desired state' {
+        Context 'When the parameter action is set to Install' {
+            BeforeAll {
+                InModuleScope -ScriptBlock {
+                    $script:mockSqlRSSetupInstance = [SqlRSSetup] @{
+                        InstanceName = 'SSRS'
+                        Edition      = 'Developer'
+                        Action       = 'Install'
+                    }
+
+                    $script:mockSqlRSSetupInstance |
+                        # Mock method Get() which is called by the base method Test()
+                        Add-Member -Force -MemberType 'ScriptMethod' -Name 'Get' -Value {
+                            $script:mockMethodGetCallCount += 1
+                        }
+
+                    $script:mockSqlRSSetupInstance.PropertiesNotInDesiredState = @(
+                        @{
+                            Property      = 'InstanceName'
+                            ExpectedValue = 'SSRS'
+                            ActualValue   = $null
+                        }
+                    )
+                }
+            }
+
+            It 'Should return $false' {
+                InModuleScope -ScriptBlock {
+                    Set-StrictMode -Version 1.0
+
+                    $script:mockSqlRSSetupInstance.Test() | Should-BeFalse
+
+                    $script:mockMethodGetCallCount | Should-Be 1
+                }
+            }
+        }
+
+        Context 'When the parameter action is set to Uninstall' {
+            BeforeAll {
+                InModuleScope -ScriptBlock {
+                    $script:mockSqlRSSetupInstance = [SqlRSSetup] @{
+                        InstanceName = 'SSRS'
+                        Edition      = 'Developer'
+                        Action       = 'Uninstall'
+                    }
+
+                    $script:mockSqlRSSetupInstance |
+                        # Mock method Get() which is called by the base method Test()
+                        Add-Member -Force -MemberType 'ScriptMethod' -Name 'Get' -Value {
+                            $script:mockMethodGetCallCount += 1
+                        }
+                }
+            }
+
+            It 'Should return $false' {
+                InModuleScope -ScriptBlock {
+                    Set-StrictMode -Version 1.0
+
+                    $script:mockSqlRSSetupInstance.Test() | Should-BeFalse
+
+                    $script:mockMethodGetCallCount | Should-Be 1
+                }
+            }
+        }
+
+        Context 'When the parameter action is set to Repair' {
+            BeforeAll {
+                InModuleScope -ScriptBlock {
+                    $script:mockSqlRSSetupInstance = [SqlRSSetup] @{
+                        InstanceName = 'SSRS'
+                        Edition      = 'Developer'
+                        Action       = 'Repair'
+                    }
+
+                    $script:mockSqlRSSetupInstance  |
+                        # Mock method Get() which is called by the base method Test()
+                        Add-Member -Force -MemberType 'ScriptMethod' -Name 'Get' -Value {
+                            $script:mockMethodGetCallCount += 1
+                        }
+                }
+            }
+
+            It 'Should return $false' {
+                InModuleScope -ScriptBlock {
+                    Set-StrictMode -Version 1.0
+
+                    $script:mockSqlRSSetupInstance.Test() | Should-BeFalse
+
+                    $script:mockMethodGetCallCount | Should-Be 1
+                }
+            }
+        }
+
+        Context 'When the parameter action is set to Install and VersionUpgrade is set to $true' {
+            BeforeAll {
+                InModuleScope -ScriptBlock {
+                    $script:mockSqlRSSetupInstance = [SqlRSSetup] @{
+                        InstanceName   = 'SSRS'
+                        Edition        = 'Developer'
+                        Action         = 'Install'
+                        VersionUpgrade = $true
+                        MediaPath      = $TestDrive
+                    }
+
+                    $script:mockSqlRSSetupInstance |
+                        # Mock method Get() which is called by the base method Test()
+                        Add-Member -Force -MemberType 'ScriptMethod' -Name 'Get' -Value {
+                            $script:mockMethodGetCallCount += 1
+                        }
+                }
+
+                Mock -CommandName Get-FileProductVersion -MockWith {
+                    return [System.Version] '9.9.99'
+                }
+
+                Mock -CommandName Get-SqlDscRSSetupConfiguration -MockWith {
+                    return [System.Collections.Hashtable] @{
+                        InstanceName   = 'SSRS'
+                        ProductVersion = '5.5.0'
+                    }
+                }
+            }
+
+            It 'Should return $false' {
+                InModuleScope -ScriptBlock {
+                    Set-StrictMode -Version 1.0
+
+                    $script:mockSqlRSSetupInstance.Test() | Should-BeFalse
+
+                    $script:mockMethodGetCallCount | Should-Be 1
+                }
+            }
+        }
+    }
+}
+
+Describe 'SqlRSSetup\Set()' -Tag 'Set' {
+    BeforeAll {
+        InModuleScope -ScriptBlock {
+            $script:mockSqlRSSetupInstance = [SqlRSSetup] @{
+                InstanceName = 'SSRS'
+                Edition      = 'Developer'
+                Action       = 'Install'
+            } |
+                # Mock method Modify which is called by the base method Set().
+                Add-Member -Force -MemberType 'ScriptMethod' -Name 'Modify' -Value {
+                    $script:mockMethodModifyCallCount += 1
+                } -PassThru
+        }
+    }
+
+    BeforeEach {
+        InModuleScope -ScriptBlock {
+            Set-StrictMode -Version 1.0
+
+            $script:mockMethodModifyCallCount = 0
+            $script:mockMethodTestCallCount = 0
+        }
+    }
+
+    Context 'When the system is in the desired state' {
+        BeforeAll {
+            InModuleScope -ScriptBlock {
+                $script:mockSqlRSSetupInstance |
+                    # Mock method Test() which is called by the base method Set()
+                    Add-Member -Force -MemberType 'ScriptMethod' -Name 'Test' -Value {
+                        $script:mockMethodTestCallCount += 1
+                        return $true
+                    }
+            }
+        }
+
+        It 'Should not call method Modify()' {
+            InModuleScope -ScriptBlock {
+                Set-StrictMode -Version 1.0
+
+                $script:mockSqlRSSetupInstance.Set()
+
+                $script:mockMethodModifyCallCount | Should-Be 0
+                $script:mockMethodTestCallCount | Should-Be 1
+            }
+        }
+    }
+
+    Context 'When the system is not in the desired state' {
+        BeforeAll {
+            InModuleScope -ScriptBlock {
+                $script:mockSqlRSSetupInstance |
+                    # Mock method Test() which is called by the base method Set()
+                    Add-Member -Force -MemberType 'ScriptMethod' -Name 'Test' -Value {
+                        $script:mockMethodTestCallCount += 1
+                        return $false
+                    }
+
+                $script:mockSqlRSSetupInstance.PropertiesNotInDesiredState = @(
+                    @{
+                        Property      = 'InstanceName'
+                        ExpectedValue = 'SSRS'
+                        ActualValue   = $null
+                    }
+                )
+            }
+        }
+
+        It 'Should call method Modify()' {
+            InModuleScope -ScriptBlock {
+                Set-StrictMode -Version 1.0
+
+                $script:mockSqlRSSetupInstance.Set()
+
+                $script:mockMethodModifyCallCount | Should-Be 1
+                $script:mockMethodTestCallCount | Should-Be 1
+            }
+        }
+    }
+}
+
+Describe 'SqlRSSetup\GetCurrentState()' -Tag 'GetCurrentState' {
+    Context 'When current state is missing SSRS instance' {
+        BeforeAll {
+            InModuleScope -ScriptBlock {
+                $script:mockSqlRSSetupInstance = [SqlRSSetup] @{
+                    InstanceName = 'SSRS'
+                }
+            }
+
+            Mock -CommandName Get-SqlDscRSSetupConfiguration
+        }
+
+        It 'Should return the correct values' {
+            InModuleScope -ScriptBlock {
+                Set-StrictMode -Version 1.0
+
+                $currentState = $script:mockSqlRSSetupInstance.GetCurrentState(
+                    @{
+                        Name         = 'InstanceName'
+                        InstanceName = 'SSRS'
+                    }
+                )
+
+                $currentState.InstanceName | Should-BeFalsy
+            }
+
+            Should-Invoke -CommandName Get-SqlDscRSSetupConfiguration -Exactly -Scope It -Times 1
+        }
+    }
+
+    Context 'When current state have an SSRS instance' {
+        BeforeAll {
+            InModuleScope -ScriptBlock {
+                $script:mockSqlRSSetupInstance = [SqlRSSetup] @{
+                    InstanceName = 'SSRS'
+                }
+            }
+
+            Mock -CommandName Get-SqlDscRSSetupConfiguration -MockWith {
+                return @(
+                    [PSCustomObject] @{
+                        InstanceName  = 'SSRS'
+                        InstallFolder = 'C:\Program Files\SSRS'
+                    }
+                )
+            }
+        }
+
+        It 'Should return the correct values' {
+            InModuleScope -ScriptBlock {
+                Set-StrictMode -Version 1.0
+
+                $currentState = $script:mockSqlRSSetupInstance.GetCurrentState(
+                    @{
+                        Name         = 'InstanceName'
+                        InstanceName = 'SSRS'
+                    }
+                )
+
+                $currentState.InstanceName | Should-Be 'SSRS'
+                $currentState.InstallFolder | Should-Be 'C:\Program Files\SSRS'
+            }
+
+            Should-Invoke -CommandName Get-SqlDscRSSetupConfiguration -Exactly -Scope It -Times 1
+        }
+    }
+}
+
+Describe 'SqlRSSetup\Modify()' -Tag 'Modify' {
+    Context 'When action is Install' {
+        Context 'When current state is missing SSRS instance' {
+            Context 'When the install command is successful' {
+                BeforeAll {
+                    InModuleScope -ScriptBlock {
+                        $script:mockSqlRSSetupInstance = [SqlRSSetup] @{
+                            InstanceName = 'SSRS'
+                            Action       = 'Install'
+                            MediaPath    = $TestDrive
+                        }
+                    }
+
+                    Mock -CommandName Install-SqlDscReportingService -MockWith {
+                        return 0
+                    }
+                }
+
+                It 'Should return the correct values' {
+                    InModuleScope -ScriptBlock {
+                        Set-StrictMode -Version 1.0
+
+                        $script:mockSqlRSSetupInstance.Modify(
+                            @{
+                                Name         = 'InstanceName'
+                                InstanceName = 'SSRS'
+                            }
+                        )
+                    }
+
+                    Should-Invoke -CommandName Install-SqlDscReportingService -Exactly -Scope It -Times 1
+                }
+            }
+
+            Context 'When the install command returns exit code 3010' {
+                BeforeAll {
+                    InModuleScope -ScriptBlock {
+                        $script:mockSqlRSSetupInstance = [SqlRSSetup] @{
+                            InstanceName = 'SSRS'
+                            Action       = 'Install'
+                            MediaPath    = $TestDrive
+                        }
+                    }
+
+                    Mock -CommandName Install-SqlDscReportingService -MockWith {
+                        return 3010
+                    }
+
+                    Mock -CommandName Set-DscMachineRebootRequired
+                }
+
+                It 'Should return the correct values' {
+                    InModuleScope -ScriptBlock {
+                        Set-StrictMode -Version 1.0
+
+                        $script:mockSqlRSSetupInstance.Modify(
+                            @{
+                                Name         = 'InstanceName'
+                                InstanceName = 'SSRS'
+                            }
+                        )
+                    }
+
+                    Should-Invoke -CommandName Install-SqlDscReportingService -Exactly -Scope It -Times 1
+                    Should-Invoke -CommandName Set-DscMachineRebootRequired -Exactly -Scope It -Times 1
+                }
+            }
+        }
+
+        Context 'When current state is missing PBIRS instance' {
+            Context 'When the install command is successful' {
+                BeforeAll {
+                    InModuleScope -ScriptBlock {
+                        $script:mockSqlRSSetupInstance = [SqlRSSetup] @{
+                            InstanceName = 'PBIRS'
+                            Action       = 'Install'
+                            MediaPath    = $TestDrive
+                        }
+                    }
+
+                    Mock -CommandName Install-SqlDscPowerBIReportServer -MockWith {
+                        return 0
+                    }
+                }
+
+                It 'Should return the correct values' {
+                    InModuleScope -ScriptBlock {
+                        Set-StrictMode -Version 1.0
+
+                        $script:mockSqlRSSetupInstance.Modify(
+                            @{
+                                Name         = 'InstanceName'
+                                InstanceName = 'PBIRS'
+                            }
+                        )
+                    }
+
+                    Should-Invoke -CommandName Install-SqlDscPowerBIReportServer -Exactly -Scope It -Times 1
+                }
+            }
+
+            Context 'When the install command returns exit code 3010' {
+                BeforeAll {
+                    InModuleScope -ScriptBlock {
+                        $script:mockSqlRSSetupInstance = [SqlRSSetup] @{
+                            InstanceName = 'PBIRS'
+                            Action       = 'Install'
+                            MediaPath    = $TestDrive
+                        }
+                    }
+
+                    Mock -CommandName Install-SqlDscPowerBIReportServer -MockWith {
+                        return 3010
+                    }
+
+                    Mock -CommandName Set-DscMachineRebootRequired
+                }
+
+                It 'Should return the correct values' {
+                    InModuleScope -ScriptBlock {
+                        Set-StrictMode -Version 1.0
+
+                        $script:mockSqlRSSetupInstance.Modify(
+                            @{
+                                Name         = 'InstanceName'
+                                InstanceName = 'PBIRS'
+                            }
+                        )
+                    }
+
+                    Should-Invoke -CommandName Install-SqlDscPowerBIReportServer -Exactly -Scope It -Times 1
+                    Should-Invoke -CommandName Set-DscMachineRebootRequired -Exactly -Scope It -Times 1
+                }
+            }
+        }
+    }
+
+    Context 'When action is Uninstall' {
+        Context 'When current state is missing SSRS instance' {
+            Context 'When the uninstall command is successful' {
+                BeforeAll {
+                    InModuleScope -ScriptBlock {
+                        $script:mockSqlRSSetupInstance = [SqlRSSetup] @{
+                            InstanceName = 'SSRS'
+                            Action       = 'Uninstall'
+                            MediaPath    = $TestDrive
+                        }
+                    }
+
+                    Mock -CommandName Uninstall-SqlDscReportingService -MockWith {
+                        return 0
+                    }
+                }
+
+                It 'Should return the correct values' {
+                    InModuleScope -ScriptBlock {
+                        Set-StrictMode -Version 1.0
+
+                        $script:mockSqlRSSetupInstance.Modify(
+                            @{
+                                Name         = 'InstanceName'
+                                InstanceName = 'SSRS'
+                            }
+                        )
+                    }
+
+                    Should-Invoke -CommandName Uninstall-SqlDscReportingService -Exactly -Scope It -Times 1
+                }
+            }
+
+            Context 'When the uninstall command returns exit code 3010' {
+                BeforeAll {
+                    InModuleScope -ScriptBlock {
+                        $script:mockSqlRSSetupInstance = [SqlRSSetup] @{
+                            InstanceName = 'SSRS'
+                            Action       = 'Uninstall'
+                            MediaPath    = $TestDrive
+                        }
+                    }
+
+                    Mock -CommandName Uninstall-SqlDscReportingService -MockWith {
+                        return 3010
+                    }
+
+                    Mock -CommandName Set-DscMachineRebootRequired
+                }
+
+                It 'Should return the correct values' {
+                    InModuleScope -ScriptBlock {
+                        Set-StrictMode -Version 1.0
+
+                        $script:mockSqlRSSetupInstance.Modify(
+                            @{
+                                Name         = 'InstanceName'
+                                InstanceName = 'SSRS'
+                            }
+                        )
+                    }
+
+                    Should-Invoke -CommandName Uninstall-SqlDscReportingService -Exactly -Scope It -Times 1
+                    Should-Invoke -CommandName Set-DscMachineRebootRequired -Exactly -Scope It -Times 1
+                }
+            }
+        }
+
+        Context 'When current state is missing PBIRS instance' {
+            Context 'When the uninstall command is successful' {
+                BeforeAll {
+                    InModuleScope -ScriptBlock {
+                        $script:mockSqlRSSetupInstance = [SqlRSSetup] @{
+                            InstanceName = 'PBIRS'
+                            Action       = 'Uninstall'
+                            MediaPath    = $TestDrive
+                        }
+                    }
+
+                    Mock -CommandName Uninstall-SqlDscPowerBIReportServer -MockWith {
+                        return 0
+                    }
+                }
+
+                It 'Should return the correct values' {
+                    InModuleScope -ScriptBlock {
+                        Set-StrictMode -Version 1.0
+
+                        $script:mockSqlRSSetupInstance.Modify(
+                            @{
+                                Name         = 'InstanceName'
+                                InstanceName = 'PBIRS'
+                            }
+                        )
+                    }
+
+                    Should-Invoke -CommandName Uninstall-SqlDscPowerBIReportServer -Exactly -Scope It -Times 1
+                }
+            }
+
+            Context 'When the uninstall command returns exit code 3010' {
+                BeforeAll {
+                    InModuleScope -ScriptBlock {
+                        $script:mockSqlRSSetupInstance = [SqlRSSetup] @{
+                            InstanceName = 'PBIRS'
+                            Action       = 'Uninstall'
+                            MediaPath    = $TestDrive
+                        }
+                    }
+
+                    Mock -CommandName Uninstall-SqlDscPowerBIReportServer -MockWith {
+                        return 3010
+                    }
+
+                    Mock -CommandName Set-DscMachineRebootRequired
+                }
+
+                It 'Should return the correct values' {
+                    InModuleScope -ScriptBlock {
+                        Set-StrictMode -Version 1.0
+
+                        $script:mockSqlRSSetupInstance.Modify(
+                            @{
+                                Name         = 'InstanceName'
+                                InstanceName = 'PBIRS'
+                            }
+                        )
+                    }
+
+                    Should-Invoke -CommandName Uninstall-SqlDscPowerBIReportServer -Exactly -Scope It -Times 1
+                    Should-Invoke -CommandName Set-DscMachineRebootRequired -Exactly -Scope It -Times 1
+                }
+            }
+        }
+    }
+
+    Context 'When action is Repair' {
+        Context 'When current state is missing SSRS instance' {
+            Context 'When the repair command is successful' {
+                BeforeAll {
+                    InModuleScope -ScriptBlock {
+                        $script:mockSqlRSSetupInstance = [SqlRSSetup] @{
+                            InstanceName = 'SSRS'
+                            Action       = 'Repair'
+                            MediaPath    = $TestDrive
+                        }
+                    }
+
+                    Mock -CommandName Repair-SqlDscReportingService -MockWith {
+                        return 0
+                    }
+                }
+
+                It 'Should return the correct values' {
+                    InModuleScope -ScriptBlock {
+                        Set-StrictMode -Version 1.0
+
+                        $script:mockSqlRSSetupInstance.Modify(
+                            @{
+                                Name         = 'InstanceName'
+                                InstanceName = 'SSRS'
+                            }
+                        )
+                    }
+
+                    Should-Invoke -CommandName Repair-SqlDscReportingService -Exactly -Scope It -Times 1
+                }
+            }
+
+            Context 'When the repair command returns exit code 3010' {
+                BeforeAll {
+                    InModuleScope -ScriptBlock {
+                        $script:mockSqlRSSetupInstance = [SqlRSSetup] @{
+                            InstanceName = 'SSRS'
+                            Action       = 'Repair'
+                            MediaPath    = $TestDrive
+                        }
+                    }
+
+                    Mock -CommandName Repair-SqlDscReportingService -MockWith {
+                        return 3010
+                    }
+
+                    Mock -CommandName Set-DscMachineRebootRequired
+                }
+
+                It 'Should return the correct values' {
+                    InModuleScope -ScriptBlock {
+                        Set-StrictMode -Version 1.0
+
+                        $script:mockSqlRSSetupInstance.Modify(
+                            @{
+                                Name         = 'InstanceName'
+                                InstanceName = 'SSRS'
+                            }
+                        )
+                    }
+
+                    Should-Invoke -CommandName Repair-SqlDscReportingService -Exactly -Scope It -Times 1
+                    Should-Invoke -CommandName Set-DscMachineRebootRequired -Exactly -Scope It -Times 1
+                }
+            }
+        }
+
+        Context 'When current state is missing PBIRS instance' {
+            Context 'When the repair command is successful' {
+                BeforeAll {
+                    InModuleScope -ScriptBlock {
+                        $script:mockSqlRSSetupInstance = [SqlRSSetup] @{
+                            InstanceName = 'PBIRS'
+                            Action       = 'Repair'
+                            MediaPath    = $TestDrive
+                        }
+                    }
+
+                    Mock -CommandName Repair-SqlDscPowerBIReportServer -MockWith {
+                        return 0
+                    }
+                }
+
+                It 'Should return the correct values' {
+                    InModuleScope -ScriptBlock {
+                        Set-StrictMode -Version 1.0
+
+                        $script:mockSqlRSSetupInstance.Modify(
+                            @{
+                                Name         = 'InstanceName'
+                                InstanceName = 'PBIRS'
+                            }
+                        )
+                    }
+
+                    Should-Invoke -CommandName Repair-SqlDscPowerBIReportServer -Exactly -Scope It -Times 1
+                }
+            }
+
+            Context 'When the repair command returns exit code 3010' {
+                BeforeAll {
+                    InModuleScope -ScriptBlock {
+                        $script:mockSqlRSSetupInstance = [SqlRSSetup] @{
+                            InstanceName = 'PBIRS'
+                            Action       = 'Repair'
+                            MediaPath    = $TestDrive
+                        }
+                    }
+
+                    Mock -CommandName Repair-SqlDscPowerBIReportServer -MockWith {
+                        return 3010
+                    }
+
+                    Mock -CommandName Set-DscMachineRebootRequired
+                }
+
+                It 'Should return the correct values' {
+                    InModuleScope -ScriptBlock {
+                        Set-StrictMode -Version 1.0
+
+                        $script:mockSqlRSSetupInstance.Modify(
+                            @{
+                                Name         = 'InstanceName'
+                                InstanceName = 'PBIRS'
+                            }
+                        )
+                    }
+
+                    Should-Invoke -CommandName Repair-SqlDscPowerBIReportServer -Exactly -Scope It -Times 1
+                    Should-Invoke -CommandName Set-DscMachineRebootRequired -Exactly -Scope It -Times 1
+                }
+            }
+        }
+    }
+}
+
+Describe 'SqlRSSetup\AssertProperties()' -Tag 'AssertProperties' {
+    Context 'When the passing invalid instance name' {
+        BeforeAll {
+            InModuleScope -ScriptBlock {
+                $script:mockSqlRSSetupInstance = [SqlRSSetup] @{
+                    InstanceName = 'INSTANCE'
+                    Action       = 'Install'
+                    MediaPath    = $TestDrive
+                }
+            }
+        }
+
+        It 'Should throw the correct error message' {
+            InModuleScope -ScriptBlock {
+                Set-StrictMode -Version 1.0
+
+                $mockExpectedErrorMessage = ($script:mockSqlRSSetupInstance.localizedData.InstanceName_Invalid -f 'INSTANCE') + ' (Parameter ''InstanceName'')'
+
+                {
+                    $script:mockSqlRSSetupInstance.AssertProperties(
+                        @{
+                            InstanceName = 'INSTANCE'
+                            Action       = 'Install'
+                            MediaPath    = $TestDrive
+                        }
+                    )
+                } | Should-Throw -ExceptionMessage $mockExpectedErrorMessage
+            }
+        }
+    }
+
+    Context 'When the parameter Action is set to ''Install''' {
+        Context 'When not passing parameter AcceptLicensingTerms' {
+            BeforeAll {
+                InModuleScope -ScriptBlock {
+                    $script:mockSqlRSSetupInstance = [SqlRSSetup] @{
+                        InstanceName = 'SSRS'
+                        Action       = 'Install'
+                        MediaPath    = $TestDrive
+                    }
+                }
+            }
+
+            It 'Should throw the correct error message' {
+                InModuleScope -ScriptBlock {
+                    Set-StrictMode -Version 1.0
+
+                    $getInvalidArgumentRecordParameters = @{
+                        Message      = $script:mockSqlRSSetupInstance.localizedData.AcceptLicensingTerms_Required
+                        ArgumentName = 'AcceptLicensingTerms'
+                    }
+
+                    $mockExpectedErrorMessage = Get-InvalidArgumentRecord @getInvalidArgumentRecordParameters
+
+                    {
+                        $script:mockSqlRSSetupInstance.AssertProperties(
+                            @{
+                                InstanceName = 'SSRS'
+                                Action       = 'Install'
+                                MediaPath    = $TestDrive
+                            }
+                        )
+                    } | Should-Throw -ExceptionMessage $mockExpectedErrorMessage.Exception.Message
+                }
+            }
+        }
+
+        Context 'When passing parameter AcceptLicensingTerms with the value $false' {
+            BeforeAll {
+                InModuleScope -ScriptBlock {
+                    $script:mockSqlRSSetupInstance = [SqlRSSetup] @{
+                        InstanceName         = 'SSRS'
+                        Action               = 'Install'
+                        MediaPath            = $TestDrive
+                        AcceptLicensingTerms = $false
+                    }
+                }
+            }
+
+            It 'Should throw the correct error message' {
+                InModuleScope -ScriptBlock {
+                    Set-StrictMode -Version 1.0
+
+                    $getInvalidArgumentRecordParameters = @{
+                        Message      = $script:mockSqlRSSetupInstance.localizedData.AcceptLicensingTerms_Required
+                        ArgumentName = 'AcceptLicensingTerms'
+                    }
+
+                    $mockExpectedErrorMessage = Get-InvalidArgumentRecord @getInvalidArgumentRecordParameters
+
+                    {
+                        $script:mockSqlRSSetupInstance.AssertProperties(
+                            @{
+                                InstanceName         = 'SSRS'
+                                Action               = 'Install'
+                                MediaPath            = $TestDrive
+                                AcceptLicensingTerms = $false
+                            }
+                        )
+                    } | Should-Throw -ExceptionMessage $mockExpectedErrorMessage.Exception.Message
+                }
+            }
+        }
+
+        Context 'When not passing either parameter ProductKey or Edition' {
+            BeforeAll {
+                InModuleScope -ScriptBlock {
+                    $script:mockSqlRSSetupInstance = [SqlRSSetup] @{
+                        InstanceName         = 'SSRS'
+                        Action               = 'Install'
+                        MediaPath            = Join-Path -Path $TestDrive -ChildPath 'setup.exe'
+                        AcceptLicensingTerms = $true
+                    }
+                }
+
+                Set-Content -Path (Join-Path -Path $TestDrive -ChildPath 'setup.exe') -Value 'This is the mocked setup executable file.'
+            }
+
+            It 'Should throw the correct error message' {
+                InModuleScope -ScriptBlock {
+                    Set-StrictMode -Version 1.0
+
+                    $getInvalidArgumentRecordParameters = @{
+                        Message      = $script:mockSqlRSSetupInstance.localizedData.EditionOrProductKeyMissing
+                        ArgumentName = 'Edition, ProductKey'
+                    }
+
+                    $mockExpectedErrorMessage = Get-InvalidArgumentRecord @getInvalidArgumentRecordParameters
+
+                    {
+                        $script:mockSqlRSSetupInstance.AssertProperties(
+                            @{
+                                InstanceName         = 'SSRS'
+                                Action               = 'Install'
+                                MediaPath            = Join-Path -Path $TestDrive -ChildPath 'setup.exe'
+                                AcceptLicensingTerms = $true
+                            }
+                        )
+                    } | Should-Throw -ExceptionMessage $mockExpectedErrorMessage.Exception.Message
+                }
+            }
+        }
+
+        Context 'When passing InstallFolder with invalid path' {
+            BeforeAll {
+                InModuleScope -ScriptBlock {
+                    $script:mockSqlRSSetupInstance = [SqlRSSetup] @{
+                        InstanceName         = 'SSRS'
+                        Action               = 'Install'
+                        MediaPath            = Join-Path -Path $TestDrive -ChildPath 'setup.exe'
+                        AcceptLicensingTerms = $true
+                        Edition              = 'Developer'
+                        InstallFolder        = $TestDrive | Join-Path -ChildPath 'MissingParent' | Join-Path -ChildPath 'SSRS'
+                    }
+                }
+
+                Set-Content -Path (Join-Path -Path $TestDrive -ChildPath 'setup.exe') -Value 'This is the mocked setup executable file.'
+            }
+
+            It 'Should throw the correct error message' {
+                InModuleScope -ScriptBlock {
+                    Set-StrictMode -Version 1.0
+
+                    $getInvalidArgumentRecordParameters = @{
+                        Message      = $script:mockSqlRSSetupInstance.localizedData.InstallFolder_ParentMissing -f ($TestDrive | Join-Path -ChildPath 'MissingParent')
+                        ArgumentName = 'InstallFolder'
+                    }
+
+                    $mockExpectedErrorMessage = Get-InvalidArgumentRecord @getInvalidArgumentRecordParameters
+
+                    {
+                        $script:mockSqlRSSetupInstance.AssertProperties(
+                            @{
+                                InstanceName         = 'SSRS'
+                                Action               = 'Install'
+                                MediaPath            = Join-Path -Path $TestDrive -ChildPath 'setup.exe'
+                                AcceptLicensingTerms = $true
+                                Edition              = 'Developer'
+                                InstallFolder        = $TestDrive | Join-Path -ChildPath 'MissingParent' | Join-Path -ChildPath 'SSRS'
+                            }
+                        )
+                    } | Should-Throw -ExceptionMessage $mockExpectedErrorMessage.Exception.Message
+                }
+            }
+        }
+    }
+
+    Context 'When the parameter Action is set to ''Repair''' {
+        Context 'When not passing parameter AcceptLicensingTerms' {
+            BeforeAll {
+                InModuleScope -ScriptBlock {
+                    $script:mockSqlRSSetupInstance = [SqlRSSetup] @{
+                        InstanceName = 'SSRS'
+                        Action       = 'Repair'
+                        MediaPath    = $TestDrive
+                    }
+                }
+            }
+
+            It 'Should throw the correct error message' {
+                InModuleScope -ScriptBlock {
+                    Set-StrictMode -Version 1.0
+
+                    $getInvalidArgumentRecordParameters = @{
+                        Message      = $script:mockSqlRSSetupInstance.localizedData.AcceptLicensingTerms_Required
+                        ArgumentName = 'AcceptLicensingTerms'
+                    }
+
+                    $mockExpectedErrorMessage = Get-InvalidArgumentRecord @getInvalidArgumentRecordParameters
+
+                    {
+                        $script:mockSqlRSSetupInstance.AssertProperties(
+                            @{
+                                InstanceName = 'SSRS'
+                                Action       = 'Repair'
+                                MediaPath    = $TestDrive
+                            }
+                        )
+                    } | Should-Throw -ExceptionMessage $mockExpectedErrorMessage.Exception.Message
+                }
+            }
+        }
+
+        Context 'When passing parameter AcceptLicensingTerms with the value $false' {
+            BeforeAll {
+                InModuleScope -ScriptBlock {
+                    $script:mockSqlRSSetupInstance = [SqlRSSetup] @{
+                        InstanceName         = 'SSRS'
+                        Action               = 'Repair'
+                        MediaPath            = $TestDrive
+                        AcceptLicensingTerms = $false
+                    }
+                }
+            }
+
+            It 'Should throw the correct error message' {
+                InModuleScope -ScriptBlock {
+                    Set-StrictMode -Version 1.0
+
+                    $getInvalidArgumentRecordParameters = @{
+                        Message      = $script:mockSqlRSSetupInstance.localizedData.AcceptLicensingTerms_Required
+                        ArgumentName = 'AcceptLicensingTerms'
+                    }
+
+                    $mockExpectedErrorMessage = Get-InvalidArgumentRecord @getInvalidArgumentRecordParameters
+
+                    {
+                        $script:mockSqlRSSetupInstance.AssertProperties(
+                            @{
+                                InstanceName         = 'SSRS'
+                                Action               = 'Repair'
+                                MediaPath            = $TestDrive
+                                AcceptLicensingTerms = $false
+                            }
+                        )
+                    } | Should-Throw -ExceptionMessage $mockExpectedErrorMessage.Exception.Message
+                }
+            }
+        }
+
+        Context 'When not passing parameter EditionUpgrade, but not either parameter ProductKey or Edition' {
+            BeforeAll {
+                InModuleScope -ScriptBlock {
+                    $script:mockSqlRSSetupInstance = [SqlRSSetup] @{
+                        InstanceName         = 'SSRS'
+                        Action               = 'Repair'
+                        MediaPath            = Join-Path -Path $TestDrive -ChildPath 'setup.exe'
+                        AcceptLicensingTerms = $true
+                        EditionUpgrade       = $true
+                    }
+                }
+
+                Set-Content -Path (Join-Path -Path $TestDrive -ChildPath 'setup.exe') -Value 'This is the mocked setup executable file.'
+            }
+
+            It 'Should throw the correct error message' {
+                InModuleScope -ScriptBlock {
+                    Set-StrictMode -Version 1.0
+
+                    $getInvalidArgumentRecordParameters = @{
+                        Message      = $script:mockSqlRSSetupInstance.localizedData.EditionUpgrade_RequiresKeyOrEdition
+                        ArgumentName = 'EditionUpgrade'
+                    }
+
+                    $mockExpectedErrorMessage = Get-InvalidArgumentRecord @getInvalidArgumentRecordParameters
+
+                    {
+                        $script:mockSqlRSSetupInstance.AssertProperties(
+                            @{
+                                InstanceName         = 'SSRS'
+                                Action               = 'Repair'
+                                MediaPath            = Join-Path -Path $TestDrive -ChildPath 'setup.exe'
+                                AcceptLicensingTerms = $true
+                                EditionUpgrade       = $true
+                            }
+                        )
+                    } | Should-Throw -ExceptionMessage $mockExpectedErrorMessage.Exception.Message
+                }
+            }
+        }
+    }
+
+    Context 'When the passing both parameters Edition and ProductKey' {
+        BeforeAll {
+            InModuleScope -ScriptBlock {
+                $script:mockSqlRSSetupInstance = [SqlRSSetup] @{
+                    InstanceName         = 'SSRS'
+                    Action               = 'Install'
+                    MediaPath            = $TestDrive
+                    AcceptLicensingTerms = $true
+                    Edition              = 'Developer'
+                    ProductKey           = 'XXXXX-XXXXX-XXXXX-XXXXX-XXXXX'
+                }
+            }
+        }
+
+        It 'Should throw the correct error message' {
+            InModuleScope -ScriptBlock {
+                Set-StrictMode -Version 1.0
+
+                {
+                    $script:mockSqlRSSetupInstance.AssertProperties(
+                        @{
+                            InstanceName         = 'SSRS'
+                            Action               = 'Install'
+                            MediaPath            = $TestDrive
+                            AcceptLicensingTerms = $true
+                            Edition              = 'Developer'
+                            ProductKey           = 'XXXXX-XXXXX-XXXXX-XXXXX-XXXXX'
+                        }
+                    )
+                } | Should-Throw -ExceptionMessage '*DRC0010*'
+            }
+        }
+    }
+
+    Context 'When the passing invalid path for parameter MediaPath' {
+        Context 'When the path does not exist' {
+            BeforeAll {
+                InModuleScope -ScriptBlock {
+                    $script:mockSqlRSSetupInstance = [SqlRSSetup] @{
+                        InstanceName         = 'SSRS'
+                        Action               = 'Install'
+                        MediaPath            = Join-Path -Path $TestDrive -ChildPath 'InvalidFile.exe'
+                        AcceptLicensingTerms = $true
+                        Edition              = 'Developer'
+                    }
+                }
+            }
+
+            It 'Should throw the correct error message' {
+                InModuleScope -ScriptBlock {
+                    Set-StrictMode -Version 1.0
+
+                    $getInvalidArgumentRecordParameters = @{
+                        Message      = $script:mockSqlRSSetupInstance.localizedData.MediaPath_Invalid -f (Join-Path -Path $TestDrive -ChildPath 'InvalidFile.exe')
+                        ArgumentName = 'MediaPath'
+                    }
+
+                    $mockExpectedErrorMessage = Get-InvalidArgumentRecord @getInvalidArgumentRecordParameters
+
+                    {
+                        $script:mockSqlRSSetupInstance.AssertProperties(
+                            @{
+                                InstanceName         = 'SSRS'
+                                Action               = 'Install'
+                                MediaPath            = Join-Path -Path $TestDrive -ChildPath 'InvalidFile.exe'
+                                AcceptLicensingTerms = $true
+                                Edition              = 'Developer'
+                            }
+                        )
+                    } | Should-Throw -ExceptionMessage $mockExpectedErrorMessage.Exception.Message
+                }
+            }
+        }
+
+        Context 'When the path exist but does not reference an executable with extension .exe' {
+            BeforeAll {
+                InModuleScope -ScriptBlock {
+                    $script:mockSqlRSSetupInstance = [SqlRSSetup] @{
+                        InstanceName         = 'SSRS'
+                        Action               = 'Install'
+                        MediaPath            = Join-Path -Path $TestDrive -ChildPath 'InvalidFile.txt'
+                        AcceptLicensingTerms = $true
+                        Edition              = 'Developer'
+                    }
+                }
+
+                # Create a file in $TestDrive that does not have extension .exe
+                Set-Content -Path (Join-Path -Path $TestDrive -ChildPath 'InvalidFile.txt') -Value 'This is a test file.'
+            }
+
+            It 'Should throw the correct error message' {
+                InModuleScope -ScriptBlock {
+                    Set-StrictMode -Version 1.0
+
+                    $getInvalidArgumentRecordParameters = @{
+                        Message      = $script:mockSqlRSSetupInstance.localizedData.MediaPath_DoesNotHaveRequiredExtension -f (Join-Path -Path $TestDrive -ChildPath 'InvalidFile.txt')
+                        ArgumentName = 'MediaPath'
+                    }
+
+                    $mockExpectedErrorMessage = Get-InvalidArgumentRecord @getInvalidArgumentRecordParameters
+
+                    {
+                        $script:mockSqlRSSetupInstance.AssertProperties(
+                            @{
+                                InstanceName         = 'SSRS'
+                                Action               = 'Install'
+                                MediaPath            = Join-Path -Path $TestDrive -ChildPath 'InvalidFile.txt'
+                                AcceptLicensingTerms = $true
+                                Edition              = 'Developer'
+                            }
+                        )
+                    } | Should-Throw -ExceptionMessage $mockExpectedErrorMessage.Exception.Message
+                }
+            }
+        }
+    }
+
+    Context 'When passing LogPath with invalid path' {
+        BeforeAll {
+            InModuleScope -ScriptBlock {
+                $script:mockSqlRSSetupInstance = [SqlRSSetup] @{
+                    InstanceName         = 'SSRS'
+                    Action               = 'Install'
+                    MediaPath            = Join-Path -Path $TestDrive -ChildPath 'setup.exe'
+                    AcceptLicensingTerms = $true
+                    Edition              = 'Developer'
+                    LogPath              = $TestDrive | Join-Path -ChildPath 'MissingParent' | Join-Path -ChildPath 'Logs'
+                }
+            }
+
+            Set-Content -Path (Join-Path -Path $TestDrive -ChildPath 'setup.exe') -Value 'This is the mocked setup executable file.'
+        }
+
+        It 'Should throw the correct error message' {
+            InModuleScope -ScriptBlock {
+                Set-StrictMode -Version 1.0
+
+                $getInvalidArgumentRecordParameters = @{
+                    Message      = $script:mockSqlRSSetupInstance.localizedData.LogPath_ParentMissing -f (Join-Path -Path $TestDrive -ChildPath 'MissingParent')
+                    ArgumentName = 'LogPath'
+                }
+
+                $mockExpectedErrorMessage = Get-InvalidArgumentRecord @getInvalidArgumentRecordParameters
+
+                {
+                    $script:mockSqlRSSetupInstance.AssertProperties(
+                        @{
+                            InstanceName         = 'SSRS'
+                            Action               = 'Install'
+                            MediaPath            = Join-Path -Path $TestDrive -ChildPath 'setup.exe'
+                            AcceptLicensingTerms = $true
+                            Edition              = 'Developer'
+                            LogPath              = $TestDrive | Join-Path -ChildPath 'MissingParent' | Join-Path -ChildPath 'Logs'
+                        }
+                    )
+                } | Should-Throw -ExceptionMessage $mockExpectedErrorMessage.Exception.Message
+            }
+        }
+    }
+}
+
+Describe 'SqlRSSetup\NormalizeProperties()' -Tag 'NormalizeProperties' {
+    Context 'When the passing all path parameters' {
+        BeforeAll {
+            InModuleScope -ScriptBlock {
+                $script:mockSqlRSSetupInstance = [SqlRSSetup] @{
+                    InstanceName         = 'SSRS'
+                    Action               = 'Install'
+                    AcceptLicensingTerms = $true
+                    Edition              = 'Developer'
+                    MediaPath            = $TestDrive
+                    LogPath              = $TestDrive | Join-Path -ChildPath 'Logs'
+                    InstallFolder        = $TestDrive | Join-Path -ChildPath 'SSRS'
+                }
+            }
+
+            Mock -CommandName Format-Path
+        }
+
+        It 'Should call the expected mock' {
+            InModuleScope -ScriptBlock {
+                Set-StrictMode -Version 1.0
+
+                $script:mockSqlRSSetupInstance.NormalizeProperties(
+                    @{
+                        InstanceName         = 'SSRS'
+                        Action               = 'Install'
+                        AcceptLicensingTerms = $true
+                        Edition              = 'Developer'
+                        MediaPath            = $TestDrive
+                        LogPath              = $TestDrive | Join-Path -ChildPath 'Logs'
+                        InstallFolder        = $TestDrive | Join-Path -ChildPath 'SSRS'
+                    }
+                )
+            }
+
+            Should-Invoke -CommandName Format-Path -Exactly -Scope It -Times 3
+        }
+    }
+
+    Context 'When the passing one path parameter' {
+        BeforeAll {
+            InModuleScope -ScriptBlock {
+                $script:mockSqlRSSetupInstance = [SqlRSSetup] @{
+                    InstanceName         = 'SSRS'
+                    Action               = 'Install'
+                    AcceptLicensingTerms = $true
+                    Edition              = 'Developer'
+                    LogPath              = $TestDrive | Join-Path -ChildPath 'Logs'
+                }
+            }
+
+            Mock -CommandName Format-Path
+        }
+
+        It 'Should call the expected mock' {
+            InModuleScope -ScriptBlock {
+                Set-StrictMode -Version 1.0
+
+                $script:mockSqlRSSetupInstance.NormalizeProperties(
+                    @{
+                        InstanceName         = 'SSRS'
+                        Action               = 'Install'
+                        AcceptLicensingTerms = $true
+                        Edition              = 'Developer'
+                        LogPath              = $TestDrive | Join-Path -ChildPath 'Logs'
+                    }
+                )
+            }
+
+            Should-Invoke -CommandName Format-Path -Exactly -Scope It -Times 1
+        }
+    }
+}
