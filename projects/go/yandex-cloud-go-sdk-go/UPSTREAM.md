@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/yandex-cloud/go-sdk
+rev: a55a37af3599beeee177a50dfabf3898ee9c41ac
+retrieved: 2026-12-13
+spdx: MIT
+subset: doc.go, pkg/authentication/auth.go, pkg/authentication/doc.go, pkg/authentication/iam_token.go, pkg/endpoints/doc.go, pkg/endpoints/endpoint.go, pkg/endpoints/endpoints_resolver.go, pkg/endpoints/no_endpoints.go, pkg/endpoints/params.go, pkg/endpoints/prefix_endpoints.go, pkg/endpoints/single_endpoint.go, pkg/errors/auth.go, pkg/errors/dial.go, pkg/errors/endpoints.go, pkg/iamkey/key.go, pkg/iamkey/key_test.go, pkg/iterator/iterator.go, pkg/iterator/simple_iterator.go, pkg/log/log.go, pkg/operation/abstract_operation.go, pkg/operation/doc.go, pkg/operation/operation.go, pkg/operation/operation_test.go, pkg/operation/proto.go, pkg/operation/proto_test.go, pkg/operation/raw_response_test.go, pkg/operation/yc_operation.go, pkg/options/options.go, pkg/options/retry/config.go, pkg/options/retry/default.go, pkg/options/retry/dial_option.go, pkg/options/retry/duration.go, pkg/sdkerrors/message.go, pkg/sdkerrors/message_test.go, pkg/sdkerrors/multierr.go, pkg/sdkerrors/multierr_test.go, pkg/sdkresolvers/base_resolver.go, pkg/sdkresolvers/resolver.go, pkg/transport/connector.go, pkg/transport/doc.go, pkg/transport/grpc/pool.go, pkg/transport/middleware/authentication/middleware.go, pkg/transport/middleware/authentication/subject.go, pkg/transport/middleware/grpcdebug/interceptor.go, pkg/transport/middleware/grpcdebug/interceptor_test.go, pkg/transport/middleware/grpcdebug/proto_format.go, pkg/transport/middleware/grpcdebug/sanitizer.go, pkg/transport/middleware/grpcdebug/trigger_payload_test.go, pkg/transport/middleware/idempotency/interceptor.go, pkg/transport/middleware/idempotency/interceptor_test.go, pkg/transport/middleware/requestid/interceptor.go, pkg/transport/middleware/requestid/interceptor_test.go, sdk.go, with_endpoint_test.go
+added_by: sloplint-corpus
+reason: yandex-cloud/go-sdk go source for syntax and diagnostic coverage
+modifications: unmodified subset copy

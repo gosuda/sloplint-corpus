@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/go-ole/go-ole
+rev: 28687b437c4bcc406d700e7edbc2c2a52d27adc8
+retrieved: 2026-12-13
+spdx: MIT
+subset: _example/excel/excel.go, _example/excel2/excel.go, _example/ie/ie.go, _example/itunes/itunes.go, _example/libreoffice/libreoffice.go, _example/mediaplayer/mediaplayer.go, _example/msagent/msagent.go, _example/msxml/rssreader.go, _example/outlook/outlook.go, _example/winsock/winsock.go, com.go, com_func.go, com_func_test.go, com_test.go, connect.go, connect_test.go, connect_windows_test.go, constants.go, error.go, error_func.go, error_windows.go, guid.go, guid_test.go, iconnectionpoint.go, iconnectionpoint_func.go, iconnectionpoint_windows.go, iconnectionpointcontainer.go, iconnectionpointcontainer_func.go, iconnectionpointcontainer_windows.go, idispatch.go, idispatch_byref_windows_test.go, idispatch_func.go, idispatch_windows.go, idispatch_windows_test.go, ienumvariant.go, ienumvariant_func.go, ienumvariant_test.go, ienumvariant_windows.go, iinspectable.go, iinspectable_func.go, iinspectable_windows.go, iprovideclassinfo.go, iprovideclassinfo_func.go, iprovideclassinfo_windows.go, itypeinfo.go, itypeinfo_func.go, itypeinfo_windows.go, iunknown.go, iunknown_func.go, iunknown_windows.go, iunknown_windows_test.go, ole.go, oleutil/connection.go, oleutil/connection_func.go, oleutil/connection_windows.go, oleutil/go-get.go, oleutil/oleutil.go, safearray.go, safearray_func.go, safearray_test.go, safearray_windows.go, safearray_windows_test.go, safearrayconversion.go, safearrayconversion_test.go, safearrayslices.go, utility.go, variables.go, variant.go, variant_386.go, variant_amd64.go, variant_arm.go, variant_arm64.go, variant_date_386.go, variant_date_386_test.go, variant_date_amd64.go, variant_date_amd64_test.go, variant_date_arm.go, variant_date_arm64.go, variant_date_arm64_test.go, variant_loong64.go, variant_ppc64le.go, variant_s390x.go, vt_string.go, winrt.go, winrt_doc.go
+added_by: sloplint-corpus
+reason: go-ole/go-ole go source for syntax and diagnostic coverage
+modifications: unmodified subset copy

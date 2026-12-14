@@ -1,0 +1,959 @@
+package sentry
+
+import (
+	"context"
+	"crypto/x509"
+	"fmt"
+	"io"
+	"math/rand/v2"
+	"net/http"
+	"os"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/getsentry/sentry-go/internal/debug"
+	"github.com/getsentry/sentry-go/internal/debuglog"
+	"github.com/getsentry/sentry-go/internal/ratelimit"
+	"github.com/getsentry/sentry-go/internal/telemetry"
+	"github.com/getsentry/sentry-go/protocol"
+	"github.com/getsentry/sentry-go/report"
+)
+
+// The identifier of the SDK.
+const sdkIdentifier = "sentry.go"
+
+const (
+	// maxErrorDepth is the maximum number of errors reported in a chain of errors.
+	// This protects the SDK from an arbitrarily long chain of wrapped errors.
+	//
+	// An additional consideration is that arguably reporting a long chain of errors
+	// is of little use when debugging production errors with Sentry. The Sentry UI
+	// is not optimized for long chains either. The top-level error together with a
+	// stack trace is often the most useful information.
+	maxErrorDepth = 100
+
+	// defaultMaxSpans limits the default number of recorded spans per transaction. The limit is
+	// meant to bound memory usage and prevent too large transaction events that
+	// would be rejected by Sentry.
+	defaultMaxSpans = 1000
+
+	// defaultMaxBreadcrumbs is the default maximum number of breadcrumbs added to
+	// an event. Can be overwritten with the MaxBreadcrumbs option.
+	defaultMaxBreadcrumbs = 100
+)
+
+// hostname is the host name reported by the kernel. It is precomputed once to
+// avoid syscalls when capturing events.
+//
+// The error is ignored because retrieving the host name is best-effort. If the
+// error is non-nil, there is nothing to do other than retrying. We choose not
+// to retry for now.
+var hostname, _ = os.Hostname()
+
+// DebugLogger is an instance of log.Logger that is used to provide debug information about running Sentry Client
+// can be enabled by either using debuglog.SetOutput directly or with Debug client option.
+var DebugLogger = debuglog.GetLogger()
+
+// EventProcessor is a function that processes an event.
+// Event processors are used to change an event before it is sent to Sentry.
+type EventProcessor func(event *Event, hint *EventHint) *Event
+
+// externalContextTraceResolver extracts trace/span IDs and sampling from an external context source.
+//
+// This is currently a workaround for extracting trace information from OTel SpanContext without
+// needing the otel dependency on the root package.
+type externalContextTraceResolver interface {
+	ResolveTraceContext(context.Context) (TraceID, SpanID, Sampled, bool)
+}
+
+var globalEventProcessors []EventProcessor
+
+// AddGlobalEventProcessor adds processor to the global list of event
+// processors. Global event processors apply to all events.
+//
+// AddGlobalEventProcessor is deprecated. Most users will prefer to initialize
+// the SDK with Init and provide a ClientOptions.BeforeSend function or use
+// Scope.AddEventProcessor instead.
+func AddGlobalEventProcessor(processor EventProcessor) {
+	globalEventProcessors = append(globalEventProcessors, processor)
+}
+
+// Integration allows for registering a functions that modify or discard captured events.
+type Integration interface {
+	Name() string
+	SetupOnce(client *Client)
+}
+
+// ClientOptions that configures a SDK Client.
+type ClientOptions struct {
+	// The DSN to use. If the DSN is not set, the client is effectively
+	// disabled.
+	Dsn string
+	// In debug mode, diagnostic information is written to DebugWriter, which
+	// defaults to stderr.
+	Debug bool
+	// Configures whether SDK should generate and attach stacktraces to pure
+	// capture message calls.
+	AttachStacktrace bool
+	// The sample rate for event submission in the range [0.0, 1.0]. By default,
+	// all events are sent. Thus, as a historical special case, the sample rate
+	// 0.0 is treated as if it was 1.0. To drop all events, set the DSN to the
+	// empty string.
+	SampleRate float64
+	// Enable performance tracing.
+	EnableTracing bool
+	// The sample rate for sampling traces in the range [0.0, 1.0].
+	TracesSampleRate float64
+	// Used to customize the sampling of traces, overrides TracesSampleRate.
+	TracesSampler TracesSampler
+	// Control with URLs trace propagation should be enabled. Does not support regex patterns.
+	TracePropagationTargets []string
+	// PropagateTraceparent is used to control whether the W3C Trace Context HTTP traceparent header
+	// is propagated on outgoing http requests.
+	PropagateTraceparent bool
+	// StrictTraceContinuation is used to control trace continuation from 3rd party services that happen to be
+	// instrumented by Sentry.
+	//
+	// Enabling the option means that the SDK will require the org ids from baggage to match for continuing the trace.
+	StrictTraceContinuation bool
+	// OrgID configures the orgID used for trace propagation and features like StrictTraceContinuation.
+	//
+	// In most cases the orgID is already parsed from the DSN. This option should be used when non-standard Sentry DSNs
+	// are used, such as self-hosted or when using a local Relay.
+	OrgID uint64
+	// List of regexp strings that will be used to match against event's message
+	// and if applicable, caught errors type and value.
+	// If the match is found, then a whole event will be dropped.
+	IgnoreErrors []string
+	// List of regexp strings that will be used to match against a transaction's
+	// name.  If a match is found, then the transaction  will be dropped.
+	IgnoreTransactions []string
+	// Deprecated: Use DataCollection for granular control over what data the
+	// SDK collects. When DataCollection is configured, SendDefaultPII is
+	// ignored.
+	//
+	// If this flag is enabled, certain personally identifiable information (PII) is added by active integrations.
+	// By default, no such data is sent.
+	SendDefaultPII bool
+	// DataCollection configures what data the SDK collects automatically. All fields are optional. By default
+	// the SDK collects rich context for debugging while scrubbing sensitive values.
+	//
+	// See https://docs.sentry.io/platforms/go/configuration/options/#DataCollection
+	DataCollection *DataCollection
+	// BeforeSend is called before error events are sent to Sentry.
+	// You can use it to mutate the event or return nil to discard it.
+	BeforeSend func(event *Event, hint *EventHint) *Event
+	// BeforeSendLong is called before log events are sent to Sentry.
+	// You can use it to mutate the log event or return nil to discard it.
+	BeforeSendLog func(event *Log) *Log
+	// BeforeSendTransaction is called before transaction events are sent to Sentry.
+	// Use it to mutate the transaction or return nil to discard the transaction.
+	BeforeSendTransaction func(event *Event, hint *EventHint) *Event
+	// Before breadcrumb add callback.
+	BeforeBreadcrumb func(breadcrumb *Breadcrumb, hint *BreadcrumbHint) *Breadcrumb
+	// BeforeSendMetric is called before metric events are sent to Sentry.
+	// You can use it to mutate the metric or return nil to discard it.
+	BeforeSendMetric func(metric *Metric) *Metric
+	// Integrations to be installed on the current Client, receives default
+	// integrations.
+	Integrations func([]Integration) []Integration
+	// io.Writer implementation that should be used with the Debug mode.
+	DebugWriter io.Writer
+	// The transport to use. Defaults to HTTPTransport.
+	Transport Transport
+	// The server name to be reported.
+	ServerName string
+	// The release to be sent with events.
+	//
+	// Some Sentry features are built around releases, and, thus, reporting
+	// events with a non-empty release improves the product experience. See
+	// https://docs.sentry.io/product/releases/.
+	//
+	// If Release is not set, the SDK will try to derive a default value
+	// from environment variables or the Git repository in the working
+	// directory.
+	//
+	// If you distribute a compiled binary, it is recommended to set the
+	// Release value explicitly at build time. As an example, you can use:
+	//
+	// 	go build -ldflags='-X main.release=VALUE'
+	//
+	// That will set the value of a predeclared variable 'release' in the
+	// 'main' package to 'VALUE'. Then, use that variable when initializing
+	// the SDK:
+	//
+	// 	sentry.Init(ClientOptions{Release: release})
+	//
+	// See https://golang.org/cmd/go/ and https://golang.org/cmd/link/ for
+	// the official documentation of -ldflags and -X, respectively.
+	Release string
+	// The dist to be sent with events.
+	Dist string
+	// The environment to be sent with events.
+	Environment string
+	// Maximum number of breadcrumbs
+	// when MaxBreadcrumbs is negative then ignore breadcrumbs.
+	MaxBreadcrumbs int
+	// Maximum number of spans.
+	//
+	// See https://develop.sentry.dev/sdk/envelopes/#size-limits for size limits
+	// applied during event ingestion. Events that exceed these limits might get dropped.
+	MaxSpans int
+	// An optional pointer to http.Client that will be used with a default
+	// HTTPTransport. Using your own client will make HTTPTransport, HTTPProxy,
+	// HTTPSProxy and CaCerts options ignored.
+	HTTPClient *http.Client
+	// An optional pointer to http.Transport that will be used with a default
+	// HTTPTransport. Using your own transport will make HTTPProxy, HTTPSProxy
+	// and CaCerts options ignored.
+	HTTPTransport http.RoundTripper
+	// An optional HTTP proxy to use.
+	// This will default to the HTTP_PROXY environment variable.
+	HTTPProxy string
+	// An optional HTTPS proxy to use.
+	// This will default to the HTTPS_PROXY environment variable.
+	// HTTPS_PROXY takes precedence over HTTP_PROXY for https requests.
+	HTTPSProxy string
+	// An optional set of SSL certificates to use.
+	CaCerts *x509.CertPool
+	// MaxErrorDepth is the maximum number of errors reported in a chain of errors.
+	// This protects the SDK from an arbitrarily long chain of wrapped errors.
+	//
+	// An additional consideration is that arguably reporting a long chain of errors
+	// is of little use when debugging production errors with Sentry. The Sentry UI
+	// is not optimized for long chains either. The top-level error together with a
+	// stack trace is often the most useful information.
+	MaxErrorDepth int
+	// Default event tags. These are overridden by tags set on a scope.
+	Tags map[string]string
+	// DisableClientReports controls when client reports should be emitted.
+	DisableClientReports bool
+	// TraceIgnoreStatusCodes is a list of HTTP status codes that should not be traced.
+	// Each element can be either:
+	// - A single-element slice [code] for a specific status code
+	// - A two-element slice [min, max] for a range of status codes (inclusive)
+	// When an HTTP request results in a status code that matches any of these codes or ranges,
+	// the transaction will not be sent to Sentry.
+	//
+	// Examples:
+	//   [][]int{{404}}                           // ignore only status code 404
+	//   [][]int{{400, 405}}                     // ignore status codes 400-405
+	//   [][]int{{404}, {500}}                   // ignore status codes 404 and 500
+	//   [][]int{{404}, {400, 405}, {500, 599}}  // ignore 404, range 400-405, and range 500-599
+	//
+	// By default, this ignores 404 status codes.
+	//
+	// IMPORTANT: to not ignore any status codes, the option should be an empty slice and not nil. The nil option is
+	// used for defaulting to 404 ignores.
+	TraceIgnoreStatusCodes [][]int
+
+	// recorder carries the client's loss accounting into the built-in transports.
+	recorder *report.Aggregator
+	// syncDelivery is set by synchronous transports during Configure, which
+	// wrappers forward, so wrapped transports are detected too.
+	syncDelivery *bool
+}
+
+// Client processes telemetry captured through the SDK.
+// It must be created with NewClient.
+type Client struct {
+	mu                    sync.RWMutex
+	disabled              bool
+	options               ClientOptions
+	dsn                   *protocol.Dsn
+	eventProcessors       []EventProcessor
+	integrations          []Integration
+	externalTraceResolver externalContextTraceResolver
+	sdkIdentifier         string
+	sdkVersion            string
+	// Transport is read-only. Replacing the transport of an existing client is
+	// not supported, create a new client instead.
+	Transport          Transport
+	syncDelivery       bool
+	telemetryProcessor *telemetry.Processor
+	reports            *report.Aggregator
+}
+
+// NewClient creates and returns an instance of Client configured using
+// ClientOptions.
+//
+// Most users will not create clients directly. Instead, initialize the SDK with
+// Init and use the package-level capture functions. Server applications should
+// pass an isolated request context to those functions.
+func NewClient(options ClientOptions) (*Client, error) {
+	// The default error event sample rate for all SDKs is 1.0 (send all).
+	//
+	// In Go, the zero value (default) for float64 is 0.0, which means that
+	// constructing a client with NewClient(ClientOptions{}), or, equivalently,
+	// initializing the SDK with Init(ClientOptions{}) without an explicit
+	// SampleRate would drop all events.
+	//
+	// To retain the desired default behavior, we exceptionally flip SampleRate
+	// from 0.0 to 1.0 here. Setting the sample rate to 0.0 is not very useful
+	// anyway, and the same end result can be achieved in many other ways like
+	// not initializing the SDK, setting the DSN to the empty string or using an
+	// event processor that always returns nil.
+	//
+	// An alternative API could be such that default options don't need to be
+	// the same as Go's zero values, for example using the Functional Options
+	// pattern. That would either require a breaking change if we want to reuse
+	// the obvious NewClient name, or a new function as an alternative
+	// constructor.
+	if options.SampleRate == 0.0 {
+		options.SampleRate = 1.0
+	}
+
+	if options.Debug {
+		debugWriter := options.DebugWriter
+		if debugWriter == nil {
+			debugWriter = os.Stderr
+		}
+		debuglog.SetOutput(debugWriter)
+	}
+
+	if options.Dsn == "" {
+		options.Dsn = os.Getenv("SENTRY_DSN")
+	}
+
+	if options.Release == "" {
+		options.Release = defaultRelease()
+	}
+
+	if options.Environment == "" {
+		options.Environment = os.Getenv("SENTRY_ENVIRONMENT")
+	}
+
+	if options.MaxErrorDepth == 0 {
+		options.MaxErrorDepth = maxErrorDepth
+	}
+
+	if options.MaxSpans == 0 {
+		options.MaxSpans = defaultMaxSpans
+	}
+
+	if options.TraceIgnoreStatusCodes == nil {
+		options.TraceIgnoreStatusCodes = [][]int{{404}}
+	}
+
+	resolvedDataCollection := snapshotDataCollection(options.DataCollection, options.SendDefaultPII)
+	options.DataCollection = cloneDataCollection(&resolvedDataCollection)
+
+	// SENTRYGODEBUG is a comma-separated list of key=value pairs (similar
+	// to GODEBUG). It is not a supported feature: recognized debug options
+	// may change any time.
+	//
+	// The intended public is SDK developers. It is orthogonal to
+	// options.Debug, which is also available for SDK users.
+	dbg := strings.Split(os.Getenv("SENTRYGODEBUG"), ",")
+	// dbgOpt returns true when the given debug option is enabled, for
+	// example SENTRYGODEBUG=someopt=1.
+	dbgOpt := func(opt string) bool {
+		return slices.Contains(dbg, opt+"=1")
+	}
+	if dbgOpt("httpdump") || dbgOpt("httptrace") {
+		options.HTTPTransport = &debug.Transport{
+			RoundTripper: http.DefaultTransport,
+			Output:       os.Stderr,
+			Dump:         dbgOpt("httpdump"),
+			Trace:        dbgOpt("httptrace"),
+		}
+	}
+
+	var dsn *protocol.Dsn
+	if options.Dsn != "" {
+		var err error
+		dsn, err = protocol.NewDsn(options.Dsn)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	client := Client{
+		options:       options,
+		dsn:           dsn,
+		sdkIdentifier: sdkIdentifier,
+		sdkVersion:    SDKVersion,
+	}
+
+	if !options.DisableClientReports {
+		client.reports = report.NewAggregator()
+	}
+
+	client.setupTransport()
+	client.setupTelemetryProcessor()
+	client.setupIntegrations()
+	if options.OrgID != 0 && client.dsn != nil {
+		client.dsn.SetOrgID(options.OrgID)
+	}
+
+	return &client, nil
+}
+
+var noopClient = &Client{
+	disabled: true,
+	options: ClientOptions{
+		MaxErrorDepth:          maxErrorDepth,
+		MaxSpans:               defaultMaxSpans,
+		TraceIgnoreStatusCodes: [][]int{{404}},
+	},
+	sdkIdentifier: sdkIdentifier,
+	sdkVersion:    SDKVersion,
+	Transport:     new(NoopTransport),
+}
+
+// NewNoopClient returns the shared client that safely discards telemetry.
+// Its mutating methods have no effect.
+func NewNoopClient() *Client {
+	return noopClient
+}
+
+// IsEnabled reports whether the client processes captured telemetry.
+//
+// It returns false for a nil receiver and for clients returned by
+// NewNoopClient. A client can be enabled while using a transport that discards
+// telemetry, such as a client configured with an empty DSN.
+func (client *Client) IsEnabled() bool {
+	return client != nil && !client.disabled
+}
+
+// normalizeClient returns client, or the shared no-op client when client is
+// nil.
+func normalizeClient(client *Client) *Client {
+	if client == nil {
+		return noopClient
+	}
+	return client
+}
+
+func (client *Client) setupTransport() {
+	client.options.recorder = client.reports
+	opts := client.options
+	opts.syncDelivery = &client.syncDelivery
+	transport := opts.Transport
+	if transport == nil {
+		if opts.Dsn == "" {
+			transport = NewNoopTransport()
+		} else {
+			transport = NewHTTPTransport()
+		}
+	}
+	transport.Configure(opts)
+	client.Transport = transport
+}
+
+func (client *Client) sdkInfo() *protocol.SdkInfo {
+	return &protocol.SdkInfo{
+		Name:         client.GetSDKIdentifier(),
+		Version:      SDKVersion,
+		Integrations: client.listIntegrations(),
+		Packages: []SdkPackage{{
+			Name:    "sentry-go",
+			Version: SDKVersion,
+		}},
+	}
+}
+
+func (client *Client) setupTelemetryProcessor() {
+	buffers := map[ratelimit.Category]telemetry.Buffer[telemetry.Item]{
+		ratelimit.CategoryLog:         telemetry.NewRingBuffer[telemetry.Item](ratelimit.CategoryLog, 10*100, telemetry.OverflowPolicyDropOldest, 100, 5*time.Second, client.reports),
+		ratelimit.CategoryTraceMetric: telemetry.NewRingBuffer[telemetry.Item](ratelimit.CategoryTraceMetric, 10*100, telemetry.OverflowPolicyDropOldest, 100, 5*time.Second, client.reports),
+	}
+	// Synchronous transports send events inline, so these categories get no buffer.
+	if !client.syncDelivery {
+		buffers[ratelimit.CategoryError] = telemetry.NewRingBuffer[telemetry.Item](ratelimit.CategoryError, 100, telemetry.OverflowPolicyDropOldest, 1, 0, client.reports)
+		buffers[ratelimit.CategoryTransaction] = telemetry.NewRingBuffer[telemetry.Item](ratelimit.CategoryTransaction, 1000, telemetry.OverflowPolicyDropOldest, 1, 0, client.reports)
+		buffers[ratelimit.CategoryMonitor] = telemetry.NewRingBuffer[telemetry.Item](ratelimit.CategoryMonitor, 100, telemetry.OverflowPolicyDropOldest, 1, 0, client.reports)
+	}
+
+	client.telemetryProcessor = telemetry.NewProcessor(buffers, client.Transport, client.dsn, client.sdkInfo, client.reports)
+}
+
+func (client *Client) setupIntegrations() {
+	integrations := []Integration{
+		new(environmentIntegration),
+		new(modulesIntegration),
+		new(ignoreErrorsIntegration),
+		new(ignoreTransactionsIntegration),
+		new(globalTagsIntegration),
+	}
+
+	if client.options.Integrations != nil {
+		integrations = client.options.Integrations(integrations)
+	}
+
+	for _, integration := range integrations {
+		if client.integrationAlreadyInstalled(integration.Name()) {
+			debuglog.Printf("Integration %s is already installed\n", integration.Name())
+			continue
+		}
+		client.integrations = append(client.integrations, integration)
+		if resolver, ok := integration.(externalContextTraceResolver); ok {
+			client.externalTraceResolver = resolver
+		}
+		integration.SetupOnce(client)
+		debuglog.Printf("Integration installed: %s\n", integration.Name())
+	}
+
+	slices.SortFunc(client.integrations, func(a, b Integration) int {
+		return strings.Compare(a.Name(), b.Name())
+	})
+}
+
+// AddEventProcessor adds an event processor to the client. It must not be
+// called from concurrent goroutines. Most users will prefer to use
+// ClientOptions.BeforeSend or Scope.AddEventProcessor instead.
+//
+// Note that typical programs have only a single client created by Init and the
+// client can be shared by multiple contexts, such that adding an event
+// processor affects all contexts that share the client.
+func (client *Client) AddEventProcessor(processor EventProcessor) {
+	if !client.IsEnabled() {
+		return
+	}
+	client.eventProcessors = append(client.eventProcessors, processor)
+}
+
+func (client *Client) externalTraceContextFromContext(ctx context.Context) (TraceID, SpanID, Sampled, bool) {
+	if ctx == nil {
+		return TraceID{}, SpanID{}, SampledUndefined, false
+	}
+
+	resolver := client.externalTraceResolver
+
+	if resolver == nil {
+		return TraceID{}, SpanID{}, SampledUndefined, false
+	}
+
+	return resolver.ResolveTraceContext(ctx)
+}
+
+// Options return ClientOptions for the current Client.
+func (client *Client) Options() ClientOptions {
+	// Note: internally, consider using `client.options` instead of `client.Options()` to avoid copying the object each time.
+	opts := client.options
+	opts.DataCollection = cloneDataCollection(client.options.DataCollection)
+	return opts
+}
+
+// GetDataCollection returns a copy of the resolved data collection
+// configuration used by the client.
+func (client *Client) GetDataCollection() DataCollection {
+	if !client.IsEnabled() || client.options.DataCollection == nil {
+		return DataCollection{}
+	}
+	return *cloneDataCollection(client.options.DataCollection)
+}
+
+// CaptureMessage captures an arbitrary message using the scope carried by ctx.
+func (client *Client) CaptureMessage(ctx context.Context, message string, options ...CaptureOption) *EventID {
+	if !client.IsEnabled() {
+		return nil
+	}
+	if message == "" {
+		debuglog.Println("CaptureMessage called with empty message, nothing captured.")
+		return nil
+	}
+	opts := resolveCaptureOptions(ctx, options...)
+	opts.defaultLevel = LevelInfo
+	return client.capture(ctx, client.eventFromMessage(message), opts)
+}
+
+// CaptureException captures an error using the scope carried by ctx.
+func (client *Client) CaptureException(ctx context.Context, exception error, options ...CaptureOption) *EventID {
+	if !client.IsEnabled() {
+		return nil
+	}
+	if exception == nil {
+		debuglog.Println("CaptureException called with nil error, nothing captured.")
+		return nil
+	}
+	opts := resolveCaptureOptions(ctx, options...)
+	if opts.hint.OriginalException == nil {
+		opts.hint.OriginalException = exception
+	}
+	opts.defaultLevel = LevelError
+	return client.capture(ctx, client.eventFromException(exception), opts)
+}
+
+// CaptureCheckIn captures a check-in using the scope carried by ctx.
+func (client *Client) CaptureCheckIn(
+	ctx context.Context,
+	checkIn *CheckIn,
+	monitorConfig *MonitorConfig,
+	options ...CaptureOption,
+) *EventID {
+	if !client.IsEnabled() {
+		return nil
+	}
+	event := client.eventFromCheckIn(checkIn, monitorConfig)
+	if event == nil {
+		return nil
+	}
+	id := event.CheckIn.ID
+	if client.capture(ctx, event, resolveCaptureOptions(ctx, options...)) == nil {
+		return nil
+	}
+	return &id
+}
+
+// CaptureEvent captures an event using the scope carried by ctx.
+func (client *Client) CaptureEvent(ctx context.Context, event *Event, options ...CaptureOption) *EventID {
+	if !client.IsEnabled() {
+		return nil
+	}
+	if event == nil {
+		debuglog.Println("CaptureEvent called with nil event, nothing captured.")
+		return nil
+	}
+	return client.capture(ctx, event, resolveCaptureOptions(ctx, options...))
+}
+
+func (client *Client) captureLog(ctx context.Context, log *Log) bool {
+	if log == nil {
+		return false
+	}
+
+	if client.options.BeforeSendLog != nil {
+		counts := log.DiscardCounts()
+		log = client.options.BeforeSendLog(log)
+		if log == nil {
+			debuglog.Println("Log dropped due to BeforeSendLog callback.")
+			counts.Record(client.reports, report.ReasonBeforeSend)
+			return false
+		}
+	}
+
+	if !client.IsEnabled() || !client.telemetryProcessor.Add(ctx, log) {
+		debuglog.Print("Dropping log: telemetry buffer full or category missing")
+		// Note: processor tracks client report
+		return false
+	}
+
+	return true
+}
+
+func (client *Client) captureMetric(ctx context.Context, metric *Metric) bool {
+	if metric == nil {
+		return false
+	}
+
+	if client.options.BeforeSendMetric != nil {
+		counts := metric.DiscardCounts()
+		metric = client.options.BeforeSendMetric(metric)
+		if metric == nil {
+			debuglog.Println("Metric dropped due to BeforeSendMetric callback.")
+			counts.Record(client.reports, report.ReasonBeforeSend)
+			return false
+		}
+	}
+
+	if !client.IsEnabled() || !client.telemetryProcessor.Add(ctx, metric) {
+		debuglog.Printf("Dropping metric: telemetry buffer full or category missing")
+		// Note: processor tracks client report
+		return false
+	}
+
+	return true
+}
+
+func (client *Client) capturePanic(ctx context.Context, recovered any, options ...CaptureOption) *EventID {
+	if recovered == nil || !client.IsEnabled() {
+		return nil
+	}
+
+	opts := resolveCaptureOptions(ctx, options...)
+	if opts.hint.RecoveredException == nil {
+		opts.hint.RecoveredException = recovered
+	}
+
+	var event *Event
+	switch recovered := recovered.(type) {
+	case error:
+		event = client.eventFromException(recovered)
+	case string:
+		event = client.eventFromMessage(recovered)
+	default:
+		event = client.eventFromMessage(fmt.Sprintf("%#v", recovered))
+	}
+	opts.defaultLevel = LevelFatal
+	return client.capture(ctx, event, opts)
+}
+
+// Flush waits until the underlying Transport sends any buffered events to the
+// Sentry server, blocking for at most the given timeout. It returns false if
+// the client is disabled or the timeout was reached. In the latter case, some
+// events may not have been sent.
+//
+// Flush should be called before terminating the program to avoid
+// unintentionally dropping events.
+//
+// Do not call Flush indiscriminately after every call to CaptureEvent,
+// CaptureException or CaptureMessage. Instead, to have the SDK send events over
+// the network synchronously, configure it to use the HTTPSyncTransport in the
+// call to Init.
+func (client *Client) Flush(timeout time.Duration) bool {
+	if !client.IsEnabled() {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	return client.FlushWithContext(ctx)
+}
+
+// FlushWithContext waits until the underlying Transport sends any buffered events
+// to the Sentry server, blocking for at most the duration specified by the
+// context. It returns false if the client is disabled or the context is
+// canceled before the events are sent. In the latter case, some events may not
+// be delivered.
+//
+// FlushWithContext should be called before terminating the program to ensure no
+// events are unintentionally dropped.
+//
+// Avoid calling FlushWithContext indiscriminately after each call to CaptureEvent,
+// CaptureException, or CaptureMessage. To send events synchronously over the network,
+// configure the SDK to use HTTPSyncTransport during initialization with Init.
+func (client *Client) FlushWithContext(ctx context.Context) bool {
+	if !client.IsEnabled() {
+		return false
+	}
+	return client.telemetryProcessor.FlushWithContext(ctx)
+}
+
+// Close clean up underlying Transport resources.
+//
+// Close should be called after Flush and before terminating the program
+// otherwise some events may be lost.
+func (client *Client) Close() {
+	if !client.IsEnabled() {
+		return
+	}
+	client.telemetryProcessor.Close(5 * time.Second)
+	client.Transport.Close()
+}
+
+func (client *Client) eventFromMessage(message string) *Event {
+	event := NewEvent()
+	event.Message = message
+
+	if client.options.AttachStacktrace {
+		event.Threads = []Thread{{
+			Stacktrace: NewStacktrace(),
+			Crashed:    false,
+			Current:    true,
+		}}
+	}
+
+	return event
+}
+
+func (client *Client) eventFromException(exception error) *Event {
+	event := NewEvent()
+	event.SetException(exception, client.options.MaxErrorDepth)
+	client.GetDataCollection().filterURLErrors(event.Exception)
+
+	return event
+}
+
+func (client *Client) eventFromCheckIn(checkIn *CheckIn, monitorConfig *MonitorConfig) *Event {
+	if checkIn == nil {
+		return nil
+	}
+
+	event := NewEvent()
+	event.Type = checkInType
+
+	var checkInID EventID
+	if checkIn.ID == "" {
+		checkInID = EventID(uuid())
+	} else {
+		checkInID = checkIn.ID
+	}
+
+	event.CheckIn = &CheckIn{
+		ID:          checkInID,
+		MonitorSlug: checkIn.MonitorSlug,
+		Status:      checkIn.Status,
+		Duration:    checkIn.Duration,
+	}
+	event.MonitorConfig = monitorConfig
+
+	return event
+}
+
+func (client *Client) SetSDKIdentifier(identifier string) {
+	if !client.IsEnabled() {
+		return
+	}
+	client.mu.Lock()
+	defer client.mu.Unlock()
+
+	client.sdkIdentifier = identifier
+}
+
+func (client *Client) GetSDKIdentifier() string {
+	client.mu.RLock()
+	defer client.mu.RUnlock()
+
+	return client.sdkIdentifier
+}
+
+func (client *Client) capture(ctx context.Context, event *Event, opts captureOptions) *EventID {
+	// Transactions are sampled by options.TracesSampleRate or
+	// options.TracesSampler when they are started. Other events
+	// (errors, messages) are sampled here. Does not apply to check-ins.
+	if event.Type != transactionType && event.Type != checkInType && !sample(client.options.SampleRate) {
+		debuglog.Println("Event dropped due to SampleRate hit.")
+		event.DiscardCounts().Record(client.reports, report.ReasonSampleRate)
+		return nil
+	}
+
+	scope := ScopeFromContext(ctx)
+	if event = client.prepareEvent(ctx, event, scope, opts); event == nil {
+		return nil
+	}
+
+	// Apply beforeSend* processors
+	hint := opts.hint
+	switch event.Type {
+	case transactionType:
+		if client.options.BeforeSendTransaction != nil {
+			counts, spansBefore := event.DiscardCounts(), len(event.Spans)
+			event = client.options.BeforeSendTransaction(event, hint)
+			if event == nil {
+				debuglog.Println("Transaction dropped due to BeforeSendTransaction callback.")
+				counts.Record(client.reports, report.ReasonBeforeSend)
+				return nil
+			}
+			// Track spans removed by the callback
+			if droppedSpans := spansBefore - len(event.Spans); droppedSpans > 0 {
+				client.reports.Record(report.ReasonBeforeSend, ratelimit.CategorySpan, uint64(droppedSpans))
+			}
+		}
+	case checkInType: // not a default case, since we shouldn't apply BeforeSend on check-in events
+	default:
+		if client.options.BeforeSend != nil {
+			counts := event.DiscardCounts()
+			if event = client.options.BeforeSend(event, hint); event == nil {
+				debuglog.Println("Event dropped due to BeforeSend callback.")
+				counts.Record(client.reports, report.ReasonBeforeSend)
+				return nil
+			}
+		}
+	}
+
+	if !client.telemetryProcessor.Add(ctx, event) {
+		debuglog.Println("Event dropped: telemetry buffer full or unavailable")
+		return nil
+	}
+
+	if scope != nil && event.Type != transactionType && event.Type != checkInType {
+		scope.setLastEventID(event.EventID)
+	}
+	return &event.EventID
+}
+
+func (client *Client) prepareEvent(ctx context.Context, event *Event, scope *Scope, opts captureOptions) *Event {
+	globalScopeProcessors, scopeProcessors := applyScopesToEvent(ctx, event, client, scope, client.options.MaxBreadcrumbs)
+	if event.Level == "" {
+		event.Level = opts.defaultLevel
+	}
+	if event.Level == "" {
+		event.Level = LevelInfo
+	}
+	if opts.level != "" {
+		event.Level = opts.level
+	}
+
+	if event.EventID == "" {
+		// TODO set EventID when the event is created, same as in other SDKs. It's necessary for profileTransaction.ID.
+		event.EventID = EventID(uuid())
+	}
+
+	if event.Timestamp.IsZero() {
+		event.Timestamp = time.Now()
+	}
+
+	if event.ServerName == "" {
+		event.ServerName = client.options.ServerName
+
+		if event.ServerName == "" {
+			event.ServerName = hostname
+		}
+	}
+
+	if event.Release == "" {
+		event.Release = client.options.Release
+	}
+
+	if event.Dist == "" {
+		event.Dist = client.options.Dist
+	}
+
+	if event.Environment == "" {
+		event.Environment = client.options.Environment
+	}
+
+	event.Platform = "go"
+	event.Sdk = SdkInfo{
+		Name:         client.GetSDKIdentifier(),
+		Version:      SDKVersion,
+		Integrations: client.listIntegrations(),
+		Packages: []SdkPackage{{
+			Name:    "sentry-go",
+			Version: SDKVersion,
+		}},
+	}
+
+	if event = client.runEventProcessors(event, opts.hint, globalScopeProcessors); event == nil {
+		return nil
+	}
+	if event = client.runEventProcessors(event, opts.hint, scopeProcessors); event == nil {
+		return nil
+	}
+	if event = client.runEventProcessors(event, opts.hint, client.eventProcessors); event == nil {
+		return nil
+	}
+	return client.runEventProcessors(event, opts.hint, globalEventProcessors)
+}
+
+func (client *Client) runEventProcessors(event *Event, hint *EventHint, processors []EventProcessor) *Event {
+	for _, processor := range processors {
+		id := event.EventID
+		counts, spansBefore := event.DiscardCounts(), len(event.Spans)
+		event = processor(event, hint)
+		if event == nil {
+			debuglog.Printf("Event dropped by an EventProcessor: %s\n", id)
+			counts.Record(client.reports, report.ReasonEventProcessor)
+			return nil
+		}
+		if droppedSpans := spansBefore - len(event.Spans); event.Type == transactionType && droppedSpans > 0 {
+			client.reports.Record(report.ReasonEventProcessor, ratelimit.CategorySpan, uint64(droppedSpans))
+		}
+	}
+	return event
+}
+
+func (client *Client) listIntegrations() []string {
+	integrations := make([]string, len(client.integrations))
+	for i, integration := range client.integrations {
+		integrations[i] = integration.Name()
+	}
+	return integrations
+}
+
+func (client *Client) integrationAlreadyInstalled(name string) bool {
+	for _, integration := range client.integrations {
+		if integration.Name() == name {
+			return true
+		}
+	}
+	return false
+}
+
+// sample returns true with the given probability, which must be in the range
+// [0.0, 1.0].
+func sample(probability float64) bool {
+	return rand.Float64() < probability //nolint:gosec // sampling doesn't need crypto randomness
+}
