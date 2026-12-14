@@ -1,0 +1,679 @@
+package org.redisson.spring.data.connection;
+
+import org.awaitility.Awaitility;
+import org.awaitility.Durations;
+import org.junit.jupiter.api.Test;
+import org.redisson.RedisDockerTest;
+import org.redisson.api.RedissonClient;
+import org.redisson.connection.MasterSlaveConnectionManager;
+import org.springframework.data.redis.connection.ClusterInfo;
+import org.springframework.data.redis.connection.ClusterSlotHashUtil;
+import org.springframework.data.redis.connection.DefaultSortParameters;
+import org.springframework.data.redis.connection.RedisClusterNode;
+import org.springframework.data.redis.connection.RedisConnectionFactory;
+import org.springframework.data.redis.connection.RedisNode.NodeType;
+import org.springframework.data.redis.core.types.RedisClientInfo;
+
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.util.*;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
+
+public class RedissonClusterConnectionTest extends RedisDockerTest {
+
+    @Test
+    public void testDel() {
+        testInCluster(connection -> {
+            List<byte[]> keys = new ArrayList<>();
+            for (int i = 0; i < 10; i++) {
+                byte[] key = ("test" + i).getBytes();
+                keys.add(key);
+                connection.set(key, ("test" + i).getBytes());
+            }
+            assertThat(connection.del(keys.toArray(new byte[0][]))).isEqualTo(10);
+        });
+    }
+
+    @Test
+    public void testMSet() {
+        testInCluster(connection -> {
+            Map<byte[], byte[]> map = new HashMap<>();
+            for (int i = 0; i < 10; i++) {
+                map.put(("test" + i).getBytes(), ("test" + i*100).getBytes());
+            }
+            connection.mSet(map);
+
+            try {
+                Thread.sleep(100);
+            } catch (InterruptedException e) {
+                throw new RuntimeException(e);
+            }
+
+            for (Map.Entry<byte[], byte[]> entry : map.entrySet()) {
+                assertThat(connection.get(entry.getKey())).isEqualTo(entry.getValue());
+            }
+        });
+    }
+
+    @Test
+    public void testMGet() {
+        testInCluster(connection -> {
+            Map<byte[], byte[]> map = new HashMap<>();
+            for (int i = 0; i < 10; i++) {
+                map.put(("test" + i).getBytes(), ("test" + i*100).getBytes());
+            }
+            connection.mSet(map);
+
+            try {
+                Thread.sleep(100);
+            } catch (InterruptedException e) {
+                throw new RuntimeException(e);
+            }
+
+            List<byte[]> r = connection.mGet(map.keySet().toArray(new byte[0][]));
+            assertThat(r).containsExactly(map.values().toArray(new byte[0][]));
+        });
+    }
+
+    @Test
+    public void testExecute() {
+        testInCluster(connection -> {
+            for (int i = 0; i < 10; i++) {
+                byte[] key = ("execute" + i).getBytes();
+                assertThat(connection.execute("SET", key, ("value" + i).getBytes())).isEqualTo("OK".getBytes());
+                assertThat(connection.execute("GET", key)).isEqualTo(("value" + i).getBytes());
+                assertThat(connection.execute("STRLEN", key)).isEqualTo(6L);
+            }
+            assertThat(connection.execute("PING")).isEqualTo("PONG".getBytes());
+        });
+    }
+
+    @Test
+    public void testClusterGetNodes() {
+        testInCluster(connection -> {
+            Iterable<RedisClusterNode> nodes = connection.clusterGetNodes();
+            assertThat(nodes).hasSize(6);
+            for (RedisClusterNode redisClusterNode : nodes) {
+                assertThat(redisClusterNode.getLinkState()).isNotNull();
+                assertThat(redisClusterNode.getFlags()).isNotEmpty();
+                assertThat(redisClusterNode.getHost()).isNotNull();
+                assertThat(redisClusterNode.getPort()).isNotNull();
+                assertThat(redisClusterNode.getId()).isNotNull();
+                assertThat(redisClusterNode.getType()).isNotNull();
+                if (redisClusterNode.getType() == NodeType.MASTER) {
+                    assertThat(redisClusterNode.getSlotRange().getSlots()).isNotEmpty();
+                } else {
+                    assertThat(redisClusterNode.getMasterId()).isNotNull();
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testClusterGetNodesMaster() {
+        testInCluster(connection -> {
+            Iterable<RedisClusterNode> nodes = connection.clusterGetNodes();
+            for (RedisClusterNode redisClusterNode : nodes) {
+                if (redisClusterNode.getType() == NodeType.MASTER) {
+                    Collection<RedisClusterNode> slaves = connection.clusterGetSlaves(redisClusterNode);
+                    assertThat(slaves).hasSize(1);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testClusterGetMasterSlaveMap() {
+        testInCluster(connection -> {
+            Map<RedisClusterNode, Collection<RedisClusterNode>> map = connection.clusterGetMasterSlaveMap();
+            assertThat(map).hasSize(3);
+            for (Collection<RedisClusterNode> slaves : map.values()) {
+                assertThat(slaves).hasSize(1);
+            }
+        });
+    }
+
+    @Test
+    public void testClusterGetMasterReplicaMapListsMastersWithoutReplicas() {
+        testInCluster(connection -> {
+            Map<RedisClusterNode, Collection<RedisClusterNode>> map = connection.clusterGetMasterSlaveMap();
+            Iterator<RedisClusterNode> masters = map.keySet().iterator();
+            RedisClusterNode master = masters.next();
+            RedisClusterNode otherMaster = masters.next();
+            RedisClusterNode replica = map.get(master).iterator().next();
+
+            connection.clusterReplicate(otherMaster, replica);
+            try {
+                Awaitility.await().atMost(Durations.TEN_SECONDS).untilAsserted(() -> {
+                    Map<RedisClusterNode, Collection<RedisClusterNode>> moved = connection.clusterGetMasterSlaveMap();
+                    assertThat(moved).hasSize(3);
+                    for (Map.Entry<RedisClusterNode, Collection<RedisClusterNode>> entry : moved.entrySet()) {
+                        if (entry.getKey().getId().equals(master.getId())) {
+                            assertThat(entry.getValue()).isEmpty();
+                        } else if (entry.getKey().getId().equals(otherMaster.getId())) {
+                            assertThat(entry.getValue()).hasSize(2);
+                        } else {
+                            assertThat(entry.getValue()).hasSize(1);
+                        }
+                    }
+                });
+            } finally {
+                connection.clusterReplicate(master, replica);
+                Awaitility.await().atMost(Durations.ONE_MINUTE).untilAsserted(() -> {
+                    assertThat(connection.clusterGetSlaves(master)).extracting(RedisClusterNode::getId).contains(replica.getId());
+                    Properties replication = connection.info(replica, "replication");
+                    assertThat(replication.getProperty("master_link_status")).isEqualTo("up");
+                    assertThat(replication.getProperty("master_sync_in_progress")).isEqualTo("0");
+                });
+            }
+        });
+    }
+
+    @Test
+    public void testClusterGetSlotForKey() {
+        testInCluster(connection -> {
+            Integer slot = connection.clusterGetSlotForKey("123".getBytes());
+            assertThat(slot).isNotNull();
+        });
+    }
+
+    @Test
+    public void testKeys() {
+        testInCluster(connection -> {
+            RedisClusterNode node1 = connection.clusterGetNodeForSlot(1);
+            for (int i = 0; i < 1000; i++) {
+                connection.set(("test" + i).getBytes(), ("" + i).getBytes());
+            }
+            Set<byte[]> keys = connection.keys(node1, "test*".getBytes(StandardCharsets.UTF_8));
+            assertThat(keys).hasSize(342);
+        });
+    }
+
+    @Test
+    public void testClusterGetNodeForSlot() {
+        testInCluster(connection -> {
+            RedisClusterNode node1 = connection.clusterGetNodeForSlot(1);
+            RedisClusterNode node2 = connection.clusterGetNodeForSlot(16000);
+            assertThat(node1.getId()).isNotEqualTo(node2.getId());
+        });
+    }
+
+    @Test
+    public void testClusterGetNodeForKey() {
+        testInCluster(connection -> {
+            RedisClusterNode node = connection.clusterGetNodeForKey("123".getBytes());
+            assertThat(node).isNotNull();
+        });
+    }
+
+    @Test
+    public void testClusterGetClusterInfo() {
+        testInCluster(connection -> {
+            ClusterInfo info = connection.clusterGetClusterInfo();
+            assertThat(info.getSlotsFail()).isEqualTo(0);
+            assertThat(info.getSlotsOk()).isEqualTo(MasterSlaveConnectionManager.MAX_SLOT);
+            assertThat(info.getSlotsAssigned()).isEqualTo(MasterSlaveConnectionManager.MAX_SLOT);
+        });
+    }
+
+    @Test
+    public void testClusterAddRemoveSlots() {
+        testInCluster(connection -> {
+            RedisClusterNode master = getFirstMaster(connection);
+            Integer slot = master.getSlotRange().getSlots().iterator().next();
+            connection.clusterDeleteSlots(master, slot);
+            connection.clusterAddSlots(master, slot);
+        });
+    }
+
+    @Test
+    public void testClusterCountKeysInSlot() {
+        testInCluster(connection -> {
+            Long t = connection.clusterCountKeysInSlot(1);
+            assertThat(t).isZero();
+        });
+    }
+
+    @Test
+    public void testClusterGetKeysInSlot() {
+        testInCluster(connection -> {
+            connection.flushAll();
+            List<byte[]> keys = connection.clusterGetKeysInSlot(12, 10);
+            assertThat(keys).isEmpty();
+        });
+    }
+
+    @Test
+    public void testClusterGetKeysInSlotOfEveryMaster() {
+        testInCluster(connection -> {
+            Set<RedisClusterNode> masters = new HashSet<>();
+            for (int i = 0; i < 20; i++) {
+                byte[] key = ("key" + i).getBytes();
+                connection.set(key, "value".getBytes());
+                masters.add(connection.clusterGetNodeForKey(key));
+
+                assertThat(connection.clusterGetKeysInSlot(connection.clusterGetSlotForKey(key), 10)).containsExactly(key);
+            }
+            assertThat(masters).hasSizeGreaterThan(1);
+        });
+    }
+
+    @Test
+    public void testDiscardEndsTheTransactionOnEveryMaster() {
+        testInCluster(connection -> {
+            Map<String, byte[]> keys = new HashMap<>();
+            for (int i = 0; i < 20; i++) {
+                byte[] key = ("key" + i).getBytes();
+                keys.putIfAbsent(connection.clusterGetNodeForKey(key).getId(), key);
+            }
+            assertThat(keys).hasSizeGreaterThan(1);
+
+            connection.multi();
+            for (byte[] key : keys.values()) {
+                connection.set(key, "value".getBytes());
+            }
+            connection.discard();
+
+            for (RedisClusterNode node : connection.clusterGetNodes()) {
+                if (node.isMaster()) {
+                    assertThat(connection.getClientList(node)).noneMatch(info -> info.getFlags().contains("x"));
+                }
+            }
+            for (byte[] key : keys.values()) {
+                assertThat(connection.get(key)).isNull();
+            }
+        });
+    }
+
+    @Test
+    public void testClusterForgetIsSentToEveryNode() {
+        testInCluster(connection -> {
+            Iterable<RedisClusterNode> nodes = connection.clusterGetNodes();
+            for (RedisClusterNode node : nodes) {
+                connection.resetConfigStats(node);
+            }
+
+            assertThatThrownBy(() -> connection.clusterForget(new RedisClusterNode("0123456789abcdef0123456789abcdef01234567")))
+                    .hasMessageContaining("Unknown node");
+            for (RedisClusterNode node : nodes) {
+                assertThat(connection.info(node, "commandstats").getProperty("cmdstat_cluster|forget")).startsWith("calls=1,");
+            }
+        });
+    }
+
+    @Test
+    public void testClusterPing() {
+        testInCluster(connection -> {
+            RedisClusterNode master = getFirstMaster(connection);
+            String res = connection.ping(master);
+            assertThat(res).isEqualTo("PONG");
+        });
+    }
+
+    @Test
+    public void testNodeUnknownToCluster() {
+        testInCluster(connection -> {
+            RedisClusterNode unknown = new RedisClusterNode("127.0.0.1", 1234);
+            assertThatThrownBy(() -> connection.ping(unknown))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessage("Node 127.0.0.1:1234 is unknown to cluster");
+            assertThatThrownBy(() -> connection.dbSize(unknown))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> connection.keys(unknown, "*".getBytes()))
+                    .isInstanceOf(IllegalArgumentException.class);
+        });
+    }
+
+    @Test
+    public void testDbSize() {
+        testInCluster(connection -> {
+            connection.flushAll();
+            RedisClusterNode master = getFirstMaster(connection);
+            Long size = connection.dbSize(master);
+            assertThat(size).isZero();
+        });
+    }
+
+    @Test
+    public void testInfo() {
+        testInCluster(connection -> {
+            RedisClusterNode master = getFirstMaster(connection);
+            Properties info = connection.info(master);
+            assertThat(info.size()).isGreaterThan(10);
+        });
+    }
+
+    @Test
+    public void testClusterReplicate() {
+        testInCluster(connection -> {
+            Map<RedisClusterNode, Collection<RedisClusterNode>> map = connection.clusterGetMasterSlaveMap();
+            Iterator<RedisClusterNode> masters = map.keySet().iterator();
+            RedisClusterNode master = masters.next();
+            RedisClusterNode otherMaster = masters.next();
+            RedisClusterNode replica = map.get(master).iterator().next();
+
+            connection.clusterReplicate(otherMaster, replica);
+            try {
+                Awaitility.await().atMost(Durations.TEN_SECONDS).untilAsserted(() -> {
+                    assertThat(connection.clusterGetSlaves(otherMaster)).extracting(RedisClusterNode::getId).contains(replica.getId());
+                });
+            } finally {
+                connection.clusterReplicate(master, replica);
+                Awaitility.await().atMost(Durations.ONE_MINUTE).untilAsserted(() -> {
+                    assertThat(connection.clusterGetSlaves(master)).extracting(RedisClusterNode::getId).contains(replica.getId());
+                    Properties replication = connection.info(replica, "replication");
+                    assertThat(replication.getProperty("master_link_status")).isEqualTo("up");
+                    assertThat(replication.getProperty("master_sync_in_progress")).isEqualTo("0");
+                });
+            }
+        });
+    }
+
+    @Test
+    public void testMSetNXAcrossSlots() {
+        testInCluster(connection -> {
+            byte[] key1 = "key1".getBytes();
+            byte[] key2 = "key2".getBytes();
+            byte[] key3 = "key3".getBytes();
+            assertThat(ClusterSlotHashUtil.isSameSlotForAllKeys(key1, key2, key3)).isFalse();
+
+            Map<byte[], byte[]> first = new LinkedHashMap<>();
+            first.put(key1, "value".getBytes());
+            first.put(key2, "value".getBytes());
+            assertThat(connection.mSetNX(first)).isTrue();
+            Awaitility.await().atMost(Durations.FIVE_SECONDS).untilAsserted(() -> {
+                assertThat(connection.exists(key1)).isTrue();
+                assertThat(connection.exists(key2)).isTrue();
+            });
+
+            Map<byte[], byte[]> second = new LinkedHashMap<>();
+            second.put(key2, "other".getBytes());
+            second.put(key3, "other".getBytes());
+            assertThat(connection.mSetNX(second)).isFalse();
+            Awaitility.await().atMost(Durations.FIVE_SECONDS).untilAsserted(() -> {
+                assertThat(connection.get(key2)).isEqualTo("value".getBytes());
+            });
+            assertThat(connection.exists(key3)).isFalse();
+
+            connection.del(key1);
+            connection.del(key2);
+        });
+    }
+
+    @Test
+    public void testSetCommandsAcrossSlots() {
+        testInCluster(connection -> {
+            byte[] set1 = "set1".getBytes();
+            byte[] set2 = "set2".getBytes();
+            byte[] set3 = "set3".getBytes();
+            byte[] dest = "dest".getBytes();
+            assertThat(ClusterSlotHashUtil.isSameSlotForAllKeys(set1, set2, set3, dest)).isFalse();
+
+            connection.sAdd(set1, "a".getBytes(), "b".getBytes(), "c".getBytes());
+            connection.sAdd(set2, "b".getBytes(), "c".getBytes(), "d".getBytes());
+            connection.sAdd(set3, "c".getBytes(), "e".getBytes());
+
+            assertThat(connection.sInter(set1, set2)).containsExactlyInAnyOrder("b".getBytes(), "c".getBytes());
+            assertThat(connection.sInter(set1, set2, set3)).containsExactly("c".getBytes());
+            assertThat(connection.sUnion(set1, set3)).containsExactlyInAnyOrder("a".getBytes(), "b".getBytes(), "c".getBytes(), "e".getBytes());
+            assertThat(connection.sDiff(set1, set2)).containsExactly("a".getBytes());
+
+            connection.sAdd(dest, "stale".getBytes());
+            assertThat(connection.sInterStore(dest, set1, set2)).isEqualTo(2);
+            assertThat(connection.sUnion(dest, set3)).containsExactlyInAnyOrder("b".getBytes(), "c".getBytes(), "e".getBytes());
+            assertThat(connection.sUnionStore(dest, set1, set3)).isEqualTo(4);
+            assertThat(connection.sUnion(dest, set3)).containsExactlyInAnyOrder("a".getBytes(), "b".getBytes(), "c".getBytes(), "e".getBytes());
+            assertThat(connection.sDiffStore(dest, set1, set2)).isEqualTo(1);
+            assertThat(connection.sUnion(dest, set3)).containsExactlyInAnyOrder("a".getBytes(), "c".getBytes(), "e".getBytes());
+            assertThat(connection.sDiffStore(dest, set2, set2)).isZero();
+            Awaitility.await().atMost(Durations.FIVE_SECONDS).untilAsserted(() -> {
+                assertThat(connection.exists(dest)).isFalse();
+                assertThat(connection.exists(set1)).isTrue();
+            });
+
+            assertThat(connection.sMove(set1, set2, "a".getBytes())).isTrue();
+            assertThat(connection.sMove(set1, set2, "b".getBytes())).isTrue();
+            assertThat(connection.sMove(set1, set2, "x".getBytes())).isFalse();
+            assertThat(connection.sUnion(set1, set3)).containsExactlyInAnyOrder("c".getBytes(), "e".getBytes());
+            assertThat(connection.sUnion(set2, set3)).containsExactlyInAnyOrder("a".getBytes(), "b".getBytes(), "c".getBytes(), "d".getBytes(), "e".getBytes());
+        });
+    }
+
+    @Test
+    public void testListCommandsAcrossSlots() {
+        testInCluster(connection -> {
+            byte[] src = "src".getBytes();
+            byte[] dst = "dst".getBytes();
+            assertThat(ClusterSlotHashUtil.isSameSlotForAllKeys(src, dst)).isFalse();
+
+            connection.rPush(src, "a".getBytes(), "b".getBytes());
+            assertThat(connection.rPopLPush(src, dst)).isEqualTo("b".getBytes());
+            assertThat(connection.bRPopLPush(1, src, dst)).isEqualTo("a".getBytes());
+            assertThat(connection.rPopLPush(src, dst)).isNull();
+            assertThat(connection.bRPopLPush(1, src, dst)).isNull();
+            assertThat(connection.lPop(dst)).isEqualTo("a".getBytes());
+            assertThat(connection.lPop(dst)).isEqualTo("b".getBytes());
+            assertThat(connection.lPop(dst)).isNull();
+        });
+    }
+
+    @Test
+    public void testBlockingPopsAcrossSlots() {
+        testInCluster(connection -> {
+            byte[] list1 = "list1".getBytes();
+            byte[] list2 = "list2".getBytes();
+            assertThat(ClusterSlotHashUtil.isSameSlotForAllKeys(list1, list2)).isFalse();
+
+            connection.rPush(list2, "a".getBytes(), "b".getBytes());
+            assertThat(connection.bLPop(1, list1, list2)).containsExactly(list2, "a".getBytes());
+            assertThat(connection.bRPop(1, list1, list2)).containsExactly(list2, "b".getBytes());
+
+            long start = System.nanoTime();
+            assertThat(connection.bLPop(2, list1, list2)).isNullOrEmpty();
+            assertThat(System.nanoTime() - start).isGreaterThanOrEqualTo(TimeUnit.SECONDS.toNanos(2));
+            assertThatThrownBy(() -> connection.bRPop(-1, list1, list2)).isInstanceOf(IllegalArgumentException.class);
+
+            ExecutorService executor = Executors.newSingleThreadExecutor();
+            try {
+                Future<List<byte[]>> popped = executor.submit(() -> connection.bLPop(0, list1, list2));
+                Thread.sleep(1500);
+                connection.rPush(list1, "x".getBytes(), "y".getBytes());
+
+                assertThat(popped.get(10, TimeUnit.SECONDS)).containsExactly(list1, "x".getBytes());
+                Awaitility.await().atMost(Durations.FIVE_SECONDS).untilAsserted(() -> {
+                    assertThat(connection.lRange(list1, 0, -1)).containsExactly("y".getBytes());
+                    assertThat(connection.exists(list1)).isTrue();
+                    assertThat(connection.exists(list2)).isFalse();
+                });
+            } catch (Exception e) {
+                throw new IllegalStateException(e);
+            } finally {
+                executor.shutdownNow();
+            }
+        });
+    }
+
+    @Test
+    public void testSortWithStoreKeyAcrossSlots() {
+        testInCluster(connection -> {
+            byte[] list = "list".getBytes();
+            byte[] sorted = "sorted".getBytes();
+            byte[] missing = "missing".getBytes();
+            assertThat(ClusterSlotHashUtil.isSameSlotForAllKeys(list, sorted, missing)).isFalse();
+
+            connection.rPush(list, "3".getBytes(), "1".getBytes(), "2".getBytes());
+            connection.rPush(sorted, "old".getBytes());
+            RedisClusterNode master = connection.clusterGetNodeForKey(list);
+            connection.resetConfigStats(master);
+            assertThat(connection.sort(list, new DefaultSortParameters(), sorted)).isEqualTo(3);
+            assertThat(connection.info(master, "commandstats").getProperty("cmdstat_sort")).startsWith("calls=1,");
+            Awaitility.await().atMost(Durations.FIVE_SECONDS).untilAsserted(() -> {
+                assertThat(connection.lRange(sorted, 0, -1)).containsExactly("1".getBytes(), "2".getBytes(), "3".getBytes());
+            });
+
+            assertThat(connection.sort(missing, new DefaultSortParameters(), sorted)).isZero();
+            Awaitility.await().atMost(Durations.FIVE_SECONDS).untilAsserted(() -> {
+                assertThat(connection.exists(sorted)).isFalse();
+                assertThat(connection.exists(missing)).isFalse();
+            });
+        });
+    }
+
+    @Test
+    public void testServerCommandsOnEveryMaster() {
+        testInCluster(connection -> {
+            List<RedisClusterNode> masters = new ArrayList<>(connection.clusterGetMasterSlaveMap().keySet());
+            assertThat(masters).hasSize(3);
+
+            Properties info = connection.info();
+            Properties server = connection.info("server");
+            List<String> config = connection.getConfig("slowlog-max-len");
+            for (RedisClusterNode master : masters) {
+                assertThat(info.getProperty(master.asString() + ".redis_version")).isNotNull();
+                assertThat(info.getProperty(master.asString() + ".role")).isEqualTo("master");
+                assertThat(server.getProperty(master.asString() + ".tcp_port")).isNotNull();
+                assertThat(server.getProperty(master.asString() + ".role")).isNull();
+                int name = config.indexOf(master.asString() + ".slowlog-max-len");
+                assertThat(name % 2).isZero();
+                assertThat(config.get(name + 1)).isNotNull();
+            }
+            assertThat(config).hasSize(6);
+
+            String slowlogMaxLen = connection.getConfig(masters.get(0), "slowlog-max-len").get(1);
+            try {
+                connection.setConfig("slowlog-max-len", "127");
+                for (RedisClusterNode master : masters) {
+                    assertThat(connection.getConfig(master, "slowlog-max-len")).containsExactly("slowlog-max-len", "127");
+                }
+            } finally {
+                connection.setConfig("slowlog-max-len", slowlogMaxLen);
+            }
+
+            for (RedisClusterNode master : masters) {
+                connection.dbSize(master);
+                assertThat(connection.info(master, "commandstats").getProperty("cmdstat_dbsize")).isNotNull();
+            }
+            connection.resetConfigStats();
+            for (RedisClusterNode master : masters) {
+                assertThat(connection.info(master, "commandstats").getProperty("cmdstat_dbsize")).isNull();
+            }
+        });
+    }
+
+    @Test
+    public void testResetConfigStats() {
+        testInCluster(connection -> {
+            RedisClusterNode master = getFirstMaster(connection);
+            connection.resetConfigStats(master);
+        });
+    }
+
+    @Test
+    public void testTime() {
+        testInCluster(connection -> {
+            RedisClusterNode master = getFirstMaster(connection);
+            Long time = connection.time(master);
+            assertThat(time).isGreaterThan(1000);
+        });
+    }
+
+    @Test
+    public void testGetClientList() {
+        testInCluster(connection -> {
+            RedisClusterNode master = getFirstMaster(connection);
+            List<RedisClientInfo> list = connection.getClientList(master);
+            assertThat(list.size()).isGreaterThan(10);
+        });
+    }
+
+    @Test
+    public void testSetConfig() {
+        testInCluster(connection -> {
+            RedisClusterNode master = getFirstMaster(connection);
+            connection.setConfig(master, "timeout", "10");
+        });
+    }
+
+    @Test
+    public void testGetConfig() {
+        testInCluster(connection -> {
+            RedisClusterNode master = getFirstMaster(connection);
+            List<String> config = connection.getConfig(master, "*");
+            assertThat(config.size()).isGreaterThan(20);
+        });
+    }
+    
+    @Test
+    public void testNodeCommandsInPipeline() {
+        testInCluster(connection -> {
+            RedisClusterNode master = getFirstMaster(connection);
+            byte[] key = "node-pipeline".getBytes();
+            connection.set(key, "value".getBytes());
+
+            connection.openPipeline();
+            connection.append(key, "1".getBytes());
+            assertTimeoutPreemptively(Duration.ofSeconds(10), () -> {
+                assertThat(connection.ping(master)).isEqualTo("PONG");
+                assertThat(connection.dbSize(master)).isNotNull();
+                assertThat(connection.info(master, "server").getProperty("redis_version")).isNotNull();
+                assertThat(connection.time(master)).isPositive();
+                assertThat(connection.clusterGetNodes()).isNotEmpty();
+                assertThat(connection.clusterGetClusterInfo().getSlotsOk()).isEqualTo(MasterSlaveConnectionManager.MAX_SLOT);
+                assertThat(connection.clusterGetSlotForKey(key)).isEqualTo(ClusterSlotHashUtil.calculateSlot(key));
+            });
+            connection.del(key);
+            List<Object> results = connection.closePipeline();
+
+            assertThat(results).containsExactly(6L, 1L);
+        });
+    }
+
+    @Test
+    public void testNodeCommandsInTransaction() {
+        testInCluster(connection -> {
+            RedisClusterNode master = getFirstMaster(connection);
+            byte[] key = "node-transaction".getBytes();
+
+            connection.multi();
+            connection.set(key, "value".getBytes());
+            assertTimeoutPreemptively(Duration.ofSeconds(10), () -> {
+                assertThat(connection.ping(master)).isEqualTo("PONG");
+                assertThat(connection.dbSize(master)).isNotNull();
+                assertThat(connection.info(master, "server").getProperty("redis_version")).isNotNull();
+                assertThat(connection.clusterGetNodes()).isNotEmpty();
+                assertThat(connection.clusterGetClusterInfo().getSlotsOk()).isEqualTo(MasterSlaveConnectionManager.MAX_SLOT);
+                assertThat(connection.clusterGetSlotForKey(key)).isEqualTo(ClusterSlotHashUtil.calculateSlot(key));
+            });
+            connection.get(key);
+            List<Object> results = connection.exec();
+
+            assertThat(results).hasSize(1);
+            assertThat((byte[]) results.get(0)).isEqualTo("value".getBytes());
+            connection.del(key);
+        });
+    }
+
+    protected RedisClusterNode getFirstMaster(RedissonClusterConnection connection) {
+        Map<RedisClusterNode, Collection<RedisClusterNode>> map = connection.clusterGetMasterSlaveMap();
+        RedisClusterNode master = map.keySet().iterator().next();
+        return master;
+    }
+
+    @Test
+    public void testConnectionFactoryReturnsClusterConnection() {
+        testInCluster(connection -> {
+            RedissonClient redisson = (RedissonClient) connection.getNativeConnection();
+            RedisConnectionFactory connectionFactory = new RedissonConnectionFactory(redisson);
+
+            assertThat(connectionFactory.getConnection()).isInstanceOf(RedissonClusterConnection.class);
+        });
+    }
+
+}
