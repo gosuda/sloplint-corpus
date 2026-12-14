@@ -1,0 +1,123 @@
+package cloudlets
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+
+	"github.com/akamai/AkamaiOPEN-edgegrid-golang/v15/internal/request"
+	"github.com/akamai/AkamaiOPEN-edgegrid-golang/v15/pkg/edgegriderr"
+	"github.com/akamai/AkamaiOPEN-edgegrid-golang/v15/pkg/session"
+	validation "github.com/go-ozzo/ozzo-validation/v4"
+)
+
+type (
+	// GetPolicyPropertiesRequest contains request parameters for GetPolicyPropertiesRequest
+	GetPolicyPropertiesRequest struct {
+		PolicyID int64
+	}
+
+	// PolicyProperty contains the response data for a single property
+	PolicyProperty struct {
+		GroupID       int64         `json:"groupId"`
+		ID            int64         `json:"id"`
+		Name          string        `json:"name"`
+		NewestVersion NetworkStatus `json:"newestVersion"`
+		Production    NetworkStatus `json:"production"`
+		Staging       NetworkStatus `json:"staging"`
+	}
+
+	// NetworkStatus is the type for NetworkStatus of any activation
+	NetworkStatus struct {
+		ActivatedBy        string                     `json:"activatedBy"`
+		ActivationDate     string                     `json:"activationDate"`
+		Version            int64                      `json:"version"`
+		CloudletsOrigins   map[string]CloudletsOrigin `json:"cloudletsOrigins"`
+		ReferencedPolicies []string                   `json:"referencedPolicies"`
+	}
+
+	//nolint:revive
+	// CloudletsOrigin is the type for CloudletsOrigins in NetworkStatus
+	CloudletsOrigin struct {
+		OriginID    string     `json:"id"`
+		Hostname    string     `json:"hostname"`
+		Type        OriginType `json:"type"`
+		Checksum    string     `json:"checksum"`
+		Description string     `json:"description"`
+	}
+
+	// DeletePolicyPropertyRequest contains the request parameters for DeletePolicyProperty
+	DeletePolicyPropertyRequest struct {
+		PolicyID   int64
+		PropertyID int64
+		Network    PolicyActivationNetwork
+	}
+)
+
+var (
+	// ErrGetPolicyProperties is returned when GetPolicyProperties fails
+	ErrGetPolicyProperties = errors.New("get policy properties")
+	// ErrDeletePolicyProperty is returned when DeletePolicyProperty fails
+	ErrDeletePolicyProperty = errors.New("delete policy property")
+)
+
+// Validate validates DeletePolicyPropertyRequest
+func (r DeletePolicyPropertyRequest) Validate() error {
+	errs := validation.Errors{
+		"PolicyID":   validation.Validate(r.PolicyID, validation.Required),
+		"PropertyID": validation.Validate(r.PropertyID, validation.Required),
+	}
+	return edgegriderr.ParseValidationErrors(errs)
+}
+
+func (c *cloudlets) GetPolicyProperties(ctx context.Context, params GetPolicyPropertiesRequest) (map[string]PolicyProperty, error) {
+	logger := c.Log(ctx)
+	logger.Debug("GetPolicyProperties")
+
+	req, err := request.NewGet(ctx, "/cloudlets/api/v2/policies/%d/properties", params.PolicyID).Build()
+	if err != nil {
+		return nil, fmt.Errorf("%w: failed to create request: %s", ErrGetPolicyProperties, err)
+	}
+
+	var result map[string]PolicyProperty
+	resp, err := c.Exec(req, &result)
+	if err != nil {
+		return nil, fmt.Errorf("%w: request failed: %s", ErrGetPolicyProperties, err)
+	}
+	defer session.CloseResponseBody(resp)
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("%s: %w", ErrGetPolicyProperties, c.Error(resp))
+	}
+
+	return result, nil
+}
+
+func (c *cloudlets) DeletePolicyProperty(ctx context.Context, params DeletePolicyPropertyRequest) error {
+	c.Log(ctx).Debug("DeletePolicyProperty")
+
+	if err := params.Validate(); err != nil {
+		return fmt.Errorf("%s: %w:\n%s", ErrDeletePolicyProperty, ErrStructValidation, err)
+	}
+
+	req, err := request.NewDelete(ctx, "/cloudlets/api/v2/policies/%d/properties/%d", params.PolicyID, params.PropertyID).
+		AddQueryParam("async", "true").
+		AddQueryParamIf("network", string(params.Network), params.Network != "").
+		Build()
+	if err != nil {
+		return fmt.Errorf("%w: failed to create request: %s", ErrDeletePolicyProperty, err)
+	}
+
+	resp, err := c.Exec(req, nil)
+	if err != nil {
+		return fmt.Errorf("%w: request failed: %s", ErrDeletePolicyProperty, err)
+	}
+	defer session.CloseResponseBody(resp)
+
+	if resp.StatusCode != http.StatusNoContent {
+		return fmt.Errorf("%w: %d", ErrDeletePolicyProperty, resp.StatusCode)
+	}
+
+	return nil
+}

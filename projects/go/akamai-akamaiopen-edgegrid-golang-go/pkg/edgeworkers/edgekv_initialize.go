@@ -1,0 +1,76 @@
+package edgeworkers
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+
+	"github.com/akamai/AkamaiOPEN-edgegrid-golang/v15/internal/request"
+	"github.com/akamai/AkamaiOPEN-edgegrid-golang/v15/pkg/session"
+)
+
+// EdgeKVInitialize is EdgeKV Initialize API interface
+type (
+	// EdgeKVInitializationStatus represents a response object returned by InitializeEdgeKV and GetEdgeKVInitializeStatus
+	EdgeKVInitializationStatus struct {
+		AccountStatus    string `json:"accountStatus"`
+		CPCode           string `json:"cpcode"`
+		ProductionStatus string `json:"productionStatus"`
+		StagingStatus    string `json:"stagingStatus"`
+	}
+)
+
+var (
+	// ErrInitializeEdgeKV is returned in case an error occurs on InitializeEdgeKV operation
+	ErrInitializeEdgeKV = errors.New("initialize EdgeKV")
+
+	// ErrGetEdgeKVInitialize is returned in case an error occurs on GetEdgeKVInitializeStatus operation
+	ErrGetEdgeKVInitialize = errors.New("get EdgeKV initialization status")
+)
+
+func (e *edgeworkers) InitializeEdgeKV(ctx context.Context) (*EdgeKVInitializationStatus, error) {
+	logger := e.Log(ctx)
+	logger.Debug("InitializeEdgeKV")
+
+	req, err := request.NewPut(ctx, "/edgekv/v1/initialize").Build()
+	if err != nil {
+		return nil, fmt.Errorf("%w: failed to create request: %s", ErrInitializeEdgeKV, err)
+	}
+
+	var result EdgeKVInitializationStatus
+	resp, err := e.Exec(req, &result)
+	if err != nil {
+		return nil, fmt.Errorf("%w: request failed: %s", ErrInitializeEdgeKV, err)
+	}
+	defer session.CloseResponseBody(resp)
+
+	if resp.StatusCode != http.StatusCreated {
+		return nil, fmt.Errorf("%s: %w", ErrInitializeEdgeKV, e.Error(resp))
+	}
+
+	return &result, nil
+}
+
+func (e *edgeworkers) GetEdgeKVInitializationStatus(ctx context.Context) (*EdgeKVInitializationStatus, error) {
+	logger := e.Log(ctx)
+	logger.Debug("GetEdgeKVInitializationStatus")
+
+	req, err := request.NewGet(ctx, "/edgekv/v1/initialize").Build()
+	if err != nil {
+		return nil, fmt.Errorf("%w: failed to create request: %s", ErrGetEdgeKVInitialize, err)
+	}
+
+	var result EdgeKVInitializationStatus
+	resp, err := e.Exec(req, &result)
+	if err != nil {
+		return nil, fmt.Errorf("%w: request failed: %s", ErrGetEdgeKVInitialize, err)
+	}
+	defer session.CloseResponseBody(resp)
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("%s: %w", ErrGetEdgeKVInitialize, e.Error(resp))
+	}
+
+	return &result, nil
+}

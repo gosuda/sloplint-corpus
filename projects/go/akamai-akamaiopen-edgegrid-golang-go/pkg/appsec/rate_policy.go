@@ -1,0 +1,468 @@
+package appsec
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+
+	"github.com/akamai/AkamaiOPEN-edgegrid-golang/v15/internal/request"
+	"github.com/akamai/AkamaiOPEN-edgegrid-golang/v15/pkg/session"
+	validation "github.com/go-ozzo/ozzo-validation/v4"
+)
+
+type (
+	// The RatePolicy interface supports creating, retrieving, updating and removing rate policies.
+	RatePolicy interface {
+		// GetRatePolicies returns rate policies for a specific security configuration version.
+		//
+		// See: https://techdocs.akamai.com/application-security/reference/get-rate-policies
+		GetRatePolicies(ctx context.Context, params GetRatePoliciesRequest) (*GetRatePoliciesResponse, error)
+
+		// GetRatePolicy returns the specified rate policy.
+		//
+		// See: https://techdocs.akamai.com/application-security/reference/get-rate-policy
+		GetRatePolicy(ctx context.Context, params GetRatePolicyRequest) (*GetRatePolicyResponse, error)
+
+		// CreateRatePolicy creates a new rate policy for a specific configuration version.
+		//
+		// See: https://techdocs.akamai.com/application-security/reference/post-rate-policies
+		CreateRatePolicy(ctx context.Context, params CreateRatePolicyRequest) (*CreateRatePolicyResponse, error)
+
+		// UpdateRatePolicy updates details for a specific rate policy.
+		//
+		// See: https://techdocs.akamai.com/application-security/reference/put-rate-policy
+		UpdateRatePolicy(ctx context.Context, params UpdateRatePolicyRequest) (*UpdateRatePolicyResponse, error)
+
+		// RemoveRatePolicy deletes the specified rate policy.
+		//
+		// See: https://techdocs.akamai.com/application-security/reference/delete-rate-policy
+		RemoveRatePolicy(ctx context.Context, params RemoveRatePolicyRequest) (*RemoveRatePolicyResponse, error)
+	}
+
+	// CreateRatePolicyRequest is used to create a rate policy.
+	CreateRatePolicyRequest struct {
+		ID             int             `json:"-"`
+		ConfigID       int64           `json:"configId"`
+		ConfigVersion  int64           `json:"configVersion"`
+		JsonPayloadRaw json.RawMessage `json:"-"`
+	}
+
+	// UpsertRatePolicyResponse is returned from calls to CreateRatePolicy, UpdateRatePolicy, and RemoveRatePolicy.
+	UpsertRatePolicyResponse struct {
+		ID                     int                                     `json:"id"`
+		ConfigID               int64                                   `json:"configId"`
+		ConfigVersion          int64                                   `json:"configVersion"`
+		MatchType              string                                  `json:"matchType"`
+		Type                   string                                  `json:"type"`
+		Name                   string                                  `json:"name"`
+		Description            string                                  `json:"description"`
+		AverageThreshold       int                                     `json:"averageThreshold"`
+		BurstThreshold         int                                     `json:"burstThreshold"`
+		BurstWindow            int                                     `json:"burstWindow"`
+		ClientIdentifiers      []string                                `json:"clientIdentifiers"`
+		UseXForwardForHeaders  bool                                    `json:"useXForwardForHeaders"`
+		RequestType            string                                  `json:"requestType"`
+		SameActionOnIpv6       bool                                    `json:"sameActionOnIpv6"`
+		Path                   RatePolicyResponsePath                  `json:"path"`
+		PathMatchType          string                                  `json:"pathMatchType"`
+		PathURIPositiveMatch   bool                                    `json:"pathUriPositiveMatch"`
+		FileExtensions         RatePolicyResponsePath                  `json:"fileExtensions"`
+		Hosts                  *RatePoliciesHosts                      `json:"hosts,omitempty"`
+		Hostnames              []string                                `json:"hostnames"`
+		AdditionalMatchOptions []RatePolicyMatchOption                 `json:"additionalMatchOptions,omitempty"`
+		Condition              *RatePolicyCondition                    `json:"condition,omitempty"`
+		QueryParameters        []RatePolicyResponseQueryParametersItem `json:"queryParameters"`
+		CreateDate             string                                  `json:"-"`
+		UpdateDate             string                                  `json:"-"`
+		Used                   json.RawMessage                         `json:"used"`
+		CounterType            string                                  `json:"counterType"`
+		PenaltyBoxDuration     string                                  `json:"penaltyBoxDuration"`
+	}
+
+	// CreateRatePolicyResponse is returned from a call to CreateRatePolicy.
+	CreateRatePolicyResponse UpsertRatePolicyResponse
+
+	// RatePolicyResponsePath describes the path criteria in a rate policy response.
+	RatePolicyResponsePath struct {
+		PositiveMatch bool     `json:"positiveMatch"`
+		Values        []string `json:"values"`
+	}
+
+	// RatePolicyResponseQueryParametersItem describes a query parameter item in a rate policy response.
+	RatePolicyResponseQueryParametersItem struct {
+		Name          string   `json:"name"`
+		Values        []string `json:"values"`
+		PositiveMatch bool     `json:"positiveMatch"`
+		ValueInRange  bool     `json:"valueInRange"`
+	}
+
+	// UpdateRatePolicyRequest is used to modify an existing rate policy.
+	UpdateRatePolicyRequest struct {
+		RatePolicyID   int             `json:"id"`
+		ConfigID       int64           `json:"configId"`
+		ConfigVersion  int64           `json:"configVersion"`
+		JsonPayloadRaw json.RawMessage `json:"-"`
+	}
+
+	// UpdateRatePolicyResponse is returned from a call to UpdateRatePolicy.
+	UpdateRatePolicyResponse UpsertRatePolicyResponse
+
+	// RemoveRatePolicyRequest is used to remove a rate policy.
+	RemoveRatePolicyRequest struct {
+		ConfigID      int64 `json:"configId"`
+		ConfigVersion int64 `json:"configVersion"`
+		RatePolicyID  int   `json:"ratePolicyId"`
+	}
+
+	// RemoveRatePolicyResponse is returned from a call to RemoveRatePolicy.
+	RemoveRatePolicyResponse UpsertRatePolicyResponse
+
+	// GetRatePoliciesRequest is used to retrieve the rate policies for a configuration.
+	GetRatePoliciesRequest struct {
+		ConfigID      int64 `json:"configId"`
+		ConfigVersion int64 `json:"configVersion"`
+		RatePolicyID  int   `json:"ratePolicyId"`
+	}
+
+	// GetRatePoliciesResponse is returned from a call to GetRatePolicies.
+	GetRatePoliciesResponse struct {
+		RatePolicies []GetRatePoliciesResponseRatePoliciesItem `json:"ratePolicies,omitempty"`
+	}
+
+	// GetRatePoliciesResponseRatePoliciesItem represents an individual rate policy in GetRatePoliciesResponse.
+	GetRatePoliciesResponseRatePoliciesItem struct {
+		ID                     int                        `json:"id"`
+		ConfigID               int64                      `json:"-"`
+		ConfigVersion          int64                      `json:"-"`
+		MatchType              string                     `json:"matchType,omitempty"`
+		Type                   string                     `json:"type,omitempty"`
+		Name                   string                     `json:"name,omitempty"`
+		Description            string                     `json:"description,omitempty"`
+		AverageThreshold       int                        `json:"averageThreshold,omitempty"`
+		BurstThreshold         int                        `json:"burstThreshold,omitempty"`
+		BurstWindow            int                        `json:"burstWindow,omitempty"`
+		ClientIdentifiers      []string                   `json:"clientIdentifiers,omitempty"`
+		UseXForwardForHeaders  bool                       `json:"useXForwardForHeaders"`
+		RequestType            string                     `json:"requestType,omitempty"`
+		SameActionOnIpv6       bool                       `json:"sameActionOnIpv6"`
+		Path                   *RatePolicyPath            `json:"path,omitempty"`
+		PathMatchType          string                     `json:"pathMatchType,omitempty"`
+		PathURIPositiveMatch   bool                       `json:"pathUriPositiveMatch"`
+		FileExtensions         *RatePolicyFileExtensions  `json:"fileExtensions,omitempty"`
+		Hosts                  *RatePoliciesHosts         `json:"hosts,omitempty"`
+		Hostnames              []string                   `json:"hostnames,omitempty"`
+		AdditionalMatchOptions []RatePolicyMatchOption    `json:"additionalMatchOptions,omitempty"`
+		Condition              *RatePolicyCondition       `json:"condition,omitempty"`
+		QueryParameters        *RatePolicyQueryParameters `json:"queryParameters,omitempty"`
+		CreateDate             string                     `json:"-"`
+		UpdateDate             string                     `json:"-"`
+		Used                   json.RawMessage            `json:"used"`
+		SameActionOnIpv        bool                       `json:"sameActionOnIpv"`
+		APISelectors           *RatePolicyAPISelectors    `json:"apiSelectors,omitempty"`
+		BodyParameters         *RatePolicyBodyParameters  `json:"bodyParameters,omitempty"`
+		CounterType            string                     `json:"counterType"`
+		PenaltyBoxDuration     string                     `json:"penaltyBoxDuration"`
+	}
+
+	// GetRatePolicyRequest is used to retrieve information about a specific rate policy.
+	GetRatePolicyRequest struct {
+		ConfigID      int64 `json:"configId"`
+		ConfigVersion int64 `json:"configVersion"`
+		RatePolicyID  int   `json:"ratePolicyId"`
+	}
+
+	// GetRatePolicyResponse is returned from a call to GetRatePolicy.
+	GetRatePolicyResponse struct {
+		ID                     int                        `json:"id"`
+		ConfigID               int64                      `json:"-"`
+		ConfigVersion          int64                      `json:"-"`
+		MatchType              string                     `json:"matchType,omitempty"`
+		Type                   string                     `json:"type,omitempty"`
+		Name                   string                     `json:"name,omitempty"`
+		Description            string                     `json:"description,omitempty"`
+		AverageThreshold       int                        `json:"averageThreshold,omitempty"`
+		BurstThreshold         int                        `json:"burstThreshold,omitempty"`
+		BurstWindow            int                        `json:"burstWindow,omitempty"`
+		ClientIdentifiers      []string                   `json:"clientIdentifiers,omitempty"`
+		UseXForwardForHeaders  bool                       `json:"useXForwardForHeaders"`
+		RequestType            string                     `json:"requestType,omitempty"`
+		SameActionOnIpv6       bool                       `json:"sameActionOnIpv6"`
+		Path                   *RatePolicyPath            `json:"path,omitempty"`
+		PathMatchType          string                     `json:"pathMatchType,omitempty"`
+		PathURIPositiveMatch   bool                       `json:"pathUriPositiveMatch"`
+		FileExtensions         *RatePolicyFileExtensions  `json:"fileExtensions,omitempty"`
+		Hosts                  *RatePoliciesHosts         `json:"hosts,omitempty"`
+		Hostnames              []string                   `json:"hostnames,omitempty"`
+		AdditionalMatchOptions []RatePolicyMatchOption    `json:"additionalMatchOptions,omitempty"`
+		Condition              *RatePolicyCondition       `json:"condition,omitempty"`
+		QueryParameters        *RatePolicyQueryParameters `json:"queryParameters,omitempty"`
+		CreateDate             string                     `json:"-"`
+		UpdateDate             string                     `json:"-"`
+		Used                   bool                       `json:"-"`
+		CounterType            string                     `json:"counterType"`
+		PenaltyBoxDuration     string                     `json:"penaltyBoxDuration"`
+	}
+
+	// RatePolicyAPISelectors is used as part of a rate policy description.
+	RatePolicyAPISelectors []RatePolicyAPISelectorsItem
+
+	// RatePolicyAPISelectorsItem describes an API selector item in a rate policy description.
+	RatePolicyAPISelectorsItem struct {
+		APIDefinitionID    int   `json:"apiDefinitionId,omitempty"`
+		DefinedResources   *bool `json:"definedResources,omitempty"`
+		ResourceIDs        []int `json:"resourceIds"`
+		UndefinedResources *bool `json:"undefinedResources,omitempty"`
+	}
+
+	// RatePolicyBodyParameters is used as part of a rate policy description.
+	RatePolicyBodyParameters []RatePolicyBodyParametersItem
+
+	// RatePolicyBodyParametersItem is used as part of a rate policy description.
+	RatePolicyBodyParametersItem RatePolicyQueryParametersItem
+
+	// RatePolicyPath is used as part of a rate policy description.
+	RatePolicyPath struct {
+		PositiveMatch bool     `json:"positiveMatch"`
+		Values        []string `json:"values,omitempty"`
+	}
+
+	// RatePolicyFileExtensions is used as part of a rate policy description.
+	RatePolicyFileExtensions RatePolicyPath
+
+	// RatePolicyMatchOption is used as part of a rate policy description.
+	RatePolicyMatchOption struct {
+		PositiveMatch bool     `json:"positiveMatch"`
+		Type          string   `json:"type,omitempty"`
+		Values        []string `json:"values,omitempty"`
+	}
+
+	// RatePolicyQueryParameters is used as part of a rate policy description.
+	RatePolicyQueryParameters []RatePolicyQueryParametersItem
+
+	// RatePolicyQueryParametersItem is used as part of a rate policy description.
+	RatePolicyQueryParametersItem struct {
+		Name          string   `json:"name,omitempty"`
+		Values        []string `json:"values,omitempty"`
+		PositiveMatch bool     `json:"positiveMatch"`
+		ValueInRange  bool     `json:"valueInRange"`
+	}
+
+	// RatePoliciesHosts is used as part of a rate policy description.
+	RatePoliciesHosts struct {
+		Values        *[]string        `json:"values,omitempty"`
+		PositiveMatch *json.RawMessage `json:"positiveMatch,omitempty"`
+	}
+
+	// RatePolicyCondition is used as part of a rate policy description.
+	RatePolicyCondition struct {
+		AtomicConditions []RatePolicyConditionAtomicConditionsItem `json:"atomicConditions,omitempty"`
+	}
+
+	// RatePolicyConditionAtomicConditionsItem describes atomic condition items in a rate policy condition.
+	RatePolicyConditionAtomicConditionsItem struct {
+		Value            *json.RawMessage `json:"value,omitempty"`
+		ClassName        string           `json:"className"`
+		PositiveMatch    bool             `json:"positiveMatch"`
+		Name             []string         `json:"name,omitempty"`
+		NameCase         bool             `json:"nameCase,omitempty"`
+		NameWildcard     bool             `json:"nameWildcard,omitempty"`
+		ValueCase        bool             `json:"valueCase,omitempty"`
+		ValueWildcard    bool             `json:"valueWildcard,omitempty"`
+		SharedIpHandling string           `json:"sharedIpHandling,omitempty"`
+	}
+)
+
+// Validate validates a GetRatePolicyRequest.
+func (v GetRatePolicyRequest) Validate() error {
+	return validation.Errors{
+		"ConfigID":      validation.Validate(v.ConfigID, validation.Required),
+		"ConfigVersion": validation.Validate(v.ConfigVersion, validation.Required),
+		"RatePolicyID":  validation.Validate(v.RatePolicyID, validation.Required),
+	}.Filter()
+}
+
+// Validate validates a GetRatePoliciesRequest.
+func (v GetRatePoliciesRequest) Validate() error {
+	return validation.Errors{
+		"ConfigID":      validation.Validate(v.ConfigID, validation.Required),
+		"ConfigVersion": validation.Validate(v.ConfigVersion, validation.Required),
+	}.Filter()
+}
+
+// Validate validates a CreateRatePolicyRequest.
+func (v CreateRatePolicyRequest) Validate() error {
+	return validation.Errors{
+		"ConfigID":      validation.Validate(v.ConfigID, validation.Required),
+		"ConfigVersion": validation.Validate(v.ConfigVersion, validation.Required),
+	}.Filter()
+}
+
+// Validate validates an UpdateRatePolicyRequest.
+func (v UpdateRatePolicyRequest) Validate() error {
+	return validation.Errors{
+		"ConfigID":      validation.Validate(v.ConfigID, validation.Required),
+		"ConfigVersion": validation.Validate(v.ConfigVersion, validation.Required),
+		"RatePolicyID":  validation.Validate(v.RatePolicyID, validation.Required),
+	}.Filter()
+}
+
+// Validate validates a RemoveRatePolicyRequest.
+func (v RemoveRatePolicyRequest) Validate() error {
+	return validation.Errors{
+		"ConfigID":      validation.Validate(v.ConfigID, validation.Required),
+		"ConfigVersion": validation.Validate(v.ConfigVersion, validation.Required),
+		"RatePolicyID":  validation.Validate(v.RatePolicyID, validation.Required),
+	}.Filter()
+}
+
+func (p *appsec) GetRatePolicy(ctx context.Context, params GetRatePolicyRequest) (*GetRatePolicyResponse, error) {
+	logger := p.Log(ctx)
+	logger.Debug("GetRatePolicy")
+
+	if err := params.Validate(); err != nil {
+		return nil, fmt.Errorf("%w: %s", ErrStructValidation, err.Error())
+	}
+
+	req, err := request.NewGet(ctx, "/appsec/v1/configs/%d/versions/%d/rate-policies/%d", params.ConfigID, params.ConfigVersion, params.RatePolicyID).Build()
+	if err != nil {
+		return nil, fmt.Errorf("failed to create GetRatePolicy request: %w", err)
+	}
+
+	var result GetRatePolicyResponse
+	resp, err := p.Exec(req, &result)
+	if err != nil {
+		return nil, fmt.Errorf("get rate policy request failed: %w", err)
+	}
+	defer session.CloseResponseBody(resp)
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, p.Error(resp)
+	}
+
+	return &result, nil
+}
+
+func (p *appsec) GetRatePolicies(ctx context.Context, params GetRatePoliciesRequest) (*GetRatePoliciesResponse, error) {
+	logger := p.Log(ctx)
+	logger.Debug("GetRatePolicies")
+
+	if err := params.Validate(); err != nil {
+		return nil, fmt.Errorf("%w: %s", ErrStructValidation, err.Error())
+	}
+
+	req, err := request.NewGet(ctx, "/appsec/v1/configs/%d/versions/%d/rate-policies", params.ConfigID, params.ConfigVersion).Build()
+	if err != nil {
+		return nil, fmt.Errorf("failed to create GetRatePolicies request: %w", err)
+	}
+
+	var result GetRatePoliciesResponse
+	resp, err := p.Exec(req, &result)
+	if err != nil {
+		return nil, fmt.Errorf("get rate policies request failed: %w", err)
+	}
+	defer session.CloseResponseBody(resp)
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, p.Error(resp)
+	}
+
+	if params.RatePolicyID != 0 {
+		var filteredResult GetRatePoliciesResponse
+		for _, val := range result.RatePolicies {
+			if val.ID == params.RatePolicyID {
+				filteredResult.RatePolicies = append(filteredResult.RatePolicies, val)
+			}
+		}
+		return &filteredResult, nil
+	}
+
+	return &result, nil
+}
+
+func (p *appsec) UpdateRatePolicy(ctx context.Context, params UpdateRatePolicyRequest) (*UpdateRatePolicyResponse, error) {
+	logger := p.Log(ctx)
+	logger.Debug("UpdateRatePolicy")
+
+	if err := params.Validate(); err != nil {
+		return nil, fmt.Errorf("%w: %s", ErrStructValidation, err.Error())
+	}
+
+	req, err := request.NewPut(ctx, "/appsec/v1/configs/%d/versions/%d/rate-policies/%d", params.ConfigID, params.ConfigVersion, params.RatePolicyID).
+		AddHeader("Content-Type", "application/json").
+		WithBody(params.JsonPayloadRaw).
+		Build()
+	if err != nil {
+		return nil, fmt.Errorf("failed to create UpdateRatePolicy request: %w", err)
+	}
+
+	var result UpdateRatePolicyResponse
+	resp, err := p.Exec(req, &result)
+	if err != nil {
+		return nil, fmt.Errorf("update rate policy request failed: %w", err)
+	}
+	defer session.CloseResponseBody(resp)
+
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
+		return nil, p.Error(resp)
+	}
+
+	return &result, nil
+}
+
+func (p *appsec) CreateRatePolicy(ctx context.Context, params CreateRatePolicyRequest) (*CreateRatePolicyResponse, error) {
+	logger := p.Log(ctx)
+	logger.Debug("CreateRatePolicy")
+
+	if err := params.Validate(); err != nil {
+		return nil, fmt.Errorf("%w: %s", ErrStructValidation, err.Error())
+	}
+
+	req, err := request.NewPost(ctx, "/appsec/v1/configs/%d/versions/%d/rate-policies", params.ConfigID, params.ConfigVersion).
+		AddHeader("Content-Type", "application/json").
+		WithBody(params.JsonPayloadRaw).
+		Build()
+	if err != nil {
+		return nil, fmt.Errorf("failed to create CreateRatePolicy request: %w", err)
+	}
+
+	var result CreateRatePolicyResponse
+	resp, err := p.Exec(req, &result)
+	if err != nil {
+		return nil, fmt.Errorf("create rate policy request failed: %w", err)
+	}
+	defer session.CloseResponseBody(resp)
+
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
+		return nil, p.Error(resp)
+	}
+
+	return &result, nil
+}
+
+func (p *appsec) RemoveRatePolicy(ctx context.Context, params RemoveRatePolicyRequest) (*RemoveRatePolicyResponse, error) {
+	logger := p.Log(ctx)
+	logger.Debug("RemoveRatePolicy")
+
+	if err := params.Validate(); err != nil {
+		return nil, fmt.Errorf("%w: %s", ErrStructValidation, err.Error())
+	}
+
+	req, err := request.NewDelete(ctx, "/appsec/v1/configs/%d/versions/%d/rate-policies/%d", params.ConfigID, params.ConfigVersion, params.RatePolicyID).Build()
+	if err != nil {
+		return nil, fmt.Errorf("failed to create RemoveRatePolicy request: %w", err)
+	}
+
+	var result RemoveRatePolicyResponse
+	resp, err := p.Exec(req, &result)
+	if err != nil {
+		return nil, fmt.Errorf("remove rate policy request failed: %w", err)
+	}
+	defer session.CloseResponseBody(resp)
+
+	if resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusOK {
+		return nil, p.Error(resp)
+	}
+
+	return &result, nil
+}

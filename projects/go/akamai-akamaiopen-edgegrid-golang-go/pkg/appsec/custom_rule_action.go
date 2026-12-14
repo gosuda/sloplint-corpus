@@ -1,0 +1,209 @@
+package appsec
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+
+	"github.com/akamai/AkamaiOPEN-edgegrid-golang/v15/internal/request"
+	"github.com/akamai/AkamaiOPEN-edgegrid-golang/v15/pkg/session"
+	validation "github.com/go-ozzo/ozzo-validation/v4"
+)
+
+type (
+	// The CustomRuleAction interface supports retrieving and updating the actions for the custom
+	// rules of a configuration, or for a specific custom rule.
+	CustomRuleAction interface {
+		// GetCustomRuleActions returns a list of all configured custom rules for the specified configuration.
+		//
+		// See: https://techdocs.akamai.com/application-security/reference/get-custom-rules
+		GetCustomRuleActions(ctx context.Context, params GetCustomRuleActionsRequest) (*GetCustomRuleActionsResponse, error)
+
+		// GetCustomRuleAction returns a specified action of a custom rule.
+		//
+		// See: https://techdocs.akamai.com/application-security/reference/get-custom-rules
+		GetCustomRuleAction(ctx context.Context, params GetCustomRuleActionRequest) (*GetCustomRuleActionResponse, error)
+
+		// UpdateCustomRuleAction updates the action of a custom rule.
+		//
+		// See: https://techdocs.akamai.com/application-security/reference/put-custom-rule
+		UpdateCustomRuleAction(ctx context.Context, params UpdateCustomRuleActionRequest) (*UpdateCustomRuleActionResponse, error)
+	}
+
+	// GetCustomRuleActionsRequest is used to retrieve the custom rule actions for a configuration.
+	GetCustomRuleActionsRequest struct {
+		ConfigID int64  `json:"configId"`
+		Version  int64  `json:"version"`
+		PolicyID string `json:"policyId"`
+		RuleID   int    `json:"ruleId"`
+	}
+
+	// GetCustomRuleActionsResponse is returned from a call to GetCustomRuleActions.
+	GetCustomRuleActionsResponse []GetCustomRuleActionResponse
+
+	// GetCustomRuleActionRequest is used to retrieve the action for a custom rule.
+	GetCustomRuleActionRequest struct {
+		ConfigID int64  `json:"configId"`
+		Version  int64  `json:"version"`
+		PolicyID string `json:"policyId"`
+		RuleID   int    `json:"ruleId"`
+	}
+
+	// GetCustomRuleActionResponse is returned from a call to GetCustomRuleAction.
+	GetCustomRuleActionResponse struct {
+		Action                string `json:"action,omitempty"`
+		CanUseAdvancedActions bool   `json:"canUseAdvancedActions,omitempty"`
+		Link                  string `json:"link,omitempty"`
+		Name                  string `json:"name,omitempty"`
+		RuleID                int    `json:"ruleId,omitempty"`
+	}
+
+	// UpdateCustomRuleActionRequest is used to modify an existing custom rule.
+	UpdateCustomRuleActionRequest struct {
+		ConfigID int64  `json:"-"`
+		Version  int64  `json:"-"`
+		PolicyID string `json:"-"`
+		RuleID   int    `json:"-"`
+		Action   string `json:"action"`
+	}
+
+	// UpdateCustomRuleActionResponse is returned from a call to UpdateCustomRuleAction.
+	UpdateCustomRuleActionResponse struct {
+		Action                string `json:"action"`
+		CanUseAdvancedActions bool   `json:"canUseAdvancedActions"`
+		Link                  string `json:"link"`
+		Name                  string `json:"name"`
+		RuleID                int    `json:"ruleId"`
+	}
+)
+
+// Validate validates a GetCustomRuleActionRequest.
+func (v GetCustomRuleActionRequest) Validate() error {
+	return validation.Errors{
+		"ConfigID": validation.Validate(v.ConfigID, validation.Required),
+		"Version":  validation.Validate(v.Version, validation.Required),
+		"PolicyID": validation.Validate(v.PolicyID, validation.Required),
+	}.Filter()
+}
+
+// Validate validates a GetCustomRuleActionsRequest.
+func (v GetCustomRuleActionsRequest) Validate() error {
+	return validation.Errors{
+		"ConfigID": validation.Validate(v.ConfigID, validation.Required),
+		"Version":  validation.Validate(v.Version, validation.Required),
+		"PolicyID": validation.Validate(v.PolicyID, validation.Required),
+	}.Filter()
+}
+
+// Validate validates an UpdateCustomRuleActionRequest.
+func (v UpdateCustomRuleActionRequest) Validate() error {
+	return validation.Errors{
+		"ConfigID": validation.Validate(v.ConfigID, validation.Required),
+		"Version":  validation.Validate(v.Version, validation.Required),
+		"PolicyID": validation.Validate(v.PolicyID, validation.Required),
+		"ID":       validation.Validate(v.RuleID, validation.Required),
+	}.Filter()
+}
+
+func (a *appsec) GetCustomRuleAction(ctx context.Context, params GetCustomRuleActionRequest) (*GetCustomRuleActionResponse, error) {
+	logger := a.Log(ctx)
+	logger.Debug("GetCustomRuleAction")
+
+	if err := params.Validate(); err != nil {
+		return nil, fmt.Errorf("%w: %s", ErrStructValidation, err.Error())
+	}
+
+	var result GetCustomRuleActionResponse
+
+	req, err := request.NewGet(ctx, "/appsec/v1/configs/%d/versions/%d/security-policies/%s/custom-rules", params.ConfigID, params.Version, params.PolicyID).Build()
+	if err != nil {
+		return nil, fmt.Errorf("failed to create GetCustomRuleAction request: %w", err)
+	}
+
+	var results GetCustomRuleActionsResponse
+
+	resp, err := a.Exec(req, &results)
+	if err != nil {
+		return nil, fmt.Errorf("get custom rule action request failed: %w", err)
+	}
+	defer session.CloseResponseBody(resp)
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, a.Error(resp)
+	}
+
+	for _, val := range results {
+		if val.RuleID == params.RuleID {
+			result = val
+			return &result, nil
+		}
+	}
+
+	return &result, nil
+}
+
+func (a *appsec) GetCustomRuleActions(ctx context.Context, params GetCustomRuleActionsRequest) (*GetCustomRuleActionsResponse, error) {
+	logger := a.Log(ctx)
+	logger.Debug("GetCustomRuleActions")
+
+	if err := params.Validate(); err != nil {
+		return nil, fmt.Errorf("%w: %s", ErrStructValidation, err.Error())
+	}
+
+	req, err := request.NewGet(ctx, "/appsec/v1/configs/%d/versions/%d/security-policies/%s/custom-rules", params.ConfigID, params.Version, params.PolicyID).Build()
+	if err != nil {
+		return nil, fmt.Errorf("failed to create GetCustomRuleActions request: %w", err)
+	}
+
+	var result GetCustomRuleActionsResponse
+	resp, err := a.Exec(req, &result)
+	if err != nil {
+		return nil, fmt.Errorf("get custom rule actions request failed: %w", err)
+	}
+	defer session.CloseResponseBody(resp)
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, a.Error(resp)
+	}
+
+	if params.RuleID != 0 {
+		var filteredResult GetCustomRuleActionsResponse
+		for _, val := range result {
+			if val.RuleID == params.RuleID {
+				filteredResult = append(filteredResult, val)
+			}
+		}
+		return &filteredResult, nil
+	}
+
+	return &result, nil
+}
+
+func (a *appsec) UpdateCustomRuleAction(ctx context.Context, params UpdateCustomRuleActionRequest) (*UpdateCustomRuleActionResponse, error) {
+	logger := a.Log(ctx)
+	logger.Debug("UpdateCustomRuleAction")
+
+	if err := params.Validate(); err != nil {
+		return nil, fmt.Errorf("%w: %s", ErrStructValidation, err.Error())
+	}
+
+	req, err := request.NewPut(ctx, "/appsec/v1/configs/%d/versions/%d/security-policies/%s/custom-rules/%d", params.ConfigID, params.Version, params.PolicyID, params.RuleID).
+		WithBody(params).
+		Build()
+	if err != nil {
+		return nil, fmt.Errorf("failed to create UpdateCustomRuleAction request: %w", err)
+	}
+
+	var result UpdateCustomRuleActionResponse
+	resp, err := a.Exec(req, &result)
+	if err != nil {
+		return nil, fmt.Errorf("update custom rule action request failed: %w", err)
+	}
+	defer session.CloseResponseBody(resp)
+
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusNoContent {
+		return nil, a.Error(resp)
+	}
+
+	return &result, nil
+}

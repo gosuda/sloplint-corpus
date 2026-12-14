@@ -1,0 +1,357 @@
+package papi
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"strconv"
+
+	"github.com/akamai/AkamaiOPEN-edgegrid-golang/v15/internal/request"
+	"github.com/akamai/AkamaiOPEN-edgegrid-golang/v15/pkg/edgegriderr"
+	"github.com/akamai/AkamaiOPEN-edgegrid-golang/v15/pkg/session"
+	validation "github.com/go-ozzo/ozzo-validation/v4"
+)
+
+type (
+	// CreateIncludeVersionRequest contains parameters used to create a new include version
+	CreateIncludeVersionRequest struct {
+		IncludeID string
+		IncludeVersionRequest
+	}
+
+	// IncludeVersionRequest contains body parameters used to create a new include version
+	IncludeVersionRequest struct {
+		CreateFromVersion     int    `json:"createFromVersion"`
+		CreateFromVersionEtag string `json:"createFromVersionEtag,omitempty"`
+	}
+
+	// CreateIncludeVersionResponse represents a response object returned by CreateIncludeVersion
+	CreateIncludeVersionResponse struct {
+		VersionLink string
+		Version     int
+	}
+
+	// GetIncludeVersionRequest contains parameters used to get the include version
+	GetIncludeVersionRequest struct {
+		IncludeID  string
+		Version    int
+		ContractID string
+		GroupID    string
+	}
+
+	// ListIncludeVersionsRequest contains parameters used to list the include versions
+	ListIncludeVersionsRequest struct {
+		IncludeID  string
+		ContractID string
+		GroupID    string
+	}
+
+	// GetIncludeVersionResponse represents a response object returned by GetIncludeVersion
+	GetIncludeVersionResponse struct {
+		IncludeID       string         `json:"includeId"`
+		IncludeName     string         `json:"includeName"`
+		AccountID       string         `json:"accountId"`
+		ContractID      string         `json:"contractId"`
+		GroupID         string         `json:"groupId"`
+		AssetID         string         `json:"assetId"`
+		IncludeType     IncludeType    `json:"includeType"`
+		IncludeVersions Versions       `json:"versions"`
+		IncludeVersion  IncludeVersion `json:"-"`
+	}
+
+	// ListIncludeVersionsResponse represents a response object returned by ListIncludeVersions
+	ListIncludeVersionsResponse struct {
+		IncludeID       string      `json:"includeId"`
+		IncludeName     string      `json:"includeName"`
+		AccountID       string      `json:"accountId"`
+		ContractID      string      `json:"contractId"`
+		GroupID         string      `json:"groupId"`
+		AssetID         string      `json:"assetId"`
+		IncludeType     IncludeType `json:"includeType"`
+		IncludeVersions Versions    `json:"versions"`
+	}
+
+	// Versions represents IncludeVersions object
+	Versions struct {
+		Items []IncludeVersion `json:"items"`
+	}
+
+	// IncludeVersion represents an include version object
+	IncludeVersion struct {
+		UpdatedByUser    string        `json:"updatedByUser"`
+		UpdatedDate      string        `json:"updatedDate"`
+		ProductionStatus VersionStatus `json:"productionStatus"`
+		Etag             string        `json:"etag"`
+		ProductID        string        `json:"productId"`
+		Note             string        `json:"note,omitempty"`
+		RuleFormat       string        `json:"ruleFormat,omitempty"`
+		IncludeVersion   int           `json:"includeVersion"`
+		StagingStatus    VersionStatus `json:"stagingStatus"`
+	}
+
+	// ListAvailableCriteriaRequest contains parameters used to get available include version criteria
+	ListAvailableCriteriaRequest struct {
+		IncludeID string
+		Version   int
+	}
+
+	// AvailableCriteriaResponse represents a response object returned by ListIncludeVersionAvailableCriteria
+	AvailableCriteriaResponse struct {
+		ContractID        string            `json:"contractId"`
+		GroupID           string            `json:"groupId"`
+		ProductID         string            `json:"productId"`
+		RuleFormat        string            `json:"ruleFormat"`
+		AvailableCriteria AvailableCriteria `json:"criteria"`
+	}
+
+	// AvailableCriteria represents list of available criteria for the include version
+	AvailableCriteria struct {
+		Items []Criteria `json:"items"`
+	}
+
+	// Criteria represents available criteria object
+	Criteria struct {
+		Name       string `json:"name"`
+		SchemaLink string `json:"schemaLink"`
+	}
+
+	// ListAvailableBehaviorsRequest contains parameters used to get available include version behaviors
+	ListAvailableBehaviorsRequest struct {
+		IncludeID string
+		Version   int
+	}
+
+	// AvailableBehaviorsResponse represents a response object returned by GetIncludeVersionAvailableBehavior
+	AvailableBehaviorsResponse struct {
+		ContractID         string             `json:"contractId"`
+		GroupID            string             `json:"groupId"`
+		ProductID          string             `json:"productId"`
+		RuleFormat         string             `json:"ruleFormat"`
+		AvailableBehaviors AvailableBehaviors `json:"behaviors"`
+	}
+
+	// AvailableBehaviors represents list of available behaviors for the include version
+	AvailableBehaviors struct {
+		Items []Behavior `json:"items"`
+	}
+
+	// Behavior represents available behavior object
+	Behavior struct {
+		Name       string `json:"name"`
+		SchemaLink string `json:"schemaLink"`
+	}
+)
+
+// Validate validates CreateIncludeVersionRequest
+func (i CreateIncludeVersionRequest) Validate() error {
+	return edgegriderr.ParseValidationErrors(validation.Errors{
+		"IncludeID":         validation.Validate(i.IncludeID, validation.Required),
+		"CreateFromVersion": validation.Validate(i.CreateFromVersion, validation.Required),
+	})
+}
+
+// Validate validates GetIncludeVersionRequest
+func (i GetIncludeVersionRequest) Validate() error {
+	return edgegriderr.ParseValidationErrors(validation.Errors{
+		"IncludeID":  validation.Validate(i.IncludeID, validation.Required),
+		"Version":    validation.Validate(i.Version, validation.Required),
+		"ContractID": validation.Validate(i.ContractID, validation.Required),
+		"GroupID":    validation.Validate(i.GroupID, validation.Required),
+	})
+}
+
+// Validate validates ListIncludeVersionsRequest
+func (i ListIncludeVersionsRequest) Validate() error {
+	return edgegriderr.ParseValidationErrors(validation.Errors{
+		"IncludeID":  validation.Validate(i.IncludeID, validation.Required),
+		"ContractID": validation.Validate(i.ContractID, validation.Required),
+		"GroupID":    validation.Validate(i.GroupID, validation.Required),
+	})
+}
+
+// Validate validates ListAvailableCriteriaRequest
+func (i ListAvailableCriteriaRequest) Validate() error {
+	return edgegriderr.ParseValidationErrors(validation.Errors{
+		"IncludeID": validation.Validate(i.IncludeID, validation.Required),
+		"Version":   validation.Validate(i.Version, validation.Required),
+	})
+}
+
+// Validate validates ListAvailableBehaviorsRequest
+func (i ListAvailableBehaviorsRequest) Validate() error {
+	return edgegriderr.ParseValidationErrors(validation.Errors{
+		"IncludeID": validation.Validate(i.IncludeID, validation.Required),
+		"Version":   validation.Validate(i.Version, validation.Required),
+	})
+}
+
+var (
+	// ErrCreateIncludeVersion is returned in case an error occurs on CreateIncludeVersion operation
+	ErrCreateIncludeVersion = errors.New("create an include version")
+	// ErrGetIncludeVersion is returned in case an error occurs on GetIncludeVersion operation
+	ErrGetIncludeVersion = errors.New("get an include version")
+	// ErrListIncludeVersions is returned in case an error occurs on ListIncludeVersions operation
+	ErrListIncludeVersions = errors.New("list include versions")
+	// ErrListIncludeVersionAvailableCriteria is returned in case an error occurs on ListIncludeVersionAvailableCriteria operation
+	ErrListIncludeVersionAvailableCriteria = errors.New("list include version available criteria")
+	// ErrListIncludeVersionAvailableBehaviors is returned in case an error occurs on ListIncludeVersionAvailableBehaviors operation
+	ErrListIncludeVersionAvailableBehaviors = errors.New("list include version available behaviors")
+)
+
+func (p *papi) CreateIncludeVersion(ctx context.Context, params CreateIncludeVersionRequest) (*CreateIncludeVersionResponse, error) {
+	logger := p.Log(ctx)
+	logger.Debug("CreateIncludeVersion")
+
+	if err := params.Validate(); err != nil {
+		return nil, fmt.Errorf("%s: %w: %s", ErrCreateIncludeVersion, ErrStructValidation, err)
+	}
+
+	req, err := request.NewPost(ctx, "/papi/v1/includes/%s/versions", params.IncludeID).
+		WithBody(params.IncludeVersionRequest).
+		Build()
+	if err != nil {
+		return nil, fmt.Errorf("%w: failed to create request: %s", ErrCreateIncludeVersion, err)
+	}
+
+	var result CreateIncludeVersionResponse
+	resp, err := p.Exec(req, &result)
+	if err != nil {
+		return nil, fmt.Errorf("%w: request failed: %s", ErrCreateIncludeVersion, err)
+	}
+	defer session.CloseResponseBody(resp)
+
+	if resp.StatusCode != http.StatusCreated {
+		return nil, fmt.Errorf("%s: %w", ErrCreateIncludeVersion, p.Error(resp))
+	}
+
+	id, err := ResponseLinkParse(result.VersionLink)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w: %s", ErrCreateIncludeVersion, ErrInvalidResponseLink, err)
+	}
+	result.Version, err = strconv.Atoi(id)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w: %s", ErrCreateIncludeVersion, ErrInvalidResponseLink, err)
+	}
+
+	return &result, nil
+}
+
+func (p *papi) GetIncludeVersion(ctx context.Context, params GetIncludeVersionRequest) (*GetIncludeVersionResponse, error) {
+	logger := p.Log(ctx)
+	logger.Debug("GetIncludeVersion")
+
+	if err := params.Validate(); err != nil {
+		return nil, fmt.Errorf("%s: %w: %s", ErrGetIncludeVersion, ErrStructValidation, err)
+	}
+
+	req, err := request.NewGet(ctx, "/papi/v1/includes/%s/versions/%d", params.IncludeID, params.Version).
+		AddQueryParam("contractId", params.ContractID).
+		AddQueryParam("groupId", params.GroupID).
+		Build()
+	if err != nil {
+		return nil, fmt.Errorf("%w: failed to create request: %s", ErrGetIncludeVersion, err)
+	}
+
+	var result GetIncludeVersionResponse
+	resp, err := p.Exec(req, &result)
+	if err != nil {
+		return nil, fmt.Errorf("%w: request failed: %s", ErrGetIncludeVersion, err)
+	}
+	defer session.CloseResponseBody(resp)
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("%s: %w", ErrGetIncludeVersion, p.Error(resp))
+	}
+
+	if len(result.IncludeVersions.Items) == 0 {
+		return nil, fmt.Errorf("%s: %w: IncludeID: %s", ErrGetIncludeVersion, ErrNotFound, params.IncludeID)
+	}
+	result.IncludeVersion = result.IncludeVersions.Items[0]
+
+	return &result, nil
+}
+
+func (p *papi) ListIncludeVersions(ctx context.Context, params ListIncludeVersionsRequest) (*ListIncludeVersionsResponse, error) {
+	logger := p.Log(ctx)
+	logger.Debug("ListIncludeVersions")
+
+	if err := params.Validate(); err != nil {
+		return nil, fmt.Errorf("%s: %w: %s", ErrListIncludeVersions, ErrStructValidation, err)
+	}
+
+	req, err := request.NewGet(ctx, "/papi/v1/includes/%s/versions", params.IncludeID).
+		AddQueryParam("contractId", params.ContractID).
+		AddQueryParam("groupId", params.GroupID).
+		Build()
+	if err != nil {
+		return nil, fmt.Errorf("%w: failed to create request: %s", ErrListIncludeVersions, err)
+	}
+
+	var result ListIncludeVersionsResponse
+	resp, err := p.Exec(req, &result)
+	if err != nil {
+		return nil, fmt.Errorf("%w: request failed: %s", ErrListIncludeVersions, err)
+	}
+	defer session.CloseResponseBody(resp)
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("%s: %w", ErrListIncludeVersions, p.Error(resp))
+	}
+
+	return &result, nil
+}
+
+func (p *papi) ListIncludeVersionAvailableCriteria(ctx context.Context, params ListAvailableCriteriaRequest) (*AvailableCriteriaResponse, error) {
+	logger := p.Log(ctx)
+	logger.Debug("ListIncludeVersionAvailableCriteria")
+
+	if err := params.Validate(); err != nil {
+		return nil, fmt.Errorf("%s: %w: %s", ErrListIncludeVersionAvailableCriteria, ErrStructValidation, err)
+	}
+
+	req, err := request.NewGet(ctx, "/papi/v1/includes/%s/versions/%d/available-criteria", params.IncludeID, params.Version).Build()
+	if err != nil {
+		return nil, fmt.Errorf("%w: failed to create request: %s", ErrListIncludeVersionAvailableCriteria, err)
+	}
+
+	var result AvailableCriteriaResponse
+	resp, err := p.Exec(req, &result)
+	if err != nil {
+		return nil, fmt.Errorf("%w: request failed: %s", ErrListIncludeVersionAvailableCriteria, err)
+	}
+	defer session.CloseResponseBody(resp)
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("%s: %w", ErrListIncludeVersionAvailableCriteria, p.Error(resp))
+	}
+
+	return &result, nil
+}
+
+func (p *papi) ListIncludeVersionAvailableBehaviors(ctx context.Context, params ListAvailableBehaviorsRequest) (*AvailableBehaviorsResponse, error) {
+	logger := p.Log(ctx)
+	logger.Debug("ListIncludeVersionAvailableBehaviors")
+
+	if err := params.Validate(); err != nil {
+		return nil, fmt.Errorf("%s: %w: %s", ErrListIncludeVersionAvailableBehaviors, ErrStructValidation, err)
+	}
+
+	req, err := request.NewGet(ctx, "/papi/v1/includes/%s/versions/%d/available-behaviors", params.IncludeID, params.Version).Build()
+	if err != nil {
+		return nil, fmt.Errorf("%w: failed to create request: %s", ErrListIncludeVersionAvailableBehaviors, err)
+	}
+
+	var result AvailableBehaviorsResponse
+	resp, err := p.Exec(req, &result)
+	if err != nil {
+		return nil, fmt.Errorf("%w: request failed: %s", ErrListIncludeVersionAvailableBehaviors, err)
+	}
+	defer session.CloseResponseBody(resp)
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("%s: %w", ErrListIncludeVersionAvailableBehaviors, p.Error(resp))
+	}
+
+	return &result, nil
+}
