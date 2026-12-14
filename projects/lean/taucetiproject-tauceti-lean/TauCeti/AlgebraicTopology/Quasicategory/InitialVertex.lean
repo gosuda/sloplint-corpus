@@ -1,0 +1,287 @@
+/-
+Copyright (c) 2026 The Tau Ceti contributors. All rights reserved.
+Released under Apache 2.0 license as described in the file LICENSE.
+Authors: The Tau Ceti contributors
+-/
+module
+
+public import TauCeti.AlgebraicTopology.Quasicategory.TerminalVertex
+public import TauCeti.AlgebraicTopology.SimplicialSet.AnodyneExtensions.LeftRight.Join
+public import TauCeti.AlgebraicTopology.SimplicialSet.Coslice
+public import TauCeti.AlgebraicTopology.SimplicialSet.Join.Pushout
+public import TauCeti.AlgebraicTopology.SimplicialSet.Nerve.Op
+public import TauCeti.AlgebraicTopology.SimplicialSet.TrivialFibration
+
+/-!
+# Initial vertices of simplicial sets
+
+A vertex `x` of a simplicial set `X` is initial (`SSet.IsInitialVertex`) if it is a terminal vertex
+of the opposite simplicial set `Xᵒᵖ` (`SSet.IsTerminalVertex`), which reverses the order of the
+vertices of every simplex. This is the definition of an initial object of a quasicategory in
+Higher Topos Theory, and colimits of diagrams in a quasicategory are the initial vertices of its
+coslices.
+
+Equivalently, every simplex boundary whose first vertex is `x` extends to a simplex
+(`SSet.isInitialVertex_iff`). This criterion uses reversal of simplex boundaries. Equivalently, the
+projection `X_{x/} ⟶ X` from the coslice under `x` is a trivial fibration
+(`SSet.isInitialVertex_iff_rlp_monomorphisms_π`): it is the opposite of the projection from the
+slice of `Xᵒᵖ` over `x`, which is a trivial fibration exactly when `x` is terminal in `Xᵒᵖ`.
+
+Through the identification of the edges and `2`-simplices of `Xᵒᵖ` with those of `X`
+(`SSet.Edge.opEquiv`, `SSet.Edge.CompStruct.opEquiv`), the properties of terminal vertices give
+an edge from an initial vertex to every vertex (`SSet.IsInitialVertex.nonempty_edge`), a
+`2`-simplex filling every triangle starting at an initial vertex
+(`SSet.IsInitialVertex.nonempty_compStruct`), and inverses of the edges between initial vertices
+(`SSet.IsInitialVertex.nonempty_invStruct`), so that initial vertices are unique up to
+equivalence. Conversely, terminal vertices of `X` are the initial vertices of `Xᵒᵖ`
+(`SSet.isInitialVertex_op_iff`). Since the nerve of `Cᵒᵖ` is the opposite of the nerve of `C`
+(`CategoryTheory.nerve.opIso`), a vertex of the nerve of a category is initial exactly when it is
+an initial object (`CategoryTheory.nerve.isInitialVertex_iff`), and the first vertex of `Δ[n]` is
+initial (`SSet.stdSimplex.isInitialVertex_zero`). Every vertex of a terminal simplicial set, such
+as `Δ[0]`, is initial (`SSet.isInitialVertex_of_isTerminal`). Trivial fibrations preserve and
+reflect initial vertices (`SSet.isInitialVertex_app_iff_of_rlp_monomorphisms`). Cocones under a
+span `Λ[2, 0] ⟶ Y` whose source is an initial vertex are, up to a trivial fibration, pairs of
+cocones under its two targets with a common cone point (`SSet.coslice.rlp_lift_map_horn₂₀`).
+
+## References
+
+* J. Lurie, *Higher Topos Theory*, §1.2.12 (initial and final objects) and §4.2.3.
+-/
+
+public section
+
+universe v u
+
+open CategoryTheory Limits Opposite Simplicial
+
+namespace SSet
+
+variable {X Y : SSet.{u}}
+
+/-- A vertex `x` of a simplicial set `X` is *initial* if it is a terminal vertex
+(`SSet.IsTerminalVertex`) of the opposite simplicial set `Xᵒᵖ`, which reverses the order of the
+vertices of every simplex. -/
+def IsInitialVertex (x : X _⦋0⦌) : Prop :=
+  X.op.IsTerminalVertex (X.opObjEquiv.symm x)
+
+lemma isInitialVertex_iff_isTerminalVertex_op (x : X _⦋0⦌) :
+    X.IsInitialVertex x ↔ X.op.IsTerminalVertex (X.opObjEquiv.symm x) :=
+  Iff.rfl
+
+/-- The terminal vertices of a simplicial set `X` are the initial vertices of `Xᵒᵖ`. -/
+lemma isInitialVertex_op_iff (x : X _⦋0⦌) :
+    X.op.IsInitialVertex (X.opObjEquiv.symm x) ↔ X.IsTerminalVertex x :=
+  isTerminalVertex_iff_of_iso (opFunctorCompOpFunctorIso.app X).symm x
+
+/-- A vertex is initial exactly when every simplex boundary starting at that vertex extends
+across the simplex. The condition uses the first vertex of the boundary. -/
+lemma isInitialVertex_iff (x : X _⦋0⦌) :
+    X.IsInitialVertex x ↔ ∀ ⦃n : ℕ⦄ (σ₀ : (∂Δ[n + 1] : SSet) ⟶ X),
+      σ₀.app _ (boundary.vertex n 0) = x →
+        ∃ σ : Δ[n + 1] ⟶ X, σ₀ = ∂Δ[n + 1].ι ≫ σ := by
+  constructor
+  · intro hx n σ₀ hσ₀
+    rw [isInitialVertex_iff_isTerminalVertex_op, isTerminalVertex_iff] at hx
+    let τ₀ := (boundary.opIso (n + 1)).inv ≫ opFunctor.map σ₀
+    obtain ⟨τ, hτ⟩ := hx τ₀ (by
+      rw [yonedaEquiv_comp, ← NatTrans.naturality_apply, boundary.map_const_yonedaEquiv_ι]
+      simp only [τ₀, NatTrans.comp_app, ConcreteCategory.comp_apply]
+      simp [opFunctor_map, hσ₀])
+    exact (boundary.exists_extension_iff_op σ₀).2 ⟨τ, hτ⟩
+  · intro hx
+    rw [isInitialVertex_iff_isTerminalVertex_op, isTerminalVertex_iff]
+    intro n σ₀ hσ₀
+    let τ₀ := (boundary.opIso (n + 1)).inv ≫ opFunctor.map σ₀ ≫
+      opFunctorCompOpFunctorIso.hom.app X
+    have hlast : σ₀.app _ (boundary.vertex n (Fin.last (n + 1))) = opObjEquiv.symm x := by
+      rw [yonedaEquiv_comp, ← NatTrans.naturality_apply, boundary.map_const_yonedaEquiv_ι]
+        at hσ₀
+      simpa using hσ₀
+    obtain ⟨τ, hτ⟩ := hx τ₀ (by
+      simp only [τ₀, NatTrans.comp_app, ConcreteCategory.comp_apply]
+      simp [opFunctor_map, hlast])
+    apply (boundary.exists_extension_iff_op σ₀).2
+    refine ⟨τ ≫ opFunctorCompOpFunctorIso.inv.app X, ?_⟩
+    rw [← Category.assoc, ← hτ]
+    simp [τ₀]
+
+namespace IsInitialVertex
+
+variable {x : X _⦋0⦌}
+
+/-- An initial vertex has an edge to every vertex. -/
+lemma nonempty_edge (hx : X.IsInitialVertex x) (y : X _⦋0⦌) : Nonempty (X.Edge x y) :=
+  (IsTerminalVertex.nonempty_edge hx (X.opObjEquiv.symm y)).map Edge.opEquiv.symm
+
+/-- Every triangle whose first vertex is initial is filled by a `2`-simplex. In particular, any two
+edges from an initial vertex to a vertex are homotopic. -/
+lemma nonempty_compStruct (hx : X.IsInitialVertex x) {x₁ x₂ : X _⦋0⦌} (e₀₁ : X.Edge x x₁)
+    (e₁₂ : X.Edge x₁ x₂) (e₀₂ : X.Edge x x₂) : Nonempty (Edge.CompStruct e₀₁ e₁₂ e₀₂) :=
+  (IsTerminalVertex.nonempty_compStruct hx (Edge.opEquiv e₁₂) (Edge.opEquiv e₀₁)
+    (Edge.opEquiv e₀₂)).map Edge.CompStruct.opEquiv.symm
+
+/-- Every edge between initial vertices is invertible. Thus initial vertices are unique up to
+equivalence. -/
+lemma nonempty_invStruct (hx : X.IsInitialVertex x) {x' : X _⦋0⦌}
+    (hx' : X.IsInitialVertex x') (e : X.Edge x x') : Nonempty e.InvStruct := by
+  obtain ⟨e'⟩ := hx'.nonempty_edge x
+  obtain ⟨h⟩ := hx.nonempty_compStruct e e' (.id x)
+  obtain ⟨h'⟩ := hx'.nonempty_compStruct e' e (.id x')
+  exact ⟨⟨e', h, h'⟩⟩
+
+/-- Initial vertices are preserved by isomorphisms of simplicial sets. -/
+lemma map_iso (hx : X.IsInitialVertex x) (e : X ≅ Y) : Y.IsInitialVertex (e.hom.app _ x) :=
+  IsTerminalVertex.map_iso hx (opFunctor.mapIso e)
+
+end IsInitialVertex
+
+/-- Initial vertices correspond under isomorphisms of simplicial sets. -/
+lemma isInitialVertex_iff_of_iso (e : X ≅ Y) (x : X _⦋0⦌) :
+    Y.IsInitialVertex (e.hom.app _ x) ↔ X.IsInitialVertex x :=
+  isTerminalVertex_iff_of_iso (opFunctor.mapIso e) _
+
+open MorphismProperty in
+/-- **A vertex `x` is initial exactly when the projection `X_{x/} ⟶ X` from the coslice under `x`
+is a trivial fibration**: it has the right lifting property with respect to all monomorphisms.
+Through `SSet.coslice.opSliceIso`, this projection is the opposite of the projection from the slice
+of `Xᵒᵖ` over `x` (`SSet.coslice.opSliceIso_inv_comp_π`), so this is the criterion
+`SSet.isTerminalVertex_iff_rlp_monomorphisms_π` for the terminal vertex `x` of `Xᵒᵖ`. -/
+theorem isInitialVertex_iff_rlp_monomorphisms_π (x : X _⦋0⦌) :
+    X.IsInitialVertex x ↔
+      (monomorphisms SSet.{u}).rlp (coslice.π (yonedaEquiv.symm x)) := by
+  -- Restricting along `Δ[0] ≅ Δ[0]ᵒᵖ` identifies the slice of `Xᵒᵖ` over the opposite of
+  -- `yonedaEquiv.symm x` with the slice over the vertex `x` of `Xᵒᵖ`, compatibly with projections.
+  have hq : (stdSimplex.opIso ⦋0⦌).inv ≫ opFunctor.map (yonedaEquiv.symm x) ≫ 𝟙 X.op =
+      yonedaEquiv.symm (X.opObjEquiv.symm x) := by
+    rw [Category.comp_id, stdSimplex.opIso_inv_comp_opFunctor_map_yonedaEquiv_symm]
+  have h := slice.map_π _ _ hq
+  rw [Category.comp_id] at h
+  rw [isInitialVertex_iff_isTerminalVertex_op, isTerminalVertex_iff_rlp_monomorphisms_π,
+    ← cancel_left_of_respectsIso (monomorphisms SSet.{u}).rlp (slice.map _ _ hq), h,
+    ← rlp_monomorphisms_opFunctor_map_iff,
+    ← cancel_right_of_respectsIso (monomorphisms SSet.{u}).rlp _
+      (opFunctorCompOpFunctorIso.hom.app X),
+    ← coslice.opSliceIso_inv_comp_π, cancel_left_of_respectsIso (monomorphisms SSet.{u}).rlp]
+
+/-- Every vertex of a terminal simplicial set, such as `Δ[0]`, is initial. -/
+lemma isInitialVertex_of_isTerminal (hX : IsTerminal X) (x : X _⦋0⦌) : X.IsInitialVertex x :=
+  (isInitialVertex_iff x).2 fun _ _ _ ↦ ⟨hX.from _, hX.hom_ext _ _⟩
+
+open MorphismProperty in
+/-- **Trivial fibrations preserve and reflect initial vertices**: for a map `f : X ⟶ Y` with the
+right lifting property with respect to all monomorphisms, a vertex `x` of `X` is initial exactly
+when `f x` is initial in `Y`. -/
+theorem isInitialVertex_app_iff_of_rlp_monomorphisms {f : X ⟶ Y}
+    (hf : (monomorphisms SSet.{u}).rlp f) (x : X _⦋0⦌) :
+    Y.IsInitialVertex (f.app _ x) ↔ X.IsInitialVertex x := by
+  simp only [isInitialVertex_iff]
+  constructor
+  · intro h n σ₀ hσ₀
+    obtain ⟨σ, hσ⟩ := h (σ₀ ≫ f) (by simp [hσ₀])
+    have := hf _ (monomorphisms.infer_property ∂Δ[n + 1].ι)
+    have sq : CommSq σ₀ ∂Δ[n + 1].ι f σ := ⟨hσ⟩
+    exact ⟨sq.lift, sq.fac_left.symm⟩
+  · intro h n τ₀ hτ₀
+    -- Lift the boundary `τ₀` to `X`, starting at `x`, and extend the lift by initiality of `x`.
+    let v : Δ[0] ⟶ (∂Δ[n + 1] : SSet.{u}) := yonedaEquiv.symm (boundary.vertex n 0)
+    have : Mono v := stdSimplex.isTerminalObj₀.mono_from v
+    have := hf _ (monomorphisms.infer_property v)
+    have sq₀ : CommSq (yonedaEquiv.symm x) v f τ₀ := ⟨by
+      apply yonedaEquiv.injective
+      simp [v, hτ₀]⟩
+    have h₀ := congrArg yonedaEquiv sq₀.fac_left
+    rw [yonedaEquiv_comp, Equiv.apply_symm_apply, Equiv.apply_symm_apply] at h₀
+    obtain ⟨σ, hσ⟩ := h sq₀.lift h₀
+    exact ⟨σ ≫ f, by rw [← sq₀.fac_right, hσ, Category.assoc]⟩
+
+namespace coslice
+
+open MorphismProperty
+
+/-- **Cocones under a span with an initial source.** Let `s : Λ[2, 0] ⟶ Y` be a span whose source,
+the vertex `0`, is an initial vertex of `Y`. Then restricting cocones under `s` to pairs of
+cocones under its other two vertices `1` and `2` with the same cone point is a trivial
+fibration. -/
+theorem rlp_lift_map_horn₂₀ {s : (Λ[2, 0] : SSet.{u}) ⟶ Y}
+    (hs : Y.IsInitialVertex (yonedaEquiv (stdSimplex.δ 1 ≫ horn₂₀.ι₀₁ ≫ s))) :
+    (monomorphisms SSet.{u}).rlp (pullback.lift
+      (map (q := stdSimplex.δ 0 ≫ horn₂₀.ι₀₁ ≫ s) (stdSimplex.δ 0 ≫ horn₂₀.ι₀₁) (𝟙 Y) (by simp))
+      (map (q := stdSimplex.δ 0 ≫ horn₂₀.ι₀₂ ≫ s) (stdSimplex.δ 0 ≫ horn₂₀.ι₀₂) (𝟙 Y) (by simp))
+      (by rw [map_π, map_π]) : coslice s ⟶ pullback (π (stdSimplex.δ 0 ≫ horn₂₀.ι₀₁ ≫ s))
+        (π (stdSimplex.δ 0 ≫ horn₂₀.ι₀₂ ≫ s))) := by
+  set x : Δ[0] ⟶ Y := stdSimplex.δ 1 ≫ horn₂₀.ι₀₁ ≫ s with hx_def
+  have hx : (monomorphisms SSet.{u}).rlp (π x) := by
+    rwa [isInitialVertex_iff_rlp_monomorphisms_π, Equiv.symm_apply_apply] at hs
+  -- The two edges of the span, as maps `c₁ c₂ : Δ[0] ⋆ Δ[0] ⟶ Λ[2, 0]` out of the vertex `0`.
+  set c₁ := (join.stdSimplexIso 0 0).hom ≫ horn₂₀.ι₀₁ with hc₁_def
+  set c₂ := (join.stdSimplexIso 0 0).hom ≫ horn₂₀.ι₀₂ with hc₂_def
+  have hl₁ : join.inl _ _ ≫ c₁ = stdSimplex.δ 1 ≫ horn₂₀.ι₀₁ := by
+    rw [hc₁_def, join.inl_comp_stdSimplexIso_zero_zero_hom_assoc]
+  have hl₂ : join.inl _ _ ≫ c₂ = stdSimplex.δ 1 ≫ horn₂₀.ι₀₁ := by
+    rw [hc₂_def, join.inl_comp_stdSimplexIso_zero_zero_hom_assoc, horn₂₀.isPushout.w]
+  have hr₁ : join.inr _ _ ≫ c₁ = stdSimplex.δ 0 ≫ horn₂₀.ι₀₁ := by
+    rw [hc₁_def, join.inr_comp_stdSimplexIso_zero_zero_hom_assoc]
+  have hr₂ : join.inr _ _ ≫ c₂ = stdSimplex.δ 0 ≫ horn₂₀.ι₀₂ := by
+    rw [hc₂_def, join.inr_comp_stdSimplexIso_zero_zero_hom_assoc]
+  -- Cocones under `s` are pairs of cocones under its edges which agree on the vertex `0`, and
+  -- cocones under an edge out of the initial vertex `x` are cocones under its target.
+  have hP := isPullback_map_of_isPushout join.isPushout_horn₂₀ (p := s) (pB := c₁ ≫ s)
+    (pD := c₂ ≫ s) (pA := x) (by rw [Category.comp_id]) (by rw [Category.comp_id])
+    (by rw [Category.comp_id, reassoc_of% hl₁]) (by rw [Category.comp_id, reassoc_of% hl₂])
+  let G₁ : coslice (c₁ ≫ s) ⟶ pullback (π x) (π (stdSimplex.δ 0 ≫ horn₂₀.ι₀₁ ≫ s)) :=
+    pullback.lift (map (join.inl _ _) (𝟙 Y) (by rw [Category.comp_id, reassoc_of% hl₁]))
+      (map (join.inr _ _) (𝟙 Y) (by rw [Category.comp_id, reassoc_of% hr₁]))
+      (by rw [map_π, map_π])
+  let G₂ : coslice (c₂ ≫ s) ⟶ pullback (π x) (π (stdSimplex.δ 0 ≫ horn₂₀.ι₀₂ ≫ s)) :=
+    pullback.lift (map (join.inl _ _) (𝟙 Y) (by rw [Category.comp_id, reassoc_of% hl₂]))
+      (map (join.inr _ _) (𝟙 Y) (by rw [Category.comp_id, reassoc_of% hr₂]))
+      (by rw [map_π, map_π])
+  have F₁ : (monomorphisms SSet.{u}).rlp G₁ :=
+    rlp_lift_map_inl_map_inr hx (c₁ ≫ s) (by rw [reassoc_of% hl₁]) (by rw [reassoc_of% hr₁])
+  have F₂ : (monomorphisms SSet.{u}).rlp G₂ :=
+    rlp_lift_map_inl_map_inr hx (c₂ ≫ s) (by rw [reassoc_of% hl₂]) (by rw [reassoc_of% hr₂])
+  -- The restrictions of cocones under `s` to the vertices `1` and `2` factor through its edges.
+  have f₁ : (map c₁ (𝟙 Y) (by rw [Category.comp_id]) : coslice s ⟶ coslice (c₁ ≫ s)) ≫
+      map (join.inr _ _) (𝟙 Y) (by rw [Category.comp_id, reassoc_of% hr₁]) =
+      map (q := stdSimplex.δ 0 ≫ horn₂₀.ι₀₁ ≫ s) (stdSimplex.δ 0 ≫ horn₂₀.ι₀₁) (𝟙 Y) (by simp) :=
+    map_comp_map_eq _ _ hr₁ (Category.id_comp _) _
+  have f₂ : (map c₂ (𝟙 Y) (by rw [Category.comp_id]) : coslice s ⟶ coslice (c₂ ≫ s)) ≫
+      map (join.inr _ _) (𝟙 Y) (by rw [Category.comp_id, reassoc_of% hr₂]) =
+      map (q := stdSimplex.δ 0 ≫ horn₂₀.ι₀₂ ≫ s) (stdSimplex.δ 0 ≫ horn₂₀.ι₀₂) (𝟙 Y) (by simp) :=
+    map_comp_map_eq _ _ hr₂ (Category.id_comp _) _
+  convert rlp_lift_of_isPullback hP hx ((map_π _ _ _).trans (map_π _ _ _).symm)
+    ((map_π _ _ _).trans (map_π _ _ _).symm) F₁ F₂ using 1
+  exact pullback.hom_ext (by rw [pullback.lift_fst, pullback.lift_fst, f₁])
+    (by rw [pullback.lift_snd, pullback.lift_snd, f₂])
+
+end coslice
+
+end SSet
+
+namespace CategoryTheory.nerve
+
+open SSet
+
+/-- A vertex of the nerve of a category is initial exactly when it is an initial object of the
+category. -/
+theorem isInitialVertex_iff {C : Type u} [Category.{v} C] (x : C) :
+    (nerve C).IsInitialVertex (nerveEquiv.symm x) ↔ Nonempty (IsInitial x) := by
+  -- The vertex `x` of `(nerve C)ᵒᵖ` is the vertex `op x` of `nerve Cᵒᵖ`.
+  have h := isTerminalVertex_iff_of_iso (opIso C) (nerveEquiv.symm (op x))
+  rw [opIso_hom_app_nerveEquiv_symm, nerve.isTerminalVertex_iff] at h
+  exact h.trans ⟨fun ⟨h⟩ ↦ ⟨h.unop⟩, fun ⟨h⟩ ↦ ⟨h.op⟩⟩
+
+end CategoryTheory.nerve
+
+namespace SSet.stdSimplex
+
+/-- The first vertex of the standard simplex `Δ[n]` is initial. -/
+theorem isInitialVertex_zero (n : ℕ) :
+    (Δ[n] : SSet.{u}).IsInitialVertex (obj₀Equiv.symm 0) := by
+  rw [isInitialVertex_iff_isTerminalVertex_op, ← isTerminalVertex_iff_of_iso (opIso ⦋n⦌)]
+  -- Reversing the vertices of `Δ[n]` exchanges its first and last vertices.
+  convert isTerminalVertex_last.{u} n
+  ext i
+  simp [stdSimplex.opObjEquiv_apply]
+
+end SSet.stdSimplex

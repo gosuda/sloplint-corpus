@@ -1,0 +1,130 @@
+/-
+Copyright (c) 2026 The Tau Ceti contributors. All rights reserved.
+Released under Apache 2.0 license as described in the file LICENSE.
+Authors: The Tau Ceti contributors
+-/
+module
+
+public import Mathlib.Order.Bounds.Defs
+public import Mathlib.Order.Preorder.Chain
+public import Mathlib.Data.Finset.Basic
+public import Mathlib.Order.Preorder.Finite
+
+/-!
+# Finite chains: extrema and injectivity
+
+A chain need not have a greatest element, and a finite set need not have one either, but a finite
+chain always does: comparability upgrades a maximal element to a greatest one. Dually, a minimal
+element of a finite chain is least.
+
+For these extremum results (`IsChain.exists_isGreatest`, `IsChain.exists_isLeast` and
+`Finset.exists_max_image_of_forall_comparable`) the order is an arbitrary reflexive transitive `≤`
+rather than a `Preorder`, matching the level of `Set.Finite.exists_maximal` and
+`Set.Finite.exists_minimal`, so they also apply to a relation carrying no `Preorder` instance.
+Every preorder supplies both instances. `Finset.exists_forall_of_isChain` states the greatest
+element for a reflexive transitive relation `r` written as such, for relations that are not the
+`≤` of their type.
+
+The file also records that a function strictly monotone on a chain is injective on it and reflects
+the order on it; these lemmas assume a partial order on the domain. Finally, monotone Boolean
+functions on a finite chain are compared by the number of elements where they are false.
+
+## Main results
+
+* `IsChain.exists_isGreatest`: a nonempty finite chain has a greatest element.
+* `IsChain.exists_isLeast`: a nonempty finite chain has a least element.
+* `IsChain.decidableFinset`: being a chain for a decidable relation is decidable on finite sets.
+* `IsChain.injOn_of_strictMonoOn`: a strictly monotone function is injective on a chain.
+* `IsChain.le_iff_le_of_strictMonoOn`: a strictly monotone function reflects the order on a chain.
+* `IsChain.card_filter_eq_false_lt`: if the monotone Boolean function `f` is false and `g` is true
+  at some element of a finite chain, then `g` is false at fewer elements of the chain than `f`.
+* `Finset.exists_forall_of_isChain`: a nonempty finite set that is a chain for a reflexive
+  transitive relation `r` has an element above all its elements for `r`.
+* `Finset.exists_max_image_of_forall_comparable`: a nonempty finite set on which a function to a
+  reflexive transitive order takes pairwise comparable values has a point where the value is
+  greatest.
+-/
+
+public section
+
+namespace IsChain
+
+/-- Whether a finite set is a chain for a decidable relation is decidable. -/
+instance decidableFinset {α : Type*} [DecidableEq α] {r : α → α → Prop} [DecidableRel r]
+    {s : Finset α} : Decidable (IsChain r (s : Set α)) :=
+  decidable_of_iff' (∀ x ∈ s, ∀ y ∈ s, x ≠ y → r x y ∨ r y x) Iff.rfl
+
+variable {α : Type*} [LE α] [IsTrans α (· ≤ ·)] [Std.Refl (· ≤ · : α → α → Prop)] {s : Set α}
+
+/-- A nonempty finite chain has a greatest element. -/
+theorem exists_isGreatest (hchain : IsChain (· ≤ ·) s) (hfin : s.Finite) (hne : s.Nonempty) :
+    ∃ a, IsGreatest s a := by
+  obtain ⟨a, hmax⟩ := hfin.exists_maximal hne
+  exact ⟨a, hmax.prop, fun b hb => (hchain.total hb hmax.prop).elim id (hmax.le_of_ge hb)⟩
+
+/-- A nonempty finite chain has a least element. -/
+theorem exists_isLeast (hchain : IsChain (· ≤ ·) s) (hfin : s.Finite) (hne : s.Nonempty) :
+    ∃ a, IsLeast s a := by
+  obtain ⟨a, hmin⟩ := hfin.exists_minimal hne
+  exact ⟨a, hmin.prop, fun b hb => (hchain.total hmin.prop hb).elim id (hmin.le_of_le hb)⟩
+
+end IsChain
+
+/-- A function that is strictly monotone on a chain is injective on it. -/
+theorem IsChain.injOn_of_strictMonoOn {α β : Type*} [PartialOrder α] [Preorder β] {s : Set α}
+    {f : α → β} (hs : IsChain (· ≤ ·) s) (hf : StrictMonoOn f s) : s.InjOn f := by
+  intro x hx y hy hxy
+  rcases hs.total hx hy with h | h
+  · exact h.eq_of_not_lt fun h' ↦ (hf hx hy h').ne hxy
+  · exact (h.eq_of_not_lt fun h' ↦ (hf hy hx h').ne hxy.symm).symm
+
+/-- On a chain, a strictly monotone function reflects the order: two elements of the chain compare
+as their values do. -/
+theorem IsChain.le_iff_le_of_strictMonoOn {α β : Type*} [PartialOrder α] [Preorder β]
+    {s : Set α} {f : α → β} (hs : IsChain (· ≤ ·) s) (hf : StrictMonoOn f s) {x y : α}
+    (hx : x ∈ s) (hy : y ∈ s) : x ≤ y ↔ f x ≤ f y := by
+  refine ⟨hf.monotoneOn hx hy, fun h ↦ ?_⟩
+  rcases hs.total hx hy with hxy | hyx
+  · exact hxy
+  · rcases hyx.lt_or_eq with hyx | rfl
+    · exact absurd h (hf hy hx hyx).not_ge
+    · exact le_rfl
+
+open Finset in
+/-- On a finite chain `c`, if `f` is false and `g` is true at some element, then the monotone
+function `g` is false at fewer elements of `c` than the monotone function `f`. -/
+theorem IsChain.card_filter_eq_false_lt {α : Type*} [Preorder α] {c : Finset α}
+    (hc : IsChain (· ≤ ·) (c : Set α)) {f g : α → Bool} (hf : Monotone f) (hg : Monotone g)
+    {x : α} (hx : x ∈ c) (hfx : f x = false) (hgx : g x = true) :
+    #{y ∈ c | g y = false} < #{y ∈ c | f y = false} := by
+  refine card_lt_card ⟨fun y hy ↦ ?_, fun h ↦ ?_⟩
+  · rw [mem_filter] at hy ⊢
+    refine ⟨hy.1, ?_⟩
+    rcases hc.total hy.1 hx with hyx | hxy
+    · simpa [hfx] using Bool.le_iff_imp.1 (hf hyx)
+    · simpa [hy.2] using Bool.le_iff_imp.1 (hg hxy) hgx
+  · simpa [hgx] using (mem_filter.1 (h (mem_filter.2 ⟨hx, hfx⟩))).2
+
+namespace Finset
+
+/-- A nonempty finite set that is a chain for a reflexive transitive relation `r` has an element
+`a` with `r b a` for all of its elements `b`. -/
+theorem exists_forall_of_isChain {α : Type*} {r : α → α → Prop} [Std.Refl r] [IsTrans α r]
+    {s : Finset α} (hs : IsChain r (s : Set α)) (hne : s.Nonempty) : ∃ a ∈ s, ∀ b ∈ s, r b a :=
+  letI : LE α := ⟨r⟩
+  (hs.exists_isGreatest s.finite_toSet hne).imp fun _ ha => ⟨ha.1, fun _ hb => ha.2 hb⟩
+
+/-- On a nonempty finite set on which the values of `C` are pairwise comparable, some point has the
+greatest value. -/
+theorem exists_max_image_of_forall_comparable {α γ : Type*} [LE γ] [IsTrans γ (· ≤ ·)]
+    [Std.Refl (· ≤ · : γ → γ → Prop)] (B : Finset α) (C : α → γ)
+    (hC : ∀ a ∈ B, ∀ b ∈ B, C a ≤ C b ∨ C b ≤ C a) (hB : B.Nonempty) :
+    ∃ t ∈ B, ∀ a ∈ B, C a ≤ C t := by
+  have hchain : IsChain (· ≤ ·) (C '' (B : Set α)) := by
+    rintro _ ⟨a, ha, rfl⟩ _ ⟨b, hb, rfl⟩ -
+    exact hC a ha b hb
+  obtain ⟨_, ⟨t, ht, rfl⟩, hgreat⟩ :=
+    hchain.exists_isGreatest (B.finite_toSet.image C) ((coe_nonempty.mpr hB).image C)
+  exact ⟨t, ht, fun a ha => hgreat ⟨a, ha, rfl⟩⟩
+
+end Finset
