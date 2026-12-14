@@ -1,0 +1,314 @@
+import { isAbsolute, join, relative } from 'pathe'
+import { genDynamicImport, genDynamicTypeImport, genObjectKey, genString } from 'knitwork'
+import { hash } from 'ohash'
+import type { Component, ComponentMeta, NuxtApp, NuxtPage, NuxtPluginTemplate, NuxtTemplate } from 'nuxt/schema'
+
+type ResolvedComponentType = {
+  pascalName: string
+  type: string
+  meta?: ComponentMeta
+}
+
+type ImportMagicCommentsOptions = {
+  chunkName: string
+  prefetch?: boolean | number
+  preload?: boolean | number
+}
+
+const createImportMagicComments = (options: ImportMagicCommentsOptions) => {
+  const { chunkName, prefetch, preload } = options
+  return [
+    `webpackChunkName: "${chunkName}"`,
+    prefetch === true || typeof prefetch === 'number' ? `webpackPrefetch: ${prefetch}` : false,
+    preload === true || typeof preload === 'number' ? `webpackPreload: ${preload}` : false,
+  ].filter(Boolean).join(', ')
+}
+
+function isIslandComponent (component: Component, components: Component[]) {
+  return component.island || (component.mode === 'server' && !components.some(c => c.pascalName === component.pascalName && c.mode === 'client'))
+}
+
+const emptyComponentsPlugin = `
+import { defineNuxtPlugin } from '#app/nuxt'
+export default defineNuxtPlugin({
+  name: 'nuxt:global-components',
+})
+`
+
+export const componentsPluginTemplate: NuxtPluginTemplate = {
+  filename: 'components.plugin.mjs',
+  dependsOn: [],
+  getContents ({ app }) {
+    const lazyGlobalComponents = new Set<string>()
+    const syncGlobalComponents = new Set<string>()
+    for (const component of app.components) {
+      if (component.global === 'sync') {
+        syncGlobalComponents.add(component.pascalName)
+      } else if (component.global) {
+        lazyGlobalComponents.add(component.pascalName)
+      }
+    }
+    if (!lazyGlobalComponents.size && !syncGlobalComponents.size) { return emptyComponentsPlugin }
+
+    const lazyComponents = [...lazyGlobalComponents]
+    const syncComponents = [...syncGlobalComponents]
+
+    return `import { defineNuxtPlugin } from '#app/nuxt'
+import { ${[...lazyComponents.map(c => 'Lazy' + c), ...syncComponents].join(', ')} } from '#components'
+const lazyGlobalComponents = [
+  ${lazyComponents.map(c => `["${c}", Lazy${c}]`).join(',\n')},
+  ${syncComponents.map(c => `["${c}", ${c}]`).join(',\n')}
+]
+
+export default defineNuxtPlugin({
+  name: 'nuxt:global-components',
+  setup (nuxtApp) {
+    for (const [name, component] of lazyGlobalComponents) {
+      nuxtApp.vueApp.component(name, component)
+      nuxtApp.vueApp.component('Lazy' + name, component)
+    }
+  }
+})
+`
+  },
+}
+
+export const componentNamesTemplate: NuxtTemplate = {
+  filename: 'component-names.mjs',
+  dependsOn: [],
+  getContents ({ app }) {
+    const componentNames = new Set<string>()
+    for (const c of app.components) {
+      if (!c.island) {
+        componentNames.add(c.pascalName)
+      }
+    }
+    return `export const componentNames = ${JSON.stringify([...componentNames])}`
+  },
+}
+
+function collectServerPages (pages?: NuxtPage[]): NuxtPage[] {
+  if (!pages?.length) {
+    return []
+  }
+  const result: NuxtPage[] = []
+  for (const page of pages) {
+    if (page.mode === 'server' && page.file && page.name) {
+      result.push(page)
+    }
+    if (page.children?.length) {
+      result.push(...collectServerPages(page.children))
+    }
+  }
+  return result
+}
+
+export const componentsIslandsTemplate: NuxtTemplate = {
+  filename: 'components.islands.mjs',
+  dependsOn: [],
+  getContents ({ app, nuxt }) {
+    if (!nuxt.options.experimental.componentIslands) {
+      return 'export const islandComponents = Object.create(null)\nexport const pageIslandRoutes = Object.create(null)\nexport const providePageIslandDepth = () => {}'
+    }
+
+    const components = app.components
+    const pages = app.pages
+    const islands = components.filter(component => isIslandComponent(component, components))
+
+    const serverPages = collectServerPages(pages)
+    const pageExports = serverPages.map((p) => {
+      return `"page_${p.name}": defineAsyncComponent(${genDynamicImport(p.file!)}.then(c => c.default || c))`
+    })
+    // map each `page_<name>` to a stable, opaque marker derived from the page's file path.
+    const pageIslandRoutes = serverPages.map((p) => {
+      return `  "page_${p.name}": ${JSON.stringify(hash(relative(nuxt.options.rootDir, p.file!)))}`
+    })
+
+    return [
+      'import { defineAsyncComponent } from \'vue\'',
+      'export const islandComponents = import.meta.client ? Object.create(null) : Object.assign(Object.create(null), {',
+      islands.map(
+        (c) => {
+          const exp = c.export === 'default' ? 'c.default || c' : `c['${c.export}']`
+          const comment = createImportMagicComments(c)
+          return `  "${c.pascalName}": defineAsyncComponent(${genDynamicImport(c.filePath, { comment })}.then(c => ${exp}))`
+        },
+      ).concat(pageExports).join(',\n'),
+      '})',
+      'export const pageIslandRoutes = import.meta.client ? Object.create(null) : Object.assign(Object.create(null), {',
+      pageIslandRoutes.join(',\n'),
+      '})',
+      // Only pull `vue-router` (and its devtools chain) into the server bundle
+      // when the app actually has server page islands to render.
+      serverPages.length
+        ? [
+            'import { computed, provide } from \'vue\'',
+            'import { viewDepthKey } from \'vue-router\'',
+            'export const providePageIslandDepth = import.meta.client ? () => {} : (route, expectedIslandKey) => {',
+            '  provide(viewDepthKey, computed(() => {',
+            '    const depth = route.matched.findIndex(m => m.components?.default?.__nuxt_island === expectedIslandKey)',
+            '    return depth === -1 ? 0 : depth + 1',
+            '  }))',
+            '}',
+          ].join('\n')
+        : 'export const providePageIslandDepth = () => {}',
+    ].join('\n')
+  },
+}
+
+const NON_VUE_RE = /\b\.(?!vue)\w+$/g
+
+function escapeJsDocText (value: string) {
+  return value.replace(/\*\//g, '* /')
+}
+
+function renderComponentJsDoc (meta?: ComponentMeta, options: { indent?: string, lazyName?: string } = {}) {
+  if (!meta?.description && !meta?.docsUrl) {
+    return ''
+  }
+  const indent = options.indent || ''
+  const sections: string[] = []
+  if (options.lazyName) {
+    sections.push(`Lazy-loaded version of \`<${options.lazyName}>\`.`)
+  }
+  if (meta?.description) {
+    sections.push(escapeJsDocText(meta.description))
+  }
+  if (meta?.docsUrl) {
+    sections.push(`@see ${escapeJsDocText(meta.docsUrl)}`)
+  }
+  return `${indent}/**\n${indent} * ${sections.join(`\n${indent} *\n${indent} * `)}\n${indent} */\n`
+}
+
+function resolveComponentTypes (app: NuxtApp, baseDir: string, dynamic: boolean) {
+  const componentTypes: ResolvedComponentType[] = []
+  for (const c of app.components) {
+    if (c.island) {
+      continue
+    }
+    // Use declarationPath if provided, otherwise fall back to filePath
+    const filePath = c.declarationPath || c.filePath
+    let type = dynamic ? renderDynamicTypeImport(baseDir, filePath, c.export) : renderLegacyTypeImport(baseDir, filePath, c.export)
+
+    if (c.mode === 'server') {
+      if (app.components.some(other => other.pascalName === c.pascalName && other.mode === 'client')) {
+        continue
+      }
+      type = `IslandComponent<${type}>`
+    }
+    componentTypes.push({ pascalName: c.pascalName, type, meta: c.meta })
+  }
+
+  return componentTypes
+}
+
+function toTypeImportPath (baseDir: string, filePath: string) {
+  return (isAbsolute(filePath) ? relative(baseDir, filePath) : filePath).replace(NON_VUE_RE, '')
+}
+
+function renderDynamicTypeImport (baseDir: string, filePath: string, exportName: string) {
+  return genDynamicTypeImport(toTypeImportPath(baseDir, filePath), exportName)
+}
+
+// TODO: remove when https://youtrack.jetbrains.com/issue/WEB-76306/ is fixed
+function renderLegacyTypeImport (baseDir: string, filePath: string, exportName: string) {
+  return `typeof ${genDynamicImport(toTypeImportPath(baseDir, filePath), { wrapper: false })}['${exportName}']`
+}
+
+// island props are sent through `JSON.stringify`, so values it drops or rewrites are rejected
+const islandType = `
+type IslandSerialized<T> = T extends string | number | boolean | null | undefined
+  ? T
+  : T extends ((...args: any[]) => any) | Date | Map<any, any> | Set<any> | RegExp | bigint | symbol
+    ? never
+    : T extends object
+      ? { [K in keyof T]: IslandSerialized<T[K]> }
+      : T
+type IslandProps<T> = T extends new (...args: any) => { $props: infer P }
+  ? new () => { $props: { [K in keyof P]: K extends \`on\${Capitalize<string>}\` | keyof VNodeProps ? P[K] : P[K] & IslandSerialized<P[K]> } }
+  : unknown
+type IslandComponent<T> = DefineComponent<{}, {refresh: () => Promise<void>}, {}, {}, {}, {}, {}, {}, string, {}, {}, {}, SlotsType<{ fallback: { error: unknown } }>> & T & IslandProps<T>
+`
+const hydrationTypes = `
+type HydrationStrategies = {
+  hydrateOnVisible?: IntersectionObserverInit | true
+  hydrateOnIdle?: number | true
+  hydrateOnInteraction?: keyof HTMLElementEventMap | Array<keyof HTMLElementEventMap> | true
+  hydrateOnMediaQuery?: string
+  hydrateAfter?: number
+  hydrateWhen?: boolean
+  hydrateNever?: true
+}
+type LazyComponent<T> = DefineComponent<HydrationStrategies, {}, {}, {}, {}, {}, {}, { hydrated: () => void }> & T
+`
+export const componentsDeclarationTemplate = {
+  filename: 'components.d.ts' as const,
+  dependsOn: [],
+  write: true,
+  getContents: ({ app, nuxt }) => {
+    const componentTypes = resolveComponentTypes(app, nuxt.options.buildDir, nuxt.options.experimental.typescriptPlugin)
+    return `
+import type { DefineComponent, SlotsType, VNodeProps } from 'vue'
+${nuxt.options.experimental.componentIslands ? islandType : ''}
+${hydrationTypes}
+
+${componentTypes.map(({ pascalName, type, meta }) => `${renderComponentJsDoc(meta)}export const ${pascalName}: ${type}`).join('\n')}
+${componentTypes.map(({ pascalName, type, meta }) => `${renderComponentJsDoc(meta, { lazyName: pascalName })}export const Lazy${pascalName}: LazyComponent<${type}>`).join('\n')}
+
+export const componentNames: string[]
+`
+  },
+} satisfies NuxtTemplate
+
+export const componentsTypeTemplate = {
+  filename: 'types/components.d.ts' as const,
+  dependsOn: [],
+  getContents: ({ app, nuxt }) => {
+    const componentTypes = resolveComponentTypes(app, join(nuxt.options.buildDir, 'types'), nuxt.options.experimental.typescriptPlugin)
+    const globalComponentNames = new Set<string>()
+    const islandComponentNames = new Set<string>()
+    for (const component of app.components) {
+      if (component.global) {
+        globalComponentNames.add(component.pascalName)
+        globalComponentNames.add(`Lazy${component.pascalName}`)
+      }
+      if (nuxt.options.experimental.componentIslands && isIslandComponent(component, app.components)) {
+        islandComponentNames.add(component.pascalName)
+      }
+    }
+    const literals = [
+      globalComponentNames.size ? `    componentName: ${[...globalComponentNames].map(name => genString(name)).join(' | ')} | (string & {})` : '',
+      islandComponentNames.size ? `    islandName: ${[...islandComponentNames].map(name => genString(name)).join(' | ')}` : '',
+    ].filter(Boolean)
+    return `
+import type { DefineComponent, SlotsType, VNodeProps } from 'vue'
+${nuxt.options.experimental.componentIslands ? islandType : ''}
+${hydrationTypes}
+interface _GlobalComponents {
+${componentTypes.map(({ pascalName, type, meta }) => `${renderComponentJsDoc(meta, { indent: '  ' })}  ${genObjectKey(pascalName)}: ${type}`).join('\n')}
+${componentTypes.map(({ pascalName, type, meta }) => `${renderComponentJsDoc(meta, { indent: '  ', lazyName: pascalName })}  ${genObjectKey(`Lazy${pascalName}`)}: LazyComponent<${type}>`).join('\n')}
+}
+
+declare module 'vue' {
+  export interface GlobalComponents extends _GlobalComponents { }
+}
+${literals.length
+      ? `
+declare module '#app' {
+  interface NuxtAppLiterals {
+${literals.join('\n')}
+  }
+}
+`
+      : ''}
+export {}
+`
+  },
+} satisfies NuxtTemplate
+
+export const componentsMetadataTemplate: NuxtTemplate = {
+  filename: 'components.json',
+  dependsOn: [],
+  write: true,
+  getContents: ({ app }) => JSON.stringify(app.components, null, 2),
+}

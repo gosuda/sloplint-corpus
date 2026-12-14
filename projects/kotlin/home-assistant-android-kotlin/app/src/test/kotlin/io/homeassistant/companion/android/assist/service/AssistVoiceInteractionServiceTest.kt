@@ -1,0 +1,479 @@
+package io.homeassistant.companion.android.assist.service
+
+import android.Manifest
+import android.app.Application
+import android.content.Intent
+import androidx.test.core.app.ApplicationProvider
+import app.cash.turbine.test
+import dagger.hilt.android.testing.HiltTestApplication
+import io.homeassistant.companion.android.assist.service.AssistVoiceInteractionService.Companion.ACTION_STOP_LISTENING
+import io.homeassistant.companion.android.assist.wakeword.MicroWakeWordModelConfig
+import io.homeassistant.companion.android.assist.wakeword.WakeWordListener
+import io.homeassistant.companion.android.assist.wakeword.WakeWordListenerFactory
+import io.homeassistant.companion.android.settings.assist.AssistConfigManager
+import io.homeassistant.companion.android.testing.unit.MainDispatcherJUnit4Rule
+import io.homeassistant.companion.android.util.microWakeWordModelConfigs
+import io.mockk.coEvery
+import io.mockk.coVerify
+import io.mockk.every
+import io.mockk.mockk
+import io.mockk.slot
+import io.mockk.unmockkAll
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runTest
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.jupiter.api.assertNull
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows
+import org.robolectric.android.controller.ServiceController
+import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowVoiceInteractionService
+
+@OptIn(ExperimentalCoroutinesApi::class)
+@RunWith(RobolectricTestRunner::class)
+@Config(application = HiltTestApplication::class)
+class AssistVoiceInteractionServiceTest {
+
+    @get:Rule
+    val mainDispatcherRule = MainDispatcherJUnit4Rule()
+
+    private val assistConfigManager: AssistConfigManager = mockk(relaxed = true)
+    private val wakeWordListener: WakeWordListener = mockk(relaxed = true)
+    private val onWakeWordDetectedSlot = slot<(MicroWakeWordModelConfig) -> Unit>()
+    private val wakeWordListenerFactory: WakeWordListenerFactory = mockk {
+        every { create(capture(onWakeWordDetectedSlot), any(), any()) } returns wakeWordListener
+    }
+    private val wakeWordListeningUseCase = WakeWordListeningUseCase()
+    private lateinit var serviceController: ServiceController<AssistVoiceInteractionService>
+    private lateinit var service: AssistVoiceInteractionService
+
+    @Before
+    fun setUp() {
+        coEvery { assistConfigManager.getAvailableModels() } returns microWakeWordModelConfigs
+
+        serviceController = Robolectric.buildService(AssistVoiceInteractionService::class.java)
+        service = serviceController.get()
+
+        // Inject mocks
+        service.assistConfigManager = assistConfigManager
+        service.wakeWordListenerFactory = wakeWordListenerFactory
+        service.wakeWordListeningUseCase = wakeWordListeningUseCase
+
+        // Grant audio permission
+        Shadows.shadowOf(ApplicationProvider.getApplicationContext<Application>())
+            .grantPermissions(Manifest.permission.RECORD_AUDIO)
+    }
+
+    @After
+    fun tearDown() {
+        unmockkAll()
+    }
+
+    /** Makes the service ready, which is when it starts handling the wake word commands. */
+    private fun TestScope.readyService() {
+        service.onReady()
+        advanceUntilIdle()
+    }
+
+    /** Taps the stop action of the listening notification. */
+    private fun sendStopIntent() {
+        service.onStartCommand(Intent().apply { action = ACTION_STOP_LISTENING }, 0, 1)
+    }
+
+    @Test
+    fun `Given service not ready when command sent then ignore it`() = runTest {
+        wakeWordListeningUseCase.startListening()
+        advanceUntilIdle()
+
+        coVerify(exactly = 0) { wakeWordListener.start(any(), any()) }
+    }
+
+    @Test
+    fun `Given service ready when onShutdown then ignore commands`() = runTest {
+        readyService()
+
+        service.onShutdown()
+        wakeWordListeningUseCase.startListening()
+        advanceUntilIdle()
+
+        coVerify(exactly = 0) { wakeWordListener.start(any(), any()) }
+    }
+
+    @Test
+    fun `Given wake word enabled when onReady then start listening`() = runTest {
+        coEvery { assistConfigManager.isWakeWordEnabled() } returns true
+        coEvery { assistConfigManager.getSelectedWakeWordModel() } returns microWakeWordModelConfigs[0]
+
+        service.onReady()
+        advanceUntilIdle()
+
+        coVerify { wakeWordListener.start(any(), microWakeWordModelConfigs[0]) }
+    }
+
+    @Test
+    fun `Given wake word disabled when onReady then do not start listening`() = runTest {
+        coEvery { assistConfigManager.isWakeWordEnabled() } returns false
+
+        service.onReady()
+        advanceUntilIdle()
+
+        coVerify(exactly = 0) { wakeWordListener.start(any(), any()) }
+    }
+
+    @Test
+    fun `Given start command then start listening`() = runTest {
+        readyService()
+        coEvery { assistConfigManager.getSelectedWakeWordModel() } returns microWakeWordModelConfigs[0]
+
+        wakeWordListeningUseCase.startListening()
+        advanceUntilIdle()
+
+        coVerify { wakeWordListener.start(any(), microWakeWordModelConfigs[0]) }
+    }
+
+    @Test
+    fun `Given stop command then stop listening`() = runTest {
+        readyService()
+        wakeWordListeningUseCase.stopListening()
+        advanceUntilIdle()
+
+        coVerify { wakeWordListener.stop() }
+    }
+
+    @Test
+    fun `Given resume command and listener already listening then do not restart it`() = runTest {
+        readyService()
+        coEvery { assistConfigManager.isWakeWordEnabled() } returns true
+        every { wakeWordListener.isListening } returns true
+
+        wakeWordListeningUseCase.resumeListening()
+        advanceUntilIdle()
+
+        coVerify(exactly = 0) { wakeWordListener.stop() }
+        coVerify(exactly = 0) { wakeWordListener.start(any(), any()) }
+    }
+
+    @Test
+    fun `Given resume command and listener stopped then restart it`() = runTest {
+        readyService()
+        coEvery { assistConfigManager.isWakeWordEnabled() } returns true
+        coEvery { assistConfigManager.getSelectedWakeWordModel() } returns microWakeWordModelConfigs[0]
+        every { wakeWordListener.isListening } returns false
+
+        wakeWordListeningUseCase.resumeListening()
+        advanceUntilIdle()
+
+        coVerify(exactly = 1) { wakeWordListener.start(any(), microWakeWordModelConfigs[0]) }
+    }
+
+    @Test
+    fun `Given overlapping resume commands then restart the listener only once`() = runTest {
+        readyService()
+        coEvery { assistConfigManager.isWakeWordEnabled() } returns true
+        // Keeps the first resume suspended while the others arrive
+        val modelLoading = CompletableDeferred<Unit>()
+        coEvery { assistConfigManager.getSelectedWakeWordModel() } coAnswers {
+            modelLoading.await()
+            microWakeWordModelConfigs[0]
+        }
+        var listening = false
+        every { wakeWordListener.isListening } answers { listening }
+        coEvery { wakeWordListener.start(any(), any()) } answers { listening = true }
+
+        wakeWordListeningUseCase.resumeListening()
+        wakeWordListeningUseCase.resumeListening()
+        wakeWordListeningUseCase.resumeListening()
+        advanceUntilIdle()
+        modelLoading.complete(Unit)
+        advanceUntilIdle()
+
+        coVerify(exactly = 1) { wakeWordListener.start(any(), any()) }
+    }
+
+    @Test
+    fun `Given resume then stop then resume commands then listen again`() = runTest {
+        readyService()
+        coEvery { assistConfigManager.isWakeWordEnabled() } returns true
+        coEvery { assistConfigManager.getSelectedWakeWordModel() } returns microWakeWordModelConfigs[0]
+        var listening = false
+        every { wakeWordListener.isListening } answers { listening }
+        coEvery { wakeWordListener.start(any(), any()) } answers { listening = true }
+        coEvery { wakeWordListener.stop() } answers { listening = false }
+
+        wakeWordListeningUseCase.resumeListening()
+        advanceUntilIdle()
+        wakeWordListeningUseCase.stopListening()
+        advanceUntilIdle()
+        wakeWordListeningUseCase.resumeListening()
+        advanceUntilIdle()
+
+        coVerify(exactly = 2) { wakeWordListener.start(any(), any()) }
+        assertTrue(listening)
+    }
+
+    @Test
+    fun `Given stop command while a start is loading the model then end up stopped`() = runTest {
+        readyService()
+        val modelLoading = CompletableDeferred<Unit>()
+        coEvery { assistConfigManager.getSelectedWakeWordModel() } coAnswers {
+            modelLoading.await()
+            microWakeWordModelConfigs[0]
+        }
+        var listening = false
+        coEvery { wakeWordListener.start(any(), any()) } answers { listening = true }
+        coEvery { wakeWordListener.stop() } answers { listening = false }
+
+        wakeWordListeningUseCase.startListening()
+        advanceUntilIdle()
+        wakeWordListeningUseCase.stopListening()
+        advanceUntilIdle()
+        modelLoading.complete(Unit)
+        advanceUntilIdle()
+
+        coVerify(exactly = 1) { wakeWordListener.start(any(), any()) }
+        assertFalse(listening)
+    }
+
+    @Test
+    fun `Given stop intent of the notification when onStartCommand then stop listening`() = runTest {
+        readyService()
+        sendStopIntent()
+        advanceUntilIdle()
+
+        coVerify { wakeWordListener.stop() }
+    }
+
+    @Test
+    fun `Given null intent when onStartCommand then do nothing`() = runTest {
+        service.onStartCommand(null, 0, 1)
+        advanceUntilIdle()
+
+        coVerify(exactly = 0) { wakeWordListener.start(any(), any()) }
+        coVerify(exactly = 0) { wakeWordListener.stop() }
+    }
+
+    @Test
+    fun `Given selected wake word exists when starting then use selected model`() = runTest {
+        readyService()
+        coEvery { assistConfigManager.getSelectedWakeWordModel() } returns microWakeWordModelConfigs[1]
+
+        wakeWordListeningUseCase.startListening()
+        advanceUntilIdle()
+
+        coVerify { wakeWordListener.start(any(), microWakeWordModelConfigs[1]) }
+    }
+
+    @Test
+    fun `Given no wake word selected when starting then use first model`() = runTest {
+        readyService()
+        coEvery { assistConfigManager.getSelectedWakeWordModel() } returns null
+
+        wakeWordListeningUseCase.startListening()
+        advanceUntilIdle()
+
+        coVerify { wakeWordListener.start(any(), microWakeWordModelConfigs[0]) }
+    }
+
+    @Test
+    fun `Given no wake word models when starting then stop listener and fail with missing models error`() {
+        coEvery { assistConfigManager.getSelectedWakeWordModel() } returns null
+        coEvery { assistConfigManager.getAvailableModels() } returns emptyList()
+
+        // runTest reports uncaught exceptions launched on Dispatchers.Main by the service scope.
+        val exception = assertThrows(IllegalStateException::class.java) {
+            runTest {
+                readyService()
+                wakeWordListeningUseCase.startListening()
+                advanceUntilIdle()
+            }
+        }
+
+        assertEquals("No wake word models found in assets", exception.message)
+        coVerify(exactly = 1) { wakeWordListener.stop() }
+        coVerify(exactly = 0) { wakeWordListener.start(any(), any()) }
+    }
+
+    @Test
+    fun `Given unknown wake word selected when starting then use first model`() = runTest {
+        readyService()
+        // When an unknown wake word is stored, getSelectedWakeWordModel returns null
+        coEvery { assistConfigManager.getSelectedWakeWordModel() } returns null
+
+        wakeWordListeningUseCase.startListening()
+        advanceUntilIdle()
+
+        coVerify { wakeWordListener.start(any(), microWakeWordModelConfigs[0]) }
+    }
+
+    @Test
+    fun `Given no RECORD_AUDIO permission when start listening then do not start`() = runTest {
+        readyService()
+        // Revoke permission
+        Shadows.shadowOf(ApplicationProvider.getApplicationContext<android.app.Application>())
+            .denyPermissions(Manifest.permission.RECORD_AUDIO)
+
+        wakeWordListeningUseCase.startListening()
+        advanceUntilIdle()
+
+        coVerify(exactly = 0) { wakeWordListener.start(any(), any()) }
+    }
+
+    @Test
+    fun `Given resume command and wake word enabled then start listening`() = runTest {
+        readyService()
+        coEvery { assistConfigManager.isWakeWordEnabled() } returns true
+        coEvery { assistConfigManager.getSelectedWakeWordModel() } returns microWakeWordModelConfigs[0]
+
+        wakeWordListeningUseCase.resumeListening()
+        advanceUntilIdle()
+
+        coVerify { wakeWordListener.start(any(), microWakeWordModelConfigs[0]) }
+    }
+
+    @Test
+    fun `Given resume command and wake word disabled then do not start listening`() = runTest {
+        readyService()
+        coEvery { assistConfigManager.isWakeWordEnabled() } returns false
+
+        wakeWordListeningUseCase.resumeListening()
+        advanceUntilIdle()
+
+        coVerify(exactly = 0) { wakeWordListener.start(any(), any()) }
+    }
+
+    @Test
+    fun `Given wake word detected when callback invoked then stop listener and show session`() = runTest {
+        val shadow = Shadows.shadowOf(service) as ShadowVoiceInteractionService
+        coEvery { assistConfigManager.getSelectedWakeWordModel() } returns microWakeWordModelConfigs[0]
+
+        // Call onReady() to make showSession() available (isWakeWordEnabled defaults to false)
+        service.onReady()
+        advanceUntilIdle()
+
+        wakeWordListeningUseCase.startListening()
+        advanceUntilIdle()
+
+        assertNull(shadow.lastSessionBundle)
+
+        // Simulate wake word detection - callback should execute without exception
+        onWakeWordDetectedSlot.captured.invoke(microWakeWordModelConfigs[0])
+        advanceUntilIdle()
+
+        coVerify { wakeWordListener.stop() }
+        val firstBundle = shadow.lastSessionBundle
+        assertNotNull(firstBundle)
+    }
+
+    @Test
+    fun `Given wake word detected when callback invoked then notify the detection`() = runTest {
+        coEvery { assistConfigManager.getSelectedWakeWordModel() } returns microWakeWordModelConfigs[0]
+        readyService()
+        wakeWordListeningUseCase.startListening()
+        advanceUntilIdle()
+
+        wakeWordListeningUseCase.detections.test {
+            onWakeWordDetectedSlot.captured.invoke(microWakeWordModelConfigs[0])
+
+            awaitItem()
+        }
+    }
+
+    @Test
+    fun `Given service shut down after ready when wake word detected then do not show session`() = runTest {
+        val shadow = Shadows.shadowOf(service) as ShadowVoiceInteractionService
+        coEvery { assistConfigManager.getSelectedWakeWordModel() } returns microWakeWordModelConfigs[0]
+
+        // Make service ready and start listening so the wake word callback is captured
+        service.onReady()
+        advanceUntilIdle()
+
+        wakeWordListeningUseCase.startListening()
+        advanceUntilIdle()
+
+        // Simulate a shutdown that races with the wake-word coroutine: when
+        // stop() is called inside the launched coroutine, the service shuts down
+        // concurrently (setting isServiceReady = false). Because launchAssist()
+        // runs synchronously after stop() returns, only the isServiceReady guard
+        // prevents showSession() from being called.
+        coEvery { wakeWordListener.stop() } coAnswers {
+            service.onShutdown()
+        }
+
+        // Invoke the wake word callback to queue the coroutine, then advance
+        onWakeWordDetectedSlot.captured.invoke(microWakeWordModelConfigs[0])
+        advanceUntilIdle()
+
+        // showSession should NOT have been called because the service is no longer ready
+        assertNull(shadow.lastSessionBundle)
+        coVerify { wakeWordListener.stop() }
+    }
+
+    @Test
+    fun `Given service not ready when onShutdown then do not crash`() = runTest {
+        service.onShutdown()
+    }
+
+    @Test
+    fun `Given service shut down when onReady delivered again then ignore commands`() = runTest {
+        readyService()
+        service.onShutdown()
+        advanceUntilIdle()
+
+        readyService()
+        wakeWordListeningUseCase.startListening()
+        advanceUntilIdle()
+
+        coVerify(exactly = 0) { wakeWordListener.start(any(), any()) }
+    }
+
+    @Test
+    fun `Given service shut down when onReady delivered and wake word enabled then do not start listening`() = runTest {
+        coEvery { assistConfigManager.isWakeWordEnabled() } returns true
+        coEvery { assistConfigManager.getSelectedWakeWordModel() } returns microWakeWordModelConfigs[0]
+
+        service.onShutdown()
+        advanceUntilIdle()
+
+        service.onReady()
+        advanceUntilIdle()
+
+        coVerify(exactly = 0) { wakeWordListener.start(any(), any()) }
+    }
+
+    @Test
+    fun `Given service destroyed when onReady delivered again then ignore commands`() = runTest {
+        service.onDestroy()
+
+        readyService()
+        wakeWordListeningUseCase.startListening()
+        advanceUntilIdle()
+
+        coVerify(exactly = 0) { wakeWordListener.start(any(), any()) }
+    }
+
+    @Test
+    fun `Given ready service destroyed without shutdown when command sent then ignore it`() = runTest {
+        readyService()
+        service.onDestroy()
+        advanceUntilIdle()
+
+        wakeWordListeningUseCase.startListening()
+        wakeWordListeningUseCase.resumeListening()
+        advanceUntilIdle()
+
+        coVerify(exactly = 0) { wakeWordListener.start(any(), any()) }
+    }
+}

@@ -1,0 +1,11 @@
+namespace BenchmarkDotNet.Tests.XUnit;
+
+public class EnvRequirementCheckerTests
+{
+    [Fact]
+    public void AllEnvRequirementsAreSupported()
+    {
+        foreach (var envRequirement in Enum.GetValues<EnvRequirement>())
+            EnvRequirementChecker.GetSkip(envRequirement);
+    }
+}

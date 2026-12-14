@@ -1,0 +1,85 @@
+import type { Nuxt, ViteConfig } from 'nuxt/schema'
+import { resolve } from 'pathe'
+import type { EnvironmentOptions } from 'vite'
+
+import { getTranspilePatterns, getTranspileStrings } from '../utils/transpile.ts'
+import { useServerBuild } from '@nuxt/kit/internal'
+
+export function ssr (nuxt: Nuxt) {
+  const isEnvApi = !useServerBuild(nuxt).buildsSeparately
+  return {
+    external: isEnvApi
+      ? []
+      : [
+          'nitro',
+          'nitro/runtime-config',
+          // TODO: remove in v5
+          '#internal/nitro',
+          '#internal/nitro/utils',
+        ],
+    noExternal: [
+      ...getTranspilePatterns({ isServer: true, isDev: nuxt.options.dev }),
+      '#app',
+      /^nuxt(\/|$)/,
+      /(nuxt|nuxt-nightly)\/(dist|src|app)/,
+    ],
+  }
+}
+
+export function ssrEnvironment (nuxt: Nuxt, serverEntry: string, viteConfig: Pick<ViteConfig, 'mode' | 'build'>) {
+  const isEnvApi = !useServerBuild(nuxt).buildsSeparately
+  const legacyExternals = isEnvApi
+    ? []
+    : [
+        'nitro',
+        'nitro/runtime-config',
+        // TODO: remove in v5
+        '#internal/nitro',
+        'nitropack/runtime',
+        '#internal/nuxt/paths',
+        '#internal/nuxt/app-config',
+        '#app-manifest',
+        '#shared',
+      ]
+  return {
+    build: {
+      // we'll display this in nitro build output
+      reportCompressedSize: false,
+      sourcemap: nuxt.options.sourcemap.server ? viteConfig.build?.sourcemap ?? (nuxt.options.sourcemap.server === 'nosource' ? true : nuxt.options.sourcemap.server) : false,
+      outDir: resolve(nuxt.options.buildDir, 'dist/server'),
+      ssr: true,
+      rolldownOptions: {
+        input: { server: serverEntry },
+        external: legacyExternals,
+        makeAbsoluteExternalsRelative: false,
+        output: {
+          entryFileNames: '[name].mjs',
+          format: 'module',
+          polyfillRequire: isEnvApi, // Let the server builder resolve intermediate require() calls.
+          ...nuxt.options.sourcemap.server === 'nosource' ? { sourcemapExcludeSources: true } : {},
+        },
+      },
+    },
+    define: {
+      'process.env.NODE_ENV': JSON.stringify(viteConfig.mode),
+      'process.server': true,
+      'process.client': false,
+      'process.browser': false,
+      'import.meta.server': true,
+      'import.meta.client': false,
+      'import.meta.browser': false,
+      'import.meta.envName': JSON.stringify(nuxt.options.envName),
+      ...nuxt.options.dev ? { 'import.meta.prerender': false } : {},
+      'window': 'undefined',
+      'document': 'undefined',
+      'navigator': 'undefined',
+      'location': 'undefined',
+      'XMLHttpRequest': 'undefined',
+    },
+    optimizeDeps: {
+      noDiscovery: true,
+      include: undefined,
+      exclude: getTranspileStrings({ isDev: nuxt.options.dev, isClient: false }),
+    },
+  } satisfies EnvironmentOptions
+}
