@@ -1,0 +1,550 @@
+package architecture
+
+import (
+	"go/ast"
+	"go/types"
+	"io/fs"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	publicanalyzers "github.com/kojah/gohawk/analyzers"
+
+	"golang.org/x/tools/go/analysis"
+	"golang.org/x/tools/go/packages"
+)
+
+type analyzerLayoutPackage struct {
+	pkg   *packages.Package
+	group string
+	name  string
+	dir   string
+}
+
+func TestAnalyzerPackageLayout(t *testing.T) {
+	inventory := newRepositorySourceInventory(t)
+	packages, catalogPackage, modulePath, loaded := loadAnalyzerLayoutPackages(t, inventory)
+	assertAnalyzerSourceDepth(t, inventory, packages)
+	assertInfrastructureAnalyzerPlacement(t, loaded, modulePath)
+	runtimeAnalyzers := assertAnalyzerRuntimeBijection(t, packages)
+	assertCatalogFactories(t, inventory, catalogPackage, modulePath, packages)
+	for _, analyzerPackage := range packages {
+		assertLocalTestdata(t, analyzerPackage)
+		prerequisites := 0
+		if analyzer := runtimeAnalyzers[analyzerPackage.name]; analyzer != nil {
+			prerequisites = len(analyzer.Requires)
+		}
+		assertPrerequisitePlacement(t, analyzerPackage, modulePath, prerequisites)
+	}
+}
+
+func loadAnalyzerLayoutPackages(
+	t *testing.T,
+	inventory repositorySourceInventory,
+) ([]analyzerLayoutPackage, *packages.Package, string, []*packages.Package) {
+	t.Helper()
+	config := &packages.Config{
+		Mode: packages.NeedName | packages.NeedCompiledGoFiles | packages.NeedSyntax |
+			packages.NeedTypes | packages.NeedTypesInfo,
+		Dir: inventory.root,
+	}
+	loaded, err := packages.Load(config, "./analyzers", "./internal/...")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if errors := packages.PrintErrors(loaded); errors > 0 {
+		t.Fatalf("load analyzer layout packages: %d errors", errors)
+	}
+	var catalogPackage *packages.Package
+	for _, pkg := range loaded {
+		if strings.HasSuffix(pkg.PkgPath, "/analyzers") && !strings.Contains(pkg.PkgPath, "/internal/analysis/analyzers/") {
+			catalogPackage = pkg
+			break
+		}
+	}
+	if catalogPackage == nil {
+		t.Fatal("public analyzers package was not loaded")
+	}
+	modulePath := strings.TrimSuffix(catalogPackage.PkgPath, "/analyzers")
+	prefix := modulePath + "/internal/analysis/analyzers/"
+	result := make([]analyzerLayoutPackage, 0)
+	for _, pkg := range loaded {
+		relative, internalAnalyzer := strings.CutPrefix(pkg.PkgPath, prefix)
+		if !internalAnalyzer {
+			continue
+		}
+		parts := strings.Split(relative, "/")
+		if len(parts) > 2 {
+			continue // Owned implementation packages are checked after the roots.
+		}
+		if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+			t.Errorf("%s must be exactly internal/analysis/analyzers/<group>/<name>; group directories must not be Go packages", pkg.PkgPath)
+			continue
+		}
+		if pkg.Name != parts[1] {
+			t.Errorf("%s package name = %q, want path name %q", pkg.PkgPath, pkg.Name, parts[1])
+		}
+		assertAnalyzerFactory(t, pkg)
+		if len(pkg.CompiledGoFiles) == 0 {
+			t.Errorf("%s has no production Go files", pkg.PkgPath)
+			continue
+		}
+		result = append(result, analyzerLayoutPackage{
+			pkg: pkg, group: parts[0], name: parts[1], dir: filepath.Dir(stableAbsolutePath(pkg.CompiledGoFiles[0])),
+		})
+	}
+	owners := make(map[string]bool, len(result))
+	for _, analyzerPackage := range result {
+		owners[analyzerPackage.group+"/"+analyzerPackage.name] = true
+	}
+	for _, message := range analyzerHelperPlacementErrors(loaded, modulePath, owners) {
+		t.Error(message)
+	}
+	return result, catalogPackage, modulePath, loaded
+}
+
+// A nested helper belongs to one catalog analyzer and cannot expose a second
+// Analyzer entry point. Root factory and runtime-bijection checks remain separate.
+func analyzerHelperPlacementErrors(loaded []*packages.Package, modulePath string, owners map[string]bool) []string {
+	prefix := modulePath + "/internal/analysis/analyzers/"
+	var failures []string
+	for _, pkg := range loaded {
+		relative, underAnalyzers := strings.CutPrefix(pkg.PkgPath, prefix)
+		if !underAnalyzers {
+			continue
+		}
+		parts := strings.Split(relative, "/")
+		if len(parts) <= 2 {
+			continue
+		}
+		if !owners[parts[0]+"/"+parts[1]] {
+			failures = append(failures, pkg.PkgPath+" helper must belong to an active analyzer package")
+		}
+		if pkg.Types.Scope().Lookup("Analyzer") != nil {
+			failures = append(failures, pkg.PkgPath+" helper must not declare Analyzer; entry points belong at analyzers/<group>/<name>")
+		}
+		if pkg.Name != parts[len(parts)-1] {
+			failures = append(failures, pkg.PkgPath+" helper package name must match its directory")
+		}
+	}
+	return failures
+}
+
+func TestAnalyzerHelperPlacementPolicy(t *testing.T) {
+	const module = "example.test/project"
+	for _, test := range []struct {
+		name, relative, packageName string
+		declaresAnalyzer, fails     bool
+	}{
+		{"owned", "concurrency/worker/receives", "receives", false, false},
+		{"deep", "concurrency/worker/receives/forms", "forms", false, false},
+		{"orphan", "concurrency/missing/receives", "receives", false, true},
+		{"entry", "concurrency/worker/receives", "receives", true, true},
+		{"wrong-name", "concurrency/worker/receives", "other", false, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			pkgPath := module + "/internal/analysis/analyzers/" + test.relative
+			pkg := types.NewPackage(pkgPath, test.packageName)
+			if test.declaresAnalyzer {
+				pkg.Scope().Insert(types.NewFunc(0, pkg, "Analyzer", types.NewSignatureType(nil, nil, nil, nil, nil, false)))
+			}
+			loaded := []*packages.Package{{PkgPath: pkgPath, Name: test.packageName, Types: pkg}}
+			failures := analyzerHelperPlacementErrors(loaded, module, map[string]bool{"concurrency/worker": true})
+			if (len(failures) != 0) != test.fails {
+				t.Fatalf("placement failures=%v, want failure=%v", failures, test.fails)
+			}
+		})
+	}
+}
+
+func assertAnalyzerSourceDepth(t *testing.T, inventory repositorySourceInventory, layout []analyzerLayoutPackage) {
+	t.Helper()
+	known := make(map[string]bool, len(layout))
+	for _, analyzerPackage := range layout {
+		known[analyzerPackage.group+"/"+analyzerPackage.name] = true
+	}
+	for _, source := range inventory.productionGoFiles(t, "internal/analysis/analyzers") {
+		relative := strings.TrimPrefix(source.repositoryPath, "internal/analysis/analyzers/")
+		parts := strings.Split(relative, "/")
+		if len(parts) < 3 || parts[0] == "" || parts[1] == "" {
+			t.Errorf("%s must belong to internal/analysis/analyzers/<group>/<name>", source.repositoryPath)
+			continue
+		}
+		identity := parts[0] + "/" + parts[1]
+		if !known[identity] {
+			t.Errorf("%s has no active analyzer package or runtime registration", source.repositoryPath)
+		}
+		if len(parts) == 3 && source.file.Name.Name != parts[1] {
+			t.Errorf("%s package name = %q, want %q", source.repositoryPath, source.file.Name.Name, parts[1])
+		}
+	}
+}
+
+func assertInfrastructureAnalyzerPlacement(t *testing.T, loaded []*packages.Package, modulePath string) {
+	t.Helper()
+	for _, message := range infrastructureAnalyzerPlacementErrors(loaded, modulePath) {
+		t.Error(message)
+	}
+}
+
+// Only registered passes occupy the first level. Their implementation helpers
+// may be nested, but cannot register another analyzer or exist without an owner.
+func infrastructureAnalyzerPlacementErrors(loaded []*packages.Package, modulePath string) []string {
+	passesPrefix := modulePath + "/internal/analysis/passes/"
+	registered := map[string]bool{}
+	for _, pkg := range loaded {
+		variable, ok := pkg.Types.Scope().Lookup("Analyzer").(*types.Var)
+		registered[pkg.PkgPath] = ok && analysisAnalyzerPointer(variable.Type())
+	}
+	var failures []string
+	for _, pkg := range loaded {
+		object := pkg.Types.Scope().Lookup("Analyzer")
+		if registered[pkg.PkgPath] && !strings.HasPrefix(pkg.PkgPath, passesPrefix) {
+			failures = append(failures, pkg.PkgPath+" exports an Analyzer variable outside internal/analysis/passes/<name>")
+		}
+		relative, passPackage := strings.CutPrefix(pkg.PkgPath, passesPrefix)
+		if !passPackage {
+			continue
+		}
+		owner, _, nested := strings.Cut(relative, "/")
+		if nested {
+			if !registered[passesPrefix+owner] {
+				failures = append(failures, pkg.PkgPath+" helper must belong to a registered prerequisite pass")
+			}
+			if object != nil {
+				failures = append(failures, pkg.PkgPath+" helper must not declare Analyzer; prerequisite analyzers belong at internal/analysis/passes/<name>")
+			}
+			continue
+		}
+		if relative == "" || !registered[pkg.PkgPath] {
+			failures = append(failures, pkg.PkgPath+" must export an Analyzer variable of type *analysis.Analyzer")
+		}
+	}
+	return failures
+}
+
+func TestInfrastructureAnalyzerPlacementPolicy(t *testing.T) {
+	const module = "example.test/project"
+	analysisPackage := types.NewPackage("golang.org/x/tools/go/analysis", "analysis")
+	analyzer := types.NewNamed(types.NewTypeName(0, analysisPackage, "Analyzer", nil), types.NewStruct(nil, nil), nil)
+	makePackage := func(path string, registered bool) *packages.Package {
+		pkg := types.NewPackage(module+path, "fixture")
+		if registered {
+			pkg.Scope().Insert(types.NewVar(0, pkg, "Analyzer", types.NewPointer(analyzer)))
+		}
+		return &packages.Package{PkgPath: pkg.Path(), Types: pkg}
+	}
+	for _, test := range []struct {
+		name, path        string
+		registered, owner bool
+		want              int
+	}{
+		{"root pass", "/internal/analysis/passes/owner", true, false, 0},
+		{"owned helper", "/internal/analysis/passes/owner/admission", false, true, 0},
+		{"deep helper", "/internal/analysis/passes/owner/model/detail", false, true, 0},
+		{"orphan helper", "/internal/analysis/passes/missing/admission", false, true, 1},
+		{"nested analyzer", "/internal/analysis/passes/owner/admission", true, true, 1},
+		{"plain root", "/internal/analysis/passes/plain", false, false, 1},
+		{"misplaced analyzer", "/internal/engine/helper", true, false, 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			loaded := []*packages.Package{makePackage(test.path, test.registered)}
+			if test.owner {
+				loaded = append(loaded, makePackage("/internal/analysis/passes/owner", true))
+			}
+			if failures := infrastructureAnalyzerPlacementErrors(loaded, module); len(failures) != test.want {
+				t.Fatalf("placement failures=%v, want %d", failures, test.want)
+			}
+		})
+	}
+}
+
+func assertAnalyzerFactory(t *testing.T, pkg *packages.Package) {
+	t.Helper()
+	object := pkg.Types.Scope().Lookup("Analyzer")
+	factory, ok := object.(*types.Func)
+	if !ok || !factory.Exported() {
+		t.Errorf("%s must export an Analyzer factory function", pkg.PkgPath)
+		return
+	}
+	signature, ok := factory.Type().(*types.Signature)
+	if !ok || signature.Recv() != nil || signature.Results().Len() != 1 || !analysisAnalyzerPointer(signature.Results().At(0).Type()) {
+		t.Errorf("%s Analyzer must be a function returning exactly *analysis.Analyzer", pkg.PkgPath)
+	}
+}
+
+func analysisAnalyzerPointer(value types.Type) bool {
+	pointer, ok := value.(*types.Pointer)
+	if !ok {
+		return false
+	}
+	named, ok := pointer.Elem().(*types.Named)
+	return ok && named.Obj().Name() == "Analyzer" && named.Obj().Pkg() != nil &&
+		named.Obj().Pkg().Path() == "golang.org/x/tools/go/analysis"
+}
+
+func assertAnalyzerRuntimeBijection(t *testing.T, layout []analyzerLayoutPackage) map[string]*analysis.Analyzer {
+	t.Helper()
+	byName := make(map[string]analyzerLayoutPackage, len(layout))
+	for _, analyzerPackage := range layout {
+		if previous, exists := byName[analyzerPackage.name]; exists {
+			t.Errorf("analyzer name %q belongs to both groups %q and %q", analyzerPackage.name, previous.group, analyzerPackage.group)
+		}
+		byName[analyzerPackage.name] = analyzerPackage
+	}
+	grouped := make(map[string]bool, len(layout))
+	runtimeAnalyzers := make(map[string]*analysis.Analyzer, len(layout))
+	seenGroups := make(map[string]bool)
+	for _, group := range publicanalyzers.AnalyzerGroups() {
+		if seenGroups[group.Name] {
+			t.Errorf("runtime analyzer group %q appears more than once", group.Name)
+		}
+		seenGroups[group.Name] = true
+		if len(group.Analyzers) == 0 {
+			t.Errorf("runtime analyzer group %q is empty", group.Name)
+		}
+		for _, analyzer := range group.Analyzers {
+			if analyzer == nil {
+				t.Errorf("runtime analyzer group %q contains a nil analyzer", group.Name)
+				continue
+			}
+			owner, exists := byName[analyzer.Name]
+			if !exists {
+				t.Errorf("runtime analyzer %q has no internal analyzer package", analyzer.Name)
+				continue
+			}
+			if grouped[analyzer.Name] {
+				t.Errorf("runtime analyzer %q appears in more than one group", analyzer.Name)
+			}
+			grouped[analyzer.Name] = true
+			runtimeAnalyzers[analyzer.Name] = analyzer
+			if group.Name != owner.group || analyzer.Name != owner.name || owner.pkg.Name != owner.name {
+				t.Errorf("runtime analyzer %q group/path/package = %q/%q/%q, want exact agreement", analyzer.Name, group.Name, owner.name, owner.pkg.Name)
+			}
+		}
+	}
+	metadata := publicanalyzers.AnalyzerMetadata()
+	for name := range byName {
+		if !grouped[name] {
+			t.Errorf("analyzer package %q is absent from AnalyzerGroups", name)
+		}
+		if _, exists := metadata[name]; !exists {
+			t.Errorf("analyzer package %q is absent from AnalyzerMetadata", name)
+		}
+	}
+	for name := range metadata {
+		if _, exists := byName[name]; !exists {
+			t.Errorf("AnalyzerMetadata contains %q without an analyzer package", name)
+		}
+		if !grouped[name] {
+			t.Errorf("AnalyzerMetadata contains %q without AnalyzerGroups registration", name)
+		}
+	}
+	return runtimeAnalyzers
+}
+
+func assertCatalogFactories(
+	t *testing.T,
+	inventory repositorySourceInventory,
+	catalogPackage *packages.Package,
+	modulePath string,
+	layout []analyzerLayoutPackage,
+) {
+	t.Helper()
+	production := make(map[string]bool)
+	for _, source := range inventory.productionGoFiles(t, "analyzers") {
+		production[source.absolutePath] = true
+	}
+	counts := make(map[string]int, len(layout))
+	known := make(map[string]bool, len(layout))
+	for _, analyzerPackage := range layout {
+		known[analyzerPackage.pkg.PkgPath] = true
+	}
+	for index, file := range catalogPackage.Syntax {
+		if index >= len(catalogPackage.CompiledGoFiles) || !production[stableAbsolutePath(catalogPackage.CompiledGoFiles[index])] {
+			continue
+		}
+		ast.Inspect(file, func(node ast.Node) bool {
+			call, ok := node.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			factory := calledFunction(catalogPackage.TypesInfo, call.Fun)
+			if factory == nil || factory.Name() != "Analyzer" || !functionReturnsAnalyzer(factory) || factory.Pkg() == nil {
+				return true
+			}
+			path := factory.Pkg().Path()
+			if strings.HasPrefix(path, modulePath+"/internal/analysis/analyzers/") && !known[path] {
+				t.Errorf("catalog calls unrecognized analyzer factory %s.Analyzer", path)
+				return true
+			}
+			if known[path] {
+				counts[path]++
+			}
+			return true
+		})
+	}
+	for _, analyzerPackage := range layout {
+		if counts[analyzerPackage.pkg.PkgPath] != 1 {
+			t.Errorf("catalog calls %s.Analyzer %d times, want exactly once", analyzerPackage.pkg.PkgPath, counts[analyzerPackage.pkg.PkgPath])
+		}
+	}
+}
+
+func calledFunction(info *types.Info, expression ast.Expr) *types.Func {
+	switch typed := expression.(type) {
+	case *ast.Ident:
+		function, _ := info.Uses[typed].(*types.Func)
+		return function
+	case *ast.SelectorExpr:
+		function, _ := info.Uses[typed.Sel].(*types.Func)
+		return function
+	case *ast.IndexExpr:
+		return calledFunction(info, typed.X)
+	case *ast.IndexListExpr:
+		return calledFunction(info, typed.X)
+	default:
+		return nil
+	}
+}
+
+func functionReturnsAnalyzer(function *types.Func) bool {
+	signature, ok := function.Type().(*types.Signature)
+	return ok && signature.Results().Len() == 1 && analysisAnalyzerPointer(signature.Results().At(0).Type())
+}
+
+func assertLocalTestdata(t *testing.T, analyzerPackage analyzerLayoutPackage) {
+	t.Helper()
+	testdata := stableAbsolutePath(filepath.Join(analyzerPackage.dir, "testdata"))
+	owned := false
+	fixtureOwned := false
+	fixtureRoot := stableAbsolutePath(filepath.Join(testdata, "src", analyzerPackage.name))
+	err := filepath.WalkDir(testdata, func(path string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if entry.Type().IsRegular() {
+			resolved := stableAbsolutePath(path)
+			if !pathWithin(testdata, resolved) {
+				return &fs.PathError{Op: "fixture ancestry", Path: path, Err: fs.ErrInvalid}
+			}
+			owned = true
+			fixtureOwned = fixtureOwned || pathWithin(fixtureRoot, resolved)
+		}
+		return nil
+	})
+	switch {
+	case err != nil:
+		t.Errorf("%s testdata: %v", analyzerPackage.pkg.PkgPath, err)
+	case !owned:
+		t.Errorf("%s must own non-empty local testdata", analyzerPackage.pkg.PkgPath)
+	case !fixtureOwned:
+		t.Errorf("%s must own fixtures below testdata/src/%s", analyzerPackage.pkg.PkgPath, analyzerPackage.name)
+	}
+}
+
+func pathWithin(root, path string) bool {
+	relative, err := filepath.Rel(root, path)
+	return err == nil && relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator))
+}
+
+func assertPrerequisitePlacement(t *testing.T, analyzerPackage analyzerLayoutPackage, modulePath string, runtimeCount int) {
+	t.Helper()
+	sourceCount := 0
+	for _, file := range analyzerPackage.pkg.Syntax {
+		ast.Inspect(file, func(node ast.Node) bool {
+			field, ok := node.(*ast.KeyValueExpr)
+			if !ok || !analysisRequiresField(analyzerPackage.pkg.TypesInfo, field.Key) {
+				return true
+			}
+			literal, ok := field.Value.(*ast.CompositeLit)
+			if !ok {
+				if summarySelectionRequires(analyzerPackage.pkg.TypesInfo, field.Value, modulePath) {
+					// Selection has a fixed, typed prerequisite vocabulary tested by
+					// the broker. Arbitrary builders and lookalike names remain banned.
+					sourceCount += runtimeCount
+					return false
+				}
+				t.Errorf("%s Requires must list prerequisite analyzers directly", analyzerPackage.pkg.PkgPath)
+				return false
+			}
+			for _, element := range literal.Elts {
+				sourceCount++
+				provider := expressionObject(analyzerPackage.pkg.TypesInfo, element)
+				if provider == nil || provider.Pkg() == nil || !analysisAnalyzerPointer(provider.Type()) {
+					t.Errorf("%s has an unresolved Requires entry", analyzerPackage.pkg.PkgPath)
+					continue
+				}
+				if !prerequisitePackage(provider.Pkg().Path(), modulePath) {
+					t.Errorf(
+						"%s Requires entry %s must come from internal/analysis/passes or x/tools analysis/passes",
+						analyzerPackage.pkg.PkgPath,
+						provider.Pkg().Path(),
+					)
+				}
+			}
+			return false
+		})
+	}
+	// FactTypes are not infrastructure prerequisites. Only the typed Requires
+	// field contributes to this count, keeping those Analyzer fields distinct.
+	if sourceCount != runtimeCount {
+		t.Errorf(
+			"%s declares %d typed Requires entries, runtime analyzer has %d",
+			analyzerPackage.pkg.PkgPath,
+			sourceCount,
+			runtimeCount,
+		)
+	}
+}
+
+func summarySelectionRequires(info *types.Info, expression ast.Expr, modulePath string) bool {
+	call, ok := expression.(*ast.CallExpr)
+	if !ok || len(call.Args) != 0 {
+		return false
+	}
+	function := calledFunction(info, call.Fun)
+	if function == nil || function.Pkg() == nil || function.Pkg().Path() != modulePath+"/internal/analysis/summaries" || function.Name() != "Requires" {
+		return false
+	}
+	signature, ok := function.Type().(*types.Signature)
+	if !ok || signature.Recv() == nil {
+		return false
+	}
+	named, ok := signature.Recv().Type().(*types.Named)
+	return ok && named.Obj().Name() == "Selection"
+}
+
+func analysisRequiresField(info *types.Info, expression ast.Expr) bool {
+	identifier, ok := expression.(*ast.Ident)
+	if !ok {
+		return false
+	}
+	field, ok := info.Uses[identifier].(*types.Var)
+	return ok && field.IsField() && field.Name() == "Requires" && field.Pkg() != nil &&
+		field.Pkg().Path() == "golang.org/x/tools/go/analysis"
+}
+
+func expressionObject(info *types.Info, expression ast.Expr) types.Object {
+	switch typed := expression.(type) {
+	case *ast.Ident:
+		return info.Uses[typed]
+	case *ast.SelectorExpr:
+		return info.Uses[typed.Sel]
+	case *ast.CallExpr:
+		return calledFunction(info, typed.Fun)
+	case *ast.ParenExpr:
+		return expressionObject(info, typed.X)
+	default:
+		return nil
+	}
+}
+
+func prerequisitePackage(packagePath, modulePath string) bool {
+	for _, prefix := range []string{"golang.org/x/tools/go/analysis/passes/", modulePath + "/internal/analysis/passes/"} {
+		if relative, ok := strings.CutPrefix(packagePath, prefix); ok {
+			return relative != "" && !strings.Contains(relative, "/")
+		}
+	}
+	return false
+}

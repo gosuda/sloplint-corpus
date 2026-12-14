@@ -1,0 +1,55 @@
+package analyzers
+
+import "github.com/kojah/gohawk/internal/analysis/catalog"
+
+// AnalyzerCheck identifies one independently configurable diagnostic rule.
+type AnalyzerCheck string
+
+// CheckKind describes the semantic claim made by a diagnostic rule.
+type CheckKind = catalog.CheckKind
+
+const (
+	// CheckKindDefect identifies behavior that the available evidence establishes as broken or ineffective.
+	CheckKindDefect = catalog.KindDefect
+	// CheckKindHazard identifies risky behavior whose harm depends on a wider runtime contract.
+	CheckKindHazard = catalog.KindHazard
+	// CheckKindPolicy identifies valid Go that violates an intentionally selected engineering convention.
+	CheckKindPolicy = catalog.KindPolicy
+)
+
+// CheckTier records how much trust a check has earned and whether it runs
+// without being asked for: core runs by default, and experimental must be
+// selected under an explicit experimental ceiling or by check ID.
+type CheckTier = catalog.CheckTier
+
+const (
+	// CheckTierCore identifies checks whose precision is demonstrated on the repository audit; they run by default.
+	CheckTierCore = catalog.TierCore
+	// CheckTierExperimental identifies heuristic audits that may change or be retired.
+	CheckTierExperimental = catalog.TierExperimental
+)
+
+// ParseCheckTier returns the tier named by value.
+func ParseCheckTier(value string) (CheckTier, error) {
+	return catalog.ParseTier(value)
+}
+
+// AnalyzerCheckInfo describes a specific diagnostic rule.
+type AnalyzerCheckInfo struct {
+	ID  AnalyzerCheck
+	Doc string
+	// Help is one sentence on the usual fix for a diagnostic from this check.
+	Help string
+	Kind CheckKind
+	Tier CheckTier
+}
+
+// EnabledAt reports whether the check runs when its analyzer is selected under ceiling.
+func (info AnalyzerCheckInfo) EnabledAt(ceiling CheckTier) bool {
+	return info.Tier.Within(ceiling)
+}
+
+// EnabledByDefault reports whether the check runs when its analyzer is selected.
+func (info AnalyzerCheckInfo) EnabledByDefault() bool {
+	return info.EnabledAt(CheckTierCore)
+}

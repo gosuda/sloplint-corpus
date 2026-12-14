@@ -1,0 +1,285 @@
+package cli
+
+import (
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"runtime/debug"
+	"slices"
+	"strings"
+	"text/tabwriter"
+
+	gohawk "github.com/kojah/gohawk/analyzers"
+	"golang.org/x/tools/go/analysis"
+)
+
+// buildVersion is set by the release workflow. Builds made through `go install
+// module@version` continue to use the module version recorded by the Go tool.
+var buildVersion string
+
+type advertisedFlag struct {
+	Name  string `json:"Name"`
+	Bool  bool   `json:"Bool"`
+	Usage string `json:"Usage"`
+}
+
+type analyzerListOptions struct {
+	defaultsOnly bool
+	optInOnly    bool
+	showChecks   bool
+}
+
+func flagsRequested(arguments []string) bool {
+	return booleanFlagRequested(arguments, "flags")
+}
+
+func printFilteredFlags(arguments []string, analyzers []*analysis.Analyzer, output, errorsOutput io.Writer) int {
+	return printFilteredFlagsUsing(arguments, analyzers, output, errorsOutput, executeProcess)
+}
+
+func printFilteredFlagsUsing(arguments []string, analyzers []*analysis.Analyzer, output, errorsOutput io.Writer, execute processExecutor) int {
+	result, err := execute(arguments[0], arguments[1:], []string{filteredFlagsChild + "=1"})
+	if err != nil {
+		_, _ = errorsOutput.Write(result.stderr)
+		if result.exitCode >= 0 {
+			return result.exitCode
+		}
+		writeLine(errorsOutput, "gohawk: inspect analyzer flags:", err)
+		return 1
+	}
+	var flags []advertisedFlag
+	if err := json.Unmarshal(result.stdout, &flags); err != nil {
+		writeLine(errorsOutput, "gohawk: decode analyzer flags:", err)
+		return 1
+	}
+	hidden := make(map[string]bool, len(analyzers))
+	hidden["fix"] = true
+	hidden["diff"] = true
+	for _, analyzer := range analyzers {
+		hidden[analyzer.Name] = true
+	}
+	flags = slices.DeleteFunc(flags, func(candidate advertisedFlag) bool {
+		return hidden[candidate.Name]
+	})
+	encoded, err := json.MarshalIndent(flags, "", "\t")
+	if err != nil {
+		writeLine(errorsOutput, "gohawk: encode analyzer flags:", err)
+		return 1
+	}
+	_, _ = output.Write(encoded)
+	return 0
+}
+
+func printAnalyzerList(arguments []string, output, errorsOutput io.Writer) error {
+	flags := flag.NewFlagSet("list", flag.ContinueOnError)
+	flags.SetOutput(errorsOutput)
+	defaultsOnly := flags.Bool("defaults", false, "show only core entries, which run without selection")
+	optInOnly := flags.Bool("opt-in", false, "show only experimental entries, which require selection")
+	showChecks := flags.Bool("checks", false, "show stable check IDs instead of analyzer names")
+	flags.Usage = func() {
+		writeLine(errorsOutput, "usage: gohawk list [-checks] [-defaults | -opt-in]")
+		flags.PrintDefaults()
+	}
+	if err := flags.Parse(arguments); err != nil {
+		return err
+	}
+	if *defaultsOnly && *optInOnly {
+		return errors.New("-defaults and -opt-in cannot be used together")
+	}
+	if flags.NArg() != 0 {
+		return fmt.Errorf("unexpected argument %q", flags.Arg(0))
+	}
+	options := analyzerListOptions{
+		defaultsOnly: *defaultsOnly,
+		optInOnly:    *optInOnly,
+		showChecks:   *showChecks,
+	}
+
+	metadata := gohawk.AnalyzerMetadata()
+	table := tabwriter.NewWriter(output, 0, 4, 2, ' ', 0)
+	if options.showChecks {
+		writeLine(table, "CHECK\tKIND\tTIER\tGROUP")
+	} else {
+		writeLine(table, "ANALYZER\tTIER\tGROUP")
+	}
+	writeAnalyzerListRows(table, metadata, options)
+	if err := table.Flush(); err != nil {
+		return err
+	}
+	writeLine(output, "\ncore runs by default; experimental requires selection (see -tier)")
+	return nil
+}
+
+func writeAnalyzerListRows(output io.Writer, metadata map[string]gohawk.AnalyzerInfo, options analyzerListOptions) {
+	for _, group := range gohawk.AnalyzerGroups() {
+		for _, analyzer := range group.Analyzers {
+			info := metadata[analyzer.Name]
+			if options.showChecks {
+				writeCheckListRows(output, group.Name, info, options)
+				continue
+			}
+			if listEntryFiltered(info.EnabledByDefault(), options) {
+				continue
+			}
+			writeFormattedf(output, "%s\t%s\t%s\n", analyzer.Name, info.Tier(), group.Name)
+		}
+	}
+}
+
+func writeCheckListRows(output io.Writer, groupName string, info gohawk.AnalyzerInfo, options analyzerListOptions) {
+	for _, check := range info.Checks {
+		if listEntryFiltered(check.EnabledByDefault(), options) {
+			continue
+		}
+		writeFormattedf(output, "%s\t%s\t%s\t%s\n", check.ID, check.Kind, check.Tier, groupName)
+	}
+}
+
+func listEntryFiltered(isDefault bool, options analyzerListOptions) bool {
+	return options.defaultsOnly && !isDefault || options.optInOnly && isDefault
+}
+
+// tierName marks an analyzer that does not run by default with ~.
+func tierName(name string, tier gohawk.CheckTier) string {
+	switch tier {
+	case gohawk.CheckTierExperimental:
+		return name + "~"
+	case gohawk.CheckTierCore:
+		return name
+	}
+	return name
+}
+
+func printDocumentation(arguments []string, output, errorsOutput io.Writer) error {
+	flags := flag.NewFlagSet("doc", flag.ContinueOnError)
+	flags.SetOutput(errorsOutput)
+	flags.Usage = func() {
+		writeLine(errorsOutput, "usage: gohawk doc ANALYZER|CHECK")
+	}
+	if err := flags.Parse(arguments); err != nil {
+		return err
+	}
+	if flags.NArg() != 1 {
+		return errors.New("expected one analyzer name or check ID")
+	}
+
+	target := flags.Arg(0)
+	metadata := gohawk.AnalyzerMetadata()
+	for _, group := range gohawk.AnalyzerGroups() {
+		for _, analyzer := range group.Analyzers {
+			info := metadata[analyzer.Name]
+			if target == analyzer.Name {
+				printAnalyzerDocumentation(output, group, analyzer, info)
+				return nil
+			}
+			for _, check := range info.Checks {
+				if target == string(check.ID) {
+					printCheckDocumentation(output, group, analyzer, info, check)
+					return nil
+				}
+			}
+		}
+	}
+	return fmt.Errorf("unknown analyzer or check %q", target)
+}
+
+func printAnalyzerDocumentation(output io.Writer, group gohawk.AnalyzerGroup, analyzer *analysis.Analyzer, info gohawk.AnalyzerInfo) {
+	writeLine(output, analyzer.Name)
+	writeFormattedf(output, "  %s\n\n", analyzer.Doc)
+	writeFormattedf(output, "Tier: %s\n", info.Tier())
+	writeFormattedf(output, "Group: %s (%s)\n", group.Name, group.Doc)
+	writeFormattedf(output, "Documentation: %s\n", analyzerDocumentationURL(group, analyzer.Name))
+	writeLine(output, "\nChecks:")
+	for _, check := range info.Checks {
+		writeFormattedf(output, "  %s\n", check.ID)
+		writeFormattedf(output, "    Kind: %s\n", check.Kind)
+		writeFormattedf(output, "    Tier: %s\n", check.Tier)
+		writeFormattedf(output, "    %s\n", check.Doc)
+	}
+}
+
+func printCheckDocumentation(
+	output io.Writer,
+	group gohawk.AnalyzerGroup,
+	analyzer *analysis.Analyzer,
+	_ gohawk.AnalyzerInfo,
+	check gohawk.AnalyzerCheckInfo,
+) {
+	writeLine(output, check.ID)
+	writeFormattedf(output, "  %s\n\n", check.Doc)
+	writeFormattedf(output, "Analyzer: %s\n", analyzer.Name)
+	writeFormattedf(output, "Kind: %s\n", check.Kind)
+	writeFormattedf(output, "Tier: %s\n", check.Tier)
+	writeFormattedf(output, "Group: %s (%s)\n", group.Name, group.Doc)
+	writeFormattedf(output, "Documentation: %s\n", analyzerDocumentationURL(group, analyzer.Name))
+}
+
+func analyzerDocumentationURL(group gohawk.AnalyzerGroup, analyzer string) string {
+	return gohawk.AnalyzerDocumentationURL(group, analyzer)
+}
+
+func humanVersionRequested(arguments []string) bool {
+	return len(arguments) == 2 && (arguments[1] == "-V" || arguments[1] == "--version")
+}
+
+func printHumanVersion(output io.Writer) {
+	info, ok := debug.ReadBuildInfo()
+	version := humanVersion(buildVersion, info, ok)
+	writeLine(output, "gohawk", version)
+}
+
+func humanVersion(linkedVersion string, info *debug.BuildInfo, ok bool) string {
+	if linkedVersion != "" {
+		return linkedVersion
+	}
+	if ok && info != nil && info.Main.Version != "" && info.Main.Version != "(devel)" {
+		return info.Main.Version
+	}
+	return "devel"
+}
+
+func generalHelpRequested(arguments []string) bool {
+	if len(arguments) < 2 {
+		return false
+	}
+	switch arguments[1] {
+	case "help", "-h", "--help", "-help":
+		return len(arguments) == 2
+	default:
+		return false
+	}
+}
+
+func printGeneralHelp(output io.Writer) {
+	writeLine(output, "usage: gohawk [selection flags] [analysis flags] package...")
+	writeLine(output, "\nAnalyzer selection:")
+	writeLine(output, "  -enable=NAME1,NAME2          run only named analyzers")
+	writeLine(output, "  -disable=NAME1,NAME2         remove analyzers from the ordinary run")
+	writeLine(output, "  -enable-checks=CHECK1,CHECK2 run only named checks, or add them to selected analyzers")
+	writeLine(output, "  -disable-checks=CHECK1,CHECK2 suppress checks by stable ID")
+	writeLine(output, "  -enable-groups=GROUP1,GROUP2 run every analyzer in named groups")
+	writeLine(output, "  -disable-groups=GROUP1,GROUP2 remove groups from the selected set")
+	writeLine(output, "  -enable-all                  run every analyzer and check")
+	writeLine(output, "\nCommon analysis flags: -json, -c=N, -V")
+	writeLine(output, "Test files: _test.go files are not analyzed")
+	writeLine(output, "Evidence tracing: -gohawk-trace=ANALYZER[,CHECK...] [-gohawk-trace-file=PATH]")
+	writeLine(output, "Run 'gohawk doc ANALYZER|CHECK' for metadata and documentation.")
+	writeLine(output, "Run 'gohawk dump VIEW [-func NAME] PACKAGE' to print what the analyzers derived; views:")
+	for _, view := range dumpViews() {
+		writeFormattedf(output, "  %-12s %s\n", view.name, view.summary)
+	}
+	writeLine(output, "\nAnalyzer groups:")
+	metadata := gohawk.AnalyzerMetadata()
+	for _, group := range gohawk.AnalyzerGroups() {
+		names := make([]string, 0, len(group.Analyzers))
+		for _, analyzer := range group.Analyzers {
+			names = append(names, tierName(analyzer.Name, metadata[analyzer.Name].Tier()))
+		}
+		writeFormattedf(output, "  %s (%s): %s\n", group.Name, group.Doc, strings.Join(names, ", "))
+	}
+	writeLine(output, "\nTiers: core runs by default; experimental (~) requires selection or -tier.")
+	writeLine(output, "Run 'gohawk list' for the full catalog.")
+	writeLine(output)
+}

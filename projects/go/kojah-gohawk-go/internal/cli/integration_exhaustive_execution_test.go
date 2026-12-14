@@ -1,0 +1,240 @@
+//go:build exhaustive
+
+package cli
+
+import (
+	"bytes"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+//nolint:cyclop,funlen,gocognit // Independent subprocess scenarios form one opt-in execution catalog.
+func runExhaustiveExecutionScenarios(t *testing.T, binary, module string) {
+	t.Helper()
+
+	t.Run("context-bound goroutine", func(t *testing.T) {
+		goroutineModule := writeGoroutineTestModule(t)
+		output, exitCode := runCommand(t, goroutineModule, binary, "-enable=goroutineownership", "./...")
+		if exitCode != 0 || output != "" {
+			t.Fatalf("exit code = %d, output = %q", exitCode, output)
+		}
+	})
+
+	t.Run("disabled check", func(t *testing.T) {
+		checkModule := writeCheckFilterModule(t)
+		output, exitCode := runCommand(t, checkModule, binary, "-enable=lockorder", "-disable-checks=lockorder/missing-release", "./...")
+		if exitCode != 3 {
+			t.Fatalf("exit code = %d, want 3\n%s", exitCode, output)
+		}
+		if strings.Contains(output, "is not released on this return path") {
+			t.Fatalf("disabled check still reported:\n%s", output)
+		}
+		if !strings.Contains(output, "write while only the read lock") {
+			t.Fatalf("enabled sibling check did not report:\n%s", output)
+		}
+
+		output, exitCode = runCommand(
+			t,
+			checkModule,
+			"go",
+			"vet",
+			"-vettool="+binary,
+			"-enable=lockorder",
+			"-disable-checks=lockorder/missing-release",
+			"./...",
+		)
+		if exitCode != 1 || strings.Contains(output, "is not released on this return path") ||
+			!strings.Contains(output, "write while only the read lock") {
+			t.Fatalf("vettool disabled check: exit code = %d\n%s", exitCode, output)
+		}
+
+		output, exitCode = runCommand(t, checkModule, binary,
+			"-enable=lockorder",
+			"-disable-checks=lockorder/missing-release,lockorder/read-lock-write",
+			"./...",
+		)
+		if exitCode != 0 || output != "" {
+			t.Fatalf("all checks disabled: exit code = %d, output = %q", exitCode, output)
+		}
+	})
+
+	t.Run("enabled check", func(t *testing.T) {
+		checkModule := writeCheckFilterModule(t)
+		output, exitCode := runCommand(t, checkModule, binary, "-enable-checks=lockorder/read-lock-write", "./...")
+		if exitCode != 3 || !strings.Contains(output, "write while only the read lock") {
+			t.Fatalf("exact check: exit code = %d\n%s", exitCode, output)
+		}
+		if strings.Contains(output, "is not released on this return path") {
+			t.Fatalf("exact check ran default sibling:\n%s", output)
+		}
+
+		output, exitCode = runCommand(t, checkModule, "go", "vet", "-vettool="+binary, "-enable-checks=lockorder/read-lock-write", "./...")
+		if exitCode != 1 || !strings.Contains(output, "write while only the read lock") ||
+			strings.Contains(output, "is not released on this return path") {
+			t.Fatalf("vettool exact check: exit code = %d\n%s", exitCode, output)
+		}
+
+		output, exitCode = runCommand(t, module, binary,
+			"-enable=lockorder", "-enable-checks=concurrentcapture/shared-capture", "./...",
+		)
+		if exitCode != 3 || !strings.Contains(output, "write while only the read lock") ||
+			!strings.Contains(output, "is mutated by goroutines launched repeatedly") {
+			t.Fatalf("combined analyzer and check selection: exit code = %d\n%s", exitCode, output)
+		}
+	})
+
+	t.Run("invalid disabled check", func(t *testing.T) {
+		output, exitCode := runCommand(t, module, binary, "-disable-checks=lockorder/not-a-check", "./...")
+		if exitCode != 2 || !strings.Contains(output, `unknown check "lockorder/not-a-check"`) {
+			t.Fatalf("exit code = %d, want 2 with check error\n%s", exitCode, output)
+		}
+	})
+
+	t.Run("analyzer flags advertised", func(t *testing.T) {
+		output, exitCode := runCommand(t, module, binary, "-flags")
+		if exitCode != 0 {
+			t.Fatalf("exit code = %d, want 0\n%s", exitCode, output)
+		}
+		for _, name := range []string{
+			"disable",
+			"disable-checks",
+			"disable-groups",
+			"enable",
+			"enable-checks",
+			"enable-groups",
+		} {
+			if !strings.Contains(output, `"Name": "`+name+`"`) {
+				t.Fatalf("-flags output does not contain %q:\n%s", name, output)
+			}
+		}
+		for _, name := range []string{"concurrentcapture", "goroutineownership", "lockorder"} {
+			if strings.Contains(output, `"Name": "`+name+`"`) {
+				t.Fatalf("-flags output still advertises analyzer Boolean %q:\n%s", name, output)
+			}
+		}
+	})
+
+	t.Run("legacy analyzer Boolean selection", func(t *testing.T) {
+		output, exitCode := runCommand(t, module, binary, "-concurrentcapture=false", "./...")
+		if exitCode != 2 || !strings.Contains(output, "use -disable=concurrentcapture") {
+			t.Fatalf("exit code = %d, want 2 with migration error\n%s", exitCode, output)
+		}
+	})
+
+	t.Run("invalid analyzer group", func(t *testing.T) {
+		output, exitCode := runCommand(t, module, binary, "-enable-groups=unknown", "./...")
+		if exitCode != 2 || !strings.Contains(output, `unknown analyzer group "unknown"`) {
+			t.Fatalf("exit code = %d, want 2 with group error\n%s", exitCode, output)
+		}
+	})
+
+	t.Run("JSON output", func(t *testing.T) {
+		output, exitCode := runCommand(t, module, binary, "-json", "-enable=concurrentcapture", "./...")
+		if exitCode != 3 {
+			t.Fatalf("exit code = %d, want 3\n%s", exitCode, output)
+		}
+		var diagnostics map[string]map[string][]json.RawMessage
+		if err := json.Unmarshal([]byte(output), &diagnostics); err != nil {
+			t.Fatalf("decode JSON output: %v\n%s", err, output)
+		}
+		if len(diagnostics) == 0 {
+			t.Fatal("JSON output contains no package diagnostics")
+		}
+		count := 0
+		for _, analyzers := range diagnostics {
+			count += len(analyzers["concurrentcapture"])
+		}
+		if count != 1 {
+			t.Fatalf("concurrentcapture JSON diagnostic count = %d, want 1\n%s", count, output)
+		}
+	})
+
+	t.Run("vet tool", func(t *testing.T) {
+		output, exitCode := runCommand(t, module, "go", "vet", "-vettool="+binary, "./...")
+		if exitCode != 1 {
+			t.Fatalf("exit code = %d, want 1\n%s", exitCode, output)
+		}
+		if !strings.Contains(output, "write while only the read lock") {
+			t.Fatalf("output does not contain default diagnostic:\n%s", output)
+		}
+
+		output, exitCode = runCommand(t, module, "go", "vet", "-vettool="+binary, "-enable=concurrentcapture", "./...")
+		if exitCode != 1 || !strings.Contains(output, "is mutated by goroutines launched repeatedly") {
+			t.Fatalf("vettool selected analyzer: exit code = %d\n%s", exitCode, output)
+		}
+		if strings.Contains(output, "write while only the read lock") {
+			t.Fatalf("vettool selected analyzer unexpectedly ran defaults:\n%s", output)
+		}
+
+		output, exitCode = runCommand(t, module, "go", "vet", "-vettool="+binary, "-disable=lockorder", "./...")
+		if exitCode != 1 || !strings.Contains(output, "is mutated by goroutines launched repeatedly") || strings.Contains(output, "write while only the read lock") {
+			t.Fatalf("vettool disabled analyzer: exit code = %d\n%s", exitCode, output)
+		}
+	})
+
+	t.Run("cancellation ownership through CLI and vet tool", func(t *testing.T) {
+		module := writeCancellationModule(t)
+		const diagnostic = "cancel function from context.WithCancel is not called on every return path"
+		tracePath := filepath.Join(t.TempDir(), "evidence.jsonl")
+
+		output, exitCode := runCommand(
+			t,
+			module,
+			binary,
+			"-json",
+			"-enable=cancellationownership",
+			"-gohawk-trace=cancellationownership",
+			"-gohawk-trace-file="+tracePath,
+			"./...",
+		)
+		if exitCode != 3 || !json.Valid([]byte(output)) {
+			t.Fatalf("traced JSON run: exit code = %d\n%s", exitCode, output)
+		}
+		traceOutput, err := os.ReadFile(tracePath)
+		if err != nil {
+			t.Fatalf("read evidence trace: %v", err)
+		}
+		found := map[string]bool{}
+		for line := range bytes.SplitSeq(bytes.TrimSpace(traceOutput), []byte("\n")) {
+			var event struct {
+				Analyzer string `json:"analyzer"`
+				Phase    string `json:"phase"`
+				Reason   string `json:"reason"`
+				Outcome  string `json:"outcome"`
+			}
+			if err := json.Unmarshal(line, &event); err != nil {
+				t.Fatalf("decode evidence trace line %q: %v", line, err)
+			}
+			if event.Analyzer == "cancellationownership" {
+				found[event.Phase+"/"+event.Reason+"/"+event.Outcome] = true
+			}
+		}
+		for _, want := range []string{
+			"candidate/diagnostic-candidate/observed",
+			"decision/ambiguous-cancellation-use/unknown",
+			"decision/unowned-return/rejected",
+			"decision/diagnostic-reported/rejected",
+		} {
+			if !found[want] {
+				t.Fatalf("trace does not contain %s:\n%s", want, traceOutput)
+			}
+		}
+
+		output, exitCode = runCommand(t, module, binary, "-enable=cancellationownership", "./...")
+		if exitCode != 3 || !strings.Contains(output, diagnostic) {
+			t.Fatalf("standalone cancellation diagnostic: exit code = %d\n%s", exitCode, output)
+		}
+
+		output, exitCode = runCommand(t, module, "go", "vet", "-vettool="+binary, "-enable=cancellationownership", "./...")
+		if exitCode != 1 || !strings.Contains(output, diagnostic) {
+			t.Fatalf("vettool cancellation diagnostic: exit code = %d\n%s", exitCode, output)
+		}
+
+		if !strings.Contains(moduleFileContents(t, module, filepath.Join("sample", "sample.go")), "_, _ = ctx, cancel") {
+			t.Fatal("analysis changed the source file")
+		}
+	})
+}

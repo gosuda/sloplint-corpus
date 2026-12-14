@@ -1,0 +1,90 @@
+package analyzers
+
+import (
+	"github.com/kojah/gohawk/internal/analysis/analyzers/concurrency/concurrentcapture"
+	"github.com/kojah/gohawk/internal/analysis/analyzers/concurrency/goroutineownership"
+	"github.com/kojah/gohawk/internal/analysis/analyzers/concurrency/lockorder"
+	"github.com/kojah/gohawk/internal/analysis/analyzers/concurrency/producerlifecycle"
+	"github.com/kojah/gohawk/internal/analysis/analyzers/resources/cancellationownership"
+	"github.com/kojah/gohawk/internal/analysis/analyzers/resources/deferinloop"
+	"github.com/kojah/gohawk/internal/analysis/analyzers/resources/processownership"
+	"github.com/kojah/gohawk/internal/analysis/analyzers/resources/resourcelifetime"
+	"github.com/kojah/gohawk/internal/analysis/catalog"
+	"github.com/kojah/gohawk/internal/reporting/check"
+)
+
+func concurrencySpecs() []catalog.AnalyzerSpec {
+	return []catalog.AnalyzerSpec{
+		{Analyzer: concurrentcapture.Analyzer(), Checks: []catalog.CheckInfo{
+			{
+				ID: check.ConcurrentCapture, Doc: "Reports repeatedly launched goroutines that mutate the same captured local.",
+				Help: "give each goroutine its own copy of the value, or collect results through a channel or under a mutex",
+				Kind: catalog.KindHazard, Tier: catalog.TierCore,
+			},
+		}},
+		{Analyzer: goroutineownership.Analyzer(), Checks: []catalog.CheckInfo{
+			{
+				ID: check.GoroutineJoin, Doc: "Reports goroutines with a recognizable join or lifecycle mechanism that is not honored on every return path.",
+				Help: "wait for the goroutine on every return path, for example with a sync.WaitGroup or by receiving from its done channel",
+				Kind: catalog.KindHazard, Tier: catalog.TierCore,
+			},
+		}},
+		{Analyzer: lockorder.Analyzer(), Checks: []catalog.CheckInfo{
+			{
+				ID: check.LockMissingRelease, Doc: "Reports return paths that leave an owned lock held.",
+				Help: "unlock on every return path, usually with `defer mu.Unlock()` right after locking",
+				Kind: catalog.KindDefect, Tier: catalog.TierCore,
+			},
+			{
+				ID: check.LockContradictoryOrder, Doc: "Reports bounded cycles in mutex acquisition order, with acquisition and helper-call evidence.",
+				Help: "choose one order for acquiring these locks and use it everywhere",
+				Kind: catalog.KindHazard, Tier: catalog.TierCore,
+			},
+			{
+				ID: check.LockReadLockWrite, Doc: "Reports writes to an object while only its read lock is held.",
+				Help: "take the write lock with Lock, not RLock, before modifying the object",
+				Kind: catalog.KindHazard, Tier: catalog.TierCore,
+			},
+		}},
+		{Analyzer: producerlifecycle.Analyzer(), Checks: []catalog.CheckInfo{
+			{
+				ID: check.ProducerLifecycleSend, Doc: "Reports producer goroutines that can block after their receiver stops waiting.",
+				Help: "let the producer stop when the receiver does, for example with a context or done channel, or buffer every send",
+				Kind: catalog.KindHazard, Tier: catalog.TierCore,
+			},
+		}},
+	}
+}
+
+func resourcesSpecs() []catalog.AnalyzerSpec {
+	return []catalog.AnalyzerSpec{
+		{Analyzer: cancellationownership.Analyzer(), Checks: []catalog.CheckInfo{
+			{
+				ID: check.CancellationRelease, Doc: "Reports derived cancel functions proved lost on a feasible normal return path.",
+				Help: "call the cancel function on every return path, usually with `defer cancel()` right after creating it",
+				Kind: catalog.KindDefect, Tier: catalog.TierCore,
+			},
+		}},
+		{Analyzer: deferinloop.Analyzer(), Checks: []catalog.CheckInfo{
+			{
+				ID: check.DeferCleanupInLoop, Doc: "Reports cleanup defers whose lifetime extends across loop iterations.",
+				Help: "move the loop body into a function so its deferred cleanup runs at the end of each iteration",
+				Kind: catalog.KindHazard, Tier: catalog.TierCore,
+			},
+		}},
+		{Analyzer: processownership.Analyzer(), Checks: []catalog.CheckInfo{
+			{
+				ID: check.ProcessWait, Doc: "Reports successfully started commands that are neither waited on nor transferred.",
+				Help: "call Wait on every return path after Start succeeds, or hand the command to code that waits for it",
+				Kind: catalog.KindDefect, Tier: catalog.TierExperimental,
+			},
+		}},
+		{Analyzer: resourcelifetime.Analyzer(), Checks: []catalog.CheckInfo{
+			{
+				ID: check.ResourceRelease, Doc: "Reports owned resources that are not released on every return path.",
+				Help: "release it on every return path, usually with `defer` right after the error check",
+				Kind: catalog.KindDefect, Tier: catalog.TierCore,
+			},
+		}},
+	}
+}
