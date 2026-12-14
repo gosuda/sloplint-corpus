@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/pelletier/go-toml
+rev: 686c980c47581bf19b6119b60e9a59f2aed04170
+retrieved: 2026-12-13
+spdx: MIT
+subset: audit_flags_test.go, benchmark/bench_datasets_test.go, benchmark/benchmark_test.go, benchmark/realworld_bench_test.go, cmd/gotoml-test-decoder/main.go, cmd/gotoml-test-encoder/main.go, cmd/jsontoml/main.go, cmd/jsontoml/main_test.go, cmd/tomljson/main.go, cmd/tomljson/main_test.go, cmd/tomll/main.go, cmd/tomll/main_test.go, cmd/tomltestgen/main.go, compliance_corners_test.go, decode.go, decode_fused.go, decode_test.go, doc.go, errors.go, errors_test.go, example_text_marshaling_test.go, fast_test.go, fuzz_test.go, internal/assert/assertions.go, internal/assert/assertions_test.go, internal/cli/cli.go, internal/cli/cli_test.go, internal/imported_tests/marshal_imported_test.go, internal/imported_tests/unmarshal_imported_test.go, internal/parserbridge/parserbridge.go, internal/testsuite/add.go, internal/testsuite/json.go, internal/testsuite/rm.go, internal/testsuite/testsuite.go, internal/tracker/key.go, internal/tracker/key_test.go, internal/tracker/seen.go, internal/tracker/seen_test.go, internal/tracker/tracker.go, localtime.go, localtime_test.go, marshaler.go, marshaler_raw_test.go, marshaler_test.go, ossfuzz/fuzz.go, strict.go, strict_test.go, toml_testgen_support_test.go, types.go, unmarshaler.go, unmarshaler_astgeneric_test.go, unmarshaler_internal_test.go, unmarshaler_test.go, unstable/ast.go, unstable/ast_test.go, unstable/benchmark_test.go, unstable/bridge.go, unstable/doc.go, unstable/edit/comment.go, unstable/edit/edit.go, unstable/edit/edit_test.go, unstable/edit/errors_test.go, unstable/edit/example_test.go, unstable/edit/feature_test.go, unstable/edit/index.go, unstable/edit/inline.go, unstable/edit/mutate.go, unstable/kind.go, unstable/kind_test.go, unstable/marshaler.go, unstable/parser.go, unstable/parser_test.go, unstable/unmarshaler.go
+added_by: sloplint-corpus
+reason: pelletier/go-toml go source for syntax and diagnostic coverage
+modifications: unmodified subset copy

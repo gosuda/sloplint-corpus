@@ -1,0 +1,2097 @@
+// Licensed to the .NET Foundation under one or more agreements.
+// The .NET Foundation licenses this file to you under the MIT license.
+
+// ReSharper disable MemberCanBePrivate.Local
+// ReSharper disable UnusedMember.Local
+// ReSharper disable UnusedAutoPropertyAccessor.Local
+// ReSharper disable InconsistentNaming
+
+using System.Runtime.CompilerServices;
+
+namespace Microsoft.EntityFrameworkCore.ChangeTracking.Internal;
+
+public class StateManagerTest
+{
+    [Fact]
+    public void Can_get_existing_entry_if_entity_is_already_tracked_otherwise_new_entry()
+    {
+        var stateManager = CreateStateManager(BuildModel());
+        var category = new Category { Id = 1, PrincipalId = 777 };
+
+        var entry = stateManager.GetOrCreateEntry(category);
+
+        stateManager.StartTracking(entry);
+
+        var entry2 = stateManager.GetOrCreateEntry(category);
+
+        Assert.Same(entry, entry2);
+        Assert.Equal(EntityState.Detached, entry.EntityState);
+    }
+
+    [Fact]
+    public void Identity_conflict_throws_for_primary_key()
+    {
+        using var context = new IdentityConflictContext();
+        context.Attach(
+            new SingleKey { Id = 77, AlternateId = 66 });
+
+        Assert.Equal(
+            CoreStrings.IdentityConflict("SingleKey", "{'Id'}"),
+            Assert.Throws<InvalidOperationException>(() => context.Attach(
+                new SingleKey { Id = 77, AlternateId = 67 })).Message);
+    }
+
+    [Theory, InlineData(false), InlineData(true)]
+    public void Identity_conflict_can_be_resolved(bool copy)
+    {
+        using var context = new IdentityConflictContext(
+            copy
+                ? new UpdatingIdentityResolutionInterceptor()
+                : new IgnoringIdentityResolutionInterceptor());
+
+        var entity = new SingleKey
+        {
+            Id = 77,
+            AlternateId = 66,
+            Value = "Existing"
+        };
+        context.Attach(entity);
+        context.Attach(
+            new SingleKey
+            {
+                Id = 77,
+                AlternateId = 66,
+                Value = "New"
+            });
+
+        Assert.Single(context.ChangeTracker.Entries());
+        Assert.Equal(copy ? EntityState.Modified : EntityState.Unchanged, context.Entry(entity).State);
+        Assert.Equal(copy ? "New" : "Existing", entity.Value);
+    }
+
+    [Fact]
+    public void Resolving_identity_conflict_for_primary_key_cannot_change_alternate_key()
+    {
+        using var context = new IdentityConflictContext(new NaiveCopyingIdentityResolutionInterceptor());
+
+        context.Attach(new SingleKey { Id = 77, AlternateId = 66 });
+
+        Assert.Equal(
+            CoreStrings.KeyReadOnly(nameof(SingleKey.AlternateId), nameof(SingleKey)),
+            Assert.Throws<InvalidOperationException>(() => context.Attach(
+                new SingleKey { Id = 77, AlternateId = 67 })).Message);
+    }
+
+    [Fact]
+    public void Resolving_identity_conflict_for_primary_key_throws_if_alternate_key_changes()
+    {
+        using var context = new IdentityConflictContext(new IgnoringIdentityResolutionInterceptor());
+
+        context.Attach(new SingleKey { Id = 77, AlternateId = 66 });
+
+        Assert.Equal(
+            CoreStrings.IdentityConflict("SingleKey", "{'Id'}"),
+            Assert.Throws<InvalidOperationException>(() => context.Attach(
+                new SingleKey { Id = 77, AlternateId = 67 })).Message);
+    }
+
+    [Fact]
+    public void Identity_conflict_throws_for_alternate_key()
+    {
+        using var context = new IdentityConflictContext();
+        context.Attach(
+            new SingleKey { Id = 77, AlternateId = 66 });
+
+        Assert.Equal(
+            CoreStrings.IdentityConflict("SingleKey", "{'AlternateId'}"),
+            Assert.Throws<InvalidOperationException>(() => context.Attach(
+                new SingleKey { Id = 78, AlternateId = 66 })).Message);
+    }
+
+    [Fact]
+    public void Resolving_identity_conflict_for_alternate_key_cannot_change_primary_key()
+    {
+        using var context = new IdentityConflictContext(new NaiveCopyingIdentityResolutionInterceptor());
+
+        context.Attach(new SingleKey { Id = 77, AlternateId = 66 });
+        Assert.Equal(
+            CoreStrings.KeyReadOnly(nameof(SingleKey.Id), nameof(SingleKey)),
+            Assert.Throws<InvalidOperationException>(() => context.Attach(
+                new SingleKey { Id = 78, AlternateId = 66 })).Message);
+    }
+
+    private class NaiveCopyingIdentityResolutionInterceptor : IIdentityResolutionInterceptor
+    {
+        public void UpdateTrackedInstance(IdentityResolutionInterceptionData interceptionData, EntityEntry existingEntry, object newEntity)
+            => existingEntry.CurrentValues.SetValues(newEntity);
+    }
+
+    [Fact]
+    public void Resolving_identity_conflict_for_alternate_key_throws_if_primary_key_changes()
+    {
+        using var context = new IdentityConflictContext(new IgnoringIdentityResolutionInterceptor());
+
+        context.Attach(new SingleKey { Id = 77, AlternateId = 66 });
+        Assert.Equal(
+            CoreStrings.IdentityConflict("SingleKey", "{'AlternateId'}"),
+            Assert.Throws<InvalidOperationException>(() => context.Attach(
+                new SingleKey { Id = 78, AlternateId = 66 })).Message);
+    }
+
+    [Fact]
+    public void Identity_conflict_throws_for_owned_primary_key()
+    {
+        using var context = new IdentityConflictContext();
+        context.Attach(
+            new SingleKey
+            {
+                Id = 77,
+                AlternateId = 66,
+                Owned = new SingleKeyOwned()
+            });
+
+        var duplicateOwned = new SingleKeyOwned();
+        context.Entry(duplicateOwned).Property("SingleKeyId").CurrentValue = 77;
+
+        Assert.Equal(
+            CoreStrings.IdentityConflictOwned("SingleKeyOwned", "{'SingleKeyId'}"),
+            Assert.Throws<InvalidOperationException>(() => context.Attach(
+                new SingleKey
+                {
+                    Id = 78,
+                    AlternateId = 67,
+                    Owned = duplicateOwned
+                })).Message);
+    }
+
+    [Theory, InlineData(false), InlineData(true)]
+    public void Identity_conflict_can_be_resolved_for_owned(bool copy)
+    {
+        using var context = new IdentityConflictContext(
+            copy
+                ? new UpdatingIdentityResolutionInterceptor()
+                : new IgnoringIdentityResolutionInterceptor());
+
+        var owned = new SingleKeyOwned { Value = "Existing" };
+        context.Attach(
+            new SingleKey
+            {
+                Id = 77,
+                AlternateId = 66,
+                Owned = owned
+            });
+
+        var duplicateOwned = new SingleKeyOwned { Value = "New" };
+        context.Entry(duplicateOwned).Property("SingleKeyId").CurrentValue = 77;
+
+        context.Attach(
+            new SingleKey
+            {
+                Id = 78,
+                AlternateId = 67,
+                Owned = duplicateOwned
+            });
+
+        Assert.Equal(3, context.ChangeTracker.Entries().Count());
+        Assert.Equal(copy ? EntityState.Modified : EntityState.Unchanged, context.Entry(owned).State);
+        Assert.Equal(copy ? "New" : "Existing", owned.Value);
+    }
+
+    [Fact]
+    public void Identity_conflict_throws_for_composite_primary_key()
+    {
+        using var context = new IdentityConflictContext();
+        context.Attach(
+            new CompositeKey
+            {
+                Id1 = 77,
+                Id2 = 78,
+                AlternateId1 = 66,
+                AlternateId2 = 67
+            });
+
+        Assert.Equal(
+            CoreStrings.IdentityConflict("CompositeKey", "{'Id1', 'Id2'}"),
+            Assert.Throws<InvalidOperationException>(() => context.Attach(
+                new CompositeKey
+                {
+                    Id1 = 77,
+                    Id2 = 78,
+                    AlternateId1 = 66,
+                    AlternateId2 = 68
+                })).Message);
+    }
+
+    [Theory, InlineData(false), InlineData(true)]
+    public void Identity_conflict_can_be_resolved_for_composite_primary_key(bool copy)
+    {
+        using var context = new IdentityConflictContext(
+            copy
+                ? new UpdatingIdentityResolutionInterceptor()
+                : new IgnoringIdentityResolutionInterceptor());
+
+        var entity = new CompositeKey
+        {
+            Id1 = 77,
+            Id2 = 78,
+            AlternateId1 = 66,
+            AlternateId2 = 67,
+            Value = "Existing"
+        };
+        context.Attach(entity);
+        context.Attach(
+            new CompositeKey
+            {
+                Id1 = 77,
+                Id2 = 78,
+                AlternateId1 = 66,
+                AlternateId2 = 67,
+                Value = "New"
+            });
+
+        Assert.Single(context.ChangeTracker.Entries());
+        Assert.Equal(copy ? EntityState.Modified : EntityState.Unchanged, context.Entry(entity).State);
+        Assert.Equal(copy ? "New" : "Existing", entity.Value);
+    }
+
+    [Fact]
+    public void Identity_conflict_throws_for_composite_alternate_key()
+    {
+        using var context = new IdentityConflictContext();
+        context.Attach(
+            new CompositeKey
+            {
+                Id1 = 77,
+                Id2 = 78,
+                AlternateId1 = 66,
+                AlternateId2 = 67
+            });
+
+        Assert.Equal(
+            CoreStrings.IdentityConflict("CompositeKey", "{'AlternateId1', 'AlternateId2'}"),
+            Assert.Throws<InvalidOperationException>(() => context.Attach(
+                new CompositeKey
+                {
+                    Id1 = 77,
+                    Id2 = 79,
+                    AlternateId1 = 66,
+                    AlternateId2 = 67
+                })).Message);
+    }
+
+    [Fact]
+    public void Identity_conflict_throws_for_owned_composite_primary_key()
+    {
+        using var context = new IdentityConflictContext();
+        context.Attach(
+            new CompositeKey
+            {
+                Id1 = 77,
+                Id2 = 78,
+                AlternateId1 = 66,
+                AlternateId2 = 67,
+                Owned = new CompositeKeyOwned()
+            });
+
+        var duplicateOwned = new CompositeKeyOwned();
+        context.Entry(duplicateOwned).Property("CompositeKeyId1").CurrentValue = 77;
+        context.Entry(duplicateOwned).Property("CompositeKeyId2").CurrentValue = 78;
+
+        Assert.Equal(
+            CoreStrings.IdentityConflictOwned("CompositeKeyOwned", "{'CompositeKeyId1', 'CompositeKeyId2'}"),
+            Assert.Throws<InvalidOperationException>(() => context.Attach(
+                new CompositeKey
+                {
+                    Id1 = 177,
+                    Id2 = 178,
+                    AlternateId1 = 166,
+                    AlternateId2 = 168,
+                    Owned = duplicateOwned
+                })).Message);
+    }
+
+    [Fact]
+    public void Identity_conflict_throws_for_primary_key_values_logged()
+    {
+        using var context = new SensitiveIdentityConflictContext();
+        context.Attach(
+            new SingleKey { Id = 77, AlternateId = 66 });
+
+        Assert.Equal(
+            CoreStrings.IdentityConflictSensitive("SingleKey", "{Id: 77}"),
+            Assert.Throws<InvalidOperationException>(() => context.Attach(
+                new SingleKey { Id = 77, AlternateId = 67 })).Message);
+    }
+
+    [Fact]
+    public void Identity_conflict_throws_for_alternate_key_values_logged()
+    {
+        using var context = new SensitiveIdentityConflictContext();
+        context.Attach(
+            new SingleKey { Id = 77, AlternateId = 66 });
+
+        Assert.Equal(
+            CoreStrings.IdentityConflictSensitive("SingleKey", "{AlternateId: 66}"),
+            Assert.Throws<InvalidOperationException>(() => context.Attach(
+                new SingleKey { Id = 78, AlternateId = 66 })).Message);
+    }
+
+    [Fact]
+    public void Identity_conflict_throws_for_owned_primary_keylogged()
+    {
+        using var context = new SensitiveIdentityConflictContext();
+        context.Attach(
+            new SingleKey
+            {
+                Id = 77,
+                AlternateId = 66,
+                Owned = new SingleKeyOwned()
+            });
+
+        var duplicateOwned = new SingleKeyOwned();
+        context.Entry(duplicateOwned).Property("SingleKeyId").CurrentValue = 77;
+
+        Assert.Equal(
+            CoreStrings.IdentityConflictOwnedSensitive("SingleKeyOwned", "{SingleKeyId: 77}"),
+            Assert.Throws<InvalidOperationException>(() => context.Attach(
+                new SingleKey
+                {
+                    Id = 78,
+                    AlternateId = 67,
+                    Owned = duplicateOwned
+                })).Message);
+    }
+
+    [Fact]
+    public void Identity_conflict_throws_for_composite_primary_key_values_logged()
+    {
+        using var context = new SensitiveIdentityConflictContext();
+        context.Attach(
+            new CompositeKey
+            {
+                Id1 = 77,
+                Id2 = 78,
+                AlternateId1 = 66,
+                AlternateId2 = 67
+            });
+
+        Assert.Equal(
+            CoreStrings.IdentityConflictSensitive("CompositeKey", "{Id1: 77, Id2: 78}"),
+            Assert.Throws<InvalidOperationException>(() => context.Attach(
+                new CompositeKey
+                {
+                    Id1 = 77,
+                    Id2 = 78,
+                    AlternateId1 = 66,
+                    AlternateId2 = 68
+                })).Message);
+    }
+
+    [Fact]
+    public void Identity_conflict_throws_for_composite_alternate_key_values_logged()
+    {
+        using var context = new SensitiveIdentityConflictContext();
+        context.Attach(
+            new CompositeKey
+            {
+                Id1 = 77,
+                Id2 = 78,
+                AlternateId1 = 66,
+                AlternateId2 = 67
+            });
+
+        Assert.Equal(
+            CoreStrings.IdentityConflictSensitive("CompositeKey", "{AlternateId1: 66, AlternateId2: 67}"),
+            Assert.Throws<InvalidOperationException>(() => context.Attach(
+                new CompositeKey
+                {
+                    Id1 = 77,
+                    Id2 = 79,
+                    AlternateId1 = 66,
+                    AlternateId2 = 67
+                })).Message);
+    }
+
+    [Fact]
+    public void Identity_conflict_throws_for_owned_composite_primary_key_logged()
+    {
+        using var context = new SensitiveIdentityConflictContext();
+        context.Attach(
+            new CompositeKey
+            {
+                Id1 = 77,
+                Id2 = 78,
+                AlternateId1 = 66,
+                AlternateId2 = 67,
+                Owned = new CompositeKeyOwned()
+            });
+
+        var duplicateOwned = new CompositeKeyOwned();
+        context.Entry(duplicateOwned).Property("CompositeKeyId1").CurrentValue = 77;
+        context.Entry(duplicateOwned).Property("CompositeKeyId2").CurrentValue = 78;
+
+        Assert.Equal(
+            CoreStrings.IdentityConflictOwnedSensitive("CompositeKeyOwned", "{CompositeKeyId1: 77, CompositeKeyId2: 78}"),
+            Assert.Throws<InvalidOperationException>(() => context.Attach(
+                new CompositeKey
+                {
+                    Id1 = 177,
+                    Id2 = 178,
+                    AlternateId1 = 166,
+                    AlternateId2 = 168,
+                    Owned = duplicateOwned
+                })).Message);
+    }
+
+    [Fact]
+    public void Identity_null_throws_for_primary_key()
+    {
+        using var context = new IdentityConflictContext();
+        Assert.Equal(
+            CoreStrings.InvalidKeyValue("SingleKey", "Id"),
+            Assert.Throws<InvalidOperationException>(() => context.Attach(
+                new SingleKey { Id = null, AlternateId = 67 })).Message);
+    }
+
+    [Fact]
+    public void Identity_null_throws_for_alternate_key()
+    {
+        using var context = new IdentityConflictContext();
+        Assert.Equal(
+            CoreStrings.InvalidAlternateKeyValue("SingleKey", "AlternateId"),
+            Assert.Throws<InvalidOperationException>(() => context.Attach(
+                new SingleKey { Id = 77, AlternateId = null })).Message);
+    }
+
+    [Fact]
+    public void Identity_null_throws_for_composite_primary_key()
+    {
+        using var context = new IdentityConflictContext();
+        Assert.Equal(
+            CoreStrings.InvalidKeyValue("CompositeKey", "Id2"),
+            Assert.Throws<InvalidOperationException>(() => context.Attach(
+                new CompositeKey
+                {
+                    Id1 = 77,
+                    Id2 = null,
+                    AlternateId1 = 66,
+                    AlternateId2 = 68
+                })).Message);
+    }
+
+    [Fact]
+    public void Identity_null_throws_for_composite_alternate_key()
+    {
+        using var context = new IdentityConflictContext();
+        Assert.Equal(
+            CoreStrings.InvalidAlternateKeyValue("CompositeKey", "AlternateId2"),
+            Assert.Throws<InvalidOperationException>(() => context.Attach(
+                new CompositeKey
+                {
+                    Id1 = 77,
+                    Id2 = 79,
+                    AlternateId1 = 66,
+                    AlternateId2 = null
+                })).Message);
+    }
+
+    [Theory, InlineData(EntityState.Added), InlineData(EntityState.Unchanged), InlineData(EntityState.Modified),
+     InlineData(EntityState.Deleted)]
+    public void Failed_tracking_due_to_alternate_key_conflict_leaves_nothing_registered(EntityState state)
+    {
+        using var context = new FailedTrackingContext();
+        var stateManager = GetStateManager(context);
+        var primaryKey = context.Model.FindEntityType(typeof(FailedTrackingMultiKey))!.FindPrimaryKey()!;
+        var existing = context.Attach(new FailedTrackingMultiKey { Id = 77, Code = 66, Zip = 55 }).Entity;
+
+        // Keys are registered in the order Code, Id, Zip, so the primary key is registered before the conflict is found.
+        var conflicting = new FailedTrackingMultiKey { Id = 78, Code = 67, Zip = 55 };
+        Assert.Throws<InvalidOperationException>(() => context.Entry(conflicting).State = state);
+
+        Assert.Same(existing, Assert.Single(context.ChangeTracker.Entries()).Entity);
+        Assert.Null(stateManager.TryGetEntry(primaryKey, new object[] { 78 }));
+        Assert.Equal(EntityState.Detached, context.Entry(conflicting).State);
+        Assert.False(context.ChangeTracker.HasChanges());
+
+        // None of the keys of the conflicting entity is reserved.
+        context.Attach(new FailedTrackingMultiKey { Id = 78, Code = 67, Zip = 56 });
+        Assert.Equal(2, context.ChangeTracker.Entries().Count());
+
+        // And the context can still be used to save changes.
+        Assert.Equal(0, context.SaveChanges());
+    }
+
+    [Fact]
+    public void Failed_tracking_due_to_primary_key_conflict_leaves_nothing_registered()
+    {
+        using var context = new FailedTrackingContext();
+        var existing = context.Attach(new FailedTrackingSingle { Id = 77, AlternateId = 66 }).Entity;
+
+        var conflicting = new FailedTrackingSingle { Id = 77, AlternateId = 67 };
+        Assert.Throws<InvalidOperationException>(() => context.Attach(conflicting));
+
+        Assert.Same(existing, Assert.Single(context.ChangeTracker.Entries()).Entity);
+        Assert.Equal(EntityState.Detached, context.Entry(conflicting).State);
+
+        // The alternate key of the conflicting entity is not reserved.
+        context.Attach(new FailedTrackingSingle { Id = 78, AlternateId = 67 });
+        Assert.Equal(2, context.ChangeTracker.Entries().Count());
+    }
+
+    [Fact]
+    public void Failed_tracking_due_to_composite_alternate_key_conflict_leaves_nothing_registered()
+    {
+        using var context = new FailedTrackingContext();
+        var existing = context.Attach(new FailedTrackingComposite { Id1 = 1, Id2 = 1, Zip1 = 5, Zip2 = 6 }).Entity;
+
+        var conflicting = new FailedTrackingComposite { Id1 = 1, Id2 = 2, Zip1 = 5, Zip2 = 6 };
+        Assert.Throws<InvalidOperationException>(() => context.Add(conflicting));
+
+        Assert.Same(existing, Assert.Single(context.ChangeTracker.Entries()).Entity);
+
+        // Neither key of the conflicting entity is reserved.
+        context.Attach(new FailedTrackingComposite { Id1 = 1, Id2 = 2, Zip1 = 5, Zip2 = 7 });
+        Assert.Equal(2, context.ChangeTracker.Entries().Count());
+    }
+
+    [Fact]
+    public void Entity_can_be_tracked_after_failed_tracking_once_the_conflict_is_resolved()
+    {
+        using var context = new FailedTrackingContext();
+        var existing = context.Attach(new FailedTrackingSingle { Id = 77, AlternateId = 66 }).Entity;
+
+        var conflicting = new FailedTrackingSingle { Id = 78, AlternateId = 66 };
+        var entry = context.Entry(conflicting);
+        Assert.Throws<InvalidOperationException>(() => context.Add(conflicting));
+
+        context.Entry(existing).State = EntityState.Detached;
+        context.Add(conflicting);
+
+        // The same entry is used before and after the failure.
+        Assert.Same(entry.GetInfrastructure(), context.Entry(conflicting).GetInfrastructure());
+        Assert.Equal(EntityState.Added, entry.State);
+        Assert.Same(conflicting, Assert.Single(context.ChangeTracker.Entries()).Entity);
+    }
+
+    [Fact]
+    public void Failed_tracking_does_not_unregister_deleted_entry_sharing_the_primary_key()
+    {
+        using var context = new FailedTrackingContext();
+        var stateManager = GetStateManager(context);
+        var primaryKey = context.Model.FindEntityType(typeof(FailedTrackingMultiKey))!.FindPrimaryKey()!;
+
+        var first = context.Attach(new FailedTrackingMultiKey { Id = 1, Code = 1, Zip = 1 }).Entity;
+        context.Attach(new FailedTrackingMultiKey { Id = 3, Code = 3, Zip = 3 });
+        context.Remove(first);
+        var firstEntry = context.Entry(first).GetInfrastructure();
+
+        // Keys are ordered Code, Id, Zip, so the primary key shares its identity with the deleted entry
+        // before the Zip key conflict is found.
+        Assert.Throws<InvalidOperationException>(
+            () => context.Add(new FailedTrackingMultiKey { Id = 1, Code = 2, Zip = 3 }));
+
+        Assert.Same(firstEntry, stateManager.TryGetEntry(primaryKey, new object[] { 1 }));
+        Assert.Null(firstEntry.SharedIdentityEntry);
+        Assert.Equal(EntityState.Deleted, firstEntry.EntityState);
+
+        // The deleted entry can still be replaced by a new entry with the same primary key.
+        var replacementEntry = context.Entry(
+            context.Add(new FailedTrackingMultiKey { Id = 1, Code = 4, Zip = 4 }).Entity).GetInfrastructure();
+
+        Assert.Same(firstEntry, replacementEntry.SharedIdentityEntry);
+        Assert.Same(replacementEntry, firstEntry.SharedIdentityEntry);
+        Assert.Same(replacementEntry, stateManager.TryGetEntry(primaryKey, new object[] { 1 }));
+    }
+
+    [Fact]
+    public void Failed_tracking_raises_Tracking_but_not_Tracked_or_StateChanged()
+    {
+        using var context = new FailedTrackingContext();
+        context.Attach(new FailedTrackingSingle { Id = 77, AlternateId = 66 });
+
+        var tracking = 0;
+        var tracked = 0;
+        var stateChanged = 0;
+        context.ChangeTracker.Tracking += (_, _) => tracking++;
+        context.ChangeTracker.Tracked += (_, _) => tracked++;
+        context.ChangeTracker.StateChanged += (_, _) => stateChanged++;
+
+        Assert.Throws<InvalidOperationException>(
+            () => context.Attach(new FailedTrackingSingle { Id = 78, AlternateId = 66 }));
+
+        // Tracking is raised before the entity is registered, so it can't know that registration will fail.
+        Assert.Equal(1, tracking);
+        Assert.Equal(0, tracked);
+        Assert.Equal(0, stateChanged);
+    }
+
+    [Fact]
+    public void Failed_alternate_key_change_leaves_entry_registered_under_its_old_key()
+    {
+        using var context = new FailedTrackingContext();
+        context.ChangeTracker.AutoDetectChangesEnabled = false;
+        var stateManager = GetStateManager(context);
+        var alternateKey = context.Model.FindEntityType(typeof(FailedTrackingSingle))!.GetKeys().Single(k => !k.IsPrimaryKey());
+
+        var first = context.Add(new FailedTrackingSingle { Id = 1, AlternateId = 10 }).Entity;
+        var second = context.Add(new FailedTrackingSingle { Id = 2, AlternateId = 20 }).Entity;
+        var firstEntry = context.Entry(first).GetInfrastructure();
+        var secondEntry = context.Entry(second).GetInfrastructure();
+
+        second.AlternateId = 10;
+        Assert.Throws<InvalidOperationException>(() => context.ChangeTracker.DetectChanges());
+
+        Assert.Same(firstEntry, stateManager.TryGetEntry(alternateKey, new object[] { 10 }));
+        Assert.Same(secondEntry, stateManager.TryGetEntry(alternateKey, new object[] { 20 }));
+
+        // The change is still pending, so it is still reported until the conflict is resolved.
+        Assert.Throws<InvalidOperationException>(() => context.ChangeTracker.DetectChanges());
+        Assert.Same(secondEntry, stateManager.TryGetEntry(alternateKey, new object[] { 20 }));
+
+        // Reverting the change leaves the entry registered.
+        second.AlternateId = 20;
+        context.ChangeTracker.DetectChanges();
+        Assert.Same(firstEntry, stateManager.TryGetEntry(alternateKey, new object[] { 10 }));
+        Assert.Same(secondEntry, stateManager.TryGetEntry(alternateKey, new object[] { 20 }));
+
+        // Changing to a value that is not in use re-registers the entry.
+        second.AlternateId = 30;
+        context.ChangeTracker.DetectChanges();
+        Assert.Null(stateManager.TryGetEntry(alternateKey, new object[] { 20 }));
+        Assert.Same(secondEntry, stateManager.TryGetEntry(alternateKey, new object[] { 30 }));
+    }
+
+    [Fact]
+    public void Failed_primary_key_change_leaves_entry_registered_under_its_old_key()
+    {
+        using var context = new FailedTrackingContext();
+        context.ChangeTracker.AutoDetectChangesEnabled = false;
+        var stateManager = GetStateManager(context);
+        var primaryKey = context.Model.FindEntityType(typeof(FailedTrackingSingle))!.FindPrimaryKey()!;
+
+        var first = context.Add(new FailedTrackingSingle { Id = 1, AlternateId = 10 }).Entity;
+        var second = context.Add(new FailedTrackingSingle { Id = 2, AlternateId = 20 }).Entity;
+        var firstEntry = context.Entry(first).GetInfrastructure();
+        var secondEntry = context.Entry(second).GetInfrastructure();
+
+        second.Id = 1;
+        Assert.Throws<InvalidOperationException>(() => context.ChangeTracker.DetectChanges());
+
+        Assert.Same(firstEntry, stateManager.TryGetEntry(primaryKey, new object[] { 1 }));
+        Assert.Same(secondEntry, stateManager.TryGetEntry(primaryKey, new object[] { 2 }));
+
+        // Reverting the change leaves the entry registered.
+        second.Id = 2;
+        context.ChangeTracker.DetectChanges();
+        Assert.Same(firstEntry, stateManager.TryGetEntry(primaryKey, new object[] { 1 }));
+        Assert.Same(secondEntry, stateManager.TryGetEntry(primaryKey, new object[] { 2 }));
+
+        // Changing to a value that is not in use re-registers the entry.
+        second.Id = 3;
+        context.ChangeTracker.DetectChanges();
+        Assert.Null(stateManager.TryGetEntry(primaryKey, new object[] { 2 }));
+        Assert.Same(secondEntry, stateManager.TryGetEntry(primaryKey, new object[] { 3 }));
+    }
+
+    [Fact]
+    public void Failed_alternate_key_change_to_null_leaves_entry_registered_under_its_old_key()
+    {
+        using var context = new IdentityConflictContext();
+        context.ChangeTracker.AutoDetectChangesEnabled = false;
+        var stateManager = GetStateManager(context);
+        var alternateKey = context.Model.FindEntityType(typeof(SingleKey))!.GetKeys().Single(k => !k.IsPrimaryKey());
+
+        var entity = context.Add(new SingleKey { Id = 1, AlternateId = 10 }).Entity;
+        var entry = context.Entry(entity).GetInfrastructure();
+
+        entity.AlternateId = null;
+        Assert.Throws<InvalidOperationException>(() => context.ChangeTracker.DetectChanges());
+
+        Assert.Same(entry, stateManager.TryGetEntry(alternateKey, new object[] { 10 }));
+
+        entity.AlternateId = 10;
+        context.ChangeTracker.DetectChanges();
+        Assert.Same(entry, stateManager.TryGetEntry(alternateKey, new object[] { 10 }));
+    }
+
+    [Fact]
+    public void Failed_primary_key_change_keeps_shared_identity_with_deleted_entry()
+    {
+        using var context = new FailedTrackingContext();
+        context.ChangeTracker.AutoDetectChangesEnabled = false;
+        var stateManager = GetStateManager(context);
+        var primaryKey = context.Model.FindEntityType(typeof(FailedTrackingSingle))!.FindPrimaryKey()!;
+
+        var deleted = context.Attach(new FailedTrackingSingle { Id = 1, AlternateId = 10 }).Entity;
+        context.Attach(new FailedTrackingSingle { Id = 3, AlternateId = 30 });
+        context.Remove(deleted);
+        var deletedEntry = context.Entry(deleted).GetInfrastructure();
+
+        var replacement = context.Add(new FailedTrackingSingle { Id = 1, AlternateId = 20 }).Entity;
+        var replacementEntry = context.Entry(replacement).GetInfrastructure();
+        Assert.Same(deletedEntry, replacementEntry.SharedIdentityEntry);
+
+        replacement.Id = 3;
+        Assert.Throws<InvalidOperationException>(() => context.ChangeTracker.DetectChanges());
+
+        Assert.Same(deletedEntry, replacementEntry.SharedIdentityEntry);
+        Assert.Same(replacementEntry, deletedEntry.SharedIdentityEntry);
+        Assert.Same(replacementEntry, stateManager.TryGetEntry(primaryKey, new object[] { 1 }));
+    }
+
+    [Fact]
+    public void Entity_can_be_tracked_after_failed_tracking_once_its_key_is_changed()
+    {
+        using var context = new FailedTrackingContext();
+        context.Attach(new FailedTrackingSingle { Id = 77, AlternateId = 66 });
+
+        var conflicting = new FailedTrackingSingle { Id = 78, AlternateId = 66 };
+        Assert.Throws<InvalidOperationException>(() => context.Add(conflicting));
+
+        conflicting.AlternateId = 67;
+        context.Add(conflicting);
+
+        Assert.Equal(EntityState.Added, context.Entry(conflicting).State);
+        Assert.Equal(2, context.ChangeTracker.Entries().Count());
+    }
+
+    [Fact]
+    public void Failed_tracking_with_generated_key_and_alternate_key_conflict_can_be_retried()
+    {
+        using var context = new FailedTrackingContext();
+        var existing = context.Add(new FailedTrackingGenerated { Code = 1 }).Entity;
+
+        var conflicting = new FailedTrackingGenerated { Code = 1 };
+        Assert.Throws<InvalidOperationException>(() => context.Add(conflicting));
+        Assert.Same(existing, Assert.Single(context.ChangeTracker.Entries()).Entity);
+
+        conflicting.Code = 2;
+        context.Add(conflicting);
+
+        Assert.Equal(EntityState.Added, context.Entry(conflicting).State);
+        Assert.NotEqual(existing.Id, conflicting.Id);
+        Assert.Equal(2, context.ChangeTracker.Entries().Count());
+    }
+
+    [Fact]
+    public void Failed_graph_tracking_leaves_the_tracked_part_of_the_graph_consistent()
+    {
+        using var context = new FailedTrackingContext();
+        var stateManager = GetStateManager(context);
+        var childKey = context.Model.FindEntityType(typeof(FailedTrackingChild))!.FindPrimaryKey()!;
+
+        var first = new FailedTrackingChild { Id = 1, Tag = 7 };
+        var second = new FailedTrackingChild { Id = 2, Tag = 7 };
+        var parent = new FailedTrackingParent { Id = 1, Children = { first, second } };
+
+        Assert.Throws<InvalidOperationException>(() => context.Add(parent));
+
+        // Entities attached before the failure stay tracked, the failing entity is not tracked.
+        Assert.Equal(EntityState.Added, context.Entry(parent).State);
+        Assert.Equal(EntityState.Added, context.Entry(first).State);
+        Assert.Equal(EntityState.Detached, context.Entry(second).State);
+        Assert.Equal(2, context.ChangeTracker.Entries().Count());
+        Assert.Same(context.Entry(first).GetInfrastructure(), stateManager.TryGetEntry(childKey, new object[] { 1 }));
+        Assert.Null(stateManager.TryGetEntry(childKey, new object[] { 2 }));
+    }
+
+    [Fact]
+    public void Failed_key_change_of_property_in_two_keys_leaves_entry_registered_under_its_old_keys()
+    {
+        using var context = new FailedTrackingContext();
+        context.ChangeTracker.AutoDetectChangesEnabled = false;
+        var stateManager = GetStateManager(context);
+        var entityType = context.Model.FindEntityType(typeof(FailedTrackingOverlappingKeys))!;
+        var primaryKey = entityType.FindPrimaryKey()!;
+        var alternateKey = entityType.GetKeys().Single(k => !k.IsPrimaryKey());
+
+        var first = context.Add(new FailedTrackingOverlappingKeys { A = 1, B = 1, C = 1 }).Entity;
+        var second = context.Add(new FailedTrackingOverlappingKeys { A = 2, B = 2, C = 1 }).Entity;
+        var firstEntry = context.Entry(first).GetInfrastructure();
+        var secondEntry = context.Entry(second).GetInfrastructure();
+
+        // The primary key {A, B} can take the new value {1, 2}, but the alternate key {A, C} then conflicts.
+        second.A = 1;
+        Assert.Throws<InvalidOperationException>(() => context.ChangeTracker.DetectChanges());
+
+        Assert.Same(firstEntry, stateManager.TryGetEntry(primaryKey, new object[] { 1, 1 }));
+        Assert.Same(secondEntry, stateManager.TryGetEntry(primaryKey, new object[] { 2, 2 }));
+        Assert.Null(stateManager.TryGetEntry(primaryKey, new object[] { 1, 2 }));
+        Assert.Same(firstEntry, stateManager.TryGetEntry(alternateKey, new object[] { 1, 1 }));
+        Assert.Same(secondEntry, stateManager.TryGetEntry(alternateKey, new object[] { 2, 1 }));
+
+        // Reverting the change leaves the entry registered, and the value {1, 2} is not reserved.
+        second.A = 2;
+        context.ChangeTracker.DetectChanges();
+        Assert.Same(secondEntry, stateManager.TryGetEntry(primaryKey, new object[] { 2, 2 }));
+        Assert.Same(secondEntry, stateManager.TryGetEntry(alternateKey, new object[] { 2, 1 }));
+
+        context.Add(new FailedTrackingOverlappingKeys { A = 1, B = 2, C = 3 });
+    }
+
+    // Changing the primary key propagates the new value to the self-referencing foreign key, which is part of the alternate key,
+    // so the alternate key is updated again in a nested call that must find it under the value in the relationship snapshot.
+    [Fact]
+    public void Key_change_propagated_to_self_referencing_foreign_key_in_alternate_key_leaves_no_stale_alternate_key()
+    {
+        using var context = new FailedTrackingContext();
+        context.ChangeTracker.AutoDetectChangesEnabled = false;
+        var stateManager = GetStateManager(context);
+        var alternateKey = context.Model.FindEntityType(typeof(FailedTrackingSelfReference))!.GetKeys().Single(k => !k.IsPrimaryKey());
+
+        // Added, since the keys of an entity that is already in the database can't be changed.
+        var node = context.Add(new FailedTrackingSelfReference { Id = 1, ParentId = 1 }).Entity;
+        var entry = context.Entry(node).GetInfrastructure();
+
+        node.Id = 2;
+        context.ChangeTracker.DetectChanges();
+
+        Assert.Equal(2, node.ParentId);
+        Assert.Same(entry, stateManager.TryGetEntry(alternateKey, new object[] { 2, 2 }));
+        Assert.Null(stateManager.TryGetEntry(alternateKey, new object[] { 1, 1 }));
+        Assert.Null(stateManager.TryGetEntry(alternateKey, new object[] { 2, 1 }));
+
+        context.Entry(node).State = EntityState.Detached;
+
+        Assert.Null(stateManager.TryGetEntry(alternateKey, new object[] { 2, 2 }));
+        Assert.Same(
+            context.Entry(context.Add(new FailedTrackingSelfReference { Id = 2, ParentId = 1 }).Entity).GetInfrastructure(),
+            stateManager.TryGetEntry(alternateKey, new object[] { 2, 1 }));
+    }
+
+    // Marking a detached entry as Modified snapshots its original values, which must not outlive the failure.
+    [Fact]
+    public void Entity_can_be_tracked_after_failed_Update_once_its_key_is_changed()
+    {
+        using var context = new FailedTrackingContext();
+        context.Attach(new FailedTrackingSingle { Id = 77, AlternateId = 66 });
+
+        var conflicting = new FailedTrackingSingle { Id = 78, AlternateId = 66 };
+        Assert.Throws<InvalidOperationException>(() => context.Update(conflicting));
+
+        conflicting.AlternateId = 67;
+        context.Attach(conflicting);
+
+        Assert.Equal(EntityState.Unchanged, context.Entry(conflicting).State);
+        Assert.False(context.ChangeTracker.HasChanges());
+        Assert.Equal(0, context.SaveChanges());
+    }
+
+    // The alternate key is registered before the primary key conflict is found, which replaces the Deleted entry in its map.
+    [Fact]
+    public void Failed_tracking_restores_deleted_entry_replaced_in_alternate_key_map()
+    {
+        using var context = new FailedTrackingContext();
+        var stateManager = GetStateManager(context);
+        var alternateKey = context.Model.FindEntityType(typeof(FailedTrackingSingle))!.GetKeys().Single(k => !k.IsPrimaryKey());
+
+        var deleted = context.Attach(new FailedTrackingSingle { Id = 77, AlternateId = 66 }).Entity;
+        context.Attach(new FailedTrackingSingle { Id = 78, AlternateId = 65 });
+        context.Remove(deleted);
+        var deletedEntry = context.Entry(deleted).GetInfrastructure();
+
+        Assert.Throws<InvalidOperationException>(() => context.Add(new FailedTrackingSingle { Id = 78, AlternateId = 66 }));
+
+        Assert.Same(deletedEntry, stateManager.TryGetEntry(alternateKey, new object[] { 66 }));
+        Assert.Equal(EntityState.Deleted, deletedEntry.EntityState);
+    }
+
+    // The keys are processed in the order Code, Id, Zip, so the Deleted entry is still linked to the new entry through the
+    // primary key when its Code registration is restored. Tracking a shared-type entity changes how Deleted entries are found.
+    [Fact]
+    public void Failed_tracking_restores_deleted_entry_sharing_the_primary_key_in_alternate_key_map()
+    {
+        using var context = new FailedTrackingContext();
+        var stateManager = GetStateManager(context);
+        var entityType = context.Model.FindEntityType(typeof(FailedTrackingMultiKey))!;
+        var primaryKey = entityType.FindPrimaryKey()!;
+        var codeKey = entityType.GetKeys().Single(k => k.Properties.Single().Name == nameof(FailedTrackingMultiKey.Code));
+
+        context.Set<Dictionary<string, object>>("FailedTrackingBag").Add(new Dictionary<string, object> { ["Id"] = 1 });
+        var deleted = context.Attach(new FailedTrackingMultiKey { Id = 1, Code = 9, Zip = 7 }).Entity;
+        context.Attach(new FailedTrackingMultiKey { Id = 2, Code = 5, Zip = 8 });
+        context.Remove(deleted);
+        var deletedEntry = context.Entry(deleted).GetInfrastructure();
+
+        Assert.Throws<InvalidOperationException>(() => context.Add(new FailedTrackingMultiKey { Id = 1, Code = 9, Zip = 8 }));
+
+        Assert.Same(deletedEntry, stateManager.TryGetEntry(codeKey, new object[] { 9 }));
+        Assert.Same(deletedEntry, stateManager.TryGetEntry(primaryKey, new object[] { 1 }));
+        Assert.Null(deletedEntry.SharedIdentityEntry);
+    }
+
+    // The new value of {Code, X} replaces a Deleted entry in its map before {Code, Y} conflicts.
+    [Fact]
+    public void Failed_key_change_of_property_in_two_keys_restores_deleted_entry_replaced_in_alternate_key_map()
+    {
+        using var context = new FailedTrackingContext();
+        context.ChangeTracker.AutoDetectChangesEnabled = false;
+        var stateManager = GetStateManager(context);
+        var keyX = context.Model.FindEntityType(typeof(FailedTrackingTwoKeys))!.GetKeys()
+            .Single(k => k.Properties.Any(p => p.Name == nameof(FailedTrackingTwoKeys.X)));
+
+        var deleted = context.Attach(new FailedTrackingTwoKeys { Id = 3, Code = 2, X = 1, Y = 9 }).Entity;
+        context.Remove(deleted);
+        var deletedEntry = context.Entry(deleted).GetInfrastructure();
+        var first = context.Add(new FailedTrackingTwoKeys { Id = 1, Code = 1, X = 1, Y = 1 }).Entity;
+        context.Add(new FailedTrackingTwoKeys { Id = 2, Code = 2, X = 2, Y = 1 });
+        var firstEntry = context.Entry(first).GetInfrastructure();
+
+        first.Code = 2;
+        Assert.Throws<InvalidOperationException>(() => context.ChangeTracker.DetectChanges());
+
+        Assert.Same(deletedEntry, stateManager.TryGetEntry(keyX, new object[] { 2, 1 }));
+        Assert.Same(firstEntry, stateManager.TryGetEntry(keyX, new object[] { 1, 1 }));
+
+        first.Code = 1;
+        context.ChangeTracker.DetectChanges();
+
+        Assert.Same(deletedEntry, stateManager.TryGetEntry(keyX, new object[] { 2, 1 }));
+        Assert.Same(firstEntry, stateManager.TryGetEntry(keyX, new object[] { 1, 1 }));
+    }
+
+    // The alternate key on Code is processed before the primary key, so removing the Added entry from the alternate key map
+    // must not use (or break) the shared identity with the Deleted entry.
+    [Fact]
+    public void Detaching_added_entry_sharing_identity_restores_deleted_entry_in_primary_key_map()
+    {
+        using var context = new FailedTrackingContext();
+        var stateManager = GetStateManager(context);
+        var entityType = context.Model.FindEntityType(typeof(FailedTrackingMultiKey))!;
+        var codeKey = entityType.GetKeys().Single(k => k.Properties.Single().Name == nameof(FailedTrackingMultiKey.Code));
+
+        var deleted = context.Attach(new FailedTrackingMultiKey { Id = 1, Code = 1, Zip = 1 }).Entity;
+        context.Remove(deleted);
+        var deletedEntry = context.Entry(deleted).GetInfrastructure();
+        var added = context.Add(new FailedTrackingMultiKey { Id = 1, Code = 2, Zip = 2 }).Entity;
+
+        context.Entry(added).State = EntityState.Detached;
+
+        Assert.Same(deletedEntry, stateManager.TryGetEntry(entityType.FindPrimaryKey()!, new object[] { 1 }));
+        Assert.Same(deletedEntry, stateManager.TryGetEntry(codeKey, new object[] { 1 }));
+        Assert.Null(stateManager.TryGetEntry(codeKey, new object[] { 2 }));
+        Assert.Null(deletedEntry.SharedIdentityEntry);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Detaching_deleted_entry_sharing_identity_leaves_nothing_registered_for_it(bool acceptAllChanges)
+    {
+        using var context = new FailedTrackingContext();
+        var stateManager = GetStateManager(context);
+        var entityType = context.Model.FindEntityType(typeof(FailedTrackingMultiKey))!;
+        var codeKey = entityType.GetKeys().Single(k => k.Properties.Single().Name == nameof(FailedTrackingMultiKey.Code));
+
+        var deleted = context.Attach(new FailedTrackingMultiKey { Id = 1, Code = 1, Zip = 1 }).Entity;
+        context.Remove(deleted);
+        var added = context.Add(new FailedTrackingMultiKey { Id = 1, Code = 2, Zip = 2 }).Entity;
+        var addedEntry = context.Entry(added).GetInfrastructure();
+
+        if (acceptAllChanges)
+        {
+            context.ChangeTracker.AcceptAllChanges();
+        }
+        else
+        {
+            context.Entry(deleted).State = EntityState.Detached;
+        }
+
+        Assert.Equal(EntityState.Detached, context.Entry(deleted).State);
+        Assert.Same(addedEntry, stateManager.TryGetEntry(entityType.FindPrimaryKey()!, new object[] { 1 }));
+        Assert.Same(addedEntry, stateManager.TryGetEntry(codeKey, new object[] { 2 }));
+        Assert.Null(stateManager.TryGetEntry(codeKey, new object[] { 1 }));
+        Assert.Null(addedEntry.SharedIdentityEntry);
+    }
+
+    // Changing an alternate key of the Added entry must not break its shared identity with the Deleted entry,
+    // otherwise SaveChanges sends a delete and an insert for the same primary key.
+    [Fact]
+    public void Alternate_key_change_of_added_entry_sharing_identity_is_saved_as_update()
+    {
+        using var context = new FailedTrackingContext();
+        context.Add(new FailedTrackingMultiKey { Id = 1, Code = 1, Zip = 1 });
+        context.SaveChanges();
+
+        context.Remove(context.Set<FailedTrackingMultiKey>().Single());
+        var added = context.Add(new FailedTrackingMultiKey { Id = 1, Code = 1, Zip = 1 }).Entity;
+        added.Code = 2;
+        context.ChangeTracker.DetectChanges();
+        context.SaveChanges();
+
+        Assert.Equal(EntityState.Unchanged, Assert.Single(context.ChangeTracker.Entries()).State);
+
+        context.ChangeTracker.Clear();
+        Assert.Equal(2, context.Set<FailedTrackingMultiKey>().Single().Code);
+    }
+
+    // A failed key change leaves the entry registered under its old key value, which must go when the entry is detached.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Detaching_entity_after_failed_key_change_frees_its_old_key(bool primaryKey)
+    {
+        using var context = new FailedTrackingContext();
+        context.ChangeTracker.AutoDetectChangesEnabled = false;
+        var stateManager = GetStateManager(context);
+        var entityType = context.Model.FindEntityType(typeof(FailedTrackingSingle))!;
+        var key = primaryKey ? entityType.FindPrimaryKey()! : entityType.GetKeys().Single(k => !k.IsPrimaryKey());
+
+        var first = context.Add(new FailedTrackingSingle { Id = 1, AlternateId = 10 }).Entity;
+        var second = context.Add(new FailedTrackingSingle { Id = 2, AlternateId = 20 }).Entity;
+        var firstEntry = context.Entry(first).GetInfrastructure();
+
+        if (primaryKey)
+        {
+            second.Id = 1;
+        }
+        else
+        {
+            second.AlternateId = 10;
+        }
+
+        Assert.Throws<InvalidOperationException>(() => context.ChangeTracker.DetectChanges());
+
+        context.Entry(second).State = EntityState.Detached;
+
+        Assert.Same(firstEntry, stateManager.TryGetEntry(key, primaryKey ? new object[] { 1 } : new object[] { 10 }));
+        Assert.Null(stateManager.TryGetEntry(key, primaryKey ? new object[] { 2 } : new object[] { 20 }));
+
+        context.Add(new FailedTrackingSingle { Id = 2, AlternateId = 20 });
+        Assert.Equal(2, context.ChangeTracker.Entries().Count());
+    }
+
+    [Fact]
+    public async Task Failed_AddAsync_due_to_alternate_key_conflict_leaves_nothing_registered()
+    {
+        using var context = new FailedTrackingContext();
+        var first = new FailedTrackingSingle { Id = 1, AlternateId = 5 };
+        context.Add(first);
+        await context.SaveChangesAsync();
+
+        var second = new FailedTrackingSingle { Id = 2, AlternateId = 5 };
+        await Assert.ThrowsAsync<InvalidOperationException>(async () => await context.AddAsync(second));
+
+        Assert.Same(first, Assert.Single(context.ChangeTracker.Entries()).Entity);
+        Assert.False(context.ChangeTracker.HasChanges());
+        Assert.Equal(EntityState.Detached, context.Entry(second).State);
+
+        // The primary key of the entity that failed to be tracked is not reserved.
+        context.Attach(new FailedTrackingSingle { Id = 2, AlternateId = 6 });
+
+        // Removing the original entity and saving doesn't insert the entity that failed to be tracked.
+        context.Remove(first);
+        await context.SaveChangesAsync();
+        Assert.Equal(EntityState.Unchanged, context.Entry(context.ChangeTracker.Entries<FailedTrackingSingle>().Single().Entity).State);
+    }
+
+    private static IStateManager GetStateManager(DbContext context)
+        => ((IInfrastructure<IServiceProvider>)context).Instance.GetRequiredService<IStateManager>();
+
+    private class FailedTrackingContext : DbContext
+    {
+        protected internal override void OnConfiguring(DbContextOptionsBuilder optionsBuilder)
+            => optionsBuilder
+                .UseInMemoryDatabase(nameof(FailedTrackingContext) + Guid.NewGuid())
+                .UseInternalServiceProvider(InMemoryFixture.DefaultServiceProvider);
+
+        protected internal override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<FailedTrackingSingle>(b =>
+            {
+                b.HasKey(e => e.Id);
+                b.HasAlternateKey(e => e.AlternateId);
+                b.Property(e => e.Id).ValueGeneratedNever();
+            });
+
+            modelBuilder.Entity<FailedTrackingComposite>(b =>
+            {
+                b.HasKey(e => new { e.Id1, e.Id2 });
+                b.HasAlternateKey(e => new { e.Zip1, e.Zip2 });
+            });
+
+            modelBuilder.Entity<FailedTrackingMultiKey>(b =>
+            {
+                b.HasKey(e => e.Id);
+                b.HasAlternateKey(e => e.Code);
+                b.HasAlternateKey(e => e.Zip);
+                b.Property(e => e.Id).ValueGeneratedNever();
+            });
+
+            modelBuilder.Entity<FailedTrackingGenerated>(b => b.HasAlternateKey(e => e.Code));
+
+            modelBuilder.Entity<FailedTrackingParent>(b => b.Property(e => e.Id).ValueGeneratedNever());
+            modelBuilder.Entity<FailedTrackingChild>(
+                b =>
+                {
+                    b.Property(e => e.Id).ValueGeneratedNever();
+                    b.HasAlternateKey(e => e.Tag);
+                });
+
+            modelBuilder.Entity<FailedTrackingOverlappingKeys>(b =>
+            {
+                b.HasKey(e => new { e.A, e.B });
+                b.HasAlternateKey(e => new { e.A, e.C });
+            });
+
+            modelBuilder.Entity<FailedTrackingTwoKeys>(b =>
+            {
+                b.Property(e => e.Id).ValueGeneratedNever();
+                b.HasAlternateKey(e => new { e.Code, e.X });
+                b.HasAlternateKey(e => new { e.Code, e.Y });
+            });
+
+            modelBuilder.Entity<FailedTrackingSelfReference>(b =>
+            {
+                b.Property(e => e.Id).ValueGeneratedNever();
+                b.HasAlternateKey(e => new { e.Id, e.ParentId });
+                b.HasOne<FailedTrackingSelfReference>().WithMany().HasForeignKey(e => e.ParentId).OnDelete(DeleteBehavior.NoAction);
+            });
+
+            modelBuilder.SharedTypeEntity<Dictionary<string, object>>(
+                "FailedTrackingBag", b => b.IndexerProperty<int>("Id").ValueGeneratedNever());
+        }
+    }
+
+    private class FailedTrackingSingle
+    {
+        public int Id { get; set; }
+        public int AlternateId { get; set; }
+    }
+
+    private class FailedTrackingComposite
+    {
+        public int Id1 { get; set; }
+        public int Id2 { get; set; }
+        public int Zip1 { get; set; }
+        public int Zip2 { get; set; }
+    }
+
+    private class FailedTrackingMultiKey
+    {
+        public int Id { get; set; }
+        public int Code { get; set; }
+        public int Zip { get; set; }
+    }
+
+    private class FailedTrackingGenerated
+    {
+        public int Id { get; set; }
+        public int Code { get; set; }
+    }
+
+    private class FailedTrackingParent
+    {
+        public int Id { get; set; }
+        public List<FailedTrackingChild> Children { get; } = [];
+    }
+
+    private class FailedTrackingChild
+    {
+        public int Id { get; set; }
+        public int Tag { get; set; }
+        public int? ParentId { get; set; }
+        public FailedTrackingParent? Parent { get; set; }
+    }
+
+    private class FailedTrackingOverlappingKeys
+    {
+        public int A { get; set; }
+        public int B { get; set; }
+        public int C { get; set; }
+    }
+
+    private class FailedTrackingTwoKeys
+    {
+        public int Id { get; set; }
+        public int Code { get; set; }
+        public int X { get; set; }
+        public int Y { get; set; }
+    }
+
+    private class FailedTrackingSelfReference
+    {
+        public int Id { get; set; }
+        public int ParentId { get; set; }
+    }
+
+    private class SensitiveIdentityConflictContext : IdentityConflictContext
+    {
+        protected internal override void OnConfiguring(DbContextOptionsBuilder optionsBuilder)
+            => optionsBuilder
+                .UseInMemoryDatabase(nameof(IdentityConflictContext))
+                .EnableSensitiveDataLogging()
+                .UseInternalServiceProvider(InMemoryFixture.DefaultSensitiveServiceProvider);
+    }
+
+    private class IdentityConflictContext(params IInterceptor[] interceptors) : DbContext
+    {
+        private readonly IInterceptor[] _interceptors = interceptors;
+
+        protected internal override void OnConfiguring(DbContextOptionsBuilder optionsBuilder)
+            => optionsBuilder
+                .AddInterceptors(_interceptors)
+                .UseInMemoryDatabase(nameof(IdentityConflictContext))
+                .UseInternalServiceProvider(InMemoryFixture.DefaultServiceProvider);
+
+        protected internal override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<SingleKey>(b =>
+            {
+                b.HasKey(e => e.Id);
+                b.HasAlternateKey(e => e.AlternateId);
+                b.Property(e => e.Id).ValueGeneratedNever();
+                b.Property(e => e.AlternateId).ValueGeneratedNever();
+                b.OwnsOne(e => e.Owned);
+            });
+
+            modelBuilder.Entity<CompositeKey>(b =>
+            {
+                b.HasKey(e => new { e.Id1, e.Id2 });
+                b.HasAlternateKey(e => new { e.AlternateId1, e.AlternateId2 });
+                b.OwnsOne(e => e.Owned);
+            });
+        }
+    }
+
+    private class SingleKeyOwned
+    {
+        public string Value { get; set; } = null!;
+    }
+
+    private class CompositeKeyOwned
+    {
+        public string Value { get; set; } = null!;
+    }
+
+    private class SingleKey
+    {
+        public int? Id { get; set; }
+        public int? AlternateId { get; set; }
+
+        public string Value { get; set; } = null!;
+
+        public SingleKeyOwned Owned { get; set; } = null!;
+    }
+
+    private class CompositeKey
+    {
+        public int? Id1 { get; set; }
+        public int? Id2 { get; set; }
+
+        public int? AlternateId1 { get; set; }
+        public int? AlternateId2 { get; set; }
+
+        public string Value { get; set; } = null!;
+
+        public CompositeKeyOwned Owned { get; set; } = null!;
+    }
+
+    private class WidgetContext : DbContext
+    {
+        public DbSet<Widget> Widgets { get; set; } = null!;
+
+        protected internal override void OnConfiguring(DbContextOptionsBuilder optionsBuilder)
+            => optionsBuilder
+                .UseInMemoryDatabase(nameof(WidgetContext) + Guid.NewGuid())
+                .UseInternalServiceProvider(InMemoryFixture.DefaultServiceProvider);
+    }
+
+    [Fact]
+    public void StartTracking_is_no_op_if_entity_is_already_tracked()
+    {
+        var model = BuildModel();
+        var categoryType = model.FindEntityType(typeof(Category));
+        var stateManager = CreateStateManager(model);
+
+        var category = new Category { Id = 77, PrincipalId = 777 };
+        var snapshot = new Snapshot<int, string, int>(77, "Bjork", 777);
+
+        var entry = stateManager.StartTrackingFromQuery(categoryType!, category, snapshot);
+
+        Assert.Same(entry, stateManager.StartTrackingFromQuery(categoryType!, category, snapshot));
+    }
+
+    [Fact]
+    public void StartTracking_throws_for_invalid_entity_key()
+    {
+        var model = BuildModel();
+        var stateManager = CreateStateManager(model);
+
+        var entry = stateManager.GetOrCreateEntry(
+            new Dogegory { Id = null! });
+
+        Assert.Equal(
+            CoreStrings.InvalidKeyValue("Dogegory", "Id"),
+            Assert.Throws<InvalidOperationException>(() => stateManager.StartTracking(entry)).Message);
+    }
+
+    [Fact]
+    public void StartTracking_throws_for_invalid_alternate_key()
+    {
+        var model = BuildModel();
+        var stateManager = CreateStateManager(model);
+
+        var entry = stateManager.GetOrCreateEntry(
+            new Category { Id = 77, PrincipalId = null });
+
+        Assert.Equal(
+            CoreStrings.InvalidAlternateKeyValue("Category", "PrincipalId"),
+            Assert.Throws<InvalidOperationException>(() => stateManager.StartTracking(entry)).Message);
+    }
+
+    [Fact]
+    public void Can_get_existing_entry_even_if_state_not_yet_set()
+    {
+        var stateManager = CreateStateManager(BuildModel());
+        var category = new Category { Id = 1 };
+
+        var entry = stateManager.GetOrCreateEntry(category);
+        var entry2 = stateManager.GetOrCreateEntry(category);
+
+        Assert.Same(entry, entry2);
+        Assert.Equal(EntityState.Detached, entry.EntityState);
+    }
+
+    [Fact]
+    public void Can_stop_tracking_and_then_start_tracking_again()
+    {
+        var stateManager = CreateStateManager(BuildModel());
+        var category = new Category { Id = 1, PrincipalId = 777 };
+
+        var entry = stateManager.GetOrCreateEntry(category);
+        entry.SetEntityState(EntityState.Added);
+        entry.SetEntityState(EntityState.Detached);
+        entry.SetEntityState(EntityState.Added);
+
+        var entry2 = stateManager.GetOrCreateEntry(category);
+        Assert.Same(entry, entry2);
+    }
+
+    [Fact]
+    public void Can_stop_tracking_and_then_start_tracking_using_a_new_state_entry()
+    {
+        var stateManager = CreateStateManager(BuildModel());
+        var category = new Category { Id = 1, PrincipalId = 777 };
+
+        var entry = stateManager.GetOrCreateEntry(category);
+        entry.SetEntityState(EntityState.Added);
+        entry.SetEntityState(EntityState.Detached);
+
+        var entry2 = stateManager.GetOrCreateEntry(category);
+        Assert.NotSame(entry, entry2);
+
+        entry2.SetEntityState(EntityState.Added);
+    }
+
+    [Fact]
+    public void StopTracking_releases_reference_to_entry()
+    {
+        var stateManager = CreateStateManager(BuildModel());
+        var category = new Category { Id = 1, PrincipalId = 777 };
+
+        var entry = stateManager.GetOrCreateEntry(category);
+        entry.SetEntityState(EntityState.Added);
+        entry.SetEntityState(EntityState.Detached);
+
+        var entry2 = stateManager.GetOrCreateEntry(category);
+        entry2.SetEntityState(EntityState.Added);
+
+        Assert.NotSame(entry, entry2);
+        Assert.Equal(EntityState.Detached, entry.EntityState);
+    }
+
+    [Fact]
+    public void Entry_for_untracked_entity_is_cached_while_the_entity_is_referenced()
+    {
+        var stateManager = CreateStateManager(BuildModel());
+        var category = new Category { Id = 1, PrincipalId = 777 };
+
+        // GetOrCreateEntry (e.g. via ctx.Entry(category)) caches an entry for the untracked entity so
+        // that the same entry is returned and a subsequent Add/Attach acts on it. This must keep working
+        // as long as the entity is referenced.
+        var entry = stateManager.GetOrCreateEntry(category);
+        entry.SetEntityState(EntityState.Detached);
+
+        Assert.Same(entry, stateManager.TryGetEntry(category));
+    }
+
+    [Fact]
+    public void Entry_for_untracked_entity_does_not_keep_the_entity_alive()
+    {
+        var stateManager = CreateStateManager(BuildModel());
+
+        // The detached-entity cache must not prevent the entity from being collected once nothing else
+        // references it, even while the state manager (context) is still alive (issue #33557).
+        var reference = CreateDetachedEntry(stateManager);
+
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+
+        Assert.False(reference.IsAlive);
+
+        // Keep the state manager (which owns the detached-entity cache) alive across the collection;
+        // otherwise the cache could be collected along with it and the entity would be released even
+        // with a strong cache, making this test pass without actually exercising the weak reference.
+        GC.KeepAlive(stateManager);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static WeakReference CreateDetachedEntry(IStateManager stateManager)
+    {
+        var category = new Category { Id = 1, PrincipalId = 777 };
+        stateManager.GetOrCreateEntry(category).SetEntityState(EntityState.Detached);
+        return new WeakReference(category);
+    }
+
+    [Fact]
+    public void Entry_for_untracked_entity_survives_collection_while_the_entity_is_referenced()
+    {
+        var stateManager = CreateStateManager(BuildModel());
+        var category = new Category { Id = 1, PrincipalId = 777 };
+
+        var entry = stateManager.GetOrCreateEntry(category);
+        entry.SetEntityState(EntityState.Detached);
+
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+
+        // While the entity is still referenced, the weak cache must not drop the entry: the same entry
+        // must be returned so a subsequent Add/Attach acts on it (entry-stability contract, issue #33557).
+        Assert.Same(entry, stateManager.TryGetEntry(category));
+    }
+
+    [Fact]
+    public void Entry_for_untracked_shared_type_entity_does_not_keep_the_entity_alive()
+    {
+        var model = BuildModelWithSharedType();
+        var stateManager = CreateStateManager(model);
+        var entityType = model.FindEntityType("SharedCategoryA")!;
+
+        // Shared-type entities are cached in a per-type sub-map; that sub-map's detached cache must also
+        // hold entries weakly so the entity can be collected once nothing else references it (issue #33557).
+        var reference = CreateDetachedSharedTypeEntry(stateManager, entityType);
+
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+
+        Assert.False(reference.IsAlive);
+
+        GC.KeepAlive(stateManager);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static WeakReference CreateDetachedSharedTypeEntry(IStateManager stateManager, IEntityType entityType)
+    {
+        var entity = new Category { Id = 1, PrincipalId = 777 };
+        stateManager.GetOrCreateEntry(entity, entityType).SetEntityState(EntityState.Detached);
+        return new WeakReference(entity);
+    }
+
+    [Fact]
+    public void Detaching_a_tracked_graph_does_not_retain_references_to_detached_entities()
+    {
+        using var context = new WidgetContext();
+
+        // Reproduces the issue's pattern: add a graph, then detach it by iterating and setting each
+        // entity to Detached (detaching the principal cascade-detaches the dependents, so the later
+        // iterations call ctx.Entry(...) on already-detached entities, caching detached entries).
+        // The context must not retain references to those entities once they are no longer referenced.
+        var references = AddAndDetachGraph(context);
+
+        Assert.Empty(context.ChangeTracker.Entries());
+
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+
+        Assert.All(references, reference => Assert.False(reference.IsAlive));
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static WeakReference[] AddAndDetachGraph(WidgetContext context)
+    {
+        var root = new Widget { Id = -1 };
+        var child = new Widget { Id = -2, ParentWidget = root };
+        var grandChild = new Widget { Id = -3, ParentWidget = child };
+        root.ChildWidgets = [child];
+        child.ChildWidgets = [grandChild];
+
+        context.Add(grandChild);
+
+        foreach (var entity in new object[] { root, child, grandChild })
+        {
+            context.Entry(entity).State = EntityState.Detached;
+        }
+
+        return [new WeakReference(root), new WeakReference(child), new WeakReference(grandChild)];
+    }
+
+    [Fact]
+    public void Can_add_an_equivalent_graph_after_detaching_a_graph_with_the_same_keys()
+    {
+        using var context = new WidgetContext();
+
+        var first = BuildWidgetGraph();
+
+        // Capture the first graph's instances up front: detaching cascades through the graph and
+        // nulls the navigations, so they can't be reached from 'first' afterwards.
+        var firstGraph = new object[] { first, first.ParentWidget!, first.ParentWidget!.ParentWidget! };
+
+        context.Add(first);
+        foreach (var entity in firstGraph)
+        {
+            context.Entry(entity).State = EntityState.Detached;
+        }
+
+        var second = BuildWidgetGraph();
+
+        // Must not throw an identity conflict and must not pull the detached first graph back in.
+        context.Add(second);
+
+        var entries = context.ChangeTracker.Entries().ToList();
+        Assert.Equal(3, entries.Count);
+        Assert.All(entries, e => Assert.Equal(EntityState.Added, e.State));
+        Assert.DoesNotContain(entries, e => firstGraph.Contains(e.Entity));
+
+        context.SaveChanges();
+
+        Assert.Equal(3, context.Set<Widget>().Count());
+
+        // Builds a three-level chain (root -> child -> grandChild) with the same keys each time, and
+        // returns the leaf so adding it pulls in the whole graph via its to-principal navigations.
+        static Widget BuildWidgetGraph()
+        {
+            var root = new Widget { Id = -1 };
+            var child = new Widget { Id = -2, ParentWidget = root };
+            var grandChild = new Widget { Id = -3, ParentWidget = child };
+            root.ChildWidgets = [child];
+            child.ChildWidgets = [grandChild];
+            return grandChild;
+        }
+    }
+
+    [Fact]
+    public void Throws_on_attempt_to_start_tracking_entity_with_null_key()
+    {
+        var stateManager = CreateStateManager(BuildModel());
+        var entity = new Dogegory();
+
+        var entry = stateManager.GetOrCreateEntry(entity);
+
+        Assert.Equal(
+            CoreStrings.InvalidKeyValue("Dogegory", "Id"),
+            Assert.Throws<InvalidOperationException>(() => stateManager.StartTracking(entry)).Message);
+    }
+
+    [Fact]
+    public void Throws_on_attempt_to_start_tracking_with_wrong_manager()
+    {
+        var model = BuildModel();
+        var stateManager = CreateStateManager(model);
+        var stateManager2 = CreateStateManager(model);
+
+        var entry = stateManager.GetOrCreateEntry(new Category());
+
+        Assert.Equal(
+            CoreStrings.WrongStateManager(nameof(Category)),
+            Assert.Throws<InvalidOperationException>(() => stateManager2.StartTracking(entry)).Message);
+    }
+
+    [Fact]
+    public void Will_get_new_entry_if_another_entity_with_the_same_key_is_already_tracked()
+    {
+        var stateManager = CreateStateManager(BuildModel());
+
+        Assert.NotSame(
+            stateManager.GetOrCreateEntry(
+                new Category { Id = 77 }),
+            stateManager.GetOrCreateEntry(
+                new Category { Id = 77 }));
+    }
+
+    [Fact]
+    public void Can_get_all_entities()
+    {
+        var stateManager = CreateStateManager(BuildModel());
+
+        var productId1 = new Guid("984ade3c-2f7b-4651-a351-642e92ab7146");
+        var productId2 = new Guid("0edc9136-7eed-463b-9b97-bdb9648ab877");
+
+        stateManager.StartTracking(
+                stateManager.GetOrCreateEntry(
+                    new Category { Id = 77, PrincipalId = 777 }))
+            .SetEntityState(EntityState.Unchanged);
+
+        stateManager.StartTracking(
+                stateManager.GetOrCreateEntry(
+                    new Category { Id = 78, PrincipalId = 778 }))
+            .SetEntityState(EntityState.Unchanged);
+
+        stateManager.StartTracking(
+                stateManager.GetOrCreateEntry(
+                    new Product { Id = productId1 }))
+            .SetEntityState(EntityState.Unchanged);
+
+        stateManager.StartTracking(
+                stateManager.GetOrCreateEntry(
+                    new Product { Id = productId2 }))
+            .SetEntityState(EntityState.Unchanged);
+
+        Assert.Equal(4, stateManager.Entries.Count());
+
+        Assert.Equal(
+            new[] { 77, 78 },
+            stateManager.Entries
+                .Select(e => e.Entity)
+                .OfType<Category>()
+                .Select(e => e.Id)
+                .OrderBy(k => k)
+                .ToArray());
+
+        Assert.Equal(
+            new[] { productId2, productId1 },
+            stateManager.Entries
+                .Select(e => e.Entity)
+                .OfType<Product>()
+                .Select(e => e.Id)
+                .OrderBy(k => k)
+                .ToArray());
+    }
+
+    private class TestListener : INavigationFixer
+    {
+        public int ChangingCount;
+        public int ChangedCount;
+        public EntityState ChangingState;
+        public EntityState ChangedState;
+
+        public bool BeginDelayedFixup()
+            => false;
+
+        public void CompleteDelayedFixup()
+        {
+        }
+
+        public void AbortDelayedFixup()
+        {
+        }
+
+        public void NavigationReferenceChanged(
+            InternalEntityEntry entry,
+            INavigationBase navigationBase,
+            object? oldValue,
+            object? newValue)
+        {
+        }
+
+        public void NavigationCollectionChanged(
+            InternalEntityEntry entry,
+            INavigationBase navigationBase,
+            IEnumerable<object> added,
+            IEnumerable<object> removed)
+        {
+        }
+
+        public void TrackedFromQuery(InternalEntityEntry entry)
+        {
+        }
+
+        public void KeyPropertyChanged(
+            InternalEntityEntry entry,
+            IProperty property,
+            IEnumerable<IKey> containingPrincipalKeys,
+            IEnumerable<IForeignKey> containingForeignKeys,
+            object? oldValue,
+            object? newValue)
+        {
+        }
+
+        public void StateChanging(InternalEntityEntry entry, EntityState newState)
+        {
+            ChangingCount++;
+            ChangingState = newState;
+        }
+
+        public void StateChanged(InternalEntityEntry entry, EntityState oldState, bool fromQuery)
+        {
+            ChangedCount++;
+            ChangedState = oldState;
+
+            Assert.False(fromQuery);
+        }
+
+        public void FixupResolved(InternalEntityEntry entry, InternalEntityEntry duplicateEntry)
+        {
+        }
+    }
+
+    [Fact]
+    public void DetectChanges_is_called_for_all_tracked_entities_and_returns_true_if_any_changes_detected()
+    {
+        var contextServices = InMemoryTestHelpers.Instance.CreateContextServices(BuildModel());
+
+        var stateManager = contextServices.GetRequiredService<IStateManager>();
+
+        var entry1 = stateManager.GetOrCreateEntry(
+            new Category
+            {
+                Id = 77,
+                Name = "Beverages",
+                PrincipalId = 777
+            });
+        var entry2 = stateManager.GetOrCreateEntry(
+            new Category
+            {
+                Id = 78,
+                Name = "Foods",
+                PrincipalId = 778
+            });
+        var entry3 = stateManager.GetOrCreateEntry(
+            new Category
+            {
+                Id = 79,
+                Name = "Stuff",
+                PrincipalId = 779
+            });
+
+        entry1.SetEntityState(EntityState.Unchanged);
+        entry2.SetEntityState(EntityState.Unchanged);
+        entry3.SetEntityState(EntityState.Unchanged);
+
+        var changeDetector = contextServices.GetRequiredService<IChangeDetector>();
+
+        ((Category)entry1.Entity).Name = "Egarevebs";
+        ((Category)entry2.Entity).Name = "Doofs";
+        ((Category)entry3.Entity).Name = "Ffuts";
+
+        changeDetector.DetectChanges(stateManager);
+
+        Assert.Equal(EntityState.Modified, entry1.EntityState);
+        Assert.Equal(EntityState.Modified, entry2.EntityState);
+        Assert.Equal(EntityState.Modified, entry3.EntityState);
+    }
+
+    [Fact]
+    public void AcceptAllChanges_processes_all_tracked_entities()
+    {
+        var stateManager = CreateStateManager(BuildModel());
+
+        var productId1 = new Guid("984ade3c-2f7b-4651-a351-642e92ab7146");
+        var productId2 = new Guid("0edc9136-7eed-463b-9b97-bdb9648ab877");
+
+        var entry1 = stateManager.GetOrCreateEntry(
+            new Category { Id = 77, PrincipalId = 777 });
+        var entry2 = stateManager.GetOrCreateEntry(
+            new Category { Id = 78, PrincipalId = 778 });
+        var entry3 = stateManager.GetOrCreateEntry(
+            new Product { Id = productId1 });
+        var entry4 = stateManager.GetOrCreateEntry(
+            new Product { Id = productId2 });
+
+        entry1.SetEntityState(EntityState.Added);
+        entry2.SetEntityState(EntityState.Modified);
+        entry3.SetEntityState(EntityState.Unchanged);
+        entry4.SetEntityState(EntityState.Deleted);
+
+        stateManager.AcceptAllChanges();
+
+        Assert.Equal(3, stateManager.Entries.Count());
+        Assert.Contains(entry1, stateManager.Entries);
+        Assert.Contains(entry2, stateManager.Entries);
+        Assert.Contains(entry3, stateManager.Entries);
+
+        Assert.Equal(EntityState.Unchanged, entry1.EntityState);
+        Assert.Equal(EntityState.Unchanged, entry2.EntityState);
+        Assert.Equal(EntityState.Unchanged, entry3.EntityState);
+        Assert.Equal(EntityState.Detached, entry4.EntityState);
+    }
+
+    [Fact]
+    public void Can_get_all_dependent_entries()
+    {
+        var model = BuildModel();
+        var contextServices = InMemoryTestHelpers.Instance.CreateContextServices(model);
+        model = contextServices.GetRequiredService<IModel>();
+        var stateManager = contextServices.GetRequiredService<IStateManager>();
+
+        var categoryEntry1 = stateManager.StartTracking(
+            stateManager.GetOrCreateEntry(
+                new Category { Id = 1, PrincipalId = 77 }));
+        var categoryEntry2 = stateManager.StartTracking(
+            stateManager.GetOrCreateEntry(
+                new Category { Id = 2, PrincipalId = 78 }));
+        var categoryEntry3 = stateManager.StartTracking(
+            stateManager.GetOrCreateEntry(
+                new Category { Id = 3, PrincipalId = 79 }));
+        var categoryEntry4 = stateManager.StartTracking(
+            stateManager.GetOrCreateEntry(
+                new Category { Id = 4, PrincipalId = 0 }));
+        var productEntry1 = stateManager.StartTracking(
+            stateManager.GetOrCreateEntry(
+                new Product { Id = Guid.NewGuid(), DependentId = 77 }));
+        var productEntry2 = stateManager.StartTracking(
+            stateManager.GetOrCreateEntry(
+                new Product { Id = Guid.NewGuid(), DependentId = 77 }));
+        var productEntry3 = stateManager.StartTracking(
+            stateManager.GetOrCreateEntry(
+                new Product { Id = Guid.NewGuid(), DependentId = 78 }));
+        var productEntry4 = stateManager.StartTracking(
+            stateManager.GetOrCreateEntry(
+                new Product { Id = Guid.NewGuid(), DependentId = 78 }));
+        stateManager.StartTracking(
+            stateManager.GetOrCreateEntry(
+                new Product { Id = Guid.NewGuid(), DependentId = null }));
+
+        var fk = model.FindEntityType(typeof(Product))!.GetForeignKeys().Single();
+
+        Assert.Equal(
+            [productEntry1, productEntry2],
+            stateManager.GetDependents(categoryEntry1, fk).ToArray());
+
+        Assert.Equal(
+            [productEntry3, productEntry4],
+            stateManager.GetDependents(categoryEntry2, fk).ToArray());
+
+        Assert.Empty(stateManager.GetDependents(categoryEntry3, fk).ToArray());
+        Assert.Empty(stateManager.GetDependents(categoryEntry4, fk).ToArray());
+    }
+
+    [Fact]
+    public void Does_not_throws_when_instance_of_unmapped_derived_type_is_used()
+    {
+        var model = BuildModel();
+        var contextServices = InMemoryTestHelpers.Instance.CreateContextServices(model);
+        model = contextServices.GetRequiredService<IModel>();
+        var stateManager = contextServices.GetRequiredService<IStateManager>();
+
+        var entry = stateManager.GetOrCreateEntry(new SpecialProduct());
+
+        Assert.Same(model.FindEntityType(typeof(Product)), entry.EntityType);
+    }
+
+    private static IStateManager CreateStateManager(IModel model)
+        => InMemoryTestHelpers.Instance.CreateContextServices(model).GetRequiredService<IStateManager>();
+
+    [Fact]
+    public void CreateEntry_distinguishes_complex_properties_that_share_a_complex_type()
+    {
+        var model = BuildModelWithDuplicateComplexType();
+        var stateManager = CreateStateManager(model);
+        var entityType = model.FindEntityType(typeof(Place))!;
+
+        var id = entityType.FindProperty(nameof(Place.Id))!;
+        var note = entityType.FindProperty("Note")!;
+        var origin = entityType.FindComplexProperty(nameof(Place.Origin))!;
+        var destination = entityType.FindComplexProperty(nameof(Place.Destination))!;
+        var originLatitude = origin.ComplexType.FindProperty(nameof(Coordinate.Latitude))!;
+        var originLongitude = origin.ComplexType.FindProperty(nameof(Coordinate.Longitude))!;
+        var destinationLatitude = destination.ComplexType.FindProperty(nameof(Coordinate.Latitude))!;
+        var destinationLongitude = destination.ComplexType.FindProperty(nameof(Coordinate.Longitude))!;
+
+        var entry = stateManager.CreateEntry(
+            new Dictionary<IProperty, object?>
+            {
+                { id, 1 },
+                { note, "Somewhere" },
+                { originLatitude, 11 },
+                { originLongitude, 12 },
+                { destinationLatitude, 21 },
+                { destinationLongitude, 22 }
+            },
+            entityType);
+
+        Assert.Equal("Somewhere", entry[note]);
+        Assert.Equal(11, entry[originLatitude]);
+        Assert.Equal(12, entry[originLongitude]);
+        Assert.Equal(21, entry[destinationLatitude]);
+        Assert.Equal(22, entry[destinationLongitude]);
+
+        var place = (Place)entry.Entity;
+        Assert.Equal(11, place.Origin.Latitude);
+        Assert.Equal(12, place.Origin.Longitude);
+        Assert.Equal(21, place.Destination.Latitude);
+        Assert.Equal(22, place.Destination.Longitude);
+    }
+
+    [Fact]
+    public void CreateEntry_uses_sentinel_for_unsupplied_value_type_properties()
+    {
+        var model = BuildModelWithDuplicateComplexType();
+        var stateManager = CreateStateManager(model);
+        var entityType = model.FindEntityType(typeof(Place))!;
+
+        var id = entityType.FindProperty(nameof(Place.Id))!;
+        var origin = entityType.FindComplexProperty(nameof(Place.Origin))!;
+        var originLatitude = origin.ComplexType.FindProperty(nameof(Coordinate.Latitude))!;
+        var originLongitude = origin.ComplexType.FindProperty(nameof(Coordinate.Longitude))!;
+
+        // Supply only the key and one coordinate component. The unsupplied non-nullable value-type
+        // properties must fall back to their sentinel (default) values rather than null, which would
+        // otherwise cause an invalid cast during materialization.
+        var entry = stateManager.CreateEntry(
+            new Dictionary<IProperty, object?> { { id, 1 }, { originLatitude, 11 } },
+            entityType);
+
+        Assert.Equal(1, entry[id]);
+        Assert.Equal(11, entry[originLatitude]);
+        Assert.Equal(originLongitude.Sentinel, entry[originLongitude]);
+
+        var place = (Place)entry.Entity;
+        Assert.Equal(11, place.Origin.Latitude);
+        Assert.Equal(0, place.Origin.Longitude);
+        Assert.Equal(0, place.Destination.Latitude);
+        Assert.Equal(0, place.Destination.Longitude);
+    }
+
+    [Fact]
+    public void CreateEntry_throws_for_property_from_another_entity_type()
+    {
+        var model = BuildModelWithDuplicateComplexType();
+        var stateManager = CreateStateManager(model);
+        var entityType = model.FindEntityType(typeof(Place))!;
+        var otherEntityType = model.FindEntityType(typeof(Location))!;
+
+        var id = entityType.FindProperty(nameof(Place.Id))!;
+        var foreignProperty = otherEntityType.FindProperty(nameof(Location.Planet))!;
+
+        Assert.Equal(
+            CoreStrings.PropertyDoesNotBelong(
+                foreignProperty.Name, otherEntityType.DisplayName(), entityType.DisplayName()),
+            Assert.Throws<InvalidOperationException>(() => stateManager.CreateEntry(
+                new Dictionary<IProperty, object?> { { id, 1 }, { foreignProperty, "Mars" } },
+                entityType)).Message);
+    }
+
+    [Fact]
+    public void CreateEntry_throws_for_complex_property_from_another_entity_type()
+    {
+        var model = BuildModelWithDuplicateComplexType();
+        var stateManager = CreateStateManager(model);
+        var entityType = model.FindEntityType(typeof(Place))!;
+        var otherEntityType = model.FindEntityType(typeof(Pin))!;
+
+        var id = entityType.FindProperty(nameof(Place.Id))!;
+        var otherCoordinate = otherEntityType.FindComplexProperty(nameof(Pin.At))!;
+        var foreignLatitude = otherCoordinate.ComplexType.FindProperty(nameof(Coordinate.Latitude))!;
+
+        Assert.Equal(
+            CoreStrings.PropertyDoesNotBelong(
+                foreignLatitude.Name, otherEntityType.DisplayName(), entityType.DisplayName()),
+            Assert.Throws<InvalidOperationException>(() => stateManager.CreateEntry(
+                new Dictionary<IProperty, object?> { { id, 1 }, { foreignLatitude, 11 } },
+                entityType)).Message);
+    }
+
+    public class Widget
+    {
+        public int Id { get; set; }
+
+        public int? ParentWidgetId { get; set; }
+        public Widget ParentWidget { get; set; } = null!;
+
+        public List<Widget> ChildWidgets { get; set; } = null!;
+    }
+
+    private class Category
+    {
+        public int Id { get; set; }
+        public int? PrincipalId { get; set; }
+        public string Name { get; set; } = null!;
+    }
+
+    private class Product
+    {
+        public Guid Id { get; set; }
+        public int? DependentId { get; set; }
+        public string Name { get; set; } = null!;
+        public decimal Price { get; set; }
+    }
+
+    private class SpecialProduct : Product;
+
+    private class Dogegory
+    {
+        public string Id { get; set; } = null!;
+    }
+
+    private class Location
+    {
+        public int Id { get; set; }
+        public string Planet { get; set; } = null!;
+    }
+
+    private class Place
+    {
+        public int Id { get; set; }
+        public Coordinate Origin { get; set; } = null!;
+        public Coordinate Destination { get; set; } = null!;
+    }
+
+    private class Pin
+    {
+        public int Id { get; set; }
+        public Coordinate At { get; set; } = null!;
+    }
+
+    private class Coordinate
+    {
+        public int Latitude { get; set; }
+        public int Longitude { get; set; }
+    }
+
+    private static IModel BuildModel()
+    {
+        var builder = InMemoryTestHelpers.Instance.CreateConventionBuilder();
+
+        builder.Entity<Product>().HasOne<Category>().WithOne()
+            .HasForeignKey<Product>(e => e.DependentId)
+            .HasPrincipalKey<Category>(e => e.PrincipalId);
+
+        builder.Entity<Widget>()
+            .HasOne(e => e.ParentWidget)
+            .WithMany(e => e.ChildWidgets)
+            .HasForeignKey(e => e.ParentWidgetId);
+
+        builder.Entity<Category>();
+
+        builder.Entity<Dogegory>();
+
+        builder.Entity<Location>();
+
+        return builder.Model.FinalizeModel();
+    }
+
+    private static IModel BuildModelWithDuplicateComplexType()
+    {
+        var builder = InMemoryTestHelpers.Instance.CreateConventionBuilder();
+
+        builder.Entity<Place>(b =>
+        {
+            b.Property<string>("Note");
+            b.ComplexProperty(e => e.Origin);
+            b.ComplexProperty(e => e.Destination);
+        });
+
+        builder.Entity<Pin>(b => b.ComplexProperty(e => e.At));
+
+        builder.Entity<Location>();
+
+        return builder.Model.FinalizeModel();
+    }
+
+    private static IModel BuildModelWithSharedType()
+    {
+        var builder = InMemoryTestHelpers.Instance.CreateConventionBuilder();
+
+        // Reuse Category as the CLR type for two shared-type entities so the model has a shared-type
+        // sub-map to exercise (Category is not used as a regular entity type in this model).
+        builder.SharedTypeEntity<Category>("SharedCategoryA");
+        builder.SharedTypeEntity<Category>("SharedCategoryB");
+
+        return builder.Model.FinalizeModel();
+    }
+}

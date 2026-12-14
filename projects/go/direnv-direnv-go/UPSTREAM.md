@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/direnv/direnv
+rev: 3d0b4ae1ed83064a10ada052949596e7463a8768
+retrieved: 2026-12-13
+spdx: MIT
+subset: gzenv/gzenv.go, internal/cmd/cmd_allow.go, internal/cmd/cmd_apply_dump.go, internal/cmd/cmd_check_required.go, internal/cmd/cmd_current.go, internal/cmd/cmd_deny.go, internal/cmd/cmd_dotenv.go, internal/cmd/cmd_dump.go, internal/cmd/cmd_edit.go, internal/cmd/cmd_exec.go, internal/cmd/cmd_export.go, internal/cmd/cmd_fetchurl.go, internal/cmd/cmd_help.go, internal/cmd/cmd_hook.go, internal/cmd/cmd_log.go, internal/cmd/cmd_prune.go, internal/cmd/cmd_reload.go, internal/cmd/cmd_show_dump.go, internal/cmd/cmd_status.go, internal/cmd/cmd_stdlib.go, internal/cmd/cmd_version.go, internal/cmd/cmd_version_test.go, internal/cmd/cmd_watch.go, internal/cmd/cmd_watch_dir.go, internal/cmd/cmd_watch_list.go, internal/cmd/cmd_watch_print.go, internal/cmd/commands.go, internal/cmd/config.go, internal/cmd/const.go, internal/cmd/env.go, internal/cmd/env_diff.go, internal/cmd/env_diff_test.go, internal/cmd/env_test.go, internal/cmd/file_times.go, internal/cmd/file_times_test.go, internal/cmd/log.go, internal/cmd/log_test.go, internal/cmd/look_path.go, internal/cmd/mod.go, internal/cmd/rc.go, internal/cmd/rc_test.go, internal/cmd/self_path_test.go, internal/cmd/shell.go, internal/cmd/shell_bash.go, internal/cmd/shell_elvish.go, internal/cmd/shell_fish.go, internal/cmd/shell_gha.go, internal/cmd/shell_gzenv.go, internal/cmd/shell_hook_test.go, internal/cmd/shell_json.go, internal/cmd/shell_murex.go, internal/cmd/shell_pwsh.go, internal/cmd/shell_pwsh_test.go, internal/cmd/shell_systemd.go, internal/cmd/shell_systemd_test.go, internal/cmd/shell_tcsh.go, internal/cmd/shell_test.go, internal/cmd/shell_vim.go, internal/cmd/shell_zsh.go, internal/cmd/shell_zsh_test.go, internal/cmd/stdlib.go, main.go, pkg/dotenv/parse.go, pkg/dotenv/parse_test.go, pkg/sri/parse.go, pkg/sri/sri.go, pkg/sri/sri_test.go, pkg/sri/writer.go, xdg/xdg.go
+added_by: sloplint-corpus
+reason: direnv/direnv go source for syntax and diagnostic coverage
+modifications: unmodified subset copy
