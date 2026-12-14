@@ -39388,3 +39388,185 @@ added_by = "sloplint-corpus"
 added_on = "2026-12-14"
 reason = "libp2p/go-maddr-filter go source for syntax and diagnostic coverage"
 notice_present_upstream = false
+
+[[project]]
+name = "apache-dubbo-admin-go"
+language = "go"
+url = "https://github.com/apache/dubbo-admin"
+rev = "8d0c63b11034482b19aa23eb739452a62c6ad6d7"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["api/mesh/v1alpha1/condition_route_helper.go", "api/mesh/v1alpha1/dynamic_config_helper.go", "api/mesh/v1alpha1/lifecycle_event.go", "api/mesh/v1alpha1/runtime_instance_helper.go", "api/mesh/v1alpha1/tag_route_helper.go", "app/dubbo-admin/cmd/root.go", "app/dubbo-admin/cmd/run.go", "app/dubbo-admin/main.go", "app/dubbo-ui/fs.go", "e2e/router-rule-chain/nacos_router_rule_chain_e2e_test.go", "e2e/router-rule-chain/router_rule_chain_e2e_test.go", "e2e/router-rule-chain/zookeeper_router_rule_chain_e2e_test.go", "pkg/common/bizerror/common.go", "pkg/common/bizerror/error.go", "pkg/common/constants/common.go", "pkg/common/constants/constants.go", "pkg/common/constants/lock.go", "pkg/common/constants/nacos.go", "pkg/common/constants/rule.go", "pkg/common/log/logger.go", "pkg/common/util/discovery/discovery.go", "pkg/common/util/proto/any.go", "pkg/common/util/proto/google_proto_test.go", "pkg/common/util/proto/proto.go", "pkg/common/util/proto/types.go", "pkg/config/app/admin.go", "pkg/config/app/admin_test.go", "pkg/config/base.go", "pkg/config/console/auth/config.go", "pkg/config/console/auth/config_test.go", "pkg/config/console/config.go", "pkg/config/console/config_test.go", "pkg/config/diagnostics/config.go", "pkg/config/discovery/config.go", "pkg/config/display.go", "pkg/config/display_test.go", "pkg/config/engine/config.go", "pkg/config/eventbus/config.go", "pkg/config/loader.go", "pkg/config/log/config.go", "pkg/config/mode/config.go", "pkg/config/observability/config.go", "pkg/config/store/config.go", "pkg/config/util.go", "pkg/config/versioning/config.go", "pkg/console/auth/github.go", "pkg/console/auth/github_test.go", "pkg/console/auth/middleware.go", "pkg/console/auth/middleware_test.go", "pkg/console/auth/oidc.go", "pkg/console/auth/oidc_test.go", "pkg/console/auth/principal.go", "pkg/console/auth/provider.go", "pkg/console/auth/provider_test.go", "pkg/console/auth/service.go", "pkg/console/auth/session.go", "pkg/console/auth/session_test.go", "pkg/console/component.go", "pkg/console/context/context.go", "pkg/console/counter/component.go", "pkg/console/counter/counter.go", "pkg/console/counter/manager.go", "pkg/console/handler/application.go", "pkg/console/handler/auth.go", "pkg/console/handler/auth_test.go", "pkg/console/handler/condition_rule.go", "pkg/console/handler/configurator_rule.go", "pkg/console/handler/event.go", "pkg/console/handler/instance.go", "pkg/console/handler/mesh.go", "pkg/console/handler/mesh_test.go", "pkg/console/handler/observability.go", "pkg/console/handler/observability_test.go", "pkg/console/handler/overview.go", "pkg/console/handler/overview_test.go", "pkg/console/handler/prometheus.go", "pkg/console/handler/router_rule.go", "pkg/console/handler/router_rule_test.go", "pkg/console/handler/rule_version.go", "pkg/console/handler/rule_version_test.go", "pkg/console/handler/search.go", "pkg/console/handler/service.go", "pkg/console/handler/service_generic_invoke_e2e_test.go", "pkg/console/handler/service_generic_invoke_error.go", "pkg/console/handler/service_generic_invoke_error_test.go", "pkg/console/handler/service_generic_invoke_go_provider_e2e_test.go", "pkg/console/handler/service_generic_invoke_http_test.go", "pkg/console/handler/service_testing.go", "pkg/console/handler/service_testing_impl.go", "pkg/console/handler/tag_rule.go", "pkg/console/model/application.go", "pkg/console/model/common.go", "pkg/console/model/condition_rule.go", "pkg/console/model/configurator_rule.go", "pkg/console/model/event.go", "pkg/console/model/graph.go", "pkg/console/model/instance.go", "pkg/console/model/mesh.go", "pkg/console/model/observability.go", "pkg/console/model/overview.go", "pkg/console/model/router_rule.go", "pkg/console/model/router_rule_test.go", "pkg/console/model/rule_version.go", "pkg/console/model/service.go", "pkg/console/model/service_generic_invoke_test.go", "pkg/console/model/set.go", "pkg/console/model/tag_rule.go", "pkg/console/model/testing.go", "pkg/console/router/router.go", "pkg/console/router/router_rule_api_test.go", "pkg/console/router/router_test.go", "pkg/console/service/affinity_rule.go", "pkg/console/service/application.go", "pkg/console/service/condition_rule.go", "pkg/console/service/configurator_rule.go", "pkg/console/service/event.go", "pkg/console/service/generic_filter_wire_test.go", "pkg/console/service/instance.go", "pkg/console/service/observability.go", "pkg/console/service/observability_instance_metric_test.go", "pkg/console/service/observability_test.go", "pkg/console/service/router_rule_test.go", "pkg/console/service/rule_version.go", "pkg/console/service/rule_version_rollback_test.go", "pkg/console/service/script_rule.go", "pkg/console/service/service.go", "pkg/console/service/service_argument_route_test.go", "pkg/console/service/service_generic_invoke.go", "pkg/console/service/service_generic_invoke_decode.go", "pkg/console/service/service_generic_invoke_decode_test.go", "pkg/console/service/service_generic_invoke_e2e_test.go", "pkg/console/service/service_generic_invoke_error.go", "pkg/console/service/service_generic_invoke_go_provider_e2e_test.go", "pkg/console/service/service_generic_invoke_mode_validation_test.go", "pkg/console/service/service_generic_invoke_timeout_test.go", "pkg/console/service/service_generic_invoke_validation_test.go", "pkg/console/service/service_idl_invoke.go", "pkg/console/service/service_idl_invoke_test.go", "pkg/console/service/service_provider_instances.go", "pkg/console/service/tag_rule.go", "pkg/console/service/trace.go", "pkg/console/service/trace_test.go", "pkg/console/session_options_test.go", "pkg/console/util/error.go", "pkg/console/util/reflection/reflection.go", "pkg/core/bootstrap/bootstrap.go", "pkg/core/bootstrap/init.go", "pkg/core/clients/nacos.go", "pkg/core/clients/zk.go", "pkg/core/cmd/version/version.go", "pkg/core/controller/informer.go", "pkg/core/controller/listwatcher.go", "pkg/core/discovery/component.go", "pkg/core/discovery/component_test.go", "pkg/core/discovery/discovery.go", "pkg/core/discovery/factory.go", "pkg/core/discovery/subscriber/instance.go", "pkg/core/discovery/subscriber/lifecycle_event.go", "pkg/core/discovery/subscriber/nacos_service.go", "pkg/core/discovery/subscriber/registry_event_adapter.go", "pkg/core/discovery/subscriber/rpc_instance.go", "pkg/core/discovery/subscriber/service_consumer_metadata.go", "pkg/core/discovery/subscriber/service_provider_metadata.go", "pkg/core/discovery/subscriber/zk_config.go", "pkg/core/discovery/subscriber/zk_metadata.go", "pkg/core/engine/component.go", "pkg/core/engine/engine.go", "pkg/core/engine/factory.go", "pkg/core/engine/subscriber/runtime_instance.go", "pkg/core/events/async.go", "pkg/core/events/component.go", "pkg/core/events/eventbus.go", "pkg/core/governor/component.go", "pkg/core/governor/factory.go", "pkg/core/governor/governor.go", "pkg/core/leader/db_source.go", "pkg/core/leader/leader.go", "pkg/core/leader/leader_test.go", "pkg/core/leader/model.go", "pkg/core/lock/component.go", "pkg/core/lock/factory.go", "pkg/core/lock/lock.go", "pkg/core/logger/log.go", "pkg/core/logger/log_wrapper.go", "pkg/core/manager/component.go", "pkg/core/manager/customizable_manager.go", "pkg/core/manager/manager.go", "pkg/core/manager/manager_helper.go", "pkg/core/resource/apis/mesh/v1alpha1/affinityroute_types.go", "pkg/core/resource/apis/mesh/v1alpha1/application_types.go", "pkg/core/resource/apis/mesh/v1alpha1/conditionroute_helper.go", "pkg/core/resource/apis/mesh/v1alpha1/conditionroute_types.go", "pkg/core/resource/apis/mesh/v1alpha1/dynamicconfig_helper.go", "pkg/core/resource/apis/mesh/v1alpha1/dynamicconfig_types.go", "pkg/core/resource/apis/mesh/v1alpha1/instance_helper.go", "pkg/core/resource/apis/mesh/v1alpha1/instance_types.go", "pkg/core/resource/apis/mesh/v1alpha1/lifecycle_event_types.go", "pkg/core/resource/apis/mesh/v1alpha1/metadata_helper.go", "pkg/core/resource/apis/mesh/v1alpha1/nacosconfig_types.go", "pkg/core/resource/apis/mesh/v1alpha1/nacosservice_types.go", "pkg/core/resource/apis/mesh/v1alpha1/router_rule_codec.go", "pkg/core/resource/apis/mesh/v1alpha1/router_rule_codec_test.go", "pkg/core/resource/apis/mesh/v1alpha1/rpc_instance_helper.go", "pkg/core/resource/apis/mesh/v1alpha1/rpcinstance_types.go", "pkg/core/resource/apis/mesh/v1alpha1/rpcinstancemetadata_types.go", "pkg/core/resource/apis/mesh/v1alpha1/rule_helper.go", "pkg/core/resource/apis/mesh/v1alpha1/rule_spec_yaml.go", "pkg/core/resource/apis/mesh/v1alpha1/rule_spec_yaml_test.go", "pkg/core/resource/apis/mesh/v1alpha1/rule_version_types.go", "pkg/core/resource/apis/mesh/v1alpha1/runtimeinstance_types.go", "pkg/core/resource/apis/mesh/v1alpha1/scriptroute_types.go", "pkg/core/resource/apis/mesh/v1alpha1/service_helper.go", "pkg/core/resource/apis/mesh/v1alpha1/service_types.go", "pkg/core/resource/apis/mesh/v1alpha1/serviceconsumermetadata_helper.go", "pkg/core/resource/apis/mesh/v1alpha1/serviceconsumermetadata_types.go", "pkg/core/resource/apis/mesh/v1alpha1/serviceprovidermapping_helper.go", "pkg/core/resource/apis/mesh/v1alpha1/serviceprovidermapping_types.go", "pkg/core/resource/apis/mesh/v1alpha1/serviceprovidermetadata_helper.go", "pkg/core/resource/apis/mesh/v1alpha1/serviceprovidermetadata_types.go", "pkg/core/resource/apis/mesh/v1alpha1/tagroute_helper.go", "pkg/core/resource/apis/mesh/v1alpha1/tagroute_types.go", "pkg/core/resource/apis/mesh/v1alpha1/zkconfig_types.go", "pkg/core/resource/apis/mesh/v1alpha1/zkmetadata_types.go", "pkg/core/resource/model/display_name.go", "pkg/core/resource/model/page.go", "pkg/core/resource/model/registry.go", "pkg/core/resource/model/resource.go", "pkg/core/resource/model/resource_test.go", "pkg/core/resource/model/utils.go", "pkg/core/runtime/builder.go", "pkg/core/runtime/component.go", "pkg/core/runtime/dependency_graph.go", "pkg/core/runtime/dependency_graph_test.go", "pkg/core/runtime/registry.go", "pkg/core/runtime/runtime.go", "pkg/core/store/component.go", "pkg/core/store/factory.go", "pkg/core/store/index/common.go", "pkg/core/store/index/condition.go", "pkg/core/store/index/instance.go", "pkg/core/store/index/lifecycle_event.go", "pkg/core/store/index/registry.go", "pkg/core/store/index/rpc_instance.go", "pkg/core/store/index/rule_version.go", "pkg/core/store/index/runtime_instance.go", "pkg/core/store/index/service.go", "pkg/core/store/index/service_consumer_metadata.go", "pkg/core/store/index/service_provider_metadata.go", "pkg/core/store/store.go", "pkg/core/store/transactions.go", "pkg/core/versioning/bootstrap.go", "pkg/core/versioning/component.go", "pkg/core/versioning/normalize.go", "pkg/core/versioning/normalize_test.go", "pkg/core/versioning/resource_store_adapter.go", "pkg/core/versioning/resource_store_adapter_test.go", "pkg/core/versioning/resource_store_convert.go", "pkg/core/versioning/resource_store_version.go", "pkg/core/versioning/service.go", "pkg/core/versioning/service_test.go", "pkg/core/versioning/types.go", "pkg/diagnostics/server.go", "pkg/discovery/mock/factory.go", "pkg/discovery/nacos2/factory.go", "pkg/discovery/nacos2/listerwatcher/nacos_config.go", "pkg/discovery/nacos2/listerwatcher/nacos_service.go", "pkg/discovery/zk/factory.go", "pkg/discovery/zk/factory_test.go", "pkg/discovery/zk/listerwatcher/listerwatcher.go", "pkg/discovery/zk/zkwatcher/watcher.go", "pkg/engine/kubernetes/factory.go", "pkg/engine/kubernetes/listerwatcher/k8s_event.go", "pkg/engine/kubernetes/listerwatcher/runtime_instance.go", "pkg/engine/mock/factory.go", "pkg/governor/mock/factory.go", "pkg/governor/nacos2/factory.go", "pkg/governor/nacos2/governor.go", "pkg/governor/zk/factory.go", "pkg/governor/zk/governor.go", "pkg/governor/zk/governor_test.go", "pkg/lock/gorm/factory.go", "pkg/lock/gorm/lock.go", "pkg/lock/gorm/lock_test.go", "pkg/lock/gorm/model.go", "pkg/store/dbcommon/connection_pool.go", "pkg/store/dbcommon/connection_pool_test.go", "pkg/store/dbcommon/gorm_store.go", "pkg/store/dbcommon/gorm_store_test.go", "pkg/store/dbcommon/model.go", "pkg/store/memory/factory.go", "pkg/store/memory/store.go", "pkg/store/memory/store_test.go", "pkg/store/mysql/mysql.go", "pkg/store/postgres/postgres.go", "pkg/version/version.go", "scripts/resourcegen/util.go"]
+tree_hash = "sha256:860dabd765f24fb7391685e53c01bdc1d9e6f318e6b62958f2e01b4c78f5c4e8"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "apache/dubbo-admin go source for syntax and diagnostic coverage"
+notice_present_upstream = true
+
+[[project]]
+name = "envoyproxy-envoy-go"
+language = "go"
+url = "https://github.com/envoyproxy/envoy"
+rev = "aedd5713172effeb011bf75d7ab034aa73fd0cb2"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["contrib/golang/common/go/api/capi.go", "contrib/golang/common/go/api/filter.go", "contrib/golang/common/go/api/logger.go", "contrib/golang/common/go/api/type.go", "contrib/golang/common/go/api_impl/capi_impl.go", "contrib/golang/common/go/utils/string.go", "contrib/golang/filters/http/source/go/pkg/http/asan.go", "contrib/golang/filters/http/source/go/pkg/http/capi_impl.go", "contrib/golang/filters/http/source/go/pkg/http/config.go", "contrib/golang/filters/http/source/go/pkg/http/filter.go", "contrib/golang/filters/http/source/go/pkg/http/filtermanager.go", "contrib/golang/filters/http/source/go/pkg/http/passthrough.go", "contrib/golang/filters/http/source/go/pkg/http/shim.go", "contrib/golang/filters/http/source/go/pkg/http/type.go", "contrib/golang/filters/network/source/go/pkg/network/capi.go", "contrib/golang/filters/network/source/go/pkg/network/factory.go", "contrib/golang/filters/network/source/go/pkg/network/filter.go", "contrib/golang/filters/network/source/go/pkg/network/shim.go", "contrib/golang/router/cluster_specifier/source/go/pkg/api/capi.go", "contrib/golang/router/cluster_specifier/source/go/pkg/api/cluster.go", "contrib/golang/router/cluster_specifier/source/go/pkg/cluster_specifier/capi_impl.go", "contrib/golang/router/cluster_specifier/source/go/pkg/cluster_specifier/config.go", "contrib/golang/router/cluster_specifier/source/go/pkg/cluster_specifier/factory.go", "contrib/golang/router/cluster_specifier/source/go/pkg/cluster_specifier/shim.go", "contrib/golang/router/cluster_specifier/source/go/pkg/cluster_specifier/type.go", "contrib/golang/upstreams/http/tcp/source/go/pkg/upstreams/http/tcp/capi_impl.go", "contrib/golang/upstreams/http/tcp/source/go/pkg/upstreams/http/tcp/config.go", "contrib/golang/upstreams/http/tcp/source/go/pkg/upstreams/http/tcp/factory.go", "contrib/golang/upstreams/http/tcp/source/go/pkg/upstreams/http/tcp/filter.go", "contrib/golang/upstreams/http/tcp/source/go/pkg/upstreams/http/tcp/passthrough.go", "contrib/golang/upstreams/http/tcp/source/go/pkg/upstreams/http/tcp/shim.go", "contrib/golang/upstreams/http/tcp/source/go/pkg/upstreams/http/tcp/type.go", "source/extensions/dynamic_modules/abi/doc.go", "source/extensions/dynamic_modules/sdk/go/abi/bootstrap.go", "source/extensions/dynamic_modules/sdk/go/abi/cluster.go", "source/extensions/dynamic_modules/sdk/go/abi/common.go", "source/extensions/dynamic_modules/sdk/go/abi/early_header_mutation.go", "source/extensions/dynamic_modules/sdk/go/abi/handle.go", "source/extensions/dynamic_modules/sdk/go/abi/header_formatter.go", "source/extensions/dynamic_modules/sdk/go/abi/internal.go", "source/extensions/dynamic_modules/sdk/go/abi/listener.go", "source/extensions/dynamic_modules/sdk/go/abi/network.go", "source/extensions/dynamic_modules/sdk/go/abi/panic_barrier.go", "source/extensions/dynamic_modules/sdk/go/abi/udp_listener.go", "source/extensions/dynamic_modules/sdk/go/internal/buffer/buffer.go", "source/extensions/dynamic_modules/sdk/go/internal/buffer/buffer_test.go", "source/extensions/dynamic_modules/sdk/go/internal/recovery/recovery.go", "source/extensions/dynamic_modules/sdk/go/internal/recovery/recovery_test.go", "source/extensions/dynamic_modules/sdk/go/internal/scheduler/scheduler.go", "source/extensions/dynamic_modules/sdk/go/internal/scheduler/scheduler_test.go", "source/extensions/dynamic_modules/sdk/go/sdk.go", "source/extensions/dynamic_modules/sdk/go/shared/bootstrap.go", "source/extensions/dynamic_modules/sdk/go/shared/bootstrap_api.go", "source/extensions/dynamic_modules/sdk/go/shared/cluster.go", "source/extensions/dynamic_modules/sdk/go/shared/cluster_api.go", "source/extensions/dynamic_modules/sdk/go/shared/common.go", "source/extensions/dynamic_modules/sdk/go/shared/early_header_mutation.go", "source/extensions/dynamic_modules/sdk/go/shared/early_header_mutation_api.go", "source/extensions/dynamic_modules/sdk/go/shared/fake/fake_http.go", "source/extensions/dynamic_modules/sdk/go/shared/fake/fake_http_test.go", "source/extensions/dynamic_modules/sdk/go/shared/fake/fake_stats_sink.go", "source/extensions/dynamic_modules/sdk/go/shared/fake/fake_stats_sink_test.go", "source/extensions/dynamic_modules/sdk/go/shared/header_formatter.go", "source/extensions/dynamic_modules/sdk/go/shared/header_formatter_api.go", "source/extensions/dynamic_modules/sdk/go/shared/headers.go", "source/extensions/dynamic_modules/sdk/go/shared/headers_test.go", "source/extensions/dynamic_modules/sdk/go/shared/http.go", "source/extensions/dynamic_modules/sdk/go/shared/http_api.go", "source/extensions/dynamic_modules/sdk/go/shared/listener_api.go", "source/extensions/dynamic_modules/sdk/go/shared/listener_base.go", "source/extensions/dynamic_modules/sdk/go/shared/network_api.go", "source/extensions/dynamic_modules/sdk/go/shared/network_base.go", "source/extensions/dynamic_modules/sdk/go/shared/stats_sink.go", "source/extensions/dynamic_modules/sdk/go/shared/stats_sink_api.go", "source/extensions/dynamic_modules/sdk/go/shared/types.go", "source/extensions/dynamic_modules/sdk/go/shared/types_test.go", "source/extensions/dynamic_modules/sdk/go/shared/udp_listener_api.go", "source/extensions/dynamic_modules/sdk/go/shared/udp_listener_base.go", "source/extensions/dynamic_modules/sdk/go/shared/utility/utility.go", "source/extensions/dynamic_modules/sdk/go/shared/utility/utility_test.go"]
+tree_hash = "sha256:960cb62db9ebcdc89ab76226f785e92511cac91d8a82c7a06c1fb815ee28c0d8"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "envoyproxy/envoy go source for syntax and diagnostic coverage"
+notice_present_upstream = true
+
+[[project]]
+name = "apple-foundationdb-go"
+language = "go"
+url = "https://github.com/apple/foundationdb"
+rev = "b054a49bb95424cf87981be1cd0a2a3592b90df5"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["bindings/go/bench/int64ToBytes_bench_test.go", "bindings/go/src/_stacktester/directory.go", "bindings/go/src/_stacktester/stacktester.go", "bindings/go/src/fdb/cluster.go", "bindings/go/src/fdb/database.go", "bindings/go/src/fdb/directory/allocator.go", "bindings/go/src/fdb/directory/directory.go", "bindings/go/src/fdb/directory/directory_layer.go", "bindings/go/src/fdb/directory/directory_partition.go", "bindings/go/src/fdb/directory/directory_subspace.go", "bindings/go/src/fdb/directory/node.go", "bindings/go/src/fdb/doc.go", "bindings/go/src/fdb/errors.go", "bindings/go/src/fdb/errors_test.go", "bindings/go/src/fdb/fdb.go", "bindings/go/src/fdb/fdb_darwin.go", "bindings/go/src/fdb/fdb_freebsd.go", "bindings/go/src/fdb/fdb_test.go", "bindings/go/src/fdb/fdb_windows.go", "bindings/go/src/fdb/futures.go", "bindings/go/src/fdb/keyselector.go", "bindings/go/src/fdb/range.go", "bindings/go/src/fdb/subspace/subspace.go", "bindings/go/src/fdb/subspace/subspace_test.go", "bindings/go/src/fdb/transaction.go", "bindings/go/src/fdb/tuple/tuple.go", "bindings/go/src/fdb/tuple/tuple_test.go", "bindings/go/src/internal/translate_fdb_options.go", "contrib/replay/background.go", "contrib/replay/background_test.go", "contrib/replay/cluster.go", "contrib/replay/cluster_test.go", "contrib/replay/main.go", "contrib/replay/palette.go", "contrib/replay/palette_test.go", "contrib/replay/trace.go", "contrib/replay/ui.go", "fdbkubernetesmonitor/api/annotations.go", "fdbkubernetesmonitor/api/config.go", "fdbkubernetesmonitor/api/config_test.go", "fdbkubernetesmonitor/api/suite_test.go", "fdbkubernetesmonitor/api/version.go", "fdbkubernetesmonitor/api/version_test.go", "fdbkubernetesmonitor/copy.go", "fdbkubernetesmonitor/copy_test.go", "fdbkubernetesmonitor/internal/certloader/certloader.go", "fdbkubernetesmonitor/kubernetes.go", "fdbkubernetesmonitor/kubernetes_test.go", "fdbkubernetesmonitor/main.go", "fdbkubernetesmonitor/metrics.go", "fdbkubernetesmonitor/metrics_test.go", "fdbkubernetesmonitor/monitor.go", "fdbkubernetesmonitor/monitor_test.go", "fdbkubernetesmonitor/prune.go", "fdbkubernetesmonitor/prune_test.go", "fdbkubernetesmonitor/suite_test.go", "recipes/go-recipes/doc.go", "recipes/go-recipes/graph.go", "recipes/go-recipes/indirect.go", "recipes/go-recipes/multi.go", "recipes/go-recipes/priority.go", "recipes/go-recipes/queue.go", "recipes/go-recipes/table.go"]
+tree_hash = "sha256:d6d047c97d9196c8e0248adb5a47a7fc1024b1a3fa30d4cdb048af791345949b"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "apple/foundationdb go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "vercel-next-js-go"
+language = "go"
+url = "https://github.com/vercel/next.js"
+rev = "8d7b6a4c80f626330aa5e47e128296b6db11efc4"
+spdx = "MIT"
+storage = "copied"
+paths = ["crates/next-api/src/templates/go_adapter_conditions.go", "crates/next-api/src/templates/go_proxy_handler.go", "crates/next-api/src/templates/go_route_adapter_main.go", "crates/next-api/src/templates/go_route_dispatch.go", "crates/next-api/src/templates/go_route_handler.go", "crates/next-api/src/templates/go_route_main.go", "crates/next-api/src/templates/go_route_shim.go", "crates/next-api/src/templates/go_routes_adapter_main.go", "crates/next-api/src/templates/go_routes_main.go", "crates/next-api/src/templates/go_routes_select.go", "test/e2e/app-dir/native-go-config/app/configured/route.go", "test/e2e/app-dir/native-go-config/app/headers/has/route.go", "test/e2e/app-dir/native-go-config/app/headers/missing/route.go", "test/e2e/app-dir/native-go-config/app/typed-byte/route.go", "test/e2e/app-dir/native-go-config/app/typed-rune/route.go", "test/e2e/app-dir/native-go-config/app/typed-uintptr/route.go", "test/e2e/app-dir/native-go-config/proxy.go", "test/e2e/app-dir/native-go-sdk-dev/app/hello/route.go", "test/e2e/app-dir/native-go-sdk-dev/internal/greet/greet.go", "test/e2e/app-dir/native-proxy-go-security/proxy.go", "test/e2e/app-dir/native-proxy-go/proxy.go", "test/e2e/app-dir/native-route-go/app/adapter-static/route.go", "test/e2e/app-dir/native-route-go/app/explicit-methods/route.go", "test/e2e/app-dir/native-route-go/app/internal/visibility/visibility.go", "test/e2e/app-dir/native-route-go/app/lifecycle/route.go", "test/e2e/app-dir/native-route-go/app/methods/route.go", "test/e2e/app-dir/native-route-go/internal/deep/message.go", "test/e2e/app-dir/native-route-go/internal/message/message.go", "test/production/app-dir/switchyard-go/app/go/compress/route.go", "test/production/app-dir/switchyard-go/app/go/echo/route.go", "test/production/app-dir/switchyard-go/app/go/extras/route.go", "test/production/app-dir/switchyard-go/app/go/panic/route.go", "test/production/app-dir/switchyard-go/app/go/stream/route.go", "test/production/app-dir/switchyard-go/internal/echo/echo.go", "test/unit/app-dir/native-route-go-discovery/app/native/route.go", "test/unit/app-dir/native-route-go-discovery/proxy.go", "turbopack/crates/turbopack-go/src/declarations.go", "turbopack/crates/turbopack-go/tests/controlled-go/main.go"]
+tree_hash = "sha256:a31b090d39df822d35432da31ca9b5e7ade8299a5ab3c17a00e62caf71c58428"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "vercel/next.js go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "microsoft-onnxruntime-go"
+language = "go"
+url = "https://github.com/microsoft/onnxruntime"
+rev = "f7dc7e6c9ae7b2b6cf09ca933ef2a664eec94695"
+spdx = "MIT"
+storage = "copied"
+paths = ["go/onnxruntime/doc.go", "go/onnxruntime/errors.go", "go/onnxruntime/iobinding.go", "go/onnxruntime/iobinding_test.go", "go/onnxruntime/load_unix.go", "go/onnxruntime/load_windows.go", "go/onnxruntime/metadata.go", "go/onnxruntime/metadata_test.go", "go/onnxruntime/options.go", "go/onnxruntime/options_test.go", "go/onnxruntime/ort.go", "go/onnxruntime/ort_test.go", "go/onnxruntime/path_unix.go", "go/onnxruntime/path_windows.go", "go/onnxruntime/pinner_lifetime_repro_test.go", "go/onnxruntime/qwen3_test.go", "go/onnxruntime/run_options.go", "go/onnxruntime/run_options_test.go", "go/onnxruntime/session.go", "go/onnxruntime/session_test.go", "go/onnxruntime/string_tensor.go", "go/onnxruntime/string_tensor_test.go", "go/onnxruntime/tensor.go", "go/onnxruntime/tensor_test.go", "go/onnxruntime/types.go"]
+tree_hash = "sha256:42de9bc124f36717a60ed78d87b7af0cf3b180baa01ebb53031f9cf8c40da1de"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "microsoft/onnxruntime go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "parcel-bundler-parcel-go"
+language = "go"
+url = "https://github.com/parcel-bundler/parcel"
+rev = "8965c1fd229f35161f3643998825dfede0ff9678"
+spdx = "MIT"
+storage = "copied"
+paths = ["plugin-go/accessors_test.go", "plugin-go/constants_test.go", "plugin-go/content_type_test.go", "plugin-go/packaging.go", "plugin-go/packaging_test.go", "plugin-go/parcel.go", "plugin-go/recovery_test.go", "plugin-go/requires_tag_test.go", "plugin-go/roles_test.go", "plugin-go/sized_structs_test.go", "plugin-go/testapi.go", "plugin-go/utf8_test.go"]
+tree_hash = "sha256:45bc5e04a625d8b576729acee9bfaa3ae1715fd84b951520d65e2f0642e06608"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "parcel-bundler/parcel go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "bufbuild-rules-buf-go"
+language = "go"
+url = "https://github.com/bufbuild/rules_buf"
+rev = "38ba682e40b518bb6fcd45cd2b472ef4f1893b9d"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["gazelle/buf/buf.go", "gazelle/buf/buf_lang.go", "gazelle/buf/buf_lock.go", "gazelle/buf/buf_test.go", "gazelle/buf/buf_work.go", "gazelle/buf/config.go", "gazelle/buf/cross_resolve.go", "gazelle/buf/generate.go", "gazelle/buf/kinds.go", "gazelle/buf/resolve.go", "gazelle/buf/update.go"]
+tree_hash = "sha256:1894517388fa245693c6420126dadbd4594fcaa1fdfe5d395f3b667bc88efac3"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "bufbuild/rules_buf go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "google-brotli-go"
+language = "go"
+url = "https://github.com/google/brotli"
+rev = "717514a67b3f8abf53365d4471a102a60fff8ef5"
+spdx = "MIT"
+storage = "copied"
+paths = ["go/brotli/brotli_test.go", "go/brotli/decode.go", "go/brotli/reader.go", "go/brotli/synth_test.go", "go/cbrotli/cbrotli_test.go", "go/cbrotli/cgo.go", "go/cbrotli/reader.go", "go/cbrotli/synth_test.go", "go/cbrotli/writer.go"]
+tree_hash = "sha256:9fee08b47b403f6fdbf361aefb47c220e8c8725bf858d0bdee5458e23ad2b37a"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "google/brotli go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "google-or-tools-go"
+language = "go"
+url = "https://github.com/google/or-tools"
+rev = "098e8311a9b9355aa220702a1756a7f2ed58ecae"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["ortools/sat/go/cpmodel/cp_model.go", "ortools/sat/go/cpmodel/cp_model_test.go", "ortools/sat/go/cpmodel/cp_solver.go", "ortools/sat/go/cpmodel/cp_solver_test.go", "ortools/sat/go/cpmodel/domain.go", "ortools/sat/go/cpmodel/domain_test.go", "ortools/util/go/statusstreaming.go", "ortools/util/go/statusstreaming_test.go"]
+tree_hash = "sha256:0b04f0669832e67e269b5e54db5218125b3d2afb539e29bc419492e55ffa0024"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "google/or-tools go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "awslabs-polymorph-go"
+language = "go"
+url = "https://github.com/awslabs/polymorph"
+rev = "d0f6d61d3b030bb9cc7b93cee5e69fb591a246b6"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["TestModels/Extendable/runtimes/go/TestsFromDafny-go/NativeResourceFactory/extern.go", "TestModels/OrphanedShapes/runtimes/go/TestsFromDafny-go/ExternDefinitions/extern.go", "TestModels/aws-sdks/ddb/runtimes/go/ImplementationFromDafny-go/Com_Amazonaws_Dynamodb/extern.go", "TestModels/aws-sdks/ddbv2/runtimes/go/ImplementationFromDafny-go/Com_Amazonaws_Dynamodb/extern.go", "TestModels/aws-sdks/kmsv2/runtimes/go/ImplementationFromDafny-go/Com_Amazonaws_Kms/extern.go", "TestModels/dafny-dependencies/StandardLibrary/runtimes/go/ImplementationFromDafny-go/UTF8/externs.go"]
+tree_hash = "sha256:aa6df5802fb09ae261e9116194ab9f2496f065aef07118c857658eb5e50ae83d"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "awslabs/polymorph go source for syntax and diagnostic coverage"
+notice_present_upstream = true
+
+[[project]]
+name = "google-flatbuffers-go"
+language = "go"
+url = "https://github.com/google/flatbuffers"
+rev = "89d2520b01ba87053b4bf37a76bcc8b4f4c132a9"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["go/builder.go", "go/encode.go", "go/table.go", "tests/go_test.go", "tests/namespace_test/NamespaceA/TableInC.go"]
+tree_hash = "sha256:c42538fbb434caf9f5e2b656d08c99edc01ac31aa859f7d8e5a0cf3356b6fdba"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "google/flatbuffers go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "clickhouse-clickhouse-go"
+language = "go"
+url = "https://github.com/ClickHouse/ClickHouse"
+rev = "072152558096a3cc68a8b0069c1df07a602ad38a"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["ci/docker/integration/mysql_golang_client/main.go", "tests/queries/0_stateless/02013_zlib_read_after_eof.go", "utils/data-lake-corpus/writers/go/main.go", "utils/data-lake-corpus/writers/go/parquetgo.go"]
+tree_hash = "sha256:2764ec9beb393a259f06c4aebc9e1e1d4d6b43d1795e88fae23ed4c6be75d485"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "ClickHouse/ClickHouse go source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "dafny-lang-dafnyruntimego-go"
+language = "go"
+url = "https://github.com/dafny-lang/DafnyRuntimeGo"
+rev = "1e97a59f40b9024df3847ea47d52db71f7ccd081"
+spdx = "MIT"
+storage = "copied"
+paths = ["v4/System_/System_.go", "v4/dafny/dafny.go", "v4/dafny/dafnyFromDafny.go", "v4/dafny/dafny_test.go"]
+tree_hash = "sha256:a573867573050242fadc069ba6872064cc7f2440ed345cbeb22b06d68ba6dbef"
+added_by = "sloplint-corpus"
+added_on = "2026-12-14"
+reason = "dafny-lang/DafnyRuntimeGo go source for syntax and diagnostic coverage"
+notice_present_upstream = false
