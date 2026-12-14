@@ -1,0 +1,100 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Psalm\Internal\Analyzer\Statements;
+
+use PhpParser;
+use Psalm\CodeLocation;
+use Psalm\Context;
+use Psalm\Internal\Analyzer\Statements\Expression\Call\ArgumentAnalyzer;
+use Psalm\Internal\Analyzer\StatementsAnalyzer;
+use Psalm\Internal\Codebase\CliOutput;
+use Psalm\Issue\ForbiddenCode;
+use Psalm\Issue\ImpureFunctionCall;
+use Psalm\IssueBuffer;
+use Psalm\Storage\Capabilities;
+use Psalm\Storage\FunctionLikeParameter;
+use Psalm\Type;
+
+use function assert;
+use function is_int;
+
+/**
+ * @internal
+ */
+final class EchoAnalyzer
+{
+    public static function analyze(
+        StatementsAnalyzer $statements_analyzer,
+        PhpParser\Node\Stmt\Echo_ $stmt,
+        Context $context,
+    ): bool {
+        $echo_param = new FunctionLikeParameter(
+            'var',
+            false,
+        );
+
+        $codebase = $statements_analyzer->getCodebase();
+
+        foreach ($stmt->exprs as $i => $expr) {
+            assert(is_int($i));
+            $context->inside_call = true;
+            ExpressionAnalyzer::analyze($statements_analyzer, $expr, $context);
+            $context->inside_call = false;
+
+            $expr_type = $statements_analyzer->node_data->getType($expr);
+
+            if ($statements_analyzer->taint_flow_graph) {
+                CliOutput::addPrintSink(
+                    $statements_analyzer,
+                    $context,
+                    $statements_analyzer->taint_flow_graph,
+                    'echo',
+                    $i,
+                    new CodeLocation($statements_analyzer->getSource(), $stmt),
+                );
+            }
+
+            ArgumentAnalyzer::verifyType(
+                $statements_analyzer,
+                $expr_type ?? Type::getMixed(),
+                Type::getString(),
+                null,
+                'echo',
+                null,
+                $i,
+                new CodeLocation($statements_analyzer->getSource(), $expr),
+                $expr,
+                $context,
+                null,
+                $echo_param,
+                false,
+                null,
+                true,
+                true,
+                new CodeLocation($statements_analyzer, $stmt),
+            );
+        }
+
+        if (isset($codebase->config->forbidden_functions['echo'])) {
+            IssueBuffer::maybeAdd(
+                new ForbiddenCode(
+                    $codebase->config->forbidden_function_messages['echo'] ?? 'Use of echo',
+                    new CodeLocation($statements_analyzer, $stmt),
+                ),
+                $statements_analyzer->getSource()->getSuppressedIssues(),
+            );
+        }
+
+        $statements_analyzer->signalMutation(
+            Capabilities::IO,
+            $context,
+            'echo',
+            ImpureFunctionCall::class,
+            $stmt,
+        );
+
+        return true;
+    }
+}

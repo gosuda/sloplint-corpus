@@ -1,0 +1,3399 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Psalm\Tests;
+
+use Override;
+use PHPUnit\Framework\Attributes\DataProvider;
+use Psalm\Context;
+use Psalm\Internal\Analyzer\IssueData;
+use Psalm\IssueBuffer;
+use Psalm\Tests\Traits\InvalidCodeAnalysisTestTrait;
+use Psalm\Tests\Traits\ValidCodeAnalysisTestTrait;
+
+use function array_filter;
+use function array_map;
+use function array_values;
+use function str_contains;
+
+use const DIRECTORY_SEPARATOR;
+
+final class TraitTest extends TestCase
+{
+    use InvalidCodeAnalysisTestTrait;
+    use ValidCodeAnalysisTestTrait;
+
+    public function testAnAliasOfATraitConstantIsReportedAndDefinesNothing(): void
+    {
+        $this->project_analyzer->setPhpVersion('8.2', 'tests');
+        $this->testConfig->throw_exception = false;
+
+        $file_path = self::$src_dir_path . 'somefile.php';
+
+        $this->addFile(
+            $file_path,
+            <<<'PHP'
+                <?php
+                trait TraitA { private const PRIVATE_CONST = 'PRIVATE_CONST'; }
+                class ClassB { use TraitA { PRIVATE_CONST as public PUBLIC_CONST; } }
+                $c = ClassB::PUBLIC_CONST;
+                PHP,
+        );
+
+        $this->analyzeFile($file_path, new Context(), false);
+
+        $messages = array_map(
+            static fn(IssueData $issue): string => $issue->type . ': ' . $issue->message,
+            IssueBuffer::getIssuesDataForFile($file_path),
+        );
+
+        $this->assertContains(
+            'UndefinedConstant: Constant ClassB::PUBLIC_CONST is not defined',
+            $messages,
+        );
+        $this->assertCount(
+            1,
+            array_filter(
+                $messages,
+                static fn(string $message): bool
+                    => str_contains($message, 'An alias was defined for PRIVATE_CONST but this method does not exist'),
+            ),
+        );
+    }
+
+    public function testConstantOfTheFirstTraitWinsOverALaterOneLeftByAnEarlierPopulation(): void
+    {
+        $this->project_analyzer->setPhpVersion('8.5', 'tests');
+        $file_path = self::$src_dir_path . 'somefile.php';
+
+        $this->addFile($file_path, '<?php
+            trait HasLimit {
+                public const int LIMIT = 10;
+            }
+
+            trait HasDeprecatedLimit {
+                #[\\Deprecated]
+                public const int LIMIT = 10;
+            }
+
+            final class Quota {
+                use HasLimit, HasDeprecatedLimit;
+            }');
+
+        $this->analyzeFile($file_path, new Context());
+
+        $codebase = $this->project_analyzer->getCodebase();
+        $storage = $codebase->classlike_storage_provider->get('Quota');
+        $storage->constants['LIMIT'] = $codebase->classlike_storage_provider->get('HasDeprecatedLimit')
+            ->constants['LIMIT'];
+        $storage->populated = false;
+        $codebase->classlike_storage_provider->makeNew('quota');
+
+        $codebase->populator->populateCodebase();
+
+        self::assertFalse($storage->constants['LIMIT']->deprecated);
+    }
+
+    /**
+     * @param list<array{int, string}> $expected_issues line and message of each UndefinedTrait
+     */
+    #[DataProvider('providerInvalidTraitUsedByAClassWhoseMethodIsFollowed')]
+    public function testInvalidTraitIsReportedWhenMethodMutationsAreCollected(
+        string $code,
+        array $expected_issues,
+    ): void {
+        $this->testConfig->throw_exception = false;
+        $file_path = self::$src_dir_path . 'somefile.php';
+
+        $this->addFile($file_path, $code);
+
+        $this->analyzeFile($file_path, new Context());
+
+        $issues = IssueBuffer::getIssuesDataForFile($file_path);
+
+        $undefined_traits = array_map(
+            static fn(IssueData $issue): array => [$issue->line_from, $issue->message],
+            array_values(array_filter(
+                $issues,
+                static fn(IssueData $issue): bool => $issue->type === 'UndefinedTrait',
+            )),
+        );
+
+        self::assertSame($expected_issues, $undefined_traits);
+
+        self::assertSame([], array_values(array_filter(
+            $issues,
+            static fn(IssueData $issue): bool => $issue->type === 'PropertyNotSetInConstructor',
+        )));
+    }
+
+    /**
+     * @return iterable<string, array{code: string, expected_issues: list<array{int, string}>}>
+     * @psalm-pure
+     */
+    public static function providerInvalidTraitUsedByAClassWhoseMethodIsFollowed(): iterable
+    {
+        return [
+            'missingTrait' => [
+                'code' => '<?php
+                    class Base {
+                        use MissingTrait;
+
+                        protected string $name;
+
+                        protected function init(): void {
+                            $this->name = "x";
+                        }
+                    }
+
+                    final class Child extends Base {
+                        public function __construct() {
+                            $this->init();
+                        }
+                    }',
+                'expected_issues' => [[3, 'Trait MissingTrait does not exist']],
+            ],
+            'missingTraitUsedByATrait' => [
+                'code' => '<?php
+                    trait T1 {
+                        use MissingTrait;
+                    }
+
+                    class Base {
+                        use T1;
+
+                        protected string $name;
+
+                        protected function init(): void {
+                            $this->name = "x";
+                        }
+                    }
+
+                    final class Child extends Base {
+                        public function __construct() {
+                            $this->init();
+                        }
+                    }',
+                'expected_issues' => [[3, 'Trait MissingTrait does not exist']],
+            ],
+            'classUsedAsTrait' => [
+                'code' => '<?php
+                    class NotATrait {}
+
+                    class Base {
+                        use NotATrait;
+
+                        protected string $name;
+
+                        protected function init(): void {
+                            $this->name = "x";
+                        }
+                    }
+
+                    final class Child extends Base {
+                        public function __construct() {
+                            $this->init();
+                        }
+                    }',
+                'expected_issues' => [
+                    [4, 'Class NotATrait is not a trait'],
+                    [5, 'Trait NotATrait does not exist'],
+                ],
+            ],
+            'interfaceUsedAsTrait' => [
+                'code' => '<?php
+                    interface NotATrait {}
+
+                    class Base {
+                        use NotATrait;
+
+                        protected string $name;
+
+                        protected function init(): void {
+                            $this->name = "x";
+                        }
+                    }
+
+                    final class Child extends Base {
+                        public function __construct() {
+                            $this->init();
+                        }
+                    }',
+                'expected_issues' => [
+                    [4, 'Interface NotATrait is not a trait'],
+                    [5, 'Trait NotATrait does not exist'],
+                ],
+            ],
+            'missingTraitNextToAnExistingTrait' => [
+                'code' => '<?php
+                    trait SetsName {
+                        protected function init(): void {
+                            $this->name = "x";
+                        }
+                    }
+
+                    class Base {
+                        use MissingTrait, SetsName;
+
+                        protected string $name;
+                    }
+
+                    final class Child extends Base {
+                        public function __construct() {
+                            $this->init();
+                        }
+                    }',
+                'expected_issues' => [[9, 'Trait MissingTrait does not exist']],
+            ],
+        ];
+    }
+
+    /**
+     * @psalm-pure
+     */
+    #[Override]
+    public static function providerValidCodeParse(): iterable
+    {
+        return [
+            'ownMethodOfATraitIsUsedInsteadOfTheMethodItAdaptsFromAnotherTrait' => [
+                'code' => '<?php
+                    trait T {
+                        public function foo(): string {
+                            return "";
+                        }
+                    }
+
+                    trait T2 {
+                        use T {
+                            foo as private;
+                        }
+
+                        public function foo(): string {
+                            return "own";
+                        }
+                    }
+
+                    final class C {
+                        use T2;
+                    }
+
+                    $a = (new C)->foo();',
+                'assertions' => [
+                    '$a===' => 'string',
+                ],
+            ],
+            'ownMethodOfAClassIsUsedInsteadOfTheTraitMethodAdaptedAsPrivate' => [
+                'code' => '<?php
+                    class P {
+                        public function __call(string $name, array $arguments): int {
+                            return 1;
+                        }
+                    }
+
+                    trait T {
+                        public function foo(): string {
+                            return "";
+                        }
+                    }
+
+                    final class C extends P {
+                        use T {
+                            foo as private;
+                        }
+
+                        public function foo(): string {
+                            return "own";
+                        }
+                    }
+
+                    $a = (new C)->foo();',
+                'assertions' => [
+                    '$a===' => 'string',
+                ],
+            ],
+            'ownMethodOfAClassWithoutAMagicCallIsPublicWhenTheTraitMethodIsAdaptedAsPrivate' => [
+                'code' => '<?php
+                    trait T {
+                        public function foo(): string {
+                            return "";
+                        }
+                    }
+
+                    final class C {
+                        use T {
+                            foo as private;
+                        }
+
+                        public function foo(): string {
+                            return "own";
+                        }
+                    }
+
+                    $a = (new C)->foo();',
+                'assertions' => [
+                    '$a===' => 'string',
+                ],
+            ],
+            'parentClassConstantAndStaticPropertyInATraitAreTheOnesOfTheClassUsingIt' => [
+                'code' => '<?php
+                    class Box {
+                        /** @var "box"|"crate" */
+                        public const KIND = "box";
+                        /** @var "box"|"other" */
+                        public static string $count = "box";
+                    }
+
+                    trait Describes {
+                        public function describe(): void {
+                            $name = parent::class;
+                            /** @psalm-check-type-exact $name = Box::class */;
+                            $kind = parent::KIND;
+                            /** @psalm-check-type-exact $kind = "box" */;
+                            $count = parent::$count;
+                            /** @psalm-check-type-exact $count = "box"|"other" */;
+                        }
+                    }
+
+                    final class UsesTrait extends Box {
+                        use Describes;
+
+                        /** @var "crate" */
+                        public const KIND = "crate";
+                    }',
+            ],
+            'callableArrayOfTheParentInATraitIsAMethodOfTheParentOfTheUsingClass' => [
+                'code' => '<?php
+                    class Box {
+                        public static function cmp(int $a, int $b): int {
+                            return $a <=> $b;
+                        }
+                    }
+
+                    trait Sorts {
+                        /**
+                         * @param list<int> $a
+                         * @return list<int>
+                         */
+                        public function sort(array $a): array {
+                            usort($a, [parent::class, "cmp"]);
+                            return $a;
+                        }
+                    }
+
+                    final class UsesTrait extends Box {
+                        use Sorts;
+                    }',
+            ],
+            'selfConstantInTheTypeOfATraitPropertyIsTheOneOfTheUsingClass' => [
+                'code' => '<?php
+                    trait HasKind {
+                        /** @var self::KIND */
+                        public int $kind = 5;
+                    }
+                    final class UsesTrait {
+                        use HasKind;
+                        /** @var 5 */
+                        public const KIND = 5;
+                    }
+                    $kind = (new UsesTrait())->kind;
+                    $vars = get_object_vars(new UsesTrait());',
+                'assertions' => [
+                    '$kind===' => '5',
+                    '$vars===' => 'array{kind: 5}',
+                ],
+            ],
+            'selfConstantInTheTypeOfAStaticTraitPropertyIsTheOneOfTheUsingClass' => [
+                'code' => '<?php
+                    trait HasKind {
+                        /** @var self::KIND */
+                        public static int $kind = 5;
+                    }
+                    class UsesTrait {
+                        use HasKind;
+                        /** @var 5 */
+                        public const KIND = 5;
+                    }
+                    final class OtherUser {
+                        use HasKind;
+                        /** @var 6 */
+                        public const KIND = 6;
+                    }
+                    final class Child extends UsesTrait {}
+                    $kind = UsesTrait::$kind;
+                    $other = OtherUser::$kind;
+                    $inherited = Child::$kind;',
+                'assertions' => [
+                    '$kind===' => '5',
+                    '$other===' => '6',
+                    '$inherited===' => '5',
+                ],
+                'ignored_issues' => ['InvalidPropertyAssignmentValue'],
+            ],
+            'constantOfTheFirstTraitDeclaringItWins' => [
+                'code' => '<?php
+                    trait HasLimit {
+                        public const int LIMIT = 10;
+                    }
+
+                    trait HasDeprecatedLimit {
+                        #[\\Deprecated]
+                        public const int LIMIT = 10;
+                    }
+
+                    final class Quota {
+                        use HasLimit, HasDeprecatedLimit;
+                    }
+
+                    $limit = Quota::LIMIT;',
+                'assertions' => [],
+                'ignored_issues' => [],
+                'php_version' => '8.5',
+            ],
+            'traitConstantIsNotChangedByTheAdaptationOfAMethodOfItsName' => [
+                'code' => '<?php
+                    trait Greets {
+                        public const string hello = "hi";
+
+                        public function hello(): string {
+                            return self::hello;
+                        }
+                    }
+
+                    final class Greeter {
+                        use Greets {
+                            hello as greet;
+                        }
+                    }
+
+                    trait Counts {
+                        public const int count = 1;
+
+                        public function count(): int {
+                            return self::count;
+                        }
+                    }
+
+                    final class Counter {
+                        use Counts {
+                            count as protected;
+                        }
+                    }
+
+                    $hello = Greeter::hello;
+                    $count = Counter::count;',
+                'assertions' => [
+                    '$hello===' => "'hi'",
+                    '$count===' => '1',
+                ],
+                'ignored_issues' => [],
+                'php_version' => '8.3',
+            ],
+            'adaptationsOfMethodsTheTraitsHave' => [
+                'code' => '<?php
+                    trait Greets {
+                        public function hello(): void {}
+                    }
+
+                    trait Waves {
+                        public function hello(): void {}
+                        public function wave(): void {}
+                    }
+
+                    trait GreetsToo {
+                        use Greets;
+                    }
+
+                    final class Greeter {
+                        use Greets, Waves {
+                            Waves::hello insteadof Greets;
+                            hello as protected helloAlias;
+                            Waves::wave as waveAlias;
+                        }
+                    }
+
+                    final class GreeterToo {
+                        use GreetsToo {
+                            hello as greet;
+                        }
+                    }',
+            ],
+            'staticReturnOfTraitMethodOverriddenByMethodOfLaterTrait' => [
+                'code' => '<?php
+                    trait A {
+                        public function get(): static {
+                            return $this;
+                        }
+                    }
+
+                    trait B {
+                        public function get(): static {
+                            return $this;
+                        }
+                    }
+
+                    class C {
+                        use A;
+                    }
+
+                    class D extends C {
+                        use B;
+                    }',
+                'assertions' => [],
+                'ignored_issues' => [],
+                'php_version' => '8.0',
+            ],
+            'parentReturnOfTraitMethodIsTheParentOfTheClassUsingTheTrait' => [
+                'code' => <<<'PHP'
+                    <?php
+                    class A {}
+
+                    class C extends A {}
+
+                    trait B {
+                        public function get(): parent {
+                            return new C();
+                        }
+                    }
+
+                    class D extends C {
+                        use B;
+                    }
+
+                    class E extends D {
+                        #[\Override]
+                        public function get(): C {
+                            return new C();
+                        }
+                    }
+                    PHP,
+                'assertions' => [],
+                'ignored_issues' => [],
+                'php_version' => '8.3',
+            ],
+            'nullableStaticReturnOfTraitMethodOverriddenByChild' => [
+                'code' => <<<'PHP'
+                    <?php
+                    trait B {
+                        public function get(): ?static {
+                            return null;
+                        }
+                    }
+
+                    class D {
+                        use B;
+                    }
+
+                    class E extends D {
+                        #[\Override]
+                        public function get(): ?static {
+                            return null;
+                        }
+                    }
+                    PHP,
+                'assertions' => [],
+                'ignored_issues' => [],
+                'php_version' => '8.3',
+            ],
+            'selfReturnOfTraitMethodIsTheClassUsingTheTrait' => [
+                'code' => <<<'PHP'
+                    <?php
+                    interface SomeInterface
+                    {
+                        public function duplicate(): self;
+                    }
+
+                    trait SomeTrait
+                    {
+                        public function duplicate(): self
+                        {
+                            return new self();
+                        }
+                    }
+
+                    class Concrete implements SomeInterface
+                    {
+                        use SomeTrait;
+                    }
+
+                    class ConcreteChild extends Concrete
+                    {
+                        public function duplicate(): self
+                        {
+                            return new self();
+                        }
+                    }
+
+                    class Other implements SomeInterface
+                    {
+                        use SomeTrait;
+
+                        public function duplicate(): self
+                        {
+                            return new self();
+                        }
+                    }
+                    PHP,
+                'assertions' => [],
+                'ignored_issues' => [],
+                'php_version' => '8.1',
+            ],
+            'constructorInitializesPropertyThroughMethodOfNestedTrait' => [
+                'code' => '<?php
+                    class MyClass {
+                        use Outer;
+
+                        public function __construct(string $text) {
+                            $this->setContent($text);
+                        }
+                    }
+
+                    trait Outer {
+                        use Inner;
+                    }
+
+                    trait Inner {
+                        protected string $content;
+
+                        public function setContent(string $text): void {
+                            $this->content = $text;
+                        }
+                    }',
+            ],
+            'constructorInitializesPropertyThroughMethodOfTwiceNestedTrait' => [
+                'code' => '<?php
+                    class MyClass {
+                        use Outer;
+
+                        public function __construct(string $text) {
+                            $this->setContent($text);
+                        }
+                    }
+
+                    trait Outer {
+                        use Middle;
+                    }
+
+                    trait Middle {
+                        use Inner;
+                    }
+
+                    trait Inner {
+                        protected string $content;
+
+                        public function setContent(string $text): void {
+                            $this->content = $text;
+                        }
+                    }',
+            ],
+            'methodOfTheClassIsNotMadePrivateByTheVisibilityOfANestedTrait' => [
+                'code' => '<?php
+                    trait Inner {
+                        public function f(): void {}
+                    }
+
+                    trait Outer {
+                        use Inner {
+                            f as private;
+                        }
+                    }
+
+                    class Consumer {
+                        use Outer;
+
+                        public function f(): void {}
+                    }
+
+                    (new Consumer)->f();',
+            ],
+            'methodExcludedByInsteadofIsNotMadePrivateByTheVisibilityOfANestedTrait' => [
+                'code' => '<?php
+                    trait Inner {
+                        public function f(): void {}
+                    }
+
+                    trait Other {
+                        public function f(): void {}
+                    }
+
+                    trait Outer {
+                        use Inner {
+                            f as private;
+                        }
+                    }
+
+                    class Consumer {
+                        use Outer, Other {
+                            Other::f insteadof Outer;
+                        }
+                    }
+
+                    (new Consumer)->f();',
+            ],
+            'visibilityChangedInANestedTraitReachesTheClass' => [
+                'code' => '<?php
+                    trait Inner {
+                        protected function exposed(): void {}
+                        protected function overridden(): void {}
+                    }
+
+                    trait Outer {
+                        use Inner {
+                            exposed as public;
+                            overridden as public;
+                        }
+                    }
+
+                    class Plain {
+                        use Outer;
+                    }
+
+                    class Narrowing {
+                        use Outer {
+                            overridden as protected;
+                        }
+                    }
+
+                    (new Plain)->exposed();
+                    (new Plain)->overridden();
+                    (new Narrowing)->exposed();',
+            ],
+            'docblockOfATraitMethodLeftOutByInsteadofIsNotReported' => [
+                'code' => '<?php
+                    trait A {
+                        public function run(string $s): string {
+                            return $s;
+                        }
+                    }
+
+                    trait B {
+                        /** @psalm-taint-sink html $nope */
+                        public function run(string $s): string {
+                            return $s;
+                        }
+                    }
+
+                    final class U {
+                        use A, B {
+                            A::run insteadof B;
+                        }
+                    }',
+            ],
+            'insteadofPicksTheTraitListedSecond' => [
+                'code' => <<<'PHP'
+                    <?php
+                    trait A { public function items(): int { return 1; } }
+                    trait B { public function items(): string { return "b"; } }
+
+                    final class Post {
+                        use A, B {
+                            B::items insteadof A;
+                            A::items as oldItems;
+                        }
+                    }
+
+                    $items = (new Post())->items();
+                    $old = (new Post())->oldItems();
+
+                    /** @psalm-check-type-exact $items = string */
+                    /** @psalm-check-type-exact $old = int */
+                    PHP,
+                'assertions' => [],
+                'ignored_issues' => [],
+                'php_version' => '8.1',
+            ],
+            'insteadofPicksTheTraitListedFirst' => [
+                'code' => <<<'PHP'
+                    <?php
+                    trait A { public function items(): int { return 1; } }
+                    trait B { public function items(): string { return "b"; } }
+
+                    final class Post {
+                        use A, B {
+                            A::items insteadof B;
+                            B::items as oldItems;
+                        }
+                    }
+
+                    $items = (new Post())->items();
+                    $old = (new Post())->oldItems();
+
+                    /** @psalm-check-type-exact $items = int */
+                    /** @psalm-check-type-exact $old = string */
+                    PHP,
+                'assertions' => [],
+                'ignored_issues' => [],
+                'php_version' => '8.1',
+            ],
+            'insteadofAndAliasWithTheTraitsReversed' => [
+                'code' => <<<'PHP'
+                    <?php
+                    trait A { public function items(): int { return 1; } }
+                    trait B { public function items(): string { return "b"; } }
+
+                    final class Post {
+                        use B, A {
+                            B::items insteadof A;
+                            A::items as oldItems;
+                        }
+                    }
+
+                    $items = (new Post())->items();
+                    $old = (new Post())->oldItems();
+
+                    /** @psalm-check-type-exact $items = string */
+                    /** @psalm-check-type-exact $old = int */
+                    PHP,
+                'assertions' => [],
+                'ignored_issues' => [],
+                'php_version' => '8.1',
+            ],
+            'insteadofPicksTheTraitListedFirstWithTheTraitsReversed' => [
+                'code' => <<<'PHP'
+                    <?php
+                    trait A { public function items(): int { return 1; } }
+                    trait B { public function items(): string { return "b"; } }
+
+                    final class Post {
+                        use B, A {
+                            A::items insteadof B;
+                            B::items as oldItems;
+                        }
+                    }
+
+                    $items = (new Post())->items();
+                    $old = (new Post())->oldItems();
+
+                    /** @psalm-check-type-exact $items = int */
+                    /** @psalm-check-type-exact $old = string */
+                    PHP,
+                'assertions' => [],
+                'ignored_issues' => [],
+                'php_version' => '8.1',
+            ],
+            'insteadofExcludesEveryListedTraitOfAnImportedNamespace' => [
+                'code' => <<<'PHP'
+                    <?php
+                    namespace Lib {
+                        trait A { public function items(): int { return 1; } }
+                        trait B { public function items(): string { return "b"; } }
+                        trait C { public function items(): float { return 1.5; } }
+                    }
+
+                    namespace App {
+                        use Lib\A;
+                        use Lib\B as Renamed;
+                        use Lib\C;
+
+                        final class Post {
+                            use A, Renamed, C {
+                                C::items insteadof A, Renamed;
+                            }
+                        }
+
+                        $items = (new Post())->items();
+                    }
+
+                    /** @psalm-check-type-exact $items = float */
+                    PHP,
+                'assertions' => [],
+                'ignored_issues' => [],
+                'php_version' => '8.1',
+            ],
+            'constructorCallsATraitMethodThatChecksInstanceofThis' => [
+                'code' => '<?php
+                    interface MyInterface {}
+
+                    trait MyTrait {
+                        public function doSomething(): void {
+                            if ($this instanceof MyInterface) {
+                                return;
+                            }
+                        }
+                    }
+
+                    class MyClass implements MyInterface {
+                        use MyTrait;
+
+                        protected string $foo;
+                        protected string $bar;
+
+                        public function __construct() {
+                            $this->foo = "cow";
+                            $this->doSomething();
+                            $this->bar = "cow";
+                        }
+                    }',
+            ],
+            'traitPropertiesTypedSelf' => [
+                'code' => '<?php
+                    trait MyTrait {
+                        private static self $instance;
+                        public ?self $next = null;
+                    }
+
+                    class Implementor {
+                        use MyTrait;
+                    }
+
+                    class Child extends Implementor {}',
+            ],
+            'constructorCallsAPrivateAliasOfATraitMethodThatSetsAProperty' => [
+                'code' => '<?php
+                    trait TraitA {
+                        private string $foo;
+
+                        public function init(string $foo): void {
+                            $this->foo = $foo;
+                        }
+                    }
+
+                    class A {
+                        use TraitA {
+                            TraitA::init as private initTraitA;
+                        }
+
+                        public function __construct(string $foo) {
+                            $this->initTraitA($foo);
+                        }
+                    }',
+            ],
+            'accessiblePrivateMethodFromTrait' => [
+                'code' => '<?php
+                    trait T {
+                        private function fooFoo(): void {
+                        }
+                    }
+
+                    class B {
+                        use T;
+
+                        public function doFoo(): void {
+                            $this->fooFoo();
+                        }
+                    }',
+            ],
+            'accessibleProtectedMethodFromTrait' => [
+                'code' => '<?php
+                    trait T {
+                        protected function fooFoo(): void {
+                        }
+                    }
+
+                    class B {
+                        use T;
+
+                        public function doFoo(): void {
+                            $this->fooFoo();
+                        }
+                    }',
+            ],
+            'accessiblePublicMethodFromTrait' => [
+                'code' => '<?php
+                    trait T {
+                        public function fooFoo(): void {
+                        }
+                    }
+
+                    class B {
+                        use T;
+
+                        public function doFoo(): void {
+                            $this->fooFoo();
+                        }
+                    }',
+            ],
+            'accessiblePrivatePropertyFromTrait' => [
+                'code' => '<?php
+                    trait T {
+                        /** @var string */
+                        private $fooFoo = "";
+                    }
+
+                    class B {
+                        use T;
+
+                        public function doFoo(): void {
+                            echo $this->fooFoo;
+                            $this->fooFoo = "hello";
+                        }
+                    }',
+            ],
+            'accessibleProtectedPropertyFromTrait' => [
+                'code' => '<?php
+                    trait T {
+                        /** @var string */
+                        protected $fooFoo = "";
+                    }
+
+                    class B {
+                        use T;
+
+                        public function doFoo(): void {
+                            echo $this->fooFoo;
+                            $this->fooFoo = "hello";
+                        }
+                    }',
+            ],
+            'accessiblePublicPropertyFromTrait' => [
+                'code' => '<?php
+                    trait T {
+                        /** @var string */
+                        public $fooFoo = "";
+                    }
+
+                    class B {
+                        use T;
+
+                        public function doFoo(): void {
+                            echo $this->fooFoo;
+                            $this->fooFoo = "hello";
+                        }
+                    }',
+            ],
+            'accessibleProtectedMethodFromInheritedTrait' => [
+                'code' => '<?php
+                    trait T {
+                        protected function fooFoo(): void {
+                        }
+                    }
+
+                    class B {
+                        use T;
+                    }
+
+                    class C extends B {
+                        public function doFoo(): void {
+                            $this->fooFoo();
+                        }
+                    }',
+            ],
+            'accessiblePublicMethodFromInheritedTrait' => [
+                'code' => '<?php
+                    trait T {
+                        public function fooFoo(): void {
+                        }
+                    }
+
+                    class B {
+                        use T;
+                    }
+
+                    class C extends B {
+                        public function doFoo(): void {
+                            $this->fooFoo();
+                        }
+                    }',
+            ],
+            'staticClassMethodFromWithinTrait' => [
+                'code' => '<?php
+                    trait T {
+                        public function fooFoo(): void {
+                            self::barBar();
+                        }
+                    }
+
+                    class B {
+                        use T;
+
+                        public static function barBar(): void {
+
+                        }
+                    }',
+            ],
+            'redefinedTraitMethodWithoutAlias' => [
+                'code' => '<?php
+                    trait T {
+                        public function fooFoo(): void {
+                        }
+                    }
+
+                    class B {
+                        use T;
+
+                        public function fooFoo(string $a): void {
+                        }
+                    }
+
+                    (new B)->fooFoo("hello");',
+            ],
+            'redefinedTraitMethodWithAlias' => [
+                'code' => '<?php
+                    trait T {
+                        public function fooFoo(): void {
+                        }
+                    }
+
+                    class B {
+                        use T {
+                            fooFoo as barBar;
+                        }
+
+                        public function fooFoo(): void {
+                            $this->barBar();
+                        }
+                    }',
+            ],
+            'traitSelf' => [
+                'code' => '<?php
+                    trait T {
+                        public function g(): self
+                        {
+                            return $this;
+                        }
+                    }
+
+                    class A {
+                        use T;
+                    }
+
+                    $a = (new A)->g();',
+                'assertions' => [
+                    '$a' => 'A',
+                ],
+            ],
+            'parentTraitSelf' => [
+                'code' => '<?php
+                    trait T {
+                        public function g(): self
+                        {
+                            return $this;
+                        }
+                    }
+
+                    class A {
+                        use T;
+                    }
+
+                    class B extends A {
+                    }
+
+                    class C {
+                        use T;
+                    }
+
+                    $a = (new B)->g();',
+                'assertions' => [
+                    '$a' => 'A',
+                ],
+            ],
+            'directStaticCall' => [
+                'code' => '<?php
+                    trait T {
+                        /** @return void */
+                        public static function foo() {}
+                    }
+                    class A {
+                        use T;
+
+                        /** @return void */
+                        public function bar() {
+                            T::foo();
+                        }
+                    }',
+                'assertions' => [],
+                'ignored_issues' => ['DeprecatedSyntax'],
+            ],
+            'abstractTraitMethod' => [
+                'code' => '<?php
+                    trait T {
+                        /** @return void */
+                        abstract public function foo();
+                    }
+
+                    abstract class A {
+                        use T;
+
+                        /** @return void */
+                        public function bar() {
+                            $this->foo();
+                        }
+                    }',
+            ],
+            'instanceOfTraitUser' => [
+                'code' => '<?php
+                    trait T {
+                      public function f(): void {
+                        if ($this instanceof A) { }
+                      }
+                    }
+
+                    class A {
+                      use T;
+                    }
+
+                    class B {
+                      use T;
+                    }',
+            ],
+            'getClassTraitUser' => [
+                'code' => '<?php
+                    trait T {
+                        public function f(): void {
+                            if (get_class($this) === B::class) {
+                                $this->foo();
+                            }
+                        }
+                    }
+
+                    class A {
+                        use T;
+                    }
+
+                    class B {
+                        use T;
+
+                        public function foo() : void {}
+                    }',
+            ],
+            'staticClassTraitUser' => [
+                'code' => '<?php
+                    trait T {
+                        public function f(): void {
+                            if (static::class === B::class) {
+                                $this->foo();
+                            }
+                        }
+                    }
+
+                    class A {
+                        use T;
+                    }
+
+                    class B {
+                        use T;
+
+                        public function foo() : void {}
+                    }',
+            ],
+            'isAClassTraitUserStringClass' => [
+                'code' => '<?php
+                    trait T {
+                        public function f(): void {
+                            if (is_a(static::class, B::class, true)) { }
+                        }
+                    }
+
+                    class A {
+                        use T;
+                    }
+
+                    class B {
+                        use T;
+
+                        public function foo() : void {}
+                    }',
+            ],
+            'isAClassTraitUserClassConstant' => [
+                'code' => '<?php
+                    trait T {
+                        public function f(): void {
+                            if (is_a(static::class, B::class, true)) { }
+                        }
+                    }
+
+                    class A {
+                        use T;
+                    }
+
+                    class B {
+                        use T;
+
+                        public function foo() : void {}
+                    }',
+            ],
+            'useTraitInClassWithAbstractMethod' => [
+                'code' => '<?php
+                    trait T {
+                      abstract public function foo(): void;
+                    }
+
+                    class A {
+                      public function foo(): void {}
+                    }',
+            ],
+            'useTraitInSubclassWithAbstractMethod' => [
+                'code' => '<?php
+                    trait T {
+                      abstract public function foo(): void;
+                    }
+
+                    abstract class A {
+                      public function foo(): void {}
+                    }
+
+                    class B extends A {
+                      use T;
+                    }',
+            ],
+            'useTraitInSubclassWithAbstractMethodInParent' => [
+                'code' => '<?php
+                    trait T {
+                      public function foo(): void {}
+                    }
+
+                    abstract class A {
+                      abstract public function foo(): void {}
+                    }
+
+                    class B extends A {
+                      use T;
+                    }',
+            ],
+            'differentMethodReturnTypes' => [
+                'code' => '<?php
+                    trait T {
+                        public static function getSelf(): self {
+                            return new self();
+                        }
+
+                        public static function callGetSelf(): self {
+                            return self::getSelf();
+                        }
+                    }
+
+                    class A {
+                        use T;
+                    }
+
+                    class B {
+                        use T;
+                    }',
+            ],
+            'parentRefInTraitShouldNotFail' => [
+                'code' => '<?php
+                    trait T {
+                      public function foo(): void {
+                        parent::foo();
+                      }
+                    }
+                    class A {
+                      public function foo(): void {}
+                    }
+                    class B extends A {
+                      use T;
+                    }',
+            ],
+            'namespacedTraitLookup' => [
+                'code' => '<?php
+                    namespace Classes {
+                      use Traits\T;
+
+                      class A {}
+
+                      class B {
+                        use T;
+                      }
+                    }
+
+                    namespace Traits {
+                      use Classes\A;
+
+                      trait T {
+                        public function getA() : A {
+                          return new A;
+                        }
+                      }
+                    }
+
+                    namespace {
+                        $a = (new Classes\B)->getA();
+                    }',
+            ],
+            'useAndMap' => [
+                'code' => '<?php
+                    class C
+                    {
+                        use T2;
+
+                        use T1 {
+                            traitFunc as aliasedTraitFunc;
+                        }
+
+                        public static function func(): void
+                        {
+                            static::aliasedTraitFunc();
+                        }
+                    }
+                    trait T1
+                    {
+                        public static function traitFunc(): void {}
+                    }
+                    trait T2 { }',
+            ],
+            'mapAndUse' => [
+                'code' => '<?php
+                    class C
+                    {
+                        use T1 {
+                            traitFunc as _func;
+                        }
+                        use T2;
+
+                        public static function func(): void
+                        {
+                            static::_func();
+                        }
+                    }
+                    trait T1
+                    {
+                        public static function traitFunc(): void {}
+                    }
+                    trait T2 { }',
+            ],
+            'moreArgsInDefined' => [
+                'code' => '<?php
+                    trait T {
+                        abstract public function foo() : void;
+
+                        public function callFoo() : void {
+                            $this->foo();
+                        }
+                    }
+
+                    class A {
+                        use T;
+
+                        public function foo(string $s = null) : void {
+
+                        }
+                    }',
+                'assertions' => [],
+                'ignored_issues' => ['DeprecatedSyntax'],
+            ],
+            'aliasedMethodInternalCallNoReplacement' => [
+                'code' => '<?php
+                    trait T {
+                        public function foo() : int {
+                            return $this->bar();
+                        }
+
+                        public function bar() : int {
+                            return 3;
+                        }
+                    }
+
+                    class A {
+                        use T {
+                            bar as bat;
+                        }
+
+                        public function baz() : int {
+                            return $this->bar();
+                        }
+                    }',
+            ],
+            'aliasedMethodInternalCallWithLocalDefinition' => [
+                'code' => '<?php
+                    trait T {
+                        public function bar() : int {
+                            return 3;
+                        }
+                    }
+
+                    class A {
+                        use T {
+                            bar as bat;
+                        }
+
+                        public function bar() : string {
+                            return "hello";
+                        }
+
+                        public function baz() : string {
+                            return $this->bar();
+                        }
+                    }',
+            ],
+            'allMethodsReplaced' => [
+                'code' => '<?php
+                    trait T {
+                        protected function foo() : void {}
+
+                        public function bat() : void {
+                            $this->foo();
+                        }
+                    }
+
+                    class C {
+                        use T;
+
+                        protected function foo(string $s) : void {}
+
+                        public function bat() : void {
+                            $this->foo("bat");
+                        }
+                    }',
+            ],
+            'aliasedPrivateMethodInternalCallWithLocalDefinition' => [
+                'code' => '<?php
+                    trait T1 {
+                        use T2;
+
+                        private function foo() : int {
+                            return $this->bar();
+                        }
+                    }
+
+                    trait T2 {
+                        private function bar() : int {
+                            return 3;
+                        }
+                    }
+
+                    class A {
+                        use T1;
+
+                        private function baz() : int {
+                            return $this->bar();
+                        }
+                    }',
+            ],
+            'traitClassConst' => [
+                'code' => '<?php
+                    trait A {
+                        public function foo(): string {
+                            return B::class;
+                        }
+                    }
+
+                    trait B {}
+
+                    class C {
+                        use A;
+                    }',
+            ],
+            'noRedundantConditionForTraitStatic' => [
+                'code' => '<?php
+                    trait Foo {
+                        public function bar() : array {
+                            $type = static::class;
+                            $r = new \ReflectionClass($type);
+                            $values = $r->getConstants();
+                            $callback =
+                                /** @param mixed $v */
+                                function ($v) : bool {
+                                    return \is_int($v) || \is_string($v);
+                                };
+
+                            if (is_a($type, \Bat::class, true)) {
+                                $callback =
+                                    /** @param mixed $v */
+                                    function ($v) : bool {
+                                        return \is_int($v) && 0 === ($v & $v - 1) && $v > 0;
+                                    };
+                            }
+
+                            return array_filter($values, $callback);
+                        }
+                    }
+
+                    class Bar {
+                        use Foo;
+                    }
+
+                    class Bat {
+                        use Foo;
+                    }',
+            ],
+            'nonMemoizedAssertions' => [
+                'code' => '<?php
+                    trait T {
+                        public function compare(O $other) : void {
+                            if ($other instanceof self) {
+                                if ($other->value === $this->value) {}
+                            }
+                        }
+                    }
+
+                    class O {}
+
+                    class A extends O {
+                        use T;
+
+                        /** @var string */
+                        private $value;
+
+                        public function __construct(string $string) {
+                           $this->value = $string;
+                        }
+                    }
+
+                    class B extends O {
+                        use T;
+
+                        /** @var bool */
+                        private $value;
+
+                        public function __construct(bool $bool) {
+                           $this->value = $bool;
+                        }
+                    }',
+            ],
+            'manyTraitAliases' => [
+                'code' => '<?php
+                    trait Foo {
+                        public static function staticMethod():void {}
+                        public function nonstatic():void {}
+                    }
+
+                    Class Bar {
+                        use Foo {
+                            Foo::staticMethod as foo;
+                            Foo::staticMethod as foobar;
+                            Foo::staticMethod as fine;
+                            Foo::nonstatic as bad;
+                            Foo::nonstatic as good;
+                        }
+                    }
+
+                    $b = new Bar();
+
+                    Bar::fine();
+                    $b::fine();
+                    $b->fine();
+
+                    $b->good();
+
+                    Bar::foo();
+                    Bar::foobar();
+
+                    $b::foo();
+                    $b::foobar();
+
+                    $b->foo();
+                    $b->foobar();
+
+                    $b->bad();',
+            ],
+            'inheritedProtectedTraitMethodAccess' => [
+                'code' => '<?php
+                    trait T {
+                        private function bar() : void {}
+                    }
+
+                    class A {
+                        use T {
+                            bar as protected;
+                        }
+                    }
+
+                    class AChild extends A {
+                        public function foo() : void {
+                            $this->bar();
+                        }
+                    }',
+            ],
+            'inheritedPublicTraitMethodAccess' => [
+                'code' => '<?php
+                    trait T {
+                        private function bar() : void {}
+                    }
+
+                    class A {
+                        use T {
+                            bar as public;
+                        }
+                    }
+
+                    (new A)->bar();',
+            ],
+            'allowImplementMethodMadePublicInClass' => [
+                'code' => '<?php
+                    interface I {
+                        public function boo() : void;
+                    }
+
+                    trait T {
+                        private function boo() : void {}
+                    }
+
+                    class A implements I {
+                        use T { boo as public; }
+                    }',
+            ],
+            'allowImplementMethodMadePublicInParent' => [
+                'code' => '<?php
+                    interface I {
+                        public function boo() : void;
+                    }
+
+                    trait T {
+                        private function boo() : void {}
+                    }
+
+                    class B {
+                        use T { boo as public; }
+                    }
+
+                    class BChild extends B implements I {}',
+            ],
+            'allowTraitParentDefinition' => [
+                'code' => '<?php
+                    class A {}
+
+                    class C extends A
+                    {
+                        use T;
+                    }
+
+                    trait T
+                    {
+                        public function bar() : ?C
+                        {
+                            if ($this instanceof A) {
+                                return $this;
+                            }
+
+                            return null;
+                        }
+                    }',
+            ],
+            'noCrashOnUndefinedIgnoredTrait' => [
+                'code' => '<?php
+                    /** @psalm-suppress UndefinedTrait */
+                    class C {
+                        use UnknownTrait;
+                    }',
+            ],
+            'reconcileStaticTraitProperties' => [
+                'code' => '<?php
+                    trait T {
+                        /**
+                         * @var string|null
+                         */
+                        private static $b;
+
+                        private static function booA(): string {
+                            if (self::$b === null) {
+                                return "hello";
+                            }
+                            return self::$b;
+                        }
+                    }
+
+                    class C {
+                        use T;
+                    }',
+            ],
+            'covariantAbstractReturn' => [
+                'code' => '<?php
+                    trait T {
+                        /** @return iterable */
+                        abstract public function bar();
+                    }
+
+                    class C {
+                        use T;
+
+                        /** @return array */
+                        public function bar() { return []; }
+                    }',
+            ],
+            'traitSelfParam' => [
+                'code' => '<?php
+                    trait T {
+                        public function bar(self $object): self {
+                            return $this;
+                        }
+                    }
+
+                    class Foo {
+                        use T;
+                    }
+
+                    $f1 = new Foo();
+                    $f2 = (new Foo())->bar($f1);',
+            ],
+            'traitSelfDocblockReturn' => [
+                'code' => '<?php
+                    trait T {
+                        /** @return self */
+                        public function getSelf() {
+                            return $this;
+                        }
+                    }
+
+                    class C {
+                        use T;
+                    }',
+            ],
+            'abstractThisMethod' => [
+                'code' => '<?php
+                    trait ATrait {
+                        /** @return $this */
+                        abstract public function bar();
+                    }
+
+                    class C {
+                        use ATrait;
+
+                        /** @return $this */
+                        public function bar() {
+                            return $this;
+                        }
+                    }',
+            ],
+            'classAliasedTrait' => [
+                'code' => '<?php
+                    trait FeatureV1 {}
+
+                    class_alias(FeatureV1::class, Feature::class);
+
+                    class Application {
+                        use Feature;
+                    }',
+            ],
+            'renameMethodNoCrash' => [
+                'code' => '<?php
+
+                    trait HelloTrait {
+                        protected function sayHello() : string {
+                            return "Hello";
+                        }
+                    }
+
+                    class Person {
+                        use HelloTrait {
+                            sayHello as originalSayHello;
+                        }
+
+                        protected function sayHello() : string {
+                            return $this->originalSayHello();
+                        }
+                    }
+
+                    class BrokenPerson extends Person {
+                        protected function originalSayHello() : string {
+                            return "bad";
+                        }
+                    }',
+            ],
+            'instanceofStaticInsideTrait' => [
+                'code' => '<?php
+                    trait T {
+                        /**
+                         * @param mixed $instance
+                         * @return ?static
+                         */
+                        public static function filterInstance($instance) {
+                            return $instance instanceof static ? $instance : null;
+                        }
+                    }
+
+                    class A {
+                        use T;
+                    }',
+            ],
+            'propertyNotDefinedInTrait' => [
+                'code' => '<?php
+                    class A1 {
+                        use A2;
+
+                        public static string $titlefield = "blah";
+                    }
+
+                    trait A2 {
+                        public static function test() : string {
+                            /**
+                             * @var string
+                             */
+                            $sortfield = (isset(static::$sortfield)) ?
+                                        static::$sortfield
+                                        : static::$titlefield;
+                            return $sortfield;
+                        }
+                    }',
+            ],
+            'staticNotBoundInFinal' => [
+                'code' => '<?php
+                    trait Foo {
+                        /**
+                         * @return static
+                         */
+                        final public function foo(): self
+                        {
+                            return $this;
+                        }
+                    }
+
+                    class A {
+                        use Foo;
+                    }',
+            ],
+            'staticReturnWithFinal' => [
+                'code' => '<?php
+                    trait T {
+                        /** @return static */
+                        public function instance() {
+                            return new static();
+                        }
+                    }
+
+                    final class A {
+                        use T;
+                    }',
+            ],
+            'suppressIssueOnTrait' => [
+                'code' => '<?php
+                    /** @psalm-suppress InvalidAttribute */
+                    #[Attribute]
+                    trait Foo {}',
+            ],
+            'noCrashOnConditionalTrait' => [
+                'code' => '<?php
+                    namespace NS;
+                    if (rand(0, 1)) {
+                        trait T {}
+                    }
+                ',
+            ],
+            'constant in trait' => [
+                'code' => <<<'PHP'
+                    <?php
+                    trait TraitA {
+                        public const PUBLIC_CONST = 'PUBLIC_CONST';
+                        protected const PROTECTED_CONST = 'PROTECTED_CONST';
+                        private const PRIVATE_CONST = 'PRIVATE_CONST';
+                    }
+                    class ClassB {
+                        use TraitA;
+                        public static function getPublicConst(): string { return self::PUBLIC_CONST; }
+                        public static function getProtectedConst(): string { return self::PROTECTED_CONST; }
+                        public static function getPrivateConst(): string { return self::PRIVATE_CONST; }
+                    }
+                    class ClassC extends ClassB {
+                        public static function getPublicConst(): string { return self::PUBLIC_CONST; }
+                        public static function getProtectedConst(): string { return self::PROTECTED_CONST; }
+                    }
+                    PHP,
+                'assertions' => [],
+                'ignored_issues' => [],
+                'php_version' => '8.2',
+            ],
+            'thisInGenericReturnTypeParam' => [
+                'code' => '<?php
+                    /**
+                     * @template TModel of object
+                     * @template TDeclaringModel of object
+                     */
+                    class GenericContainer {
+                        /** @var TModel */
+                        public object $model;
+                        /** @var TDeclaringModel */
+                        public object $declaringModel;
+                    }
+
+                    trait MyTrait {
+                        /**
+                         * @template T of object
+                         * @param class-string<T> $related
+                         * @return GenericContainer<T, $this>
+                         */
+                        public function withThis(string $related): GenericContainer {
+                            /** @var GenericContainer<T, $this> */
+                            return new GenericContainer();
+                        }
+                    }
+
+                    final class Concrete {
+                        use MyTrait;
+                    }
+
+                    $a = (new Concrete())->withThis(stdClass::class);',
+                'assertions' => ['$a' => 'GenericContainer<stdClass, Concrete>'],
+                'ignored_issues' => ['MissingConstructor', 'InvalidReturnType', 'InvalidReturnStatement'],
+            ],
+            'thisInGenericReturnTypeParamNonFinal' => [
+                'code' => '<?php
+                    /**
+                     * @template TModel of object
+                     * @template TDeclaringModel of object
+                     */
+                    class GenericContainer {
+                        /** @var TModel */
+                        public object $model;
+                        /** @var TDeclaringModel */
+                        public object $declaringModel;
+                    }
+
+                    trait MyTrait {
+                        /**
+                         * @template T of object
+                         * @param class-string<T> $related
+                         * @return GenericContainer<T, $this>
+                         */
+                        public function withThis(string $related): GenericContainer {
+                            /** @var GenericContainer<T, $this> */
+                            return new GenericContainer();
+                        }
+                    }
+
+                    class NonFinal {
+                        use MyTrait;
+                    }
+
+                    $a = (new NonFinal())->withThis(stdClass::class);',
+                'assertions' => ['$a' => 'GenericContainer<stdClass, NonFinal>'],
+                'ignored_issues' => ['MissingConstructor', 'InvalidReturnType', 'InvalidReturnStatement'],
+            ],
+            'traitMethodWithCollectionReturnThisSecondParam' => [
+                'code' => '<?php
+                    /**
+                     * @template T
+                     * @template V
+                     */
+                    class Collection {
+                        /** @var list<V> */
+                        public array $items = [];
+                    }
+
+                    trait HasItems {
+                        /**
+                         * @return Collection<int, $this>
+                         */
+                        public function toCollection(): Collection {
+                            /** @var Collection<int, $this> */
+                            return new Collection();
+                        }
+                    }
+
+                    class User {
+                        use HasItems;
+                    }
+
+                    $a = (new User())->toCollection();',
+                'assertions' => ['$a' => 'Collection<int, User>'],
+                'ignored_issues' => ['InvalidReturnType', 'InvalidReturnStatement'],
+            ],
+            'classMethodWithCollectionReturnThisSecondParam' => [
+                'code' => '<?php
+                    /**
+                     * @template T
+                     * @template V
+                     */
+                    class Collection {
+                        /** @var list<V> */
+                        public array $items = [];
+                    }
+
+                    class User {
+                        /**
+                         * @return Collection<int, $this>
+                         */
+                        public function toCollection(): Collection {
+                            /** @var Collection<int, $this> */
+                            return new Collection();
+                        }
+                    }
+
+                    $a = (new User())->toCollection();',
+                'assertions' => ['$a' => 'Collection<int, User>'],
+                'ignored_issues' => ['InvalidReturnType', 'InvalidReturnStatement'],
+            ],
+            'thisInVarAnnotationInsideMethod' => [
+                'code' => '<?php
+                    /**
+                     * @template T
+                     * @template V
+                     */
+                    class Collection {
+                        /** @var list<V> */
+                        public array $items = [];
+                    }
+
+                    class User {
+                        /**
+                         * @return Collection<int, $this>
+                         */
+                        public function getCollection(): Collection {
+                            /** @var Collection<int, $this> */
+                            $c = new Collection();
+                            return $c;
+                        }
+                    }
+
+                    $a = (new User())->getCollection();',
+                'assertions' => ['$a' => 'Collection<int, User>'],
+                'ignored_issues' => ['InvalidReturnType', 'InvalidReturnStatement'],
+            ],
+            'normalParamAnnotationNotAffected' => [
+                'code' => '<?php
+                    class Foo {
+                        /**
+                         * @param string $bar
+                         * @return string
+                         */
+                        public function test(string $bar): string {
+                            return $bar;
+                        }
+                    }
+
+                    $a = (new Foo())->test("hello");',
+                'assertions' => ['$a' => 'string'],
+            ],
+            'variadicCallableParam' => [
+                'code' => '<?php
+                    /**
+                     * @param Closure(string ...):void $fn
+                     */
+                    function test(Closure $fn): void {
+                        $fn("a", "b");
+                    }
+
+                    test(function(string ...$args): void {});',
+            ],
+            'anonymousClassUsingTheTraitThatCreatesIt' => [
+                'code' => '<?php
+                    class Operator {}
+
+                    interface SupportsOperator {
+                        public function operator(): Operator;
+                    }
+
+                    trait NestsOperatorTrait {
+                        public function operator(): Operator&SupportsOperator {
+                            return new class extends Operator implements SupportsOperator {
+                                use NestsOperatorTrait;
+                            };
+                        }
+                    }
+
+                    final class NestingBuilder implements SupportsOperator {
+                        use NestsOperatorTrait;
+                    }
+
+                    echo get_class((new NestingBuilder())->operator());',
+                'assertions' => [],
+                'ignored_issues' => [],
+                'php_version' => '8.1',
+            ],
+            'traitClassTemplateAndMethodTemplateAreKeptInAClosureOfTheTraitMethod' => [
+                'code' => '<?php
+                    interface Base {}
+
+                    /** @template T of Base */
+                    trait Tr {
+                        /** @param class-string<T> $c */
+                        public function useIt(string $c): string {
+                            $f = function () use ($c): string {
+                                return $c;
+                            };
+
+                            return $f();
+                        }
+
+                        /**
+                         * @template U
+                         * @param U $u
+                         * @return U
+                         */
+                        public function other($u) {
+                            $g = function (mixed $x): mixed {
+                                return $x;
+                            };
+
+                            return $g($u);
+                        }
+                    }
+
+                    final class Impl implements Base {
+                        /** @use Tr<Impl> */
+                        use Tr;
+                    }',
+                'assertions' => [],
+                'ignored_issues' => [],
+                'php_version' => '8.0',
+            ],
+            'traitMethodTemplatePassedThroughAClosureParam' => [
+                'code' => '<?php
+                    class Service
+                    {
+                        /**
+                         * @template T
+                         * @param class-string<T> $type
+                         * @param Closure(T): void $callback
+                         */
+                        public function run(string $type, Closure $callback): void
+                        {
+                            echo $type;
+                            echo $callback::class;
+                        }
+                    }
+
+                    trait SomeTrait
+                    {
+                        /**
+                         * @template T
+                         * @param class-string<T> $type
+                         * @param Closure(T): void $callback
+                         */
+                        protected function bar(string $type, Closure $callback): void
+                        {
+                            (new Service())->run($type, $callback);
+                        }
+                    }
+
+                    class Bar
+                    {
+                        use SomeTrait;
+                    }',
+            ],
+            'traitReadsAClassConstantWithTheLiteralTheUsingClassesGiveIt' => [
+                'code' => '<?php
+                    /** @param positive-int $i */
+                    function takesPositive(int $i): void {}
+
+                    trait TestTrait {
+                        public function run(): void {
+                            takesPositive(self::VALUE);
+                            takesPositive(static::VALUE);
+                        }
+                    }
+
+                    final class ClassOne {
+                        use TestTrait;
+
+                        public const VALUE = 1;
+                    }
+
+                    final class ClassTwo {
+                        use TestTrait;
+
+                        public const VALUE = 2;
+                    }
+
+                    (new ClassOne())->run();
+                    (new ClassTwo())->run();',
+            ],
+            'traitReadsAClassConstantOnThisWithTheLiteralsTheUsingClassesGiveIt' => [
+                'code' => '<?php
+                    trait TestTrait {
+                        public function testFunction(): void {
+                            if ($this::VALUE) {
+                                echo "True";
+                            } else {
+                                echo "False";
+                            }
+                        }
+                    }
+
+                    final class ClassOne {
+                        use TestTrait;
+
+                        public const VALUE = true;
+                    }
+
+                    final class ClassTwo {
+                        use TestTrait;
+
+                        public const VALUE = false;
+                    }
+
+                    (new ClassOne())->testFunction();
+                    (new ClassTwo())->testFunction();',
+            ],
+            'traitReadsAClassConstantOnThisNarrowedToASubclass' => [
+                'code' => '<?php
+                    trait T {
+                        public function f(): void {
+                            if ($this instanceof B) {
+                                if ($this::C === "b") {
+                                    echo "b";
+                                }
+                            }
+                        }
+                    }
+
+                    class A {
+                        use T;
+
+                        /** @var string */
+                        const C = "a";
+                    }
+
+                    final class B extends A {
+                        const C = "b";
+                    }',
+            ],
+            'traitReadsAClassConstantEachUsingClassDefinesDifferently' => [
+                'code' => '<?php
+                    trait TestTrait {
+                        public function testFunction(): void {
+                            if (self::VALUE) {
+                                echo "True";
+                            } else {
+                                echo "False";
+                            }
+
+                            if (static::VALUE) {
+                                echo "True";
+                            } else {
+                                echo "False";
+                            }
+                        }
+                    }
+
+                    final class ClassOne {
+                        use TestTrait;
+
+                        public const VALUE = true;
+                    }
+
+                    final class ClassTwo {
+                        use TestTrait;
+
+                        public const VALUE = false;
+                    }
+
+                    (new ClassOne())->testFunction();
+                    (new ClassTwo())->testFunction();',
+                'assertions' => [],
+                'ignored_issues' => [],
+                'php_version' => '8.3',
+            ],
+            'privatelyAliasedTraitMethodResolvesThroughMagicCall' => [
+                'code' => <<<'PHP'
+                    <?php
+                    /** @method int product() */
+                    class ParentClass {
+                        public function __call(string $name, array $args): int {
+                            return 1;
+                        }
+                    }
+
+                    trait RealTrait {
+                        public function product(): string {
+                            return "Screen";
+                        }
+                    }
+
+                    final class Child extends ParentClass {
+                        use RealTrait {
+                            product as private;
+                        }
+                    }
+
+                    $a = (new Child)->product();
+                PHP,
+                'assertions' => [
+                    '$a===' => 'int',
+                ],
+            ],
+            'privateTraitMethodMadeProtectedIsVisibleFromAChildClass' => [
+                'code' => <<<'PHP'
+                    <?php
+                    class GrandParent {
+                        public function __call(string $name, array $args): int {
+                            return 1;
+                        }
+                    }
+
+                    trait SecretTrait {
+                        private function secret(): string {
+                            return "x";
+                        }
+                    }
+
+                    class Middle extends GrandParent {
+                        use SecretTrait {
+                            secret as protected;
+                        }
+                    }
+
+                    final class Leaf extends Middle {
+                        public function go(): string {
+                            return $this->secret();
+                        }
+                    }
+
+                    $a = (new Leaf)->go();
+                PHP,
+                'assertions' => [
+                    '$a===' => 'string',
+                ],
+            ],
+            'traitConstructorCallingParentConstructorInherited' => [
+                'code' => <<<'PHP'
+                    <?php
+                    class Component {
+                        public string $name;
+
+                        public function __construct() {
+                            $this->name = 'x';
+                        }
+                    }
+
+                    trait Promotes {
+                        public function __construct(public string $message) {
+                            parent::__construct();
+                        }
+                    }
+
+                    abstract class Base extends Component {
+                        use Promotes;
+                    }
+
+                    final class Child extends Base {}
+                PHP,
+                'assertions' => [],
+                'ignored_issues' => [],
+                'php_version' => '8.1',
+            ],
+            'traitConstructorInitialisesPropertyInheritedByChild' => [
+                'code' => <<<'PHP'
+                    <?php
+                    trait SetsLabel {
+                        protected string $label;
+
+                        public function __construct() {
+                            $this->label = "";
+                        }
+                    }
+
+                    abstract class B2 {
+                        use SetsLabel;
+                    }
+
+                    final class C2 extends B2 {}
+                PHP,
+                'assertions' => [],
+                'ignored_issues' => [],
+                'php_version' => '8.1',
+            ],
+            'immutableTraitMethodOfAMutableClassForgottenAfterAMutation' => [
+                'code' => <<<'PHP'
+                    <?php
+                    /** @psalm-immutable */
+                    trait Reads {
+                        public function get(): int {
+                            return $this->value;
+                        }
+                    }
+
+                    final class Counter {
+                        use Reads;
+
+                        private int $value = 0;
+
+                        /** @psalm-capabilities read-props|write-this-props */
+                        public function set(int $value): void {
+                            $this->value = $value;
+                        }
+                    }
+
+                    function f(Counter $c): void {
+                        if ($c->get() === 0) {
+                            $c->set(1);
+                            if ($c->get() === 1) {}
+                        }
+                    }
+                PHP,
+            ],
+            'immutableTraitMethodOfAMutableParentForgottenAfterAMutation' => [
+                'code' => <<<'PHP'
+                    <?php
+                    /** @psalm-immutable */
+                    trait Reads {
+                        public function get(): int {
+                            return $this->value;
+                        }
+                    }
+
+                    class Counter {
+                        use Reads;
+
+                        private int $value = 0;
+
+                        /** @psalm-capabilities read-props|write-this-props */
+                        public function set(int $value): void {
+                            $this->value = $value;
+                        }
+                    }
+
+                    final class ChildCounter extends Counter {}
+
+                    function f(ChildCounter $c): void {
+                        if ($c->get() === 0) {
+                            $c->set(1);
+                            if ($c->get() === 1) {}
+                        }
+                    }
+                PHP,
+            ],
+            'immutableTraitMethodOfAMutableClassForgottenThroughAnImmutableChild' => [
+                'code' => <<<'PHP'
+                    <?php
+                    /** @psalm-immutable */
+                    trait Reads {
+                        public function get(): int {
+                            return $this->value;
+                        }
+                    }
+
+                    class Counter {
+                        use Reads;
+
+                        private int $value = 0;
+
+                        /** @psalm-capabilities read-props|write-this-props */
+                        public function set(int $value): void {
+                            $this->value = $value;
+                        }
+                    }
+
+                    /** @psalm-immutable */
+                    final class ChildCounter extends Counter {}
+
+                    function f(ChildCounter $c): void {
+                        if ($c->get() === 0) {
+                            $c->set(1);
+                            if ($c->get() === 1) {}
+                        }
+                    }
+                PHP,
+                'assertions' => [],
+                'ignored_issues' => ['MutableDependency'],
+            ],
+            'immutableTraitMethodOfAnImmutableParentForgottenThroughAMutableChild' => [
+                'code' => <<<'PHP'
+                    <?php
+                    /** @psalm-immutable */
+                    trait Reads {
+                        public function get(): int {
+                            return $this->value;
+                        }
+                    }
+
+                    /** @psalm-immutable */
+                    class Counter {
+                        use Reads;
+
+                        public function __construct(protected int $value) {}
+                    }
+
+                    final class ChildCounter extends Counter {
+                        /** @psalm-capabilities read-props|write-this-props */
+                        public function set(int $value): void {
+                            $this->value = $value;
+                        }
+                    }
+
+                    function f(ChildCounter $c): void {
+                        if ($c->get() === 0) {
+                            $c->set(1);
+                            if ($c->get() === 1) {}
+                        }
+                    }
+                PHP,
+                'assertions' => [],
+                'ignored_issues' => ['ImmutableDependency', 'InaccessibleProperty'],
+                'php_version' => '8.0',
+            ],
+            'mutatingTraitMethodOfAnImmutableClassForgottenAfterAMutation' => [
+                'code' => <<<'PHP'
+                    <?php
+                    trait Counts {
+                        private int $value = 0;
+
+                        /** @psalm-capabilities read-props */
+                        public function get(): int {
+                            return $this->value;
+                        }
+
+                        /** @psalm-capabilities read-props|write-this-props */
+                        public function set(int $value): void {
+                            $this->value = $value;
+                        }
+                    }
+
+                    /** @psalm-immutable */
+                    final class Counter {
+                        use Counts;
+                    }
+
+                    function f(Counter $c): void {
+                        if ($c->get() === 0) {
+                            $c->set(1);
+                            if ($c->get() === 1) {}
+                        }
+                    }
+                PHP,
+                'assertions' => [],
+                'ignored_issues' => ['MutableDependency'],
+            ],
+            'traitMethodReturningStaticKeepsItWhenTheInterfaceMethodOnlyDocumentsItsParams' => [
+                'code' => '<?php
+                    interface Console {
+                        /** @param positive-int $n */
+                        public function times(int $n): self;
+                    }
+
+                    trait HasTimes {
+                        public function times(int $n): static {
+                            return $this;
+                        }
+
+                        /** @param positive-int $n */
+                        public function twice(int $n): static {
+                            return $this->times($n)->times($n);
+                        }
+                    }
+
+                    class GenericConsole implements Console {
+                        use HasTimes;
+                    }',
+                'assertions' => [],
+                'ignored_issues' => [],
+                'php_version' => '8.0',
+            ],
+        ];
+    }
+
+    /**
+     * @psalm-pure
+     */
+    #[Override]
+    public static function providerInvalidCodeParse(): iterable
+    {
+        return [
+            'parentClassOfATraitUsedByAClassWithoutParent' => [
+                'code' => '<?php
+                    trait Describes {
+                        public function name(): string {
+                            return parent::class;
+                        }
+                    }
+
+                    final class NoParent {
+                        use Describes;
+                    }',
+                'error_message' => 'ParentNotFound - src' . DIRECTORY_SEPARATOR . 'somefile.php:4:36 - Cannot fetch a class'
+                    . ' constant on parent as this class does not extend another',
+            ],
+            'parentStaticPropertyOfATraitUsedByAClassWithoutParent' => [
+                'code' => '<?php
+                    trait Counts {
+                        public function count(): int {
+                            return parent::$count;
+                        }
+                    }
+
+                    final class NoParent {
+                        use Counts;
+                    }',
+                'error_message' => 'ParentNotFound',
+            ],
+            'constantOfTheFirstTraitDeclaringItIsDeprecated' => [
+                'code' => '<?php
+                    trait HasLimit {
+                        public const int LIMIT = 10;
+                    }
+
+                    trait HasDeprecatedLimit {
+                        #[\\Deprecated]
+                        public const int LIMIT = 10;
+                    }
+
+                    final class Quota {
+                        use HasDeprecatedLimit, HasLimit;
+                    }
+
+                    $limit = Quota::LIMIT;',
+                'error_message' => 'DeprecatedConstant',
+                'error_levels' => [],
+                'php_version' => '8.5',
+            ],
+            'traitConstantHasNoAlias' => [
+                'code' => <<<'PHP'
+                    <?php
+                    trait TraitA { private const PRIVATE_CONST = 'PRIVATE_CONST'; }
+                    class ClassB { use TraitA { PRIVATE_CONST as public PUBLIC_CONST; } }
+                    $c = ClassB::PUBLIC_CONST;
+                    PHP,
+                'error_message' => 'UndefinedConstant',
+                'error_levels' => [],
+                'php_version' => '8.2',
+            ],
+            'traitMethodAliasIsNotAConstant' => [
+                'code' => '<?php
+                    trait Greets {
+                        public const string hello = "hi";
+
+                        public function hello(): string {
+                            return self::hello;
+                        }
+                    }
+
+                    final class Greeter {
+                        use Greets {
+                            hello as greet;
+                        }
+                    }
+
+                    $greet = Greeter::greet;',
+                'error_message' => 'UndefinedConstant - src' . DIRECTORY_SEPARATOR . 'somefile.php:16:30 - Constant Greeter::greet is not defined',
+                'error_levels' => [],
+                'php_version' => '8.3',
+            ],
+            'aliasWithATraitThatDoesNotExist' => [
+                'code' => '<?php
+                    trait Greets {
+                        public function hello(): void {}
+                    }
+
+                    final class Greeter {
+                        use Greets, Waves {
+                            wave as greet;
+                        }
+                    }',
+                'error_message' => 'UndefinedTrait',
+            ],
+            'aliasOfAMethodNoTraitHas' => [
+                'code' => '<?php
+                    trait Greets {
+                        public function hello(): void {}
+                    }
+
+                    final class Greeter {
+                        use Greets {
+                            hi as greet;
+                        }
+                    }',
+                'error_message' => 'UndefinedMethod - src' . DIRECTORY_SEPARATOR . 'somefile.php:8:29 - An alias was defined for hi but this method does not exist',
+            ],
+            'visibilityChangeOfAMethodTheTraitDoesNotHave' => [
+                'code' => '<?php
+                    trait Greets {
+                        public function hello(): void {}
+                    }
+
+                    final class Greeter {
+                        use Greets {
+                            Greets::hi as protected;
+                        }
+                    }',
+                'error_message' => 'The modifiers of the trait method Greets::hi() are changed, but this method does not exist',
+            ],
+            'precedenceForAMethodTheTraitDoesNotHave' => [
+                'code' => '<?php
+                    trait Greets {
+                        public function hello(): void {}
+                    }
+
+                    trait Waves {
+                        public function hello(): void {}
+                        public function wave(): void {}
+                    }
+
+                    final class Greeter {
+                        use Greets, Waves {
+                            Greets::hello insteadof Waves;
+                            Greets::wave insteadof Waves;
+                        }
+                    }',
+                'error_message' => 'A precedence rule was defined for Greets::wave but this method does not exist',
+            ],
+            'staticReturnOfTraitMethodOverriddenByUnrelatedReturnTypeOfLaterTrait' => [
+                'code' => '<?php
+                    class Foo {}
+
+                    trait A {
+                        public function get(): static {
+                            return $this;
+                        }
+                    }
+
+                    trait B {
+                        public function get(): Foo {
+                            return new Foo();
+                        }
+                    }
+
+                    class C {
+                        use A;
+                    }
+
+                    class D extends C {
+                        use B;
+                    }',
+                'error_message' => "Method B::get with return type 'Foo' is different to return type",
+                'error_levels' => [],
+                'php_version' => '8.0',
+            ],
+            'selfReturnOfTraitMethodRejectsTheParentOfTheClassUsingTheTrait' => [
+                'code' => <<<'PHP'
+                    <?php
+                    trait SomeTrait
+                    {
+                        public function duplicate(): self
+                        {
+                            return new self();
+                        }
+                    }
+
+                    class Concrete
+                    {
+                        use SomeTrait;
+                    }
+
+                    class ConcreteChild extends Concrete
+                    {
+                        public function duplicate(): self
+                        {
+                            return new self();
+                        }
+                    }
+
+                    class GrandChild extends ConcreteChild
+                    {
+                        public function duplicate(): Concrete
+                        {
+                            return new Concrete();
+                        }
+                    }
+                    PHP,
+                'error_message' => 'Method GrandChild::duplicate with return type',
+                'error_levels' => [],
+                'php_version' => '8.1',
+            ],
+            'constructorCallsMethodOfNestedTraitThatDoesNotInitializeProperty' => [
+                'code' => '<?php
+                    class MyClass {
+                        use Outer;
+
+                        public function __construct(string $text) {
+                            $this->setContent($text);
+                        }
+                    }
+
+                    trait Outer {
+                        use Inner;
+                    }
+
+                    trait Inner {
+                        protected string $content;
+
+                        public function setContent(string $text): void {
+                            echo $text;
+                        }
+                    }',
+                'error_message' => 'PropertyNotSetInConstructor',
+            ],
+            'constructorCallsAPublicAliasOfATraitMethodThatSetsAPrivateProperty' => [
+                'code' => '<?php
+                    trait TraitA {
+                        private string $foo;
+
+                        public function init(string $foo): void {
+                            $this->foo = $foo;
+                        }
+                    }
+
+                    class A {
+                        use TraitA {
+                            TraitA::init as public initTraitA;
+                        }
+
+                        public function __construct(string $foo) {
+                            $this->initTraitA($foo);
+                        }
+                    }',
+                'error_message' => 'PropertyNotSetInConstructor',
+            ],
+            'constructorCallsMethodOfNestedTraitThatTheOuterTraitOverrides' => [
+                'code' => '<?php
+                    class MyClass {
+                        use Outer;
+
+                        public function __construct(string $text) {
+                            $this->setContent($text);
+                        }
+                    }
+
+                    trait Outer {
+                        use Inner;
+
+                        public function setContent(string $text): void {
+                            echo $text;
+                        }
+                    }
+
+                    trait Inner {
+                        protected string $content;
+
+                        public function setContent(string $text): void {
+                            $this->content = $text;
+                        }
+                    }',
+                'error_message' => 'PropertyNotSetInConstructor',
+            ],
+            'constructorCallsMethodOfATraitThatTheClassOverrides' => [
+                'code' => '<?php
+                    trait Inner {
+                        protected string $content;
+
+                        public function setContent(string $text): void {
+                            $this->content = $text;
+                        }
+                    }
+
+                    class MyClass {
+                        use Inner;
+
+                        public function __construct(string $text) {
+                            $this->setContent($text);
+                        }
+
+                        public function setContent(string $text): void {
+                            echo $text;
+                        }
+                    }',
+                'error_message' => 'PropertyNotSetInConstructor',
+            ],
+            'visibilityNarrowedInANestedTraitReachesTheClass' => [
+                'code' => '<?php
+                    trait Inner {
+                        public function hidden(): void {}
+                    }
+
+                    trait Outer {
+                        use Inner {
+                            hidden as private;
+                        }
+                    }
+
+                    class Plain {
+                        use Outer;
+                    }
+
+                    (new Plain)->hidden();',
+                'error_message' => 'InaccessibleMethod - src' . DIRECTORY_SEPARATOR . 'somefile.php:16:34 - Cannot access private method Plain::hidden',
+            ],
+            'classChangesTheVisibilityOfANestedTraitMethodAgain' => [
+                'code' => '<?php
+                    trait Inner {
+                        protected function f(): void {}
+                    }
+
+                    trait Outer {
+                        use Inner {
+                            f as public;
+                        }
+                    }
+
+                    class Narrowing {
+                        use Outer {
+                            f as protected;
+                        }
+                    }
+
+                    (new Narrowing)->f();',
+                'error_message' => 'InaccessibleMethod - src' . DIRECTORY_SEPARATOR . 'somefile.php:18:38 - Cannot access protected method Narrowing::f',
+            ],
+            'constructorCallsAnAliasOfATraitMethodThatTheClassOverrides' => [
+                'code' => '<?php
+                    trait Setup {
+                        private int $value;
+
+                        public function init(): void {
+                            echo "trait";
+                        }
+                    }
+
+                    final class MyClass {
+                        use Setup {
+                            Setup::init as private initTrait;
+                        }
+
+                        public function __construct() {
+                            $this->initTrait();
+                        }
+
+                        public function init(): void {
+                            $this->value = 1;
+                        }
+                    }',
+                'error_message' => 'PropertyNotSetInConstructor',
+            ],
+            'docblockPropertyTypeNotContainedBySignatureTypeSelf' => [
+                'code' => '<?php
+                    class Child {}
+
+                    class Wrong {
+                        /** @var Child */
+                        public ?self $x = null;
+                    }',
+                'error_message' => 'MismatchingDocblockPropertyType',
+            ],
+            'inaccessiblePrivateMethodFromInheritedTrait' => [
+                'code' => '<?php
+                    trait T {
+                        private function fooFoo(): void {
+                        }
+                    }
+
+                    class B {
+                        use T;
+                    }
+
+                    class C extends B {
+                        public function doFoo(): void {
+                            $this->fooFoo();
+                        }
+                    }',
+                'error_message' => 'InaccessibleMethod',
+            ],
+            'undefinedTrait' => [
+                'code' => '<?php
+                    class B {
+                        use A;
+                    }',
+                'error_message' => 'UndefinedTrait',
+            ],
+            'isClassNoTrait' => [
+                'code' => '<?php
+                    class B {}
+
+                    class A {
+                        use B;
+                    }',
+                'error_message' => 'UndefinedTrait',
+            ],
+            'isInterfaceNoTrait' => [
+                'code' => '<?php
+                    Interface B {}
+
+                    class A {
+                        use B;
+                    }',
+                'error_message' => 'UndefinedTrait',
+            ],
+            'missingPropertyType' => [
+                'code' => '<?php
+                    trait T {
+                        public $foo = null;
+                    }
+                    class A {
+                        use T;
+
+                        public function assignToFoo(): void {
+                            $this->foo = 5;
+                        }
+                    }',
+                'error_message' => 'MissingPropertyType - src' . DIRECTORY_SEPARATOR . 'somefile.php:3:32 - Property T::$foo does not have a ' .
+                    'declared type - consider int|null',
+            ],
+            'missingPropertyTypeWithConstructorInit' => [
+                'code' => '<?php
+                    trait T {
+                        public $foo;
+                    }
+                    class A {
+                        use T;
+
+                        public function __construct() {
+                            $this->foo = 5;
+                        }
+                    }',
+                'error_message' => 'MissingPropertyType - src' . DIRECTORY_SEPARATOR . 'somefile.php:3:32 - Property T::$foo does not have a ' .
+                    'declared type - consider int',
+            ],
+            'missingPropertyTypeWithConstructorInitAndNull' => [
+                'code' => '<?php
+                    trait T {
+                        public $foo;
+                    }
+                    class A {
+                        use T;
+
+                        public function __construct() {
+                            $this->foo = 5;
+                        }
+
+                        public function makeNull(): void {
+                            $this->foo = null;
+                        }
+                    }',
+                'error_message' => 'MissingPropertyType - src' . DIRECTORY_SEPARATOR . 'somefile.php:3:32 - Property T::$foo does not have a ' .
+                    'declared type - consider int|null',
+            ],
+            'missingPropertyTypeWithConstructorInitAndNullDefault' => [
+                'code' => '<?php
+                    trait T {
+                        public $foo = null;
+                    }
+                    class A {
+                        use T;
+
+                        public function __construct() {
+                            $this->foo = 5;
+                        }
+                    }',
+                'error_message' => 'MissingPropertyType - src' . DIRECTORY_SEPARATOR . 'somefile.php:3:32 - Property T::$foo does not have a ' .
+                    'declared type - consider int|null',
+            ],
+            'redefinedTraitMethodInSubclass' => [
+                'code' => '<?php
+                    trait T {
+                        public function fooFoo(): void {
+                        }
+                    }
+
+                    class B {
+                        use T;
+                    }
+
+                    class C extends B {
+                        public function fooFoo(string $a): void {
+                        }
+                    }',
+                'error_message' => 'MethodSignatureMismatch',
+            ],
+            'docblockOfAnAbstractTraitMethodIsChecked' => [
+                'code' => '<?php
+                    trait T {
+                        /** @psalm-taint-sink html $nope */
+                        abstract public function run(string $s): string;
+                    }
+
+                    final class U {
+                        use T;
+
+                        public function run(string $s): string {
+                            return $s;
+                        }
+                    }',
+                'error_message' => 'InvalidDocblock - src' . DIRECTORY_SEPARATOR . 'somefile.php:4:25 - '
+                    . '@psalm-taint-sink names $nope, which is not a parameter in docblock for T::run',
+            ],
+            'docblockOfATraitMethodTheUsingClassOverridesIsChecked' => [
+                'code' => '<?php
+                    trait T {
+                        /** @psalm-taint-sink html $nope */
+                        public function run(string $s): string {
+                            return $s;
+                        }
+                    }
+
+                    final class U {
+                        use T;
+
+                        public function run(string $s): string {
+                            return strtoupper($s);
+                        }
+                    }',
+                'error_message' => 'InvalidDocblock - src' . DIRECTORY_SEPARATOR . 'somefile.php:4:25 - '
+                    . '@psalm-taint-sink names $nope, which is not a parameter in docblock for T::run',
+            ],
+            'dontReportImplementerErrorOnAbstractTraitMethodTwice' => [
+                'code' => '<?php
+                    trait B {
+                        abstract public function run();
+                    }
+
+                    final class A {
+                        use B;
+
+                        #[Override]
+                        public function run(string $foo): string {
+                            return $foo;
+                        }
+                    }',
+                'error_message' => 'MethodSignatureMismatch - src' . DIRECTORY_SEPARATOR . 'somefile.php:9:',
+            ],
+            'missingTraitPropertyType' => [
+                'code' => '<?php
+                    trait T {
+                        public $foo = 5;
+                    }
+
+                    class A {
+                        use T;
+                    }',
+                'error_message' => 'MissingPropertyType',
+            ],
+            'nestedTraitWithBadReturnType' => [
+                'code' => '<?php
+                    trait A {
+                        public function foo() : string {
+                            return 5;
+                        }
+                    }
+
+                    trait B {
+                        use A;
+                    }
+
+                    class C {
+                        use B;
+                    }',
+                'error_message' => 'InvalidReturnType',
+            ],
+            'replaceTraitMethod' => [
+                'code' => '<?php
+                    trait T {
+                        protected function foo() : void {}
+
+                        public function bat() : void {
+                            $this->foo();
+                        }
+                    }
+
+                    class C {
+                        use T;
+
+                        protected function foo(string $s) : void {}
+                    }',
+                'error_message' => 'TooFewArguments',
+            ],
+            'traitMethodMadePrivate' => [
+                'code' => '<?php
+                    trait T {
+                        public function foo() : void {
+                            echo "here";
+                        }
+                    }
+
+                    class C {
+                        use T {
+                            foo as private traitFoo;
+                        }
+
+                        public function bar() : void {
+                            $this->traitFoo();
+                        }
+                    }
+
+                    class D extends C {
+                        public function bar() : void {
+                            $this->traitFoo(); // should fail
+                        }
+                    }',
+                'error_message' => 'InaccessibleMethod',
+            ],
+            'preventTraitPropertyType' => [
+                'code' => '<?php
+                    trait T {}
+
+                    class X {
+                      /** @var T|null */
+                      public $hm;
+                    }',
+                'error_message' => 'UndefinedDocblockClass',
+            ],
+            'constant declaration in trait, php <8.2.0' => [
+                'code' => <<<'PHP'
+                    <?php
+                    trait A { const B = 0; }
+                    PHP,
+                'error_message' => 'ConstantDeclarationInTrait',
+                'error_levels' => [],
+                'php_version' => '8.1',
+            ],
+            'duplicateTraitProperty' => [
+                'code' => '<?php
+                    trait T {
+                        public mixed $foo = 5;
+                        protected static mixed $foo;
+                    }
+                    ',
+                'error_message' => 'DuplicateProperty',
+            ],
+            'classConstantOutsideATraitKeepsItsLiteralType' => [
+                'code' => '<?php
+                    final class ClassOne {
+                        public const VALUE = true;
+
+                        public function check(): void {
+                            if (self::VALUE) {
+                                echo "True";
+                            }
+                        }
+                    }',
+                'error_message' => 'RedundantCondition',
+            ],
+            'privatelyAliasedTraitMethodGoesThroughMagicCallWithoutAMethodTag' => [
+                'code' => <<<'PHP'
+                    <?php
+                    class ParentClass {
+                        public function __call(string $name, array $args): int {
+                            return 1;
+                        }
+                    }
+
+                    trait RealTrait {
+                        public function product(): string {
+                            return "Screen";
+                        }
+                    }
+
+                    final class Child extends ParentClass {
+                        use RealTrait {
+                            product as private;
+                        }
+                    }
+
+                    (new Child)->product();
+                PHP,
+                'error_message' => 'UndefinedMagicMethod',
+            ],
+            'privatelyAliasedTraitMethodIsInaccessibleWithoutMagicCall' => [
+                'code' => <<<'PHP'
+                    <?php
+                    trait RealTrait {
+                        public function product(): string {
+                            return "Screen";
+                        }
+                    }
+
+                    final class Child {
+                        use RealTrait {
+                            product as private;
+                        }
+                    }
+
+                    (new Child)->product();
+                PHP,
+                'error_message' => 'InaccessibleMethod',
+            ],
+            'immutableTraitMethodOfAnImmutableClassStaysMemoized' => [
+                'code' => <<<'PHP'
+                    <?php
+                    /** @psalm-immutable */
+                    trait Reads {
+                        public function get(): int {
+                            return $this->value;
+                        }
+                    }
+
+                    /** @psalm-immutable */
+                    final class Counter {
+                        use Reads;
+
+                        public function __construct(private int $value) {}
+                    }
+
+                    final class Other {
+                        private int $value = 0;
+
+                        /** @psalm-capabilities read-props|write-this-props */
+                        public function set(int $value): void {
+                            $this->value = $value;
+                        }
+                    }
+
+                    function f(Counter $c, Other $o): void {
+                        if ($c->get() === 0) {
+                            $o->set(1);
+                            if ($c->get() === 1) {}
+                        }
+                    }
+                PHP,
+                'error_message' => 'TypeDoesNotContainType',
+                'error_levels' => [],
+                'php_version' => '8.0',
+            ],
+        ];
+    }
+}

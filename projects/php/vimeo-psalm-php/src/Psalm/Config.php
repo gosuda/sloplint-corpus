@@ -1,0 +1,4648 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Psalm;
+
+use Amp\Serialization\NativeSerializer;
+use Amp\Serialization\Serializer;
+use Closure;
+use Composer\Autoload\ClassLoader;
+use Composer\InstalledVersions;
+use Composer\Semver\Constraint\Constraint;
+use Composer\Semver\VersionParser;
+use DOMAttr;
+use DOMDocument;
+use DOMElement;
+use FilesystemIterator;
+use Generator;
+use InvalidArgumentException;
+use JsonException;
+use LogicException;
+use OutOfBoundsException;
+use PhpParser\ErrorHandler\Collecting;
+use PhpParser\Node\Stmt\ClassLike;
+use PhpParser\Node\Stmt\Function_;
+use PhpParser\NodeFinder;
+use PhpParser\NodeTraverser;
+use PhpParser\NodeVisitor\NameResolver;
+use PhpParser\ParserFactory;
+use Psalm\CodeLocation\Raw;
+use Psalm\Config\IssueHandler;
+use Psalm\Config\ProjectFileFilter;
+use Psalm\Config\TaintAnalysisFileFilter;
+use Psalm\Exception\ConfigException;
+use Psalm\Exception\ConfigNotFoundException;
+use Psalm\Internal\Analyzer\ClassLikeAnalyzer;
+use Psalm\Internal\Analyzer\FileAnalyzer;
+use Psalm\Internal\Analyzer\ProjectAnalyzer;
+use Psalm\Internal\CliUtils;
+use Psalm\Internal\Composer;
+use Psalm\Internal\EventDispatcher;
+use Psalm\Internal\Fork\IgbinarySerializer;
+use Psalm\Internal\GzipSerializer;
+use Psalm\Internal\IncludeCollector;
+use Psalm\Internal\Lz4Serializer;
+use Psalm\Internal\Perf;
+use Psalm\Internal\Provider\AddRemoveTaints\HtmlFunctionTainter;
+use Psalm\Internal\Provider\AddRemoveTaints\JsonFunctionTainter;
+use Psalm\Internal\Provider\FileStorageProvider;
+use Psalm\Internal\Scanner\ExtensionStubSymbols;
+use Psalm\Internal\Scanner\FileScanner;
+use Psalm\Internal\ZstdSerializer;
+use Psalm\Issue\ArgumentIssue;
+use Psalm\Issue\ClassConstantIssue;
+use Psalm\Issue\ClassIssue;
+use Psalm\Issue\CodeIssue;
+use Psalm\Issue\ConfigIssue;
+use Psalm\Issue\FunctionIssue;
+use Psalm\Issue\MethodIssue;
+use Psalm\Issue\PluginIssue;
+use Psalm\Issue\PropertyIssue;
+use Psalm\Issue\PropertyNotSetInConstructor;
+use Psalm\Issue\VariableIssue;
+use Psalm\Plugin\PluginEntryPointInterface;
+use Psalm\Plugin\PluginFileExtensionsInterface;
+use Psalm\Plugin\PluginFixableIssuesInterface;
+use Psalm\Plugin\PluginInterface;
+use Psalm\Progress\Progress;
+use Psalm\Progress\VoidProgress;
+use Psalm\Type\TaintKind;
+use RecursiveDirectoryIterator;
+use RecursiveIteratorIterator;
+use ReflectionClass;
+use ReflectionFunction;
+use RuntimeException;
+use SimpleXMLElement;
+use SplFileInfo;
+use Symfony\Component\Filesystem\Path;
+use Throwable;
+use UnexpectedValueException;
+use stdClass;
+
+use function array_any;
+use function array_column;
+use function array_filter;
+use function array_is_list;
+use function array_key_exists;
+use function array_keys;
+use function array_merge;
+use function array_pad;
+use function array_pop;
+use function array_shift;
+use function array_values;
+use function assert;
+use function basename;
+use function chdir;
+use function class_exists;
+use function class_implements;
+use function class_parents;
+use function clearstatcache;
+use function count;
+use function dirname;
+use function explode;
+use function fclose;
+use function file_exists;
+use function file_get_contents;
+use function flock;
+use function fopen;
+use function function_exists;
+use function get_debug_type;
+use function get_defined_constants;
+use function get_defined_functions;
+use function getcwd;
+use function getenv;
+use function glob;
+use function hash;
+use function hash_file;
+use function implode;
+use function in_array;
+use function interface_exists;
+use function is_a;
+use function is_array;
+use function is_dir;
+use function is_file;
+use function is_readable;
+use function is_resource;
+use function is_string;
+use function is_writable;
+use function json_decode;
+use function libxml_clear_errors;
+use function libxml_get_errors;
+use function libxml_use_internal_errors;
+use function ltrim;
+use function max;
+use function mkdir;
+use function phpversion;
+use function preg_match;
+use function preg_quote;
+use function preg_replace;
+use function realpath;
+use function reset;
+use function rmdir;
+use function rtrim;
+use function scandir;
+use function simplexml_import_dom;
+use function sort;
+use function str_contains;
+use function str_ends_with;
+use function str_replace;
+use function str_starts_with;
+use function strcasecmp;
+use function strlen;
+use function strpos;
+use function strrpos;
+use function strtolower;
+use function substr;
+use function substr_count;
+use function sys_get_temp_dir;
+use function unlink;
+use function usleep;
+use function version_compare;
+
+use const DIRECTORY_SEPARATOR;
+use const GLOB_NOSORT;
+use const JSON_THROW_ON_ERROR;
+use const LIBXML_ERR_ERROR;
+use const LIBXML_ERR_FATAL;
+use const LIBXML_NONET;
+use const LIBXML_NOWARNING;
+use const LOCK_EX;
+use const PHP_EOL;
+use const PHP_MAJOR_VERSION;
+use const PHP_MINOR_VERSION;
+use const PHP_VERSION_ID;
+use const PSALM_VERSION;
+use const SCANDIR_SORT_NONE;
+
+/**
+ * @api
+ * @psalm-suppress PropertyNotSetInConstructor
+ * @psalm-consistent-constructor
+ */
+final class Config
+{
+    /**
+     * @var bool
+     */
+    public const INIT_PROJECT_FILES_NOW = false;
+
+    /**
+     * TestConfig overrides INIT_PROJECT_FILES_NOW through dg/bypass-finals, so Psalm must not fold it to `false`
+     *
+     * @internal
+     * @psalm-pure
+     */
+    public function initProjectFilesNow(): bool
+    {
+        return static::INIT_PROJECT_FILES_NOW;
+    }
+
+    final public const DEFAULT_BASELINE_NAME = 'psalm-baseline.xml';
+    private const ZSTD_MINIMUM_VERSION = '0.15.0';
+
+    private const DEFAULT_FILE_NAMES = [
+        'psalm.xml',
+        'psalm.xml.dist',
+        'psalm.dist.xml',
+    ];
+    final public const CONFIG_NAMESPACE = 'https://getpsalm.org/schema/config';
+    final public const REPORT_INFO = 'info';
+    final public const REPORT_ERROR = 'error';
+    final public const REPORT_SUPPRESS = 'suppress';
+
+    /**
+     * The packages whose Psalm plugin is enabled when they are installed (see loadLibraryPlugins)
+     */
+    private const LIBRARY_PLUGIN_PACKAGES = [
+        'webmozart/assert',
+    ];
+
+    /**
+     * The first-party plugins, which Psalm requires, enabled when composer.json requires their library (see
+     * loadLibraryPlugins): library => plugin class
+     */
+    private const FIRST_PARTY_PLUGINS = [
+        'phpunit/phpunit' => 'Psalm\PhpUnitPlugin\Plugin',
+        'mockery/mockery' => 'Psalm\MockeryPlugin\Plugin',
+        'laravel/framework' => 'Psalm\LaravelPlugin\Plugin',
+        'orchestra/testbench' => 'Psalm\LaravelPlugin\Plugin',
+        'doctrine/orm' => 'Weirdan\DoctrinePsalmPlugin\Plugin',
+        'doctrine/dbal' => 'Weirdan\DoctrinePsalmPlugin\Plugin',
+        'doctrine/collections' => 'Weirdan\DoctrinePsalmPlugin\Plugin',
+        'doctrine/persistence' => 'Weirdan\DoctrinePsalmPlugin\Plugin',
+    ];
+
+    /**
+     * @var array<string>
+     */
+    public static array $ERROR_LEVELS = [
+        self::REPORT_INFO,
+        self::REPORT_ERROR,
+        self::REPORT_SUPPRESS,
+    ];
+
+    /**
+     * @var array
+     */
+    private const MIXED_ISSUES = [
+        'MixedArgument',
+        'MixedArrayAccess',
+        'MixedArrayAssignment',
+        'MixedArrayOffset',
+        'MixedArrayTypeCoercion',
+        'MixedAssignment',
+        'MixedFunctionCall',
+        'MixedMethodCall',
+        'MixedOperand',
+        'MixedPropertyFetch',
+        'MixedPropertyAssignment',
+        'MixedReturnStatement',
+        'MixedStringOffsetAssignment',
+        'MixedArgumentTypeCoercion',
+        'MixedPropertyTypeCoercion',
+        'MixedReturnTypeCoercion',
+    ];
+
+    /**
+     * These are special object classes that allow any and all properties to be get/set on them
+     *
+     * @var array<int, lowercase-string>
+     */
+    private array $universal_object_crates;
+
+    /**
+     * @var static|null
+     */
+    private static $instance;
+
+    /**
+     * Whether or not to use types as defined in docblocks
+     */
+    public bool $use_docblock_types = true;
+
+    /**
+     * Whether or not to use types as defined in property docblocks.
+     * This is distinct from the above because you may want to use
+     * property docblocks, but not function docblocks.
+     */
+    public bool $use_docblock_property_types = false;
+
+    /**
+     * Whether using property annotations in docblocks should implicitly seal properties
+     */
+    public bool $docblock_property_types_seal_properties = true;
+
+    /**
+     * Whether or not to throw an exception on first error
+     */
+    public bool $throw_exception = false;
+
+    /**
+     * The directory to store PHP Parser (and other) caches
+     *
+     * @internal
+     */
+    public ?string $cache_directory = null;
+
+    public bool $array_cache = true;
+
+    private bool $cache_directory_initialized = false;
+
+    /**
+     * The directory to store all Psalm project caches
+     */
+    public ?string $global_cache_directory = null;
+
+    /**
+     * The global cache directory, as a search of the project's directories finds it, when it exists
+     */
+    private ?string $searched_cache_directory = null;
+
+    /**
+     * Path to the autoader
+     */
+    public ?string $autoloader = null;
+
+    protected ?ProjectFileFilter $project_files = null;
+
+    private ?ProjectFileFilter $extra_files = null;
+
+    /**
+     * The base directory of this config file without trailing slash
+     */
+    public string $base_dir;
+
+    public ?string $source_filename = null;
+
+    /**
+     * The `major.minor` PHP version the analysis assumes, null for the PHP version Psalm runs on. Part of the cache
+     * hash, because what a scan reports depends on the PHP version.
+     */
+    public ?string $analysis_php_version = null;
+
+    /**
+     * The PHP version to assume as declared in the config file
+     */
+    private ?string $configured_php_version = null;
+
+    /**
+     * @var array<int, string>
+     */
+    private array $file_extensions = ['php'];
+
+    /**
+     * @var array<string, class-string<FileScanner>>
+     */
+    protected array $filetype_scanners = [];
+
+    /**
+     * @var array<string, class-string<FileAnalyzer>>
+     */
+    private array $filetype_analyzers = [];
+
+    /**
+     * @var array<string, string>
+     */
+    private array $filetype_scanner_paths = [];
+
+    /**
+     * @var array<string, string>
+     */
+    private array $filetype_analyzer_paths = [];
+
+    /**
+     * @var array<string, IssueHandler>
+     */
+    private array $issue_handlers = [];
+
+    /**
+     * @var array<int, string>
+     */
+    private array $mock_classes = [];
+
+    /**
+     * @var array<string, string>
+     */
+    private array $preloaded_stub_files = [];
+
+    /**
+     * @var array<string, string>
+     */
+    private array $stub_files = [];
+
+    public bool $hide_external_errors = false;
+
+    public bool $hide_all_errors_except_passed_files = false;
+
+    public bool $allow_includes = true;
+
+    public bool $ignore_include_side_effects = false;
+
+    public bool $respect_include_once = false;
+
+    /** @var 1|2|3|4|5|6|7|8 */
+    public int $level = 1;
+
+    public ?bool $show_mixed_issues = null;
+
+    public bool $strict_binary_operands = true;
+
+    public bool $allow_bool_to_literal_bool_comparison = true;
+
+    public bool $strict_nullable_comparison = false;
+
+    public bool $remember_property_assignments_after_call = true;
+
+    public bool $use_igbinary = false;
+
+    /** @var 'zstd'|'lz4'|'deflate'|'off' */
+    public string $compressor = 'off';
+
+    public bool $allow_string_standin_for_class = false;
+
+    public bool $disable_suppress_all = true;
+
+    /**
+     * The classes of the issues that can't be suppressed (see isSuppressible())
+     *
+     * @var list<string>
+     */
+    public array $unsuppressible_issues = [];
+
+    /**
+     * The names of the issues that can't be suppressed, and of the classes of issues that can't all be
+     *
+     * @var array<string, true>
+     */
+    private array $unsuppressible_issue_types = [];
+
+
+    public bool $use_phpdoc_method_without_magic_or_parent = false;
+
+    public bool $use_phpdoc_property_without_magic_or_parent = false;
+
+    public bool $skip_checks_on_unresolvable_includes = false;
+
+    public bool $seal_all_methods = true;
+
+    public bool $seal_all_properties = true;
+
+    public bool $memoize_method_calls = false;
+
+    public bool $hoist_constants = false;
+
+    public bool $add_param_default_to_docblock_type = false;
+
+    public bool $disable_var_parsing = false;
+
+    public bool $check_for_throws_docblock = false;
+
+    public bool $check_for_throws_in_global_scope = false;
+
+    public bool $ignore_internal_falsable_issues = false;
+
+    public bool $ignore_internal_nullable_issues = false;
+
+    /**
+     * @var array<string, bool>
+     */
+    public array $ignored_exceptions = [];
+
+    /**
+     * @var array<string, bool>
+     */
+    public array $ignored_exceptions_in_global_scope = [];
+
+    /**
+     * @var array<string, bool>
+     */
+    public array $ignored_exceptions_and_descendants = [];
+
+    /**
+     * @var array<string, bool>
+     */
+    public array $ignored_exceptions_and_descendants_in_global_scope = [];
+
+    public bool $infer_property_types_from_constructor = true;
+
+    public bool $ensure_array_string_offsets_exist = false;
+
+    public bool $ensure_array_int_offsets_exist = false;
+
+    public bool $strict_optional_callable_params = false;
+
+    public bool $ensure_override_attribute = true;
+
+    public bool $suggest_purity_annotations = false;
+
+    public bool $assume_getters_mutation_free = true;
+
+    /**
+     * @var array<lowercase-string, bool>
+     */
+    public array $forbidden_functions = [];
+
+    /**
+     * @var array<lowercase-string, string>
+     */
+    public array $forbidden_function_messages = [];
+    /**
+     * @var array<string, bool>
+     */
+    public array $forbidden_constants = [];
+
+    public bool $find_unused_code = true;
+
+    public bool $mark_all_non_internal_code_as_api = false;
+
+    public bool $find_unused_variables = false;
+
+    public bool $find_unused_psalm_suppress = false;
+
+    public bool $find_unused_baseline_entry = true;
+
+    /**
+     * Whether --set-baseline may run: when false, the baseline only shrinks with --update-baseline
+     */
+    public bool $allow_add_baseline_entries = true;
+
+    public bool $find_unused_issue_handler_suppression = true;
+
+    public bool $run_taint_analysis = true;
+
+    public bool $use_phpstorm_meta_path = true;
+
+    /**
+     * Whether to load the stubs of the libraries the analysed code uses (see visitStubFiles())
+     */
+    public bool $load_library_stubs = true;
+
+    /**
+     * Whether to enable the plugins the installed packages of LIBRARY_PLUGIN_PACKAGES ship
+     */
+    public bool $load_library_plugins = true;
+
+    /**
+     * The directory of the library stubs, `<vendor>/<package>.phpstub`: by default Psalm's `stubs/libraries`
+     */
+    public ?string $library_stubs_dir = null;
+
+    /**
+     * @var array<string, array<string, array{list<string>, list<lowercase-string>}>> the library stubs of each
+     *     directory, with their class-likes and functions
+     */
+    private static array $library_stubs = [];
+
+    public bool $resolve_from_config_file = true;
+
+    public bool $restrict_return_types = false;
+
+    public bool $limit_method_complexity = false;
+
+    public bool $literal_array_key_check = false;
+
+    public bool $all_functions_global = false;
+
+    public bool $all_constants_global = false;
+
+    public bool $force_jit = false;
+
+    public int $max_graph_size = 200;
+
+    public int $max_avg_path_length = 70;
+
+    public int $max_shaped_array_size = 100;
+
+    /**
+     * How many array shapes a union keeps apart before combining them into one
+     */
+    public int $max_disjoint_shapes = 8;
+
+    public float $long_scan_warning = 10.0;
+
+    /**
+     * The type coverage in percent below which a full run fails, with at most two decimals: from the minTypeCoverage
+     * attribute, the --min-type-coverage option, or set through the API
+     */
+    public ?float $min_type_coverage = null;
+
+    /**
+     * @var string[]
+     */
+    public array $plugin_paths = [];
+
+    /**
+     * @var array<array{class:string,config:?SimpleXMLElement}>
+     */
+    private array $plugin_classes = [];
+
+    public bool $allow_internal_named_arg_calls = true;
+
+    public bool $allow_named_arg_calls = true;
+
+    /** @var array<string, mixed> */
+    private array $predefined_constants = [];
+
+    /** @var array<callable-string, bool> */
+    private array $predefined_functions = [];
+
+    /**
+     * The packages the project depends on, read from its composer.json and vendor/composer/installed.json when null
+     *
+     * @var array<lowercase-string, true>|null
+     */
+    private ?array $project_packages = null;
+
+    /** @var array<string, true>|null */
+    private ?array $unrequired_package_paths = null;
+
+    /** @var array<string, bool> */
+    private array $in_unrequired_package = [];
+
+    /** @var list<ClassLoader> $autoloaders */
+    private array $autoloaders = [];
+
+    public string $hash = '';
+
+    /** Whether loading a config adds the paths passed on the command line to its project files */
+    private static bool $add_command_line_paths = false;
+
+    public ?string $error_baseline = null;
+
+    public bool $include_php_versions_in_error_baseline = false;
+
+    /**
+     * @internal
+     */
+    public string $shepherd_endpoint = 'https://shepherd.dev/hooks/psalm';
+
+    /**
+     * @var array<string, string>
+     */
+    public array $globals = [];
+
+    public int $max_string_length = 1_000;
+
+    private ?IncludeCollector $include_collector = null;
+
+    private ?TaintAnalysisFileFilter $taint_analysis_ignored_files = null;
+
+    /**
+     * The custom taints declared in `<taintAnalysis><taints>` => the aliases of built-in taints each is added to
+     *
+     * @var array<string, list<string>>
+     */
+    public array $custom_taints = [];
+
+    /**
+     * @var bool whether to emit a backtrace of emitted issues to stderr
+     */
+    public bool $debug_emitted_issues = false;
+
+    private bool $report_info = true;
+
+    public EventDispatcher $eventDispatcher;
+
+    /** @var list<ConfigIssue> */
+    public array $config_issues = [];
+
+    /**
+     * @var 'default'|'never'|'always'
+     */
+    public string $trigger_error_exits = 'default';
+
+    /**
+     * @var string[]
+     */
+    public array $internal_stubs = [];
+
+    /** @var ?int<1, max> */
+    public ?int $threads = null;
+    /** @var ?int<1, max> */
+    public ?int $scan_threads = null;
+
+    /**
+     * The extensions the project declares, by their Composer name without `ext-` (`mbstring`, `zend-opcache`): those
+     * composer.json requires (also for development) or suggests, those its installed packages provide or replace
+     * (polyfills), and those `<enableExtensions>` lists. Null without a composer.json, which turns off
+     * MissingExtensionRequirement.
+     *
+     * @var array<string, true>|null
+     */
+    public ?array $declared_extensions = null;
+
+    /**
+     * The lowest PHP version the `php` requirement of composer.json allows, as an id (`70300`), or null when it doesn't
+     * constrain it. An extension only needs no declaration if every PHP version from this one on builds it in.
+     */
+    public ?int $lowest_composer_php_version_id = null;
+
+    /**
+     * The extensions `<enableExtensions>` lists, by their Composer name, which every package declares.
+     *
+     * @var array<string, true>
+     */
+    private array $enabled_extensions = [];
+
+    /**
+     * The packages installed in the project (in its installed.json or composer.lock), by lowercase name: the
+     * packages they require and the extensions they provide or replace.
+     *
+     * @var array<lowercase-string, array{require: list<lowercase-string>, extensions: array<string, true>}>
+     */
+    private array $installed_composer_packages = [];
+
+    /**
+     * The packages of a monorepo, by the directories of their composer.json below the root of the project (see
+     * getComposerPackageOf()): their declared extensions and the lowest PHP version they allow. Null for a directory
+     * in no package, or in one Psalm can't read, whose files take those of the project.
+     *
+     * @var array<string, array{extensions: array<string, true>, lowest_php_version_id: ?int}|null>
+     */
+    private array $composer_packages = [];
+
+    /**
+     * The extensions Psalm has a stub for in stubs/extensions, by name (without `ext-`). Values:
+     *  - true: composer.json requires the extension, or `<enableExtensions>` lists it: its stub is loaded
+     *  - false: its stub isn't loaded, for a test of a class the callmap describes
+     *  - null: neither: its stub is loaded if the scanned code uses one of its symbols, or by the language server
+     *
+     * @psalm-readonly-allow-private-mutation
+     * @var array<string, bool|null>
+     */
+
+    public array $php_extensions = [
+        "amqp" => null,
+        "apcu" => null,
+        "curl" => null,
+        "decimal" => null,
+        "dom" => null,
+        "ds" => null,
+        "ffi" => null,
+        "geos" => null,
+        "gmp" => null,
+        "ibm_db2" => null,
+        "imagick" => null,
+        "intl" => null,
+        "ldap" => null,
+        "memcached" => null,
+        "mongodb" => null,
+        "mysqli" => null,
+        "openssl" => null,
+        "pdo" => null,
+        "pgsql" => null,
+        "protobuf" => null,
+        "random" => null,
+        "rdkafka" => null,
+        "redis" => null,
+        "simplexml" => null,
+        "soap" => null,
+        "xdebug" => null,
+        "zip" => null,
+        "zstd" => null,
+    ];
+
+    /**
+     * A list of php extensions described in CallMap Psalm files
+     * as opposite to stub files loaded by condition (see stubs/extensions dir).
+     *
+     * @see https://www.php.net/manual/en/extensions.membership.php
+     * @var list<non-empty-string>
+     * @readonly
+     */
+    public array $php_extensions_supported_by_psalm_callmaps = [
+        'apache',
+        'bcmath',
+        'bzip2',
+        'calendar',
+        'ctype',
+        'curl',
+        'dom',
+        'enchant',
+        'exif',
+        'filter',
+        'gd',
+        'gettext',
+        'gmp',
+        'hash',
+        'ibm_db2',
+        'iconv',
+        'imap',
+        'intl',
+        'json',
+        'ldap',
+        'libxml',
+        'mbstring',
+        'mysqli',
+        'mysqlnd',
+        'mhash',
+        'oci8',
+        'opcache',
+        'openssl',
+        'pcntl',
+        'PDO',
+        'pdo_mysql',
+        'pdo-sqlite',
+        'pdo-pgsql',
+        'pgsql',
+        'pspell',
+        'phar',
+        'phpdbg',
+        'posix',
+        'redis',
+        'readline',
+        'session',
+        'sockets',
+        'sqlite3',
+        'snmp',
+        'soap',
+        'sodium',
+        'shmop',
+        'sysvsem',
+        'tidy',
+        'tokenizer',
+        'uodbc',
+        'xml',
+        'xmlreader',
+        'xmlwriter',
+        'xsl',
+        'zip',
+        'zlib',
+    ];
+
+    /**
+     * A list of php extensions required by the project that aren't fully supported by Psalm.
+     *
+     * @var array<string, true>
+     */
+    public array $php_extensions_not_supported = [];
+
+    /**
+     * @var array<class-string, PluginInterface>
+     */
+    private array $plugins = [];
+
+    /** @var list<string> */
+    public array $config_warnings = [];
+
+    /**
+     * The extension of each loaded stub of stubs/extensions, by the path the scanner gives it
+     *
+     * @var array<string, string>
+     */
+    private array $extension_stub_paths = [];
+
+    /**
+     * @internal
+     * @psalm-mutation-free
+     */
+    protected function __construct()
+    {
+        self::$instance = $this;
+        $this->eventDispatcher = new EventDispatcher();
+        $this->universal_object_crates = [
+            strtolower(stdClass::class),
+        ];
+    }
+
+    /**
+     * Gets a Config object from an XML file.
+     *
+     * Searches up a folder hierarchy for the most immediate config.
+     *
+     * @throws ConfigException if a config path is not found
+     */
+    public static function getConfigForPath(string $path, string $current_dir): Config
+    {
+        $config_path = self::locateConfigFile($path);
+
+        if (!$config_path) {
+            throw new ConfigNotFoundException('Config not found for path ' . $path);
+        }
+
+        return self::loadFromXMLFile($config_path, $current_dir);
+    }
+
+    /**
+     * Searches up a folder hierarchy for the most immediate config.
+     *
+     * @throws ConfigException
+     */
+    public static function locateConfigFile(string $path): ?string
+    {
+        $dir_path = realpath($path);
+
+        if ($dir_path === false) {
+            throw new ConfigNotFoundException('Config not found for path ' . $path);
+        }
+
+        if (!is_dir($dir_path)) {
+            $dir_path = dirname($dir_path);
+        }
+
+        do {
+            foreach (self::DEFAULT_FILE_NAMES as $defaultFileName) {
+                if (file_exists($maybe_path = $dir_path . DIRECTORY_SEPARATOR . $defaultFileName)) {
+                    return $maybe_path;
+                }
+            }
+
+            $dir_path = dirname($dir_path);
+        } while (dirname($dir_path) !== $dir_path);
+
+        return null;
+    }
+
+    /**
+     * Creates a new config object from the file
+     *
+     * @throws ConfigException if the file can't be read, is empty or isn't a valid config
+     */
+    public static function loadFromXMLFile(string $file_path, string $current_dir): Config
+    {
+        if (!is_file($file_path) || !is_readable($file_path)) {
+            throw new ConfigException('Cannot read the config file ' . $file_path);
+        }
+
+        $file_contents = file_get_contents($file_path);
+
+        if ($file_contents === false) {
+            throw new ConfigException('Cannot read the config file ' . $file_path);
+        }
+
+        if ($file_contents === '') {
+            throw new ConfigException(
+                'The config file ' . $file_path . ' is empty: delete it and run psalm --init to create a new one',
+            );
+        }
+
+        try {
+            $base_dir = dirname($file_path);
+            $config = self::loadFromXML($base_dir, $file_contents, $current_dir, $file_path);
+            $config->hash = hash('xxh3', $file_contents . PSALM_VERSION);
+        } catch (ConfigException $e) {
+            throw new ConfigException(
+                'Problem parsing ' . $file_path . ":\n" . '  ' . $e->getMessage(),
+            );
+        }
+
+        return $config;
+    }
+
+    /**
+     * Computes the hash to use for a cache folder from CLI flags and from the config file's xml contents
+     *
+     * @psalm-mutation-free
+     */
+    public function computeHash(): string
+    {
+        return hash(
+            'xxh3',
+            $this->hash . ':' . $this->level . ':'
+                . ($this->analysis_php_version ?? PHP_MAJOR_VERSION . '.' . PHP_MINOR_VERSION),
+        );
+    }
+
+    /**
+     * Creates a new config object from an XML string
+     *
+     * @param  string|null      $current_dir Current working directory, if different to $base_dir
+     * @param  non-empty-string $file_contents
+     * @throws ConfigException
+     */
+    public static function loadFromXML(
+        string $base_dir,
+        string $file_contents,
+        ?string $current_dir = null,
+        ?string $file_path = null,
+    ): Config {
+        if ($current_dir === null) {
+            $current_dir = $base_dir;
+        }
+
+        self::validateXmlConfig($base_dir, $file_contents);
+
+        return self::fromXmlAndPaths($base_dir, $file_contents, $current_dir, $file_path);
+    }
+
+    private static function getDefaultCacheDirectory(): string
+    {
+        $xdg_cache_home = CliUtils::chosenByOperator(getenv('XDG_CACHE_HOME'));
+        if ($xdg_cache_home !== false && $xdg_cache_home !== '') {
+            return $xdg_cache_home . '/psalm';
+        }
+
+        $home = CliUtils::chosenByOperator(getenv('HOME'));
+        if ($home === false || $home === '') {
+            $home_drive = CliUtils::chosenByOperator(getenv('HOMEDRIVE'));
+            $home_path = CliUtils::chosenByOperator(getenv('HOMEPATH'));
+            $home = $home_drive !== false && $home_drive !== '' && $home_path !== false && $home_path !== ''
+                ? $home_drive . $home_path
+                : null;
+        }
+
+        // docker run --user sets HOME to "/", which is not a usable home
+        if ($home !== null && $home !== '/') {
+            $user_cache_dir = $home . '/.cache';
+            $is_usable = file_exists($user_cache_dir)
+                ? is_dir($user_cache_dir) && is_writable($user_cache_dir)
+                : is_dir($home) && is_writable($home);
+
+            if ($is_usable) {
+                return $user_cache_dir . '/psalm';
+            }
+        }
+
+        return sys_get_temp_dir() . '/psalm';
+    }
+
+    /**
+     * @param non-empty-string $file_contents
+     */
+    private static function loadDomDocument(string $base_dir, string $file_contents): DOMDocument
+    {
+        $dom_document = new DOMDocument();
+
+        // there's no obvious way to set xml:base for a document when loading it from string
+        // so instead we're changing the current directory instead to be able to process XIncludes
+        $oldpwd = getcwd();
+        chdir($base_dir);
+
+        $dom_document->loadXML($file_contents, LIBXML_NONET);
+        $dom_document->xinclude(LIBXML_NOWARNING | LIBXML_NONET);
+
+        /** @psalm-suppress PossiblyFalseArgument */
+        chdir($oldpwd);
+        return $dom_document;
+    }
+
+    /**
+     * @param non-empty-string $file_contents
+     * @throws ConfigException
+     */
+    private static function validateXmlConfig(string $base_dir, string $file_contents): void
+    {
+        $schema_path = dirname(__DIR__, 2). '/config.xsd';
+
+        if (!file_exists($schema_path)) {
+            throw new ConfigException('Cannot locate config schema');
+        }
+
+        // Enable user error handling
+        $prev_xml_internal_errors = libxml_use_internal_errors(true);
+        libxml_clear_errors();
+
+        $dom_document = self::loadDomDocument($base_dir, $file_contents);
+
+        $psalm_nodes = $dom_document->getElementsByTagName('psalm');
+
+        $psalm_node = $psalm_nodes->item(0);
+
+        if (!$psalm_node) {
+            throw new ConfigException(
+                'Missing psalm node',
+            );
+        }
+
+        if (!$psalm_node->hasAttribute('xmlns')) {
+            $psalm_node->setAttribute('xmlns', self::CONFIG_NAMESPACE);
+
+            $old_dom_document = $dom_document;
+            $old_file_contents = $old_dom_document->saveXML();
+            assert($old_file_contents !== false && $old_file_contents !== '');
+            $dom_document = self::loadDomDocument($base_dir, $old_file_contents);
+        }
+
+        $dom_document->schemaValidate($schema_path); // If it returns false it will generate errors handled below
+
+        $errors = libxml_get_errors();
+        libxml_clear_errors();
+        libxml_use_internal_errors($prev_xml_internal_errors);
+        foreach ($errors as $error) {
+            if ($error->level === LIBXML_ERR_FATAL || $error->level === LIBXML_ERR_ERROR) {
+                throw new ConfigException(
+                    'Error on line ' . $error->line . ":\n" . '    ' . $error->message,
+                );
+            }
+        }
+    }
+
+    /**
+     * @param list<string> $warnings
+     * @return 'zstd'|'lz4'|'deflate'|'off'
+     * @psalm-capabilities read-props|write-this-props|write-refs
+     */
+    private static function resolveCompressor(string $requested, array &$warnings): string
+    {
+        $has_zstd = function_exists('zstd_compress') && function_exists('zstd_uncompress')
+            && version_compare((string) phpversion('zstd'), self::ZSTD_MINIMUM_VERSION, '>=');
+        $has_zlib = function_exists('gzinflate') && function_exists('gzdeflate');
+        $automatic = $has_zstd ? 'zstd' : ($has_zlib ? 'deflate' : 'off');
+
+        [$compressor, $missing] = match ($requested) {
+            'zstd' => ['zstd', $has_zstd ? null : 'ext-zstd ' . self::ZSTD_MINIMUM_VERSION . ' or later'],
+            'lz4' => [
+                'lz4',
+                function_exists('lz4_compress') && function_exists('lz4_uncompress') ? null : 'ext-lz4',
+            ],
+            'deflate' => ['deflate', $has_zlib ? null : 'ext-zlib'],
+            'off' => ['off', null],
+            default => [$automatic, null],
+        };
+        if ($missing === null) {
+            return $compressor;
+        }
+
+        $warnings[] = $missing . ' is missing, '
+            . ($automatic === 'off' ? 'cache compression disabled' : "using $automatic cache compression")
+            . ' (compressor="' . $requested . '" in the config)';
+
+        return $automatic;
+    }
+
+    /**
+     * @param positive-int $line_number 1-based line number
+     * @return int 0-based byte offset
+     * @throws OutOfBoundsException
+     * @psalm-pure
+     */
+    private static function lineNumberToByteOffset(string $string, int $line_number): int
+    {
+        if ($line_number === 1) {
+            return 0;
+        }
+
+        $offset = 0;
+
+        for ($i = 0; $i < $line_number - 1; $i++) {
+            $newline_offset = strpos($string, "\n", $offset);
+            if (false === $newline_offset) {
+                throw new OutOfBoundsException(
+                    'Line ' . $line_number . ' is not found in a string with ' . ($i + 1) . ' lines',
+                );
+            }
+            $offset = $newline_offset + 1;
+        }
+
+        if ($offset > strlen($string)) {
+            throw new OutOfBoundsException('Line ' . $line_number . ' is not found');
+        }
+
+        return $offset;
+    }
+
+    private static function processDeprecatedAttribute(
+        DOMAttr $attribute,
+        string $file_contents,
+        self $config,
+        string $config_path,
+    ): void {
+        $line = $attribute->getLineNo();
+        assert($line > 0); // getLineNo() always returns non-zero for nodes loaded from file
+
+        $offset = self::lineNumberToByteOffset($file_contents, $line);
+        $attribute_start = strrpos($file_contents, $attribute->name, $offset - strlen($file_contents)) ?: 0;
+        $attribute_end = $attribute_start + strlen($attribute->name) - 1;
+
+        $config->config_issues[] = new ConfigIssue(
+            'Attribute "' . $attribute->name . '" is deprecated '
+            . 'and is going to be removed in the next major version',
+            new Raw(
+                $file_contents,
+                $config_path,
+                basename($config_path),
+                $attribute_start,
+                $attribute_end,
+            ),
+        );
+    }
+
+    private static function processDeprecatedElement(
+        DOMElement $deprecated_element_xml,
+        string $file_contents,
+        self $config,
+        string $config_path,
+    ): void {
+        $line = $deprecated_element_xml->getLineNo();
+        assert($line > 0);
+
+        $offset = self::lineNumberToByteOffset($file_contents, $line);
+        $element_start = strpos($file_contents, $deprecated_element_xml->localName, $offset) ?: 0;
+        $element_end = $element_start + strlen($deprecated_element_xml->localName) - 1;
+
+        $config->config_issues[] = new ConfigIssue(
+            'Element "' . $deprecated_element_xml->localName . '" is deprecated '
+            . 'and is going to be removed in the next major version',
+            new Raw(
+                $file_contents,
+                $config_path,
+                basename($config_path),
+                $element_start,
+                $element_end,
+            ),
+        );
+    }
+
+    private static function processConfigDeprecations(
+        self $config,
+        DOMDocument $dom_document,
+        string $file_contents,
+        string $config_path,
+    ): void {
+        $config->config_issues = [];
+
+        // Attributes to be removed in the next major version
+        $deprecated_attributes = [];
+
+        /** @var list<string> */
+        $deprecated_elements = ['disableExtensions'];
+
+        $psalm_element_item = $dom_document->getElementsByTagName('psalm')->item(0);
+        assert($psalm_element_item !== null);
+        $attributes = $psalm_element_item->attributes;
+
+        foreach ($attributes as $attribute) {
+            if (in_array($attribute->name, $deprecated_attributes, true)) {
+                self::processDeprecatedAttribute($attribute, $file_contents, $config, $config_path);
+            }
+        }
+
+        foreach ($deprecated_elements as $deprecated_element) {
+            $deprecated_elements_xml = $dom_document->getElementsByTagNameNS(
+                self::CONFIG_NAMESPACE,
+                $deprecated_element,
+            );
+            if ($deprecated_elements_xml->length) {
+                $deprecated_element_xml = $deprecated_elements_xml->item(0);
+                self::processDeprecatedElement($deprecated_element_xml, $file_contents, $config, $config_path);
+            }
+        }
+    }
+
+    /**
+     * The extensions a composer.json declares: those it requires (also for development), suggests, provides or
+     * replaces, and those installed packages provide or replace (the polyfills). For the project, those of any
+     * installed package; for a package of a monorepo, those of the packages it requires, directly or through the
+     * packages they require.
+     *
+     * @param array<array-key, mixed> $composer_json
+     * @param array<lowercase-string, array{require: list<lowercase-string>, extensions: array<string, true>}>
+     *     $installed_packages
+     * @return array<string, true>
+     * @psalm-pure
+     */
+    private static function getDeclaredExtensions(
+        array $composer_json,
+        array $installed_packages,
+        bool $is_project,
+    ): array {
+        $extensions = [];
+        $required = [];
+        foreach (['require', 'require-dev', 'suggest', 'provide', 'replace'] as $key) {
+            if (!isset($composer_json[$key]) || !is_array($composer_json[$key])) {
+                continue;
+            }
+
+            foreach (array_keys($composer_json[$key]) as $name) {
+                $name = strtolower((string) $name);
+                if (str_starts_with($name, 'ext-')) {
+                    $extensions[substr($name, 4)] = true;
+                } elseif ($key === 'require' || $key === 'require-dev') {
+                    $required[] = $name;
+                }
+            }
+        }
+
+        $reached = [];
+        if ($is_project) {
+            $reached = $installed_packages;
+        } else {
+            while ($required !== []) {
+                $name = array_pop($required);
+                if (isset($reached[$name]) || !isset($installed_packages[$name])) {
+                    continue;
+                }
+
+                $reached[$name] = $installed_packages[$name];
+                $required = [...$required, ...$installed_packages[$name]['require']];
+            }
+        }
+
+        foreach ($reached as $package) {
+            $extensions += $package['extensions'];
+        }
+
+        return $extensions;
+    }
+
+    /**
+     * The packages installed in a project, from its installed.json, or else its composer.lock, by lowercase name,
+     * and by the names of the packages they provide or replace: the packages they require and the extensions they
+     * provide or replace.
+     *
+     * @return array<lowercase-string, array{require: list<lowercase-string>, extensions: array<string, true>}>
+     */
+    private static function readComposerPackages(string $base_dir, string $vendor_dir): array
+    {
+        $installed_path = $vendor_dir . DIRECTORY_SEPARATOR . 'composer' . DIRECTORY_SEPARATOR . 'installed.json';
+        foreach ([$installed_path, Composer::getLockFilePath($base_dir)] as $path) {
+            if (!is_file($path)) {
+                continue;
+            }
+
+            $installed = json_decode((string) file_get_contents($path), true);
+            if (!is_array($installed)) {
+                continue;
+            }
+
+            $packages = [];
+            if (isset($installed['packages']) && is_array($installed['packages'])) {
+                $packages = $installed['packages'];
+                if (isset($installed['packages-dev']) && is_array($installed['packages-dev'])) {
+                    $packages = [...$packages, ...$installed['packages-dev']];
+                }
+            } elseif (array_is_list($installed)) {
+                // the installed.json of Composer 1
+                $packages = $installed;
+            }
+
+            $by_name = [];
+            $by_alias = [];
+            foreach (array_filter($packages, is_array(...)) as $package) {
+                if (!isset($package['name']) || !is_string($package['name'])) {
+                    continue;
+                }
+
+                $require = [];
+                if (isset($package['require']) && is_array($package['require'])) {
+                    foreach (array_keys($package['require']) as $name) {
+                        $require[] = strtolower((string) $name);
+                    }
+                }
+
+                $extensions = [];
+                $aliases = [];
+                foreach (['provide', 'replace'] as $key) {
+                    if (!isset($package[$key]) || !is_array($package[$key])) {
+                        continue;
+                    }
+
+                    foreach (array_keys($package[$key]) as $name) {
+                        $name = strtolower((string) $name);
+                        if (str_starts_with($name, 'ext-')) {
+                            $extensions[substr($name, 4)] = true;
+                        } else {
+                            $aliases[] = $name;
+                        }
+                    }
+                }
+
+                $entry = ['require' => $require, 'extensions' => $extensions];
+                $by_name[strtolower($package['name'])] = $entry;
+                foreach ($aliases as $alias) {
+                    $by_alias[$alias] ??= $entry;
+                }
+            }
+
+            return $by_name + $by_alias;
+        }
+
+        return [];
+    }
+
+    /**
+     * The vendor-dir of a composer.json in $base_dir, or vendor
+     *
+     * @param array<array-key, mixed>|null $composer_json
+     */
+    private static function getVendorDir(?array $composer_json, string $base_dir): string
+    {
+        $vendor_dir = isset($composer_json['config']['vendor-dir'])
+            && is_string($composer_json['config']['vendor-dir'])
+                ? $composer_json['config']['vendor-dir']
+                : 'vendor';
+
+        return Path::makeAbsolute($vendor_dir, $base_dir);
+    }
+
+    /**
+     * @param non-empty-string $file_contents
+     * @psalm-suppress MixedAssignment
+     * @throws ConfigException
+     */
+    private static function fromXmlAndPaths(
+        string $base_dir,
+        string $file_contents,
+        string $current_dir,
+        ?string $config_path,
+    ): self {
+        $config = new static();
+
+        $dom_document = self::loadDomDocument($base_dir, $file_contents);
+
+        if (null !== $config_path) {
+            self::processConfigDeprecations(
+                $config,
+                $dom_document,
+                $file_contents,
+                $config_path,
+            );
+        }
+
+        $config_xml = simplexml_import_dom($dom_document);
+
+        $booleanAttributes = [
+            'arrayCache' => 'array_cache',
+            'useDocblockTypes' => 'use_docblock_types',
+            'useDocblockPropertyTypes' => 'use_docblock_property_types',
+            'docblockPropertyTypesSealProperties' => 'docblock_property_types_seal_properties',
+            'throwExceptionOnError' => 'throw_exception',
+            'hideExternalErrors' => 'hide_external_errors',
+            'hideAllErrorsExceptPassedFiles' => 'hide_all_errors_except_passed_files',
+            'resolveFromConfigFile' => 'resolve_from_config_file',
+            'allowFileIncludes' => 'allow_includes',
+            'ignoreIncludeSideEffects' => 'ignore_include_side_effects',
+            'respectIncludeOnce' => 'respect_include_once',
+            'strictBinaryOperands' => 'strict_binary_operands',
+            'allowBoolToLiteralBoolComparison' => 'allow_bool_to_literal_bool_comparison',
+            'strictNullableComparison' => 'strict_nullable_comparison',
+            'rememberPropertyAssignmentsAfterCall' => 'remember_property_assignments_after_call',
+            'disableVarParsing' => 'disable_var_parsing',
+            'allowStringToStandInForClass' => 'allow_string_standin_for_class',
+            'disableSuppressAll' => 'disable_suppress_all',
+            'usePhpDocMethodsWithoutMagicCall' => 'use_phpdoc_method_without_magic_or_parent',
+            'usePhpDocPropertiesWithoutMagicCall' => 'use_phpdoc_property_without_magic_or_parent',
+            'memoizeMethodCallResults' => 'memoize_method_calls',
+            'hoistConstants' => 'hoist_constants',
+            'addParamDefaultToDocblockType' => 'add_param_default_to_docblock_type',
+            'checkForThrowsDocblock' => 'check_for_throws_docblock',
+            'checkForThrowsInGlobalScope' => 'check_for_throws_in_global_scope',
+            'ignoreInternalFunctionFalseReturn' => 'ignore_internal_falsable_issues',
+            'ignoreInternalFunctionNullReturn' => 'ignore_internal_nullable_issues',
+            'includePhpVersionsInErrorBaseline' => 'include_php_versions_in_error_baseline',
+            'ensureArrayStringOffsetsExist' => 'ensure_array_string_offsets_exist',
+            'ensureArrayIntOffsetsExist' => 'ensure_array_int_offsets_exist',
+            'strictOptionalCallableParams' => 'strict_optional_callable_params',
+            'ensureOverrideAttribute' => 'ensure_override_attribute',
+            'suggestPurityAnnotations' => 'suggest_purity_annotations',
+            'assumeGettersMutationFree' => 'assume_getters_mutation_free',
+            'reportMixedIssues' => 'show_mixed_issues',
+            'skipChecksOnUnresolvableIncludes' => 'skip_checks_on_unresolvable_includes',
+            'sealAllMethods' => 'seal_all_methods',
+            'sealAllProperties' => 'seal_all_properties',
+            'runTaintAnalysis' => 'run_taint_analysis',
+            'usePhpStormMetaPath' => 'use_phpstorm_meta_path',
+            'loadLibraryStubs' => 'load_library_stubs',
+            'loadLibraryPlugins' => 'load_library_plugins',
+            'allowInternalNamedArgumentsCalls' => 'allow_internal_named_arg_calls',
+            'allowNamedArgumentCalls' => 'allow_named_arg_calls',
+            'findUnusedPsalmSuppress' => 'find_unused_psalm_suppress',
+            'markAllNonInternalCodeAsApi' => 'mark_all_non_internal_code_as_api',
+            'findUnusedBaselineEntry' => 'find_unused_baseline_entry',
+            'allowAddBaselineEntries' => 'allow_add_baseline_entries',
+            'findUnusedIssueHandlerSuppression' => 'find_unused_issue_handler_suppression',
+            'reportInfo' => 'report_info',
+            'restrictReturnTypes' => 'restrict_return_types',
+            'limitMethodComplexity' => 'limit_method_complexity',
+        ];
+
+        foreach ($booleanAttributes as $xmlName => $internalName) {
+            if (isset($config_xml[$xmlName])) {
+                $attribute_text = (string) $config_xml[$xmlName];
+                $config->setBooleanAttribute(
+                    $internalName,
+                    $attribute_text === 'true' || $attribute_text === '1',
+                );
+            }
+        }
+
+        $config->source_filename = $config_path;
+        if ($config->resolve_from_config_file) {
+            $config->base_dir = $base_dir;
+        } else {
+            $config->base_dir = $current_dir;
+            $base_dir = $current_dir;
+        }
+
+        $composer_json_path = Composer::getJsonFilePath($config->base_dir);
+
+        $composer_json = null;
+        if (file_exists($composer_json_path)) {
+            $composer_json_contents = file_get_contents($composer_json_path);
+            assert($composer_json_contents !== false);
+            $composer_json = json_decode($composer_json_contents, true, 512, JSON_THROW_ON_ERROR);
+            if (!is_array($composer_json)) {
+                throw new UnexpectedValueException('Invalid composer.json at ' . $composer_json_path);
+            }
+        }
+        $required_extensions = [];
+        foreach (($composer_json["require"] ?? []) as $required => $_) {
+            if (str_starts_with((string) $required, "ext-")) {
+                $required_extensions[strtolower(substr((string) $required, 4))] = true;
+            }
+        }
+        foreach ($required_extensions as $required_ext => $_) {
+            if (array_key_exists($required_ext, $config->php_extensions)) {
+                $config->php_extensions[$required_ext] = true;
+            } else {
+                $config->php_extensions_not_supported[$required_ext] = true;
+            }
+        }
+
+        if ($composer_json !== null) {
+            $config->installed_composer_packages = self::readComposerPackages(
+                $config->base_dir,
+                $config->getProjectVendorDir(),
+            );
+            $config->declared_extensions = self::getDeclaredExtensions(
+                $composer_json,
+                $config->installed_composer_packages,
+                true,
+            );
+            $config->lowest_composer_php_version_id = self::getLowestPhpVersionId($composer_json);
+        }
+
+        if (isset($config_xml->enableExtensions) && isset($config_xml->enableExtensions->extension)) {
+            foreach ($config_xml->enableExtensions->extension as $extension) {
+                assert(isset($extension["name"]));
+                $extensionName = (string) $extension["name"];
+                assert(array_key_exists($extensionName, $config->php_extensions));
+                $config->php_extensions[$extensionName] = true;
+                $config->enabled_extensions[strtolower($extensionName)] = true;
+                if ($config->declared_extensions !== null) {
+                    $config->declared_extensions[strtolower($extensionName)] = true;
+                }
+            }
+        }
+
+        if (isset($config_xml['phpVersion'])) {
+            $config->configured_php_version = (string) $config_xml['phpVersion'];
+        }
+
+        if (isset($config_xml['autoloader'])) {
+            $autoloader = (string) $config_xml['autoloader'];
+            $autoloader_path = $config->base_dir . DIRECTORY_SEPARATOR . $autoloader;
+
+            if (!file_exists($autoloader_path)) {
+                // in here for legacy reasons where people put absolute paths but psalm resolved it relative
+                if ($autoloader[0] === '/') {
+                    $autoloader_path = $autoloader;
+                }
+
+                if (!file_exists($autoloader_path)) {
+                    throw new ConfigException('Cannot locate autoloader');
+                }
+            }
+
+            $config->autoloader = (string) realpath($autoloader_path);
+        }
+
+        $no_cache = false;
+        if (isset($config_xml['noCache'])) {
+            $no_cache = (string) $config_xml['noCache'];
+            $no_cache = $no_cache === '1' || $no_cache === 'true';
+        }
+        if ($no_cache) {
+            $config->cache_directory = null;
+        } elseif (isset($config_xml['cacheDirectory'])) {
+            $config->cache_directory = (string)$config_xml['cacheDirectory'];
+        } else {
+            $config->cache_directory = self::getDefaultCacheDirectory();
+        }
+
+        $config->global_cache_directory = $config->cache_directory;
+
+        if ($config->global_cache_directory !== null) {
+            $searched_cache_directory = realpath(Path::makeAbsolute($config->global_cache_directory, $base_dir));
+
+            if ($searched_cache_directory !== false) {
+                $config->searched_cache_directory = $searched_cache_directory . DIRECTORY_SEPARATOR;
+            }
+        }
+
+        if ($config->cache_directory !== null) {
+            $config->cache_directory .= DIRECTORY_SEPARATOR . hash('xxh3', $base_dir);
+        }
+
+        if (isset($config_xml['serializer'])) {
+            $attribute_text = (string) $config_xml['serializer'];
+            $config->use_igbinary = $attribute_text === 'igbinary';
+            if ($config->use_igbinary
+                && (
+                    !function_exists('igbinary_serialize')
+                    || !function_exists('igbinary_unserialize')
+                )
+            ) {
+                $config->use_igbinary = false;
+                $config->config_warnings[] = 'ext-igbinary is missing, using the PHP serializer'
+                    . ' (serializer="igbinary" in the config)';
+            }
+        } elseif ($igbinary_version = phpversion('igbinary')) {
+            $config->use_igbinary = version_compare($igbinary_version, '2.0.5') >= 0;
+        }
+
+        $config->compressor = self::resolveCompressor(
+            (string) ($config_xml['compressor'] ?? 'auto'),
+            $config->config_warnings,
+        );
+
+        if (isset($config_xml['findUnusedCode'])) {
+            $attribute_text = (string) $config_xml['findUnusedCode'];
+            $config->find_unused_code = $attribute_text === 'true' || $attribute_text === '1';
+            $config->find_unused_variables = $config->find_unused_code;
+        }
+
+        if (isset($config_xml['disallowLiteralKeysOnUnshapedArrays'])) {
+            $attribute_text = (string) $config_xml['disallowLiteralKeysOnUnshapedArrays'];
+            $config->literal_array_key_check = $attribute_text === 'true' || $attribute_text === '1';
+        }
+
+        if (isset($config_xml['allFunctionsGlobal'])) {
+            $attribute_text = (string) $config_xml['allFunctionsGlobal'];
+            $config->all_functions_global = $attribute_text === 'true' || $attribute_text === '1';
+        }
+
+        if (isset($config_xml['allConstantsGlobal'])) {
+            $attribute_text = (string) $config_xml['allConstantsGlobal'];
+            $config->all_constants_global = $attribute_text === 'true' || $attribute_text === '1';
+        }
+
+        if (isset($config_xml['forceJit'])) {
+            $attribute_text = (string) $config_xml['forceJit'];
+            $config->force_jit = $attribute_text === 'true' || $attribute_text === '1';
+        }
+
+        if (isset($config_xml['findUnusedVariablesAndParams'])) {
+            $attribute_text = (string) $config_xml['findUnusedVariablesAndParams'];
+            $config->find_unused_variables = $attribute_text === 'true' || $attribute_text === '1';
+        }
+
+        if (isset($config_xml['errorLevel'])) {
+            $attribute_text = (int) $config_xml['errorLevel'];
+
+            if (!in_array($attribute_text, [1, 2, 3, 4, 5, 6, 7, 8], true)) {
+                throw new ConfigException(
+                    'Invalid error level ' . $config_xml['errorLevel'],
+                );
+            }
+
+            $config->level = $attribute_text;
+        } else {
+            $config->level = 2;
+        }
+
+        // turn on unused variable detection in level 1
+        if (!isset($config_xml['findUnusedCode'])
+            && !isset($config_xml['findUnusedVariablesAndParams'])
+            && $config->level === 1
+            && $config->show_mixed_issues !== false
+        ) {
+            $config->find_unused_variables = true;
+        }
+
+        if (isset($config_xml['errorBaseline'])) {
+            $attribute_text = (string) $config_xml['errorBaseline'];
+            $config->error_baseline = $attribute_text;
+        }
+
+        if (isset($config_xml['maxStringLength'])) {
+            $attribute_text = (int)$config_xml['maxStringLength'];
+            $config->max_string_length = $attribute_text;
+        }
+
+        if (isset($config_xml['maxShapedArraySize'])) {
+            $attribute_text = (int)$config_xml['maxShapedArraySize'];
+            $config->max_shaped_array_size = $attribute_text;
+        }
+
+        if (isset($config_xml['maxDisjointShapes'])) {
+            $attribute_text = (int)$config_xml['maxDisjointShapes'];
+            $config->max_disjoint_shapes = $attribute_text;
+        }
+
+        if (isset($config_xml['longScanWarning'])) {
+            $attribute_text = (float)$config_xml['longScanWarning'];
+            $config->long_scan_warning = $attribute_text;
+        }
+
+        if (isset($config_xml['minTypeCoverage'])) {
+            $config->min_type_coverage = (float) $config_xml['minTypeCoverage'];
+        }
+
+        if (isset($config_xml['inferPropertyTypesFromConstructor'])) {
+            $attribute_text = (string) $config_xml['inferPropertyTypesFromConstructor'];
+            $config->infer_property_types_from_constructor = $attribute_text === 'true' || $attribute_text === '1';
+        }
+
+        if (isset($config_xml['triggerErrorExits'])) {
+            $attribute_text = (string) $config_xml['triggerErrorExits'];
+            if ($attribute_text === 'always' || $attribute_text === 'never') {
+                $config->trigger_error_exits = $attribute_text;
+            }
+        }
+
+        if (isset($config_xml->projectFiles)) {
+            $project_files_xml = $config_xml->projectFiles;
+            $config->project_files = self::loadWithContext(
+                '<projectFiles>',
+                static fn(): ProjectFileFilter => ProjectFileFilter::loadFromXMLElement(
+                    $project_files_xml,
+                    $base_dir,
+                    true,
+                ),
+            );
+        }
+
+        // any paths passed via CLI should be added to the projectFiles
+        // as they're getting analyzed like if they are part of the project
+        // ProjectAnalyzer::getInstance()->check_paths_files is not populated at this point in time
+
+        $paths_to_check = null;
+
+        global $argv;
+
+        // Only the CLI entry points read the arguments of the process: a host that loads a config as a library
+        // (PHPUnit, ParaTest, a Symfony console) has arguments of its own, and CliUtils exits on one it can't resolve.
+        // Hack for Symfonys own argv resolution.
+        // @see https://github.com/vimeo/psalm/issues/10465
+        if (self::$add_command_line_paths && basename($argv[0] ?? '') !== 'psalm-plugin') {
+            // reading STDIN here would consume it before Psalm restarts, so the paths of `psalm -` are left out
+            $paths_to_check = CliUtils::getPathsToCheck(null, false);
+        }
+
+        if ($paths_to_check !== null) {
+            $paths_to_add_to_project_files = [];
+            foreach ($paths_to_check as $path) {
+                // if we have an .xml arg here, the files passed are invalid
+                // valid cases (in which we don't want to add CLI passed files to projectFiles though)
+                // are e.g. if running phpunit tests for psalm itself
+                if (str_ends_with($path, '.xml')) {
+                    $paths_to_add_to_project_files = [];
+                    break;
+                }
+
+                // we need an absolute path for checks
+                if (Path::isRelative($path)) {
+                    $prospective_path = $base_dir . DIRECTORY_SEPARATOR . $path;
+                } else {
+                    $prospective_path = $path;
+                }
+
+                // will report an error when config is loaded anyway
+                if (!file_exists($prospective_path)) {
+                    continue;
+                }
+
+                if ($config->isInProjectDirs($prospective_path)) {
+                    continue;
+                }
+
+                $paths_to_add_to_project_files[] = $prospective_path;
+            }
+
+            if ($paths_to_add_to_project_files !== [] && !isset($config_xml->projectFiles)) {
+                if ($config_xml === null) {
+                    $config_xml = new SimpleXMLElement('<psalm/>');
+                }
+                $config_xml->addChild('projectFiles');
+            }
+
+            if ($paths_to_add_to_project_files !== [] && isset($config_xml->projectFiles)) {
+                foreach ($paths_to_add_to_project_files as $path) {
+                    if (is_dir($path)) {
+                        $child = $config_xml->projectFiles->addChild('directory');
+                    } else {
+                        $child = $config_xml->projectFiles->addChild('file');
+                    }
+
+                    $child->addAttribute('name', $path);
+                }
+
+                $project_files_xml = $config_xml->projectFiles;
+                $config->project_files = self::loadWithContext(
+                    '<projectFiles>',
+                    static fn(): ProjectFileFilter => ProjectFileFilter::loadFromXMLElement(
+                        $project_files_xml,
+                        $base_dir,
+                        true,
+                    ),
+                );
+            }
+        }
+
+        if (isset($config_xml->extraFiles)) {
+            $extra_files_xml = $config_xml->extraFiles;
+            $config->extra_files = self::loadWithContext(
+                '<extraFiles>',
+                static fn(): ProjectFileFilter => ProjectFileFilter::loadFromXMLElement(
+                    $extra_files_xml,
+                    $base_dir,
+                    true,
+                ),
+            );
+        }
+
+        if (isset($config_xml->taintAnalysis->ignoreFiles)) {
+            $taint_ignore_files_xml = $config_xml->taintAnalysis->ignoreFiles;
+            $config->taint_analysis_ignored_files = self::loadWithContext(
+                '<taintAnalysis><ignoreFiles>',
+                static fn(): TaintAnalysisFileFilter => TaintAnalysisFileFilter::loadFromXMLElement(
+                    $taint_ignore_files_xml,
+                    $base_dir,
+                    false,
+                ),
+            );
+        }
+
+        if (isset($config_xml->taintAnalysis->taints->taint)) {
+            $config->loadCustomTaints($config_xml->taintAnalysis->taints->taint);
+        }
+
+        if (isset($config_xml->fileExtensions->extension)) {
+            $config->file_extensions = [];
+
+            $config->loadFileExtensions($config_xml->fileExtensions->extension);
+        }
+
+        if (isset($config_xml->mockClasses) && isset($config_xml->mockClasses->class)) {
+            foreach ($config_xml->mockClasses->class as $mock_class) {
+                $config->mock_classes[] = strtolower((string)$mock_class['name']);
+            }
+        }
+
+        if (isset($config_xml->universalObjectCrates) && isset($config_xml->universalObjectCrates->class)) {
+            foreach ($config_xml->universalObjectCrates->class as $universal_object_crate) {
+                $classString = (string) $universal_object_crate['name'];
+                $config->addUniversalObjectCrate($classString);
+            }
+        }
+
+        if (isset($config_xml->ignoreExceptions)) {
+            if (isset($config_xml->ignoreExceptions->class)) {
+                foreach ($config_xml->ignoreExceptions->class as $exception_class) {
+                    $exception_name = (string) $exception_class['name'];
+                    $global_attribute_text = (string) $exception_class['onlyGlobalScope'];
+                    if ($global_attribute_text !== 'true' && $global_attribute_text !== '1') {
+                        $config->ignored_exceptions[$exception_name] = true;
+                    }
+                    $config->ignored_exceptions_in_global_scope[$exception_name] = true;
+                }
+            }
+            if (isset($config_xml->ignoreExceptions->classAndDescendants)) {
+                foreach ($config_xml->ignoreExceptions->classAndDescendants as $exception_class) {
+                    $exception_name = (string) $exception_class['name'];
+                    $global_attribute_text = (string) $exception_class['onlyGlobalScope'];
+                    if ($global_attribute_text !== 'true' && $global_attribute_text !== '1') {
+                        $config->ignored_exceptions_and_descendants[$exception_name] = true;
+                    }
+                    $config->ignored_exceptions_and_descendants_in_global_scope[$exception_name] = true;
+                }
+            }
+        }
+
+        if (isset($config_xml->unsuppressibleIssues) && isset($config_xml->unsuppressibleIssues->issue)) {
+            foreach ($config_xml->unsuppressibleIssues->issue as $unsuppressible_issue) {
+                $config->addUnsuppressibleIssue((string) $unsuppressible_issue['name']);
+            }
+        }
+
+        if (isset($config_xml->forbiddenFunctions) && isset($config_xml->forbiddenFunctions->function)) {
+            foreach ($config_xml->forbiddenFunctions->function as $forbidden_function) {
+                $forbidden_name = strtolower(ltrim((string) $forbidden_function['name'], '\\'));
+                $config->forbidden_functions[$forbidden_name] = true;
+
+                if (isset($forbidden_function['message'])) {
+                    $config->forbidden_function_messages[$forbidden_name] = (string) $forbidden_function['message'];
+                }
+            }
+        }
+
+        if (isset($config_xml->forbiddenConstants) && isset($config_xml->forbiddenConstants->constant)) {
+            foreach ($config_xml->forbiddenConstants->constant as $forbidden_function) {
+                $config->forbidden_constants[(string) $forbidden_function['name']] = true;
+            }
+        }
+
+        if (isset($config_xml->stubs)) {
+            // the files and directories are registered in the order they are listed, as a stub may need another
+            foreach ($config_xml->stubs->children() ?? [] as $stub) {
+                if ($stub->getName() === 'file') {
+                    $stub_file_name = (string)$stub['name'];
+                    if (!Path::isAbsolute($stub_file_name)) {
+                        $stub_file_name = $config->base_dir . DIRECTORY_SEPARATOR . $stub_file_name;
+                    }
+                    $file_path = realpath($stub_file_name);
+
+                    if (!$file_path) {
+                        throw new ConfigException('Cannot resolve stubfile path ' . $stub_file_name);
+                    }
+
+                    $config->addStubFileFromXml($file_path, $stub);
+                } elseif ($stub->getName() === 'directory') {
+                    $stub_directory_name = (string)$stub['name'];
+                    if (!Path::isAbsolute($stub_directory_name)) {
+                        $stub_directory_name = $config->base_dir . DIRECTORY_SEPARATOR . $stub_directory_name;
+                    }
+                    $directory_path = realpath($stub_directory_name);
+
+                    if ($directory_path === false || !is_dir($directory_path)) {
+                        throw new ConfigException('Cannot resolve stubs directory path ' . $stub_directory_name);
+                    }
+
+                    $stub_file_paths = [];
+                    foreach (new RecursiveIteratorIterator(
+                        new RecursiveDirectoryIterator($directory_path, FilesystemIterator::SKIP_DOTS),
+                    ) as $file) {
+                        assert($file instanceof SplFileInfo);
+                        if (in_array($file->getExtension(), ['php', 'phpstub'], true)) {
+                            $stub_file_paths[] = $file->getPathname();
+                        }
+                    }
+
+                    // a stub may use the classes of another one, so keep the order the same on every machine
+                    sort($stub_file_paths);
+
+                    foreach ($stub_file_paths as $file_path) {
+                        $config->addStubFileFromXml($file_path, $stub);
+                    }
+                }
+            }
+        }
+
+        // this plugin loading system borrows heavily from etsy/phan
+        if (isset($config_xml->plugins)) {
+            if (isset($config_xml->plugins->plugin)) {
+                foreach ($config_xml->plugins->plugin as $plugin) {
+                    $plugin_file_name = (string) $plugin['filename'];
+
+                    $path = Path::isAbsolute($plugin_file_name)
+                        ? $plugin_file_name
+                        : $config->base_dir . DIRECTORY_SEPARATOR . $plugin_file_name;
+
+                    $config->addPluginPath($path);
+                }
+            }
+            if (isset($config_xml->plugins->pluginClass)) {
+                foreach ($config_xml->plugins->pluginClass as $plugin) {
+                    $plugin_class_name = $plugin['class'];
+                    // any child elements are used as plugin configuration
+                    $plugin_config = null;
+                    if ($plugin->count()) {
+                        $plugin_config = $plugin->children();
+                    }
+
+                    $config->addPluginClass((string) $plugin_class_name, $plugin_config);
+                }
+            }
+        }
+
+        if ($config->load_library_plugins) {
+            $vendor_dir = (string) ($composer_json['config']['vendor-dir'] ?? 'vendor');
+            $library_plugin_classes = [...self::getLibraryPluginClasses(
+                Path::isAbsolute($vendor_dir) ? $vendor_dir : $config->base_dir . DIRECTORY_SEPARATOR . $vendor_dir,
+            )];
+
+            foreach (['require', 'require-dev'] as $section) {
+                foreach ($composer_json[$section] ?? [] as $package => $_) {
+                    $plugin_class_name = self::getFirstPartyPluginClass(strtolower((string) $package));
+                    if ($plugin_class_name !== null) {
+                        $library_plugin_classes[] = $plugin_class_name;
+                    }
+                }
+            }
+
+            foreach ($library_plugin_classes as $plugin_class_name) {
+                if (!array_any(
+                    $config->plugin_classes,
+                    static fn(array $plugin): bool =>
+                        strtolower(ltrim($plugin['class'], '\\')) === strtolower($plugin_class_name),
+                )) {
+                    $config->addPluginClass($plugin_class_name);
+                }
+            }
+        }
+
+        if (isset($config_xml->issueHandlers)) {
+            foreach ($config_xml->issueHandlers as $issue_handlers) {
+                $issue_handler_children = $issue_handlers->children();
+                if ($issue_handler_children) {
+                    foreach ($issue_handler_children as $key => $issue_handler) {
+                        $handled_issue = $key === 'PluginIssue' ? (string) $issue_handler['name'] : $key;
+
+                        $loaded_handler = self::loadWithContext(
+                            $key === 'PluginIssue' ? '<PluginIssue name="' . $handled_issue . '">' : '<' . $key . '>',
+                            static fn(): IssueHandler => IssueHandler::loadFromXMLElement($issue_handler, $base_dir),
+                        );
+
+                        // an issue named twice keeps what both elements say
+                        if (isset($config->issue_handlers[$handled_issue])) {
+                            $config->issue_handlers[$handled_issue]->mergeLater(
+                                $loaded_handler,
+                                isset($issue_handler['errorLevel']),
+                            );
+                        } else {
+                            $config->issue_handlers[$handled_issue] = $loaded_handler;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (isset($config_xml->globals) && isset($config_xml->globals->var)) {
+            foreach ($config_xml->globals->var as $var) {
+                $config->globals['$' . (string) $var['name']] = (string) $var['type'];
+            }
+        }
+
+        if (isset($config_xml['threads'])) {
+            $config->threads = max(1, (int)$config_xml['threads']);
+            $config->scan_threads = $config->threads;
+        }
+
+        if (isset($config_xml['scanThreads'])) {
+            $config->scan_threads = max(1, (int)$config_xml['scanThreads']);
+        }
+
+        return $config;
+    }
+
+    /**
+     * The first-party plugin of a library composer.json requires (see loadLibraryPlugins): that of any Symfony
+     * package but the polyfills, which libraries require without using Symfony
+     *
+     * @psalm-pure
+     */
+    private static function getFirstPartyPluginClass(string $package): ?string
+    {
+        if (str_starts_with($package, 'symfony/') && !str_starts_with($package, 'symfony/polyfill-')) {
+            return 'Psalm\SymfonyPsalmPlugin\Plugin';
+        }
+
+        return self::FIRST_PARTY_PLUGINS[$package] ?? null;
+    }
+
+    /**
+     * @psalm-capabilities read-props
+     */
+    public static function getInstance(): Config
+    {
+        if (self::$instance) {
+            return self::$instance;
+        }
+
+        throw new UnexpectedValueException('No config initialized');
+    }
+
+    /**
+     * @param list<ClassLoader> $autoloaders
+     * @psalm-external-mutation-free
+     */
+    public function setComposerClassLoader(array $autoloaders): void
+    {
+        $this->autoloaders = $autoloaders;
+    }
+
+    /**
+     * The CLI entry points set this while they load the config
+     *
+     * @psalm-capabilities write-globals
+     */
+    public static function setAddCommandLinePaths(bool $add): void
+    {
+        self::$add_command_line_paths = $add;
+    }
+
+    /** @return array<string, IssueHandler> */
+    public function getIssueHandlers(): array
+    {
+        return $this->issue_handlers;
+    }
+
+    public function setAdvancedErrorLevel(string $issue_key, array $config, ?string $default_error_level = null): void
+    {
+        $this->issue_handlers[$issue_key] = new IssueHandler();
+        if ($default_error_level !== null) {
+            $this->issue_handlers[$issue_key]->setErrorLevel($default_error_level);
+        }
+        $this->issue_handlers[$issue_key]->setCustomLevels($config, $this->base_dir);
+    }
+
+    public function safeSetAdvancedErrorLevel(
+        string $issue_key,
+        array $config,
+        ?string $default_error_level = null,
+    ): void {
+        if (!isset($this->issue_handlers[$issue_key])) {
+            $this->setAdvancedErrorLevel($issue_key, $config, $default_error_level);
+        }
+    }
+
+    /**
+     * @psalm-capabilities read-props|write-this-props|write-refs
+     */
+    public function setCustomErrorLevel(string $issue_key, string $error_level): void
+    {
+        $this->issue_handlers[$issue_key] = new IssueHandler();
+        $this->issue_handlers[$issue_key]->setErrorLevel($error_level);
+    }
+
+    /**
+     * @psalm-capabilities read-props|write-this-props|write-refs
+     */
+    public function safeSetCustomErrorLevel(string $issue_key, string $error_level): void
+    {
+        if (!isset($this->issue_handlers[$issue_key])) {
+            $this->setCustomErrorLevel($issue_key, $error_level);
+        }
+    }
+
+    /**
+     * @throws ConfigException if a taint's name isn't one, is a built-in taint's or is declared twice, or if an alias
+     *  isn't one of those of the built-in taints
+     */
+    private function loadCustomTaints(SimpleXMLElement $taints): void
+    {
+        // the aliases of built-in taints: the names of more than one kind
+        $aliases = [];
+        foreach (TaintKind::TAINT_NAMES as $name => $kinds) {
+            if (($kinds & ($kinds - 1)) !== 0) {
+                $aliases[$name] = true;
+            }
+        }
+
+        foreach ($taints as $taint) {
+            $name = (string) $taint['name'];
+            // a word, like the taints of the annotations, which can't start like a conditional taint or a complement
+            if (preg_match('/^[A-Za-z_][\w-]*$/', $name) !== 1) {
+                throw new ConfigException('Invalid custom taint name "' . $name . '"');
+            }
+
+            if (isset(TaintKind::TAINT_NAMES[$name])) {
+                throw new ConfigException('The custom taint "' . $name . '" has the name of a built-in taint');
+            }
+
+            // `@psalm-taint-sink none $param`: a parameter without sinks
+            if ($name === 'none') {
+                throw new ConfigException('A custom taint can\'t be named "none", which means no taint');
+            }
+
+            if (isset($this->custom_taints[$name])) {
+                throw new ConfigException('The custom taint "' . $name . '" is declared twice');
+            }
+
+            $this->custom_taints[$name] = [];
+            if (!isset($taint->alias)) {
+                continue;
+            }
+
+            foreach ($taint->alias as $alias) {
+                $alias_name = (string) $alias['name'];
+                if (!isset($aliases[$alias_name])) {
+                    throw new ConfigException(
+                        'The custom taint "' . $name . '" can only be added to an alias of built-in taints ('
+                        . implode(', ', array_keys($aliases)) . '), not to "' . $alias_name . '"',
+                    );
+                }
+
+                $this->custom_taints[$name][] = $alias_name;
+            }
+        }
+    }
+
+    /**
+     * @throws ConfigException if a Config file could not be found
+     */
+    private function loadFileExtensions(SimpleXMLElement $extensions): void
+    {
+        foreach ($extensions as $extension) {
+            $extension_name = (string) preg_replace('/^\.?/', '', (string) $extension['name'], 1);
+            $this->file_extensions[] = $extension_name;
+
+            if (isset($extension['scanner'])) {
+                $path = $this->base_dir . DIRECTORY_SEPARATOR . (string) $extension['scanner'];
+
+                if (!file_exists($path)) {
+                    throw new ConfigException('Error parsing config: cannot find file ' . $path);
+                }
+
+                $this->filetype_scanner_paths[$extension_name] = $path;
+            }
+
+            if (isset($extension['checker'])) {
+                $path = $this->base_dir . DIRECTORY_SEPARATOR . (string) $extension['checker'];
+
+                if (!file_exists($path)) {
+                    throw new ConfigException('Error parsing config: cannot find file ' . $path);
+                }
+
+                $this->filetype_analyzer_paths[$extension_name] = $path;
+            }
+        }
+    }
+
+    public function addPluginPath(string $path): void
+    {
+        if (!file_exists($path)) {
+            throw new InvalidArgumentException('Cannot find plugin file ' . $path);
+        }
+
+        $this->plugin_paths[] = $path;
+    }
+
+    /**
+     * @psalm-external-mutation-free
+     */
+    public function addPluginClass(string $class_name, ?SimpleXMLElement $plugin_config = null): void
+    {
+        $this->plugin_classes[] = ['class' => $class_name, 'config' => $plugin_config];
+    }
+
+    /** @return array<array{class:string, config:?SimpleXMLElement}> */
+    public function getPluginClasses(): array
+    {
+        return $this->plugin_classes;
+    }
+
+    /**
+     * What keys the storage caches on the plugins, known before they are loaded:
+     * - each plugin file;
+     * - for each plugin class, the files under the directory of its file, where its hooks usually are, and the
+     *   installed.json of the Composer vendor directory that provides it, which changes when Composer installs or
+     *   updates a package there.
+     *
+     * Each file counts by its contents, not its mtime: a CI job that runs composer install gets a new installed.json,
+     * and a fresh checkout new project files, with the same contents.
+     *
+     * @internal
+     * @return list<string>
+     */
+    public function getPluginCacheDependencies(): array
+    {
+        $dependencies = [];
+        $base_dir = realpath($this->base_dir);
+        if ($base_dir === false) {
+            $base_dir = $this->base_dir;
+        }
+
+        foreach ($this->plugin_paths as $path) {
+            $dependencies[] = $path . "\0" . (string) @hash_file('xxh128', $path);
+        }
+
+        foreach ($this->plugin_classes as $plugin_entry) {
+            $class = ltrim($plugin_entry['class'], '\\');
+            // the autoloaders loadPlugin() tries, in the same order
+            $file = $this->getComposerFilePathForClassLike($class);
+            foreach (ClassLoader::getRegisteredLoaders() as $loader) {
+                if ($file !== false) {
+                    break;
+                }
+                $file = $loader->findFile($class);
+            }
+
+            $dependencies[] = $class;
+            if ($file === false) {
+                continue;
+            }
+
+            // the paths of Composer's autoloader go through vendor/composer/../.., and a directory can have a short
+            // name on Windows
+            $real_file = realpath($file);
+            if ($real_file !== false) {
+                $file = $real_file;
+            }
+
+            $plugin_files = [$file];
+            // with a plugin class among the files of the project, or at its root, every change to the project, or to
+            // the cache, would be a change to the plugin
+            if (!$this->isInProjectDirs($file) && !Path::isBasePath(dirname($file), $base_dir)) {
+                $plugin_files = [];
+                /** @var RecursiveDirectoryIterator */
+                $iterator = new RecursiveIteratorIterator(
+                    new RecursiveDirectoryIterator(dirname($file), FilesystemIterator::SKIP_DOTS),
+                    RecursiveIteratorIterator::LEAVES_ONLY,
+                    RecursiveIteratorIterator::CATCH_GET_CHILD,
+                );
+                $iterator->rewind();
+
+                while ($iterator->valid()) {
+                    if ($iterator->isFile()) {
+                        $plugin_files[] = $iterator->getPathname();
+                    }
+
+                    $iterator->next();
+                }
+                sort($plugin_files);
+            }
+
+            foreach ($plugin_files as $plugin_file) {
+                $dependencies[] = $plugin_file . "\0" . (string) @hash_file('xxh128', $plugin_file);
+            }
+
+            for ($dir = dirname($file); dirname($dir) !== $dir; $dir = dirname($dir)) {
+                $installed = $dir . DIRECTORY_SEPARATOR . 'composer' . DIRECTORY_SEPARATOR . 'installed.json';
+                if (is_file($installed)) {
+                    $dependencies[] = $installed . "\0" . (string) @hash_file('xxh128', $installed);
+                    break;
+                }
+            }
+        }
+
+        return $dependencies;
+    }
+
+    /**
+     * The names the startup output shows for the enabled plugins:
+     * - `psalm/phpunit` for a class a Composer package declares (see stripPluginAffixes());
+     * - `MyPlugin` for any other class, `Acme\Foo\Plugin` when its short name is `Plugin`;
+     * - `plugins/a.php` for a file, relative to the base dir when inside it, as given otherwise.
+     *
+     * @internal
+     * @return list<string>
+     */
+    public function getPluginNames(): array
+    {
+        $package_by_class = [];
+        if ($this->plugin_classes !== []) {
+            $installed_paths = [];
+            foreach ([self::getPsalmInstalledJsonPath(), $this->getProjectInstalledJsonPath()] as $installed_path) {
+                $installed_paths[self::resolvePath($installed_path)] = $installed_path;
+            }
+
+            // the packages of the project win over the ones of Psalm's own installation
+            foreach ($installed_paths as $installed_path) {
+                foreach (self::readInstalledPackages($installed_path) as $package) {
+                    if ($package['plugin_class'] !== null) {
+                        $package_by_class[strtolower(ltrim($package['plugin_class'], '\\'))] = $package['name'];
+                    }
+                }
+            }
+        }
+
+        // a plugin is one class or one file, whatever it is called: the first spelling is shown
+        $names = [];
+        foreach ($this->plugin_classes as $plugin_entry) {
+            $class = ltrim($plugin_entry['class'], '\\');
+            $key = 'class:' . strtolower($class);
+            $package = $package_by_class[strtolower($class)] ?? null;
+            if ($package !== null) {
+                $names[$key] ??= self::stripPluginAffixes($package);
+                continue;
+            }
+
+            $last_separator = strrpos($class, '\\');
+            $short_name = $last_separator === false ? $class : substr($class, $last_separator + 1);
+            $names[$key] ??= strcasecmp($short_name, 'Plugin') === 0 ? $class : $short_name;
+        }
+
+        foreach ($this->plugin_paths as $path) {
+            $names['file:' . self::resolvePath($path)] ??= Path::isAbsolute($path)
+                ? $this->shortenFileName($path)
+                : $path;
+        }
+
+        return array_values($names);
+    }
+
+    /**
+     * The package name without the plugin/psalm affixes of its name, repeated ones included
+     * (`weirdan/doctrine-psalm-plugin` is `weirdan/doctrine`); the full name when nothing but an affix would remain
+     * (`foo/psalm-plugin`)
+     *
+     * @psalm-pure
+     */
+    private static function stripPluginAffixes(string $package_name): string
+    {
+        [$vendor, $name] = explode('/', $package_name, 2) + [1 => ''];
+        $name = (string) preg_replace('/^(?:(?:plugin|psalm)-)+|(?:-(?:plugin|psalm))+$/', '', $name);
+
+        return $name === '' || $name === 'plugin' || $name === 'psalm' ? $package_name : $vendor . '/' . $name;
+    }
+
+    public function processPluginFileExtensions(ProjectAnalyzer $projectAnalyzer): void
+    {
+        $projectAnalyzer->progress->debug('Process plugin adjustments...' . PHP_EOL);
+        $socket = new PluginFileExtensionsSocket($this);
+        foreach ($this->plugin_classes as $pluginClassEntry) {
+            $pluginClassName = $pluginClassEntry['class'];
+            $pluginConfig = $pluginClassEntry['config'];
+            $plugin = $this->loadPlugin($projectAnalyzer, $pluginClassName);
+            if (!$plugin instanceof PluginFileExtensionsInterface) {
+                continue;
+            }
+            try {
+                $plugin->processFileExtensions($socket, $pluginConfig);
+            } catch (Throwable $t) {
+                throw new ConfigException(
+                    'Failed to process plugin file extensions ' . $pluginClassName,
+                    1_635_800_581,
+                    $t,
+                );
+            }
+            $projectAnalyzer->progress->debug('Initialized plugin ' . $pluginClassName . ' successfully' . PHP_EOL);
+        }
+        // populate additional aspects after plugins have been initialized
+        foreach ($socket->getAdditionalFileExtensions() as $fileExtension) {
+            $this->file_extensions[] = $fileExtension;
+        }
+        foreach ($socket->getAdditionalFileTypeScanners() as $extension => $className) {
+            $this->filetype_scanners[$extension] = $className;
+        }
+        foreach ($socket->getAdditionalFileTypeAnalyzers() as $extension => $className) {
+            $this->filetype_analyzers[$extension] = $className;
+        }
+    }
+
+    /**
+     * The types of the issues the plugins can fix (see PluginFixableIssuesInterface)
+     *
+     * @internal
+     * @return list<string>
+     */
+    public function getPluginFixableIssueTypes(ProjectAnalyzer $project_analyzer): array
+    {
+        $issue_types = [];
+
+        foreach ($this->plugin_classes as $plugin_class_entry) {
+            $plugin_class_name = $plugin_class_entry['class'];
+            $plugin = $this->loadPlugin($project_analyzer, $plugin_class_name);
+            if (!$plugin instanceof PluginFixableIssuesInterface) {
+                continue;
+            }
+
+            try {
+                foreach ($plugin->getFixableIssues($plugin_class_entry['config']) as $issue_class) {
+                    $issue_types[] = self::getFixableIssueType($issue_class);
+                }
+            } catch (Throwable $t) {
+                throw new ConfigException(
+                    'Failed to get the fixable issues of plugin ' . $plugin_class_name,
+                    1_635_800_583,
+                    $t,
+                );
+            }
+        }
+
+        return $issue_types;
+    }
+
+    /**
+     * @param mixed $issue_class what a plugin declares, which Psalm may not have analysed
+     * @psalm-pure
+     */
+    private static function getFixableIssueType(mixed $issue_class): string
+    {
+        if (!is_string($issue_class)
+            || !is_a($issue_class, CodeIssue::class, true)
+            || (new ReflectionClass($issue_class))->isAbstract()
+        ) {
+            throw new UnexpectedValueException(
+                (is_string($issue_class) ? $issue_class : get_debug_type($issue_class))
+                . ' is not a concrete ' . CodeIssue::class . ' class',
+            );
+        }
+
+        return $issue_class::getIssueType();
+    }
+
+    /**
+     * Initialises all the plugins (done once the config is fully loaded)
+     */
+    public function initializePlugins(ProjectAnalyzer $project_analyzer): void
+    {
+        $codebase = $project_analyzer->getCodebase();
+
+        $project_analyzer->progress->debug('Initializing plugins...' . PHP_EOL);
+
+        $socket = new PluginRegistrationSocket($this, $codebase);
+        // initialize plugin classes earlier to let them hook into subsequent load process
+        foreach ($this->plugin_classes as $plugin_class_entry) {
+            $plugin_class_name = $plugin_class_entry['class'];
+            $plugin_config = $plugin_class_entry['config'];
+
+            $plugin = $this->loadPlugin($project_analyzer, $plugin_class_name);
+            if (!$plugin instanceof PluginEntryPointInterface) {
+                continue;
+            }
+
+            try {
+                $perf_start = Perf\Collector::$enabled ? Perf\Collector::nowNs() : 0;
+                $plugin($socket, $plugin_config);
+
+                if ($perf_start !== 0) {
+                    Perf\Collector::pluginInit($plugin_class_name, $perf_start);
+                }
+            } catch (Throwable $t) {
+                throw new ConfigException(
+                    'Failed to invoke plugin ' . $plugin_class_name,
+                    1_635_800_582,
+                    $t,
+                );
+            }
+
+            $project_analyzer->progress->debug('Initialized plugin ' . $plugin_class_name . ' successfully' . PHP_EOL);
+        }
+
+        foreach ($this->filetype_scanner_paths as $extension => $path) {
+            $fq_class_name = $this->getPluginClassForPath(
+                $codebase,
+                $path,
+                FileScanner::class,
+            );
+
+            self::requirePath($path);
+
+            $this->filetype_scanners[$extension] = $fq_class_name;
+        }
+
+        foreach ($this->filetype_analyzer_paths as $extension => $path) {
+            $fq_class_name = $this->getPluginClassForPath(
+                $codebase,
+                $path,
+                FileAnalyzer::class,
+            );
+
+            self::requirePath($path);
+
+            $this->filetype_analyzers[$extension] = $fq_class_name;
+        }
+
+        foreach ($this->plugin_paths as $path) {
+            try {
+                $perf_start = Perf\Collector::$enabled ? Perf\Collector::nowNs() : 0;
+                $plugin = new FileBasedPluginAdapter($path, $this, $codebase);
+                $plugin($socket);
+
+                if ($perf_start !== 0) {
+                    $declared = array_values(ClassLikeAnalyzer::getClassesForFile(
+                        $codebase,
+                        str_replace(['/', '\\'], DIRECTORY_SEPARATOR, $path),
+                    ));
+                    Perf\Collector::pluginInit($declared[0] ?? $path, $perf_start);
+                }
+            } catch (Throwable $e) {
+                throw new ConfigException('Failed to load plugin ' . $path, 0, $e);
+            }
+        }
+
+        new HtmlFunctionTainter();
+        new JsonFunctionTainter();
+
+        $socket->registerHooksFromClass(HtmlFunctionTainter::class);
+        $socket->registerHooksFromClass(JsonFunctionTainter::class);
+    }
+
+    private function loadPlugin(ProjectAnalyzer $projectAnalyzer, string $pluginClassName): PluginInterface
+    {
+        if (isset($this->plugins[$pluginClassName])) {
+            return $this->plugins[$pluginClassName];
+        }
+        try {
+            // Below will attempt to load plugins from the project directory first.
+            // Failing that, it will use registered autoload chain, which will load
+            // plugins from Psalm directory or phar file. If that fails as well, it
+            // will fall back to project autoloader. It may seem that the last step
+            // will always fail, but it's only true if project uses Composer autoloader
+            if (false !== $pluginclas_class_path = $this->getComposerFilePathForClassLike($pluginClassName)) {
+                $projectAnalyzer->progress->debug(
+                    'Loading plugin ' . $pluginClassName . ' via require' . PHP_EOL,
+                );
+
+                self::requirePath($pluginclas_class_path);
+            } else {
+                if (!class_exists($pluginClassName)) {
+                    throw new UnexpectedValueException(
+                        $pluginClassName . ' is not a known class:'
+                        . ' is the Composer package that provides it installed?',
+                    );
+                }
+            }
+            if (!is_a($pluginClassName, PluginInterface::class, true)) {
+                throw new UnexpectedValueException($pluginClassName . ' is not a PluginInterface implementation');
+            }
+            $this->plugins[$pluginClassName] = new $pluginClassName;
+            $projectAnalyzer->progress->debug('Loaded plugin ' . $pluginClassName . PHP_EOL);
+            return $this->plugins[$pluginClassName];
+        } catch (Throwable $e) {
+            throw new ConfigException('Failed to load plugin ' . $pluginClassName, 0, $e);
+        }
+    }
+
+    /**
+     * @psalm-mutation-free
+     */
+    private static function requirePath(string $path): void
+    {
+        /** @psalm-suppress UnresolvableInclude */
+        require_once($path);
+    }
+
+    /**
+     * @template T
+     * @param  T::class $must_extend
+     * @return class-string<T>
+     */
+    private function getPluginClassForPath(Codebase $codebase, string $path, string $must_extend): string
+    {
+        $file_storage = $codebase->createFileStorageForPath($path);
+        $file_to_scan = new FileScanner($path, $this->shortenFileName($path), true);
+        $file_to_scan->scan(
+            $codebase,
+            $file_storage,
+        );
+
+        $declared_classes = ClassLikeAnalyzer::getClassesForFile($codebase, $path);
+
+        if (!count($declared_classes)) {
+            throw new InvalidArgumentException(
+                'Plugins must have at least one class in the file - ' . $path . ' has ' .
+                    count($declared_classes),
+            );
+        }
+
+        $fq_class_name = reset($declared_classes);
+
+        if (!$codebase->classlikes->classExtends(
+            $fq_class_name,
+            $must_extend,
+        )
+        ) {
+            throw new InvalidArgumentException(
+                'This plugin must extend ' . $must_extend . ' - ' . $path . ' does not',
+            );
+        }
+
+        /**
+         * @var class-string<T>
+         */
+        return $fq_class_name;
+    }
+
+    public function shortenFileName(string $to): string
+    {
+        if (!is_file($to)) {
+            return (string) preg_replace(
+                '/^' . preg_quote(rtrim($this->base_dir, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR, '/') . '/',
+                '',
+                $to,
+                1,
+            );
+        }
+
+        $from = $this->base_dir;
+
+        // some compatibility fixes for Windows paths
+        $from = is_dir($from) ? rtrim($from, '\/') . '/' : $from;
+        $to   = is_dir($to)   ? rtrim($to, '\/') . '/'   : $to;
+        $from = str_replace('\\', '/', $from);
+        $to   = str_replace('\\', '/', $to);
+
+        $from     = explode('/', $from);
+        $to       = explode('/', $to);
+        $relPath  = $to;
+
+        foreach ($from as $depth => $dir) {
+            // find first non-matching dir
+            if ($dir === $to[$depth]) {
+                // ignore this directory
+                array_shift($relPath);
+            } else {
+                // get number of remaining dirs to $from
+                $remaining = count($from) - $depth;
+                if ($remaining > 1) {
+                    // add traversals up to first matching dir
+                    $padLength = (count($relPath) + $remaining - 1) * -1;
+                    $relPath = array_pad($relPath, $padLength, '..');
+                    break;
+                }
+            }
+        }
+
+        return implode('/', $relPath);
+    }
+
+    public function reportIssueInFile(string $issue_type, string $file_path): bool
+    {
+        $suppressible = $this->isSuppressible($issue_type);
+
+        if ($suppressible
+            && (($this->level < 3 && $this->show_mixed_issues === false)
+            || ($this->level > 2 && $this->show_mixed_issues !== true))
+            && in_array($issue_type, self::MIXED_ISSUES, true)
+        ) {
+            return false;
+        }
+
+        if ($this->mustBeIgnored($file_path)) {
+            return false;
+        }
+
+        $dependent_files = [strtolower($file_path) => $file_path];
+
+        $project_analyzer = ProjectAnalyzer::getInstance();
+
+        // if the option is set and at least one file is passed via CLI
+        if ($this->hide_all_errors_except_passed_files
+            && $project_analyzer->check_paths_files
+            && !in_array($file_path, $project_analyzer->check_paths_files, true)) {
+            return false;
+        }
+
+        $codebase = $project_analyzer->getCodebase();
+
+        if (!$this->hide_external_errors) {
+            try {
+                $file_storage = $codebase->file_storage_provider->get($file_path);
+                $dependent_files += $file_storage->required_by_file_paths;
+            } catch (InvalidArgumentException) {
+                // do nothing
+            }
+        }
+
+        $any_file_path_matched = false;
+
+        foreach ($dependent_files as $dependent_file_path) {
+            if (((!$project_analyzer->full_run && $codebase->analyzer->canReportIssues($dependent_file_path))
+                    || $project_analyzer->canReportIssues($dependent_file_path))
+                && ($file_path === $dependent_file_path || !$this->mustBeIgnored($dependent_file_path))
+            ) {
+                $any_file_path_matched = true;
+                break;
+            }
+        }
+
+        if (!$any_file_path_matched) {
+            return false;
+        }
+
+        if ($suppressible && $this->getReportingLevelForFile($issue_type, $file_path) === self::REPORT_SUPPRESS) {
+            return false;
+        }
+
+        return true;
+    }
+
+    /**
+     * Makes the issues of $name, and those of its subclasses, unsuppressible (see isSuppressible()). $name is the
+     * name of an issue (TaintedHtml), of a class or interface issues extend (TaintedInput, MixedIssue, ...), or the
+     * fully qualified name of the class of a plugin issue.
+     *
+     * @throws ConfigException if $name names no issue
+     */
+    public function addUnsuppressibleIssue(string $name): void
+    {
+        $issue_class = str_contains($name, '\\') ? ltrim($name, '\\') : 'Psalm\\Issue\\' . $name;
+
+        if (class_exists($issue_class) || interface_exists($issue_class)) {
+            // the issues of Psalm it is a class of, and the classes they and it extend, which can't all be suppressed
+            foreach (IssueHandler::getAllIssueTypes() as $issue_type) {
+                if (is_a('Psalm\\Issue\\' . $issue_type, $issue_class, true)) {
+                    $this->unsuppressible_issue_types[$issue_type] = true;
+                }
+            }
+
+            $parents = class_parents($issue_class);
+            $interfaces = class_implements($issue_class);
+            $classes = [
+                $issue_class,
+                ...$parents === false ? [] : $parents,
+                ...$interfaces === false ? [] : $interfaces,
+            ];
+
+            foreach ($classes as $class) {
+                $this->unsuppressible_issue_types[self::getShortName($class)] = true;
+            }
+        } elseif (str_contains($name, '\\')) {
+            // the class of a plugin issue may only be loaded with the plugin
+            $this->unsuppressible_issue_types[self::getShortName($issue_class)] = true;
+        } else {
+            throw new ConfigException('Unknown issue type ' . $name . ' in <unsuppressibleIssues>');
+        }
+
+        $this->unsuppressible_issues[] = $issue_class;
+    }
+
+    /**
+     * Whether $issue, or the issues of the type $issue names, can be suppressed, by `@psalm-suppress`,
+     * <issueHandlers>, the error level or the baseline: they can't if <unsuppressibleIssues> names their class or
+     * one it extends. $issue can also name a class issues extend (TaintedInput, ...): its issues can't all be
+     * suppressed if <unsuppressibleIssues> names one of them.
+     *
+     * Only the suppressions of the user are concerned: those Psalm adds around the code it analyses itself, which
+     * the user didn't write (see StatementsSource::addSuppressedIssues()), still apply.
+     *
+     * @psalm-mutation-free
+     */
+    public function isSuppressible(CodeIssue|string $issue): bool
+    {
+        if ($this->unsuppressible_issues === []) {
+            return true;
+        }
+
+        if ($issue instanceof CodeIssue) {
+            // the issue of a plugin can extend a class of issues <unsuppressibleIssues> names
+            foreach ($this->unsuppressible_issues as $unsuppressible_class) {
+                if ($issue instanceof $unsuppressible_class) {
+                    return false;
+                }
+            }
+
+            $issue = $issue::class;
+        }
+
+        return !isset($this->unsuppressible_issue_types[self::getShortName($issue)]);
+    }
+
+    /**
+     * Whether $suppressed_issues suppress all the issues of $issue_type: those Psalm adds around the code it analyses
+     * itself do, and those of `@psalm-suppress` unless the issues can't all be suppressed (see isSuppressible()).
+     *
+     * @param array<array-key, string> $suppressed_issues
+     * @psalm-mutation-free
+     */
+    public function suppressesIssueType(array $suppressed_issues, string $issue_type): bool
+    {
+        // see StatementsSource::addSuppressedIssues()
+        if (isset($suppressed_issues[$issue_type])) {
+            return true;
+        }
+
+        return in_array($issue_type, $suppressed_issues, true) && $this->isSuppressible($issue_type);
+    }
+
+    /**
+     * @psalm-pure
+     */
+    private static function getShortName(string $class): string
+    {
+        $offset = strrpos($class, '\\');
+
+        return $offset === false ? $class : substr($class, $offset + 1);
+    }
+
+    /**
+     * @psalm-mutation-free
+     */
+    public function isInProjectDirs(string $file_path): bool
+    {
+        return $this->project_files
+            && $this->project_files->allows($file_path)
+            && $file_path !== $this->searched_cache_directory;
+    }
+
+    /**
+     * @psalm-mutation-free
+     */
+    public function isInExtraDirs(string $file_path): bool
+    {
+        return $this->extra_files
+            && $this->extra_files->allows($file_path)
+            && $file_path !== $this->searched_cache_directory;
+    }
+
+    /**
+     * @psalm-mutation-free
+     */
+    public function mustBeIgnored(string $file_path): bool
+    {
+        return $this->project_files && $this->project_files->forbids($file_path);
+    }
+
+    /**
+     * @psalm-mutation-free
+     */
+    public function trackTaintsInPath(string $file_path): bool
+    {
+        return !$this->taint_analysis_ignored_files
+            || $this->taint_analysis_ignored_files->allows($file_path);
+    }
+
+    public function getReportingLevelForIssue(CodeIssue $e): string
+    {
+        if (!$this->isSuppressible($e)) {
+            return self::REPORT_ERROR;
+        }
+
+        $fqcn_parts = explode('\\', $e::class);
+        $issue_type = array_pop($fqcn_parts);
+
+        $reporting_level = null;
+
+        if ($e instanceof ClassIssue) {
+            $reporting_level = $this->getReportingLevelForClass($issue_type, $e->fq_classlike_name);
+        } elseif ($e instanceof MethodIssue) {
+            $reporting_level = $this->getReportingLevelForMethod($issue_type, $e->method_id);
+        } elseif ($e instanceof FunctionIssue) {
+            $reporting_level = $this->getReportingLevelForFunction($issue_type, $e->function_id);
+        } elseif ($e instanceof PropertyIssue) {
+            // a handler may name the property the message names, which a parent class or a trait declares
+            if ($e instanceof PropertyNotSetInConstructor && $e->class_property_id !== null) {
+                $reporting_level = $this->getReportingLevelForProperty($issue_type, $e->class_property_id);
+            }
+
+            $reporting_level ??= $this->getReportingLevelForProperty($issue_type, $e->property_id);
+        } elseif ($e instanceof ClassConstantIssue) {
+            $reporting_level = $this->getReportingLevelForClassConstant($issue_type, $e->const_id);
+        } elseif ($e instanceof ArgumentIssue && $e->function_id) {
+            $reporting_level = $this->getReportingLevelForArgument($issue_type, $e->function_id);
+        } elseif ($e instanceof VariableIssue) {
+            $reporting_level = $this->getReportingLevelForVariable($issue_type, $e->var_name);
+        }
+
+        if ($reporting_level === null) {
+            $reporting_level = $this->getReportingLevelForFile($issue_type, $e->getFilePath());
+        }
+
+        // For plugin issues outside the Psalm\Issue\ namespace, getReportingLevelForFile()
+        // cannot resolve the class to check ERROR_LEVEL, so we check it here directly.
+        // Skip when an explicit issue handler is configured, as user config takes priority.
+        if ($reporting_level === self::REPORT_ERROR
+            && $e instanceof PluginIssue
+            && !isset($this->issue_handlers[$issue_type])
+        ) {
+            $issue_level = $e::ERROR_LEVEL;
+
+            if ($issue_level > 0 && $issue_level < $this->level) {
+                $reporting_level = self::REPORT_INFO;
+            }
+        }
+
+        $parent_issue_type = self::getParentIssueType($issue_type);
+
+        if ($parent_issue_type && $reporting_level === self::REPORT_ERROR) {
+            $reporting_level = $this->getReportingLevelForFile($parent_issue_type, $e->getFilePath());
+        }
+
+        if (!$this->report_info && $reporting_level === self::REPORT_INFO) {
+            $reporting_level = self::REPORT_SUPPRESS;
+        }
+
+        return $reporting_level;
+    }
+
+    /**
+     * @psalm-pure
+     */
+    public static function getParentIssueType(string $issue_type): ?string
+    {
+        if ($issue_type === 'PossiblyUndefinedIntArrayOffset'
+            || $issue_type === 'PossiblyUndefinedStringArrayOffset'
+        ) {
+            return 'PossiblyUndefinedArrayOffset';
+        }
+
+        if ($issue_type === 'PossiblyNullReference') {
+            return 'NullReference';
+        }
+
+        if ($issue_type === 'PossiblyFalseReference') {
+            return null;
+        }
+
+        if ($issue_type === 'PossiblyUndefinedArrayOffset') {
+            return null;
+        }
+
+        if (str_starts_with($issue_type, 'Possibly')) {
+            $stripped_issue_type = (string) preg_replace('/^Possibly(False|Null)?/', '', $issue_type, 1);
+
+            if (!str_contains($stripped_issue_type, 'Invalid') && !str_starts_with($stripped_issue_type, 'Un')) {
+                $stripped_issue_type = 'Invalid' . $stripped_issue_type;
+            }
+
+            return $stripped_issue_type;
+        }
+
+        if (str_starts_with($issue_type, 'Tainted')) {
+            return 'TaintedInput';
+        }
+
+        if (preg_match('/^(False|Null)[A-Z]/', $issue_type) && !strpos($issue_type, 'Reference')) {
+            return preg_replace('/^(False|Null)/', 'Invalid', $issue_type, 1);
+        }
+
+        if ($issue_type === 'UndefinedInterfaceMethod') {
+            return 'UndefinedMethod';
+        }
+
+        if ($issue_type === 'UndefinedMagicPropertyFetch') {
+            return 'UndefinedPropertyFetch';
+        }
+
+        if ($issue_type === 'UndefinedMagicPropertyAssignment') {
+            return 'UndefinedPropertyAssignment';
+        }
+
+        if ($issue_type === 'UndefinedMagicMethod') {
+            return 'UndefinedMethod';
+        }
+
+        if ($issue_type === 'PossibleRawObjectIteration') {
+            return 'RawObjectIteration';
+        }
+
+        if ($issue_type === 'UninitializedProperty') {
+            return 'PropertyNotSetInConstructor';
+        }
+
+        if ($issue_type === 'InvalidDocblockParamName') {
+            return 'InvalidDocblock';
+        }
+
+        if ($issue_type === 'UnusedClosureParam') {
+            return 'UnusedParam';
+        }
+
+        if ($issue_type === 'UnusedConstructor') {
+            return 'UnusedMethod';
+        }
+
+        if ($issue_type === 'StringIncrement') {
+            return 'InvalidOperand';
+        }
+
+        if ($issue_type === 'InvalidLiteralArgument') {
+            return 'InvalidArgument';
+        }
+
+        if ($issue_type === 'RedundantConditionGivenDocblockType') {
+            return 'RedundantCondition';
+        }
+
+        if ($issue_type === 'RedundantFunctionCallGivenDocblockType') {
+            return 'RedundantFunctionCall';
+        }
+
+        if ($issue_type === 'RedundantCastGivenDocblockType') {
+            return 'RedundantCast';
+        }
+
+        if ($issue_type === 'TraitMethodSignatureMismatch') {
+            return 'MethodSignatureMismatch';
+        }
+
+        if ($issue_type === 'ImplementedParamTypeMismatch') {
+            return 'MoreSpecificImplementedParamType';
+        }
+
+        if ($issue_type === 'UndefinedDocblockClass') {
+            return 'UndefinedClass';
+        }
+
+        if ($issue_type === 'UnusedForeachValue') {
+            return 'UnusedVariable';
+        }
+
+        return null;
+    }
+
+    /**
+     * @return array{type: string, index: int, count: int}[]
+     * @psalm-mutation-free
+     */
+    public function getIssueHandlerSuppressions(): array
+    {
+        $suppressions = [];
+        foreach ($this->issue_handlers as $key => $handler) {
+            foreach ($handler->getFilters() as $index => $filter) {
+                $suppressions[] = [
+                    'type' => $key,
+                    'index' => $index,
+                    'count' => $filter->suppressions,
+                ];
+            }
+        }
+        return $suppressions;
+    }
+
+    /**
+     * Forgets how many issues each `issueHandlers` suppression suppressed, before a run that analyses the code again
+     */
+    public function clearIssueHandlerSuppressions(): void
+    {
+        foreach ($this->issue_handlers as $handler) {
+            foreach ($handler->getFilters() as $filter) {
+                $filter->suppressions = 0;
+            }
+        }
+    }
+
+    /** @param array{type: string, index: int, count: int}[] $filters */
+    public function combineIssueHandlerSuppressions(array $filters): void
+    {
+        foreach ($filters as $filter) {
+            $this->issue_handlers[$filter['type']]->getFilters()[$filter['index']]->suppressions += $filter['count'];
+        }
+    }
+
+    public function getReportingLevelForFile(string $issue_type, string $file_path): string
+    {
+        if (isset($this->issue_handlers[$issue_type])) {
+            return $this->issue_handlers[$issue_type]->getReportingLevelForFile($file_path);
+        }
+
+        // this string is replaced by scoper for Phars, so be careful
+        $issue_class = 'Psalm\\Issue\\' . $issue_type;
+
+        if (!class_exists($issue_class) || !is_a($issue_class, CodeIssue::class, true)) {
+            return self::REPORT_ERROR;
+        }
+
+        /** @var int */
+        $issue_level = $issue_class::ERROR_LEVEL;
+
+        if ($issue_level > 0 && $issue_level < $this->level) {
+            return self::REPORT_INFO;
+        }
+
+        return self::REPORT_ERROR;
+    }
+
+    public function getReportingLevelForClass(string $issue_type, string $fq_classlike_name): ?string
+    {
+        if (isset($this->issue_handlers[$issue_type])) {
+            return $this->issue_handlers[$issue_type]->getReportingLevelForClass($fq_classlike_name);
+        }
+
+        return null;
+    }
+
+    public function getReportingLevelForMethod(string $issue_type, string $method_id): ?string
+    {
+        if (isset($this->issue_handlers[$issue_type])) {
+            return $this->issue_handlers[$issue_type]->getReportingLevelForMethod($method_id);
+        }
+
+        return null;
+    }
+
+    public function getReportingLevelForFunction(string $issue_type, string $function_id): ?string
+    {
+        $level = null;
+        if (isset($this->issue_handlers[$issue_type])) {
+            $level = $this->issue_handlers[$issue_type]->getReportingLevelForFunction($function_id);
+
+            if ($level === null && $issue_type === 'UndefinedFunction') {
+                // undefined functions trigger global namespace fallback
+                // so we should also check reporting levels for the symbol in global scope
+                $root_function_id = (string) preg_replace('/.*\\\/', '', $function_id);
+                if ($root_function_id !== $function_id) {
+                    $level = $this->issue_handlers[$issue_type]->getReportingLevelForFunction($root_function_id);
+                }
+            }
+        }
+
+        return $level;
+    }
+
+    public function getReportingLevelForArgument(string $issue_type, string $function_id): ?string
+    {
+        if (isset($this->issue_handlers[$issue_type])) {
+            return $this->issue_handlers[$issue_type]->getReportingLevelForArgument($function_id);
+        }
+
+        return null;
+    }
+
+    public function getReportingLevelForProperty(string $issue_type, string $property_id): ?string
+    {
+        if (isset($this->issue_handlers[$issue_type])) {
+            return $this->issue_handlers[$issue_type]->getReportingLevelForProperty($property_id);
+        }
+
+        return null;
+    }
+
+    public function getReportingLevelForClassConstant(string $issue_type, string $constant_id): ?string
+    {
+        if (isset($this->issue_handlers[$issue_type])) {
+            return $this->issue_handlers[$issue_type]->getReportingLevelForClassConstant($constant_id);
+        }
+
+        return null;
+    }
+
+    public function getReportingLevelForVariable(string $issue_type, string $var_name): ?string
+    {
+        if (isset($this->issue_handlers[$issue_type])) {
+            return $this->issue_handlers[$issue_type]->getReportingLevelForVariable($var_name);
+        }
+
+        return null;
+    }
+
+    /**
+     * @return array<string>
+     * @psalm-mutation-free
+     */
+    public function getProjectDirectories(): array
+    {
+        if (!$this->project_files) {
+            return [];
+        }
+
+        return $this->project_files->getDirectories();
+    }
+
+    /**
+     * @return array<string>
+     * @psalm-mutation-free
+     */
+    public function getProjectFiles(): array
+    {
+        if (!$this->project_files) {
+            return [];
+        }
+
+        return $this->project_files->getFiles();
+    }
+
+    /**
+     * @return array<string>
+     * @psalm-mutation-free
+     */
+    public function getExtraDirectories(): array
+    {
+        if (!$this->extra_files) {
+            return [];
+        }
+
+        return $this->extra_files->getDirectories();
+    }
+
+    /**
+     * @psalm-mutation-free
+     */
+    public function reportTypeStatsForFile(string $file_path): bool
+    {
+        return $this->project_files
+            && $this->project_files->allows($file_path)
+            && $this->project_files->reportTypeStats($file_path);
+    }
+
+    /**
+     * @psalm-mutation-free
+     */
+    public function useStrictTypesForFile(string $file_path): bool
+    {
+        return $this->project_files && $this->project_files->useStrictTypes($file_path);
+    }
+
+    /**
+     * @return array<int, string>
+     */
+    public function getFileExtensions(): array
+    {
+        return $this->file_extensions;
+    }
+
+    /**
+     * @return array<string, class-string<FileScanner>>
+     */
+    public function getFiletypeScanners(): array
+    {
+        return $this->filetype_scanners;
+    }
+
+    /**
+     * @return array<string, class-string<FileAnalyzer>>
+     */
+    public function getFiletypeAnalyzers(): array
+    {
+        return $this->filetype_analyzers;
+    }
+
+    /**
+     * @return array<int, string>
+     */
+    public function getMockClasses(): array
+    {
+        return $this->mock_classes;
+    }
+
+    public function visitPreloadedStubFiles(Codebase $codebase, ?Progress $progress = null): void
+    {
+        if ($progress === null) {
+            $progress = new VoidProgress();
+        }
+
+        $core_generic_files = [];
+
+        foreach ([8_04_00 => '8.4', 8_06_00 => '8.6'] as $version_id => $version) {
+            if (PHP_VERSION_ID < $version_id && $codebase->analysis_php_version_id >= $version_id) {
+                $stub_path = dirname(__DIR__, 2) . '/stubs/Php' . str_replace('.', '', $version) . '.phpstub';
+
+                if (!file_exists($stub_path)) {
+                    throw new UnexpectedValueException('Cannot locate PHP ' . $version . ' classes');
+                }
+
+                $core_generic_files[] = $stub_path;
+            }
+        }
+
+        // Genuinely-new classes from every version live in PhpVersionedClasses.phpstub (always
+        // loaded via internal_stubs). When the running PHP is older than the newest of them, its
+        // reflection cannot provide them, so preload the file too.
+        if (PHP_VERSION_ID < 8_06_00) {
+            $versioned_classes_path = dirname(__DIR__, 2) . '/stubs/PhpVersionedClasses.phpstub';
+
+            if (!file_exists($versioned_classes_path)) {
+                throw new UnexpectedValueException('Cannot locate versioned PHP classes');
+            }
+
+            $core_generic_files[] = $versioned_classes_path;
+        }
+
+        if (PHP_VERSION_ID < 8_05_00 && $codebase->analysis_php_version_id >= 8_01_00) {
+            $core_generic_files[] = dirname(__DIR__, 2) . '/stubs/PhpVersionedEnums.phpstub';
+        }
+
+        $stub_files = array_merge($core_generic_files, $this->preloaded_stub_files);
+
+        if (!$stub_files) {
+            return;
+        }
+
+        // what a preloaded stub overrides is scanned first, as it is before the other stubs: the original isn't scanned
+        // once the stub declared it
+        $overridden = false;
+        foreach ($this->preloaded_stub_files as $file_path) {
+            foreach (self::getOverridingClassLikes($file_path) as $fq_classlike_name) {
+                $codebase->scanner->queueClassLikeForScanning($fq_classlike_name, false, false);
+                $overridden = true;
+            }
+        }
+
+        if ($overridden) {
+            $codebase->scanFiles(1, 'scan.stubs');
+        }
+
+        $user_stub_paths = [];
+        foreach ($stub_files as $file_path) {
+            $is_user_stub = isset($this->preloaded_stub_files[$file_path]);
+            $file_path = str_replace(['/', '\\'], DIRECTORY_SEPARATOR, $file_path);
+            // fix mangled phar paths on Windows
+            if (str_starts_with($file_path, 'phar:\\\\')) {
+                $file_path = 'phar://'. substr($file_path, 7);
+            }
+            $codebase->scanner->addStubFileToDeepScan($file_path);
+            if ($is_user_stub) {
+                $user_stub_paths[] = $file_path;
+            }
+        }
+
+        $progress->debug('Registering preloaded stub files' . "\n");
+
+        $codebase->register_stub_files = true;
+
+        $codebase->scanFiles(1, 'scan.stubs');
+
+        $codebase->register_stub_files = false;
+
+        self::reportStubDocblockIssues($codebase, $user_stub_paths);
+
+        $progress->debug('Finished registering preloaded stub files' . "\n");
+    }
+
+    public function visitStubFiles(Codebase $codebase, ?Progress $progress = null): void
+    {
+        if ($progress === null) {
+            $progress = new VoidProgress();
+        }
+
+        $dir_lvl_2 = dirname(__DIR__, 2);
+
+        // the stubs of the libraries the scanned code uses: those declaring a class-like the scan found, or a
+        // function the scanned code declares (a library of functions only is loaded through its autoloaded files)
+        $library_stubs = [];
+        $available_library_stubs = $this->load_library_stubs
+            ? self::getLibraryStubs(
+                $this->library_stubs_dir
+                    ?? $dir_lvl_2 . DIRECTORY_SEPARATOR . 'stubs' . DIRECTORY_SEPARATOR . 'libraries',
+            )
+            : [];
+        foreach ($available_library_stubs as $library_stub => [$classlikes, $functions]) {
+            if (array_any(
+                $classlikes,
+                static fn(string $classlike): bool => $codebase->classlike_storage_provider->has($classlike),
+            ) || array_any(
+                $functions,
+                static fn(string $function): bool
+                    => $codebase->functions->isDeclaredInCode($function, $codebase->scanner),
+            )) {
+                $library_stubs[] = $library_stub;
+                // the real definitions of the class-likes, which the stub then refines like a class the scan found
+                foreach ($classlikes as $classlike) {
+                    $codebase->scanner->queueClassLikeForScanning($classlike, false, false);
+                }
+            }
+        }
+
+        if ($library_stubs !== []) {
+            $codebase->scanFiles(1, 'scan.stubs');
+        }
+
+        $codebase->register_stub_files = true;
+
+        $stubsDir = $dir_lvl_2 . DIRECTORY_SEPARATOR . 'stubs' . DIRECTORY_SEPARATOR;
+        $this->internal_stubs = [
+            $stubsDir . 'CoreGenericFunctions.phpstub',
+            $stubsDir . 'CoreGenericClasses.phpstub',
+            $stubsDir . 'CoreGenericIterators.phpstub',
+            $stubsDir . 'CoreImmutableClasses.phpstub',
+            $stubsDir . 'Reflection.phpstub',
+            $stubsDir . 'SPL.phpstub',
+            $stubsDir . 'CoreGenericAttributes.phpstub',
+            // Genuinely-new classes introduced by a specific PHP version. Loaded on every analysis
+            // version so they are known to analysis; each carries an `@since` tag, so a use is
+            // reported as undefined (via the since_php_version_id check at each reference site) when
+            // analysing an older PHP version without a polyfill. Version-specific *refinements* of
+            // pre-existing symbols (the Php8X.phpstub files below) stay version gated so they are
+            // not applied early.
+            $stubsDir . 'PhpVersionedClasses.phpstub',
+        ];
+
+        if ($codebase->analysis_php_version_id >= 7_04_00) {
+            $this->internal_stubs[] = $stubsDir . 'Php74.phpstub';
+        }
+
+        if ($codebase->analysis_php_version_id >= 8_00_00) {
+            $this->internal_stubs[] = $stubsDir . 'Php80.phpstub';
+            $this->internal_stubs[] = $stubsDir . 'Php80Functions.phpstub';
+            $this->internal_stubs[] = $stubsDir . 'Php80Attribute.phpstub';
+        }
+
+        if ($codebase->analysis_php_version_id >= 8_01_00) {
+            $this->internal_stubs[] = $stubsDir . 'Php81.phpstub';
+            $this->internal_stubs[] = $stubsDir . 'Php81Functions.phpstub';
+            // the enums of later versions, which are reported as undefined before their `@since` version
+            $this->internal_stubs[] = $stubsDir . 'PhpVersionedEnums.phpstub';
+        }
+
+        if ($codebase->analysis_php_version_id >= 8_02_00) {
+            $this->internal_stubs[] = $stubsDir . 'Php82.phpstub';
+            $this->internal_stubs[] = $stubsDir . 'Php82Functions.phpstub';
+            $this->php_extensions['random'] = true; // random is a part of the PHP core starting from PHP 8.2
+        }
+
+        if ($codebase->analysis_php_version_id >= 8_03_00) {
+            $this->internal_stubs[] = $stubsDir . 'Php83.phpstub';
+        }
+
+        if ($codebase->analysis_php_version_id >= 8_04_00) {
+            $this->internal_stubs[] = $stubsDir . 'Php84.phpstub';
+        }
+
+        if ($codebase->analysis_php_version_id >= 8_05_00) {
+            $this->internal_stubs[] = $stubsDir . 'Php85.phpstub';
+        }
+
+        if ($codebase->analysis_php_version_id >= 8_06_00) {
+            $this->internal_stubs[] = $stubsDir . 'Php86.phpstub';
+            $this->internal_stubs[] = $stubsDir . 'Php86Functions.phpstub';
+        }
+
+        // also the stubs of the extensions composer.json doesn't require, if the scanned code uses one of their
+        // symbols: MissingExtensionRequirement reports that use. The language server visits the stubs once, before
+        // the code it later sees changing, so it loads all of them.
+        $ext_stubs_dir = $dir_lvl_2 . DIRECTORY_SEPARATOR . "stubs" . DIRECTORY_SEPARATOR . "extensions";
+        $referenced_extensions = null;
+        $extension_stubs = [];
+        foreach ($this->php_extensions as $ext => $enabled) {
+            $stub_path = $ext_stubs_dir . DIRECTORY_SEPARATOR . "$ext.phpstub";
+            if ($enabled === null && $codebase->language_server) {
+                $enabled = true;
+            } elseif ($enabled === null) {
+                $referenced_extensions ??= self::getReferencedExtensions();
+                $enabled = isset($referenced_extensions[$ext]);
+            }
+            if ($enabled) {
+                $extension_stubs[$stub_path] = $ext;
+            }
+        }
+        $this->internal_stubs = [...$this->internal_stubs, ...array_keys($extension_stubs), ...$library_stubs];
+
+        foreach ($this->internal_stubs as $stub_path) {
+            if (!file_exists($stub_path)) {
+                throw new UnexpectedValueException('Cannot locate ' . $stub_path);
+            }
+        }
+
+        $stub_files = array_merge($this->internal_stubs, $this->stub_files);
+
+        if ($this->use_phpstorm_meta_path) {
+            $phpstorm_meta_path = $this->base_dir . DIRECTORY_SEPARATOR . '.phpstorm.meta.php';
+
+            if (is_file($phpstorm_meta_path)) {
+                $stub_files[] = $phpstorm_meta_path;
+            } elseif (is_dir($phpstorm_meta_path)) {
+                $phpstorm_meta_path = (string) realpath($phpstorm_meta_path);
+                $phpstorm_meta_files = glob($phpstorm_meta_path . '/*.meta.php', GLOB_NOSORT);
+
+                foreach ($phpstorm_meta_files ?: [] as $glob) {
+                    if (is_file($glob) && realpath(dirname($glob)) === $phpstorm_meta_path) {
+                        $stub_files[] = $glob;
+                    }
+                }
+            }
+        }
+
+        $user_stub_paths = [];
+        $this->extension_stub_paths = [];
+        foreach ($stub_files as $original_path) {
+            $is_user_stub = isset($this->stub_files[$original_path]);
+            $file_path = str_replace(['/', '\\'], DIRECTORY_SEPARATOR, $original_path);
+            // fix mangled phar paths on Windows
+            if (str_starts_with($file_path, 'phar:\\\\')) {
+                $file_path = 'phar://' . substr($file_path, 7);
+            }
+            $codebase->scanner->addStubFileToDeepScan($file_path);
+            if (isset($extension_stubs[$original_path])) {
+                $this->extension_stub_paths[$file_path] = $extension_stubs[$original_path];
+            }
+            if ($is_user_stub) {
+                $user_stub_paths[] = $file_path;
+            }
+        }
+
+        $progress->debug('Registering stub files' . "\n");
+
+        $codebase->scanFiles(1, 'scan.stubs');
+
+        $progress->debug('Finished registering stub files' . "\n");
+
+        $codebase->register_stub_files = false;
+
+        self::reportStubDocblockIssues($codebase, $user_stub_paths);
+    }
+
+    /**
+     * The plugin classes the packages of LIBRARY_PLUGIN_PACKAGES installed in $vendor_dir declare
+     *
+     * @return Generator<int, string>
+     */
+    private static function getLibraryPluginClasses(string $vendor_dir): Generator
+    {
+        $installed_path = $vendor_dir . DIRECTORY_SEPARATOR . 'composer' . DIRECTORY_SEPARATOR . 'installed.json';
+        if (!is_file($installed_path)) {
+            return;
+        }
+
+        $installed = json_decode((string) file_get_contents($installed_path), true);
+        if (!is_array($installed) || !isset($installed['packages']) || !is_array($installed['packages'])) {
+            return;
+        }
+
+        $extras = array_column($installed['packages'], 'extra', 'name');
+        foreach (self::LIBRARY_PLUGIN_PACKAGES as $package) {
+            if (isset($extras[$package]['psalm']['pluginClass'])
+                && is_array($extras[$package])
+                && is_array($extras[$package]['psalm'])
+                && is_string($extras[$package]['psalm']['pluginClass'])
+            ) {
+                yield $extras[$package]['psalm']['pluginClass'];
+            }
+        }
+    }
+
+    /**
+     * The extensions whose stubs declare a class-like, function or constant the scanned files reference: also the
+     * parents, interfaces and traits of their class-likes
+     *
+     * @return array<string, true>
+     */
+    private static function getReferencedExtensions(): array
+    {
+        $extensions = [];
+        foreach (FileStorageProvider::getAll() as $file_storage) {
+            $extensions += $file_storage->referenced_extensions;
+
+            foreach ([
+                $file_storage->referenced_classlikes,
+                $file_storage->required_classes,
+                $file_storage->required_interfaces,
+            ] as $classlikes) {
+                foreach ($classlikes as $classlike_lc => $_) {
+                    foreach (ExtensionStubSymbols::getExtensions($classlike_lc) as $extension) {
+                        $extensions[$extension] = true;
+                    }
+                }
+            }
+        }
+
+        return $extensions;
+    }
+
+    /**
+     * The library stubs of $dir, `<vendor>/<package>.phpstub`, with the class-likes and the functions each of them
+     * declares
+     *
+     * @return array<string, array{list<string>, list<lowercase-string>}>
+     */
+    private static function getLibraryStubs(string $dir): array
+    {
+        if (array_key_exists($dir, self::$library_stubs)) {
+            return self::$library_stubs[$dir];
+        }
+
+        $parser = (new ParserFactory())->createForHostVersion();
+        $library_stubs = [];
+        // scandir() rather than glob(), which doesn't list the files of a phar
+        $vendors = is_dir($dir) ? scandir($dir) : false;
+        foreach ($vendors === false ? [] : $vendors as $vendor) {
+            $vendor_dir = $dir . DIRECTORY_SEPARATOR . $vendor;
+            if (str_starts_with($vendor, '.') || !is_dir($vendor_dir)) {
+                continue;
+            }
+
+            $files = scandir($vendor_dir);
+            foreach ($files === false ? [] : $files as $file) {
+                if (!str_ends_with($file, '.phpstub')) {
+                    continue;
+                }
+
+                $path = $vendor_dir . DIRECTORY_SEPARATOR . $file;
+                $stmts = (new NodeTraverser(new NameResolver()))->traverse(
+                    // without the lock safeFileGetContents() takes, which a file of a phar can't be given
+                    $parser->parse((string) file_get_contents($path)) ?? [],
+                );
+
+                $classlikes = [];
+                foreach ((new NodeFinder())->findInstanceOf($stmts, ClassLike::class) as $classlike) {
+                    if ($classlike->namespacedName !== null) {
+                        $classlikes[] = $classlike->namespacedName->toString();
+                    }
+                }
+
+                $functions = [];
+                foreach ((new NodeFinder())->findInstanceOf($stmts, Function_::class) as $function) {
+                    if ($function->namespacedName !== null) {
+                        $functions[] = strtolower($function->namespacedName->toString());
+                    }
+                }
+
+                $library_stubs[$path] = [$classlikes, $functions];
+            }
+        }
+
+        return self::$library_stubs[$dir] = $library_stubs;
+    }
+
+    /**
+     * The class-likes a stub marks `@psalm-stub-override`, itself or one of its methods
+     *
+     * @return list<string>
+     */
+    private static function getOverridingClassLikes(string $file_path): array
+    {
+        $stmts = (new NodeTraverser(new NameResolver()))->traverse(
+            // as when the stub is scanned, a syntax error leaves what parses
+            (new ParserFactory())->createForHostVersion()->parse(
+                (string) file_get_contents($file_path),
+                new Collecting(),
+            ) ?? [],
+        );
+
+        $classlikes = [];
+        foreach ((new NodeFinder())->findInstanceOf($stmts, ClassLike::class) as $classlike) {
+            if ($classlike->namespacedName === null) {
+                continue;
+            }
+
+            foreach ([$classlike, ...$classlike->getMethods()] as $node) {
+                $doc_comment = $node->getDocComment();
+
+                if ($doc_comment !== null
+                    // an unknown `@psalm-` tag is reported when the stub is scanned
+                    && isset(DocComment::parsePreservingLength($doc_comment, true)->tags['psalm-stub-override'])
+                ) {
+                    $classlikes[] = $classlike->namespacedName->toString();
+                    break;
+                }
+            }
+        }
+
+        return $classlikes;
+    }
+
+    /**
+     * Reports the docblock issues of the stubs the config and the plugins add, which aren't analyzed (the analysis
+     * reports those of the code it analyzes): they are kept in the storages of the stubs, so that they are reported
+     * again when those come from the cache
+     *
+     * @param list<string> $file_paths
+     */
+    private static function reportStubDocblockIssues(Codebase $codebase, array $file_paths): void
+    {
+        foreach ($file_paths as $file_path) {
+            if (!$codebase->file_storage_provider->has($file_path)) {
+                continue;
+            }
+
+            $file_storage = $codebase->file_storage_provider->get($file_path);
+            $issues = $file_storage->docblock_issues;
+
+            foreach ($file_storage->functions as $function_storage) {
+                $issues = [...$issues, ...$function_storage->docblock_issues];
+            }
+
+            foreach ($file_storage->classlikes_in_file as $fq_classlike_name) {
+                if (!$codebase->classlike_storage_provider->has($fq_classlike_name)) {
+                    continue;
+                }
+
+                $classlike_storage = $codebase->classlike_storage_provider->get($fq_classlike_name);
+                $issues = [...$issues, ...$classlike_storage->docblock_issues];
+
+                foreach ($classlike_storage->methods as $method_storage) {
+                    $issues = [...$issues, ...$method_storage->docblock_issues];
+                }
+            }
+
+            foreach ($issues as $issue) {
+                // a class of the stub may be declared by another file too
+                if ($issue->code_location->file_path === $file_path) {
+                    IssueBuffer::maybeAddStubIssue($issue);
+                }
+            }
+        }
+    }
+
+    public function getCacheDirectory(): ?string
+    {
+        if ($this->cache_directory === null) {
+            return null;
+        }
+
+        if ($this->cache_directory_initialized) {
+            return $this->cache_directory;
+        }
+
+        $cwd = null;
+
+        if ($this->resolve_from_config_file) {
+            $cwd = getcwd();
+            chdir($this->base_dir);
+        }
+
+        try {
+            if (!is_dir($this->cache_directory)) {
+                try {
+                    if (mkdir($this->cache_directory, 0777, true) === false) {
+                        // any other error than directory already exists/permissions issue
+                        throw new RuntimeException('Failed to create Psalm cache directory for unknown reasons');
+                    }
+                } catch (RuntimeException $e) {
+                    if (!is_dir($this->cache_directory)) {
+                        // rethrow the error with default message
+                        // it contains the reason why creation failed
+                        throw $e;
+                    }
+                }
+            }
+        } finally {
+            if ($cwd) {
+                chdir($cwd);
+            }
+        }
+
+        $this->cache_directory_initialized = true;
+
+        return $this->cache_directory;
+    }
+
+    public function getGlobalCacheDirectory(): ?string
+    {
+        return $this->global_cache_directory;
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    public function getPredefinedConstants(): array
+    {
+        return $this->predefined_constants;
+    }
+
+    public function collectPredefinedConstants(): void
+    {
+        $this->predefined_constants = get_defined_constants();
+    }
+
+    /**
+     * @return array<callable-string, bool>
+     */
+    public function getPredefinedFunctions(): array
+    {
+        return $this->predefined_functions;
+    }
+
+    public function collectPredefinedFunctions(): void
+    {
+        $defined_functions = get_defined_functions();
+        foreach ($defined_functions['user'] as $function_name) {
+            $file_name = (new ReflectionFunction($function_name))->getFileName();
+            if ($file_name !== false && $this->isInUnrequiredPackage($file_name)) {
+                continue;
+            }
+
+            $this->predefined_functions[$function_name] = true;
+        }
+        foreach ($defined_functions['internal'] as $function_name) {
+            $this->predefined_functions[$function_name] = true;
+        }
+    }
+
+    /**
+     * The install paths of the Composer packages, in Psalm's process or in the project's vendor directory, that the
+     * project doesn't depend on, like the polyfills Psalm itself requires: their functions don't exist when the
+     * project runs.
+     *
+     * @return array<string, true> canonical paths
+     */
+    private function getUnrequiredPackagePaths(): array
+    {
+        if ($this->unrequired_package_paths !== null) {
+            return $this->unrequired_package_paths;
+        }
+
+        $install_paths = [];
+        foreach (InstalledVersions::getAllRawData() as $installed) {
+            foreach ($installed['versions'] as $name => $package) {
+                if (isset($package['install_path']) && $name !== $installed['root']['name']) {
+                    $install_paths[] = [$name, $package['install_path']];
+                }
+            }
+        }
+
+        $composer_dir = $this->getProjectVendorDir() . DIRECTORY_SEPARATOR . 'composer';
+        foreach (self::readInstalledPackages($this->getProjectInstalledJsonPath()) as $package) {
+            if ($package['install_path'] !== null) {
+                $install_paths[] = [$package['name'], Path::makeAbsolute($package['install_path'], $composer_dir)];
+            }
+        }
+
+        $project_packages = $this->project_packages ??= $this->readProjectPackageNames();
+        $paths = [];
+        foreach ($install_paths as [$name, $path]) {
+            if (!isset($project_packages[strtolower($name)])) {
+                $paths[Path::canonicalize($path)] = true;
+            }
+        }
+
+        return $this->unrequired_package_paths = $paths;
+    }
+
+    /**
+     * Replaces the packages read from the project's composer.json, for the functions collected from now on
+     *
+     * @internal
+     * @param array<lowercase-string, true> $project_packages
+     * @psalm-capabilities read-props|write-this-props|write-refs
+     */
+    public function setProjectPackages(array $project_packages): void
+    {
+        $this->project_packages = $project_packages;
+        $this->unrequired_package_paths = null;
+        $this->in_unrequired_package = [];
+    }
+
+    /**
+     * @internal
+     */
+    public function isInUnrequiredPackage(string $file_path): bool
+    {
+        if (isset($this->in_unrequired_package[$file_path])) {
+            return $this->in_unrequired_package[$file_path];
+        }
+
+        // called for every function defined in Psalm's process and every Config: look up the file's directories
+        // instead of comparing it with every package path
+        $package_paths = $this->getUnrequiredPackagePaths();
+        $in_package = false;
+        for ($path = Path::canonicalize($file_path); $path !== ''; $path = $parent) {
+            if (isset($package_paths[$path])) {
+                $in_package = true;
+                break;
+            }
+
+            $parent = Path::getDirectory($path);
+            if ($parent === $path) {
+                break;
+            }
+        }
+
+        return $this->in_unrequired_package[$file_path] = $in_package;
+    }
+
+    /**
+     * The packages the project's composer.json requires, directly or through other packages but not through Psalm
+     *
+     * @return array<lowercase-string, true>
+     */
+    private function readProjectPackageNames(): array
+    {
+        $composer_json = $this->readProjectComposerJson();
+        if ($composer_json === null) {
+            return [];
+        }
+
+        $requires_by_name = [];
+        foreach (self::readInstalledPackages($this->getProjectInstalledJsonPath()) as $package) {
+            foreach ([$package['name'], ...$package['replace']] as $name) {
+                $requires_by_name[strtolower((string) $name)] = [$package['name'], $package['require']];
+            }
+        }
+
+        $queue = [];
+        if (isset($composer_json['require']) && is_array($composer_json['require'])) {
+            $queue = array_keys($composer_json['require']);
+        }
+        if (isset($composer_json['require-dev']) && is_array($composer_json['require-dev'])) {
+            $queue = [...$queue, ...array_keys($composer_json['require-dev'])];
+        }
+
+        $project_packages = [];
+        while (($name = array_pop($queue)) !== null) {
+            $name = strtolower((string) $name);
+            if ($name === 'vimeo/psalm' || $name === 'psalm/phar' || !isset($requires_by_name[$name])) {
+                continue;
+            }
+
+            [$package_name, $requires] = $requires_by_name[$name];
+            $package_name = strtolower($package_name);
+            if (!isset($project_packages[$package_name])) {
+                $project_packages[$package_name] = true;
+                $queue = [...$queue, ...$requires];
+            }
+        }
+
+        return $project_packages;
+    }
+
+    /**
+     * The directory with the composer.json of the project: the one of the config file, or the nearest above it that
+     * has one (a config kept in `build/` or `ci/`)
+     */
+    private function getProjectRoot(): string
+    {
+        $dir = $this->base_dir;
+
+        while (!is_file(Composer::getJsonFilePath($dir))) {
+            $parent = dirname($dir);
+
+            if ($parent === $dir) {
+                return $this->base_dir;
+            }
+
+            $dir = $parent;
+        }
+
+        return $dir;
+    }
+
+    private function readProjectComposerJson(): ?array
+    {
+        $composer_json_path = Composer::getJsonFilePath($this->getProjectRoot());
+        $composer_json = is_file($composer_json_path)
+            ? json_decode((string) file_get_contents($composer_json_path), true)
+            : null;
+        if (!is_array($composer_json)) {
+            return null;
+        }
+
+        return $composer_json;
+    }
+
+    /**
+     * The directory Composer installs the project's packages in: COMPOSER_VENDOR_DIR, or the vendor-dir of its
+     * composer.json, or vendor
+     */
+    private function getProjectVendorDir(): string
+    {
+        $vendor_dir = CliUtils::chosenByOperator(getenv('COMPOSER_VENDOR_DIR'));
+
+        return is_string($vendor_dir) && $vendor_dir !== ''
+            ? Path::makeAbsolute($vendor_dir, $this->getProjectRoot())
+            : self::getVendorDir($this->readProjectComposerJson(), $this->getProjectRoot());
+    }
+
+    /**
+     * The Composer packages of the project and of Psalm's own installation, the project's first, with absolute
+     * install paths
+     *
+     * @internal
+     * @return list<array{
+     *     name: string,
+     *     version: ?string,
+     *     install_path: string,
+     *     issues: ?string,
+     *     source: ?string,
+     *     plugin_class: ?string
+     * }>
+     */
+    public function getInstalledPackages(): array
+    {
+        $packages = [];
+        foreach ([$this->getProjectInstalledJsonPath(), self::getPsalmInstalledJsonPath()] as $installed_path) {
+            foreach (self::readInstalledPackages($installed_path) as $package) {
+                $key = strtolower($package['name']);
+                if ($package['install_path'] !== null && !isset($packages[$key])) {
+                    $packages[$key] = [
+                        'name' => $package['name'],
+                        'version' => $package['version'],
+                        'install_path' => Path::makeAbsolute($package['install_path'], dirname($installed_path)),
+                        'issues' => $package['issues'],
+                        'source' => $package['source'],
+                        'plugin_class' => $package['plugin_class'],
+                    ];
+                }
+            }
+        }
+
+        return array_values($packages);
+    }
+
+    /**
+     * The packages of an installed.json
+     *
+     * @return list<array{
+     *     name: string,
+     *     install_path: ?string,
+     *     require: list<array-key>,
+     *     replace: list<array-key>,
+     *     plugin_class: ?string,
+     *     version: ?string,
+     *     issues: ?string,
+     *     source: ?string
+     * }>
+     */
+    private static function readInstalledPackages(string $installed_path): array
+    {
+        $installed = is_file($installed_path) ? json_decode((string) file_get_contents($installed_path), true) : null;
+        if (!is_array($installed) || !isset($installed['packages']) || !is_array($installed['packages'])) {
+            return [];
+        }
+
+        $packages = [];
+        foreach (array_filter($installed['packages'], is_array(...)) as $package) {
+            if (isset($package['name']) && is_string($package['name'])) {
+                $packages[] = [
+                    'name' => $package['name'],
+                    'install_path' => isset($package['install-path']) && is_string($package['install-path'])
+                        ? $package['install-path']
+                        : null,
+                    'require' => isset($package['require']) && is_array($package['require'])
+                        ? array_keys($package['require'])
+                        : [],
+                    'replace' => isset($package['replace']) && is_array($package['replace'])
+                        ? array_keys($package['replace'])
+                        : [],
+                    'plugin_class' => isset($package['extra']['psalm']['pluginClass'])
+                        && is_array($package['extra'])
+                        && is_array($package['extra']['psalm'])
+                        && is_string($package['extra']['psalm']['pluginClass'])
+                            ? $package['extra']['psalm']['pluginClass']
+                            : null,
+                    'version' => isset($package['version']) && is_string($package['version'])
+                        ? $package['version']
+                        : null,
+                    'issues' => isset($package['support']['issues'])
+                        && is_array($package['support'])
+                        && is_string($package['support']['issues'])
+                            ? $package['support']['issues']
+                            : null,
+                    'source' => isset($package['source']['url'])
+                        && is_array($package['source'])
+                        && is_string($package['source']['url'])
+                            ? $package['source']['url']
+                            : null,
+                ];
+            }
+        }
+
+        return $packages;
+    }
+
+    private static function resolvePath(string $path): string
+    {
+        $real_path = realpath($path);
+
+        return $real_path === false ? Path::canonicalize($path) : $real_path;
+    }
+
+    private function getProjectInstalledJsonPath(): string
+    {
+        return $this->getProjectVendorDir() . DIRECTORY_SEPARATOR . 'composer' . DIRECTORY_SEPARATOR . 'installed.json';
+    }
+
+    /**
+     * The installed.json of Psalm's own installation: it lists the first-party plugins Psalm requires, which a
+     * project outside Psalm's vendor directory (a phar, a global install) does not have
+     *
+     * @psalm-pure
+     */
+    private static function getPsalmInstalledJsonPath(): string
+    {
+        return dirname((string) (new ReflectionClass(InstalledVersions::class))->getFileName())
+            . DIRECTORY_SEPARATOR . 'installed.json';
+    }
+
+    /**
+     * @psalm-external-mutation-free
+     */
+    public function setIncludeCollector(IncludeCollector $include_collector): void
+    {
+        $this->include_collector = $include_collector;
+    }
+
+    public function visitComposerAutoloadFiles(ProjectAnalyzer $project_analyzer, ?Progress $progress = null): void
+    {
+        if ($progress === null) {
+            $progress = new VoidProgress();
+        }
+
+        if (!$this->include_collector) {
+            throw new LogicException("IncludeCollector should be set at this point");
+        }
+
+        $vendor_autoload_files_path = $this->getProjectVendorDir()
+            . DIRECTORY_SEPARATOR . 'composer' . DIRECTORY_SEPARATOR . 'autoload_files.php';
+
+        if (file_exists($vendor_autoload_files_path)) {
+            $this->include_collector->runAndCollect(
+                static fn(): array =>
+                    /**
+                     * @psalm-suppress UnresolvableInclude
+                     * @var string[]
+                     */
+                    require $vendor_autoload_files_path,
+            );
+        }
+
+        $codebase = $project_analyzer->getCodebase();
+
+        $this->collectPredefinedFunctions();
+
+        if ($this->autoloader) {
+            // somee classes that we think are missing may not actually be missing
+            // as they might be autoloadable once we require the autoloader below
+            $codebase->classlikes->forgetMissingClassLikes();
+
+            $this->include_collector->runAndCollect($this->requireAutoloader(...));
+        }
+
+        $this->collectPredefinedConstants();
+
+        $autoload_included_files = array_filter(
+            $this->include_collector->getFilteredIncludedFiles(),
+            fn(string $file_path): bool => !$this->isInUnrequiredPackage($file_path),
+        );
+
+        if ($autoload_included_files) {
+            $codebase->register_autoload_files = true;
+
+            // what the plugins queued is scanned with the project's files, in parallel, not here
+            $queued = $codebase->scanner->takeQueue();
+
+            $progress->debug('Registering autoloaded files' . "\n");
+            foreach ($autoload_included_files as $file_path) {
+                $file_path = str_replace(['/', '\\'], DIRECTORY_SEPARATOR, $file_path);
+                $progress->debug('   ' . $file_path . "\n");
+                $codebase->scanner->addFileToDeepScan($file_path);
+            }
+
+            $codebase->scanner->scanFiles($codebase->classlikes);
+
+            $codebase->scanner->restoreQueue($queued);
+
+            $progress->debug('Finished registering autoloaded files' . "\n");
+
+            $codebase->register_autoload_files = false;
+        }
+    }
+
+    /** @return string|false */
+    public function getComposerFilePathForClassLike(string $fq_classlike_name): string|bool
+    {
+        foreach ($this->autoloaders as $autoloader) {
+            $f = $autoloader->findFile($fq_classlike_name);
+            if ($f !== false) {
+                return $f;
+            }
+        }
+        return false;
+    }
+
+    public function getPotentialComposerFilePathForClassLike(string $class): ?string
+    {
+        if (!$this->autoloaders) {
+            return null;
+        }
+
+        $psr4_prefixes = reset($this->autoloaders)->getPrefixesPsr4();
+
+        // PSR-4 lookup
+        $logicalPathPsr4 = str_replace('\\', DIRECTORY_SEPARATOR, $class) . '.php';
+
+        $candidate_path = null;
+
+        $maxDepth = 0;
+
+        $subPath = $class;
+        while (false !== $lastPos = strrpos($subPath, '\\')) {
+            $subPath = substr($subPath, 0, $lastPos);
+            $search = $subPath . '\\';
+            if (isset($psr4_prefixes[$search])) {
+                $depth = substr_count($search, '\\');
+                $pathEnd = DIRECTORY_SEPARATOR . substr($logicalPathPsr4, $lastPos + 1);
+
+                foreach ($psr4_prefixes[$search] as $dir) {
+                    $dir = realpath($dir);
+
+                    if ($dir
+                        && $depth > $maxDepth
+                        && $this->isInProjectDirs($dir . DIRECTORY_SEPARATOR . 'testdummy.php')
+                    ) {
+                        $maxDepth = $depth;
+                        $candidate_path = (string) realpath($dir) . $pathEnd;
+                    }
+                }
+            }
+        }
+
+        return $candidate_path;
+    }
+
+    public static function removeCacheDirectory(string $dir): void
+    {
+        clearstatcache(true, $dir);
+        if (is_dir($dir)) {
+            $objects = scandir($dir, SCANDIR_SORT_NONE);
+
+            if ($objects === false) {
+                throw new UnexpectedValueException('Not expecting false here');
+            }
+
+            foreach ($objects as $object) {
+                if ($object === '.' || $object === '..') {
+                    continue;
+                }
+
+                $full_path = $dir . '/' . $object;
+
+                // if it was deleted in the meantime/race condition with other psalm process
+                clearstatcache(true, $full_path);
+                if (!file_exists($full_path)) {
+                    continue;
+                }
+
+                if (is_dir($full_path)) {
+                    self::removeCacheDirectory($full_path);
+                } else {
+                    $fp = fopen($full_path, 'c');
+                    if ($fp === false) {
+                        continue;
+                    }
+
+                    $max_wait_cycles = 5;
+                    $has_lock = false;
+                    while ($max_wait_cycles > 0) {
+                        if (flock($fp, LOCK_EX)) {
+                            $has_lock = true;
+                            break;
+                        }
+                        $max_wait_cycles--;
+                        usleep(50_000);
+                    }
+
+                    try {
+                        if (!$has_lock) {
+                            throw new RuntimeException('Could not acquire lock for deletion of ' . $full_path);
+                        }
+
+                        unlink($full_path);
+                        fclose($fp);
+                    } catch (RuntimeException $e) {
+                        if (is_resource($fp)) {
+                            fclose($fp);
+                        }
+                        clearstatcache(true, $full_path);
+                        if (file_exists($full_path)) {
+                            // rethrow the error with default message
+                            // it contains the reason why deletion failed
+                            throw $e;
+                        }
+                    }
+                }
+            }
+
+            // may have been removed in the meantime
+            clearstatcache(true, $dir);
+            if (is_dir($dir)) {
+                try {
+                    rmdir($dir);
+                } catch (RuntimeException $e) {
+                    // another Psalm process may have removed the directory or created files in it in the meantime
+                    clearstatcache(true, $dir);
+                    if (is_dir($dir) && count((array) scandir($dir, SCANDIR_SORT_NONE)) <= 2) {
+                        throw $e;
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * @psalm-external-mutation-free
+     */
+    public function setServerMode(): void
+    {
+        if ($this->cache_directory !== null) {
+            $this->cache_directory .= '-s';
+        }
+    }
+
+    /**
+     * Names the element of psalm.xml that a config error comes from
+     *
+     * @psalm-pure
+     * @template T
+     * @param Closure[_](): T $load
+     * @return T
+     */
+    private static function loadWithContext(string $element, Closure $load): mixed
+    {
+        try {
+            return $load();
+        } catch (ConfigException $e) {
+            throw new ConfigException('In ' . $element . ': ' . $e->getMessage(), 0, $e);
+        }
+    }
+
+    /**
+     * @psalm-external-mutation-free
+     */
+    public function addStubFile(string $stub_file): void
+    {
+        $this->stub_files[$stub_file] = $stub_file;
+    }
+
+    private function addStubFileFromXml(string $file_path, SimpleXMLElement $stub): void
+    {
+        if (isset($stub['preloadClasses'])) {
+            $preload_classes = (string)$stub['preloadClasses'];
+
+            if ($preload_classes === 'true' || $preload_classes === '1') {
+                $this->addPreloadedStubFile($file_path);
+
+                return;
+            }
+        }
+
+        $this->addStubFile($file_path);
+    }
+
+    /**
+     * @psalm-mutation-free
+     */
+    public function hasStubFile(string $stub_file): bool
+    {
+        return isset($this->stub_files[$stub_file]);
+    }
+
+    /**
+     * @return array<string, string>
+     */
+    public function getStubFiles(): array
+    {
+        return $this->stub_files;
+    }
+
+    /**
+     * The extension whose stub of stubs/extensions is at $file_path
+     *
+     * @internal
+     * @psalm-mutation-free
+     */
+    public function getExtensionOfStub(string $file_path): ?string
+    {
+        return $this->extension_stub_paths[$file_path] ?? null;
+    }
+
+    /**
+     * @psalm-external-mutation-free
+     */
+    public function addPreloadedStubFile(string $stub_file): void
+    {
+        $this->preloaded_stub_files[$stub_file] = $stub_file;
+    }
+
+    /**
+     * The stub files whose classes are loaded before the project is scanned (`preloadClasses="true"`)
+     *
+     * @return array<string, string>
+     */
+    public function getPreloadedStubFiles(): array
+    {
+        return $this->preloaded_stub_files;
+    }
+
+    public function getPhpVersion(): ?string
+    {
+        return $this->getPhpVersionFromConfig() ?? $this->getPHPVersionFromComposerJson();
+    }
+
+    public function getPhpVersionFromConfig(): ?string
+    {
+        return $this->configured_php_version;
+    }
+
+    /**
+     * @psalm-external-mutation-free
+     */
+    private function setBooleanAttribute(string $name, bool $value): void
+    {
+        $this->$name = $value;
+    }
+
+    /**
+     * The lowest PHP version the `php` requirement of a composer.json allows, as an id (`70300`)
+     *
+     * @param array<array-key, mixed> $composer_json
+     */
+    private static function getLowestPhpVersionId(array $composer_json): ?int
+    {
+        $lowest_php_version = self::getLowestPhpVersion($composer_json);
+        if ($lowest_php_version === null) {
+            return null;
+        }
+
+        return (int) substr($lowest_php_version, 0, 1) * 10_000 + (int) substr($lowest_php_version, 2) * 100;
+    }
+
+    /**
+     * The lowest PHP version (`8.2`) the `php` requirement of a composer.json allows, or else the PHP version its
+     * `config.platform` installs the dependencies for
+     *
+     * @param array<array-key, mixed> $composer_json
+     * @psalm-suppress MixedAssignment
+     * @psalm-suppress MixedArrayAccess
+     */
+    private static function getLowestPhpVersion(array $composer_json): ?string
+    {
+        // php-64bit is the platform package of a 64-bit php: it constrains the version just as well
+        $php_version = $composer_json['require']['php']
+            ?? $composer_json['require']['php-64bit']
+            ?? $composer_json['config']['platform']['php']
+            ?? $composer_json['config']['platform']['php-64bit']
+            ?? null;
+
+        if (is_string($php_version)) {
+            $version_parser = new VersionParser();
+
+            $constraint = $version_parser->parseConstraints($php_version);
+            $php_versions = [
+                '5.4',
+                '5.5',
+                '5.6',
+                '7.0',
+                '7.1',
+                '7.2',
+                '7.3',
+                '7.4',
+                '8.0',
+                '8.1',
+                '8.2',
+                '8.3',
+                '8.4',
+                '8.5',
+                '8.6',
+            ];
+
+            foreach ($php_versions as $candidate) {
+                if ($constraint->matches(new Constraint('<=', "$candidate.0.0-dev"))
+                    || $constraint->matches(new Constraint('<=', "$candidate.999"))
+                ) {
+                    return $candidate;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * The extensions declared for a file (see $declared_extensions): those of the package of a monorepo it belongs
+     * to, if any (see getComposerPackageOf()), else those of the project. Null without a composer.json.
+     *
+     * @internal
+     * @return array<string, true>|null
+     */
+    public function getDeclaredExtensionsOf(string $file_path): ?array
+    {
+        if ($this->declared_extensions === null) {
+            return null;
+        }
+
+        return $this->getComposerPackageOf($file_path)['extensions'] ?? $this->declared_extensions;
+    }
+
+    /**
+     * The lowest PHP version the `php` requirement allows for a file (see $lowest_composer_php_version_id): that of
+     * the package of a monorepo it belongs to, if it constrains it, else that of the project.
+     *
+     * @internal
+     */
+    public function getLowestComposerPhpVersionIdOf(string $file_path): ?int
+    {
+        return $this->getComposerPackageOf($file_path)['lowest_php_version_id']
+            ?? $this->lowest_composer_php_version_id;
+    }
+
+    /**
+     * The package of a monorepo a file belongs to: the nearest composer.json above it, below the root of the project
+     * and outside its vendor directory. Null for a file in no such package, or in one whose composer.json can't be
+     * read.
+     *
+     * @return array{extensions: array<string, true>, lowest_php_version_id: ?int}|null
+     */
+    private function getComposerPackageOf(string $file_path): ?array
+    {
+        // on Windows, paths may separate their directories with / too
+        $root = str_replace('/', DIRECTORY_SEPARATOR, rtrim($this->base_dir, '/\\'));
+        $directory = str_replace('/', DIRECTORY_SEPARATOR, dirname($file_path));
+        if (!str_starts_with($directory, $root . DIRECTORY_SEPARATOR)) {
+            return null;
+        }
+
+        if (array_key_exists($directory, $this->composer_packages)) {
+            return $this->composer_packages[$directory];
+        }
+
+        $vendor_dir = str_replace('/', DIRECTORY_SEPARATOR, $this->getProjectVendorDir());
+        if ($directory === $vendor_dir || str_starts_with($directory, $vendor_dir . DIRECTORY_SEPARATOR)) {
+            return $this->composer_packages[$directory] = null;
+        }
+
+        $composer_json_path = $directory . DIRECTORY_SEPARATOR . 'composer.json';
+        if (!is_file($composer_json_path)) {
+            $parent = dirname($directory);
+
+            return $this->composer_packages[$directory] = $parent === $root
+                ? null
+                : $this->getComposerPackageOf($parent . DIRECTORY_SEPARATOR . 'composer.json');
+        }
+
+        $composer_json = json_decode((string) file_get_contents($composer_json_path), true);
+        if (!is_array($composer_json)) {
+            return $this->composer_packages[$directory] = null;
+        }
+
+        // a package may have its own dependencies installed
+        $installed_packages = self::readComposerPackages(
+            $directory,
+            self::getVendorDir($composer_json, $directory),
+        ) + $this->installed_composer_packages;
+
+        try {
+            $lowest_php_version_id = self::getLowestPhpVersionId($composer_json);
+        } catch (UnexpectedValueException) {
+            // not a version constraint
+            $lowest_php_version_id = null;
+        }
+
+        return $this->composer_packages[$directory] = [
+            'extensions' => self::getDeclaredExtensions($composer_json, $installed_packages, false)
+                + $this->enabled_extensions,
+            'lowest_php_version_id' => $lowest_php_version_id,
+        ];
+    }
+
+    /**
+     * @psalm-suppress MixedAssignment
+     */
+    public function getPHPVersionFromComposerJson(): ?string
+    {
+        $composer_json_path = Composer::getJsonFilePath($this->base_dir);
+
+        if (file_exists($composer_json_path)) {
+            try {
+                $composer_json_contents = file_get_contents($composer_json_path);
+                assert($composer_json_contents !== false);
+                $composer_json = json_decode($composer_json_contents, true, 512, JSON_THROW_ON_ERROR);
+            } catch (JsonException) {
+                $composer_json = null;
+            }
+
+            if (!is_array($composer_json)) {
+                throw new UnexpectedValueException('Invalid composer.json at ' . $composer_json_path);
+            }
+
+            return self::getLowestPhpVersion($composer_json);
+        }
+
+        return null;
+    }
+
+    public function addUniversalObjectCrate(string $class): void
+    {
+        if (!class_exists($class) && !interface_exists($class)) {
+            throw new UnexpectedValueException($class . ' is not a known class');
+        }
+        $this->universal_object_crates[] = strtolower($class);
+    }
+
+    /**
+     * @return array<int, lowercase-string>
+     */
+    public function getUniversalObjectCrates(): array
+    {
+        return $this->universal_object_crates;
+    }
+
+    /**
+     * @internal
+     * @psalm-capabilities read-props
+     */
+    public function getCacheSerializer(): Serializer
+    {
+        $s = $this->use_igbinary ? new IgbinarySerializer : new NativeSerializer();
+        return match ($this->compressor) {
+            'zstd' => new ZstdSerializer($s),
+            'deflate' => new GzipSerializer($s),
+            'lz4' => new Lz4Serializer($s),
+            'off' => $s
+        };
+    }
+
+    /**
+     * @internal
+     * @psalm-mutation-free
+     */
+    public function requireAutoloader(): void
+    {
+        /** @psalm-suppress UnresolvableInclude */
+        require $this->autoloader;
+    }
+}

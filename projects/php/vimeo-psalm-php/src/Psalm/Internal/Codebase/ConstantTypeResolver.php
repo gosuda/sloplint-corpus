@@ -1,0 +1,638 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Psalm\Internal\Codebase;
+
+use InvalidArgumentException;
+use Psalm\Exception\CircularReferenceException;
+use Psalm\Internal\Analyzer\Statements\Expression\ArrayAnalyzer;
+use Psalm\Internal\Analyzer\Statements\Expression\Fetch\ConstFetchAnalyzer;
+use Psalm\Internal\Analyzer\StatementsAnalyzer;
+use Psalm\Internal\Provider\FileStorageProvider;
+use Psalm\Internal\Scanner\UnresolvedConstant\ArrayOffsetFetch;
+use Psalm\Internal\Scanner\UnresolvedConstant\ArraySpread;
+use Psalm\Internal\Scanner\UnresolvedConstant\ArrayValue;
+use Psalm\Internal\Scanner\UnresolvedConstant\ClassConstant;
+use Psalm\Internal\Scanner\UnresolvedConstant\Constant;
+use Psalm\Internal\Scanner\UnresolvedConstant\EnumNameFetch;
+use Psalm\Internal\Scanner\UnresolvedConstant\EnumPropertyFetch;
+use Psalm\Internal\Scanner\UnresolvedConstant\EnumValueFetch;
+use Psalm\Internal\Scanner\UnresolvedConstant\ScalarValue;
+use Psalm\Internal\Scanner\UnresolvedConstant\UnresolvedAdditionOp;
+use Psalm\Internal\Scanner\UnresolvedConstant\UnresolvedBinaryOp;
+use Psalm\Internal\Scanner\UnresolvedConstant\UnresolvedBitwiseAnd;
+use Psalm\Internal\Scanner\UnresolvedConstant\UnresolvedBitwiseOr;
+use Psalm\Internal\Scanner\UnresolvedConstant\UnresolvedBitwiseXor;
+use Psalm\Internal\Scanner\UnresolvedConstant\UnresolvedConcatOp;
+use Psalm\Internal\Scanner\UnresolvedConstant\UnresolvedDivisionOp;
+use Psalm\Internal\Scanner\UnresolvedConstant\UnresolvedMultiplicationOp;
+use Psalm\Internal\Scanner\UnresolvedConstant\UnresolvedShift;
+use Psalm\Internal\Scanner\UnresolvedConstant\UnresolvedShiftLeft;
+use Psalm\Internal\Scanner\UnresolvedConstant\UnresolvedSubtractionOp;
+use Psalm\Internal\Scanner\UnresolvedConstant\UnresolvedTernary;
+use Psalm\Internal\Scanner\UnresolvedConstantComponent;
+use Psalm\Internal\Type\LiteralCast;
+use Psalm\Type;
+use Psalm\Type\Atomic;
+use Psalm\Type\Atomic\TArray;
+use Psalm\Type\Atomic\TArrayKey;
+use Psalm\Type\Atomic\TEnumCase;
+use Psalm\Type\Atomic\TFalse;
+use Psalm\Type\Atomic\TInt;
+use Psalm\Type\Atomic\TKeyedArray;
+use Psalm\Type\Atomic\TLiteralClassString;
+use Psalm\Type\Atomic\TLiteralFloat;
+use Psalm\Type\Atomic\TLiteralInt;
+use Psalm\Type\Atomic\TLiteralString;
+use Psalm\Type\Atomic\TMixed;
+use Psalm\Type\Atomic\TNever;
+use Psalm\Type\Atomic\TNonEmptyArray;
+use Psalm\Type\Atomic\TNonEmptyString;
+use Psalm\Type\Atomic\TNull;
+use Psalm\Type\Atomic\TString;
+use Psalm\Type\Atomic\TTrue;
+use Psalm\Type\Union;
+use ReflectionProperty;
+use UnitEnum;
+
+use function array_unshift;
+use function ctype_digit;
+use function is_array;
+use function is_float;
+use function is_int;
+use function is_string;
+use function ltrim;
+use function spl_object_id;
+
+/**
+ * @internal
+ */
+final class ConstantTypeResolver
+{
+    /**
+     * The fully qualified names a constant may have, in the order PHP tries them: an unqualified name in a namespace
+     * is the constant of that namespace, else the global one
+     *
+     * @return non-empty-list<string>
+     * @psalm-pure
+     */
+    private static function getConstantNames(Constant $c): array
+    {
+        $names = [ltrim($c->name, '\\')];
+
+        if (!$c->is_fully_qualified && $c->namespace !== '') {
+            array_unshift($names, $c->namespace . '\\' . $c->name);
+        }
+
+        return $names;
+    }
+
+    /**
+     * The name of a constant is resolved in the namespace declaring it, not in that of the code fetching it
+     */
+    private static function resolveConstant(
+        ClassLikes $classlikes,
+        Constant $c,
+        ?StatementsAnalyzer $statements_analyzer,
+        array $visited_constant_ids,
+    ): Atomic {
+        if (!$statements_analyzer) {
+            return self::resolveScannedConstant($classlikes, $c, $visited_constant_ids);
+        }
+
+        foreach (self::getConstantNames($c) as $name) {
+            $found_type = ConstFetchAnalyzer::getConstType($statements_analyzer, $name, true, null);
+
+            if ($found_type) {
+                return $found_type->getSingleAtomic();
+            }
+        }
+
+        return new TMixed;
+    }
+
+    /**
+     * Without an analyzer to resolve the name, the constant is looked up in the scanned files
+     */
+    private static function resolveScannedConstant(
+        ClassLikes $classlikes,
+        Constant $c,
+        array $visited_constant_ids,
+    ): Atomic {
+        // PHP resolves `A\SOME` of any file before the global `SOME`
+        foreach (self::getConstantNames($c) as $name) {
+            foreach (FileStorageProvider::getAll() as $file_storage) {
+                if (isset($file_storage->unresolved_constants[$name])) {
+                    return self::resolve(
+                        $classlikes,
+                        $file_storage->unresolved_constants[$name],
+                        null,
+                        $visited_constant_ids,
+                    );
+                }
+
+                if (isset($file_storage->constants[$name])) {
+                    return $file_storage->constants[$name]->getSingleAtomic();
+                }
+            }
+        }
+
+        return new TMixed;
+    }
+
+    /**
+     * A concat is a string whatever its operands are, also ones the resolver can't tell
+     */
+    private static function resolveConcat(Atomic $left, Atomic $right): Atomic
+    {
+        if (($left instanceof TLiteralString || $left instanceof TLiteralFloat || $left instanceof TLiteralInt)
+            && ($right instanceof TLiteralString || $right instanceof TLiteralFloat || $right instanceof TLiteralInt)
+        ) {
+            return Type::getAtomicStringFromLiteral(
+                LiteralCast::toString($left->value) . LiteralCast::toString($right->value),
+            );
+        }
+
+        if (self::isNonEmptyConcatOperand($left) || self::isNonEmptyConcatOperand($right)) {
+            return new TNonEmptyString();
+        }
+
+        return new TString();
+    }
+
+    /**
+     * Whether a concat with this operand can't be empty: a non-empty string, or a literal int or float, which is
+     * never cast to ''
+     *
+     * @psalm-pure
+     */
+    private static function isNonEmptyConcatOperand(Atomic $operand): bool
+    {
+        return $operand instanceof TNonEmptyString
+            || ($operand instanceof TLiteralString && $operand->value !== '')
+            || $operand instanceof TLiteralInt
+            || $operand instanceof TLiteralFloat;
+    }
+
+    private static function resolveArray(
+        ClassLikes $classlikes,
+        ArrayValue $c,
+        ?StatementsAnalyzer $statements_analyzer,
+        array $visited_constant_ids,
+    ): Atomic {
+        if (!$c->entries) {
+            return new TArray([Type::getNever(), Type::getNever()]);
+        }
+
+        $properties = [];
+        // null once a spread of unknown size or a key of unknown value hides the next int key
+        $auto_key = 0;
+        $is_list = true;
+        $is_non_empty = false;
+        // the keys and values of the entries whose key isn't known
+        $generic_key_types = [];
+        $generic_value_types = [];
+
+        foreach ($c->entries as $entry) {
+            if ($entry instanceof ArraySpread) {
+                $spread_array = self::resolve(
+                    $classlikes,
+                    $entry->array,
+                    $statements_analyzer,
+                    $visited_constant_ids,
+                );
+
+                if ($spread_array instanceof TArray && $spread_array->isEmptyArray()) {
+                    continue;
+                }
+
+                if ($spread_array instanceof TKeyedArray && $spread_array->fallback_params === null) {
+                    foreach ($spread_array->properties as $k => $spread_array_type) {
+                        if (is_string($k)) {
+                            $properties[$k] = $spread_array_type;
+                        } elseif ($auto_key !== null) {
+                            $properties[$auto_key++] = $spread_array_type;
+                        } else {
+                            $generic_key_types[] = Type::getInt();
+                            $generic_value_types[] = $spread_array_type;
+                        }
+                    }
+                    $is_non_empty = $is_non_empty || $spread_array->isNonEmpty();
+                    continue;
+                }
+
+                if (!$spread_array instanceof TArray && !$spread_array instanceof TKeyedArray) {
+                    return Type::getArrayAtomic();
+                }
+
+                [$spread_key_type, $spread_value_type] = $spread_array instanceof TKeyedArray
+                    ? [$spread_array->getGenericKeyType(), $spread_array->getGenericValueType()]
+                    : $spread_array->type_params;
+
+                // a spread renumbers the int keys
+                $spread_key_types = [];
+                foreach ($spread_key_type->getAtomicTypes() as $spread_key_atomic) {
+                    $spread_key_types[] = $spread_key_atomic instanceof TInt ? new TInt() : $spread_key_atomic;
+                }
+
+                $generic_key_types[] = new Union($spread_key_types);
+                $generic_value_types[] = $spread_value_type;
+                $auto_key = null;
+                $is_list = false;
+                $is_non_empty = $is_non_empty
+                    || $spread_array instanceof TNonEmptyArray
+                    || ($spread_array instanceof TKeyedArray && $spread_array->isNonEmpty());
+                continue;
+            }
+
+            $is_non_empty = true;
+
+            if ($entry->key) {
+                $key_type = self::resolve(
+                    $classlikes,
+                    $entry->key,
+                    $statements_analyzer,
+                    $visited_constant_ids,
+                );
+
+                if (!$key_type instanceof TLiteralInt
+                    || $key_type->value !== $auto_key
+                ) {
+                    $is_list = false;
+                }
+            } else {
+                $key_type = $auto_key === null ? new TInt() : new TLiteralInt($auto_key);
+            }
+
+            $value_type = new Union([self::resolve(
+                $classlikes,
+                $entry->value,
+                $statements_analyzer,
+                $visited_constant_ids,
+            )]);
+
+            if ($key_type instanceof TLiteralInt
+                || $key_type instanceof TLiteralString
+            ) {
+                $key_value = $key_type->value;
+                if ($auto_key === null) {
+                    // the next int key stays unknown
+                } elseif ($key_type instanceof TLiteralInt) {
+                    $auto_key = $key_type->value + 1;
+                } elseif (ctype_digit($key_type->value)
+                    && ($int_key = ArrayAnalyzer::getLiteralArrayKeyInt($key_type->value)) !== false
+                ) {
+                    $auto_key = $int_key + 1;
+                }
+
+                $properties[$key_value] = $value_type;
+                continue;
+            }
+
+            // a string key may be a decimal int, which moves the next int key
+            $auto_key = null;
+            $generic_key_types[] = new Union([
+                $key_type instanceof TInt || $key_type instanceof TString ? $key_type : new TArrayKey(),
+            ]);
+            $generic_value_types[] = $value_type;
+        }
+
+        if (!$generic_key_types || !$generic_value_types) {
+            return $properties
+                ? TKeyedArray::make($properties, null, null, $is_list)
+                : Type::getEmptyArrayAtomic();
+        }
+
+        foreach ($properties as $key => $property_type) {
+            $generic_key_types[] = new Union([
+                is_string($key) ? Type::getAtomicStringFromLiteral($key) : new TLiteralInt($key),
+            ]);
+            $generic_value_types[] = $property_type->setPossiblyUndefined(false);
+        }
+
+        $type_params = [
+            Type::combineUnionTypeArray($generic_key_types, null),
+            Type::combineUnionTypeArray($generic_value_types, null),
+        ];
+
+        return $is_non_empty ? new TNonEmptyArray($type_params) : new TArray($type_params);
+    }
+
+    private static function resolveArithmeticOp(UnresolvedBinaryOp $c, Atomic $left, Atomic $right): Atomic
+    {
+        if (($left instanceof TLiteralFloat || $left instanceof TLiteralInt)
+            && ($right instanceof TLiteralFloat || $right instanceof TLiteralInt)
+        ) {
+            if ($c instanceof UnresolvedAdditionOp) {
+                return self::getLiteralTypeFromScalarValue($left->value + $right->value);
+            }
+
+            if ($c instanceof UnresolvedSubtractionOp) {
+                return self::getLiteralTypeFromScalarValue($left->value - $right->value);
+            }
+
+            if ($c instanceof UnresolvedDivisionOp) {
+                // a division by zero throws, so the constant has no value
+                if ($right->value == 0) {
+                    return new TNever();
+                }
+
+                return self::getLiteralTypeFromScalarValue($left->value / $right->value);
+            }
+
+            return self::getLiteralTypeFromScalarValue($left->value * $right->value);
+        }
+
+        if ($left instanceof TKeyedArray && $right instanceof TKeyedArray) {
+            $type = TKeyedArray::make(
+                $left->properties + $right->properties,
+                null,
+            );
+            return $type;
+        }
+
+        return new TMixed;
+    }
+
+    private static function resolveShift(UnresolvedShift $c, Atomic $left, Atomic $right): Atomic
+    {
+        if ($left instanceof TLiteralInt && $right instanceof TLiteralInt) {
+            // a negative shift throws, as it does in ArithmeticOpAnalyzer
+            if ($right->value < 0) {
+                return new TNever();
+            }
+
+            return self::getLiteralTypeFromScalarValue(
+                $c instanceof UnresolvedShiftLeft ? $left->value << $right->value : $left->value >> $right->value,
+            );
+        }
+
+        return new TInt();
+    }
+
+    public static function resolve(
+        ClassLikes $classlikes,
+        UnresolvedConstantComponent $c,
+        ?StatementsAnalyzer $statements_analyzer = null,
+        array $visited_constant_ids = [],
+        bool &$from_calculation = false,
+    ): Atomic {
+        $c_id = spl_object_id($c);
+
+        if (isset($visited_constant_ids[$c_id])) {
+            throw new CircularReferenceException('Found a circular reference');
+        }
+
+        $visited_constant_ids[$c_id] = true;
+
+        if ($c instanceof ScalarValue) {
+            return self::getLiteralTypeFromScalarValue($c->value);
+        }
+
+        if ($c instanceof UnresolvedBinaryOp) {
+            $left = self::resolve(
+                $classlikes,
+                $c->left,
+                $statements_analyzer,
+                $visited_constant_ids,
+            );
+            $right = self::resolve(
+                $classlikes,
+                $c->right,
+                $statements_analyzer,
+                $visited_constant_ids,
+            );
+
+            if ($c instanceof UnresolvedConcatOp) {
+                return self::resolveConcat($left, $right);
+            }
+
+            if ($left instanceof TMixed || $right instanceof TMixed) {
+                return new TMixed;
+            }
+
+            if ($c instanceof UnresolvedBitwiseOr
+                || $c instanceof UnresolvedBitwiseXor
+                || $c instanceof UnresolvedBitwiseAnd
+            ) {
+                return self::resolveBitwiseOp($c, $left, $right);
+            }
+
+            if ($c instanceof UnresolvedShift) {
+                return self::resolveShift($c, $left, $right);
+            }
+
+            if ($c instanceof UnresolvedAdditionOp
+                || $c instanceof UnresolvedSubtractionOp
+                || $c instanceof UnresolvedDivisionOp
+                || $c instanceof UnresolvedMultiplicationOp
+            ) {
+                return self::resolveArithmeticOp($c, $left, $right);
+            }
+
+            return new TMixed;
+        }
+
+        if ($c instanceof UnresolvedTernary) {
+            return self::resolveTernary($classlikes, $c, $statements_analyzer, $visited_constant_ids);
+        }
+
+        if ($c instanceof ArrayValue) {
+            return self::resolveArray($classlikes, $c, $statements_analyzer, $visited_constant_ids);
+        }
+
+        if ($c instanceof ClassConstant) {
+            if ($c->name === 'class') {
+                return new TLiteralClassString($c->fqcln);
+            }
+
+            $found_type = $classlikes->getClassConstantType(
+                $c->fqcln,
+                $c->name,
+                ReflectionProperty::IS_PRIVATE,
+                $statements_analyzer,
+                $visited_constant_ids,
+            );
+
+            if ($found_type) {
+                // the atomic loses the flag of a constant that may be a float from an overflow
+                $from_calculation = $found_type->from_calculation;
+
+                return $found_type->getSingleAtomic();
+            }
+        }
+
+        if ($c instanceof ArrayOffsetFetch) {
+            $var_type = self::resolve(
+                $classlikes,
+                $c->array,
+                $statements_analyzer,
+                $visited_constant_ids,
+            );
+
+            $offset_type = self::resolve(
+                $classlikes,
+                $c->offset,
+                $statements_analyzer,
+                $visited_constant_ids,
+            );
+
+            if ($var_type instanceof TKeyedArray
+                && ($offset_type instanceof TLiteralInt
+                    || $offset_type instanceof TLiteralString)
+            ) {
+                $union = $var_type->properties[$offset_type->value] ?? null;
+
+                if ($union && $union->isSingleAtomic()) {
+                    return $union->getSingleAtomic();
+                }
+            }
+        }
+
+        if ($c instanceof Constant) {
+            return self::resolveConstant($classlikes, $c, $statements_analyzer, $visited_constant_ids);
+        }
+
+        if ($c instanceof EnumPropertyFetch) {
+            if ($classlikes->enumExists($c->fqcln)) {
+                $enum_storage = $classlikes->getStorageFor($c->fqcln);
+                if (isset($enum_storage->enum_cases[$c->case])) {
+                    if ($c instanceof EnumValueFetch) {
+                        $value = $enum_storage->enum_cases[$c->case]->value;
+
+                        if ($value !== null) {
+                            if ($value instanceof UnresolvedConstantComponent) {
+                                return self::resolve(
+                                    $classlikes,
+                                    $value,
+                                    $statements_analyzer,
+                                    $visited_constant_ids,
+                                );
+                            } else {
+                                return $value;
+                            }
+                        }
+                    } elseif ($c instanceof EnumNameFetch) {
+                        return Type::getString($c->case)->getSingleAtomic();
+                    }
+                }
+            }
+        }
+
+        return new TMixed;
+    }
+
+    private static function resolveTernary(
+        ClassLikes $classlikes,
+        UnresolvedTernary $c,
+        ?StatementsAnalyzer $statements_analyzer,
+        array $visited_constant_ids,
+    ): Atomic {
+        $cond = self::resolve($classlikes, $c->cond, $statements_analyzer, $visited_constant_ids);
+
+        // as in PHP, only the branch taken is evaluated: the other one may refer back to the constant
+        if ($cond instanceof TTrue
+            || $cond instanceof TFalse
+            || $cond instanceof TNull
+            || $cond instanceof TLiteralFloat
+            || $cond instanceof TLiteralInt
+            || $cond instanceof TLiteralString
+        ) {
+            if ($cond instanceof TTrue || (!$cond instanceof TFalse && !$cond instanceof TNull && $cond->value)) {
+                return $c->if
+                    ? self::resolve($classlikes, $c->if, $statements_analyzer, $visited_constant_ids)
+                    : $cond;
+            }
+
+            return self::resolve($classlikes, $c->else, $statements_analyzer, $visited_constant_ids);
+        }
+
+        // the branch taken is unknown: resolve both to report cycles in either
+        if ($c->if) {
+            self::resolve($classlikes, $c->if, $statements_analyzer, $visited_constant_ids);
+        }
+        self::resolve($classlikes, $c->else, $statements_analyzer, $visited_constant_ids);
+
+        return new TMixed;
+    }
+
+    /**
+     * @psalm-pure
+     */
+    private static function resolveBitwiseOp(UnresolvedBinaryOp $c, Atomic $left, Atomic $right): Atomic
+    {
+        if (!($left instanceof TInt || $left instanceof TLiteralFloat)
+            || !($right instanceof TInt || $right instanceof TLiteralFloat)
+        ) {
+            return new TMixed;
+        }
+
+        if (!($left instanceof TLiteralInt || $left instanceof TLiteralFloat)
+            || !($right instanceof TLiteralInt || $right instanceof TLiteralFloat)
+        ) {
+            return new TInt();
+        }
+
+        $left_int = LiteralCast::toInt($left->value);
+        $right_int = LiteralCast::toInt($right->value);
+
+        if ($left_int === null || $right_int === null) {
+            return new TInt();
+        }
+
+        return new TLiteralInt(match (true) {
+            $c instanceof UnresolvedBitwiseOr => $left_int | $right_int,
+            $c instanceof UnresolvedBitwiseXor => $left_int ^ $right_int,
+            default => $left_int & $right_int,
+        });
+    }
+
+    /**
+     * Note: This takes an array, but any array should only contain other arrays and scalars.
+     */
+    public static function getLiteralTypeFromScalarValue(array|string|int|float|bool|UnitEnum|null $value): Atomic
+    {
+        if ($value instanceof UnitEnum) {
+            return new TEnumCase($value::class, $value->name);
+        }
+        if (is_array($value)) {
+            if (empty($value)) {
+                return Type::getEmptyArrayAtomic();
+            }
+
+            $types = [];
+            /** @var array|scalar|null $val */
+            foreach ($value as $key => $val) {
+                $types[$key] = new Union([self::getLiteralTypeFromScalarValue($val)]);
+            }
+            return TKeyedArray::make($types, null);
+        }
+
+        if (is_string($value)) {
+            return Type::getAtomicStringFromLiteral($value);
+        }
+
+        if (is_int($value)) {
+            return new TLiteralInt($value);
+        }
+
+        if (is_float($value)) {
+            return new TLiteralFloat($value);
+        }
+
+        if ($value === false) {
+            return new TFalse();
+        }
+
+        if ($value === true) {
+            return new TTrue();
+        }
+
+        if ($value === null) {
+            return new TNull();
+        }
+
+        throw new InvalidArgumentException('$value must be a scalar.');
+    }
+}

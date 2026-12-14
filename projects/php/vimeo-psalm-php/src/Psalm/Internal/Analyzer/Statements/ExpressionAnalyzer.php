@@ -1,0 +1,904 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Psalm\Internal\Analyzer\Statements;
+
+use PhpParser;
+use Psalm\CodeLocation;
+use Psalm\Codebase;
+use Psalm\Config;
+use Psalm\Context;
+use Psalm\DocComment;
+use Psalm\Exception\DocblockParseException;
+use Psalm\Internal\Analyzer\ClosureAnalyzer;
+use Psalm\Internal\Analyzer\Statements\Expression\ArrayAnalyzer;
+use Psalm\Internal\Analyzer\Statements\Expression\AssertionFinder;
+use Psalm\Internal\Analyzer\Statements\Expression\AssignmentAnalyzer;
+use Psalm\Internal\Analyzer\Statements\Expression\BinaryOpAnalyzer;
+use Psalm\Internal\Analyzer\Statements\Expression\BitwiseNotAnalyzer;
+use Psalm\Internal\Analyzer\Statements\Expression\BooleanNotAnalyzer;
+use Psalm\Internal\Analyzer\Statements\Expression\Call\FunctionCallAnalyzer;
+use Psalm\Internal\Analyzer\Statements\Expression\Call\MethodCallAnalyzer;
+use Psalm\Internal\Analyzer\Statements\Expression\Call\NewAnalyzer;
+use Psalm\Internal\Analyzer\Statements\Expression\Call\PartialApplicationAnalyzer;
+use Psalm\Internal\Analyzer\Statements\Expression\Call\StaticCallAnalyzer;
+use Psalm\Internal\Analyzer\Statements\Expression\CastAnalyzer;
+use Psalm\Internal\Analyzer\Statements\Expression\ClassConstAnalyzer;
+use Psalm\Internal\Analyzer\Statements\Expression\CloneAnalyzer;
+use Psalm\Internal\Analyzer\Statements\Expression\EmptyAnalyzer;
+use Psalm\Internal\Analyzer\Statements\Expression\EncapsulatedStringAnalyzer;
+use Psalm\Internal\Analyzer\Statements\Expression\EvalAnalyzer;
+use Psalm\Internal\Analyzer\Statements\Expression\ExitAnalyzer;
+use Psalm\Internal\Analyzer\Statements\Expression\Fetch\ArrayFetchAnalyzer;
+use Psalm\Internal\Analyzer\Statements\Expression\Fetch\ConstFetchAnalyzer;
+use Psalm\Internal\Analyzer\Statements\Expression\Fetch\InstancePropertyFetchAnalyzer;
+use Psalm\Internal\Analyzer\Statements\Expression\Fetch\StaticPropertyFetchAnalyzer;
+use Psalm\Internal\Analyzer\Statements\Expression\Fetch\VariableFetchAnalyzer;
+use Psalm\Internal\Analyzer\Statements\Expression\GlobalStateAnalyzer;
+use Psalm\Internal\Analyzer\Statements\Expression\IncDecExpressionAnalyzer;
+use Psalm\Internal\Analyzer\Statements\Expression\IncludeAnalyzer;
+use Psalm\Internal\Analyzer\Statements\Expression\InstanceofAnalyzer;
+use Psalm\Internal\Analyzer\Statements\Expression\IssetAnalyzer;
+use Psalm\Internal\Analyzer\Statements\Expression\MagicConstAnalyzer;
+use Psalm\Internal\Analyzer\Statements\Expression\MatchAnalyzer;
+use Psalm\Internal\Analyzer\Statements\Expression\NullsafeAnalyzer;
+use Psalm\Internal\Analyzer\Statements\Expression\PrintAnalyzer;
+use Psalm\Internal\Analyzer\Statements\Expression\TernaryAnalyzer;
+use Psalm\Internal\Analyzer\Statements\Expression\ThrowAnalyzer;
+use Psalm\Internal\Analyzer\Statements\Expression\UnaryPlusMinusAnalyzer;
+use Psalm\Internal\Analyzer\Statements\Expression\YieldAnalyzer;
+use Psalm\Internal\Analyzer\Statements\Expression\YieldFromAnalyzer;
+use Psalm\Internal\Analyzer\StatementsAnalyzer;
+use Psalm\Internal\Codebase\PhpDeprecations;
+use Psalm\Internal\FileManipulation\FileManipulationBuffer;
+use Psalm\Internal\MethodIdentifier;
+use Psalm\Internal\Type\Comparator\CallableTypeComparator;
+use Psalm\Internal\Type\TemplateResult;
+use Psalm\Issue\DeprecatedSyntax;
+use Psalm\Issue\RiskyTruthyFalsyComparison;
+use Psalm\Issue\UnrecognizedExpression;
+use Psalm\Issue\UnsupportedReferenceUsage;
+use Psalm\IssueBuffer;
+use Psalm\Node\Expr\PartialApplication;
+use Psalm\Node\Expr\VirtualFuncCall;
+use Psalm\Node\Expr\VirtualPipeValue;
+use Psalm\Node\Scalar\VirtualInterpolatedString;
+use Psalm\Node\VirtualArg;
+use Psalm\Node\VirtualName;
+use Psalm\Node\VirtualNode;
+use Psalm\Plugin\EventHandler\Event\AfterExpressionAnalysisEvent;
+use Psalm\Plugin\EventHandler\Event\BeforeExpressionAnalysisEvent;
+use Psalm\Type;
+use Psalm\Type\Atomic;
+use Psalm\Type\Atomic\TBool;
+use Psalm\Type\Atomic\TInt;
+use Psalm\Type\Atomic\TKeyedArray;
+use Psalm\Type\Atomic\TLiteralString;
+use Psalm\Type\Atomic\TMixed;
+
+use function array_all;
+use function array_filter;
+use function count;
+use function in_array;
+use function ltrim;
+use function preg_match;
+use function str_contains;
+use function strpos;
+use function strtolower;
+use function substr;
+
+/**
+ * @internal
+ */
+final class ExpressionAnalyzer
+{
+    /**
+     * The attribute that carries the docblock in front of an argument to the argument's expression
+     */
+    public const ARGUMENT_DOCBLOCK_ATTRIBUTE = 'psalm-argument-docblock';
+
+    /**
+     * @param bool $assigned_to_reference This is set to true when the expression being analyzed
+     *                                    here is being assigned to another variable by reference.
+     */
+    public static function analyze(
+        StatementsAnalyzer $statements_analyzer,
+        PhpParser\Node\Expr $stmt,
+        Context $context,
+        bool $array_assignment = false,
+        ?Context $global_context = null,
+        ?PhpParser\Node\Stmt $from_stmt = null,
+        ?TemplateResult $template_result = null,
+        bool $assigned_to_reference = false,
+    ): bool {
+        if ($statements_analyzer->node_data->isEvaluated($stmt)) {
+            return true;
+        }
+
+        $codebase = $statements_analyzer->getCodebase();
+        $event_dispatcher = $codebase->config->eventDispatcher;
+
+        if ($event_dispatcher->before_expression_checks !== []
+            && self::dispatchBeforeExpressionAnalysis($stmt, $context, $statements_analyzer, $codebase) === false
+        ) {
+            return false;
+        }
+
+        $suppressed_issues = $from_stmt === null ? self::addDocblockSuppressions($statements_analyzer, $stmt) : [];
+
+        $if_body_context = $context->if_body_context;
+
+        if ($if_body_context && !self::passesIfBodyContext($stmt, $context->inside_negation)) {
+            $context->if_body_context = null;
+        }
+
+        // isset(), empty() and `??` only tolerate what is missing in the fetches above a call: the call itself, its
+        // receiver included, is evaluated as anywhere else
+        $leaves_isset_mode = $context->inside_isset && self::isEvaluatedOutsideOfIssetMode($stmt);
+
+        if ($leaves_isset_mode) {
+            $context->inside_isset = false;
+        }
+
+        $handled = self::handleExpression(
+            $statements_analyzer,
+            $stmt,
+            $context,
+            $array_assignment,
+            $global_context,
+            $from_stmt,
+            $template_result,
+            $assigned_to_reference,
+        );
+
+        if ($leaves_isset_mode) {
+            $context->inside_isset = true;
+        }
+
+        if ($suppressed_issues) {
+            $statements_analyzer->removeSuppressedIssues($suppressed_issues);
+        }
+
+        $context->if_body_context = $if_body_context;
+
+        if ($handled === false) {
+            return false;
+        }
+
+        GlobalStateAnalyzer::propagate($statements_analyzer, $stmt, $context);
+
+        if (($stmt instanceof PhpParser\Node\Expr\Array_
+                || $stmt instanceof PhpParser\Node\Scalar\String_
+                || $stmt instanceof PhpParser\Node\Expr\BinaryOp\Concat)
+            && $codebase->code_use_graph->recordsEdges()
+        ) {
+            self::addCallableLiteralUse($statements_analyzer, $stmt, $context);
+        }
+
+        if (!$context->inside_conditional
+            && ($stmt instanceof PhpParser\Node\Expr\BinaryOp
+                || $stmt instanceof PhpParser\Node\Expr\Instanceof_
+                || $stmt instanceof PhpParser\Node\Expr\Assign
+                || $stmt instanceof PhpParser\Node\Expr\BooleanNot
+                || $stmt instanceof PhpParser\Node\Expr\Empty_
+                || $stmt instanceof PhpParser\Node\Expr\Isset_
+                || $stmt instanceof PhpParser\Node\Expr\FuncCall)
+        ) {
+            $assertions = $statements_analyzer->node_data->getAssertions($stmt);
+
+            if ($assertions === null) {
+                $negate = $context->inside_negation;
+
+                while ($stmt instanceof PhpParser\Node\Expr\BooleanNot) {
+                    $stmt = $stmt->expr;
+                    $negate = !$negate;
+                }
+
+                AssertionFinder::scrapeAssertions(
+                    $stmt,
+                    $context->self,
+                    $statements_analyzer,
+                    $codebase,
+                    $negate,
+                    true,
+                    false,
+                );
+            }
+        }
+
+        if ($event_dispatcher->after_expression_checks !== []
+            && self::dispatchAfterExpressionAnalysis($stmt, $context, $statements_analyzer, $codebase) === false
+        ) {
+            return false;
+        }
+
+        return true;
+    }
+
+    /**
+     * Records that the code uses the method a callable array or string names: wherever the value ends up, it may be
+     * called (see CodeUseGraph::EDGE_ESCAPE)
+     */
+    private static function addCallableLiteralUse(
+        StatementsAnalyzer $statements_analyzer,
+        PhpParser\Node\Expr $stmt,
+        Context $context,
+    ): void {
+        $type = $statements_analyzer->node_data->getType($stmt);
+        $atomic = $type !== null && $type->isSingleAtomic() ? $type->getSingleAtomic() : null;
+        $codebase = $statements_analyzer->getCodebase();
+
+        $method_id = null;
+        $separator = $atomic instanceof TLiteralString ? strpos($atomic->value, '::') : false;
+        if ($atomic instanceof TKeyedArray) {
+            $method_id = CallableTypeComparator::getCallableMethodIdFromTKeyedArray($atomic, $codebase);
+        } elseif ($atomic instanceof TLiteralString && $separator !== false && $separator > 0) {
+            $method_id = new MethodIdentifier(
+                $codebase->classlikes->getUnAliasedName(ltrim(substr($atomic->value, 0, $separator), '\\')),
+                strtolower(substr($atomic->value, $separator + 2)),
+            );
+        } elseif ($stmt instanceof PhpParser\Node\Expr\BinaryOp\Concat && $context->self !== null) {
+            // a class name only known at runtime, as in static::class . '::method', may name the class the code is in
+            $suffix = '';
+            for ($part = $stmt; $part instanceof PhpParser\Node\Expr\BinaryOp\Concat; $part = $part->left) {
+                $right_type = $statements_analyzer->node_data->getType($part->right);
+                if ($right_type === null || !$right_type->isSingleStringLiteral()) {
+                    break;
+                }
+
+                $suffix = $right_type->getSingleStringLiteral()->value . $suffix;
+            }
+
+            if (preg_match('/::([a-zA-Z_\x80-\xff][a-zA-Z0-9_\x80-\xff]*)$/D', $suffix, $matches) === 1
+                && isset($matches[1])
+            ) {
+                $method_id = new MethodIdentifier($context->self, strtolower($matches[1]));
+            }
+        }
+
+        if (!$method_id instanceof MethodIdentifier
+            || !$codebase->classlike_storage_provider->has($method_id->fq_class_name)
+            || $codebase->methods->getDeclaringMethodId($method_id) === null
+        ) {
+            return;
+        }
+
+        $codebase->code_use_graph->enterEscapingCode();
+        try {
+            $codebase->methodExists(
+                $method_id,
+                $context->calling_method_id,
+                new CodeLocation($statements_analyzer->getSource(), $stmt),
+                $statements_analyzer,
+                $statements_analyzer->getFilePath(),
+                true,
+                false,
+            );
+        } finally {
+            $codebase->code_use_graph->leaveEscapingCode();
+        }
+    }
+
+    public static function checkRiskyTruthyFalsyComparison(
+        Type\Union $type,
+        StatementsAnalyzer $statements_analyzer,
+        PhpParser\Node\Expr $stmt,
+    ): void {
+        // mixed already contains the other types: like mixed alone, it says nothing of what is compared
+        $atomic_types = $type->getAtomicTypes();
+        if (count($atomic_types) > 1
+            && !(isset($atomic_types['mixed']) && $atomic_types['mixed']::class === TMixed::class)
+        ) {
+            // when one of the ints of a union may be 0 or not, all of them are: they are compared like one int type
+            $ints = array_filter($atomic_types, static fn(Atomic $atomic): bool => $atomic instanceof TInt);
+            $ints_are_exclusive = array_all(
+                $ints,
+                static fn(Atomic $int): bool => $int->isTruthy() || $int->isFalsy(),
+            );
+
+            $has_truthy_or_falsy_exclusive_type = false;
+            $both_types = $type->getBuilder();
+            foreach ($both_types->getAtomicTypes() as $key => $atomic_type) {
+                if ($atomic_type instanceof TInt
+                    ? $ints_are_exclusive
+                    : $atomic_type->isTruthy() || $atomic_type->isFalsy() || $atomic_type instanceof TBool
+                ) {
+                    $both_types->removeType($key);
+                    $has_truthy_or_falsy_exclusive_type = true;
+                }
+            }
+
+            if (count($both_types->getAtomicTypes()) > 0 && $has_truthy_or_falsy_exclusive_type) {
+                $both_types = $both_types->freeze();
+                IssueBuffer::maybeAdd(
+                    new RiskyTruthyFalsyComparison(
+                        'Operand of type ' . $type->getId() . ' contains ' .
+                        'type' . (count($both_types->getAtomicTypes()) > 1 ? 's' : '') . ' ' .
+                        $both_types->getId() . ', which can be falsy and truthy. ' .
+                        'This can cause possibly unexpected behavior. Use strict comparison instead.',
+                        new CodeLocation($statements_analyzer, $stmt),
+                        $type->getId(),
+                    ),
+                    $statements_analyzer->getSuppressedIssues(),
+                );
+            }
+        }
+    }
+
+    /**
+     * Whether the operands of an expression of the condition all hold where it does, so that what they assign or
+     * narrow reaches the if body: those of an `&&`, of an `||` under a `!`, of a comparison to `true`, not those of a
+     * `xor`, of a negated `&&` or of a call argument
+     *
+     * @psalm-mutation-free
+     */
+    private static function passesIfBodyContext(PhpParser\Node\Expr $stmt, bool $inside_negation): bool
+    {
+        if ($stmt instanceof PhpParser\Node\Expr\BinaryOp\BooleanAnd
+            || $stmt instanceof PhpParser\Node\Expr\BinaryOp\LogicalAnd
+        ) {
+            return !$inside_negation;
+        }
+
+        if ($stmt instanceof PhpParser\Node\Expr\BinaryOp\Identical
+            || $stmt instanceof PhpParser\Node\Expr\BinaryOp\Equal
+        ) {
+            return self::isTrueConst($stmt->left) || self::isTrueConst($stmt->right);
+        }
+
+        return $stmt instanceof PhpParser\Node\Expr\BooleanNot
+            || $stmt instanceof PhpParser\Node\Expr\BinaryOp\BooleanOr
+            || $stmt instanceof PhpParser\Node\Expr\BinaryOp\LogicalOr;
+    }
+
+    /**
+     * @psalm-mutation-free
+     */
+    private static function isTrueConst(PhpParser\Node\Expr $expr): bool
+    {
+        return $expr instanceof PhpParser\Node\Expr\ConstFetch
+            && strtolower($expr->name->toString()) === 'true';
+    }
+
+    /**
+     * Only the variable a nullsafe call is made on is still read in isset mode (`$a?->b()["k"] ?? 1` doesn't warn
+     * when `$a` is undefined)
+     *
+     * @psalm-mutation-free
+     */
+    private static function isEvaluatedOutsideOfIssetMode(PhpParser\Node\Expr $stmt): bool
+    {
+        // a call the analysis made up (of a nullsafe call, of an offset read through offsetGet()) stands for code
+        // whose mode was decided where it is written
+        if ($stmt instanceof VirtualNode) {
+            return false;
+        }
+
+        if ($stmt instanceof PhpParser\Node\Expr\NullsafeMethodCall) {
+            return !$stmt->var instanceof PhpParser\Node\Expr\Variable;
+        }
+
+        return $stmt instanceof PhpParser\Node\Expr\MethodCall
+            || $stmt instanceof PhpParser\Node\Expr\StaticCall
+            || $stmt instanceof PhpParser\Node\Expr\FuncCall
+            || $stmt instanceof PhpParser\Node\Expr\New_;
+    }
+
+    /**
+     * @param bool $assigned_to_reference This is set to true when the expression being analyzed
+     *                                    here is being assigned to another variable by reference.
+     */
+    private static function handleExpression(
+        StatementsAnalyzer $statements_analyzer,
+        PhpParser\Node\Expr $stmt,
+        Context $context,
+        bool $array_assignment,
+        ?Context $global_context,
+        ?PhpParser\Node\Stmt $from_stmt,
+        ?TemplateResult $template_result = null,
+        bool $assigned_to_reference = false,
+    ): bool {
+        if ($stmt instanceof PhpParser\Node\Expr\Variable) {
+            return VariableFetchAnalyzer::analyze(
+                $statements_analyzer,
+                $stmt,
+                $context,
+                false,
+                null,
+                $array_assignment,
+                false,
+                $assigned_to_reference,
+            );
+        }
+
+        if ($stmt instanceof PhpParser\Node\Expr\Assign) {
+            return self::analyzeAssignment($statements_analyzer, $stmt, $context, $from_stmt);
+        }
+
+        if ($stmt instanceof PhpParser\Node\Expr\AssignOp) {
+            return AssignmentAnalyzer::analyzeAssignmentOperation($statements_analyzer, $stmt, $context);
+        }
+
+        if (($stmt instanceof PhpParser\Node\Expr\MethodCall || $stmt instanceof PhpParser\Node\Expr\NullsafeMethodCall)
+            && $statements_analyzer->getCodebase()->analysis_php_version_id >= 8_00_00
+            && ($short_circuited = NullsafeAnalyzer::analyzeShortCircuitedCall($statements_analyzer, $stmt, $context))
+                !== null
+        ) {
+            return $short_circuited;
+        }
+
+        if ((($stmt instanceof PhpParser\Node\Expr\MethodCall || $stmt instanceof PhpParser\Node\Expr\StaticCall)
+                && $stmt->isFirstClassCallable())
+            || $stmt instanceof PartialApplication
+        ) {
+            // the method runs when the closure made of it is called
+            $code_use_graph = $statements_analyzer->getCodebase()->code_use_graph;
+            $code_use_graph->enterEscapingCode();
+            try {
+                return match (true) {
+                    $stmt instanceof PhpParser\Node\Expr\MethodCall
+                        => MethodCallAnalyzer::analyze($statements_analyzer, $stmt, $context, true, $template_result),
+                    $stmt instanceof PhpParser\Node\Expr\StaticCall
+                        => StaticCallAnalyzer::analyze($statements_analyzer, $stmt, $context, $template_result),
+                    default => PartialApplicationAnalyzer::analyze($statements_analyzer, $stmt, $context),
+                };
+            } finally {
+                $code_use_graph->leaveEscapingCode();
+            }
+        }
+
+        if ($stmt instanceof PhpParser\Node\Expr\MethodCall) {
+            return MethodCallAnalyzer::analyze($statements_analyzer, $stmt, $context, true, $template_result);
+        }
+
+        if ($stmt instanceof PhpParser\Node\Expr\StaticCall) {
+            return StaticCallAnalyzer::analyze($statements_analyzer, $stmt, $context, $template_result);
+        }
+
+        if ($stmt instanceof PhpParser\Node\Expr\ConstFetch) {
+            ConstFetchAnalyzer::analyze($statements_analyzer, $stmt, $context);
+
+            return true;
+        }
+
+        if ($stmt instanceof PhpParser\Node\Scalar\String_) {
+            $statements_analyzer->node_data->setType($stmt, Type::getString($stmt->value));
+
+            return true;
+        }
+
+        if ($stmt instanceof PhpParser\Node\Scalar\MagicConst) {
+            MagicConstAnalyzer::analyze($statements_analyzer, $stmt, $context);
+
+            return true;
+        }
+
+        if ($stmt instanceof PhpParser\Node\Scalar\Int_) {
+            $statements_analyzer->node_data->setType($stmt, Type::getInt(false, $stmt->value));
+
+            return true;
+        }
+
+        if ($stmt instanceof PhpParser\Node\Scalar\Float_) {
+            $statements_analyzer->node_data->setType($stmt, Type::getFloat($stmt->value));
+
+            return true;
+        }
+
+
+        if ($stmt instanceof PhpParser\Node\Expr\UnaryMinus || $stmt instanceof PhpParser\Node\Expr\UnaryPlus) {
+            return UnaryPlusMinusAnalyzer::analyze($statements_analyzer, $stmt, $context);
+        }
+
+        if ($stmt instanceof PhpParser\Node\Expr\Isset_) {
+            IssetAnalyzer::analyze($statements_analyzer, $stmt, $context);
+            $statements_analyzer->node_data->setType($stmt, Type::getBool());
+
+            return true;
+        }
+
+        if ($stmt instanceof PhpParser\Node\Expr\ClassConstFetch) {
+            return ClassConstAnalyzer::analyzeFetch($statements_analyzer, $stmt, $context);
+        }
+
+        if ($stmt instanceof PhpParser\Node\Expr\PropertyFetch) {
+            return InstancePropertyFetchAnalyzer::analyze(
+                $statements_analyzer,
+                $stmt,
+                $context,
+                $array_assignment,
+            );
+        }
+
+        if ($stmt instanceof PhpParser\Node\Expr\StaticPropertyFetch) {
+            return StaticPropertyFetchAnalyzer::analyze(
+                $statements_analyzer,
+                $stmt,
+                $context,
+            );
+        }
+
+        if ($stmt instanceof PhpParser\Node\Expr\BitwiseNot) {
+            return BitwiseNotAnalyzer::analyze($statements_analyzer, $stmt, $context);
+        }
+
+        if ($stmt instanceof PhpParser\Node\Expr\BinaryOp) {
+            return BinaryOpAnalyzer::analyze(
+                $statements_analyzer,
+                $stmt,
+                $context,
+                0,
+                $from_stmt !== null,
+            );
+        }
+
+        if ($stmt instanceof PhpParser\Node\Expr\PostInc
+            || $stmt instanceof PhpParser\Node\Expr\PostDec
+            || $stmt instanceof PhpParser\Node\Expr\PreInc
+            || $stmt instanceof PhpParser\Node\Expr\PreDec
+        ) {
+            return IncDecExpressionAnalyzer::analyze($statements_analyzer, $stmt, $context);
+        }
+
+        if ($stmt instanceof PhpParser\Node\Expr\New_) {
+            return NewAnalyzer::analyze($statements_analyzer, $stmt, $context, $template_result);
+        }
+
+        if ($stmt instanceof PhpParser\Node\Expr\Array_) {
+            return ArrayAnalyzer::analyze($statements_analyzer, $stmt, $context);
+        }
+
+        if ($stmt instanceof PhpParser\Node\Scalar\InterpolatedString) {
+            return EncapsulatedStringAnalyzer::analyze($statements_analyzer, $stmt, $context);
+        }
+
+        if ($stmt instanceof PhpParser\Node\Expr\FuncCall) {
+            return FunctionCallAnalyzer::analyze(
+                $statements_analyzer,
+                $stmt,
+                $context,
+                $template_result,
+            );
+        }
+
+        if ($stmt instanceof PhpParser\Node\Expr\Ternary) {
+            return TernaryAnalyzer::analyze($statements_analyzer, $stmt, $context);
+        }
+
+        if ($stmt instanceof PhpParser\Node\Expr\BooleanNot) {
+            return BooleanNotAnalyzer::analyze($statements_analyzer, $stmt, $context);
+        }
+
+        if ($stmt instanceof PhpParser\Node\Expr\Empty_) {
+            EmptyAnalyzer::analyze($statements_analyzer, $stmt, $context);
+
+            return true;
+        }
+
+        if ($stmt instanceof PhpParser\Node\Expr\Closure
+            || $stmt instanceof PhpParser\Node\Expr\ArrowFunction
+        ) {
+            return ClosureAnalyzer::analyzeExpression($statements_analyzer, $stmt, $context);
+        }
+
+        if ($stmt instanceof PhpParser\Node\Expr\ArrayDimFetch) {
+            return ArrayFetchAnalyzer::analyze(
+                $statements_analyzer,
+                $stmt,
+                $context,
+            );
+        }
+
+        if ($stmt instanceof PhpParser\Node\Expr\Cast) {
+            return CastAnalyzer::analyze($statements_analyzer, $stmt, $context);
+        }
+
+        if ($stmt instanceof PhpParser\Node\Expr\Clone_) {
+            return CloneAnalyzer::analyze($statements_analyzer, $stmt, $context);
+        }
+
+        if ($stmt instanceof PhpParser\Node\Expr\Instanceof_) {
+            return InstanceofAnalyzer::analyze($statements_analyzer, $stmt, $context);
+        }
+
+        if ($stmt instanceof PhpParser\Node\Expr\Exit_) {
+            return ExitAnalyzer::analyze($statements_analyzer, $stmt, $context);
+        }
+
+        if ($stmt instanceof PhpParser\Node\Expr\Include_) {
+            return IncludeAnalyzer::analyze($statements_analyzer, $stmt, $context, $global_context);
+        }
+
+        if ($stmt instanceof PhpParser\Node\Expr\Eval_) {
+            EvalAnalyzer::analyze($statements_analyzer, $stmt, $context);
+            return true;
+        }
+
+        if ($stmt instanceof PhpParser\Node\Expr\AssignRef) {
+            if (!AssignmentAnalyzer::analyzeAssignmentRef($statements_analyzer, $stmt, $context, $from_stmt)) {
+                IssueBuffer::maybeAdd(
+                    new UnsupportedReferenceUsage(
+                        "This reference cannot be analyzed by Psalm",
+                        new CodeLocation($statements_analyzer->getSource(), $stmt),
+                    ),
+                    $statements_analyzer->getSuppressedIssues(),
+                );
+
+                // Analyze as if it were a normal assignment and just pretend the reference doesn't exist, but for the
+                // offset it binds, which PHP creates
+                $was_inside_by_ref_offset = $context->inside_by_ref_offset;
+                $context->inside_by_ref_offset = $stmt->expr instanceof PhpParser\Node\Expr\ArrayDimFetch;
+
+                try {
+                    return self::analyzeAssignment($statements_analyzer, $stmt, $context, $from_stmt);
+                } finally {
+                    $context->inside_by_ref_offset = $was_inside_by_ref_offset;
+                }
+            }
+
+            return true;
+        }
+
+        if ($stmt instanceof PhpParser\Node\Expr\ErrorSuppress) {
+            $was_error_suppressing = $context->error_suppressing;
+            $context->error_suppressing = true;
+            $analyzed = self::analyze($statements_analyzer, $stmt->expr, $context);
+            // a nested @ must not end the suppression of an enclosing one
+            $context->error_suppressing = $was_error_suppressing;
+            if ($analyzed === false) {
+                return false;
+            }
+
+            $expr_type = $statements_analyzer->node_data->getType($stmt->expr);
+
+            if ($expr_type) {
+                $statements_analyzer->node_data->setType($stmt, $expr_type);
+            }
+
+            return true;
+        }
+
+        if ($stmt instanceof PhpParser\Node\Expr\ShellExec) {
+            IssueBuffer::maybeAdd(
+                new DeprecatedSyntax(
+                    PhpDeprecations::getDeprecatedSinceMessage('The backtick operator', 8_05_00, 'shell_exec()'),
+                    new CodeLocation($statements_analyzer, $stmt),
+                ),
+                $statements_analyzer->getSuppressedIssues(),
+            );
+
+            $concat = new VirtualInterpolatedString($stmt->parts, $stmt->getAttributes());
+            $virtual_call = new VirtualFuncCall(new VirtualName(['shell_exec']), [
+                new VirtualArg($concat),
+            ], $stmt->getAttributes());
+            return self::handleExpression(
+                $statements_analyzer,
+                $virtual_call,
+                $context,
+                $array_assignment,
+                $global_context,
+                $from_stmt,
+                $template_result,
+                $assigned_to_reference,
+            );
+        }
+
+        if ($stmt instanceof PhpParser\Node\Expr\Print_) {
+            $was_inside_call = $context->inside_call;
+            $context->inside_call = true;
+            if (PrintAnalyzer::analyze($statements_analyzer, $stmt, $context) === false) {
+                $context->inside_call = $was_inside_call;
+
+                return false;
+            }
+            $context->inside_call = $was_inside_call;
+
+            return true;
+        }
+
+        if ($stmt instanceof PhpParser\Node\Expr\Yield_) {
+            return YieldAnalyzer::analyze($statements_analyzer, $stmt, $context);
+        }
+
+        if ($stmt instanceof PhpParser\Node\Expr\YieldFrom) {
+            return YieldFromAnalyzer::analyze($statements_analyzer, $stmt, $context);
+        }
+
+        $codebase = $statements_analyzer->getCodebase();
+        $analysis_php_version_id = $codebase->analysis_php_version_id;
+
+        if ($stmt instanceof PhpParser\Node\Expr\Match_ && $analysis_php_version_id >= 8_00_00) {
+            return MatchAnalyzer::analyze($statements_analyzer, $stmt, $context);
+        }
+
+        if ($stmt instanceof PhpParser\Node\Expr\Throw_) {
+            return ThrowAnalyzer::analyze($statements_analyzer, $stmt, $context);
+        }
+
+        if (($stmt instanceof PhpParser\Node\Expr\NullsafePropertyFetch
+                || $stmt instanceof PhpParser\Node\Expr\NullsafeMethodCall)
+            && $analysis_php_version_id >= 8_00_00
+        ) {
+            return NullsafeAnalyzer::analyze($statements_analyzer, $stmt, $context);
+        }
+
+        if ($stmt instanceof VirtualPipeValue) {
+            $statements_analyzer->node_data->setType($stmt, $stmt->value_type);
+
+            return true;
+        }
+
+        if ($stmt instanceof PhpParser\Node\Expr\Error) {
+            // do nothing
+            return true;
+        }
+
+        IssueBuffer::maybeAdd(
+            new UnrecognizedExpression(
+                'Psalm does not understand ' . $stmt::class . ' for PHP ' .
+                $codebase->getMajorAnalysisPhpVersion() . '.' . $codebase->getMinorAnalysisPhpVersion(),
+                new CodeLocation($statements_analyzer->getSource(), $stmt),
+            ),
+            $statements_analyzer->getSuppressedIssues(),
+        );
+
+        return false;
+    }
+
+    /**
+     * The issues the docblock in front of an argument suppresses while its expression is analysed,
+     * as in `foo(/** @psalm-suppress X *\/ bar())`
+     *
+     * @return array<int, string>
+     */
+    public static function addDocblockSuppressions(
+        StatementsAnalyzer $statements_analyzer,
+        PhpParser\Node\Expr $stmt,
+    ): array {
+        $docblock = $stmt->getAttribute(self::ARGUMENT_DOCBLOCK_ATTRIBUTE);
+
+        if (!$docblock instanceof PhpParser\Comment\Doc || !str_contains($docblock->getText(), 'psalm-suppress')) {
+            return [];
+        }
+
+        try {
+            $suppressed = DocComment::parsePreservingLength($docblock)->tags['psalm-suppress'] ?? [];
+        } catch (DocblockParseException) {
+            return [];
+        }
+
+        return self::addSuppressions($statements_analyzer, $suppressed);
+    }
+
+    /**
+     * Suppresses the issues of `@psalm-suppress` tags, and tracks them to report the ones that end up unused
+     *
+     * @param array<int, string> $suppressed the tags, by offset
+     * @return array<int, string>
+     */
+    public static function addSuppressions(StatementsAnalyzer $statements_analyzer, array $suppressed): array
+    {
+        $codebase = $statements_analyzer->getCodebase();
+        $new_issues = [];
+
+        foreach ($suppressed as $offset => $suppress_entry) {
+            foreach (DocComment::parseSuppressList($suppress_entry) as $issue_offset => $issue_type) {
+                $new_issues[$issue_offset + $offset] = $issue_type;
+            }
+        }
+
+        if ($codebase->track_unused_suppressions
+            && (
+                count($new_issues) === 1 // UnusedPsalmSuppress by itself should be marked as unused
+                || !$codebase->config->suppressesIssueType($new_issues, 'UnusedPsalmSuppress')
+            )
+        ) {
+            foreach ($new_issues as $offset => $issue_type) {
+                IssueBuffer::addUnusedSuppression(
+                    $statements_analyzer->getFilePath(),
+                    $offset,
+                    $issue_type,
+                    $codebase->taint_flow_graph !== null,
+                );
+            }
+        }
+
+        $statements_analyzer->addSuppressedIssues($new_issues);
+
+        return $new_issues;
+    }
+
+    /**
+     * @psalm-capabilities read-props
+     */
+    public static function isMock(string $fq_class_name): bool
+    {
+        return in_array(strtolower($fq_class_name), Config::getInstance()->getMockClasses(), true);
+    }
+
+    /**
+     * @param PhpParser\Node\Expr\Assign|PhpParser\Node\Expr\AssignRef $stmt
+     */
+    private static function analyzeAssignment(
+        StatementsAnalyzer $statements_analyzer,
+        PhpParser\Node\Expr $stmt,
+        Context $context,
+        ?PhpParser\Node\Stmt $from_stmt,
+    ): bool {
+        $assignment_type = AssignmentAnalyzer::analyze(
+            $statements_analyzer,
+            $stmt->var,
+            $stmt->expr,
+            null,
+            $context,
+            $stmt->getDocComment() ?? $from_stmt?->getDocComment(),
+            null,
+            !$from_stmt ? $stmt : null,
+        );
+
+        if ($assignment_type === null) {
+            return false;
+        }
+
+        if (!$from_stmt) {
+            $statements_analyzer->node_data->setType($stmt, $assignment_type);
+        }
+
+        return true;
+    }
+
+    private static function dispatchBeforeExpressionAnalysis(
+        PhpParser\Node\Expr $expr,
+        Context $context,
+        StatementsAnalyzer $statements_analyzer,
+        Codebase $codebase,
+    ): ?bool {
+        $event = new BeforeExpressionAnalysisEvent(
+            $expr,
+            $context,
+            $statements_analyzer,
+            $codebase,
+            [],
+        );
+
+        if ($codebase->config->eventDispatcher->dispatchBeforeExpressionAnalysis($event) === false) {
+            return false;
+        }
+
+        $file_manipulations = $event->getFileReplacements();
+
+        if ($file_manipulations !== []) {
+            FileManipulationBuffer::add($statements_analyzer->getFilePath(), $file_manipulations);
+        }
+
+        return null;
+    }
+
+    private static function dispatchAfterExpressionAnalysis(
+        PhpParser\Node\Expr $expr,
+        Context $context,
+        StatementsAnalyzer $statements_analyzer,
+        Codebase $codebase,
+    ): ?bool {
+        $event = new AfterExpressionAnalysisEvent(
+            $expr,
+            $context,
+            $statements_analyzer,
+            $codebase,
+            [],
+        );
+
+        if ($codebase->config->eventDispatcher->dispatchAfterExpressionAnalysis($event) === false) {
+            return false;
+        }
+
+        $file_manipulations = $event->getFileReplacements();
+
+        if ($file_manipulations !== []) {
+            FileManipulationBuffer::add($statements_analyzer->getFilePath(), $file_manipulations);
+        }
+
+        return null;
+    }
+}

@@ -1,0 +1,15 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Psalm\Node;
+
+use PhpParser\Node\PropertyItem;
+
+/**
+ * @api
+ */
+final class VirtualPropertyItem extends PropertyItem implements VirtualNode
+{
+
+}

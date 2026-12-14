@@ -1,0 +1,506 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Psalm\Tests\FileManipulation;
+
+use Override;
+use Psalm\Tests\TestConfig;
+
+/**
+ * @psalm-immutable
+ */
+final class MissingPropertyTypeTest extends FileManipulationTestCase
+{
+    /**
+     * @psalm-pure
+     */
+    #[Override]
+    public static function providerValidCodeParse(): array
+    {
+        return [
+            'leavePropertiesDeclaredTogetherUntouched' => [
+                'input' => '<?php
+                    class A {
+                        public $v, $w;
+                        public $x;
+
+                        public function __construct() {
+                            $this->v = 4;
+                            $this->w = "hello";
+                            $this->x = 5;
+                        }
+                    }',
+                'output' => '<?php
+                    class A {
+                        public $v, $w;
+
+                        /**
+                         * @var int
+                         *
+                         * @psalm-var 5
+                         */
+                        public $x;
+
+                        public function __construct() {
+                            $this->v = 4;
+                            $this->w = "hello";
+                            $this->x = 5;
+                        }
+                    }',
+                'php_version' => '5.6',
+                'issues_to_fix' => ['MissingPropertyType'],
+                'safe_types' => true,
+            ],
+            'addMissingUnionType56' => [
+                'input' => '<?php
+                    class A {
+                        public $v;
+
+                        public function __construct() {
+                            if (rand(0, 1)) {
+                                $this->v = 4;
+                            } else {
+                                $this->v = "hello";
+                            }
+                        }
+                    }',
+                'output' => '<?php
+                    class A {
+                        /**
+                         * @var int|string
+                         *
+                         * @psalm-var \'hello\'|4
+                         */
+                        public $v;
+
+                        public function __construct() {
+                            if (rand(0, 1)) {
+                                $this->v = 4;
+                            } else {
+                                $this->v = "hello";
+                            }
+                        }
+                    }',
+                'php_version' => '5.6',
+                'issues_to_fix' => ['MissingPropertyType'],
+                'safe_types' => true,
+            ],
+            'dontAddMissingPropertyTypeSuppressedByTheConfig' => [
+                'input' => '<?php
+                    class A {
+                        public $v;
+
+                        public function __construct() {
+                            if (rand(0, 1)) {
+                                $this->v = 4;
+                            } else {
+                                $this->v = "hello";
+                            }
+                        }
+                    }',
+                'output' => '<?php
+                    class A {
+                        public $v;
+
+                        public function __construct() {
+                            if (rand(0, 1)) {
+                                $this->v = 4;
+                            } else {
+                                $this->v = "hello";
+                            }
+                        }
+                    }',
+                'php_version' => '5.6',
+                'issues_to_fix' => ['MissingPropertyType'],
+                'safe_types' => true,
+                'allow_backwards_incompatible_changes' => true,
+                'other_files' => [],
+                'configure' => static function (TestConfig $config): void {
+                    $config->setAdvancedErrorLevel('MissingPropertyType', [
+                        ['type' => TestConfig::REPORT_SUPPRESS, 'directory' => [['name' => 'src']]],
+                    ]);
+                },
+            ],
+            'addMissingNullableType56' => [
+                'input' => '<?php
+                    class A {
+                        public $v;
+
+                        public function __construct() {
+                            if (rand(0, 1)) {
+                                $this->v = 4;
+                            }
+                        }
+                    }',
+                'output' => '<?php
+                    class A {
+                        /**
+                         * @var int|null
+                         *
+                         * @psalm-var 4|null
+                         */
+                        public $v;
+
+                        public function __construct() {
+                            if (rand(0, 1)) {
+                                $this->v = 4;
+                            }
+                        }
+                    }',
+                'php_version' => '5.6',
+                'issues_to_fix' => ['MissingPropertyType'],
+                'safe_types' => true,
+            ],
+            'addMissingNullableTypeNoDefault74' => [
+                'input' => '<?php
+                    class A {
+                        public $v;
+
+                        public function __construct() {
+                            if (rand(0, 1)) {
+                                $this->v = 4;
+                            }
+                        }
+                    }',
+                'output' => '<?php
+                    class A {
+                        /**
+                         * @var int|null
+                         *
+                         * @psalm-var 4|null
+                         */
+                        public $v;
+
+                        public function __construct() {
+                            if (rand(0, 1)) {
+                                $this->v = 4;
+                            }
+                        }
+                    }',
+                'php_version' => '7.4',
+                'issues_to_fix' => ['MissingPropertyType'],
+                'safe_types' => true,
+            ],
+            'addMissingNullableTypeWithDefault74' => [
+                'input' => '<?php
+                    class A {
+                        public $v = null;
+
+                        public function __construct() {
+                            if (rand(0, 1)) {
+                                $this->v = 4;
+                            }
+                        }
+                    }',
+                'output' => '<?php
+                    class A {
+                        public ?int $v = null;
+
+                        public function __construct() {
+                            if (rand(0, 1)) {
+                                $this->v = 4;
+                            }
+                        }
+                    }',
+                'php_version' => '7.4',
+                'issues_to_fix' => ['MissingPropertyType'],
+                'safe_types' => true,
+            ],
+            'addMissingUnionTypeSetInBranches74' => [
+                'input' => '<?php
+                    class A {
+                        public $v;
+
+                        public function __construct() {
+                            if (rand(0, 1)) {
+                                $this->v = 4;
+                            } else {
+                                $this->v = "hello";
+                            }
+                        }
+                    }',
+                'output' => '<?php
+                    class A {
+                        /**
+                         * @var int|string
+                         *
+                         * @psalm-var \'hello\'|4
+                         */
+                        public $v;
+
+                        public function __construct() {
+                            if (rand(0, 1)) {
+                                $this->v = 4;
+                            } else {
+                                $this->v = "hello";
+                            }
+                        }
+                    }',
+                'php_version' => '7.4',
+                'issues_to_fix' => ['MissingPropertyType'],
+                'safe_types' => true,
+            ],
+            'addMissingIntTypeSetInBranches74' => [
+                'input' => '<?php
+                    class A {
+                        public $v;
+
+                        public function __construct() {
+                            if (rand(0, 1)) {
+                                $this->v = 4;
+                            } else {
+                                $this->v = 20;
+                            }
+                        }
+                    }',
+                'output' => '<?php
+                    class A {
+                        public int $v;
+
+                        public function __construct() {
+                            if (rand(0, 1)) {
+                                $this->v = 4;
+                            } else {
+                                $this->v = 20;
+                            }
+                        }
+                    }',
+                'php_version' => '7.4',
+                'issues_to_fix' => ['MissingPropertyType'],
+                'safe_types' => true,
+            ],
+            'addMissingTrueTypeSetInBranches82' => [
+                'input' => '<?php
+                    class A {
+                        public $v;
+
+                        public function __construct() {
+                            if (rand(0, 1)) {
+                                $this->v = true;
+                            } else {
+                                $this->v = null;
+                            }
+                        }
+                    }',
+                'output' => '<?php
+                    class A {
+                        public true|null $v;
+
+                        public function __construct() {
+                            if (rand(0, 1)) {
+                                $this->v = true;
+                            } else {
+                                $this->v = null;
+                            }
+                        }
+                    }',
+                'php_version' => '8.2',
+                'issues_to_fix' => ['MissingPropertyType'],
+                'safe_types' => true,
+            ],
+            'addMissingDocblockTypesSpacedProperly' => [
+                'input' => '<?php
+                    class A {
+                        public $u;
+                        public $v;
+
+                        public function __construct(int $i, int $j) {
+                            $this->u = $i;
+                            $this->v = $j;
+                        }
+                    }',
+                'output' => '<?php
+                    class A {
+                        /**
+                         * @var int
+                         */
+                        public $u;
+
+                        /**
+                         * @var int
+                         */
+                        public $v;
+
+                        public function __construct(int $i, int $j) {
+                            $this->u = $i;
+                            $this->v = $j;
+                        }
+                    }',
+                'php_version' => '7.1',
+                'issues_to_fix' => ['MissingPropertyType'],
+                'safe_types' => true,
+            ],
+            'addMissingTypehintsSpacedProperly' => [
+                'input' => '<?php
+                    class A {
+                        public $u;
+                        public $v;
+
+                        public function __construct(int $i, int $j) {
+                            $this->u = $i;
+                            $this->v = $j;
+                        }
+                    }',
+                'output' => '<?php
+                    class A {
+                        public int $u;
+                        public int $v;
+
+                        public function __construct(int $i, int $j) {
+                            $this->u = $i;
+                            $this->v = $j;
+                        }
+                    }',
+                'php_version' => '7.4',
+                'issues_to_fix' => ['MissingPropertyType'],
+                'safe_types' => true,
+            ],
+            'addMissingTypehintWithDefault' => [
+                'input' => '<?php
+                    class A {
+                        public $u = false;
+
+                        public function bar() {
+                            $this->u = true;
+                        }
+                    }',
+                'output' => '<?php
+                    class A {
+                        public bool $u = false;
+
+                        public function bar() {
+                            $this->u = true;
+                        }
+                    }',
+                'php_version' => '7.4',
+                'issues_to_fix' => ['MissingPropertyType'],
+                'safe_types' => true,
+            ],
+            'addMissingTypeWithAnEnumCaseDefault' => [
+                'input' => '<?php
+                    enum Suit {
+                        case Hearts;
+                        case Spades;
+                    }
+
+                    class A {
+                        public $suit = Suit::Hearts;
+
+                        public function change(): void {
+                            $this->suit = Suit::Spades;
+                        }
+                    }',
+                'output' => '<?php
+                    enum Suit {
+                        case Hearts;
+                        case Spades;
+                    }
+
+                    class A {
+                        /**
+                         * @var Suit::Hearts|Suit::Spades
+                         */
+                        public Suit $suit = Suit::Hearts;
+
+                        public function change(): void {
+                            $this->suit = Suit::Spades;
+                        }
+                    }',
+                'php_version' => '8.1',
+                'issues_to_fix' => ['MissingPropertyType'],
+                'safe_types' => true,
+            ],
+            'dontAddMissingPropertyTypeInTrait' => [
+                'input' => '<?php
+                    trait T {
+                        public $u;
+                    }
+                    class A {
+                        use T;
+
+                        public function bar() {
+                            $this->u = 5;
+                        }
+                    }',
+                'output' => '<?php
+                    trait T {
+                        public $u;
+                    }
+                    class A {
+                        use T;
+
+                        public function bar() {
+                            $this->u = 5;
+                        }
+                    }',
+                'php_version' => '7.4',
+                'issues_to_fix' => ['MissingPropertyType'],
+                'safe_types' => true,
+            ],
+            'doNotAddCallablePropertyTypes' => [
+                'input' => <<<'PHP'
+                    <?php
+                    class A {
+                        public $u;
+                        public $v;
+
+                        public function __construct(?callable $u, callable $v) {
+                            $this->u = $u;
+                            $this->v = $v;
+                        }
+                    }
+                PHP,
+                'output' => <<<'PHP'
+                    <?php
+                    class A {
+                        /**
+                         * @var callable|null
+                         *
+                         * @psalm-var callable[impure]|null
+                         */
+                        public $u;
+
+                        /**
+                         * @var callable
+                         *
+                         * @psalm-var callable[impure]
+                         */
+                        public $v;
+
+                        public function __construct(?callable $u, callable $v) {
+                            $this->u = $u;
+                            $this->v = $v;
+                        }
+                    }
+                PHP,
+                'php_version' => '7.4',
+                'issues_to_fix' => ['MissingPropertyType'],
+                'safe_types' => true,
+            ],
+            'addClosurePropertyType' => [
+                'input' => <<<'PHP'
+                    <?php
+                    class A {
+                        public $u;
+                        public function __construct(Closure $u) {
+                            $this->u = $u;
+                        }
+                    }
+                PHP,
+                'output' => <<<'PHP'
+                    <?php
+                    class A {
+                        public Closure $u;
+                        public function __construct(Closure $u) {
+                            $this->u = $u;
+                        }
+                    }
+                PHP,
+                'php_version' => '7.4',
+                'issues_to_fix' => ['MissingPropertyType'],
+                'safe_types' => true,
+            ],
+        ];
+    }
+}

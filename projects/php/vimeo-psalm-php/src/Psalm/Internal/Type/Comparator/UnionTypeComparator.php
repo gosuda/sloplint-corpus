@@ -1,0 +1,1584 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Psalm\Internal\Type\Comparator;
+
+use Psalm\Codebase;
+use Psalm\Internal\Type\CallableTemplates;
+use Psalm\Internal\Type\TemplateBound;
+use Psalm\Internal\Type\TypeExpander;
+use Psalm\Type;
+use Psalm\Type\Atomic;
+use Psalm\Type\Atomic\TArray;
+use Psalm\Type\Atomic\TArrayKey;
+use Psalm\Type\Atomic\TCallable;
+use Psalm\Type\Atomic\TClassConstant;
+use Psalm\Type\Atomic\TClassString;
+use Psalm\Type\Atomic\TConditional;
+use Psalm\Type\Atomic\TDependentGetClass;
+use Psalm\Type\Atomic\TEmptyMixed;
+use Psalm\Type\Atomic\TEnumCase;
+use Psalm\Type\Atomic\TFalse;
+use Psalm\Type\Atomic\TGenericObject;
+use Psalm\Type\Atomic\TInt;
+use Psalm\Type\Atomic\TIntRange;
+use Psalm\Type\Atomic\TIterable;
+use Psalm\Type\Atomic\TKeyOf;
+use Psalm\Type\Atomic\TLiteralInt;
+use Psalm\Type\Atomic\TLiteralString;
+use Psalm\Type\Atomic\TMixed;
+use Psalm\Type\Atomic\TNamedObject;
+use Psalm\Type\Atomic\TNonEmptyMixed;
+use Psalm\Type\Atomic\TNull;
+use Psalm\Type\Atomic\TNumeric;
+use Psalm\Type\Atomic\TObjectWithProperties;
+use Psalm\Type\Atomic\TScalar;
+use Psalm\Type\Atomic\TString;
+use Psalm\Type\Atomic\TTemplateKeyOf;
+use Psalm\Type\Atomic\TTemplateParam;
+use Psalm\Type\Atomic\TTemplateParamClass;
+use Psalm\Type\Atomic\TTemplateValueOf;
+use Psalm\Type\Atomic\TTypeAlias;
+use Psalm\Type\Atomic\TTypeVariable;
+use Psalm\Type\Atomic\TValueOf;
+use Psalm\Type\Union;
+
+use function array_filter;
+use function array_intersect_key;
+use function array_map;
+use function array_merge;
+use function array_push;
+use function array_shift;
+use function array_unique;
+use function array_values;
+use function assert;
+use function count;
+use function implode;
+use function is_array;
+use function sort;
+
+use const PHP_INT_MAX;
+
+/**
+ * @internal
+ */
+final class UnionTypeComparator
+{
+    /**
+     * Does the input param type match the given param type
+     */
+    public static function isContainedBy(
+        Codebase $codebase,
+        Union $input_type,
+        Union $container_type,
+        bool $ignore_null = false,
+        bool $ignore_false = false,
+        ?TypeComparisonResult $union_comparison_result = null,
+        bool $allow_interface_equality = false,
+        bool $allow_float_int_equality = true,
+    ): bool {
+        if ($container_type->isVanillaMixed()) {
+            return true;
+        }
+
+        if ($input_type->isNever()) {
+            return true;
+        }
+
+        if ($union_comparison_result) {
+            $union_comparison_result->scalar_type_match_found = true;
+        }
+
+        if ($input_type->possibly_undefined
+            && !$input_type->possibly_undefined_from_try
+            && !$container_type->possibly_undefined
+        ) {
+            return false;
+        }
+
+
+        $container_type_parts = self::getTypeParts($codebase, $container_type);
+        $compare_iterable_directly = self::hasIterableOrSymbolicPart($container_type_parts);
+
+        // the container's int and string literals, and its enum cases, by key and its other parts: split once an
+        // input literal or enum case needs them
+        $container_parts_by_key = [];
+
+        $input_atomic_types = self::getInputParts(
+            $codebase,
+            $input_type,
+            $container_type,
+            $container_type_parts,
+            $union_comparison_result,
+        );
+
+        // every input part no container part accepts is examined before the comparison fails, so that the result
+        // does not depend on the order of the input parts
+        $failed_parts = [];
+
+        // an ignored null or false still flows into a type variable, and has to be recorded as its bound
+        $has_type_variable_part = false;
+        if ($ignore_null || $ignore_false) {
+            foreach ($container_type_parts as $container_type_part) {
+                if ($container_type_part instanceof TTypeVariable) {
+                    $has_type_variable_part = true;
+                    break;
+                }
+            }
+        }
+
+        foreach ($input_atomic_types as $input_type_part) {
+            if ($input_type_part instanceof TNull && $ignore_null && !$has_type_variable_part) {
+                continue;
+            }
+
+            if ($input_type_part instanceof TFalse && $ignore_false && !$has_type_variable_part) {
+                continue;
+            }
+
+            if ($input_type_part instanceof TTypeVariable) {
+                // A type variable in input position is constrained from above
+                // by the container: record `name <: container` and treat it
+                // as contained.
+                //
+                // A container that already holds the variable itself (`T <: T|X`)
+                // constrains nothing, and recording it would make the variable's
+                // bounds refer back to the variable, which can never be rendered
+                // or resolved to a finite type.
+                if (isset($container_type->getAtomicTypes()[$input_type_part->name])) {
+                    continue;
+                }
+
+                if ($union_comparison_result) {
+                    $union_comparison_result->type_variable_upper_bounds[] = [
+                        $input_type_part->name,
+                        new TemplateBound($container_type),
+                    ];
+                }
+
+                continue;
+            }
+
+
+            if ($input_type_part instanceof TIterable) {
+                $iterable_part_result = self::compareIterablePart(
+                    $codebase,
+                    $input_type_part,
+                    $container_type,
+                    $compare_iterable_directly,
+                    $ignore_null,
+                    $ignore_false,
+                    $union_comparison_result,
+                    $allow_interface_equality,
+                    $allow_float_int_equality,
+                    $failed_parts,
+                );
+
+                if ($iterable_part_result === false) {
+                    return false;
+                }
+
+                if ($iterable_part_result) {
+                    continue;
+                }
+            }
+
+            $type_match_found = false;
+            $scalar_type_match_found = false;
+            $all_to_string_cast = true;
+            $some_to_string_cast = false;
+
+            $all_type_coerced_from_as_mixed = null;
+
+            $some_type_coerced = false;
+            $some_type_coerced_from_mixed = false;
+            $some_type_coerced_from_scalar = false;
+
+            // the reasons of the one container part the input part was compared with part by part, null if it
+            // gave none or there are several such parts
+            $part_reasons = [];
+
+            if ($input_type_part instanceof TArrayKey
+                && ($container_type->hasInt() && $container_type->hasString())
+            ) {
+                continue;
+            }
+
+            if ($input_type_part instanceof TIntRange && $container_type->hasInt()) {
+                if (IntegerRangeComparator::isContainedByUnion(
+                    $input_type_part,
+                    $container_type,
+                )) {
+                    continue;
+                }
+            }
+
+            // Type variables among the container parts are only fallen back
+            // to when no concrete container part accepts the input part: a
+            // value that a concrete alternative already accounts for should
+            // not constrain a variable it never has to flow into.
+            $type_variable_container_parts = [];
+
+            // The bounds recorded by each concrete container part that
+            // accepted the input part. Only one alternative of a union needs
+            // to hold, so they are reconciled with each other below rather
+            // than all being imposed at once.
+            $alternative_bounds = [];
+            $unconditional_match = false;
+            $part_by_reference_mismatch = null;
+
+            $container_parts_to_compare = $input_type_part::class === TLiteralInt::class
+                || $input_type_part::class === TLiteralString::class
+                || $input_type_part::class === TEnumCase::class
+                ? self::getPartsThatCanContain(
+                    $input_type_part,
+                    $container_type_parts,
+                    $container_parts_by_key,
+                )
+                : $container_type_parts;
+
+            foreach ($container_parts_to_compare as $container_type_part) {
+                if ($ignore_null
+                    && $container_type_part instanceof TNull
+                    && !$input_type_part instanceof TNull
+                ) {
+                    continue;
+                }
+
+                if ($ignore_false
+                    && $container_type_part instanceof TFalse
+                    && !$input_type_part instanceof TFalse
+                ) {
+                    continue;
+                }
+
+                if ($container_type_part instanceof TTypeVariable) {
+                    $type_variable_container_parts[] = $container_type_part;
+                    continue;
+                }
+
+                // if params are specified
+                if ($container_type_part instanceof TCallable
+                    && is_array($container_type_part->params)
+                    && $input_type_part instanceof TCallable
+                ) {
+                    $container_all_param_count = count($container_type_part->params);
+                    $container_fixed_param_count = $container_all_param_count;
+                    $container_required_param_count = 0;
+                    foreach ($container_type_part->params as $index => $container_param) {
+                        if ($container_param->is_variadic === true) {
+                            // a variadic parameter and the optional ones before it may get no argument at all
+                            $container_all_param_count = PHP_INT_MAX;
+                            $container_fixed_param_count = $container_required_param_count;
+                        } elseif (!$container_param->is_optional) {
+                            $container_required_param_count = $index + 1;
+                        }
+                    }
+
+                    $input_required_param_count = 0;
+                    if (!is_array($input_type_part->params)) {
+                        // it's not declared, there can be an arbitrary number of params
+                        $input_all_param_count = PHP_INT_MAX;
+                    } else {
+                        $input_all_param_count = count($input_type_part->params);
+                        foreach ($input_type_part->params as $index => $input_param) {
+                            if ($input_param->is_variadic === true) {
+                                $input_all_param_count = PHP_INT_MAX;
+                            } elseif (!$input_param->is_optional) {
+                                $input_required_param_count = $index + 1;
+                            }
+                        }
+                    }
+
+                    // too few or too many non-optional params provided in callback
+                    if ($container_fixed_param_count > $input_all_param_count
+                        || $container_required_param_count > $input_all_param_count
+                        || $input_required_param_count > $container_all_param_count
+                        || $input_required_param_count > $container_required_param_count
+                    ) {
+                        continue;
+                    }
+                }
+
+                if ($union_comparison_result) {
+                    $atomic_comparison_result = new TypeComparisonResult();
+                    if ($union_comparison_result->mismatch_reasons !== null) {
+                        $atomic_comparison_result->mismatch_reasons = [];
+                    }
+                } else {
+                    $atomic_comparison_result = null;
+                }
+
+                $is_atomic_contained_by = AtomicTypeComparator::isContainedBy(
+                    $codebase,
+                    $input_type_part,
+                    $container_type_part,
+                    $allow_interface_equality,
+                    $allow_float_int_equality,
+                    $atomic_comparison_result,
+                );
+
+                if ($input_type_part instanceof TMixed
+                    && $input_type->from_template_default
+                    && $input_type->from_docblock
+                    && $atomic_comparison_result
+                    && $atomic_comparison_result->type_coerced_from_mixed
+                ) {
+                    $atomic_comparison_result->type_coerced_from_as_mixed = true;
+                }
+
+                if ($atomic_comparison_result) {
+                    if ($atomic_comparison_result->to_string_cast === true
+                        && ($input_type_part instanceof TNamedObject
+                            || $input_type_part instanceof TObjectWithProperties)
+                    ) {
+                        $some_to_string_cast = true;
+                    }
+
+                    if ($atomic_comparison_result->scalar_type_match_found !== null) {
+                        $scalar_type_match_found = $atomic_comparison_result->scalar_type_match_found;
+                    }
+
+                    if ($is_atomic_contained_by) {
+                        // the part only mismatches by reference when no alternative accepts it without a mismatch
+                        $part_by_reference_mismatch = $atomic_comparison_result->callable_by_reference_mismatch
+                            ? $part_by_reference_mismatch ?? true
+                            : false;
+                    }
+
+                    if ($atomic_comparison_result->type_coerced_from_scalar) {
+                        $some_type_coerced_from_scalar = true;
+                    }
+
+                    // a part of a template's bound is no part of the argument: the argument keeps its template
+                    if ($is_atomic_contained_by
+                        && $union_comparison_result
+                        && $atomic_comparison_result->replacement_atomic_type
+                        && isset($input_type->getAtomicTypes()[$input_type_part->getKey()])
+                    ) {
+                        if (!$union_comparison_result->replacement_union_type) {
+                            $union_comparison_result->replacement_union_type = $input_type;
+                        }
+
+                        $replacement = $union_comparison_result->replacement_union_type->getBuilder();
+                        $replacement->removeType($input_type_part->getKey());
+                        $replacement->addType(
+                            $atomic_comparison_result->replacement_atomic_type,
+                        );
+                        $union_comparison_result->replacement_union_type = $replacement->freeze();
+                    }
+                }
+
+                if ($input_type_part instanceof TNumeric
+                    && $container_type->hasString()
+                    && $container_type->hasInt()
+                    && $container_type->hasFloat()
+                ) {
+                    $scalar_type_match_found = false;
+                    $is_atomic_contained_by = true;
+                }
+
+                if ($atomic_comparison_result) {
+                    if ($atomic_comparison_result->type_coerced) {
+                        $some_type_coerced = true;
+                    }
+
+                    if ($atomic_comparison_result->type_coerced_from_mixed) {
+                        $some_type_coerced_from_mixed = true;
+                    }
+
+                    if ($atomic_comparison_result->type_coerced_from_as_mixed !== true
+                        || $all_type_coerced_from_as_mixed === false
+                    ) {
+                        $all_type_coerced_from_as_mixed = false;
+                    } else {
+                        $all_type_coerced_from_as_mixed = true;
+                    }
+                }
+
+                if ($is_atomic_contained_by) {
+                    $type_match_found = true;
+
+                    if ($atomic_comparison_result) {
+                        if ($atomic_comparison_result->to_string_cast !== true) {
+                            $all_to_string_cast = false;
+                        }
+
+                        if ($union_comparison_result) {
+                            if ($atomic_comparison_result->type_variable_lower_bounds
+                                || $atomic_comparison_result->type_variable_upper_bounds
+                            ) {
+                                $alternative_bounds[] = [
+                                    $atomic_comparison_result->type_variable_lower_bounds,
+                                    $atomic_comparison_result->type_variable_upper_bounds,
+                                ];
+                            } else {
+                                $unconditional_match = true;
+                            }
+                        }
+                    }
+
+                    $all_type_coerced_from_as_mixed = false;
+                } elseif ($atomic_comparison_result && $atomic_comparison_result->mismatch_reasons !== []) {
+                    $part_reasons = $part_reasons === [] ? $atomic_comparison_result->mismatch_reasons : null;
+                }
+            }
+
+            if ($union_comparison_result && $part_by_reference_mismatch) {
+                $union_comparison_result->callable_by_reference_mismatch = true;
+            }
+
+            if (!$type_match_found && $type_variable_container_parts) {
+                // A type variable in container position is constrained from
+                // below by an input part no concrete container part accepted:
+                // record `name >: part` and treat it as a match. Where several
+                // variables could take the part, only one needs to, and with
+                // nothing to tell them apart the first is constrained.
+                //
+                // The input part is never the variable itself (that case is
+                // handled above), so the bound cannot refer back to it.
+                if ($union_comparison_result) {
+                    $union_comparison_result->type_variable_lower_bounds[] = [
+                        $type_variable_container_parts[0]->name,
+                        new TemplateBound(new Union([$input_type_part])),
+                    ];
+                }
+
+                $type_match_found = true;
+                $all_to_string_cast = false;
+                $all_type_coerced_from_as_mixed = false;
+            } elseif ($union_comparison_result && $alternative_bounds && !$unconditional_match) {
+                // every accepting alternative constrained a type variable, so
+                // whichever holds, the variables are bound by at least their
+                // reconciliation; an alternative that accepted the part
+                // outright leaves them unconstrained instead
+                [$lower_bounds, $upper_bounds] = self::mergeAlternativeBounds($alternative_bounds, $codebase);
+
+                $union_comparison_result->type_variable_lower_bounds = array_merge(
+                    $union_comparison_result->type_variable_lower_bounds,
+                    $lower_bounds,
+                );
+
+                $union_comparison_result->type_variable_upper_bounds = array_merge(
+                    $union_comparison_result->type_variable_upper_bounds,
+                    $upper_bounds,
+                );
+            }
+
+            if ($union_comparison_result) {
+                // only set this flag if we're definite that the only
+                // reason the type match has been found is because there
+                // was a __toString cast
+                if (($all_to_string_cast && $type_match_found)
+                    || ($some_to_string_cast && !$type_match_found)
+                ) {
+                    $union_comparison_result->to_string_cast = true;
+                }
+            }
+
+            if (!$type_match_found) {
+                if (!$union_comparison_result) {
+                    return false;
+                }
+
+                $failed_parts[] = [
+                    'coerced' => $some_type_coerced,
+                    'to_string_cast' => $some_to_string_cast,
+                    'coerced_from_mixed' => $some_type_coerced_from_mixed,
+                    'coerced_from_scalar' => $some_type_coerced_from_scalar,
+                    'coerced_from_as_mixed' => $some_type_coerced_from_mixed
+                        && (($input_type->from_template_default && $input_type->from_docblock)
+                            || $all_type_coerced_from_as_mixed),
+                    'scalar_match' => $scalar_type_match_found,
+                    'reasons' => $part_reasons,
+                ];
+            }
+        }
+
+        if ($failed_parts && $union_comparison_result) {
+            self::recordFailedParts($union_comparison_result, $failed_parts);
+        }
+
+        if ($failed_parts) {
+            return false;
+        }
+
+        return true;
+    }
+
+    /**
+     * What the input parts no container part accepts make of the comparison of the whole input
+     *
+     * @param non-empty-list<array{
+     *     coerced: bool,
+     *     to_string_cast: bool,
+     *     coerced_from_mixed: bool,
+     *     coerced_from_scalar: bool,
+     *     coerced_from_as_mixed: bool,
+     *     scalar_match: bool,
+     *     reasons: ?list<MismatchReason>,
+     * }> $failed_parts
+     */
+    private static function recordFailedParts(TypeComparisonResult $union_comparison_result, array $failed_parts): void
+    {
+        $all_coerced = true;
+        $any_to_string_cast = false;
+        $all_coerced_from_mixed = true;
+        $all_coerced_from_as_mixed = true;
+        $all_coerced_from_scalar = true;
+        $any_scalar_match = false;
+        $all_scalar_match = true;
+        // the reasons every failed part gives: those of one part would read as those of the whole input
+        $mismatch_reasons = null;
+        $first_failed_part = true;
+
+        foreach ($failed_parts as $failed_part) {
+            $all_coerced = $all_coerced && $failed_part['coerced'];
+            $any_to_string_cast = $any_to_string_cast || $failed_part['to_string_cast'];
+            $all_coerced_from_mixed = $all_coerced_from_mixed && $failed_part['coerced_from_mixed'];
+            $all_coerced_from_as_mixed = $all_coerced_from_as_mixed && $failed_part['coerced_from_as_mixed'];
+            $all_coerced_from_scalar = $all_coerced_from_scalar && $failed_part['coerced_from_scalar'];
+            $any_scalar_match = $any_scalar_match || $failed_part['scalar_match'];
+
+            // a part that only fails because it is mixed says nothing about the scalar match of the others
+            $all_scalar_match = $all_scalar_match
+                && ($failed_part['scalar_match'] || $failed_part['coerced_from_mixed']);
+
+            if ($failed_part['reasons'] === null || $failed_part['reasons'] === []) {
+                $mismatch_reasons = null;
+            } elseif ($first_failed_part) {
+                $mismatch_reasons = $failed_part['reasons'];
+            } elseif ($mismatch_reasons !== null) {
+                $mismatch_reasons = MismatchReason::getCommon($mismatch_reasons, $failed_part['reasons']);
+            }
+
+            $first_failed_part = false;
+        }
+
+        if ($all_coerced) {
+            $union_comparison_result->type_coerced = true;
+        } elseif ($any_to_string_cast) {
+            $union_comparison_result->type_coerced = false;
+        }
+
+        if ($all_coerced_from_mixed) {
+            $union_comparison_result->type_coerced_from_mixed = true;
+
+            if ($all_coerced_from_as_mixed) {
+                $union_comparison_result->type_coerced_from_as_mixed = true;
+            }
+        }
+
+        $union_comparison_result->type_coerced_from_scalar = $all_coerced_from_scalar;
+
+        if (!$any_scalar_match || !$all_scalar_match) {
+            $union_comparison_result->scalar_type_match_found = false;
+        }
+
+        $union_comparison_result->mismatch_reasons = $mismatch_reasons;
+    }
+
+    /**
+     * The parts of the input to compare: key-of<T> and value-of<T> are within their bound, but only key-of<T> and
+     * value-of<T> are within them, and against a container without templates a template stands for its `as`
+     *
+     * @param list<Atomic> $container_parts
+     * @return list<Atomic>
+     */
+    private static function getInputParts(
+        Codebase $codebase,
+        Union $input_type,
+        Union $container_type,
+        array $container_parts,
+        ?TypeComparisonResult $union_comparison_result,
+    ): array {
+        if (!self::hasInputPartToReplace($input_type)) {
+            return array_values($input_type->getAtomicTypes());
+        }
+
+        $input_parts = self::withDependentGetClassesOfUnionsSplit(self::withConditionalsSplit(
+            $codebase,
+            self::getTypeParts($codebase, $input_type, !self::hasTemplateKeyOrValueOf($container_type)),
+        ));
+
+        if ($container_type->hasTemplateOrStatic()) {
+            return $input_parts;
+        }
+
+        $parts = [];
+
+        while ($input_part = array_shift($input_parts)) {
+            // a rigid template of a callable type with no bound is no stand-in for mixed, see AtomicTypeComparator
+            if ($input_part instanceof TTemplateParam
+                && !$input_part->extra_types
+                && ($input_part->defining_class !== CallableTemplates::RIGID_OWNER || !$input_part->as->hasMixed())
+            ) {
+                $input_parts = [
+                    ...$input_parts,
+                    ...array_values(self::getTemplatePartsToCompare(
+                        $codebase,
+                        $input_part,
+                        $container_parts,
+                        $union_comparison_result,
+                    )),
+                ];
+                continue;
+            }
+
+            // an intersected one is contained by what contains its whole bound, else by what contains a type it is
+            // intersected with, see AtomicTypeComparator
+            if ($input_part instanceof TTemplateParam
+                && $input_part->extra_types
+                && $input_part->defining_class === CallableTemplates::RIGID_OWNER
+                && !$input_part->as->hasMixed()
+                && self::isContainedBy($codebase, $input_part->as, $container_type)
+            ) {
+                continue;
+            }
+
+            $parts[] = $input_part;
+        }
+
+        return $parts;
+    }
+
+    /**
+     * Whether getInputParts() can replace a part of the input: only its top-level parts are replaced
+     *
+     * @psalm-pure
+     */
+    private static function hasInputPartToReplace(Union $input_type): bool
+    {
+        foreach ($input_type->getAtomicTypes() as $part) {
+            if ($part instanceof TTemplateParam
+                || $part instanceof TConditional
+                || $part instanceof TDependentGetClass
+                || $part instanceof TTemplateKeyOf
+                || $part instanceof TTemplateValueOf
+                || $part instanceof TTypeAlias
+                || $part instanceof TClassConstant
+            ) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * The name `get_class()` gives of a union of classes is the name of any one of them, so each has to fit
+     *
+     * @param list<Atomic> $parts
+     * @return list<Atomic>
+     * @psalm-pure
+     */
+    private static function withDependentGetClassesOfUnionsSplit(array $parts): array
+    {
+        $split_parts = [];
+
+        foreach ($parts as $part) {
+            if (!$part instanceof TDependentGetClass || $part->as_type->isSingleAtomic()) {
+                $split_parts[] = $part;
+
+                continue;
+            }
+
+            foreach ($part->as_type->getAtomicTypes() as $class_type) {
+                if ($class_type instanceof TTemplateParam) {
+                    $bound = $class_type->as->isSingleAtomic() ? $class_type->as->getSingleAtomic() : null;
+
+                    $split_parts[] = new TTemplateParamClass(
+                        $class_type->param_name,
+                        $class_type->as->getId(),
+                        $bound instanceof TNamedObject ? $bound : null,
+                        $class_type->defining_class,
+                    );
+
+                    continue;
+                }
+
+                $split_parts[] = new TClassString('object', $class_type instanceof TNamedObject ? $class_type : null);
+            }
+        }
+
+        return $split_parts;
+    }
+
+    /**
+     * A template is compared through what it stands for, except where the other parts of the container don't all
+     * take it: a type variable of the container is then bound to the template itself, and nothing is left to compare
+     *
+     * @param list<Atomic> $container_parts
+     * @return array<Atomic>
+     */
+    private static function getTemplatePartsToCompare(
+        Codebase $codebase,
+        TTemplateParam $template,
+        array $container_parts,
+        ?TypeComparisonResult $union_comparison_result,
+    ): array {
+        $type_variable = null;
+        $concrete_parts = [];
+
+        foreach ($container_parts as $container_part) {
+            if (!$container_part instanceof TTypeVariable) {
+                $concrete_parts[] = $container_part;
+            } elseif ($type_variable === null) {
+                $type_variable = $container_part;
+            }
+        }
+
+        if ($type_variable === null
+            || ($concrete_parts && self::isContainedBy($codebase, $template->as, new Union($concrete_parts)))
+        ) {
+            return $template->as->getAtomicTypes();
+        }
+
+        if ($union_comparison_result) {
+            $union_comparison_result->type_variable_lower_bounds[] = [
+                $type_variable->name,
+                new TemplateBound(new Union([$template])),
+            ];
+        }
+
+        return [];
+    }
+
+    /**
+     * Iterable and symbolic containers are compared with an iterable directly; symbolic comparisons must record
+     * constraints on the original input
+     *
+     * @param list<Atomic> $container_parts
+     * @psalm-pure
+     */
+    private static function hasIterableOrSymbolicPart(array $container_parts): bool
+    {
+        foreach ($container_parts as $container_part) {
+            if ($container_part instanceof TIterable
+                || $container_part instanceof TTemplateParam
+                || $container_part instanceof TTypeVariable
+            ) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Compares an iterable part of the input: true when the container holds it or the part that failed is added to
+     * $failed_parts for the result to examine, false when it doesn't fit, and null when that is decided as for any
+     * other part
+     *
+     * @param list<array{
+     *     coerced: bool,
+     *     to_string_cast: bool,
+     *     coerced_from_mixed: bool,
+     *     coerced_from_scalar: bool,
+     *     coerced_from_as_mixed: bool,
+     *     scalar_match: bool,
+     *     reasons: ?list<MismatchReason>,
+     * }> $failed_parts
+     */
+    private static function compareIterablePart(
+        Codebase $codebase,
+        TIterable $input_type_part,
+        Union $container_type,
+        bool $compare_iterable_directly,
+        bool $ignore_null,
+        bool $ignore_false,
+        ?TypeComparisonResult $union_comparison_result,
+        bool $allow_interface_equality,
+        bool $allow_float_int_equality,
+        array &$failed_parts,
+    ): ?bool {
+        $iterable_comparison_result = $union_comparison_result ? new TypeComparisonResult() : null;
+        $iterable_contained = self::isIterablePartContainedBy(
+            $codebase,
+            $input_type_part,
+            $container_type,
+            $compare_iterable_directly,
+            $ignore_null,
+            $ignore_false,
+            $iterable_comparison_result,
+            $allow_interface_equality,
+            $allow_float_int_equality,
+        );
+
+        if ($union_comparison_result && $iterable_comparison_result) {
+            $union_comparison_result->addTypeVariableBounds($iterable_comparison_result);
+        }
+
+        if ($iterable_contained === false) {
+            if (!$iterable_comparison_result) {
+                return false;
+            }
+
+            $failed_parts[] = [
+                'coerced' => $iterable_comparison_result->type_coerced === true,
+                'to_string_cast' => false,
+                'coerced_from_mixed' => $iterable_comparison_result->type_coerced_from_mixed === true,
+                'coerced_from_scalar' => false,
+                'coerced_from_as_mixed' => $iterable_comparison_result->type_coerced_from_as_mixed === true,
+                'scalar_match' => false,
+                'reasons' => null,
+            ];
+
+            return true;
+        }
+
+        if ($iterable_contained && $union_comparison_result && $iterable_comparison_result?->to_string_cast) {
+            $union_comparison_result->to_string_cast = true;
+        }
+
+        return $iterable_contained;
+    }
+
+    /**
+     * An iterable is an array or a Traversable: whether the container holds the input part, or null when that
+     * is decided as for any other part
+     */
+    private static function isIterablePartContainedBy(
+        Codebase $codebase,
+        TIterable $input,
+        Union $container,
+        bool $compare_directly,
+        bool $ignore_null,
+        bool $ignore_false,
+        ?TypeComparisonResult $comparison_result,
+        bool $allow_interface_equality,
+        bool $allow_float_int_equality,
+    ): ?bool {
+        if (!$compare_directly) {
+            return self::isIterableContainedBy(
+                $codebase,
+                $input,
+                $container,
+                $ignore_null,
+                $ignore_false,
+                $comparison_result,
+                $allow_interface_equality,
+                $allow_float_int_equality,
+            );
+        }
+
+        if ($input->extra_types
+            || !$container->hasArray()
+            || (!$container->hasObject() && !$container->containsClassLike('traversable'))
+        ) {
+            return null;
+        }
+
+        [$key_type, $value_type] = $input->type_params;
+
+        return self::isContainedBy(
+            $codebase,
+            new Union([
+                new TArray([
+                    self::isContainedBy($codebase, $key_type, Type::getArrayKey())
+                        ? $key_type
+                        : Type::getArrayKey(),
+                    $value_type,
+                ]),
+                new TGenericObject('Traversable', [$key_type, $value_type]),
+            ]),
+            $container,
+            $ignore_null,
+            $ignore_false,
+            $comparison_result,
+            $allow_interface_equality,
+            $allow_float_int_equality,
+        ) ?: null;
+    }
+
+    /**
+     * Compare the Traversable form and, unless an object intersection excludes it,
+     * the array form with keys restricted to array-key. Merge diagnostics only after
+     * both comparisons: a coercion cannot hide a hard mismatch in the other half.
+     */
+    private static function isIterableContainedBy(
+        Codebase $codebase,
+        TIterable $input,
+        Union $container,
+        bool $ignore_null,
+        bool $ignore_false,
+        ?TypeComparisonResult $comparison_result,
+        bool $allow_interface_equality,
+        bool $allow_float_int_equality,
+    ): bool {
+        $parts = [new TGenericObject(
+            'Traversable',
+            [...$input->type_params, $input->purity],
+            extra_types: $input->extra_types,
+        )];
+        $has_array_part = true;
+        foreach ($input->extra_types as $extra_type) {
+            if ($extra_type->isObjectType()) {
+                $has_array_part = false;
+                break;
+            }
+        }
+        if ($has_array_part) {
+            $key = Type::intersectUnionTypes($input->type_params[0], Type::getArrayKey(), $codebase)
+                ?? Type::getNever();
+            // Impossible keys or values permit only the empty array, not arbitrary array keys.
+            $parts[] = $key->isNever() || $input->type_params[1]->isNever()
+                ? Type::getEmptyArray()->getSingleAtomic()
+                : new TArray([$key, $input->type_params[1]]);
+        }
+
+        $all_contained = true;
+        $all_coercible = true;
+        $some_coerced = false;
+        $some_mixed = false;
+        $some_as_mixed = false;
+        foreach ($parts as $part) {
+            $part_result = new TypeComparisonResult();
+            $contained = self::isContainedBy(
+                $codebase,
+                new Union([$part]),
+                $container,
+                $ignore_null,
+                $ignore_false,
+                $part_result,
+                $allow_interface_equality,
+                $allow_float_int_equality,
+            );
+            $all_contained = $all_contained && $contained;
+            $all_coercible = $all_coercible && ($contained || $part_result->type_coerced);
+            $some_coerced = $some_coerced || $part_result->type_coerced;
+            $some_mixed = $some_mixed || $part_result->type_coerced_from_mixed;
+            $some_as_mixed = $some_as_mixed || $part_result->type_coerced_from_as_mixed;
+
+            if ($comparison_result && $contained) {
+                $comparison_result->type_variable_lower_bounds = array_merge(
+                    $comparison_result->type_variable_lower_bounds,
+                    $part_result->type_variable_lower_bounds,
+                );
+                $comparison_result->type_variable_upper_bounds = array_merge(
+                    $comparison_result->type_variable_upper_bounds,
+                    $part_result->type_variable_upper_bounds,
+                );
+            }
+        }
+        if ($comparison_result && !$all_contained) {
+            $comparison_result->scalar_type_match_found = false;
+            $comparison_result->type_coerced = $all_coercible && $some_coerced;
+            $comparison_result->type_coerced_from_mixed = $all_coercible && $some_mixed;
+            // Preserve whether the component coercion came from a template default.
+            $comparison_result->type_coerced_from_as_mixed = $all_coercible && $some_as_mixed;
+        }
+        return $all_contained;
+    }
+
+    /**
+     * Used for comparing signature typehints, uses PHP's light contravariance rules
+     *
+     * @psalm-capabilities read-props|write-this-props|write-props|write-refs
+     */
+    public static function isContainedByInPhp(
+        ?Union $input_type,
+        Union $container_type,
+    ): bool {
+        if ($container_type->isMixed()) {
+            return true;
+        }
+
+        if (!$input_type) {
+            return false;
+        }
+
+        if ($input_type->isNever()) {
+            return true;
+        }
+
+        if ($input_type->getId() === $container_type->getId()) {
+            return true;
+        }
+
+        if ($input_type->isNullable() && !$container_type->isNullable()) {
+            return false;
+        }
+
+        $input_type_not_null = $input_type->getBuilder();
+        $input_type_not_null->removeType('null');
+
+        $container_type_not_null = $container_type->getBuilder();
+        $container_type_not_null->removeType('null');
+
+        if ($input_type_not_null->getId() === $container_type_not_null->getId()) {
+            return true;
+        }
+
+        if ($input_type_not_null->hasArray() && $container_type_not_null->hasType('iterable')) {
+            return true;
+        }
+
+        return false;
+    }
+
+    /**
+     * Does the input param type match the given param type
+     *
+     * @param bool $ignore_null  a null input value does not count as fitting
+     * @param bool $ignore_false a false input value does not count as fitting
+     * @param bool $coerced_parts_match an input part the container only accepts as a parent type (object for
+     *                                  Foo) counts as fitting
+     */
+    public static function canBeContainedBy(
+        Codebase $codebase,
+        Union $input_type,
+        Union $container_type,
+        bool $ignore_null = false,
+        bool $ignore_false = false,
+        array &$matching_input_keys = [],
+        bool $coerced_parts_match = false,
+    ): bool {
+        if ($container_type->hasMixed()) {
+            return true;
+        }
+
+        if ($input_type->isNever()) {
+            return true;
+        }
+
+        if ($input_type->possibly_undefined && !$container_type->possibly_undefined) {
+            return false;
+        }
+
+        $input_type_parts = [];
+
+        foreach (self::withDependentGetClassesOfUnionsSplit(
+            self::getTypeParts($codebase, $input_type),
+        ) as $input_type_part) {
+            // a rigid template of a callable type fits no part of a union alone: it fits the union or not at all
+            if ($input_type_part instanceof TTemplateParam
+                && $input_type_part->defining_class === CallableTemplates::RIGID_OWNER
+            ) {
+                if (self::isContainedBy($codebase, new Union([$input_type_part]), $container_type)) {
+                    $matching_input_keys[$input_type_part->getKey()] = true;
+                }
+
+                continue;
+            }
+
+            if (!$input_type_part instanceof TTypeVariable
+                && (($ignore_null && AtomicTypeComparator::isContainedBy($codebase, $input_type_part, new TNull()))
+                    || ($ignore_false
+                        && AtomicTypeComparator::isContainedBy($codebase, $input_type_part, new TFalse())))
+            ) {
+                continue;
+            }
+
+            // an iterable fits a container as its array and Traversable forms do, each maybe in another part
+            if ($coerced_parts_match && $input_type_part instanceof TIterable) {
+                $iterable_comparison_result = new TypeComparisonResult();
+
+                self::isIterableContainedBy(
+                    $codebase,
+                    $input_type_part,
+                    $container_type,
+                    $ignore_null,
+                    $ignore_false,
+                    $iterable_comparison_result,
+                    false,
+                    true,
+                );
+
+                if ($iterable_comparison_result->type_coerced) {
+                    $matching_input_keys[$input_type_part->getKey()] = true;
+                }
+            }
+
+            $input_type_parts[] = $input_type_part;
+        }
+
+        foreach (self::getTypeParts($codebase, $container_type) as $container_type_part) {
+            if ($container_type_part instanceof TNull && $ignore_null) {
+                continue;
+            }
+
+            if ($container_type_part instanceof TFalse && $ignore_false) {
+                continue;
+            }
+
+            foreach ($input_type_parts as $input_type_part) {
+                if ($input_type_part instanceof TTypeVariable) {
+                    // an unresolved type variable can still become anything
+                    // its bounds allow, so it can be contained here; it is
+                    // bound as itself (read sites unroll a variable nested in
+                    // another variable's bound), and the constraint is
+                    // reconciled when the surrounding function-like has been
+                    // analyzed, exactly as self::isContainedBy() treats it
+                    $matching_input_keys[$input_type_part->getKey()] = true;
+                    continue;
+                }
+
+                $atomic_comparison_result = new TypeComparisonResult();
+                $is_atomic_contained_by = AtomicTypeComparator::isContainedBy(
+                    $codebase,
+                    $input_type_part,
+                    $container_type_part,
+                    false,
+                    false,
+                    $atomic_comparison_result,
+                );
+
+                // Element conversions do not change the outer array or object type.
+                $outer_string_cast = $atomic_comparison_result->to_string_cast
+                    && ($container_type_part instanceof TString
+                        || $container_type_part instanceof TScalar);
+                if (($is_atomic_contained_by && !$outer_string_cast)
+                    || $atomic_comparison_result->type_coerced_from_mixed
+                    || ($coerced_parts_match
+                        && $atomic_comparison_result->type_coerced
+                        && !$atomic_comparison_result->to_string_cast)
+                ) {
+                    $matching_input_keys[$input_type_part->getKey()] = true;
+                }
+            }
+        }
+
+        return (bool)$matching_input_keys;
+    }
+
+    /**
+     * Merges the type-variable bounds recorded by the alternatives of a union
+     * container that each accepted the same input part. Only one alternative
+     * needs to hold, so a bound recorded by some of them constrains nothing on
+     * its own; what remains is what every alternative agrees on:
+     *
+     * - a variable every alternative bounded from above is bounded by the
+     *   union of the recorded types (a single alternative's several upper
+     *   bounds are folded the same way, which can only loosen them), flagged
+     *   as merged from union alternatives so it is never pinned as an
+     *   equality bound;
+     * - a variable every alternative bounded from below identically keeps that
+     *   bound; differing lower bounds are dropped.
+     *
+     * @param non-empty-list<array{
+     *     list<array{string, TemplateBound}>,
+     *     list<array{string, TemplateBound}>
+     * }> $alternatives
+     * @return array{list<array{string, TemplateBound}>, list<array{string, TemplateBound}>}
+     * @psalm-capabilities read-props|write-this-props|write-refs
+     */
+    private static function mergeAlternativeBounds(array $alternatives, Codebase $codebase): array
+    {
+        $alternative_count = count($alternatives);
+
+        if ($alternative_count === 1) {
+            return $alternatives[0];
+        }
+
+        /** @var array<string, array<int, list<TemplateBound>>> $lower_by_name */
+        $lower_by_name = [];
+        /** @var array<string, array<int, list<TemplateBound>>> $upper_by_name */
+        $upper_by_name = [];
+
+        foreach ($alternatives as $i => [$lower_bounds, $upper_bounds]) {
+            foreach ($lower_bounds as [$name, $bound]) {
+                $lower_by_name[$name][$i][] = $bound;
+            }
+
+            foreach ($upper_bounds as [$name, $bound]) {
+                $upper_by_name[$name][$i][] = $bound;
+            }
+        }
+
+        $merged_lower_bounds = [];
+
+        foreach ($lower_by_name as $name => $bounds_by_alternative) {
+            if (count($bounds_by_alternative) !== $alternative_count) {
+                continue;
+            }
+
+            if (count(array_unique(array_map(self::getBoundsId(...), $bounds_by_alternative))) === 1) {
+                // every alternative recorded the same bounds: the first stand
+                // for all of them
+                foreach ($bounds_by_alternative as $bounds) {
+                    foreach ($bounds as $bound) {
+                        $merged_lower_bounds[] = [$name, $bound];
+                    }
+
+                    break;
+                }
+            }
+        }
+
+        $merged_upper_bounds = [];
+
+        foreach ($upper_by_name as $name => $bounds_by_alternative) {
+            if (count($bounds_by_alternative) !== $alternative_count) {
+                continue;
+            }
+
+            if (count(array_unique(array_map(self::getBoundsId(...), $bounds_by_alternative))) === 1) {
+                foreach ($bounds_by_alternative as $bounds) {
+                    foreach ($bounds as $bound) {
+                        $merged_upper_bounds[] = [$name, $bound];
+                    }
+
+                    break;
+                }
+
+                continue;
+            }
+
+            $merged_type = null;
+            $first_bound = null;
+            $all_mirrors = true;
+            $all_requirements = true;
+
+            foreach ($bounds_by_alternative as $bounds) {
+                foreach ($bounds as $bound) {
+                    $merged_type = Type::combineUnionTypes($merged_type, $bound->type, $codebase);
+                    $first_bound ??= $bound;
+                    $all_mirrors = $all_mirrors && $bound->from_invariant_argument_mirror;
+                    $all_requirements = $all_requirements && $bound->from_argument_requirement;
+                }
+            }
+
+            assert($merged_type !== null && $first_bound !== null);
+
+            // the arms are alternatives the value need only satisfy one of, the
+            // way Hack localizes `Foo<int>|Foo<string>` to `Foo<int|string>`
+            // for a covariant Foo: the merged bound is never an equality bound
+            $merged_bound = new TemplateBound(
+                $merged_type,
+                $first_bound->appearance_depth,
+                $first_bound->arg_offset,
+            );
+            $merged_bound->from_union_alternatives = true;
+            $merged_bound->from_invariant_argument_mirror = $all_mirrors;
+            $merged_bound->from_argument_requirement = $all_requirements;
+
+            $merged_upper_bounds[] = [$name, $merged_bound];
+        }
+
+        return [$merged_lower_bounds, $merged_upper_bounds];
+    }
+
+    /**
+     * @param list<TemplateBound> $bounds
+     * @psalm-capabilities read-props
+     */
+    private static function getBoundsId(array $bounds): string
+    {
+        $ids = array_map(static fn(TemplateBound $bound): string => $bound->type->getId(), $bounds);
+        sort($ids);
+
+        return implode('|', $ids);
+    }
+
+    /**
+     * Can any part of the $type1 be equal to any part of $type2
+     */
+    public static function canExpressionTypesBeIdentical(
+        Codebase $codebase,
+        Union $type1,
+        Union $type2,
+        bool $allow_interface_equality = true,
+    ): bool {
+        if ($type1->hasMixed() || $type2->hasMixed()) {
+            // a non-empty mixed is never a falsy value, nor an empty mixed a truthy one
+            return !self::isMixedOfOppositeTruthiness($type1, $type2)
+                && !self::isMixedOfOppositeTruthiness($type2, $type1);
+        }
+
+        if ($type1->isNullable() && $type2->isNullable()) {
+            return true;
+        }
+
+        [$type1_literals, $type1_others] = self::splitLiterals(self::getTypeParts($codebase, $type1, true));
+        [$type2_literals, $type2_others] = self::splitLiterals(self::getTypeParts($codebase, $type2, true));
+
+        if (array_intersect_key($type1_literals, $type2_literals) !== []) {
+            return true;
+        }
+
+        // two different literals are never identical: only pairs with a non-literal part are left to compare
+        $part_lists = [[$type1_others, [...$type2_literals, ...$type2_others]], [$type1_literals, $type2_others]];
+
+        foreach ($part_lists as [$type1_parts, $type2_parts]) {
+            foreach ($type1_parts as $type1_part) {
+                foreach ($type2_parts as $type2_part) {
+                    //special case for TIntRange because it can contain a part of another TIntRange.
+                    //For example int<0,10> and int<5, 15> can be identical but none contain the other
+                    if ($type1_part instanceof TIntRange && $type2_part instanceof TIntRange) {
+                        if (TIntRange::intersectIntRanges($type1_part, $type2_part) !== null) {
+                            return true;
+                        }
+
+                        continue;
+                    }
+
+                    if (AtomicTypeComparator::canBeIdentical(
+                        $codebase,
+                        $type1_part,
+                        $type2_part,
+                        $allow_interface_equality,
+                    )) {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Splits int and string literals and enum cases, keyed by getKey(), from the other parts
+     *
+     * @param list<Atomic> $parts
+     * @return array{array<string, TLiteralInt|TLiteralString|TEnumCase>, list<Atomic>}
+     * @psalm-pure
+     */
+    private static function splitLiterals(array $parts): array
+    {
+        $literals = [];
+        $others = [];
+
+        foreach ($parts as $part) {
+            if ($part::class === TLiteralString::class
+                || $part::class === TLiteralInt::class
+                || ($part::class === TEnumCase::class && $part->extra_types === [])
+            ) {
+                $literals[$part->getKey()] = $part;
+            } else {
+                $others[] = $part;
+            }
+        }
+
+        return [$literals, $others];
+    }
+
+    /**
+     * @psalm-pure
+     */
+    private static function isMixedOfOppositeTruthiness(Union $mixed, Union $other): bool
+    {
+        if (!$mixed->isSingleAtomic()) {
+            return false;
+        }
+
+        $mixed_atomic = $mixed->getSingleAtomic();
+
+        return ($mixed_atomic instanceof TNonEmptyMixed && $other->isAlwaysFalsy())
+            || ($mixed_atomic instanceof TEmptyMixed && $other->isAlwaysTruthy());
+    }
+
+    /**
+     * @psalm-pure
+     */
+    public static function hasTemplateKeyOrValueOf(Union $type): bool
+    {
+        foreach ($type->getAtomicTypes() as $atomic_type) {
+            if ($atomic_type instanceof TTemplateKeyOf || $atomic_type instanceof TTemplateValueOf) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Whether a value of the atomic type is of the type a conditional checks, as the conditional resolves it: an object
+     * only castable to a string is not of a string condition, and an int is never of a float one
+     */
+    public static function isOfConditionalType(
+        Codebase $codebase,
+        Atomic $candidate,
+        Union $conditional_type,
+        ?TypeComparisonResult $comparison_result = null,
+    ): bool {
+        $comparison_result ??= new TypeComparisonResult();
+
+        return self::isContainedBy(
+            $codebase,
+            new Union([$candidate]),
+            $conditional_type,
+            false,
+            false,
+            $comparison_result,
+            false,
+            false,
+        )
+            && !$comparison_result->to_string_cast
+            && (!$candidate instanceof TInt || !$conditional_type->isFloat());
+    }
+
+    /**
+     * A conditional is contained if each of its branches is, possibly by different container parts
+     * (`($a is null ? T : TA)` by `T|TA`), so it is compared as the parts of its branches
+     *
+     * @param list<Atomic> $atomic_types
+     * @param array<string, Union> $narrowed_bounds the bounds of the templates the enclosing conditionals are on,
+     *     narrowed for the branch, by `name:defining class`
+     * @return list<Atomic>
+     */
+    private static function withConditionalsSplit(
+        Codebase $codebase,
+        array $atomic_types,
+        array $narrowed_bounds = [],
+    ): array {
+        $split_types = [];
+
+        foreach ($atomic_types as $atomic_type) {
+            if ($atomic_type instanceof TConditional) {
+                $if_bounds = $narrowed_bounds;
+                $else_bounds = $narrowed_bounds;
+
+                // a template the condition is on is within the conditional type in the if branch, outside it in the
+                // else branch
+                if ($atomic_type->subject_type === null) {
+                    $key = $atomic_type->param_name . ':' . $atomic_type->defining_class;
+                    $as_type = $narrowed_bounds[$key] ?? $atomic_type->as_type;
+
+                    if (self::isContainedBy($codebase, $atomic_type->conditional_type, $as_type)) {
+                        $if_bounds[$key] = $atomic_type->conditional_type;
+                    }
+
+                    $else_parts = array_filter(
+                        $as_type->getAtomicTypes(),
+                        static fn(Atomic $part): bool => !self::isOfConditionalType(
+                            $codebase,
+                            $part,
+                            $atomic_type->conditional_type,
+                        ),
+                    );
+
+                    if ($else_parts !== [] && count($else_parts) < count($as_type->getAtomicTypes())) {
+                        $else_bounds[$key] = new Union(array_values($else_parts));
+                    }
+                }
+
+                $split_types = [
+                    ...$split_types,
+                    ...self::withConditionalsSplit(
+                        $codebase,
+                        array_values($atomic_type->if_type->getAtomicTypes()),
+                        $if_bounds,
+                    ),
+                    ...self::withConditionalsSplit(
+                        $codebase,
+                        array_values($atomic_type->else_type->getAtomicTypes()),
+                        $else_bounds,
+                    ),
+                ];
+            } elseif ($atomic_type instanceof TTemplateParam
+                && isset($narrowed_bounds[$atomic_type->param_name . ':' . $atomic_type->defining_class])
+            ) {
+                $split_types[] = $atomic_type->replaceAs(
+                    $narrowed_bounds[$atomic_type->param_name . ':' . $atomic_type->defining_class],
+                );
+            } else {
+                $split_types[] = $atomic_type;
+            }
+        }
+
+        return $split_types;
+    }
+
+    /**
+     * @param bool $expand_template_key_or_value_of whether key-of<T> and value-of<T> stand for their bound
+     * @return list<Atomic>
+     */
+    private static function getTypeParts(
+        Codebase $codebase,
+        Union $union_type,
+        bool $expand_template_key_or_value_of = false,
+    ): array {
+        $atomic_types = [];
+        foreach ($union_type->getAtomicTypes() as $atomic_type) {
+            if ($expand_template_key_or_value_of
+                && ($atomic_type instanceof TTemplateKeyOf || $atomic_type instanceof TTemplateValueOf)
+            ) {
+                $bound = $atomic_type instanceof TTemplateKeyOf
+                    ? TKeyOf::getArrayKeyType($atomic_type->as)
+                    : TValueOf::getValueType($atomic_type->as, $codebase);
+
+                if ($bound !== null) {
+                    array_push($atomic_types, ...self::getTypeParts($codebase, $bound, true));
+                    continue;
+                }
+            }
+
+            if (!$atomic_type instanceof TTypeAlias && !$atomic_type instanceof TClassConstant) {
+                $atomic_types[] = $atomic_type;
+                continue;
+            }
+
+            if ($atomic_type instanceof TTypeAlias) {
+                $fq_classlike_name = $atomic_type->declaring_fq_classlike_name;
+            } else {
+                $fq_classlike_name = $atomic_type->fq_classlike_name;
+            }
+
+            $expanded = TypeExpander::expandAtomic(
+                $codebase,
+                $atomic_type,
+                $fq_classlike_name,
+                $fq_classlike_name,
+                null,
+                true,
+                true,
+            );
+
+            array_push($atomic_types, ...$expanded);
+        }
+
+        return $atomic_types;
+    }
+
+    /**
+     * Only the container's int or string literal, or enum case, with the same key can contain such an input, and
+     * comparing it with the other ones has no effect: they are left out.
+     *
+     * @psalm-capabilities read-props|write-this-props|write-refs
+     * @param array<Atomic> $container_type_parts
+     * @param array<int, array{array<string, Atomic>, list<Atomic>}> $container_parts_by_key
+     * @return array<Atomic>
+     */
+    private static function getPartsThatCanContain(
+        Atomic $input_type_part,
+        array $container_type_parts,
+        array &$container_parts_by_key,
+    ): array {
+        if ($input_type_part::class === TLiteralInt::class || $input_type_part::class === TLiteralString::class) {
+            $enum_cases = 0;
+        } elseif ($input_type_part::class === TEnumCase::class && !$input_type_part->extra_types) {
+            $enum_cases = 1;
+        } else {
+            return $container_type_parts;
+        }
+
+        if (!isset($container_parts_by_key[$enum_cases])) {
+            $by_key = [];
+            $other_parts = [];
+
+            foreach ($container_type_parts as $part) {
+                if ($enum_cases
+                    ? $part::class === TEnumCase::class && !$part->extra_types
+                    : $part::class === TLiteralInt::class || $part::class === TLiteralString::class
+                ) {
+                    $by_key[$part->getKey()] = $part;
+                } else {
+                    $other_parts[] = $part;
+                }
+            }
+
+            $container_parts_by_key[$enum_cases] = [$by_key, $other_parts];
+        }
+
+        [$by_key, $parts] = $container_parts_by_key[$enum_cases];
+
+        if (isset($by_key[$input_type_part->getKey()])) {
+            $parts[] = $by_key[$input_type_part->getKey()];
+        }
+
+        return $parts;
+    }
+}

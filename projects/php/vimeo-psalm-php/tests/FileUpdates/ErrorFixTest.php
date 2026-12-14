@@ -1,0 +1,896 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Psalm\Tests\FileUpdates;
+
+use Override;
+use PHPUnit\Framework\Attributes\DataProvider;
+use Psalm\Config;
+use Psalm\Internal\Analyzer\ProjectAnalyzer;
+use Psalm\Internal\CacheMode;
+use Psalm\Internal\Provider\FakeFileProvider;
+use Psalm\Internal\Provider\FileReferenceCacheProvider;
+use Psalm\Internal\Provider\ParserCacheProvider;
+use Psalm\Internal\Provider\Providers;
+use Psalm\IssueBuffer;
+use Psalm\Tests\Internal\Provider\ProjectCacheProvider;
+use Psalm\Tests\TestCase;
+use Psalm\Tests\TestConfig;
+
+use function array_keys;
+use function count;
+use function getcwd;
+use function str_replace;
+
+use const DIRECTORY_SEPARATOR;
+
+final class ErrorFixTest extends TestCase
+{
+    #[Override]
+    public function setUp(): void
+    {
+        parent::setUp();
+
+        $this->file_provider = new FakeFileProvider();
+
+        $config = new TestConfig();
+        $config->throw_exception = false;
+
+        $providers = new Providers(
+            $this->file_provider,
+            new ParserCacheProvider($config, '', CacheMode::Memory),
+            null,
+            null,
+            new FileReferenceCacheProvider($config, '', CacheMode::Memory),
+            new ProjectCacheProvider(),
+        );
+
+        $this->project_analyzer = new ProjectAnalyzer(
+            $config,
+            $providers,
+        );
+        $this->project_analyzer->setPhpVersion('7.4', 'tests');
+    }
+
+    /**
+     * @param array<int, array<string, string>> $files
+     * @param array<int, int> $error_counts
+     * @param array<string, string> $ignored_issues
+     */
+    #[DataProvider('providerTestErrorFix')]
+    public function testErrorFix(
+        array $files,
+        array $error_counts,
+        array $ignored_issues = [],
+    ): void {
+        $this->project_analyzer->getCodebase()->diff_methods = true;
+
+        $codebase = $this->project_analyzer->getCodebase();
+
+        $config = $codebase->config;
+
+        foreach ($ignored_issues as $error_type => $error_level) {
+            $config->setCustomErrorLevel($error_type, $error_level);
+        }
+
+        $analyzed_files = [];
+
+        for ($i = 0; $i < count($files); ++$i) {
+            $batch = $files[$i];
+
+            foreach ($batch as $file_path => $contents) {
+                $this->file_provider->registerFile($file_path, $contents);
+
+                if (!isset($analyzed_files[$file_path])) {
+                    $codebase->addFilesToAnalyze([$file_path => $file_path]);
+                    $analyzed_files[$file_path] = true;
+                }
+            }
+
+            if ($i === 0) {
+                $codebase->scanFiles();
+            } else {
+                $codebase->reloadFiles($this->project_analyzer, array_keys($batch));
+            }
+
+            $codebase->analyzer->analyzeFiles($this->project_analyzer, 1, false);
+
+            $expected_count = 0;
+
+            $data = IssueBuffer::clear();
+
+            foreach ($data as $file_issues) {
+                $expected_count += count($file_issues);
+            }
+
+            $this->assertSame($error_counts[$i], $expected_count);
+        }
+    }
+
+    public function testUpdatingAFileKeepsTheGlobalConstantAStubDeclaresToo(): void
+    {
+        $codebase = $this->project_analyzer->getCodebase();
+        $codebase->diff_methods = true;
+
+        $src = (string) getcwd() . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR;
+        $polyfill = '<?php
+            if (!defined("APP_MODE")) {
+                define("APP_MODE", "dev");
+            }';
+
+        $this->addStubFile($src . 'constants.phpstub', '<?php const APP_MODE = "prod";');
+        $this->file_provider->registerFile($src . 'A.php', $polyfill);
+        $this->file_provider->registerFile($src . 'B.php', '<?php echo APP_MODE;');
+
+        $codebase->addFilesToAnalyze([$src . 'A.php' => $src . 'A.php', $src . 'B.php' => $src . 'B.php']);
+        $codebase->scanFiles();
+        $codebase->config->visitStubFiles($codebase);
+        $codebase->analyzer->analyzeFiles($this->project_analyzer, 1, false);
+
+        $this->assertSame([], IssueBuffer::clear());
+
+        $this->file_provider->registerFile($src . 'A.php', $polyfill . ' // changed');
+        $codebase->reloadFiles($this->project_analyzer, [$src . 'A.php']);
+        $codebase->addFilesToAnalyze([$src . 'B.php' => $src . 'B.php']);
+        $codebase->analyzer->analyzeFiles($this->project_analyzer, 1, false);
+
+        $this->assertSame([], IssueBuffer::clear());
+    }
+
+    public function testAMethodWhoseAnalysisIsKeptKeepsItsParameterUses(): void
+    {
+        $codebase = $this->project_analyzer->getCodebase();
+        $codebase->diff_methods = true;
+        $codebase->reportUnusedCode();
+
+        $file = (string) getcwd() . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'A.php';
+        $contents = '<?php
+            /** @api */
+            class A {
+                public function show(int $count): void {
+                    echo $count;
+                }
+
+                public function other(): void {
+                    echo "a";
+                }
+            }
+
+            $a = new A();
+            $a->show(1);
+            $a->other();';
+
+        $this->file_provider->registerFile($file, $contents);
+        $codebase->addFilesToAnalyze([$file => $file]);
+        $codebase->scanFiles();
+        $codebase->analyzer->analyzeFiles($this->project_analyzer, 1, false, true);
+
+        $this->assertSame([], IssueBuffer::clear());
+
+        // only other() is analysed again
+        $this->file_provider->registerFile($file, str_replace('echo "a";', 'echo "b";', $contents));
+        $codebase->reloadFiles($this->project_analyzer, [$file]);
+        $codebase->addFilesToAnalyze([$file => $file]);
+        $codebase->analyzer->analyzeFiles($this->project_analyzer, 1, false, true);
+
+        $this->assertSame([], IssueBuffer::clear());
+    }
+
+    public function testAMethodOfARequiredFileWhoseAnalysisIsKeptKeepsItsParameterUses(): void
+    {
+        $codebase = $this->project_analyzer->getCodebase();
+        $codebase->diff_methods = true;
+        $codebase->reportUnusedCode();
+
+        $src = (string) getcwd() . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR;
+        $this->file_provider->registerFile($src . 'A.php', '<?php
+            /** @api */
+            class A {
+                public function show(int $count): void {
+                    echo $count;
+                }
+            }');
+        $main = '<?php
+            require __DIR__ . "/A.php";
+
+            (new A())->show(1);';
+        $this->file_provider->registerFile($src . 'main.php', $main);
+
+        $codebase->addFilesToAnalyze([$src . 'main.php' => $src . 'main.php']);
+        $codebase->scanFiles();
+        $codebase->analyzer->analyzeFiles($this->project_analyzer, 1, false, true);
+
+        $this->assertSame([], IssueBuffer::clear());
+
+        $this->file_provider->registerFile($src . 'main.php', $main . ' // changed');
+        $codebase->reloadFiles($this->project_analyzer, [$src . 'main.php']);
+        $codebase->addFilesToAnalyze([$src . 'main.php' => $src . 'main.php']);
+        $codebase->analyzer->analyzeFiles($this->project_analyzer, 1, false, true);
+
+        $this->assertSame([], IssueBuffer::clear());
+    }
+
+    /**
+     * @return array<string,array{files: array<int, array<string,string>>,error_counts:array<int,int>,ignored_issues?:array<string,string>}>
+     */
+    public static function providerTestErrorFix(): array
+    {
+        return [
+            'fixMissingColonSyntaxError' => [
+                'files' => [
+                    [
+                        (string) getcwd() . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'A.php' => '<?php
+                            namespace Foo;
+
+                            class A {
+                                public function foo() : void {
+                                    $a = 5;
+                                    echo $a;
+                                }
+                            }',
+                    ],
+                    [
+                        (string) getcwd() . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'A.php' => '<?php
+                            namespace Foo;
+
+                            class A {
+                                public function foo() : void {
+                                    $a = 5
+                                    echo $a;
+                                }
+                            }',
+                    ],
+                    [
+                        (string) getcwd() . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'A.php' => '<?php
+                            namespace Foo;
+
+                            class A {
+                                public function foo() : void {
+                                    $a = 5;
+                                    echo $a;
+                                }
+                            }',
+                    ],
+                ],
+                'error_counts' => [0, 1, 0],
+            ],
+            'declareConstantMatchingWildcard' => [
+                'files' => [
+                    [
+                        (string) getcwd() . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'A.php' => '<?php
+                            namespace Foo;
+
+                            const MODE_READ = 1;
+
+                            final class A {
+                                /** @param MODE_* $mode */
+                                public static function open(int $mode): void {}
+                            }
+
+                            A::open(2);',
+                    ],
+                    [
+                        (string) getcwd() . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'A.php' => '<?php
+                            namespace Foo;
+
+                            const MODE_READ = 1;
+                            const MODE_WRITE = 2;
+
+                            final class A {
+                                /** @param MODE_* $mode */
+                                public static function open(int $mode): void {}
+                            }
+
+                            A::open(2);',
+                    ],
+                    [
+                        (string) getcwd() . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'A.php' => '<?php
+                            namespace Foo;
+
+                            const MODE_READ = 1;
+
+                            final class A {
+                                /** @param MODE_* $mode */
+                                public static function open(int $mode): void {}
+                            }
+
+                            A::open(2);',
+                    ],
+                ],
+                'error_counts' => [1, 0, 1],
+            ],
+            'addReturnTypesToSingleMethod' => [
+                'files' => [
+                    [
+                        (string) getcwd() . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'A.php' => '<?php
+                            namespace Foo;
+
+                            class A {
+                                public function foo() {
+                                    return 5;
+                                }
+
+                                public function bar() {
+                                    return $this->foo();
+                                }
+                            }',
+                    ],
+                    [
+                        (string) getcwd() . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'A.php' => '<?php
+                            namespace Foo;
+
+                            class A {
+                                public function foo() : int {
+                                    return 5;
+                                }
+
+                                public function bar() {
+                                    return $this->foo();
+                                }
+                            }',
+                    ],
+                    [
+                        (string) getcwd() . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'A.php' => '<?php
+                            namespace Foo;
+
+                            class A {
+                                public function foo() : int {
+                                    return 5;
+                                }
+
+                                public function bar() : int {
+                                    return $this->foo();
+                                }
+                            }',
+                    ],
+                ],
+                'error_counts' => [2, 1, 0],
+                'ignored_issues' => [
+                    'MissingReturnType' => Config::REPORT_INFO,
+                ],
+            ],
+            'traitMethodRenameFirstCorrect' => [
+                'files' => [
+                    [
+                        (string) getcwd() . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'A.php' => '<?php
+                            namespace Foo;
+
+                            class A {
+                                use T;
+                                public function foo() : void {
+                                    echo $this->bar();
+                                }
+                            }',
+                        (string) getcwd() . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'T.php' => '<?php
+                            namespace Foo;
+
+                            trait T {
+                                public function bar() : string {
+                                    return "hello";
+                                }
+                            }',
+                    ],
+                    [
+                        (string) getcwd() . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'A.php' => '<?php
+                            namespace Foo;
+
+                            class A {
+                                use T;
+                                public function foo() : void {
+                                    echo $this->bar();
+                                }
+                            }',
+                        (string) getcwd() . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'T.php' => '<?php
+                            namespace Foo;
+
+                            trait T {
+                                public function bat() : string {
+                                    return "hello";
+                                }
+                            }',
+                    ],
+                    [
+                        (string) getcwd() . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'A.php' => '<?php
+                            namespace Foo;
+
+                            class A {
+                                use T;
+                                public function foo() : void {
+                                    echo $this->bar();
+                                }
+                            }',
+                        (string) getcwd() . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'T.php' => '<?php
+                            namespace Foo;
+
+                            trait T {
+                                public function bar() : string {
+                                    return "hello";
+                                }
+                            }',
+                    ],
+                ],
+                'error_counts' => [0, 2, 0],
+            ],
+            'traitMethodRenameFirstError' => [
+                'files' => [
+                    [
+                        (string) getcwd() . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'A.php' => '<?php
+                            namespace Foo;
+
+                            class A {
+                                use T;
+                                public function foo() : void {
+                                    echo $this->bar();
+                                }
+                            }',
+                        (string) getcwd() . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'T.php' => '<?php
+                            namespace Foo;
+
+                            trait T {
+                                public function bat() : string {
+                                    return "hello";
+                                }
+                            }',
+                    ],
+                    [
+                        (string) getcwd() . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'A.php' => '<?php
+                            namespace Foo;
+
+                            class A {
+                                use T;
+                                public function foo() : void {
+                                    echo $this->bar();
+                                }
+                            }',
+                        (string) getcwd() . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'T.php' => '<?php
+                            namespace Foo;
+
+                            trait T {
+                                public function bar() : string {
+                                    return "hello";
+                                }
+                            }',
+                    ],
+                    [
+                        (string) getcwd() . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'A.php' => '<?php
+                            namespace Foo;
+
+                            class A {
+                                use T;
+                                public function foo() : void {
+                                    echo $this->bar();
+                                }
+                            }',
+                        (string) getcwd() . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'T.php' => '<?php
+                            namespace Foo;
+
+                            trait T {
+                                public function bar() : string {
+                                    return "hello";
+                                }
+                            }',
+                    ],
+                ],
+                'error_counts' => [2, 0, 0],
+            ],
+            'addSuppressions' => [
+                'files' => [
+                    [
+                        (string) getcwd() . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'A.php' => '<?php
+                            class C {
+                                public function foo(array $a) : void {
+                                    foreach ($a as $b) {
+                                        $b->bar();
+                                    }
+                                }
+                            }',
+                    ],
+                    [
+                        (string) getcwd() . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'A.php' => '<?php
+                            class C {
+                                public function foo(array $a) : void {
+                                    /**
+                                     * @psalm-suppress MixedAssignment
+                                     */
+                                    foreach ($a as $b) {
+                                        $b->bar();
+                                    }
+                                }
+                            }',
+                    ],
+                    [
+                        (string) getcwd() . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'A.php' => '<?php
+                            class C {
+                                public function foo(array $a) : void {
+                                    /**
+                                     * @psalm-suppress MixedAssignment
+                                     */
+                                    foreach ($a as $b) {
+                                        /**
+                                         * @psalm-suppress MixedMethodCall
+                                         */
+                                        $b->bar();
+                                    }
+                                }
+                            }',
+                    ],
+                ],
+                'error_counts' => [2, 1, 0],
+            ],
+            'fixDefault' => [
+                'files' => [
+                    [
+                        (string) getcwd() . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'A.php' => '<?php
+                            class C {
+                                /** @var string */
+                                public $foo = 5;
+                            }',
+                    ],
+                    [
+                        (string) getcwd() . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'A.php' => '<?php
+                            class C {
+                                /** @var string */
+                                public $foo = "hello";
+                            }',
+                    ],
+                ],
+                'error_counts' => [1, 0],
+            ],
+            'changeContent' => [
+                'files' => [
+                    [
+                        (string) getcwd() . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'A.php' => '<?php
+                            function add(int $a, int $b): int {
+                                return $a + $b;
+                            }',
+                    ],
+                    [
+                        (string) getcwd() . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'B.php' => '<?php
+                            function hasMethod(object $input, string $method): bool {
+                                return (new ReflectionClass($input))
+                                    ->hasMethod($method);
+                            }',
+                    ],
+                    [
+                        (string) getcwd() . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'C.php' => '<?php
+                            function add(int $a, int $b): int {
+                                return $a + $b;
+                            }',
+                    ],
+                    [
+                        (string) getcwd() . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'D.php' => '<?php
+                            function hasMethod(object $input, string $method): bool {
+                                return (new ReflectionClass($input))
+                                    ->hasMethod($method);
+                            }',
+                    ],
+                ],
+                'error_counts' => [0, 0, 0, 0],
+            ],
+            'missingConstructorForTwoVars' => [
+                'files' => [
+                    [
+                        (string) getcwd() . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'A.php' => '<?php
+                            class A {
+                                protected int $x;
+                                protected int $y;
+                            }',
+                    ],
+                    [
+                        (string) getcwd() . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'A.php' => '<?php
+                            class A {
+                                protected int $x = 0;
+                                protected int $y;
+                            }',
+                    ],
+                ],
+                'error_counts' => [2, 1],
+            ],
+            'uninitializedPropertyReadInAnUnchangedConstructorThatAssignsTheOthersFirst' => [
+                'files' => [
+                    [
+                        (string) getcwd() . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'A.php' => '<?php
+                            final class A {
+                                private string $a;
+                                private string $b;
+
+                                public function __construct(string $a) {
+                                    $this->a = $a;
+                                    echo $this->b;
+                                }
+                            }',
+                    ],
+                    [
+                        (string) getcwd() . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'A.php' => '<?php
+                            final class A {
+                                private string $a;
+                                private string $b;
+
+                                public function __construct(string $a) {
+                                    $this->a = $a;
+                                    echo $this->b;
+                                }
+
+                                public function getA(): string {
+                                    return $this->a;
+                                }
+                            }',
+                    ],
+                ],
+                'error_counts' => [2, 2],
+            ],
+            'missingConstructorForInheritedProperties' => [
+                'files' => [
+                    [
+                        (string) getcwd() . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'A.php' => '<?php
+                            abstract class A {
+                                public int $x;
+                                public int $y;
+                            }
+
+                            class B extends A {
+                                public function __construct() {}
+                            }',
+                    ],
+                    [
+                        (string) getcwd() . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'A.php' => '<?php
+                            abstract class A {
+                                public int $x = 0;
+                                public int $y;
+                            }
+
+                            class B extends A {
+                                public function __construct() {}
+                            }',
+                    ],
+                    [
+                        (string) getcwd() . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'A.php' => '<?php
+                            abstract class A {
+                                public int $x = 0;
+                                public int $y = 0;
+                            }
+
+                            class B extends A {
+                                public function __construct() {}
+                            }',
+                    ],
+                ],
+                'error_counts' => [2, 1, 0],
+            ],
+            'fixClassDocblockTemplate' => [
+                'files' => [
+                    [
+                        (string) getcwd() . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'A.php' => '<?php
+                            /** @template K */
+                            final class A {
+                                /** @param T $x */
+                                public function foo($x): void {}
+                            }',
+                    ],
+                    [
+                        (string) getcwd() . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'A.php' => '<?php
+                            /** @template T */
+                            final class A {
+                                /** @param T $x */
+                                public function foo($x): void {}
+                            }',
+                    ],
+                ],
+                'error_counts' => [1, 0],
+            ],
+            'fixNamespacedClassDocblockTemplate' => [
+                'files' => [
+                    [
+                        (string) getcwd() . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'A.php' => '<?php
+                            namespace Foo;
+
+                            /** @template K */
+                            final class A {
+                                /** @param T $x */
+                                public function foo($x): void {}
+                            }',
+                    ],
+                    [
+                        (string) getcwd() . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'A.php' => '<?php
+                            namespace Foo;
+
+                            /** @template T */
+                            final class A {
+                                /** @param T $x */
+                                public function foo($x): void {}
+                            }',
+                    ],
+                ],
+                'error_counts' => [1, 0],
+            ],
+            'removeNamespacedFunctionBeforeClass' => [
+                'files' => [
+                    [
+                        (string) getcwd() . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'A.php' => '<?php
+                            namespace Foo;
+
+                            function bar(): int {
+                                $a = 1;
+                                $b = 2;
+                                $c = 3;
+                                echo $a . $b . $c;
+                                return "a";
+                            }
+
+                            final class A {
+                                public function foo(): void {
+                                    $a = 1;
+                                    $b = 2;
+                                    $c = 3;
+                                    $d = 4;
+                                    $e = 5;
+                                    echo $a . $b . $c . $d . $e;
+                                }
+                            }',
+                    ],
+                    [
+                        (string) getcwd() . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'A.php' => '<?php
+                            namespace Foo;
+
+                            final class A {
+                                public function foo(): void {
+                                    $a = 1;
+                                    $b = 2;
+                                    $c = 3;
+                                    $d = 4;
+                                    $e = 5;
+                                    echo $a . $b . $c . $d . $e;
+                                }
+                            }',
+                    ],
+                ],
+                'error_counts' => [2, 0],
+            ],
+            'changeParentOfClass' => [
+                'files' => [
+                    [
+                        (string) getcwd() . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'A.php' => '<?php
+                            class B {
+                                public function foo(): void {}
+                            }
+
+                            class C {}
+
+                            final class A extends B {
+                                public function bar(): void {
+                                    parent::foo();
+                                }
+                            }',
+                    ],
+                    [
+                        (string) getcwd() . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'A.php' => '<?php
+                            class B {
+                                public function foo(): void {}
+                            }
+
+                            class C {}
+
+                            final class A extends C {
+                                public function bar(): void {
+                                    parent::foo();
+                                }
+                            }',
+                    ],
+                ],
+                'error_counts' => [0, 1],
+            ],
+            'changeParentOfClassWithDocblock' => [
+                'files' => [
+                    [
+                        (string) getcwd() . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'A.php' => '<?php
+                            class B {
+                                public function foo(): void {}
+                            }
+
+                            class C {}
+
+                            /** @psalm-suppress MissingConstructor */
+                            final class A extends B {
+                                public function bar(): void {
+                                    parent::foo();
+                                }
+                            }',
+                    ],
+                    [
+                        (string) getcwd() . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'A.php' => '<?php
+                            class B {
+                                public function foo(): void {}
+                            }
+
+                            class C {}
+
+                            /** @psalm-suppress MissingConstructor */
+                            final class A extends C {
+                                public function bar(): void {
+                                    parent::foo();
+                                }
+                            }',
+                    ],
+                ],
+                'error_counts' => [0, 1],
+            ],
+            'changeParentOfNamespacedClass' => [
+                'files' => [
+                    [
+                        (string) getcwd() . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'A.php' => '<?php
+                            namespace Foo;
+
+                            class B {
+                                public function foo(): void {}
+                            }
+
+                            class C {}
+
+                            final class A extends B {
+                                public function bar(): void {
+                                    parent::foo();
+                                }
+                            }',
+                    ],
+                    [
+                        (string) getcwd() . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'A.php' => '<?php
+                            namespace Foo;
+
+                            class B {
+                                public function foo(): void {}
+                            }
+
+                            class C {}
+
+                            final class A extends C {
+                                public function bar(): void {
+                                    parent::foo();
+                                }
+                            }',
+                    ],
+                ],
+                'error_counts' => [0, 1],
+            ],
+            'changeParentOfNamespacedClassWithDocblock' => [
+                'files' => [
+                    [
+                        (string) getcwd() . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'A.php' => '<?php
+                            namespace Foo;
+
+                            class B {
+                                public function foo(): void {}
+                            }
+
+                            class C {}
+
+                            /** @psalm-suppress MissingConstructor */
+                            final class A extends B {
+                                public function bar(): void {
+                                    parent::foo();
+                                }
+                            }',
+                    ],
+                    [
+                        (string) getcwd() . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'A.php' => '<?php
+                            namespace Foo;
+
+                            class B {
+                                public function foo(): void {}
+                            }
+
+                            class C {}
+
+                            /** @psalm-suppress MissingConstructor */
+                            final class A extends C {
+                                public function bar(): void {
+                                    parent::foo();
+                                }
+                            }',
+                    ],
+                ],
+                'error_counts' => [0, 1],
+            ],
+        ];
+    }
+}

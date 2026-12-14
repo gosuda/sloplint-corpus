@@ -1,0 +1,69 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Psalm\Storage\Assertion;
+
+use Override;
+use Psalm\Storage\Assertion;
+use Psalm\Storage\UnserializeMemoryUsageSuppressionTrait;
+use Psalm\Type\Atomic;
+
+/**
+ * @psalm-immutable
+ * @api
+ */
+final class IsLooselyEqual extends Assertion
+{
+    use UnserializeMemoryUsageSuppressionTrait;
+    /**
+     * @param ?string $comparand what the value is compared with, when its type has more than one value
+     */
+    public function __construct(public readonly Atomic $type, public readonly ?string $comparand = null)
+    {
+    }
+
+    #[Override]
+    public function getNegation(): Assertion
+    {
+        return new IsNotLooselyEqual($this->type, $this->comparand);
+    }
+
+    public function __toString(): string
+    {
+        return '~' . IsType::getTypeKey($this->type)
+            . ($this->comparand === null ? '' : '@' . $this->comparand);
+    }
+
+    #[Override]
+    public function getAtomicType(): ?Atomic
+    {
+        return $this->type;
+    }
+
+    /**
+     * @psalm-pure
+     */
+    #[Override]
+    public function hasEquality(): bool
+    {
+        return true;
+    }
+
+    /**
+     * @return static
+     */
+    #[Override]
+    public function setAtomicType(Atomic $type): self
+    {
+        return new static($type, $this->comparand);
+    }
+
+    #[Override]
+    public function isNegationOf(Assertion $assertion): bool
+    {
+        return $assertion instanceof IsNotLooselyEqual
+            && IsType::getTypeKey($this->type) === IsType::getTypeKey($assertion->type)
+            && $this->comparand === $assertion->comparand;
+    }
+}

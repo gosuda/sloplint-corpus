@@ -1,0 +1,3563 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Psalm\Internal\Analyzer;
+
+use Attribute;
+use Exception;
+use InvalidArgumentException;
+use LogicException;
+use PhpParser;
+use PhpParser\Node\Stmt\Class_;
+use PhpParser\NodeFinder;
+use Psalm\Aliases;
+use Psalm\CodeLocation;
+use Psalm\Codebase;
+use Psalm\Config;
+use Psalm\Context;
+use Psalm\DocComment;
+use Psalm\Exception\CircularReferenceException;
+use Psalm\Exception\DocblockParseException;
+use Psalm\FileManipulation;
+use Psalm\Internal\Analyzer\FunctionLike\ReturnTypeAnalyzer;
+use Psalm\Internal\Analyzer\Statements\Expression\Call\ClassTemplateParamCollector;
+use Psalm\Internal\Analyzer\Statements\Expression\ClassConstAnalyzer;
+use Psalm\Internal\Analyzer\Statements\Expression\Fetch\AtomicPropertyFetchAnalyzer;
+use Psalm\Internal\Codebase\CliOutput;
+use Psalm\Internal\Codebase\PhpDeprecations;
+use Psalm\Internal\FileManipulation\FileManipulationBuffer;
+use Psalm\Internal\FileManipulation\PropertyDocblockManipulator;
+use Psalm\Internal\MethodIdentifier;
+use Psalm\Internal\Provider\NodeDataProvider;
+use Psalm\Internal\Scanner\UnresolvedConstantComponent;
+use Psalm\Internal\Type\CallableTemplates;
+use Psalm\Internal\Type\Comparator\GenericTypeComparator;
+use Psalm\Internal\Type\Comparator\TypeComparisonResult;
+use Psalm\Internal\Type\Comparator\UnionTypeComparator;
+use Psalm\Internal\Type\TemplateDefaults;
+use Psalm\Internal\Type\TemplateInferredTypeReplacer;
+use Psalm\Internal\Type\TemplateResult;
+use Psalm\Internal\Type\TemplateStandinTypeReplacer;
+use Psalm\Internal\Type\TypeExpander;
+use Psalm\Internal\Type\TypeParser;
+use Psalm\Internal\TypeVisitor\LiteralValueGeneralizer;
+use Psalm\Internal\TypeVisitor\TypeChecker;
+use Psalm\Issue\CircularReference;
+use Psalm\Issue\DeprecatedClass;
+use Psalm\Issue\DeprecatedInterface;
+use Psalm\Issue\DeprecatedTrait;
+use Psalm\Issue\DuplicateEnumCaseValue;
+use Psalm\Issue\ExtensionRequirementViolation;
+use Psalm\Issue\ImmutableDependency;
+use Psalm\Issue\ImplementationRequirementViolation;
+use Psalm\Issue\InaccessibleMethod;
+use Psalm\Issue\InaccessibleProperty;
+use Psalm\Issue\InheritorViolation;
+use Psalm\Issue\InternalClass;
+use Psalm\Issue\InvalidEnumCaseValue;
+use Psalm\Issue\InvalidExtendClass;
+use Psalm\Issue\InvalidInterfaceImplementation;
+use Psalm\Issue\InvalidOverride;
+use Psalm\Issue\InvalidTraversableImplementation;
+use Psalm\Issue\MethodSignatureMismatch;
+use Psalm\Issue\MismatchingDocblockPropertyType;
+use Psalm\Issue\MissingConstructor;
+use Psalm\Issue\MissingOverrideAttribute;
+use Psalm\Issue\MissingPropertyType;
+use Psalm\Issue\MutableDependency;
+use Psalm\Issue\NoEnumProperties;
+use Psalm\Issue\NonInvariantDocblockPropertyType;
+use Psalm\Issue\NonInvariantPropertyType;
+use Psalm\Issue\OverriddenFinalProperty;
+use Psalm\Issue\OverriddenPropertyAccess;
+use Psalm\Issue\ParseError;
+use Psalm\Issue\PropertyNotSetInConstructor;
+use Psalm\Issue\ReservedWord;
+use Psalm\Issue\UndefinedClass;
+use Psalm\Issue\UndefinedInterface;
+use Psalm\Issue\UndefinedMethod;
+use Psalm\Issue\UndefinedTrait;
+use Psalm\Issue\UnimplementedAbstractMethod;
+use Psalm\Issue\UnimplementedInterfaceMethod;
+use Psalm\IssueBuffer;
+use Psalm\Node\Expr\VirtualAssign;
+use Psalm\Node\Expr\VirtualClosure;
+use Psalm\Node\Expr\VirtualPropertyFetch;
+use Psalm\Node\Expr\VirtualStaticCall;
+use Psalm\Node\Expr\VirtualVariable;
+use Psalm\Node\Name\VirtualFullyQualified;
+use Psalm\Node\Stmt\VirtualClassMethod;
+use Psalm\Node\Stmt\VirtualExpression;
+use Psalm\Node\Stmt\VirtualReturn;
+use Psalm\Node\VirtualArg;
+use Psalm\Node\VirtualIdentifier;
+use Psalm\Node\VirtualParam;
+use Psalm\Plugin\EventHandler\Event\AfterClassLikeAnalysisEvent;
+use Psalm\StatementsSource;
+use Psalm\Storage\Capabilities;
+use Psalm\Storage\ClassLikeStorage;
+use Psalm\Storage\FunctionLikeParameter;
+use Psalm\Storage\MethodStorage;
+use Psalm\Storage\PropertyStorage;
+use Psalm\Storage\TemplateVariance;
+use Psalm\Type;
+use Psalm\Type\Atomic;
+use Psalm\Type\Atomic\TGenericObject;
+use Psalm\Type\Atomic\TLiteralInt;
+use Psalm\Type\Atomic\TLiteralString;
+use Psalm\Type\Atomic\TMixed;
+use Psalm\Type\Atomic\TNamedObject;
+use Psalm\Type\Atomic\TNull;
+use Psalm\Type\Atomic\TTemplateParam;
+use Psalm\Type\Atomic\TVoid;
+use Psalm\Type\Union;
+use UnexpectedValueException;
+
+use function array_filter;
+use function array_keys;
+use function array_map;
+use function array_pop;
+use function array_shift;
+use function array_values;
+use function assert;
+use function count;
+use function explode;
+use function implode;
+use function in_array;
+use function is_string;
+use function preg_match;
+use function preg_replace;
+use function reset;
+use function str_replace;
+use function strlen;
+use function strpos;
+use function strtolower;
+use function substr;
+use function substr_count;
+
+/**
+ * @internal
+ */
+final class ClassAnalyzer extends ClassLikeAnalyzer
+{
+    /** @var array<string, true> */
+    private static array $anonymous_classes_in_analysis = [];
+    /**
+     * @psalm-capabilities read-props
+     */
+    private static function overridesAParentProperty(
+        ClassLikeStorage $storage,
+        string $property_name,
+        Codebase $codebase,
+    ): bool {
+        foreach ($storage->overridden_property_ids[$property_name] ?? [] as $overridden_property_id) {
+            [$guide_class_name] = explode('::$', $overridden_property_id);
+            $guide_property_storage = $codebase->classlike_storage_provider->get($guide_class_name)
+                ->properties[$property_name] ?? null;
+
+            if ($guide_property_storage !== null
+                && $guide_property_storage->visibility !== ClassLikeAnalyzer::VISIBILITY_PRIVATE
+            ) {
+                return true;
+            }
+        }
+
+        foreach ([...$storage->parent_classes, ...$storage->class_implements] as $ancestor) {
+            $inherited = $codebase->classlikes->getStorageFor($ancestor)->properties[$property_name] ?? null;
+
+            if ($inherited !== null && $inherited->visibility !== ClassLikeAnalyzer::VISIBILITY_PRIVATE) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /** Set on the call of the constructor that stands for it when the initialization of properties is checked */
+    public const FAKE_CONSTRUCTOR_CALL_ATTRIBUTE = 'fake_constructor_call';
+
+    public const PROPERTY_HOOK_ATTRIBUTE = 'psalm-property-hook';
+
+    /**
+     * @var array<string, Union>
+     */
+    public array $inferred_property_types = [];
+
+    /** @var array<string, true>|null */
+    private ?array $properties_only_read_under_isset = null;
+
+    /**
+     * @param PhpParser\Node\Stmt\Class_|PhpParser\Node\Stmt\Enum_ $class
+     */
+    public function __construct(PhpParser\Node\Stmt $class, SourceAnalyzer $source, ?string $fq_class_name)
+    {
+        if (!$fq_class_name) {
+            if (!$class instanceof PhpParser\Node\Stmt\Class_) {
+                throw new UnexpectedValueException('Anonymous enums are not allowed');
+            }
+
+            $fq_class_name = self::getAnonymousClassName($class, $source->getAliases(), $source->getFilePath());
+        }
+
+        parent::__construct($class, $source, $fq_class_name);
+
+        if ($this->class instanceof PhpParser\Node\Stmt\Class_ && $this->class->extends) {
+            $this->parent_fq_class_name = self::getFQCLNFromNameObject(
+                $this->class->extends,
+                $this->source->getAliases(),
+            );
+        }
+    }
+
+    /** @return non-empty-string */
+    public static function getAnonymousClassName(
+        PhpParser\Node\Stmt\Class_ $class,
+        Aliases $aliases,
+        string $file_path,
+    ): string {
+        $class_name = preg_replace('/[^A-Za-z0-9]/', '_', $file_path)
+            . '_' . $class->getLine()
+            . '_' . (int)$class->getAttribute('startFilePos');
+
+        $fq_class_name = Type::getFQCLNFromString(
+            $class_name,
+            $aliases,
+        );
+
+        if ($fq_class_name === '') {
+            throw new LogicException('Invalid class name, should never happen');
+        }
+
+        return $fq_class_name;
+    }
+
+    public function analyze(
+        ?Context $class_context = null,
+        ?Context $global_context = null,
+    ): void {
+        $class_context ??= $this->createClassLikeContext($global_context);
+
+        // an anonymous class using a trait whose method creates it again is analysed while it already is
+        if (!$this->class instanceof PhpParser\Node\Stmt\Class_ || $this->class->name !== null) {
+            $this->analyzeClass($class_context, $global_context);
+
+            return;
+        }
+
+        if (isset(self::$anonymous_classes_in_analysis[$this->fq_class_name])) {
+            return;
+        }
+
+        self::$anonymous_classes_in_analysis[$this->fq_class_name] = true;
+
+        try {
+            $this->analyzeClass($class_context, $global_context);
+        } finally {
+            unset(self::$anonymous_classes_in_analysis[$this->fq_class_name]);
+        }
+    }
+
+    /**
+     * Reports a class or an enum named after a type or a keyword, and returns false if it can't be analysed
+     */
+    private function checkClassName(
+        PhpParser\Node\Stmt\Class_|PhpParser\Node\Stmt\Enum_ $class,
+        PhpParser\Node\Identifier $name,
+        string $fq_class_name,
+    ): bool {
+        $suppressed_issues = $this->storage->suppressed_issues + $this->getSuppressedIssues();
+
+        if (self::isReservedClassName($fq_class_name)) {
+            IssueBuffer::maybeAdd(
+                new ReservedWord(
+                    $name->name . ' is a reserved word',
+                    new CodeLocation($this, $name, null, true),
+                    $name->name,
+                ),
+                $suppressed_issues,
+            );
+
+            return false;
+        }
+
+        self::checkDeprecatedName(
+            $this,
+            $class instanceof PhpParser\Node\Stmt\Enum_ ? 'an enum' : 'a class',
+            $name,
+            $suppressed_issues,
+        );
+
+        return true;
+    }
+
+    private function analyzeClass(
+        Context $class_context,
+        ?Context $global_context,
+    ): void {
+        $class = $this->class;
+
+        if (!$class instanceof PhpParser\Node\Stmt\Class_ && !$class instanceof PhpParser\Node\Stmt\Enum_) {
+            throw new LogicException('Something went badly wrong');
+        }
+
+        $fq_class_name = $class_context->self ?? $this->fq_class_name;
+
+        $storage = $this->storage;
+
+        if ($storage->has_visitor_issues
+            || ($class->name && !self::isStorageDeclaration($storage, $class, $this->getFilePath()))
+        ) {
+            return;
+        }
+
+        if ($class->name && !$this->checkClassName($class, $class->name, $fq_class_name)) {
+            return;
+        }
+
+        $project_analyzer = $this->file_analyzer->project_analyzer;
+        $codebase = $this->getCodebase();
+
+        self::registerDocblockSuppressions($storage, $this->getFilePath(), $codebase);
+
+        if ($codebase->alter_code && $class->name && $codebase->classes_to_move) {
+            if (isset($codebase->classes_to_move[strtolower($this->fq_class_name)])) {
+                $destination_class = $codebase->classes_to_move[strtolower($this->fq_class_name)];
+
+                $source_class_parts = explode('\\', $this->fq_class_name);
+                $destination_class_parts = explode('\\', $destination_class);
+
+                array_pop($source_class_parts);
+                array_pop($destination_class_parts);
+
+                $source_ns = implode('\\', $source_class_parts);
+                $destination_ns = implode('\\', $destination_class_parts);
+
+                if (strtolower($source_ns) !== strtolower($destination_ns)) {
+                    if ($storage->namespace_name_location) {
+                        $bounds = $storage->namespace_name_location->getSelectionBounds();
+
+                        $file_manipulations = [
+                            $this->getNamespaceMoveManipulation($bounds, $destination_ns),
+                        ];
+
+                        FileManipulationBuffer::add(
+                            $this->getFilePath(),
+                            $file_manipulations,
+                        );
+                    } elseif (!$source_ns) {
+                        $first_statement_pos = $this->getFileAnalyzer()->getFirstStatementOffset();
+
+                        if ($first_statement_pos === -1) {
+                            $first_statement_pos = (int) $class->getAttribute('startFilePos');
+                        }
+
+                        $file_manipulations = [
+                            new FileManipulation(
+                                $first_statement_pos,
+                                $first_statement_pos,
+                                'namespace ' . $destination_ns . ';' . "\n\n",
+                                true,
+                            ),
+                        ];
+
+                        FileManipulationBuffer::add(
+                            $this->getFilePath(),
+                            $file_manipulations,
+                        );
+                    }
+                }
+            }
+
+            $codebase->classlikes->handleClassLikeReferenceInMigration(
+                $codebase,
+                $this,
+                $class->name,
+                $this->fq_class_name,
+                null,
+            );
+        }
+
+        self::reportDocblockIssues($this, $storage, $storage->suppressed_issues + $this->getSuppressedIssues());
+
+        $parent_fq_class_name = $this->parent_fq_class_name;
+
+        if ($class instanceof PhpParser\Node\Stmt\Class_ && $class->extends && $parent_fq_class_name) {
+            $this->checkParentClass(
+                $class,
+                $class->extends,
+                $fq_class_name,
+                $parent_fq_class_name,
+                $storage,
+                $codebase,
+                $class_context,
+            );
+        }
+
+        $class_union = new Union([new TNamedObject($fq_class_name)]);
+        foreach ($storage->parent_classes + $storage->direct_class_interfaces as $parent_class) {
+            $parent_storage = $codebase->classlikes->getStorageFor($parent_class);
+            if ($parent_storage && $parent_storage->inheritors) {
+                if (!UnionTypeComparator::isContainedBy($codebase, $class_union, $parent_storage->inheritors)) {
+                    IssueBuffer::maybeAdd(
+                        new InheritorViolation(
+                            'Class ' . $fq_class_name . ' is not an allowed inheritor of parent class ' . $parent_class,
+                            new CodeLocation($this, $this->class),
+                        ),
+                        $this->getSuppressedIssues(),
+                    );
+                }
+            }
+        }
+
+
+        self::checkTemplateNames($this, $storage, new CodeLocation($this, $this->class), $this->getSuppressedIssues());
+
+        self::checkMixins(
+            $this,
+            $storage,
+            new CodeLocation($this, $class->name ?: $class, null, true),
+            $this->getSuppressedIssues(),
+        );
+
+        if ($storage->template_extended_params) {
+            foreach ($storage->template_extended_params as $type_map) {
+                foreach ($type_map as $atomic_type) {
+                    /** @psalm-suppress UnusedMethodCall This call actually has the side effect of creating issues */
+                    $atomic_type->check(
+                        $this,
+                        new CodeLocation(
+                            $this,
+                            $class->name ?: $class,
+                            null,
+                            true,
+                        ),
+                        $storage->getSuppressedIssuesForTemplateExtendParams() + $this->getSuppressedIssues(),
+                    );
+                }
+            }
+        }
+
+        if ($global_context) {
+            $class_context->strict_types = $global_context->strict_types;
+        }
+
+        if ($this->checkImplementedInterfaces(
+            $class_context,
+            $class,
+            $codebase,
+            $fq_class_name,
+            $storage,
+        ) === false) {
+            return;
+        }
+
+        if ($storage->invalid_dependencies) {
+            return;
+        }
+
+        if (!$this->checkUnimplementedAbstractMethods($class_context)) {
+            return;
+        }
+
+        AttributesAnalyzer::analyze(
+            $this,
+            $class_context,
+            $storage,
+            $class->attrGroups,
+            Attribute::TARGET_CLASS,
+            $storage->suppressed_issues + $this->getSuppressedIssues(),
+        );
+
+        self::addContextProperties(
+            $this,
+            $storage,
+            $class_context,
+            $this->fq_class_name,
+            $this->parent_fq_class_name,
+            $class->stmts,
+        );
+
+        $constructor_analyzer = null;
+        $member_stmts = [];
+
+        foreach ($class->stmts as $stmt) {
+            if ($stmt instanceof PhpParser\Node\Stmt\ClassMethod) {
+                $method_analyzer = $this->analyzeClassMethod(
+                    $stmt,
+                    $storage,
+                    $this,
+                    $class_context,
+                    $global_context,
+                );
+
+                if ($stmt->name->name === '__construct') {
+                    $constructor_analyzer = $method_analyzer;
+                }
+            } elseif ($stmt instanceof PhpParser\Node\Stmt\TraitUse) {
+                if ($this->analyzeTraitUse(
+                    $this->source->getAliases(),
+                    $stmt,
+                    $project_analyzer,
+                    $storage,
+                    $class_context,
+                    $global_context,
+                    $constructor_analyzer,
+                ) === false) {
+                    return;
+                }
+            } elseif ($stmt instanceof PhpParser\Node\Stmt\Property) {
+                foreach ($stmt->props as $prop) {
+                    if ($storage->is_enum) {
+                        IssueBuffer::maybeAdd(new NoEnumProperties(
+                            'Enums cannot have properties',
+                            new CodeLocation($this, $prop),
+                            $fq_class_name,
+                        ));
+                        continue;
+                    }
+                    if ($prop->default) {
+                        $member_stmts[] = $stmt;
+                    }
+
+                    if ($codebase->alter_code) {
+                        $property_id = strtolower($this->fq_class_name) . '::$' . $prop->name;
+
+                        $property_storage = $codebase->properties->getStorage($property_id);
+
+                        if ($property_storage->type
+                            && $property_storage->type_location
+                            && $property_storage->type_location !== $property_storage->signature_type_location
+                        ) {
+                            $replace_type = TypeExpander::expandUnion(
+                                $codebase,
+                                $property_storage->type,
+                                $this->getFQCLN(),
+                                $this->getFQCLN(),
+                                $this->getParentFQCLN(),
+                            );
+
+                            $codebase->classlikes->handleDocblockTypeInMigration(
+                                $codebase,
+                                $this,
+                                $replace_type,
+                                $property_storage->type_location,
+                                null,
+                            );
+                        }
+
+                        foreach ($codebase->properties_to_rename as $original_property_id => $new_property_name) {
+                            if ($property_id === $original_property_id) {
+                                $file_manipulations = [
+                                    new FileManipulation(
+                                        (int) $prop->name->getAttribute('startFilePos'),
+                                        (int) $prop->name->getAttribute('endFilePos') + 1,
+                                        '$' . $new_property_name,
+                                    ),
+                                ];
+
+                                FileManipulationBuffer::add(
+                                    $this->getFilePath(),
+                                    $file_manipulations,
+                                );
+                            }
+                        }
+                    }
+                }
+            } elseif ($stmt instanceof PhpParser\Node\Stmt\ClassConst) {
+                $member_stmts[] = $stmt;
+                AttributesAnalyzer::reportPlaceholders($this, $stmt->attrGroups, $this->getSuppressedIssues());
+
+                self::checkDeprecatedConstantNames(
+                    $this,
+                    $stmt,
+                    $storage->suppressed_issues + $this->getSuppressedIssues(),
+                );
+
+                foreach ($stmt->consts as $const) {
+                    if ($const->name->toLowerString() === 'class') {
+                        IssueBuffer::maybeAdd(
+                            new ReservedWord(
+                                'A class constant cannot be named \'class\'',
+                                new CodeLocation($this, $this->class),
+                                $this->fq_class_name,
+                            ),
+                        );
+                    }
+
+                    $this->renameClassConstant($codebase, $const);
+                }
+            } elseif ($stmt instanceof PhpParser\Node\Stmt\EnumCase) {
+                $case_storage = $storage->enum_cases[$stmt->name->name] ?? null;
+
+                if ($case_storage !== null) {
+                    AttributesAnalyzer::analyze(
+                        $this,
+                        $class_context,
+                        $case_storage,
+                        $stmt->attrGroups,
+                        Attribute::TARGET_CLASS_CONSTANT,
+                        $storage->suppressed_issues + $this->getSuppressedIssues(),
+                    );
+                }
+            }
+        }
+
+        $statements_analyzer = new StatementsAnalyzer($this, new NodeDataProvider(), true);
+        $statements_analyzer->analyze($member_stmts, $class_context, $global_context);
+
+        CliOutput::checkCliOnlyInstancesClass(
+            $storage,
+            $storage->suppressed_issues + $this->getSuppressedIssues(),
+        );
+
+        ClassConstAnalyzer::analyze($storage, $this->getCodebase());
+
+        if ($class instanceof PhpParser\Node\Stmt\Class_) {
+            $config = Config::getInstance();
+
+            $this->checkPropertyInitialization(
+                $codebase,
+                $config,
+                $storage,
+                $class_context,
+                $global_context,
+                $constructor_analyzer,
+            );
+        }
+
+        if ($class instanceof PhpParser\Node\Stmt\Enum_) {
+            $this->checkEnum();
+        }
+
+        foreach ($class->stmts as $stmt) {
+            if ($stmt instanceof PhpParser\Node\Stmt\Property) {
+                $this->analyzeProperty($this, $stmt, $class_context);
+            } elseif ($stmt instanceof PhpParser\Node\Stmt\TraitUse) {
+                foreach ($stmt->traits as $trait) {
+                    $fq_trait_name = self::getFQCLNFromNameObject(
+                        $trait,
+                        $this->source->getAliases(),
+                    );
+
+                    try {
+                        $trait_file_analyzer = $project_analyzer->getFileAnalyzerForClassLike($fq_trait_name);
+                    } catch (Exception) {
+                        continue;
+                    }
+
+                    $trait_storage = $codebase->classlike_storage_provider->get($fq_trait_name);
+                    $trait_node = $codebase->classlikes->getTraitNode($fq_trait_name);
+                    $trait_aliases = $trait_storage->aliases;
+
+                    if ($trait_aliases === null) {
+                        continue;
+                    }
+
+                    $trait_analyzer = new TraitAnalyzer(
+                        $trait_node,
+                        $trait_file_analyzer,
+                        $fq_trait_name,
+                        $trait_aliases,
+                        $this->parent_fq_class_name,
+                        $this->fq_class_name,
+                    );
+
+                    $fq_trait_name_lc = strtolower($fq_trait_name);
+
+                    $this->checkTemplateParams(
+                        $codebase,
+                        $storage,
+                        $trait_storage,
+                        new CodeLocation(
+                            $this,
+                            $trait,
+                        ),
+                        $storage->template_type_uses_count[$fq_trait_name_lc] ?? 0,
+                    );
+
+                    foreach ($trait_node->stmts as $trait_stmt) {
+                        if ($trait_stmt instanceof PhpParser\Node\Stmt\Property) {
+                            $this->analyzeProperty($trait_analyzer, $trait_stmt, $class_context);
+                        }
+                    }
+
+                    $trait_file_analyzer->clearSourceBeforeDestruction();
+                }
+            }
+        }
+
+        MethodComparator::comparePseudoMethods($codebase, $storage);
+
+        $event = new AfterClassLikeAnalysisEvent(
+            $class,
+            $storage,
+            $this,
+            $codebase,
+            [],
+        );
+
+        if ($codebase->config->eventDispatcher->dispatchAfterClassLikeAnalysis($event) === false) {
+            return;
+        }
+        $file_manipulations = $event->getFileReplacements();
+        if ($file_manipulations) {
+            FileManipulationBuffer::add(
+                $this->getFilePath(),
+                $file_manipulations,
+            );
+        }
+    }
+
+    private static function checkOverrideAttributeOfProperty(
+        StatementsSource $statements_source,
+        ClassLikeStorage $storage,
+        PropertyStorage $property_storage,
+        string $property_name,
+    ): void {
+        $codebase = $statements_source->getCodebase();
+
+        $attributes = $property_storage->attributes;
+
+        // the attributes of a promoted property are written on the param of the constructor
+        if ($property_storage->is_promoted) {
+            foreach ($storage->methods['__construct']->params ?? [] as $param) {
+                if ($param->name === $property_name) {
+                    $attributes = [...$attributes, ...$param->attributes];
+                }
+            }
+        }
+
+        foreach ($attributes as $attribute) {
+            if ($attribute->fq_class_name === 'Override') {
+                return;
+            }
+        }
+
+        if ($property_storage->location === null
+            || !self::overridesAParentProperty($storage, $property_name, $codebase)
+        ) {
+            return;
+        }
+
+        IssueBuffer::maybeAdd(
+            new MissingOverrideAttribute(
+                'Property ' . $storage->name . '::$' . $property_name . ' should have the "Override" attribute',
+                $property_storage->location,
+            ),
+            $property_storage->suppressed_issues ?: $storage->suppressed_issues,
+            true,
+        );
+
+        // a statement declaring several properties would give the attribute to all of them
+        if ($property_storage->stmt_location !== null
+            && substr_count($property_storage->stmt_location->getSnippet(), '$') === 1
+            && $codebase->shouldFixIssueType(
+                'MissingOverrideAttribute',
+                $property_storage->stmt_location->file_path,
+                $property_storage->suppressed_issues ?: $storage->suppressed_issues,
+            )
+        ) {
+            $idx = $property_storage->stmt_location->getSelectionBounds()[0];
+            FileManipulationBuffer::add($property_storage->stmt_location->file_path, [
+                new FileManipulation($idx, $idx, "#[\\Override]\n", true),
+            ]);
+        }
+    }
+
+    public static function addContextProperties(
+        StatementsSource $statements_source,
+        ClassLikeStorage $storage,
+        Context $class_context,
+        string $fq_class_name,
+        ?string $parent_fq_class_name,
+        array $stmts = [],
+    ): void {
+        $codebase = $statements_source->getCodebase();
+
+        foreach ($storage->appearing_property_ids as $property_name => $appearing_property_id) {
+            $property_class_name = $codebase->properties->getDeclaringClassForProperty(
+                $appearing_property_id,
+                true,
+            );
+
+            if ($property_class_name === null) {
+                continue;
+            }
+
+            $property_class_storage = $codebase->classlike_storage_provider->get($property_class_name);
+
+            $property_storage = $property_class_storage->properties[$property_name];
+
+            if ($property_class_storage->isPure() && $property_storage->location) {
+                IssueBuffer::maybeAdd(
+                    new InaccessibleProperty(
+                        'Property ' . $property_class_name . '::$' . $property_name
+                            . ' is declared in a pure class and cannot be accessed',
+                        $property_storage->location,
+                    ),
+                    $property_storage->suppressed_issues,
+                );
+            }
+
+            // without a docblock type either, or in a readonly class, the property is reported as missing a type
+            // already
+            if ($property_storage->native_readonly
+                && !$property_storage->signature_type
+                && $property_storage->type
+                && !$property_class_storage->readonly
+                && $property_storage->location
+            ) {
+                IssueBuffer::maybeAdd(
+                    new MissingPropertyType(
+                        'Readonly property ' . $property_class_name . '::$' . $property_name . ' must have a type',
+                        $property_storage->location,
+                        $property_class_name . '::$' . $property_name,
+                    ),
+                    $property_storage->suppressed_issues,
+                );
+            }
+
+            // PHP 8.5: a property that overrides a property of a parent class needs #[\Override]
+            if ($property_class_name === $fq_class_name
+                && $codebase->analysis_php_version_id >= 8_05_00
+                && $codebase->config->ensure_override_attribute
+                && $property_storage->location
+            ) {
+                self::checkOverrideAttributeOfProperty($statements_source, $storage, $property_storage, $property_name);
+            }
+
+            // PHP 8.5: #[\Override] on a property needs a property of the same name that isn't private in a parent
+            // class or an interface; a property of a trait is checked in the class using it
+            if (explode('::$', $appearing_property_id)[0] === $fq_class_name
+                && $codebase->analysis_php_version_id >= 8_05_00
+                && !self::overridesAParentProperty($storage, $property_name, $codebase)
+            ) {
+                foreach ($property_storage->attributes as $attribute) {
+                    if ($attribute->fq_class_name === 'Override') {
+                        IssueBuffer::maybeAdd(
+                            new InvalidOverride(
+                                'Property $' . $property_name . ' does not match any parent property',
+                                $attribute->name_location,
+                            ),
+                            [...$property_storage->suppressed_issues, ...$storage->suppressed_issues],
+                        );
+                    }
+                }
+            }
+
+            if (isset($storage->overridden_property_ids[$property_name])) {
+                foreach ($storage->overridden_property_ids[$property_name] as $overridden_property_id) {
+                    [$guide_class_name] = explode('::$', $overridden_property_id);
+                    $guide_class_storage = $codebase->classlike_storage_provider->get($guide_class_name);
+                    $guide_property_storage = $guide_class_storage->properties[$property_name];
+
+                    if ($property_storage->visibility > $guide_property_storage->visibility
+                        && $property_storage->location
+                    ) {
+                        IssueBuffer::maybeAdd(
+                            new OverriddenPropertyAccess(
+                                'Property ' . $fq_class_name . '::$' . $property_name
+                                    . ' has different access level than '
+                                    . $guide_class_name . '::$' . $property_name,
+                                $property_storage->location,
+                            ),
+                        );
+                    } elseif ($property_storage->set_visibility > $guide_property_storage->set_visibility
+                        && $property_storage->location
+                    ) {
+                        IssueBuffer::maybeAdd(
+                            new OverriddenPropertyAccess(
+                                'Property ' . $fq_class_name . '::$' . $property_name
+                                    . ' has a more restrictive set visibility ('
+                                    . PropertyStorage::getVisibilityText($property_storage->set_visibility)
+                                    . '(set)) than '
+                                    . $guide_class_name . '::$' . $property_name . ' ('
+                                    . PropertyStorage::getVisibilityText($guide_property_storage->set_visibility)
+                                    . '(set))',
+                                $property_storage->location,
+                            ),
+                        );
+                    } elseif ($guide_property_storage->readonly_public_set
+                        && $property_storage->native_readonly
+                        && !$property_storage->readonly_public_set
+                        // where Populator cleared it, the redeclaration may still be public(set)
+                        && !$property_class_storage->isMutationFree()
+                        && !$property_class_storage->taint_specialize
+                        && $property_storage->location
+                    ) {
+                        IssueBuffer::maybeAdd(
+                            new OverriddenPropertyAccess(
+                                'Property ' . $fq_class_name . '::$' . $property_name
+                                    . ' is readonly, so implicitly protected(set), a more restrictive set visibility'
+                                    . ' than ' . $guide_class_name . '::$' . $property_name . ' (public(set))',
+                                $property_storage->location,
+                            ),
+                        );
+                    }
+
+                    // a readonly property may implement an abstract (get-only hooked) one
+                    if ($property_storage->native_readonly !== $guide_property_storage->native_readonly
+                        && !$guide_property_storage->is_abstract
+                        && $property_class_name === $fq_class_name
+                        && $guide_class_storage->user_defined
+                        && $property_storage->location
+                    ) {
+                        IssueBuffer::maybeAdd(
+                            new OverriddenPropertyAccess(
+                                'Property ' . $fq_class_name . '::$' . $property_name . ' cannot redeclare the '
+                                    . ($guide_property_storage->native_readonly ? 'readonly' : 'non-readonly')
+                                    . ' property ' . $guide_class_name . '::$' . $property_name . ' as '
+                                    . ($property_storage->native_readonly ? 'readonly' : 'non-readonly'),
+                                $property_storage->location,
+                            ),
+                            $property_storage->suppressed_issues,
+                        );
+                    }
+
+                    if ($guide_property_storage->is_final
+                        && $property_class_name === $fq_class_name
+                        && $property_storage->location
+                    ) {
+                        IssueBuffer::maybeAdd(
+                            new OverriddenFinalProperty(
+                                'Property ' . $fq_class_name . '::$' . $property_name
+                                    . ' cannot override final property '
+                                    . $guide_class_name . '::$' . $property_name
+                                    . ($guide_property_storage->set_visibility === self::VISIBILITY_PRIVATE
+                                        ? ' (private(set) properties are implicitly final)'
+                                        : ''),
+                                $property_storage->location,
+                                $guide_class_name . '::$' . $property_name,
+                            ),
+                        );
+                    }
+
+                    // a native type the running PHP declares for a property of a builtin class is not known when
+                    // the analysed PHP version is older
+                    if ((($property_storage->signature_type
+                                && !$guide_property_storage->signature_type
+                                && !$guide_property_storage->has_unrecorded_signature_type)
+                            || (!$property_storage->signature_type && $guide_property_storage->signature_type)
+                            || ($property_storage->signature_type
+                                && $guide_property_storage->signature_type
+                                && !$property_storage->signature_type->equals(
+                                    $guide_property_storage->signature_type,
+                                )))
+                        && $property_storage->location
+                    ) {
+                        IssueBuffer::maybeAdd(
+                            new NonInvariantPropertyType(
+                                'Property ' . $fq_class_name . '::$' . $property_name
+                                    . ' has type '
+                                    . ($property_storage->signature_type
+                                        ? $property_storage->signature_type->getId()
+                                        : '<empty>'
+                                    )
+                                    . ", not invariant with " . $guide_class_name . '::$'
+                                    . $property_name . ' of type '
+                                    . ($guide_property_storage->signature_type
+                                        ? $guide_property_storage->signature_type->getId()
+                                        : '<empty>'
+                                    ),
+                                $property_storage->location,
+                            ),
+                            $property_storage->suppressed_issues,
+                        );
+                    }
+
+                    // without a docblock type of its own, the property has the one it overrides
+                    if ($property_storage->type === null || $property_storage->inherited_type) {
+                        continue;
+                    }
+
+                    $property_type = $property_storage->type;
+
+                    $guide_property_type = $guide_property_storage->type ?? Type::getMixed();
+
+                    // Set upper bounds for all templates
+                    $lower_bounds = [];
+                    $extended_templates = $storage->template_extended_params ?? [];
+                    foreach ($extended_templates as $et_name => $et_array) {
+                        foreach ($et_array as $et_class_name => $extended_template) {
+                            if (!isset($lower_bounds[$et_class_name][$et_name])) {
+                                $lower_bounds[$et_class_name][$et_name] = $extended_template;
+                            }
+                        }
+                    }
+
+                    // Get actual types used for templates (to support @template-covariant)
+                    $template_standins = new TemplateResult($lower_bounds, []);
+                    TemplateStandinTypeReplacer::fillTemplateResult(
+                        $guide_property_type,
+                        $template_standins,
+                        $codebase,
+                        null,
+                        $property_type,
+                    );
+
+                    // Iterate over parent classes to find template-covariants, and replace the upper bound with the
+                    // standin. Since @template-covariant allows child classes, we want to use the standin type
+                    // instead of the template extended type.
+                    $parent_class = $storage->parent_class;
+                    while ($parent_class !== null) {
+                        $parent_storage = $codebase->classlike_storage_provider->get($parent_class);
+                        foreach ($parent_storage->template_covariants ?? [] as $pt_offset => $covariant) {
+                            if ($covariant) {
+                                // If template_covariants is set template_types should also be set
+                                assert($parent_storage->template_types !== null);
+                                $pt_name = array_keys($parent_storage->template_types)[$pt_offset] ?? null;
+                                if ($pt_name === null) {
+                                    continue;
+                                }
+                                if (isset($template_standins->lower_bounds[$pt_name][$parent_class])) {
+                                    $lower_bounds[$pt_name][$parent_class] =
+                                        TemplateStandinTypeReplacer::getMostSpecificTypeFromBounds(
+                                            $template_standins->lower_bounds[$pt_name][$parent_class],
+                                            $codebase,
+                                        );
+                                }
+                            }
+                        }
+                        $parent_class = $parent_storage->parent_class;
+                    }
+
+                    $template_result = new TemplateResult([], $lower_bounds);
+
+                    // `Foo<A>` and `Foo<A, Default>` are the same type
+                    $guide_property_type = TemplateDefaults::fillNested(
+                        TemplateInferredTypeReplacer::replace($guide_property_type, $template_result, $codebase),
+                        $codebase->classlike_storage_provider,
+                        $codebase,
+                    );
+                    $property_type = TemplateDefaults::fillNested(
+                        TemplateInferredTypeReplacer::replace($property_type, $template_result, $codebase),
+                        $codebase->classlike_storage_provider,
+                        $codebase,
+                    );
+
+                    // an imported type alias is the type it stands for
+                    $guide_property_type = TypeExpander::expandUnion($codebase, $guide_property_type, null, null, null);
+                    $property_type = TypeExpander::expandUnion($codebase, $property_type, null, null, null);
+
+                    if ($guide_property_storage->readonly
+                        && UnionTypeComparator::isContainedBy(
+                            $codebase,
+                            $property_type,
+                            $guide_property_type,
+                            false,
+                            false,
+                            null,
+                            false,
+                            false,
+                        )) {
+                        // if the original property is readonly, it cannot be written
+                        // therefore invariance is not a problem, if the parent type contains the child type
+                    } elseif ($property_storage->location
+                        && !$property_type->equals($guide_property_type, false)
+                        // callables differing only in the names of their templates are the same
+                        && !CallableTemplates::areAlphaEquivalent($codebase, $property_type, $guide_property_type)
+                        && $guide_class_storage->user_defined
+                    ) {
+                        IssueBuffer::maybeAdd(
+                            new NonInvariantDocblockPropertyType(
+                                'Property ' . $fq_class_name . '::$' . $property_name
+                                    . ' has type ' . $property_type->getId()
+                                    . ", not invariant with " . $guide_class_name . '::$'
+                                    . $property_name . ' of type '
+                                    . $guide_property_type->getId(),
+                                $property_storage->location,
+                            ),
+                            $property_storage->suppressed_issues,
+                        );
+                    }
+                }
+            }
+
+            if ($property_storage->type) {
+                $property_type = $property_storage->type;
+
+                if (!$property_type->isMixed()
+                    && (!$property_storage->is_promoted
+                        || (strtolower($fq_class_name) !== strtolower($property_class_name)
+                            && isset($storage->declaring_method_ids['__construct'])
+                            && strtolower(
+                                $storage->declaring_method_ids['__construct']->fq_class_name,
+                            ) === strtolower($fq_class_name)))
+                    && !$property_storage->has_default
+                    && !($property_storage->signature_type === null
+                        && $property_type->isNullable()
+                        && $property_type->from_docblock)
+                ) {
+                    $property_type = $property_type->setProperties([
+                        'initialized' => false,
+                        'from_property' => true,
+                        'from_static_property' => $property_storage->is_static === true,
+                    ]);
+                }
+            } else {
+                if (!$property_storage->has_default
+                    && (!$property_storage->is_promoted
+                        || (strtolower($fq_class_name) !== strtolower($property_class_name)
+                            && isset($storage->declaring_method_ids['__construct'])
+                            && strtolower(
+                                $storage->declaring_method_ids['__construct']->fq_class_name,
+                            ) === strtolower($fq_class_name)))) {
+                    $property_type = new Union([new TMixed()], [
+                        'initialized' => false,
+                        'from_property' => true,
+                        'from_static_property' => $property_storage->is_static === true,
+                    ]);
+                } else {
+                    $property_type = Type::getMixed();
+                }
+            }
+
+            $property_type_location = $property_storage->type_location;
+
+            $fleshed_out_type = !$property_type->isMixed()
+                ? TypeExpander::expandUnion(
+                    $codebase,
+                    $property_type,
+                    $fq_class_name,
+                    $fq_class_name,
+                    $parent_fq_class_name,
+                    true,
+                    false,
+                    $storage->final,
+                )
+                : $property_type;
+
+            $class_template_params = ClassTemplateParamCollector::collect(
+                $codebase,
+                $property_class_storage,
+                $storage,
+                null,
+                new TNamedObject($fq_class_name),
+                true,
+            );
+
+            if ($class_template_params) {
+                $this_object_type = self::getThisObjectType(
+                    $storage,
+                    $fq_class_name,
+                );
+
+                if (!$this_object_type instanceof TGenericObject) {
+                    $type_params = [];
+
+                    foreach ($class_template_params as $type_map) {
+                        $type_params[] = array_values($type_map)[0];
+                    }
+
+                    $this_object_type = new TGenericObject($this_object_type->value, $type_params);
+                }
+
+                $fleshed_out_type = AtomicPropertyFetchAnalyzer::localizePropertyType(
+                    $codebase,
+                    $fleshed_out_type,
+                    $this_object_type,
+                    $storage,
+                    $property_class_storage,
+                    null,
+                );
+            }
+
+            // an inherited docblock type is checked where it is written, and the native type here
+            $has_docblock_over_signature = $property_storage->signature_type
+                && ($property_storage->inherited_type
+                    || $property_storage->type?->getId() !== $property_storage->signature_type->getId());
+
+            if ($property_type_location && (!$fleshed_out_type->isMixed() || $has_docblock_over_signature)) {
+                $stmt = array_filter(
+                    $stmts,
+                    static fn($stmt): bool => $stmt instanceof PhpParser\Node\Stmt\Property
+                        && isset($stmt->props[0]->name->name)
+                        && $stmt->props[0]->name->name === $property_name,
+                );
+
+                $suppressed = [];
+                if (count($stmt) > 0) {
+                    $stmt = array_pop($stmt);
+
+                    $docComment = $stmt->getDocComment();
+                    if ($docComment) {
+                        try {
+                            $docBlock = DocComment::parsePreservingLength($docComment);
+                            $suppressed = $docBlock->tags['psalm-suppress'] ?? [];
+                        } catch (DocblockParseException) {
+                            // do nothing to keep original behavior
+                        }
+                    }
+                }
+
+                if (!$property_storage->inherited_type) {
+                    // expanding the type below replaces the class constants of an intersection; a property of a
+                    // parent class is checked there, with its own constants. One of a trait is not checked: its
+                    // intersection is stored once for every class using the trait
+                    if ($property_class_storage === $storage) {
+                        TypeChecker::checkDeferredIntersections(
+                            $property_type,
+                            $statements_source,
+                            $property_type_location,
+                            $storage->suppressed_issues + $statements_source->getSuppressedIssues() + $suppressed,
+                        );
+                    }
+
+                    (new TypeChecker(
+                        $statements_source,
+                        $property_type_location,
+                        $storage->suppressed_issues + $statements_source->getSuppressedIssues() + $suppressed,
+                        [],
+                        false,
+                        false,
+                        // a property of a parent class is checked there, one of a trait in the class that uses it
+                        $property_class_storage === $storage || $property_class_storage->is_trait
+                            ? self::getPropertyTypePosition($storage, $property_storage)
+                            : null,
+                        null,
+                        true,
+                    ))->check($fleshed_out_type);
+                }
+
+                if ($property_storage->signature_type) {
+                    $union_comparison_result = new TypeComparisonResult();
+
+                    // `self` of a property of a trait is the class that uses it, as in the type compared with
+                    $signature_type = TypeExpander::expandUnion(
+                        $codebase,
+                        $property_storage->signature_type,
+                        $fq_class_name,
+                        $fq_class_name,
+                        $parent_fq_class_name,
+                    );
+
+                    if (!$property_storage->inherited_type && !UnionTypeComparator::isContainedBy(
+                        $codebase,
+                        $fleshed_out_type,
+                        $signature_type,
+                        false,
+                        false,
+                        $union_comparison_result,
+                    ) && !$union_comparison_result->type_coerced_from_mixed
+                    ) {
+                        IssueBuffer::maybeAdd(
+                            new MismatchingDocblockPropertyType(
+                                'Property '
+                                    . $property_class_name . '::$' . $property_name
+                                    . ' has wrong type \'' . $fleshed_out_type->getId() .
+                                    '\', should be \'' . $signature_type->getId() . '\'',
+                                $property_type_location,
+                            ),
+                        );
+                    }
+
+                    if ($property_storage->signature_type_location && $has_docblock_over_signature) {
+                        // only the classes: the docblock type replaces the native one everywhere else
+                        $signature_classes = array_filter(
+                            $property_storage->signature_type->getAtomicTypes(),
+                            static fn(Atomic $atomic): bool => $atomic instanceof TNamedObject
+                                && !self::isReservedClassName($atomic->value),
+                        );
+
+                        if ($signature_classes) {
+                            /** @psalm-suppress UnusedMethodCall This call has the side effect of creating issues */
+                            (new Union($signature_classes))->check(
+                                $statements_source,
+                                $property_storage->signature_type_location,
+                                $storage->suppressed_issues + $statements_source->getSuppressedIssues() + $suppressed,
+                                [],
+                                false,
+                            );
+                        }
+                    }
+                }
+            }
+
+            // in its class, a template intersected with an array is the template, with a narrower bound
+            $fleshed_out_type = TypeParser::narrowIntersectedTemplates($fleshed_out_type, $codebase);
+
+            if ($property_storage->is_static) {
+                $property_id = $fq_class_name . '::$' . $property_name;
+
+                $class_context->vars_in_scope[$property_id] = $fleshed_out_type;
+                // `static::$p` is what the property is declared as for this class too, not for the trait that
+                // declares it
+                $class_context->vars_in_scope['static::$' . $property_name] = $fleshed_out_type;
+            } else {
+                // a readonly property keeps its value after a call
+                $class_context->vars_in_scope['$this->' . $property_name] = $property_storage->readonly
+                    && !$property_storage->allow_private_mutation
+                    ? $fleshed_out_type->setProperties(['has_mutations' => false])
+                    : $fleshed_out_type;
+            }
+        }
+
+        foreach ($storage->pseudo_property_get_types as $property_name => $_) {
+            $property_name = substr($property_name, 1);
+            $property_type = $codebase->properties->getPseudoTypeOfProperty($storage, $property_name, false);
+
+            if ($property_type !== null && isset($class_context->vars_in_scope['$this->' . $property_name])) {
+                $fleshed_out_type = !$property_type->isMixed()
+                    ? TypeExpander::expandUnion(
+                        $codebase,
+                        $property_type,
+                        $fq_class_name,
+                        $fq_class_name,
+                        $parent_fq_class_name,
+                    )
+                    : $property_type;
+
+                $class_context->vars_in_scope['$this->' . $property_name] = $fleshed_out_type;
+            }
+        }
+    }
+
+    /**
+     * @param array{0: int, 1: int} $bounds
+     */
+    private function getNamespaceMoveManipulation(array $bounds, string $destination_ns): FileManipulation
+    {
+        if ($destination_ns === '') {
+            $file_path = $this->getFilePath();
+            $codebase = $this->getCodebase();
+
+            foreach ($codebase->getStatementsForFile($file_path) as $stmt) {
+                if (!$stmt instanceof PhpParser\Node\Stmt\Namespace_
+                    || !$stmt->name
+                    || $stmt->name->getStartFilePos() !== $bounds[0]
+                ) {
+                    continue;
+                }
+
+                // the global namespace has no "namespace X;" statement
+                if ($stmt->getAttribute('kind') === PhpParser\Node\Stmt\Namespace_::KIND_SEMICOLON
+                    && preg_match(
+                        '/\G(?:\s|\/\*.*?\*\/|(?:\/\/|#)[^\n]*\n)*;/s',
+                        $codebase->getFileContents($file_path),
+                        $semicolon,
+                        0,
+                        $bounds[1],
+                    ) === 1
+                    && isset($semicolon[0])
+                ) {
+                    return new FileManipulation(
+                        $stmt->getStartFilePos(),
+                        $bounds[1] + strlen($semicolon[0]),
+                        '',
+                    );
+                }
+            }
+        }
+
+        return new FileManipulation($bounds[0], $bounds[1], $destination_ns);
+    }
+
+    /**
+     * @return array<string, true>
+     */
+    private function getPropertiesOnlyReadUnderIsset(): array
+    {
+        if ($this->properties_only_read_under_isset !== null) {
+            return $this->properties_only_read_under_isset;
+        }
+
+        $codebase = $this->getCodebase();
+        $stmts = $this->class->stmts;
+        $traits_to_read = array_keys(
+            $codebase->classlike_storage_provider->get($this->fq_class_name)->used_traits,
+        );
+        $read_traits = [];
+
+        // what the methods of the traits do with the property counts too
+        while ($trait_name = array_shift($traits_to_read)) {
+            // a trait may be used through a class_alias() name
+            $trait_name = strtolower($codebase->classlikes->getUnAliasedName($trait_name));
+
+            if (isset($read_traits[$trait_name])) {
+                continue;
+            }
+
+            $read_traits[$trait_name] = true;
+
+            try {
+                $trait_node = $codebase->classlikes->getTraitNode($trait_name);
+            } catch (UnexpectedValueException) {
+                continue;
+            }
+
+            $stmts = [...$stmts, ...$trait_node->stmts];
+            $traits_to_read = [
+                ...$traits_to_read,
+                ...array_keys($codebase->classlike_storage_provider->get($trait_name)->used_traits),
+            ];
+        }
+
+        return $this->properties_only_read_under_isset = IssetGuardedProperties::find($stmts);
+    }
+
+    private function checkPropertyInitialization(
+        Codebase $codebase,
+        Config $config,
+        ClassLikeStorage $storage,
+        Context $class_context,
+        ?Context $global_context = null,
+        ?MethodAnalyzer $constructor_analyzer = null,
+    ): void {
+        if (!$config->reportIssueInFile('PropertyNotSetInConstructor', $this->getFilePath())) {
+            return;
+        }
+
+        if (!isset($storage->declaring_method_ids['__construct'])
+            && !$config->reportIssueInFile('MissingConstructor', $this->getFilePath())
+        ) {
+            return;
+        }
+
+        // abstract constructors do not have any code, therefore cannot set any properties either
+        if (isset($storage->methods['__construct']) && $storage->methods['__construct']->abstract) {
+            return;
+        }
+
+        $fq_class_name = $class_context->self ?: $this->fq_class_name;
+        $fq_class_name_lc = strtolower($fq_class_name);
+
+        $included_file_path = $this->getFilePath();
+
+        $method_already_analyzed = $codebase->analyzer->isMethodAlreadyAnalyzed(
+            $included_file_path,
+            $fq_class_name_lc . '::__construct',
+            true,
+        );
+
+        if ($method_already_analyzed && !$codebase->diff_methods) {
+            // this can happen when re-analysing a class that has been include()d inside another
+            return;
+        }
+
+        /** @var PhpParser\Node\Stmt\Class_ */
+        $class = $this->class;
+        $classlike_storage_provider = $codebase->classlike_storage_provider;
+        $class_storage = $classlike_storage_provider->get($fq_class_name_lc);
+
+        $constructor_appearing_fqcln = $fq_class_name_lc;
+
+        $uninitialized_variables = [];
+        $uninitialized_properties = [];
+        $uninitialized_property_names = [];
+        $uninitialized_typed_properties = [];
+        $uninitialized_private_properties = false;
+        $has_untyped_property = false;
+
+        foreach ($storage->appearing_property_ids as $property_name => $appearing_property_id) {
+            $property_class_name = $codebase->properties->getDeclaringClassForProperty(
+                $appearing_property_id,
+                true,
+            );
+
+            if ($property_class_name === null) {
+                continue;
+            }
+
+            $property_class_storage = $classlike_storage_provider->get($property_class_name);
+
+            $property = $property_class_storage->properties[$property_name];
+
+            $property_is_initialized = isset($property_class_storage->initialized_properties[$property_name]);
+
+            if ($property->is_static) {
+                continue;
+            }
+
+            if ($property->type === null) {
+                $has_untyped_property = true;
+            }
+
+            if ($property->is_promoted
+                && strtolower($property_class_name) !== $fq_class_name_lc
+                && isset($storage->declaring_method_ids['__construct'])
+                && strtolower($storage->declaring_method_ids['__construct']->fq_class_name) === $fq_class_name_lc) {
+                $property_is_initialized = false;
+            }
+
+            if ($property->has_default || $property_is_initialized) {
+                continue;
+            }
+
+            // an untyped property is null until it is assigned
+            if ($property->signature_type === null
+                && $property->type
+                && $property->type->from_docblock
+                && $property->type->isNullable()
+            ) {
+                continue;
+            }
+
+            if ($codebase->diff_methods && $method_already_analyzed && $property->location) {
+                [$start, $end] = $property->location->getSelectionBounds();
+
+                $existing_issues = $codebase->analyzer->getExistingIssuesForFile(
+                    $this->getFilePath(),
+                    $start,
+                    $end,
+                    'PropertyNotSetInConstructor',
+                );
+
+                if ($existing_issues) {
+                    IssueBuffer::addIssues([$this->getFilePath() => $existing_issues]);
+                    continue;
+                }
+            }
+
+            if ($property->location) {
+                $codebase->analyzer->removeExistingDataForFile(
+                    $this->getFilePath(),
+                    $property->location->raw_file_start,
+                    $property->location->raw_file_end,
+                    'PropertyNotSetInConstructor',
+                );
+            }
+
+            // no reference is recorded from the constructor to the property: this check
+            // runs again whenever the class is re-analysed, so the constructor's own
+            // analysis needn't be invalidated when the property changes
+
+            if ($property->visibility === ClassLikeAnalyzer::VISIBILITY_PRIVATE) {
+                $uninitialized_private_properties = true;
+            }
+
+            $uninitialized_variables[] = '$this->' . $property_name;
+            $uninitialized_properties[$property_class_name . '::$' . $property_name] = $property;
+            $uninitialized_property_names[$property_name] = true;
+
+            if ($property->type && !$property->hook_get) {
+                // Complain about all natively typed properties and all non-mixed docblock typed properties
+                if (!$property->type->from_docblock || !$property->type->isMixed()) {
+                    $uninitialized_typed_properties[$property_class_name . '::$' . $property_name] = $property;
+                }
+            }
+        }
+
+        if (!$uninitialized_properties) {
+            return;
+        }
+
+        // the private properties of an ancestor don't appear in the class, but the methods the initialisation pass
+        // follows can read them
+        foreach ($storage->parent_classes as $parent_class) {
+            foreach ($classlike_storage_provider->get($parent_class)->properties as $parent_property) {
+                if (!$parent_property->is_static && $parent_property->type === null) {
+                    $has_untyped_property = true;
+                }
+            }
+        }
+
+        if (!$storage->abstract
+            && !$constructor_analyzer
+            && isset($storage->declaring_method_ids['__construct'])
+            && isset($storage->appearing_method_ids['__construct'])
+            && $class->extends
+        ) {
+            $constructor_declaring_fqcln = $storage->declaring_method_ids['__construct']->fq_class_name;
+            $constructor_appearing_fqcln = $storage->appearing_method_ids['__construct']->fq_class_name;
+
+            $constructor_class_storage = $classlike_storage_provider->get($constructor_declaring_fqcln);
+
+            // ignore oldstyle constructors and classes without any declared properties
+            if ($constructor_class_storage->user_defined
+                && !$constructor_class_storage->stubbed
+                && isset($constructor_class_storage->methods['__construct'])
+            ) {
+                $constructor_storage = $constructor_class_storage->methods['__construct'];
+
+                $fake_constructor_params = array_map(
+                    static function (FunctionLikeParameter $param): PhpParser\Node\Param {
+                        $fake_param = (new PhpParser\Builder\Param($param->name));
+                        if ($param->signature_type) {
+                            $fake_param->setType((string)$param->signature_type);
+                        }
+
+                        $node = $fake_param->getNode();
+
+                        $attributes = $param->location
+                            ? [
+                                'startFilePos' => $param->location->raw_file_start,
+                                'endFilePos' => $param->location->raw_file_end,
+                                'startLine' => $param->location->raw_line_number,
+                            ]
+                            : [];
+
+                        $node->setAttributes($attributes);
+
+                        return $node;
+                    },
+                    $constructor_storage->params,
+                );
+
+                $fake_constructor_stmt_args = array_map(
+                    static function (FunctionLikeParameter $param): PhpParser\Node\Arg {
+                        $attributes = $param->location
+                            ? [
+                                'startFilePos' => $param->location->raw_file_start,
+                                'endFilePos' => $param->location->raw_file_end,
+                                'startLine' => $param->location->raw_line_number,
+                            ]
+                            : [];
+
+                        return new VirtualArg(
+                            new VirtualVariable($param->name, $attributes),
+                            false,
+                            $param->is_variadic,
+                            $attributes,
+                        );
+                    },
+                    $constructor_storage->params,
+                );
+
+                $fake_constructor_attributes = [
+                    'startLine' => $class->extends->getLine(),
+                    'startFilePos' => $class->extends->getAttribute('startFilePos'),
+                    'endFilePos' => $class->extends->getAttribute('endFilePos'),
+                ];
+
+                $fake_call_attributes = $fake_constructor_attributes
+                    + [self::FAKE_CONSTRUCTOR_CALL_ATTRIBUTE => true];
+
+                // The declaring class can be a trait, which isn't an ancestor of this class.
+                $fake_constructor_stmts = [
+                    new VirtualExpression(
+                        new VirtualStaticCall(
+                            new VirtualFullyQualified($constructor_appearing_fqcln),
+                            new VirtualIdentifier('__construct', $fake_constructor_attributes),
+                            $fake_constructor_stmt_args,
+                            $fake_call_attributes,
+                        ),
+                        $fake_call_attributes,
+                    ),
+                ];
+
+                $fake_stmt = new VirtualClassMethod(
+                    new VirtualIdentifier('__construct'),
+                    [
+                        'flags' => PhpParser\Modifiers::PUBLIC,
+                        'params' => $fake_constructor_params,
+                        'stmts' => $fake_constructor_stmts,
+                    ],
+                    $fake_constructor_attributes,
+                );
+
+                // analysed below, where the properties it initialises are collected
+                $constructor_analyzer = new MethodAnalyzer($fake_stmt, $this);
+            }
+        }
+
+        // the initialisation pass also reports the issues of a body that the regular analysis skips, and
+        // MissingPropertyType where the methods it follows read an untyped property
+        if ($constructor_analyzer
+            && !$constructor_analyzer->body_skipped
+            && !$has_untyped_property
+            && self::constructorInitializesFirst(
+                $constructor_analyzer->getFunctionNode(),
+                $uninitialized_property_names,
+                $storage,
+                $fq_class_name,
+            )
+        ) {
+            if (!IssueBuffer::isRecording()) {
+                $codebase->analyzer->setAnalyzedMethod(
+                    $included_file_path,
+                    $fq_class_name_lc . '::__construct',
+                    true,
+                );
+            }
+
+            return;
+        }
+
+        if ($constructor_analyzer) {
+            $method_context = clone $class_context;
+            $method_context->collect_initializations = true;
+            $method_context->collect_nonprivate_initializations = !$uninitialized_private_properties;
+            $method_context->self = $fq_class_name;
+
+            // the initialisation pass has to see `$this` exactly as the normal
+            // method pass does (@see FunctionLikeAnalyzer::getFunctionInformation),
+            // otherwise a templated class reads its own properties through the
+            // templates' bounds instead of the templates themselves
+            if ($storage->template_types !== null && $storage->template_types !== []) {
+                $template_params = [];
+
+                foreach ($storage->template_types as $param_name => $template_map) {
+                    $template_params[] = new Union([
+                        new TTemplateParam(
+                            $param_name,
+                            reset($template_map),
+                            array_keys($template_map)[0],
+                        ),
+                    ]);
+                }
+
+                $this_atomic_object_type = new TGenericObject(
+                    $fq_class_name,
+                    $template_params,
+                    false,
+                    true,
+                );
+            } else {
+                $this_atomic_object_type = new TNamedObject($fq_class_name, true);
+            }
+
+            $method_context->vars_in_scope['$this'] = new Union([$this_atomic_object_type]);
+            $method_context->vars_possibly_in_scope['$this'] = true;
+            $method_context->calling_method_id = strtolower($fq_class_name) . '::__construct';
+
+            $method_context->constructor_exits = new ConstructorExits(
+                $constructor_analyzer->getFunctionLikeStorage(),
+            );
+
+            $constructor_analyzer->analyze(
+                $method_context,
+                new NodeDataProvider(),
+                $global_context,
+                true,
+            );
+
+            foreach ($uninitialized_properties as $property_id => $property_storage) {
+                [, $property_name] = explode('::$', $property_id);
+
+                if (!isset($method_context->vars_in_scope['$this->' . $property_name])) {
+                    $end_type = new Union([new TVoid()], ['initialized' => false]);
+                } else {
+                    $end_type = $method_context->vars_in_scope['$this->' . $property_name];
+                }
+
+                // the property has to be initialised wherever the constructor returns, and at its end if reachable
+                $exit_types = [];
+
+                // a private property that the class only reads where isset() holds may be left uninitialised on
+                // purpose, so only the end of the constructor decides
+                if ($method_context->constructor_exits->states !== []
+                    && ($property_storage->visibility !== ClassLikeAnalyzer::VISIBILITY_PRIVATE
+                        || !isset($this->getPropertiesOnlyReadUnderIsset()[$property_name]))
+                ) {
+                    foreach ($method_context->constructor_exits->states as $exit_state) {
+                        $exit_types[] = $exit_state['$this->' . $property_name]
+                            ?? new Union([new TVoid()], ['initialized' => false]);
+                    }
+                }
+
+                if ($exit_types !== []) {
+                    if (!$method_context->has_returned) {
+                        $exit_types[] = $end_type;
+                    }
+
+                    foreach ($exit_types as $exit_type) {
+                        $end_type = $exit_type;
+
+                        if (!$exit_type->initialized) {
+                            break;
+                        }
+                    }
+                }
+
+                $constructor_class_property_storage = $property_storage;
+
+                $error_location = $property_storage->location;
+
+                if ($storage->declaring_property_ids[$property_name] !== $fq_class_name) {
+                    $error_location = $storage->location ?: $storage->stmt_location;
+                }
+
+                if ($fq_class_name_lc !== $constructor_appearing_fqcln
+                    && $property_storage->visibility === ClassLikeAnalyzer::VISIBILITY_PRIVATE
+                ) {
+                    $a_class_storage = $classlike_storage_provider->get(
+                        $end_type->initialized_class ?: $constructor_appearing_fqcln,
+                    );
+
+                    if (!isset($a_class_storage->declaring_property_ids[$property_name])) {
+                        $constructor_class_property_storage = null;
+                    } else {
+                        $declaring_property_class = $a_class_storage->declaring_property_ids[$property_name];
+                        $constructor_class_property_storage = $classlike_storage_provider
+                            ->get($declaring_property_class)
+                            ->properties[$property_name];
+                    }
+                }
+
+                if ($property_storage->location
+                    && $error_location
+                    && (!$end_type->initialized || $property_storage !== $constructor_class_property_storage)
+                ) {
+                    if ($property_storage->type) {
+                        $expected_visibility = $uninitialized_private_properties
+                            ? 'private or final '
+                            : '';
+
+                        IssueBuffer::maybeAdd(
+                            new PropertyNotSetInConstructor(
+                                'Property ' . $class_storage->name . '::$' . $property_name
+                                    . ' is not defined in constructor of '
+                                    . $this->fq_class_name . ' or in any ' . $expected_visibility
+                                    . 'methods called in the constructor',
+                                $error_location,
+                                $property_id,
+                                $class_storage->name . '::$' . $property_name,
+                            ),
+                            $storage->suppressed_issues + $this->getSuppressedIssues(),
+                        );
+                    } elseif (!$property_storage->has_default) {
+                        if (isset($this->inferred_property_types[$property_name])) {
+                            $this->inferred_property_types[$property_name] =
+                                $this->inferred_property_types[$property_name]
+                                    ->getBuilder()
+                                    ->addType(new TNull())
+                                    ->setFromDocblock(true)
+                                    ->freeze();
+                        }
+                    }
+                }
+            }
+
+            // recorded issues may be discarded (a loop keeps only those of its last pass): check again next time
+            if (!IssueBuffer::isRecording()) {
+                $codebase->analyzer->setAnalyzedMethod(
+                    $included_file_path,
+                    $fq_class_name_lc . '::__construct',
+                    true,
+                );
+            }
+
+            return;
+        }
+
+        if (!$storage->abstract && $uninitialized_typed_properties) {
+            // a stub that leaves out the constructor keeps the real one, whose body isn't analysed: what it
+            // initializes is unknown
+            if (isset($storage->declaring_method_ids['__construct'])) {
+                $constructor_class_storage = $classlike_storage_provider->get(
+                    $storage->declaring_method_ids['__construct']->fq_class_name,
+                );
+                $constructor_storage = $constructor_class_storage->methods['__construct'] ?? null;
+
+                if ($constructor_class_storage->stubbed
+                    && $constructor_storage !== null
+                    && !$constructor_storage->stubbed
+                    && $constructor_storage->location !== null
+                ) {
+                    return;
+                }
+            }
+
+            foreach ($uninitialized_typed_properties as $id => $uninitialized_property) {
+                if ($uninitialized_property->location) {
+                    IssueBuffer::maybeAdd(
+                        new MissingConstructor(
+                            $class_storage->name . ' has an uninitialized property ' . $id .
+                                ', but no constructor',
+                            $uninitialized_property->location,
+                            $class_storage->name . '::' . $uninitialized_variables[0],
+                        ),
+                        $storage->suppressed_issues + $this->getSuppressedIssues(),
+                    );
+                }
+            }
+        }
+    }
+
+    /**
+     * Whether the constructor starts by assigning every property it has to initialise, from expressions that neither
+     * use `$this` nor call a method that gets it: nothing can read those properties before, so the pass that
+     * collects initialisations is not needed
+     *
+     * @param array<string, true> $unassigned the names of the properties to initialise
+     */
+    private static function constructorInitializesFirst(
+        PhpParser\Node\FunctionLike $constructor,
+        array $unassigned,
+        ClassLikeStorage $storage,
+        string $fq_class_name,
+    ): bool {
+        $fq_class_name_lc = strtolower($fq_class_name);
+
+        $stmts = $constructor->getStmts() ?? [];
+
+        $reaches_this = static function (PhpParser\Node $node) use ($storage, $fq_class_name_lc): bool {
+            if ($node instanceof PhpParser\Node\Expr\Variable) {
+                return !is_string($node->name) || $node->name === 'this';
+            }
+
+            if (!$node instanceof PhpParser\Node\Expr\StaticCall) {
+                return false;
+            }
+
+            // a non-static method of the class or of an ancestor called statically gets `$this`
+            $class_name = $node->class instanceof PhpParser\Node\Name
+                ? $node->class->getAttribute('resolvedName')
+                : null;
+
+            if (!is_string($class_name)) {
+                return true;
+            }
+
+            $class_name_lc = strtolower($class_name);
+
+            return in_array($class_name_lc, ['self', 'static', 'parent'], true)
+                || $class_name_lc === $fq_class_name_lc
+                || isset($storage->parent_classes[$class_name_lc]);
+        };
+
+        $node_finder = new NodeFinder();
+
+        foreach ($stmts as $stmt) {
+            if ($unassigned === []) {
+                break;
+            }
+
+            if (!$stmt instanceof PhpParser\Node\Stmt\Expression
+                || !$stmt->expr instanceof PhpParser\Node\Expr\Assign
+                || !$stmt->expr->var instanceof PhpParser\Node\Expr\PropertyFetch
+                || !$stmt->expr->var->var instanceof PhpParser\Node\Expr\Variable
+                || $stmt->expr->var->var->name !== 'this'
+                || !$stmt->expr->var->name instanceof PhpParser\Node\Identifier
+                || $node_finder->findFirst($stmt->expr->expr, $reaches_this) !== null
+            ) {
+                return false;
+            }
+
+            unset($unassigned[$stmt->expr->var->name->name]);
+        }
+
+        // unset() would make a property uninitialised again, and so could included or evaluated code
+        return $unassigned === []
+            && $node_finder->findFirst(
+                $stmts,
+                static fn(PhpParser\Node $node): bool => $node instanceof PhpParser\Node\Stmt\Unset_
+                    || $node instanceof PhpParser\Node\Expr\Include_
+                    || $node instanceof PhpParser\Node\Expr\Eval_,
+            ) === null;
+    }
+
+    /**
+     * Reports an alias or a precedence rule of a trait use for a method none of the traits it names has, which PHP
+     * refuses
+     */
+    private function checkTraitAdaptations(
+        Aliases $aliases,
+        PhpParser\Node\Stmt\TraitUse $stmt,
+        ClassLikeStorage $storage,
+        ?TraitAnalyzer $previous_trait_analyzer,
+    ): void {
+        $codebase = $this->getCodebase();
+
+        foreach ($stmt->adaptations as $adaptation) {
+            $trait_names = $adaptation->trait ? [$adaptation->trait] : $stmt->traits;
+            $method_name = strtolower($adaptation->method->name);
+
+            $has_method = false;
+            $has_missing_trait = false;
+
+            foreach ($trait_names as $trait_name) {
+                $fq_trait_name = strtolower($codebase->classlikes->getUnAliasedName(
+                    self::getFQCLNFromNameObject($trait_name, $aliases),
+                ));
+
+                if (!$codebase->classlike_storage_provider->has($fq_trait_name)) {
+                    $has_missing_trait = true;
+                } elseif (isset($codebase->classlike_storage_provider->get($fq_trait_name)
+                    ->declaring_method_ids[$method_name])
+                ) {
+                    $has_method = true;
+                }
+            }
+
+            // a trait that doesn't exist is reported where it is used, and may have had the method
+            if ($has_method || $has_missing_trait) {
+                continue;
+            }
+
+            $method_id = ($adaptation->trait
+                ? self::getFQCLNFromNameObject($adaptation->trait, $aliases) . '::'
+                : '') . $adaptation->method->name;
+
+            if ($adaptation instanceof PhpParser\Node\Stmt\TraitUseAdaptation\Precedence) {
+                $message = 'A precedence rule was defined for ' . $method_id . ' but this method does not exist';
+            } elseif ($adaptation instanceof PhpParser\Node\Stmt\TraitUseAdaptation\Alias && $adaptation->newName) {
+                $message = 'An alias was defined for ' . $method_id . ' but this method does not exist';
+            } else {
+                $message = 'The modifiers of the trait method ' . $method_id . '() are changed, but this method does'
+                    . ' not exist';
+            }
+
+            IssueBuffer::maybeAdd(
+                new UndefinedMethod(
+                    $message,
+                    new CodeLocation($previous_trait_analyzer ?? $this, $adaptation->method),
+                    $method_id,
+                ),
+                $storage->suppressed_issues + $this->getSuppressedIssues(),
+            );
+        }
+    }
+
+    /**
+     * @return false|null
+     */
+    private function analyzeTraitUse(
+        Aliases $aliases,
+        PhpParser\Node\Stmt\TraitUse $stmt,
+        ProjectAnalyzer $project_analyzer,
+        ClassLikeStorage $storage,
+        Context $class_context,
+        ?Context $global_context = null,
+        ?MethodAnalyzer &$constructor_analyzer = null,
+        ?TraitAnalyzer $previous_trait_analyzer = null,
+    ): ?bool {
+        $codebase = $this->getCodebase();
+
+        $this->checkTraitAdaptations($aliases, $stmt, $storage, $previous_trait_analyzer);
+
+        $previous_context_include_location = $class_context->include_location;
+
+        foreach ($stmt->traits as $trait_name) {
+            $trait_location = new CodeLocation($this, $trait_name, null, true);
+            $class_context->include_location = new CodeLocation($this, $trait_name, null, true);
+
+            $fq_trait_name = self::getFQCLNFromNameObject(
+                $trait_name,
+                $aliases,
+            );
+
+            if (!$codebase->classlikes->hasFullyQualifiedTraitName(
+                $fq_trait_name,
+                $trait_location,
+                $class_context,
+            )) {
+                IssueBuffer::maybeAdd(
+                    new UndefinedTrait(
+                        'Trait ' . $fq_trait_name . ' does not exist',
+                        new CodeLocation($previous_trait_analyzer ?? $this, $trait_name),
+                    ),
+                    $storage->suppressed_issues + $this->getSuppressedIssues(),
+                );
+
+                return false;
+            }
+
+            if (!$codebase->traitHasCorrectCasing($fq_trait_name)) {
+                if (IssueBuffer::accepts(
+                    new UndefinedTrait(
+                        'Trait ' . $fq_trait_name . ' has wrong casing',
+                        new CodeLocation($previous_trait_analyzer ?? $this, $trait_name),
+                    ),
+                    $storage->suppressed_issues + $this->getSuppressedIssues(),
+                )) {
+                    return false;
+                }
+
+                continue;
+            }
+
+            $fq_trait_name_resolved = $codebase->classlikes->getUnAliasedName($fq_trait_name);
+            $trait_storage = $codebase->classlike_storage_provider->get($fq_trait_name_resolved);
+
+            $trait_storage->trait_used = true;
+
+            if ($trait_storage->deprecated) {
+                IssueBuffer::maybeAdd(
+                    new DeprecatedTrait(
+                        'Trait ' . $fq_trait_name . ' is deprecated'
+                            . ($trait_storage->deprecated_message !== null
+                                ? ', ' . $trait_storage->deprecated_message
+                                : ''),
+                        new CodeLocation($previous_trait_analyzer ?? $this, $trait_name),
+                    ),
+                    $storage->suppressed_issues + $this->getSuppressedIssues(),
+                );
+            }
+
+            if ($trait_storage->extension_requirement !== null) {
+                $extension_requirement = $codebase->classlikes->getUnAliasedName(
+                    $trait_storage->extension_requirement,
+                );
+                $extensionRequirementMet = in_array($extension_requirement, $storage->parent_classes)
+                    && self::requirementTypeArgumentsAreMet(
+                        $codebase,
+                        $storage,
+                        $trait_storage,
+                        $trait_storage->extension_requirement_type,
+                    );
+
+                if (!$extensionRequirementMet) {
+                    IssueBuffer::maybeAdd(
+                        new ExtensionRequirementViolation(
+                            $fq_trait_name . ' requires using class to extend ' . $extension_requirement
+                                . ', but ' . $storage->name . ' does not',
+                            new CodeLocation($previous_trait_analyzer ?? $this, $trait_name),
+                        ),
+                        $storage->suppressed_issues + $this->getSuppressedIssues(),
+                    );
+                }
+            }
+
+            foreach ($trait_storage->implementation_requirements as $declared_requirement) {
+                $implementation_requirement = $codebase->classlikes->getUnAliasedName($declared_requirement);
+                $implementationRequirementMet = in_array($implementation_requirement, $storage->class_implements)
+                    && self::requirementTypeArgumentsAreMet(
+                        $codebase,
+                        $storage,
+                        $trait_storage,
+                        $trait_storage->implementation_requirement_types[$declared_requirement] ?? null,
+                    );
+
+                if (!$implementationRequirementMet) {
+                    IssueBuffer::maybeAdd(
+                        new ImplementationRequirementViolation(
+                            $fq_trait_name . ' requires using class to implement '
+                                . $implementation_requirement . ', but ' . $storage->name . ' does not',
+                            new CodeLocation($previous_trait_analyzer ?? $this, $trait_name),
+                        ),
+                        $storage->suppressed_issues + $this->getSuppressedIssues(),
+                    );
+                }
+            }
+
+            if (!Capabilities::allowsAnyOf($storage->capabilities, $trait_storage->capabilities)) {
+                IssueBuffer::maybeAdd(
+                    new MutableDependency(
+                        $storage->name . ' is marked ' . Capabilities::toClassAnnotation($storage->capabilities)
+                            . ' but ' . $fq_trait_name . ' is not',
+                        new CodeLocation($previous_trait_analyzer ?? $this, $trait_name),
+                        $fq_trait_name,
+                    ),
+                    $storage->suppressed_issues + $this->getSuppressedIssues(),
+                );
+            }
+            $codebase->analyzer->addMutableClass($storage->name, $trait_storage->capabilities);
+
+            $trait_file_analyzer = $project_analyzer->getFileAnalyzerForClassLike($fq_trait_name_resolved);
+            $trait_node = $codebase->classlikes->getTraitNode($fq_trait_name_resolved);
+            $trait_aliases = $trait_storage->aliases;
+            if ($trait_aliases === null) {
+                continue;
+            }
+
+            $trait_analyzer = new TraitAnalyzer(
+                $trait_node,
+                $trait_file_analyzer,
+                $fq_trait_name_resolved,
+                $trait_aliases,
+                $this->parent_fq_class_name,
+                $this->fq_class_name,
+            );
+
+            foreach ($trait_node->stmts as $trait_stmt) {
+                if ($trait_stmt instanceof PhpParser\Node\Stmt\ClassMethod) {
+                    $trait_method_analyzer = $this->analyzeClassMethod(
+                        $trait_stmt,
+                        $storage,
+                        $trait_analyzer,
+                        $class_context,
+                        $global_context,
+                    );
+
+                    if ($trait_stmt->name->name === '__construct') {
+                        $constructor_analyzer = $trait_method_analyzer;
+                    }
+                } elseif ($trait_stmt instanceof PhpParser\Node\Stmt\TraitUse) {
+                    if ($this->analyzeTraitUse(
+                        $trait_aliases,
+                        $trait_stmt,
+                        $project_analyzer,
+                        $storage,
+                        $class_context,
+                        $global_context,
+                        $constructor_analyzer,
+                        $trait_analyzer,
+                    ) === false) {
+                        return false;
+                    }
+                }
+            }
+
+            $trait_file_analyzer->clearSourceBeforeDestruction();
+        }
+
+        $class_context->include_location = $previous_context_include_location;
+
+        return null;
+    }
+
+    private function analyzeProperty(
+        SourceAnalyzer $source,
+        PhpParser\Node\Stmt\Property $stmt,
+        Context $context,
+    ): void {
+        $fq_class_name = $source->getFQCLN();
+        $property_name = $stmt->props[0]->name->name;
+
+        self::analyzePropertyHooks($source, $property_name, $stmt->hooks, $context);
+
+        $codebase = $this->getCodebase();
+
+        $property_id = $fq_class_name . '::$' . $property_name;
+
+        $declaring_property_class = $codebase->properties->getDeclaringClassForProperty(
+            $property_id,
+            true,
+        );
+
+        if (!$declaring_property_class) {
+            return;
+        }
+
+        $fq_class_name = $declaring_property_class;
+
+        // gets inherited property type
+        $class_property_type = $codebase->properties->getPropertyType($property_id, false, $source, $context);
+
+        $class_storage = $codebase->classlike_storage_provider->get($fq_class_name);
+
+        $property_storage = $class_storage->properties[$property_name];
+
+        AttributesAnalyzer::analyze(
+            $source,
+            $context,
+            $property_storage,
+            $stmt->attrGroups,
+            Attribute::TARGET_PROPERTY,
+            $property_storage->suppressed_issues + $this->getSuppressedIssues(),
+        );
+
+        if ($class_property_type && ($property_storage->type_location || !$codebase->alter_code)) {
+            return;
+        }
+
+        $message = 'Property ' . $property_id . ' does not have a declared type';
+
+        $suggested_type = $property_storage->suggested_type;
+
+        if (isset($this->inferred_property_types[$property_name])) {
+            $suggested_type = Type::combineUnionTypes(
+                $suggested_type,
+                $this->inferred_property_types[$property_name] ?? null,
+                $codebase,
+            );
+        }
+
+        if ($suggested_type && !$property_storage->has_default && $property_storage->is_static) {
+            $suggested_type = $suggested_type->getBuilder()->addType(new TNull())->freeze();
+        }
+
+        if ($suggested_type && !$suggested_type->isNull()) {
+            $printed_type = $suggested_type;
+            (new LiteralValueGeneralizer($codebase))->traverse($printed_type);
+
+            $message .= ' - consider ' . str_replace(
+                ['<array-key, mixed>', '<never, never>'],
+                '',
+                $printed_type->getId(false),
+            );
+        }
+
+        $project_analyzer = ProjectAnalyzer::getInstance();
+
+        if ($source === $this
+            && $codebase->shouldFixIssueType('MissingPropertyType', $this->getFilePath(), $this->getSuppressedIssues())
+            && $suggested_type
+            // a type can't be added to a single property of `public $a, $b;`
+            && count($stmt->props) === 1
+        ) {
+            if ($suggested_type->hasMixed() || $suggested_type->isNull()) {
+                return;
+            }
+
+            self::addOrUpdatePropertyType(
+                $project_analyzer,
+                $stmt,
+                $suggested_type,
+                $this,
+                $suggested_type->from_docblock,
+            );
+
+            return;
+        }
+
+        IssueBuffer::maybeAdd(
+            new MissingPropertyType(
+                $message,
+                new CodeLocation($source, $stmt->props[0]->name),
+                $property_id,
+            ),
+            $this->source->getSuppressedIssues() + $property_storage->suppressed_issues,
+        );
+    }
+
+    private static function analyzePromotedPropertyHooks(
+        SourceAnalyzer $source,
+        PhpParser\Node\Stmt\ClassMethod $stmt,
+        Context $class_context,
+    ): void {
+        if ($stmt->name->toLowerString() !== '__construct') {
+            return;
+        }
+
+        foreach ($stmt->params as $param) {
+            if ($param->var instanceof PhpParser\Node\Expr\Variable && is_string($param->var->name)) {
+                self::analyzePropertyHooks($source, $param->var->name, $param->hooks, $class_context);
+            }
+        }
+    }
+
+    /**
+     * A hook body is analysed as a closure bound to the object: `get` returns a value of the type of the
+     * property, `set` takes `$value`.
+     *
+     * @param array<PhpParser\Node\PropertyHook> $hooks
+     */
+    private static function analyzePropertyHooks(
+        SourceAnalyzer $source,
+        string $property_name,
+        array $hooks,
+        Context $class_context,
+    ): void {
+        if (!$hooks) {
+            return;
+        }
+
+        foreach ($hooks as $hook) {
+            $hook_name = $hook->name->toLowerString();
+
+            if ($hook->body === null || ($hook_name !== 'get' && $hook_name !== 'set')) {
+                continue;
+            }
+
+            $params = $hook->params;
+
+            if ($hook_name === 'set' && !$params) {
+                $params = [new VirtualParam(new VirtualVariable('value', $hook->name->getAttributes()))];
+            }
+
+            if ($hook->body instanceof PhpParser\Node\Expr) {
+                $body_attributes = $hook->body->getAttributes();
+
+                $stmts = $hook_name === 'get'
+                    ? [new VirtualReturn($hook->body, $body_attributes)]
+                    : [
+                        new VirtualExpression(
+                            new VirtualAssign(
+                                new VirtualPropertyFetch(
+                                    new VirtualVariable('this', $body_attributes),
+                                    new VirtualIdentifier($property_name, $body_attributes),
+                                    $body_attributes,
+                                ),
+                                $hook->body,
+                                $body_attributes,
+                            ),
+                            $body_attributes,
+                        ),
+                    ];
+            } else {
+                $stmts = $hook->body;
+            }
+
+            $closure = new VirtualClosure(
+                [
+                    'byRef' => $hook->byRef,
+                    'params' => $params,
+                    'stmts' => $stmts,
+                    'attrGroups' => $hook->attrGroups,
+                ],
+                $hook->getAttributes(),
+            );
+
+            $closure->setAttribute(
+                self::PROPERTY_HOOK_ATTRIBUTE,
+                $class_context->self . '::$' . $property_name . '::' . $hook_name,
+            );
+
+            $statements_analyzer = new StatementsAnalyzer($source, new NodeDataProvider(), true);
+
+            ClosureAnalyzer::analyzeExpression($statements_analyzer, $closure, clone $class_context);
+        }
+    }
+
+    private static function addOrUpdatePropertyType(
+        ProjectAnalyzer $project_analyzer,
+        PhpParser\Node\Stmt\Property $property,
+        Union $inferred_type,
+        StatementsSource $source,
+        bool $docblock_only = false,
+    ): void {
+        $manipulator = PropertyDocblockManipulator::getForProperty(
+            $project_analyzer,
+            $source->getFilePath(),
+            $property,
+        );
+
+        $codebase = $project_analyzer->getCodebase();
+
+        $allow_native_type = !$docblock_only
+            && $codebase->analysis_php_version_id >= 7_04_00
+            && $codebase->allow_backwards_incompatible_changes
+            // PHP does not support callable properties, but does allow Closure properties
+            // hasCallableType() treats Closure as a callable, but getCallableTypes() does not
+            && $inferred_type->getCallableTypes() === []
+            ;
+
+        $manipulator->setType(
+            $allow_native_type
+                ? (string) $inferred_type->toPhpString(
+                    $source->getNamespace(),
+                    $source->getAliasedClassesFlipped(),
+                    $source->getFQCLN(),
+                    $codebase->analysis_php_version_id,
+                ) : null,
+            $inferred_type->toNamespacedString(
+                $source->getNamespace(),
+                $source->getAliasedClassesFlipped(),
+                $source->getFQCLN(),
+                false,
+            ),
+            $inferred_type->toNamespacedString(
+                $source->getNamespace(),
+                $source->getAliasedClassesFlipped(),
+                $source->getFQCLN(),
+                true,
+            ),
+            $inferred_type->canBeFullyExpressedInPhp($codebase->analysis_php_version_id),
+        );
+    }
+
+    private function analyzeClassMethod(
+        PhpParser\Node\Stmt\ClassMethod $stmt,
+        ClassLikeStorage $class_storage,
+        SourceAnalyzer $source,
+        Context $class_context,
+        ?Context $global_context = null,
+    ): ?MethodAnalyzer {
+        $config = Config::getInstance();
+
+        self::analyzePromotedPropertyHooks($source, $stmt, $class_context);
+
+        if ($stmt->stmts === null && !$stmt->isAbstract()) {
+            IssueBuffer::maybeAdd(
+                new ParseError(
+                    'Non-abstract class method must have statements',
+                    new CodeLocation($this, $stmt),
+                ),
+            );
+
+            return null;
+        }
+
+        try {
+            $method_analyzer = new MethodAnalyzer($stmt, $source);
+        } catch (UnexpectedValueException $e) {
+            IssueBuffer::maybeAdd(
+                new ParseError(
+                    'Problem loading method: ' . $e->getMessage(),
+                    new CodeLocation($this, $stmt),
+                ),
+            );
+
+            return null;
+        }
+
+        $actual_method_id = $method_analyzer->getMethodId();
+
+        $codebase = $source->getCodebase();
+
+        $analyzed_method_id = $actual_method_id;
+
+        $included_file_path = $source->getFilePath();
+
+        if ($class_context->self && strtolower($class_context->self) !== strtolower((string) $source->getFQCLN())) {
+            $analyzed_method_id = $method_analyzer->getMethodId($class_context->self);
+
+            $declaring_method_id = $codebase->methods->getDeclaringMethodId($analyzed_method_id);
+
+            if ((string) $actual_method_id !== (string) $declaring_method_id) {
+                // the method is an abstract trait method
+
+                $declaring_method_storage = $method_analyzer->getFunctionLikeStorage();
+
+                if (!$declaring_method_storage instanceof MethodStorage) {
+                    throw new LogicException('This should never happen');
+                }
+
+                // the method is not analysed here, so what its docblock got wrong is reported now, unless another
+                // trait supplies the method (`insteadof`) and this one is not used
+                if ($declaring_method_id
+                    && strtolower($declaring_method_id->fq_class_name) === strtolower($class_context->self)
+                ) {
+                    foreach ($declaring_method_storage->docblock_issues as $docblock_issue) {
+                        IssueBuffer::maybeAdd($docblock_issue);
+                    }
+                }
+
+                if ($declaring_method_id && $declaring_method_storage->abstract) {
+                    $implementer_method_storage = $codebase->methods->getStorage($declaring_method_id);
+                    $declaring_storage = $codebase->classlike_storage_provider->get(
+                        $actual_method_id->fq_class_name,
+                    );
+
+                    MethodComparator::compare(
+                        $codebase,
+                        null,
+                        $class_storage,
+                        $declaring_storage,
+                        $implementer_method_storage,
+                        $declaring_method_storage,
+                        $this->fq_class_name,
+                        $implementer_method_storage->visibility,
+                        $implementer_method_storage->stmt_location ?? new CodeLocation($source, $stmt),
+                        $implementer_method_storage->suppressed_issues,
+                        false,
+                    );
+                }
+
+                return null;
+            }
+        }
+
+        $trait_safe_method_id = strtolower((string) $analyzed_method_id);
+
+        $actual_method_id_str = strtolower((string) $actual_method_id);
+
+        if ($actual_method_id_str !== $trait_safe_method_id) {
+            $trait_safe_method_id .= '&' . $actual_method_id_str;
+        }
+
+        $method_already_analyzed = $codebase->analyzer->isMethodAlreadyAnalyzed(
+            $included_file_path,
+            $trait_safe_method_id,
+        );
+
+        $start = (int)$stmt->getAttribute('startFilePos');
+        $end = (int)$stmt->getAttribute('endFilePos');
+
+        $comments = $stmt->getComments();
+
+        if ($comments) {
+            $start = $comments[0]->getStartFilePos();
+        }
+
+        if ($codebase->diff_methods
+            && $method_already_analyzed
+            && !$class_context->collect_initializations
+        ) {
+            $project_analyzer = $source->getProjectAnalyzer();
+
+            $project_analyzer->progress->debug(
+                'Skipping analysis of pre-analyzed method ' . $analyzed_method_id . "\n",
+            );
+
+            $existing_issues = $codebase->analyzer->getExistingIssuesForFile(
+                $source->getFilePath(),
+                $start,
+                $end,
+            );
+
+            IssueBuffer::addIssues([$source->getFilePath() => $existing_issues]);
+
+            return $method_analyzer;
+        }
+
+        $codebase->analyzer->removeExistingDataForFile(
+            $source->getFilePath(),
+            $start,
+            $end,
+        );
+
+        $method_context = clone $class_context;
+
+        // unserialize() creates the object without calling its constructor, and so does the Serializable method
+        $starts_uninitialized = in_array(
+            strtolower($stmt->name->name),
+            ['__construct', '__unserialize', '__wakeup'],
+            true,
+        ) || (
+            strtolower($stmt->name->name) === 'unserialize'
+            && isset($class_storage->class_implements['serializable'])
+        );
+
+        foreach ($method_context->vars_in_scope as $context_var_id => $context_type) {
+            if ($context_type->from_property && !$starts_uninitialized) {
+                $method_context->vars_in_scope[$context_var_id] =
+                    $method_context->vars_in_scope[$context_var_id]->setProperties(['initialized' => true]);
+            }
+        }
+
+        $method_context->collect_exceptions = $config->check_for_throws_docblock;
+
+        $type_provider = new NodeDataProvider();
+
+        $method_analyzer->analyze(
+            $method_context,
+            $type_provider,
+            $global_context ? clone $global_context : null,
+        );
+
+        if ($stmt->name->name !== '__construct'
+            && $config->reportIssueInFile('InvalidReturnType', $source->getFilePath())
+            && $class_context->self
+        ) {
+            self::analyzeClassMethodReturnType(
+                $stmt,
+                $method_analyzer,
+                $source,
+                $type_provider,
+                $codebase,
+                $class_storage,
+                $class_context->self,
+                $analyzed_method_id,
+                $actual_method_id,
+                $method_context,
+            );
+        }
+
+        if (!$method_already_analyzed
+            && !$class_context->collect_initializations
+        ) {
+            $codebase->analyzer->setAnalyzedMethod($included_file_path, $trait_safe_method_id);
+        }
+
+        return $method_analyzer;
+    }
+
+    /**
+     * The position of the type of a property of a class with contravariant templates: one that only the class
+     * writes hands its value out (an output position), one that can only be written (a virtual property with
+     * only a set hook) takes values (an input position), any other one does both (an invariant one). A
+     * private property is in neither, as a constructor's parameters.
+     *
+     * @psalm-mutation-free
+     */
+    private static function getPropertyTypePosition(
+        ClassLikeStorage $class_storage,
+        PropertyStorage $property_storage,
+    ): ?TemplateVariance {
+        if ($class_storage->template_contravariants === null
+            || $property_storage->visibility === ClassLikeAnalyzer::VISIBILITY_PRIVATE
+        ) {
+            return null;
+        }
+
+        // a set hook is all there is to such a property: it can only be written
+        if ($property_storage->is_virtual
+            && $property_storage->hook_set !== null
+            && $property_storage->hook_get === null
+        ) {
+            return TemplateVariance::Contravariant;
+        }
+
+        return $property_storage->readonly
+            || $property_storage->set_visibility === ClassLikeAnalyzer::VISIBILITY_PRIVATE
+                ? TemplateVariance::Covariant
+                : TemplateVariance::Invariant;
+    }
+
+    /**
+     * @psalm-mutation-free
+     */
+    public static function getThisObjectType(
+        ClassLikeStorage $class_storage,
+        string $original_fq_classlike_name,
+    ): TNamedObject {
+        if ($class_storage->template_types) {
+            $template_params = [];
+
+            foreach ($class_storage->template_types as $param_name => $template_map) {
+                $key = array_keys($template_map)[0];
+
+                $template_params[] = new Union([
+                    new TTemplateParam(
+                        $param_name,
+                        reset($template_map),
+                        $key,
+                    ),
+                ]);
+            }
+
+            return new TGenericObject(
+                $original_fq_classlike_name,
+                $template_params,
+            );
+        }
+
+        return new TNamedObject($original_fq_classlike_name);
+    }
+
+    /**
+     * Replaces the templates of the class-like that declares a method (or a closure within it) with what
+     * the analyzed class gives them
+     *
+     * @param lowercase-string $method_name
+     */
+    public static function localizeReturnType(
+        Codebase $codebase,
+        Union $return_type,
+        ClassLikeStorage $declaring_class_storage,
+        string $original_fq_classlike_name,
+        string $method_name,
+    ): Union {
+        $this_object_type = self::getThisObjectType(
+            $declaring_class_storage,
+            $original_fq_classlike_name,
+        );
+
+        $class_template_params = ClassTemplateParamCollector::collect(
+            $codebase,
+            $declaring_class_storage,
+            $codebase->classlike_storage_provider->get($original_fq_classlike_name),
+            $method_name,
+            $this_object_type,
+        ) ?? [];
+
+        return TemplateStandinTypeReplacer::replace(
+            $return_type,
+            new TemplateResult($class_template_params, []),
+            $codebase,
+            null,
+            null,
+            null,
+            $original_fq_classlike_name,
+        );
+    }
+
+    /**
+     * A closure's return type names the templates of the class-like that declares the method around it: the
+     * declared type, and what the analysed class gives those templates
+     */
+    public static function localizeClosureReturnType(
+        Codebase $codebase,
+        ?Union $return_type,
+        Context $context,
+    ): ?Union {
+        if ($return_type === null
+            || $context->self === null
+            || $context->calling_method_id === null
+            || strpos($context->calling_method_id, '::') === false
+            || ($codebase->classlike_storage_provider->get($context->self)->template_extended_params ?? []) === []
+        ) {
+            return $return_type;
+        }
+
+        $enclosing_method_id = $codebase->methods->getDeclaringMethodId(
+            MethodIdentifier::wrap($context->calling_method_id),
+        );
+
+        if (!$enclosing_method_id) {
+            return $return_type;
+        }
+
+        $localized_return_type = self::localizeReturnType(
+            $codebase,
+            $return_type,
+            $codebase->classlike_storage_provider->get($enclosing_method_id->fq_class_name),
+            $context->self,
+            $enclosing_method_id->method_name,
+        );
+
+        // what the closure returns can be in either terms: `$this->get()` in those of the analysed class, a captured
+        // `@param T` value in those of the declaring class-like
+        return $localized_return_type->getId() === $return_type->getId()
+            ? $return_type
+            : Type::combineUnionTypes($return_type, $localized_return_type, $codebase);
+    }
+
+    public static function analyzeClassMethodReturnType(
+        PhpParser\Node\Stmt\ClassMethod $stmt,
+        MethodAnalyzer $method_analyzer,
+        SourceAnalyzer $source,
+        NodeDataProvider $type_provider,
+        Codebase $codebase,
+        ClassLikeStorage $class_storage,
+        string $fq_classlike_name,
+        MethodIdentifier $analyzed_method_id,
+        MethodIdentifier $actual_method_id,
+        ?Context $context,
+    ): void {
+        $did_explicitly_return = (bool) $context?->has_returned;
+        $secondary_return_type_location = null;
+
+        $actual_method_storage = $codebase->methods->getStorage($actual_method_id);
+
+        $return_type_location = $codebase->methods->getMethodReturnTypeLocation(
+            $actual_method_id,
+            $secondary_return_type_location,
+        );
+
+        $original_fq_classlike_name = $fq_classlike_name;
+        $localized_return_type = null;
+
+        $return_type = $codebase->methods->getMethodReturnType(
+            $codebase,
+            $analyzed_method_id,
+            $fq_classlike_name,
+            $method_analyzer,
+        );
+
+        if ($return_type && $class_storage->template_extended_params) {
+            $declaring_method_id = $codebase->methods->getDeclaringMethodId($analyzed_method_id);
+
+            if ($declaring_method_id) {
+                $declaring_class_name = $declaring_method_id->fq_class_name;
+
+                $class_storage = $codebase->classlike_storage_provider->get($declaring_class_name);
+            }
+
+            $localized_return_type = self::localizeReturnType(
+                $codebase,
+                $return_type,
+                $class_storage,
+                $original_fq_classlike_name,
+                strtolower($stmt->name->name),
+            );
+
+            // the body of a method of a trait is shared by the classes using the trait, so it returns in either
+            // terms, as a closure does (see localizeClosureReturnType()): a `@param T` value in those of the trait,
+            // `$this->make()` in those of the class
+            $return_type = $class_storage->is_trait && $localized_return_type->getId() !== $return_type->getId()
+                ? Type::combineUnionTypes($return_type, $localized_return_type, $codebase)
+                : $localized_return_type;
+        }
+
+        $overridden_method_ids = $class_storage->overridden_method_ids[strtolower($stmt->name->name)] ?? [];
+
+        if (!$return_type
+            && !$class_storage->is_interface
+            && $overridden_method_ids
+        ) {
+            foreach ($overridden_method_ids as $interface_method_id) {
+                $interface_class = $interface_method_id->fq_class_name;
+
+                if (!$codebase->classlikes->interfaceExists($interface_class, null, $context)) {
+                    continue;
+                }
+
+                $interface_return_type = $codebase->getMethodReturnType(
+                    $interface_method_id,
+                    $interface_class,
+                );
+
+                $interface_return_type_location = $codebase->methods->getMethodReturnTypeLocation(
+                    $interface_method_id,
+                );
+
+                ReturnTypeAnalyzer::verifyReturnType(
+                    $stmt,
+                    $stmt->getStmts() ?: [],
+                    $source,
+                    $type_provider,
+                    $method_analyzer,
+                    $interface_return_type,
+                    $interface_class,
+                    $original_fq_classlike_name,
+                    $interface_return_type_location,
+                    [$analyzed_method_id->__toString()],
+                    $did_explicitly_return,
+                );
+            }
+        }
+
+        $overridden_method_ids = array_map(
+            static fn($method_id): string => $method_id->__toString(),
+            $overridden_method_ids,
+        );
+
+        if ($actual_method_storage->overridden_downstream) {
+            $overridden_method_ids['overridden::downstream'] = 'overridden::downstream';
+        }
+
+
+        ReturnTypeAnalyzer::verifyReturnType(
+            $stmt,
+            $stmt->getStmts() ?: [],
+            $source,
+            $type_provider,
+            $method_analyzer,
+            $return_type,
+            $fq_classlike_name,
+            $original_fq_classlike_name,
+            $return_type_location,
+            $overridden_method_ids,
+            $did_explicitly_return,
+            localized_return_type: $localized_return_type,
+        );
+    }
+
+    private function checkUnimplementedAbstractMethods(Context $class_context): bool
+    {
+        $storage = $this->storage;
+
+        if ($storage->abstract) {
+            return true;
+        }
+
+        $codebase = $this->getCodebase();
+        $class = $this->class;
+
+        foreach ($storage->declaring_method_ids as $declaring_method_id) {
+            $method_storage = $codebase->methods->getStorage($declaring_method_id);
+
+            $declaring_class_name = $declaring_method_id->fq_class_name;
+            $method_name_lc = $declaring_method_id->method_name;
+
+            // a class only gets a method declared by an interface from a stubbed class leaving it out, which
+            // implements it
+            if ($method_storage->abstract
+                && !$codebase->classlike_storage_provider->get($declaring_class_name)->is_interface
+                && IssueBuffer::accepts(
+                    new UnimplementedAbstractMethod(
+                        'Method ' . $method_name_lc . ' is not defined on class ' .
+                        $this->fq_class_name . ', defined abstract in ' . $declaring_class_name,
+                        new CodeLocation(
+                            $this,
+                            $class->name ?? $class,
+                            $class_context->include_location,
+                            true,
+                        ),
+                    ),
+                    $storage->suppressed_issues + $this->getSuppressedIssues(),
+                )
+            ) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * @param PhpParser\Node\Stmt\Class_|PhpParser\Node\Stmt\Enum_ $class
+     */
+    private function checkImplementedInterfaces(
+        Context $class_context,
+        PhpParser\Node\Stmt $class,
+        Codebase $codebase,
+        string $fq_class_name,
+        ClassLikeStorage $storage,
+    ): bool {
+        $classlike_storage_provider = $codebase->classlike_storage_provider;
+
+        foreach ($class->implements as $interface_name) {
+            $fq_interface_name = self::getFQCLNFromNameObject(
+                $interface_name,
+                $this->source->getAliases(),
+            );
+
+            $fq_interface_name_lc = strtolower($fq_interface_name);
+
+            if ($codebase->store_node_types) {
+                $codebase->analyzer->addNodeReference(
+                    $this->getFilePath(),
+                    $interface_name,
+                    $codebase->classlikes->interfaceExists($fq_interface_name, null, $class_context)
+                        ? $fq_interface_name
+                        : '*'
+                            . ($interface_name instanceof PhpParser\Node\Name\FullyQualified
+                                ? '\\'
+                                : $this->getNamespace() . '-')
+                            . $interface_name->toString(),
+                );
+            }
+
+            $interface_location = new CodeLocation($this, $interface_name);
+
+            if (self::checkFullyQualifiedClassLikeName(
+                $this,
+                $fq_interface_name,
+                $interface_location,
+                $class_context,
+                $this->getSuppressedIssues(),
+                new ClassLikeNameOptions(required_at_runtime: true),
+            ) === false) {
+                return false;
+            }
+
+            if ($codebase->store_node_types && $fq_class_name) {
+                $bounds = $interface_location->getSelectionBounds();
+
+                $codebase->analyzer->addOffsetReference(
+                    $this->getFilePath(),
+                    $bounds[0],
+                    $bounds[1],
+                    $fq_interface_name,
+                );
+            }
+
+            $codebase->classlikes->handleClassLikeReferenceInMigration(
+                $codebase,
+                $this,
+                $interface_name,
+                $fq_interface_name,
+                null,
+            );
+
+            try {
+                $interface_storage = $classlike_storage_provider->get($fq_interface_name);
+            } catch (InvalidArgumentException) {
+                return false;
+            }
+
+            $code_location = new CodeLocation(
+                $this,
+                $interface_name,
+                $class_context->include_location,
+                true,
+            );
+
+            if (!$interface_storage->is_interface) {
+                IssueBuffer::maybeAdd(
+                    new UndefinedInterface(
+                        $fq_interface_name . ' is not an interface',
+                        $code_location,
+                        $fq_interface_name,
+                    ),
+                    $storage->suppressed_issues + $this->getSuppressedIssues(),
+                );
+            }
+
+            $this->checkTemplateParams(
+                $codebase,
+                $storage,
+                $interface_storage,
+                $code_location,
+                $storage->template_type_implements_count[$fq_interface_name_lc] ?? 0,
+            );
+        }
+
+        foreach ($storage->class_implements as $fq_interface_name_lc => $fq_interface_name) {
+            try {
+                $interface_storage = $classlike_storage_provider->get($fq_interface_name_lc);
+            } catch (InvalidArgumentException) {
+                return false;
+            }
+
+            $code_location = new CodeLocation(
+                $this,
+                $class->name ?? $class,
+                $class_context->include_location,
+                true,
+            );
+
+            if ($fq_interface_name_lc === 'traversable'
+                && !$storage->abstract
+                && !isset($storage->class_implements['iteratoraggregate'])
+                && !isset($storage->class_implements['iterator'])
+                && !isset($storage->parent_classes['pdostatement'])
+                && !isset($storage->parent_classes['ds\collection'])
+                && !isset($storage->parent_classes['domnodelist'])
+                && !isset($storage->parent_classes['dateperiod'])
+            ) {
+                IssueBuffer::maybeAdd(
+                    new InvalidTraversableImplementation(
+                        'Traversable should be implemented by implementing IteratorAggregate or Iterator',
+                        $code_location,
+                        $fq_class_name,
+                    ),
+                );
+            }
+
+            if ($fq_interface_name_lc === 'throwable'
+                && $codebase->analysis_php_version_id >= 7_00_00
+                && !$storage->abstract
+                && !isset($storage->parent_classes['exception'])
+                && !isset($storage->parent_classes['error'])
+            ) {
+                IssueBuffer::maybeAdd(
+                    new InvalidInterfaceImplementation(
+                        'Classes implementing Throwable should extend Exception or Error',
+                        $code_location,
+                        $fq_class_name,
+                    ),
+                );
+            }
+
+            if (($fq_interface_name_lc === 'unitenum'
+                    || $fq_interface_name_lc === 'backedenum')
+                && !$storage->is_enum
+                && $codebase->analysis_php_version_id >= 8_01_00
+            ) {
+                IssueBuffer::maybeAdd(
+                    new InvalidInterfaceImplementation(
+                        $fq_interface_name . ' cannot be implemented by classes',
+                        $code_location,
+                        $fq_class_name,
+                    ),
+                );
+            }
+
+            if ($interface_storage->deprecated) {
+                IssueBuffer::maybeAdd(
+                    new DeprecatedInterface(
+                        $fq_interface_name . ' is marked deprecated',
+                        $code_location,
+                        $fq_interface_name,
+                    ),
+                    $storage->suppressed_issues + $this->getSuppressedIssues(),
+                );
+            }
+
+            if ($fq_interface_name_lc === 'serializable'
+                && (!$codebase->methodExists($fq_class_name . '::__serialize')
+                    || !$codebase->methodExists($fq_class_name . '::__unserialize'))
+            ) {
+                IssueBuffer::maybeAdd(
+                    new DeprecatedInterface(
+                        PhpDeprecations::getDeprecatedSinceMessage(
+                            'Implementing Serializable without __serialize() and __unserialize()',
+                            8_01_00,
+                            null,
+                        ) . ', add them',
+                        $code_location,
+                        $fq_interface_name,
+                    ),
+                    $storage->suppressed_issues + $this->getSuppressedIssues(),
+                );
+            }
+
+            // a marker interface is pure without saying so, which caps none of its implementers' methods
+            if (!$interface_storage->is_marker_interface
+                && !Capabilities::allowsAnyOf($interface_storage->capabilities, $storage->capabilities)
+            ) {
+                IssueBuffer::maybeAdd(
+                    new ImmutableDependency(
+                        $fq_interface_name . ' is marked with @'
+                            . Capabilities::toClassAnnotation($interface_storage->capabilities) . ', but '
+                        . $fq_class_name . ' is not',
+                        $code_location,
+                        $fq_interface_name,
+                    ),
+                    $storage->suppressed_issues + $this->getSuppressedIssues(),
+                );
+            }
+
+            $codebase->analyzer->addMutableClass(
+                $storage->name,
+                $interface_storage->capabilities,
+            );
+
+            foreach ($interface_storage->methods as $interface_method_name_lc => $interface_method_storage) {
+                if ($interface_method_storage->visibility === self::VISIBILITY_PUBLIC) {
+                    $implementer_declaring_method_id = $codebase->methods->getDeclaringMethodId(
+                        new MethodIdentifier(
+                            $this->fq_class_name,
+                            $interface_method_name_lc,
+                        ),
+                    );
+
+                    $implementer_method_storage = null;
+                    $implementer_classlike_storage = null;
+
+                    if ($implementer_declaring_method_id) {
+                        $implementer_fq_class_name = $implementer_declaring_method_id->fq_class_name;
+                        $implementer_method_storage = $codebase->methods->getStorage(
+                            $implementer_declaring_method_id,
+                        );
+                        $implementer_classlike_storage = $classlike_storage_provider->get(
+                            $implementer_fq_class_name,
+                        );
+                    }
+
+                    if ($storage->is_enum) {
+                        if ($interface_method_name_lc === 'cases') {
+                            continue;
+                        }
+                        if ($storage->enum_type
+                            && in_array($interface_method_name_lc, ['from', 'tryfrom'], true)
+                        ) {
+                            continue;
+                        }
+                    }
+
+                    if (!$implementer_method_storage) {
+                        IssueBuffer::maybeAdd(
+                            new UnimplementedInterfaceMethod(
+                                'Method ' . $interface_method_name_lc . ' is not defined on class ' .
+                                $storage->name,
+                                $code_location,
+                            ),
+                            $storage->suppressed_issues + $this->getSuppressedIssues(),
+                        );
+
+                        return true;
+                    }
+
+                    $implementer_appearing_method_id = $codebase->methods->getAppearingMethodId(
+                        new MethodIdentifier(
+                            $this->fq_class_name,
+                            $interface_method_name_lc,
+                        ),
+                    );
+
+                    $implementer_visibility = $implementer_method_storage->visibility;
+
+                    if ($implementer_appearing_method_id
+                        && $implementer_appearing_method_id !== $implementer_declaring_method_id
+                    ) {
+                        $appearing_fq_class_name = $implementer_appearing_method_id->fq_class_name;
+                        $appearing_method_name = $implementer_appearing_method_id->method_name;
+
+                        $appearing_class_storage = $classlike_storage_provider->get(
+                            $appearing_fq_class_name,
+                        );
+
+                        if (isset($appearing_class_storage->trait_visibility_map[$appearing_method_name])) {
+                            $implementer_visibility
+                                = $appearing_class_storage->trait_visibility_map[$appearing_method_name];
+                        }
+                    }
+
+                    if ($implementer_visibility !== self::VISIBILITY_PUBLIC) {
+                        IssueBuffer::maybeAdd(
+                            new InaccessibleMethod(
+                                'Interface-defined method ' . $implementer_method_storage->cased_name
+                                . ' must be public in ' . $storage->name,
+                                $code_location,
+                            ),
+                            $storage->suppressed_issues + $this->getSuppressedIssues(),
+                        );
+
+                        return true;
+                    }
+
+                    if ($interface_method_storage->is_static && !$implementer_method_storage->is_static) {
+                        IssueBuffer::maybeAdd(
+                            new MethodSignatureMismatch(
+                                'Method ' . $implementer_method_storage->cased_name
+                                . ' should be static like '
+                                . $storage->name . '::' . $interface_method_storage->cased_name,
+                                $code_location,
+                            ),
+                            $implementer_method_storage->suppressed_issues,
+                        );
+
+                        return true;
+                    }
+
+                    if ($storage->abstract && $implementer_method_storage === $interface_method_storage) {
+                        continue;
+                    }
+
+                    MethodComparator::compare(
+                        $codebase,
+                        null,
+                        $implementer_classlike_storage ?? $storage,
+                        $interface_storage,
+                        $implementer_method_storage,
+                        $interface_method_storage,
+                        $this->fq_class_name,
+                        $implementer_visibility,
+                        $code_location,
+                        $implementer_method_storage->suppressed_issues,
+                        false,
+                    );
+                }
+            }
+        }
+
+        return true;
+    }
+
+    private function checkParentClass(
+        Class_ $class,
+        PhpParser\Node\Name $extended_class,
+        string $fq_class_name,
+        string $parent_fq_class_name,
+        ClassLikeStorage $storage,
+        Codebase $codebase,
+        ?Context $class_context,
+    ): void {
+        if (!$parent_fq_class_name) {
+            throw new UnexpectedValueException('Parent class should be filled in for ' . $fq_class_name);
+        }
+
+        $parent_reference_location = new CodeLocation($this, $extended_class);
+
+        if (self::checkFullyQualifiedClassLikeName(
+            $this->getSource(),
+            $parent_fq_class_name,
+            $parent_reference_location,
+            $class_context,
+            $storage->suppressed_issues + $this->getSuppressedIssues(),
+            new ClassLikeNameOptions(required_at_runtime: true),
+        ) === false) {
+            return;
+        }
+
+        if ($codebase->alter_code && $codebase->classes_to_move) {
+            $codebase->classlikes->handleClassLikeReferenceInMigration(
+                $codebase,
+                $this,
+                $extended_class,
+                $parent_fq_class_name,
+                null,
+            );
+        }
+
+        try {
+            $parent_class_storage = $codebase->classlike_storage_provider->get($parent_fq_class_name);
+
+            $code_location = new CodeLocation(
+                $this,
+                $extended_class,
+                $class_context->include_location ?? null,
+                true,
+            );
+
+            if ($parent_class_storage->is_trait || $parent_class_storage->is_interface) {
+                IssueBuffer::maybeAdd(
+                    new UndefinedClass(
+                        $parent_fq_class_name . ' is not a class',
+                        $code_location,
+                        $parent_fq_class_name . ' as class',
+                    ),
+                    $storage->suppressed_issues + $this->getSuppressedIssues(),
+                );
+            }
+
+            if ($parent_class_storage->final) {
+                IssueBuffer::maybeAdd(
+                    new InvalidExtendClass(
+                        'Class ' . $fq_class_name . ' may not inherit from final class ' . $parent_fq_class_name,
+                        $code_location,
+                        $fq_class_name,
+                    ),
+                    $storage->suppressed_issues + $this->getSuppressedIssues(),
+                );
+            }
+
+            if ($parent_class_storage->readonly && !$storage->readonly) {
+                IssueBuffer::maybeAdd(
+                    new InvalidExtendClass(
+                        'Non-readonly class ' . $fq_class_name . ' may not inherit from '
+                        . 'readonly class ' . $parent_fq_class_name,
+                        $code_location,
+                        $fq_class_name,
+                    ),
+                    $storage->suppressed_issues + $this->getSuppressedIssues(),
+                );
+            }
+
+            if ($parent_class_storage->deprecated) {
+                IssueBuffer::maybeAdd(
+                    new DeprecatedClass(
+                        'Class ' . $parent_fq_class_name . ' is marked as deprecated',
+                        $code_location,
+                        $parent_fq_class_name,
+                    ),
+                    $storage->suppressed_issues + $this->getSuppressedIssues(),
+                );
+            }
+
+            if (!NamespaceAnalyzer::isWithinAny($fq_class_name, $parent_class_storage->internal)) {
+                IssueBuffer::maybeAdd(
+                    new InternalClass(
+                        $parent_fq_class_name . ' is internal to '
+                            . InternalClass::listToPhrase($parent_class_storage->internal)
+                            . ' but called from ' . $fq_class_name,
+                        $code_location,
+                        $parent_fq_class_name,
+                    ),
+                    $storage->suppressed_issues + $this->getSuppressedIssues(),
+                );
+            }
+
+            if (!Capabilities::allowsAnyOf($parent_class_storage->capabilities, $storage->capabilities)) {
+                IssueBuffer::maybeAdd(
+                    new ImmutableDependency(
+                        $parent_fq_class_name . ' is marked with @'
+                            . Capabilities::toClassAnnotation($parent_class_storage->capabilities) . ', but '
+                        . $fq_class_name . ' is not',
+                        $code_location,
+                        $parent_fq_class_name,
+                    ),
+                    $storage->suppressed_issues + $this->getSuppressedIssues(),
+                );
+            } elseif (!Capabilities::allowsAnyOf($storage->capabilities, $parent_class_storage->capabilities)) {
+                IssueBuffer::maybeAdd(
+                    new MutableDependency(
+                        $fq_class_name . ' is marked with @'
+                            . Capabilities::toClassAnnotation($storage->capabilities) . ', but parent class '
+                        . $parent_fq_class_name . ' is not',
+                        $code_location,
+                        $parent_fq_class_name,
+                    ),
+                    $storage->suppressed_issues + $this->getSuppressedIssues(),
+                );
+            }
+
+            // the class is held to it all the same (see Populator), but should say so
+            if ($storage->inherits_taint_specialize && $parent_class_storage->taint_specialize) {
+                IssueBuffer::maybeAdd(
+                    new ImmutableDependency(
+                        $parent_fq_class_name . ' is marked with @psalm-taint-specialize, but '
+                            . $fq_class_name . ' is not',
+                        $code_location,
+                        $parent_fq_class_name,
+                    ),
+                    $storage->suppressed_issues + $this->getSuppressedIssues(),
+                );
+            }
+
+            if ($codebase->store_node_types) {
+                $codebase->analyzer->addNodeReference(
+                    $this->getFilePath(),
+                    $extended_class,
+                    $codebase->classlikes->classExists($parent_fq_class_name, null, $class_context)
+                        ? $parent_fq_class_name
+                        : '*'
+                            . ($extended_class instanceof PhpParser\Node\Name\FullyQualified
+                                ? '\\'
+                                : $this->getNamespace() . '-')
+                            . $extended_class->toString(),
+                );
+            }
+
+            $code_location = new CodeLocation(
+                $this,
+                $class->name ?: $class,
+                $class_context->include_location ?? null,
+                true,
+            );
+
+            $this->checkTemplateParams(
+                $codebase,
+                $storage,
+                $parent_class_storage,
+                $code_location,
+                $storage->template_type_extends_count[strtolower($parent_fq_class_name)] ?? 0,
+            );
+        } catch (InvalidArgumentException) {
+            // do nothing
+        }
+    }
+
+    private function checkEnum(): void
+    {
+        $storage = $this->storage;
+
+        $seen_values = [];
+        foreach ($storage->enum_cases as $case_name => $case_storage) {
+            try {
+                $case_value = $case_storage->resolveValue($this->getCodebase()->classlikes);
+            } catch (CircularReferenceException) {
+                IssueBuffer::maybeAdd(
+                    new CircularReference(
+                        'Enum case ' . $storage->name . '::' . $case_name . ' contains a circular reference',
+                        $case_storage->stmt_location,
+                    ),
+                );
+
+                continue;
+            }
+
+            if ($case_value !== null && $storage->enum_type === null) {
+                IssueBuffer::maybeAdd(
+                    new InvalidEnumCaseValue(
+                        'Case of a non-backed enum should not have a value',
+                        $case_storage->stmt_location,
+                        $storage->name,
+                    ),
+                );
+            } elseif ($case_value === null && $storage->enum_type !== null) {
+                IssueBuffer::maybeAdd(
+                    new InvalidEnumCaseValue(
+                        $case_storage->value instanceof UnresolvedConstantComponent
+                            ? 'Case of a backed enum should have either string or int value'
+                            : 'Case of a backed enum should have a value',
+                        $case_storage->stmt_location,
+                        $storage->name,
+                    ),
+                );
+            } elseif ($case_value !== null) {
+                if (($case_value instanceof TLiteralInt && $storage->enum_type === 'string')
+                    || ($case_value instanceof TLiteralString && $storage->enum_type === 'int')
+                ) {
+                    IssueBuffer::maybeAdd(
+                        new InvalidEnumCaseValue(
+                            'Enum case value type should be ' . $storage->enum_type,
+                            $case_storage->stmt_location,
+                            $storage->name,
+                        ),
+                    );
+                }
+            }
+
+            if ($case_value !== null) {
+                if (in_array($case_value->value, $seen_values, true)) {
+                    IssueBuffer::maybeAdd(
+                        new DuplicateEnumCaseValue(
+                            'Enum case values should be unique',
+                            $case_storage->stmt_location,
+                            $storage->name,
+                        ),
+                    );
+                } else {
+                    $seen_values[] = $case_value->value;
+                }
+            }
+        }
+    }
+
+    /**
+     * The type arguments a trait gives the class its `@psalm-require-extends` or `@psalm-require-implements` names must
+     * be the ones the class gives it, once the templates of the trait are bound by the `@use` of the class
+     */
+    private static function requirementTypeArgumentsAreMet(
+        Codebase $codebase,
+        ClassLikeStorage $storage,
+        ClassLikeStorage $trait_storage,
+        ?TGenericObject $required,
+    ): bool {
+        if ($required === null) {
+            return true;
+        }
+
+        $required_name = $codebase->classlikes->getUnAliasedName($required->value);
+        $required_storage = $codebase->classlike_storage_provider->get($required_name);
+        $given_params = $storage->template_extended_params[$required_storage->name] ?? null;
+
+        if ($given_params === null || $required_storage->template_types === null) {
+            return true;
+        }
+
+        $lower_bounds = [];
+
+        foreach ($storage->template_extended_params[$trait_storage->name] ?? [] as $template_name => $bound) {
+            $lower_bounds[$template_name][$trait_storage->name] = $bound;
+        }
+
+        $template_result = new TemplateResult([], $lower_bounds);
+
+        $expected_params = [];
+        $actual_params = [];
+
+        foreach (array_keys($required_storage->template_types) as $offset => $template_name) {
+            if (!isset($required->type_params[$offset], $given_params[$template_name])) {
+                return true;
+            }
+
+            $expected_params[] = TemplateInferredTypeReplacer::replace(
+                $required->type_params[$offset],
+                $template_result,
+                $codebase,
+            );
+            $actual_params[] = $given_params[$template_name];
+        }
+
+        if ($expected_params === [] || $actual_params === []) {
+            return true;
+        }
+
+        // as the arguments of a type are compared: by the variance the required class declares for each
+        return GenericTypeComparator::isContainedBy(
+            $codebase,
+            new TGenericObject($required_storage->name, $actual_params),
+            new TGenericObject($required_storage->name, $expected_params),
+        );
+    }
+}

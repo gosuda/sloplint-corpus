@@ -1,0 +1,502 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Psalm\Internal\Cli;
+
+use AssertionError;
+use Psalm\Exception\RefactorException;
+use Psalm\Internal\CliUtils;
+use Psalm\Internal\ErrorHandler;
+use Psalm\Internal\IncludeCollector;
+use Psalm\IssueBuffer;
+use Psalm\Report;
+
+use function array_key_exists;
+use function array_slice;
+use function chdir;
+use function count;
+use function end;
+use function explode;
+use function fwrite;
+use function gc_collect_cycles;
+use function gc_disable;
+use function in_array;
+use function is_array;
+use function microtime;
+use function preg_last_error_msg;
+use function preg_match;
+use function preg_split;
+use function str_ends_with;
+use function str_starts_with;
+use function strpos;
+use function strtolower;
+use function substr;
+use function token_get_all;
+use function trim;
+
+use const PHP_EOL;
+use const STDERR;
+use const T_STRING;
+
+// phpcs:disable PSR1.Files.SideEffects
+
+require_once __DIR__ . '/../ErrorHandler.php';
+require_once __DIR__ . '/../CliUtils.php';
+require_once __DIR__ . '/../Composer.php';
+require_once __DIR__ . '/../IncludeCollector.php';
+require_once __DIR__ . '/../../IssueBuffer.php';
+
+/**
+ * @internal
+ */
+final class Refactor
+{
+    private const IDENTIFIER = '[a-zA-Z_\\x80-\\xff][a-zA-Z0-9_\\x80-\\xff]*';
+    private const CLASS_NAME = '(?:' . self::IDENTIFIER . '\\\\)*' . self::IDENTIFIER;
+
+    /**
+     * Names PHP reserves for types, which are not keywords but still cannot name a class.
+     */
+    private const RESERVED_CLASS_NAMES = [
+        'bool', 'false', 'float', 'int', 'iterable', 'mixed', 'never', 'null', 'object', 'parent', 'self', 'string',
+        'true', 'void',
+    ];
+
+    public const LONG_OPTIONS = [
+        'help', 'debug', 'debug-by-line', 'debug-emitted-issues', 'config:', 'root:', 'monochrome',
+        'scan-threads:', 'threads:', 'memory-limit:', 'use-ini-defaults', 'move:', 'into:', 'rename:', 'to:',
+        'no-progress', 'no-cache', 'dry-run', 'php-version:',
+    ];
+
+    /** @param array<int,string> $argv */
+    public static function run(array $argv): void
+    {
+        CliUtils::checkRuntimeRequirements();
+        $argv = CliUtils::chosenByOperator($argv);
+
+        gc_collect_cycles();
+        gc_disable();
+
+        ErrorHandler::install($argv);
+
+        $args = array_slice($argv, 1);
+
+        $valid_short_options = ['m', 'h', 'r:', 'c:'];
+        $valid_long_options = self::LONG_OPTIONS;
+
+        // get options from command line
+        $options = CliUtils::getOptions($args, $valid_short_options, $valid_long_options);
+
+        // --refactor is an option of psalm, which forwards the call to psalm-refactor
+        CliUtils::rejectUnrecognisedOptions(
+            $args,
+            $valid_short_options,
+            $valid_long_options,
+            ['--refactor', '--into', '--to'],
+        );
+
+        CliUtils::syncShortOptions($options, [
+            'help' => 'h',
+            'monochrome' => 'm',
+            'config' => 'c',
+            'root' => 'r',
+        ]);
+
+        CliUtils::rejectSeveralConfigs($options);
+
+        if (array_key_exists('h', $options)) {
+            echo <<<HELP
+            Usage:
+                psalm-refactor [options] [symbol1] into [symbol2]
+
+            Options:
+                -h, --help
+                    Display this help message
+
+                --debug, --debug-by-line, --debug-emitted-issues
+                    Debug information
+
+                -m, --monochrome
+                    Enable monochrome output.
+                    Auto-enabled when NO_COLOR is set to a non-empty value, when
+                    TERM=dumb, when stdout is not a terminal, or when an AI coding
+                    agent is driving the shell.
+                    FORCE_COLOR set to a non-empty value forces colors on instead.
+
+                --no-progress
+                    Disable the progress indicator.
+                    Auto-enabled when an AI coding agent is driving the shell outside CI.
+
+                -c, --config=psalm.xml
+                    Path to a psalm.xml configuration file. Run psalm --init to create one.
+
+                -r, --root
+                    If running Psalm globally you'll need to specify a project root. Defaults to cwd
+
+                --threads=INT|auto
+                    If greater than one, Psalm will run the scan and analysis on multiple threads,
+                    speeding things up.
+                    `auto` (the default) uses the threads setting of the config, or else one thread per CPU core.
+
+                --scan-threads=INT|auto
+                    If greater than one, Psalm will run the scan on multiple threads, speeding things up
+                    (if specified, takes priority over the --threads flag).
+                    `auto` (the default) uses the scanThreads setting of the config, or else one thread per CPU core.
+
+                --use-ini-defaults
+                    Use PHP-provided ini defaults for memory and error display
+
+                --memory-limit=LIMIT
+                    Use a specific memory limit. Cannot be combined with --use-ini-defaults
+
+                --move "[Identifier]" --into "[Class]"
+                    Moves the specified item into the class. More than one item can be moved into a class
+                    by passing a comma-separated list of values e.g.
+
+                    --move "Ns\Foo::bar,Ns\Foo::baz" --into "Biz\Bang\DestinationClass"
+
+                --no-cache
+                    Runs Psalm without using cache
+
+                --php-version=PHP_MAJOR_VERSION.PHP_MINOR_VERSION
+                    The PHP version of the code. Defaults to the phpVersion of the config, else to the
+                    require.php of composer.json
+
+                --dry-run
+                    Prints the diff of the changes and doesn't write them. Exits with code 2 if there are any.
+
+                --rename "[Identifier]" --to "[NewIdentifier]"
+                    Renames a specified item (e.g. method) and updates all references to it that Psalm can
+                    identify.
+
+            HELP;
+
+            exit;
+        }
+
+        CliUtils::setMemoryLimit($options);
+
+        $current_dir = CliUtils::getCurrentDir($options);
+
+        $vendor_dir = CliUtils::getVendorDir($current_dir);
+
+        // capture environment before registering autoloader (it may destroy it)
+        IssueBuffer::captureServer($_SERVER);
+
+        $include_collector = new IncludeCollector();
+        $autoloaders = CliUtils::loadAutoloaders(
+            $include_collector,
+            $current_dir,
+            isset($options['r']),
+            $vendor_dir,
+        );
+
+        // If Xdebug is enabled, restart without it
+        CliUtils::createRestarter('PSALTER')->check();
+
+        $path_to_config = CliUtils::getPathToConfig($options);
+
+        // `--move=X` is the same as `--move X`.
+        $args = [];
+        $expects_destination = false;
+
+        foreach (CliUtils::getArguments() as $arg) {
+            $separator = strpos($arg, '=');
+
+            if ($separator !== false) {
+                $option = substr($arg, 0, $separator);
+
+                if (in_array($option, ['--move', '--into', '--rename', '--to'], true)) {
+                    $value_start = $separator + 1;
+                    if (($option === '--into' || $option === '--to') && substr($arg, $value_start, 1) === '\\') {
+                        ++$value_start;
+                    }
+
+                    $args[] = $option;
+                    $args[] = substr($arg, $value_start);
+                    $expects_destination = false;
+                    continue;
+                }
+            }
+
+            $args[] = $expects_destination && str_starts_with($arg, '\\') ? substr($arg, 1) : $arg;
+            $expects_destination = $arg === '--into' || $arg === '--to';
+        }
+
+        $operation = null;
+        $last_arg = null;
+
+        $to_refactor = [];
+
+        $expects_a_value = static fn(string $operation): string
+            => ($operation === 'move_into' ? '--into' : '--to') . ' expects a value' . PHP_EOL;
+
+        $skips_a_value = false;
+
+        foreach ($args as $arg) {
+            // the value of an option such as `--threads 4`; one that is an existing path is already left out
+            if ($skips_a_value && !str_starts_with($arg, '-')) {
+                $skips_a_value = false;
+                continue;
+            }
+
+            $skips_a_value = false;
+
+            if (($operation === 'move_into' || $operation === 'rename_to') && str_starts_with($arg, '-')) {
+                fwrite(STDERR, $expects_a_value($operation));
+                exit(1);
+            }
+
+            if ($arg === '--move') {
+                $operation = 'move';
+                continue;
+            }
+
+            if ($arg === '--into') {
+                if ($operation !== 'move' || !$last_arg) {
+                    fwrite(STDERR, '--into is not expected here' . PHP_EOL);
+                    exit(1);
+                }
+
+                $operation = 'move_into';
+                continue;
+            }
+
+            if ($arg === '--rename') {
+                $operation = 'rename';
+                continue;
+            }
+
+            if ($arg === '--to') {
+                if ($operation !== 'rename' || !$last_arg) {
+                    fwrite(STDERR, '--to is not expected here' . PHP_EOL);
+                    exit(1);
+                }
+
+                $operation = 'rename_to';
+
+                continue;
+            }
+
+            if (str_starts_with($arg, '-')) {
+                $operation = null;
+                $skips_a_value = in_array(substr($arg, 2) . ':', self::LONG_OPTIONS, true);
+                continue;
+            }
+
+            if ($operation === 'move_into' || $operation === 'rename_to') {
+                if (!$last_arg) {
+                    fwrite(STDERR, 'Expecting a previous argument' . PHP_EOL);
+                    exit(1);
+                }
+
+                if (trim($arg) === '') {
+                    fwrite(STDERR, $expects_a_value($operation));
+                    exit(1);
+                }
+
+                if ($operation === 'move_into') {
+                    $last_arg_parts = preg_split('/, ?/', $last_arg);
+                    if ($last_arg_parts === false) {
+                        throw new AssertionError(preg_last_error_msg());
+                    }
+
+                    foreach ($last_arg_parts as $listed_source) {
+                        $last_arg_part = self::stripLeadingBackslash($listed_source);
+                        if (strpos($last_arg_part, '::')) {
+                            [, $identifier_name] = explode('::', $last_arg_part);
+                            $destination = $arg . '::' . $identifier_name;
+                        } else {
+                            $namespace_parts = explode('\\', $last_arg_part);
+                            $class_name = end($namespace_parts);
+                            $destination = $arg . '\\' . $class_name;
+                        }
+
+                        self::exitOnShapeError($last_arg_part, $destination);
+                        $to_refactor[$last_arg_part] = $destination;
+                    }
+                } else {
+                    $source = self::stripLeadingBackslash($last_arg);
+                    self::exitOnShapeError($source, $arg);
+                    $to_refactor[$source] = $arg;
+                }
+
+                $last_arg = null;
+                $operation = null;
+                continue;
+            }
+
+            if ($operation === 'move' || $operation === 'rename') {
+                $last_arg = $arg;
+
+                continue;
+            }
+
+            fwrite(STDERR, 'Unexpected argument "' . $arg . '"' . PHP_EOL);
+            exit(1);
+        }
+
+        if ($operation === 'move_into' || $operation === 'rename_to') {
+            fwrite(STDERR, $expects_a_value($operation));
+            exit(1);
+        }
+
+        if (!$to_refactor) {
+            fwrite(STDERR, 'No --move or --rename arguments supplied' . PHP_EOL);
+            exit(1);
+        }
+
+        $config = CliUtils::initializeConfig(
+            $path_to_config,
+            $current_dir,
+            Report::TYPE_CONSOLE,
+            $autoloaders,
+        );
+
+        if (isset($options['no-cache'])) {
+            $config->cache_directory = null;
+        }
+
+        $config->setIncludeCollector($include_collector);
+
+        if ($config->resolve_from_config_file) {
+            $current_dir = $config->base_dir;
+            chdir($current_dir);
+        }
+
+        $project_analyzer = CliUtils::createAlterProjectAnalyzer(
+            $config,
+            $options,
+            $current_dir,
+            CliUtils::runningInCI(),
+        );
+
+        $project_analyzer->refactorCodeAfterCompletion($to_refactor);
+
+        if (array_key_exists('dry-run', $options)) {
+            $project_analyzer->dry_run = true;
+            $project_analyzer->show_diff = true;
+        }
+
+        $start_time = microtime(true);
+
+        try {
+            $project_analyzer->check($current_dir);
+        } catch (RefactorException $e) {
+            fwrite(STDERR, $e->getMessage() . PHP_EOL);
+            exit(1);
+        }
+
+        IssueBuffer::finish($project_analyzer, false, $start_time);
+    }
+
+    /**
+     * @psalm-pure
+     */
+    private static function stripLeadingBackslash(string $name): string
+    {
+        return str_starts_with($name, '\\') ? substr($name, 1) : $name;
+    }
+
+    /**
+     * @psalm-pure
+     */
+    private static function isReservedClassName(string $name): bool
+    {
+        $tokens = token_get_all('<?php ' . $name);
+
+        return count($tokens) !== 2
+            || !is_array($tokens[1])
+            || $tokens[1][0] !== T_STRING
+            || in_array(strtolower($name), self::RESERVED_CLASS_NAMES, true);
+    }
+
+    private static function exitOnShapeError(string $source, string $destination): void
+    {
+        $shape_error = self::getShapeError($source, $destination);
+        if ($shape_error !== null) {
+            fwrite(STDERR, $shape_error . PHP_EOL);
+            exit(1);
+        }
+    }
+
+    /**
+     * Checks that a refactor destination has the same shape as its source, before any scanning.
+     *
+     * @psalm-pure
+     */
+    private static function getShapeError(string $source, string $destination): ?string
+    {
+        $class = '/^' . self::CLASS_NAME . '$/D';
+        $member = '/^' . self::IDENTIFIER . '$/D';
+        $property = '/^\\$' . self::IDENTIFIER . '$/D';
+
+        if (str_ends_with($source, '*')) {
+            $prefix = '/^(?:' . self::IDENTIFIER . '\\\\)*(?:' . self::IDENTIFIER . ')?$/D';
+            $source_prefix = substr($source, 0, -1);
+            if ($source_prefix === '' || !preg_match($prefix, $source_prefix)) {
+                return 'Invalid refactor source ' . $source;
+            }
+
+            $destination_prefix = substr($destination, 0, -1);
+            if (!str_ends_with($destination, '*')
+                || $destination_prefix === ''
+                || !preg_match($prefix, $destination_prefix)
+            ) {
+                return 'Destination for ' . $source . ' must be a wildcard like Foo\\*, got ' . $destination;
+            }
+
+            return null;
+        }
+
+        $source_parts = explode('::', $source);
+        $destination_parts = explode('::', $destination);
+
+        if (count($source_parts) === 1) {
+            if (!preg_match($class, $source)) {
+                return 'Invalid refactor source ' . $source;
+            }
+
+            if (!preg_match($class, $destination)) {
+                return 'Destination for ' . $source . ' must be a class name like Foo\\Bar, got ' . $destination;
+            }
+
+            $destination_segments = explode('\\', $destination);
+            $short_name = end($destination_segments);
+            if (self::isReservedClassName($short_name)) {
+                return 'Cannot use ' . $short_name . ' as a class name as it is reserved';
+            }
+
+            return null;
+        }
+
+        if (count($source_parts) !== 2) {
+            return 'Invalid refactor source ' . $source;
+        }
+
+        [$source_class, $source_member] = $source_parts;
+        $is_property = str_starts_with($source_member, '$');
+        $member_pattern = $is_property ? $property : $member;
+
+        if (!preg_match($class, $source_class) || !preg_match($member_pattern, $source_member)) {
+            return 'Invalid refactor source ' . $source;
+        }
+
+        if (count($destination_parts) !== 2
+            || !preg_match($class, $destination_parts[0])
+            || !preg_match($member_pattern, $destination_parts[1])
+        ) {
+            return 'Destination for ' . $source . ' must be of the form '
+                . ($is_property ? 'Foo\\Bar::$baz' : 'Foo\\Bar::baz') . ', got ' . $destination;
+        }
+
+        $destination_segments = explode('\\', $destination_parts[0]);
+        $short_name = end($destination_segments);
+        if (self::isReservedClassName($short_name)) {
+            return 'Cannot use ' . $short_name . ' as a class name as it is reserved';
+        }
+
+        return null;
+    }
+}

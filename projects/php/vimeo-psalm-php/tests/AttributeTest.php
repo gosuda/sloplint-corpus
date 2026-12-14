@@ -1,0 +1,1318 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Psalm\Tests;
+
+use Override;
+use Psalm\Context;
+use Psalm\IssueBuffer;
+use Psalm\Tests\Traits\InvalidCodeAnalysisTestTrait;
+use Psalm\Tests\Traits\ValidCodeAnalysisTestTrait;
+
+use const DIRECTORY_SEPARATOR;
+
+final class AttributeTest extends TestCase
+{
+    use InvalidCodeAnalysisTestTrait;
+    use ValidCodeAnalysisTestTrait;
+
+    public function testStubsWithDifferentAttributes(): void
+    {
+        $this->addStubFile(
+            'stubOne.phpstub',
+            '<?php
+                #[Attribute]
+                class Attr {}
+
+                #[Attr]
+                class Foo {}
+            ',
+        );
+
+        $this->addFile(
+            'somefile.php',
+            '<?php
+                class Foo {}
+            ',
+        );
+
+        $this->analyzeFile('somefile.php', new Context());
+    }
+
+    public function testDeprecatedTraitMessageMatchesPhp(): void
+    {
+        $this->project_analyzer->getConfig()->throw_exception = false;
+        $this->project_analyzer->setPhpVersion('8.5', 'tests');
+        $file_path = self::$src_dir_path . 'somefile.php';
+
+        $this->addFile(
+            $file_path,
+            '<?php
+                #[\Deprecated("use V", "1.0")]
+                trait Positional {}
+
+                #[\Deprecated(since: "1.0", message: "use W")]
+                trait Named {}
+
+                #[\Deprecated("")]
+                trait EmptyMessage {}
+
+                #[\Deprecated(since: "2.0")]
+                trait SinceOnly {}
+
+                final class U {
+                    use Positional, Named, EmptyMessage, SinceOnly;
+                }',
+        );
+        $this->analyzeFile($file_path, new Context());
+
+        $messages = [];
+        foreach (IssueBuffer::getIssuesDataForFile($file_path) as $issue) {
+            if ($issue->type === 'DeprecatedTrait') {
+                $messages[] = $issue->message;
+            }
+        }
+
+        $this->assertSame(
+            [
+                'Trait Positional is deprecated, use V',
+                'Trait Named is deprecated, use W',
+                'Trait EmptyMessage is deprecated',
+                'Trait SinceOnly is deprecated',
+            ],
+            $messages,
+        );
+    }
+
+    /**
+     * @psalm-pure
+     */
+    #[Override]
+    public static function providerValidCodeParse(): iterable
+    {
+        return [
+            'getAttributesOfAUnionOfAttributeClasses' => [
+                'code' => '<?php
+                    #[Attribute(Attribute::TARGET_METHOD)]
+                    final class OnMethod {}
+
+                    #[Attribute(Attribute::TARGET_CLASS)]
+                    final class OnClass {}
+
+                    #[OnClass]
+                    final class X {}
+
+                    /** @param OnMethod::class|OnClass::class $c */
+                    function f(string $c): void {
+                        (new ReflectionClass(X::class))->getAttributes($c);
+                    }',
+                'assertions' => [],
+                'ignored_issues' => [],
+                'php_version' => '8.0',
+            ],
+            'attributeOfTheClassConstantTargetOnClassConstants' => [
+                'code' => '<?php
+                    #[Attribute(Attribute::TARGET_CLASS_CONSTANT)]
+                    final class OnConst {}
+
+                    final class K {
+                        #[OnConst]
+                        public const C = 1;
+
+                        #[OnConst]
+                        public const D = 2, E = 3;
+                    }
+                    echo K::C . K::D . K::E;',
+            ],
+            'classAndPropertyAttributesExists' => [
+                'code' => '<?php
+                    namespace Foo;
+
+                    #[\Attribute(\Attribute::TARGET_CLASS)]
+                    class Table {
+                        public function __construct(public string $name) {}
+                    }
+
+                    #[\Attribute(\Attribute::TARGET_PROPERTY)]
+                    class Column {
+                        public function __construct(public string $name) {}
+                    }
+
+                    #[Table(name: "videos")]
+                    class Video {
+                        #[Column(name: "id")]
+                        public string $id = "";
+
+                        #[Column(name: "title")]
+                        public string $name = "";
+                    }
+
+                    #[Table(name: "users")]
+                    class User {
+                        public function __construct(
+                            #[Column(name: "id")]
+                            public string $id,
+
+                            #[Column(name: "name")]
+                            public string $name = "",
+                        ) {}
+                    }',
+                'assertions' => [],
+                'ignored_issues' => [],
+                'php_version' => '8.0',
+            ],
+            'functionAttributeExists' => [
+                'code' => '<?php
+                    namespace {
+                        #[Attribute(Attribute::TARGET_CLASS | Attribute::TARGET_FUNCTION | Attribute::TARGET_PARAMETER)]
+                        class Deprecated {}
+                    }
+
+                    namespace Foo\Bar {
+                        #[\Deprecated]
+                        function foo() : void {}
+                    }',
+            ],
+            'paramAttributeExists' => [
+                'code' => '<?php
+                    namespace {
+                        #[Attribute(Attribute::TARGET_CLASS | Attribute::TARGET_FUNCTION | Attribute::TARGET_PARAMETER)]
+                        class Deprecated {}
+                    }
+
+                    namespace Foo\Bar {
+                        function foo(#[\Deprecated] string $foo) : void {}
+                    }',
+            ],
+            'testReflectingClass' => [
+                'code' => '<?php
+                    abstract class BaseAttribute {
+                        public function __construct(public string $name) {}
+                    }
+
+                    #[Attribute(Attribute::TARGET_CLASS)]
+                    class Table extends BaseAttribute {}
+
+                    /** @param class-string $s */
+                    function foo(string $s) : void {
+                        foreach ((new ReflectionClass($s))->getAttributes(BaseAttribute::class, 2) as $attr) {
+                            $attribute = $attr->newInstance();
+                            echo $attribute->name;
+                        }
+                    }',
+                'assertions' => [],
+                'ignored_issues' => [],
+                'php_version' => '8.0',
+            ],
+            'testReflectingAllAttributes' => [
+                'code' => '<?php
+                    /** @var class-string $a */
+                    $cs = stdClass::class;
+
+                    $a = new ReflectionClass($cs);
+                    $b = $a->getAttributes();
+                    ',
+                'assertions' => [
+                    '$b' => 'list<ReflectionAttribute<object>>',
+                ],
+                'ignored_issues' => [],
+                'php_version' => '8.0',
+            ],
+            'convertKeyedArray' => [
+                'code' => '<?php
+                    #[Attribute(Attribute::TARGET_CLASS)]
+                    class Route {
+                        private $methods = [];
+                        /**
+                         * @param string[] $methods
+                         */
+                        public function __construct(array $methods = []) {
+                            $this->methods = $methods;
+                        }
+                    }
+                    #[Route(methods: ["GET"])]
+                    class HealthController
+                    {}',
+            ],
+            'allowsRepeatableFlag' => [
+                'code' => '<?php
+                    #[Attribute(Attribute::TARGET_ALL|Attribute::IS_REPEATABLE)] // results in int(127)
+                    class A {}
+                ',
+            ],
+            'allowsClassString' => [
+                'code' => '<?php
+
+                    #[Attribute(Attribute::TARGET_CLASS)]
+                    class Foo
+                    {
+                        /**
+                         * @param class-string<Baz> $_className
+                         */
+                        public function __construct(string $_className)
+                        {
+                        }
+                    }
+
+                    #[Foo(_className: Baz::class)]
+                    class Baz {}',
+            ],
+            'allowsClassStringFromDifferentNamespace' => [
+                'code' => '<?php
+
+                    namespace NamespaceOne {
+                        use Attribute;
+
+                        #[Attribute(Attribute::TARGET_CLASS)]
+                        class FooAttribute
+                        {
+                            /** @var class-string */
+                            private string $className;
+
+                            /**
+                             * @param class-string<FoobarInterface> $className
+                             */
+                            public function __construct(string $className)
+                            {
+                                $this->className = $className;
+                            }
+                        }
+
+                        interface FoobarInterface {}
+
+                        class Bar implements FoobarInterface {}
+                    }
+
+                    namespace NamespaceTwo {
+                        use NamespaceOne\FooAttribute;
+                        use NamespaceOne\Bar as ZZ;
+
+                        #[FooAttribute(className: ZZ::class)]
+                        class Baz {}
+                    }
+                ',
+            ],
+            'returnTypeWillChange7.1' => [
+                'code' => '<?php
+
+                    namespace Rabus\PsalmReturnTypeWillChange;
+
+                    use EmptyIterator;
+                    use IteratorAggregate;
+                    use ReturnTypeWillChange;
+
+                    /**
+                     * @psalm-suppress MissingTemplateParam
+                     */
+                    final class EmptyCollection implements IteratorAggregate
+                    {
+                        #[ReturnTypeWillChange]
+                        public function getIterator()
+                        {
+                            return new EmptyIterator();
+                        }
+                    }',
+                'assertions' => [],
+                'ignored_issues' => [],
+                'php_version' => '7.1',
+            ],
+            'returnTypeWillChange8.1' => [
+                'code' => '<?php
+
+                    namespace Rabus\PsalmReturnTypeWillChange;
+
+                    use EmptyIterator;
+                    use IteratorAggregate;
+                    use ReturnTypeWillChange;
+
+                    /**
+                     * @psalm-suppress MissingTemplateParam
+                     */
+                    final class EmptyCollection implements IteratorAggregate
+                    {
+                        #[ReturnTypeWillChange]
+                        public function getIterator()
+                        {
+                            return new EmptyIterator();
+                        }
+                    }',
+                'assertions' => [],
+                'ignored_issues' => [],
+                'php_version' => '8.1',
+            ],
+            'returnTypeWillChangeOnOverrideOfUserDefinedMethodWithoutReturnType' => [
+                'code' => '<?php
+                    class A {
+                        /** @return int */
+                        public function run() {
+                            return 1;
+                        }
+                    }
+
+                    final class B extends A {
+                        #[ReturnTypeWillChange]
+                        public function run(): int {
+                            return 1;
+                        }
+                    }',
+                'assertions' => [],
+                'ignored_issues' => ['MissingOverrideAttribute'],
+                'php_version' => '8.1',
+            ],
+            'returnTypeWillChangeOnMethodAlsoOverridingNativeTentativeMethod' => [
+                'code' => '<?php
+                    interface TextOffset {
+                        public function getOffset(): string;
+                    }
+
+                    final class D extends DateTimeImmutable implements TextOffset {
+                        /** @psalm-capabilities read-props */
+                        #[ReturnTypeWillChange]
+                        public function getOffset(): string {
+                            return "+00:00";
+                        }
+                    }',
+                'assertions' => [],
+                'ignored_issues' => ['MissingOverrideAttribute', 'ImplementedReturnTypeMismatch'],
+                'php_version' => '8.1',
+            ],
+            'allowDynamicProperties' => [
+                'code' => '<?php
+
+                    namespace AllowDynamicPropertiesAttribute;
+
+                    use AllowDynamicProperties;
+
+                    #[AllowDynamicProperties]
+                    class Foo
+                    {}
+                ',
+                'assertions' => [],
+                'ignored_issues' => [],
+                'php_version' => '8.2',
+            ],
+            'sensitiveParameter' => [
+                'code' => '<?php
+
+                    namespace SensitiveParameter;
+
+                    use SensitiveParameter;
+
+                    class HelloWorld {
+                        public function __construct(
+                            #[SensitiveParameter] string $password
+                        ) {}
+                    }
+                ',
+                'assertions' => [],
+                'ignored_issues' => [],
+                'php_version' => '8.2',
+            ],
+            'overrideAttributeOnMethod' => [
+                'code' => '<?php
+
+                    namespace OverrideAttributeOnMethod;
+
+                    class ParentClass {
+                        public function foo(): void {}
+                    }
+
+                    class ChildClass extends ParentClass {
+                        #[\Override]
+                        public function foo(): void {}
+                    }
+                ',
+                'assertions' => [],
+                'ignored_issues' => [],
+                'php_version' => '8.3',
+            ],
+            'overrideAttributeOnProperty' => [
+                'code' => '<?php
+
+                    namespace OverrideAttributeOnProperty;
+
+                    class ParentClass {
+                        protected int $foo = 1;
+                    }
+
+                    class ChildClass extends ParentClass {
+                        #[\Override]
+                        protected int $foo = 2;
+                    }
+                ',
+                'assertions' => [],
+                'ignored_issues' => [],
+                'php_version' => '8.5',
+            ],
+            'overrideAttributeOnPromotedProperty' => [
+                'code' => '<?php
+
+                    namespace OverrideAttributeOnPromotedProperty;
+
+                    class ParentClass {
+                        protected int $foo = 1;
+                    }
+
+                    class ChildClass extends ParentClass {
+                        public function __construct(
+                            #[\Override] protected int $foo = 2
+                        ) {}
+                    }
+                ',
+                'assertions' => [],
+                'ignored_issues' => [],
+                'php_version' => '8.5',
+            ],
+            'userDefinedOverrideAttributeOnClassConstant' => [
+                'code' => '<?php
+                    #[Attribute(Attribute::TARGET_CLASS_CONSTANT)]
+                    class Override {}
+
+                    class C {
+                        #[Override]
+                        public const int K = 1;
+                    }
+                ',
+                'assertions' => [],
+                'ignored_issues' => [],
+                'php_version' => '8.2',
+            ],
+            'attributeOnEnumCase' => [
+                'code' => '<?php
+                    #[Attribute(Attribute::TARGET_CLASS_CONSTANT)]
+                    final class OnConst {}
+
+                    enum E {
+                        #[OnConst]
+                        #[\Deprecated]
+                        case A;
+                    }
+                ',
+                'assertions' => [],
+                'ignored_issues' => [],
+                'php_version' => '8.4',
+            ],
+            'getAttributesOfOverrideOnClassConstantInPhp86' => [
+                'code' => '<?php
+                    class Foo
+                    {
+                        public const string BAR = "baz";
+                    }
+
+                    $r = new ReflectionClassConstant(Foo::class, "BAR");
+                    $r->getAttributes(\Override::class);
+                ',
+                'assertions' => [],
+                'ignored_issues' => [],
+                'php_version' => '8.6',
+            ],
+            'delayedTargetValidationDefersInternalAttributeTarget' => [
+                'code' => '<?php
+                    #[\DelayedTargetValidation]
+                    #[\Override]
+                    final class Delayed {}
+                ',
+                'assertions' => [],
+                'ignored_issues' => [],
+                'php_version' => '8.5',
+            ],
+            'delayedTargetValidationInSeparateGroupAfterInternalAttribute' => [
+                'code' => '<?php
+                    class A {
+                        #[\NoDiscard]
+                        #[\DelayedTargetValidation]
+                        public int $foo = 1;
+                    }
+                ',
+                'assertions' => [],
+                'ignored_issues' => [],
+                'php_version' => '8.5',
+            ],
+            'delayedTargetValidationDefersAttributeAttributeTarget' => [
+                'code' => '<?php
+                    #[\DelayedTargetValidation]
+                    #[\Attribute]
+                    function f(): void {}
+                ',
+                'assertions' => [],
+                'ignored_issues' => [],
+                'php_version' => '8.5',
+            ],
+            'createObjectAsAttributeArg' => [
+                'code' => '<?php
+                    #[Attribute]
+                    class B
+                    {
+                        public function __construct(?array $listOfB = null) {}
+                    }
+
+                    #[Attribute(Attribute::TARGET_CLASS)]
+                    class A
+                    {
+                        /**
+                         * @param B[] $listOfB
+                         */
+                        public function __construct(?array $listOfB = null) {}
+                    }
+
+                    #[A([new B])]
+                    class C {}
+                ',
+            ],
+            'selfInClassAttribute' => [
+                'code' => '<?php
+                    #[Attribute]
+                    class SomeAttr
+                    {
+                        /** @param class-string $class */
+                        public function __construct(string $class) {}
+                    }
+
+                    #[SomeAttr(self::class)]
+                    class A
+                    {
+                        #[SomeAttr(self::class)]
+                        public const CONST = "const";
+
+                        #[SomeAttr(self::class)]
+                        public string $foo = "bar";
+
+                        #[SomeAttr(self::class)]
+                        public function baz(): void {}
+                    }
+                ',
+            ],
+            'parentInClassAttribute' => [
+                'code' => '<?php
+                    #[Attribute]
+                    class SomeAttr
+                    {
+                        /** @param class-string $class */
+                        public function __construct(string $class) {}
+                    }
+
+                    class A {}
+
+                    #[SomeAttr(parent::class)]
+                    class B extends A
+                    {
+                        #[SomeAttr(parent::class)]
+                        public const CONST = "const";
+
+                        #[SomeAttr(parent::class)]
+                        public string $foo = "bar";
+
+                        #[SomeAttr(parent::class)]
+                        public function baz(): void {}
+                    }
+                ',
+            ],
+            'selfInInterfaceAttribute' => [
+                'code' => '<?php
+                    #[Attribute]
+                    class SomeAttr
+                    {
+                        /** @param class-string $class */
+                        public function __construct(string $class) {}
+                    }
+
+                    #[SomeAttr(self::class)]
+                    interface C
+                    {
+                        #[SomeAttr(self::class)]
+                        public const CONST = "const";
+
+                        #[SomeAttr(self::class)]
+                        public function baz(): void {}
+                    }
+                ',
+            ],
+            'allowBothParamAndPropertyAttributesForPromotedProperties' => [
+                'code' => '<?php
+                    #[Attribute(Attribute::TARGET_PARAMETER)]
+                    class Foo {}
+
+                    #[Attribute(Attribute::TARGET_PROPERTY)]
+                    class Bar {}
+
+                    class Baz
+                    {
+                        public function __construct(#[Foo, Bar] private int $test) {}
+                    }
+                ',
+                'assertions' => [],
+                'ignored_issues' => [],
+                'php_version' => '8.0',
+            ],
+            'multipleAttributesInMultipleGroups' => [
+                'code' => '<?php
+                    #[Attribute]
+                    class A {}
+                    #[Attribute]
+                    class B {}
+                    #[Attribute]
+                    class C {}
+                    #[Attribute]
+                    class D {}
+
+                    #[A, B]
+                    #[C, D]
+                    class Foo {}
+                ',
+            ],
+            'propertyLevelSuppression' => [
+                'code' => '<?php
+                    #[Attribute(Attribute::TARGET_CLASS)]
+                    class ClassAttr {}
+
+                    class Foo
+                    {
+                        /** @psalm-suppress InvalidAttribute */
+                        #[ClassAttr]
+                        public string $bar = "baz";
+                    }
+                ',
+            ],
+            'invalidAttributeDoesntCrash' => [
+                'code' => '<?php
+                    /** @psalm-suppress InvalidScalarArgument */
+                    #[Attribute("foobar")]
+                    class Foo {}
+
+                    #[Foo]
+                    class Bar {}
+                ',
+            ],
+            'dontCrashWhenRedefiningStubbedMethodWithFewerParams' => [
+                'code' => '<?php
+                    if (!class_exists(ArrayObject::class)) {
+                        class ArrayObject
+                        {
+                            public function __construct() {}
+                        }
+                    }
+                ',
+            ],
+        ];
+    }
+
+    /**
+     * @psalm-pure
+     */
+    #[Override]
+    public static function providerInvalidCodeParse(): iterable
+    {
+        return [
+            'missingAttributeOnClassConstant' => [
+                'code' => '<?php
+                    final class K {
+                        #[\Nope]
+                        public const C = 1;
+                    }',
+                'error_message' => 'UndefinedAttributeClass - src' . DIRECTORY_SEPARATOR . 'somefile.php:3:27',
+            ],
+            'attributeOfAnotherTargetOnEnumCase' => [
+                'code' => '<?php
+                    #[Attribute(Attribute::TARGET_METHOD)]
+                    final class OnlyMethod {}
+
+                    enum E {
+                        #[OnlyMethod]
+                        case A;
+                    }
+                ',
+                'error_message' => 'InvalidAttribute - src' . DIRECTORY_SEPARATOR . 'somefile.php:6:27 - Attribute OnlyMethod cannot be used on a class constant',
+                'error_levels' => [],
+                'php_version' => '8.1',
+            ],
+            'overrideAttributeOnEnumCaseBeforePhp86' => [
+                'code' => '<?php
+                    enum E {
+                        #[\Override]
+                        case A;
+                    }
+                ',
+                'error_message' => 'InvalidAttribute - src' . DIRECTORY_SEPARATOR . 'somefile.php:3:27 - Attribute Override cannot be used on a class constant',
+                'error_levels' => [],
+                'php_version' => '8.5',
+            ],
+            'attributeOfAnotherTargetOnClassConstant' => [
+                'code' => '<?php
+                    #[Attribute(Attribute::TARGET_METHOD)]
+                    final class OnlyMethod {}
+
+                    final class K {
+                        #[OnlyMethod]
+                        public const C = 1;
+                    }',
+                'error_message' => 'InvalidAttribute - src' . DIRECTORY_SEPARATOR . 'somefile.php:6:27',
+            ],
+            'returnTypeWillChangeDoesNotSuppressUserDefinedNativeSignature' => [
+                'code' => '<?php
+                    class Foo {
+                        /**
+                         * @param array<string> $arg
+                         * @return string
+                         */
+                        public function run($arg) : string {
+                            return implode("s", $arg);
+                        }
+                    }
+
+                    class Bar extends Foo {
+                        /**
+                         * @param array<string> $arg
+                         * @return string
+                         */
+                        #[ReturnTypeWillChange]
+                        public function run($arg) {
+                            return implode(" ", $arg);
+                        }
+                    }',
+                'error_message' => 'MethodSignatureMismatch - src' . DIRECTORY_SEPARATOR
+                    . 'somefile.php:17:25 - Method Bar::run',
+                'error_levels' => [],
+                'php_version' => '8.1',
+            ],
+            'returnTypeWillChangeOnOverrideOfUserDefinedMethod' => [
+                'code' => '<?php
+                    abstract class A {
+                        abstract public function run(int $a): array|false;
+                    }
+
+                    final class B extends A {
+                        #[ReturnTypeWillChange]
+                        public function run(int $a): array|false {
+                            return false;
+                        }
+                    }',
+                'error_message' => 'InvalidAttribute - src' . DIRECTORY_SEPARATOR
+                    . 'somefile.php:7:27 - ReturnTypeWillChange has no effect on B::run',
+                'error_levels' => ['MissingOverrideAttribute'],
+                'php_version' => '8.1',
+            ],
+            'returnTypeWillChangeOnOverrideOfUserDefinedMethodExtendingNative' => [
+                'code' => '<?php
+                    class P implements Countable {
+                        public function count(): int {
+                            return 1;
+                        }
+                    }
+
+                    final class C extends P {
+                        #[ReturnTypeWillChange]
+                        public function count(): int {
+                            return 2;
+                        }
+                    }',
+                'error_message' => 'InvalidAttribute - src' . DIRECTORY_SEPARATOR
+                    . 'somefile.php:9:27 - ReturnTypeWillChange has no effect on C::count',
+                'error_levels' => ['MissingOverrideAttribute'],
+                'php_version' => '8.1',
+            ],
+            'attributeClassHasNoAttributeAnnotation' => [
+                'code' => '<?php
+                    class A {}
+
+                    #[A]
+                    class B {}',
+                'error_message' => 'InvalidAttribute - src' . DIRECTORY_SEPARATOR . 'somefile.php:4:23',
+            ],
+            'missingAttributeOnClass' => [
+                'code' => '<?php
+                    use Foo\Bar\Pure;
+
+                    #[Pure]
+                    class Video {}',
+                'error_message' => 'UndefinedAttributeClass - src' . DIRECTORY_SEPARATOR . 'somefile.php:4:23',
+            ],
+            'missingAttributeOnProperty' => [
+                'code' => '<?php
+                    use Foo\Bar\Pure;
+
+                    class Baz
+                    {
+                        #[Pure]
+                        public string $foo = "bar";
+                    }
+                ',
+                'error_message' => 'UndefinedAttributeClass - src' . DIRECTORY_SEPARATOR . 'somefile.php:6:27',
+            ],
+            'missingAttributeOnFunction' => [
+                'code' => '<?php
+                    use Foo\Bar\Pure;
+
+                    #[Pure]
+                    function foo() : void {}',
+                'error_message' => 'UndefinedAttributeClass - src' . DIRECTORY_SEPARATOR . 'somefile.php:4:23',
+            ],
+            'missingAttributeOnParam' => [
+                'code' => '<?php
+                    use Foo\Bar\Pure;
+
+                    function foo(#[Pure] string $str) : void {}',
+                'error_message' => 'UndefinedAttributeClass - src' . DIRECTORY_SEPARATOR . 'somefile.php:4:36',
+            ],
+            'tooFewArgumentsToAttributeConstructor' => [
+                'code' => '<?php
+                    namespace Foo;
+
+                    #[\Attribute(\Attribute::TARGET_CLASS)]
+                    class Table {
+                        public function __construct(public string $name) {}
+                    }
+
+                    #[Table()]
+                    class Video {}',
+                'error_message' => 'TooFewArguments - src' . DIRECTORY_SEPARATOR . 'somefile.php:9:23',
+                'error_levels' => [],
+                'php_version' => '8.0',
+            ],
+            'invalidArgument' => [
+                'code' => '<?php
+                    #[Attribute]
+                    class Foo
+                    {
+                        public function __construct(int $i)
+                        {
+                        }
+                    }
+
+                    #[Foo("foo")]
+                    class Bar{}',
+                'error_message' => 'InvalidScalarArgument - src' . DIRECTORY_SEPARATOR . 'somefile.php:10:27',
+            ],
+            'classAttributeUsedOnFunction' => [
+                'code' => '<?php
+                    namespace Foo;
+
+                    #[\Attribute(\Attribute::TARGET_CLASS)]
+                    class Table {
+                        public function __construct(public string $name) {}
+                    }
+
+                    #[Table("videos")]
+                    function foo() : void {}',
+                'error_message' => 'InvalidAttribute - src' . DIRECTORY_SEPARATOR . 'somefile.php:9:23',
+                'error_levels' => [],
+                'php_version' => '8.0',
+            ],
+            'interfaceCannotBeAttributeClass' => [
+                'code' => '<?php
+                    #[Attribute]
+                    interface Foo {}',
+                'error_message' => 'InvalidAttribute - src' . DIRECTORY_SEPARATOR . 'somefile.php:2:23',
+            ],
+            'traitCannotBeAttributeClass' => [
+                'code' => '<?php
+                    #[Attribute]
+                    trait Foo {}',
+                'error_message' => 'InvalidAttribute - src' . DIRECTORY_SEPARATOR . 'somefile.php:2:23',
+            ],
+            'missingAttributeOnNamespacedTrait' => [
+                'code' => '<?php
+                    namespace N;
+
+                    #[\Nope]
+                    trait T {}
+
+                    final class A {
+                        use T;
+                    }',
+                'error_message' => 'UndefinedAttributeClass - src' . DIRECTORY_SEPARATOR . 'somefile.php:4:23',
+            ],
+            'namespacedTraitCannotBeAttributeClass' => [
+                'code' => '<?php
+                    namespace N {
+                        #[\Attribute]
+                        trait T {}
+                    }
+
+                    namespace {
+                        trait T {}
+                    }',
+                'error_message' => 'InvalidAttribute - src' . DIRECTORY_SEPARATOR . 'somefile.php:3:27',
+            ],
+            'abstractClassCannotBeAttributeClass' => [
+                'code' => '<?php
+                    #[Attribute]
+                    abstract class Baz {}',
+                'error_message' => 'InvalidAttribute - src' . DIRECTORY_SEPARATOR . 'somefile.php:2:23',
+            ],
+            'attributeClassCannotHavePrivateConstructor' => [
+                'code' => '<?php
+                    #[Attribute]
+                    class Baz {
+                        private function __construct() {}
+                    }',
+                'error_message' => 'InvalidAttribute - src' . DIRECTORY_SEPARATOR . 'somefile.php:2:23',
+            ],
+            'attributeInvalidTargetClassConst' => [
+                'code' => '<?php
+                    class Foo {
+                        #[Attribute]
+                        public const BAR = "baz";
+                    }
+                ',
+                'error_message' => 'InvalidAttribute',
+            ],
+            'attributeInvalidTargetProperty' => [
+                'code' => '<?php
+                    class Foo {
+                        #[Attribute]
+                        public string $bar = "baz";
+                    }
+                ',
+                'error_message' => 'InvalidAttribute',
+            ],
+            'attributeInvalidTargetMethod' => [
+                'code' => '<?php
+                    class Foo {
+                        #[Attribute]
+                        public function bar(): void {}
+                    }
+                ',
+                'error_message' => 'InvalidAttribute',
+            ],
+            'attributeInvalidTargetFunction' => [
+                'code' => '<?php
+                    #[Attribute]
+                    function foo(): void {}
+                ',
+                'error_message' => 'InvalidAttribute',
+            ],
+            'attributeInvalidTargetParameter' => [
+                'code' => '<?php
+                    function foo(#[Attribute] string $_bar): void {}
+                ',
+                'error_message' => 'InvalidAttribute',
+            ],
+            'attributeTargetArgCannotBeVariable' => [
+                'code' => '<?php
+                    $target = 1;
+
+                    #[Attribute($target)]
+                    class Foo {}
+                ',
+                'error_message' => 'UndefinedVariable',
+            ],
+            'attributeTargetArgCannotBeSelfConst' => [
+                'code' => '<?php
+                    #[Attribute(self::BAR)]
+                    class Foo
+                    {
+                        public const BAR = 1;
+                    }
+                ',
+                'error_message' => 'NonStaticSelfCall',
+            ],
+            'noParentInAttributeOnClassWithoutParent' => [
+                'code' => '<?php
+                    #[Attribute]
+                    class SomeAttr
+                    {
+                        /** @param class-string $class */
+                        public function __construct(string $class) {}
+                    }
+
+                    #[SomeAttr(parent::class)]
+                    class A {}
+                ',
+                'error_message' => 'ParentNotFound',
+            ],
+            'undefinedConstantInAttribute' => [
+                'code' => '<?php
+                    #[Attribute]
+                    class Foo
+                    {
+                        public function __construct(int $i) {}
+                    }
+
+                    #[Foo(self::BAR_CONST)]
+                    class Bar {}
+                ',
+                'error_message' => 'UndefinedConstant',
+            ],
+            'getAttributesOnClassWithNonClassAttribute' => [
+                'code' => '<?php
+                    #[Attribute(Attribute::TARGET_PROPERTY)]
+                    class Attr {}
+
+                    class Foo {}
+
+                    $r = new ReflectionClass(Foo::class);
+                    $r->getAttributes(Attr::class);
+                ',
+                'error_message' => 'InvalidAttribute - src' . DIRECTORY_SEPARATOR . 'somefile.php:8:39 - Attribute Attr cannot be used on a class',
+                'error_levels' => [],
+                'php_version' => '8.0',
+            ],
+            'getAttributesOnFunctionWithNonFunctionAttribute' => [
+                'code' => '<?php
+                    #[Attribute(Attribute::TARGET_PROPERTY)]
+                    class Attr {}
+
+                    function foo(): void {}
+
+                    /** @psalm-suppress InvalidArgument */
+                    $r = new ReflectionFunction("foo");
+                    $r->getAttributes(Attr::class);
+                ',
+                'error_message' => 'InvalidAttribute - src' . DIRECTORY_SEPARATOR . 'somefile.php:9:39 - Attribute Attr cannot be used on a function',
+                'error_levels' => [],
+                'php_version' => '8.0',
+            ],
+            'getAttributesOnMethodWithNonMethodAttribute' => [
+                'code' => '<?php
+                    #[Attribute(Attribute::TARGET_PROPERTY)]
+                    class Attr {}
+
+                    class Foo
+                    {
+                        public function bar(): void {}
+                    }
+
+                    $r = new ReflectionMethod("Foo::bar");
+                    $r->getAttributes(Attr::class);
+                ',
+                'error_message' => 'InvalidAttribute - src' . DIRECTORY_SEPARATOR . 'somefile.php:11:39 - Attribute Attr cannot be used on a method',
+                'error_levels' => ['DeprecatedMethod'],
+                'php_version' => '8.0',
+            ],
+            'getAttributesOnPropertyWithNonPropertyAttribute' => [
+                'code' => '<?php
+                    #[Attribute(Attribute::TARGET_CLASS)]
+                    class Attr {}
+
+                    class Foo
+                    {
+                        public string $bar = "baz";
+                    }
+
+                    $r = new ReflectionProperty(Foo::class, "bar");
+                    $r->getAttributes(Attr::class);
+                ',
+                'error_message' => 'InvalidAttribute - src' . DIRECTORY_SEPARATOR . 'somefile.php:11:39 - Attribute Attr cannot be used on a property',
+                'error_levels' => [],
+                'php_version' => '8.0',
+            ],
+            'getAttributesOnClassConstantWithNonClassConstantAttribute' => [
+                'code' => '<?php
+                    #[Attribute(Attribute::TARGET_PROPERTY)]
+                    class Attr {}
+
+                    class Foo
+                    {
+                        public const BAR = "baz";
+                    }
+
+                    $r = new ReflectionClassConstant(Foo::class, "BAR");
+                    $r->getAttributes(Attr::class);
+                ',
+                'error_message' => 'InvalidAttribute - src' . DIRECTORY_SEPARATOR . 'somefile.php:11:39 - Attribute Attr cannot be used on a class constant',
+                'error_levels' => [],
+                'php_version' => '8.0',
+            ],
+            'getAttributesOnClassConstantWithOverrideAttribute' => [
+                'code' => '<?php
+                    class Foo
+                    {
+                        public const BAR = "baz";
+                    }
+
+                    $r = new ReflectionClassConstant(Foo::class, "BAR");
+                    $r->getAttributes(\Override::class);
+                ',
+                'error_message' => 'InvalidAttribute - src' . DIRECTORY_SEPARATOR . 'somefile.php:8:39 - Attribute Override cannot be used on a class constant',
+                'error_levels' => [],
+                'php_version' => '8.0',
+            ],
+            'getAttributesOnParameterWithNonParameterAttribute' => [
+                'code' => '<?php
+                    #[Attribute(Attribute::TARGET_PROPERTY)]
+                    class Attr {}
+
+                    function foo(int $bar): void {}
+
+                    $r = new ReflectionParameter("foo", "bar");
+                    $r->getAttributes(Attr::class);
+                ',
+                'error_message' => 'InvalidAttribute - src' . DIRECTORY_SEPARATOR . 'somefile.php:8:39 - Attribute Attr cannot be used on a function/method parameter',
+                'error_levels' => [],
+                'php_version' => '8.0',
+            ],
+            'getAttributesWithNonAttribute' => [
+                'code' => '<?php
+                    class NonAttr {}
+
+                    function foo(int $bar): void {}
+
+                    $r = new ReflectionParameter("foo", "bar");
+                    $r->getAttributes(NonAttr::class);
+                ',
+                'error_message' => 'InvalidAttribute - src' . DIRECTORY_SEPARATOR . 'somefile.php:7:39 - The class NonAttr doesn\'t have the Attribute attribute',
+                'error_levels' => [],
+                'php_version' => '8.0',
+            ],
+            'analyzeConstructorForNonexistentAttributes' => [
+                'code' => '<?php
+                    class Foo
+                    {
+                        public function __construct(string $_arg) {}
+                    }
+
+                    /** @psalm-suppress UndefinedAttributeClass */
+                    #[AttrA(new Foo(1))]
+                    class Bar {}
+                ',
+                'error_message' => 'InvalidScalarArgument',
+            ],
+            'multipleAttributesShowErrors' => [
+                'code' => '<?php
+                    #[Attribute(Attribute::TARGET_CLASS)]
+                    class Foo {}
+
+                    #[Attribute(Attribute::TARGET_PARAMETER)]
+                    class Bar {}
+
+                    #[Foo, Bar]
+                    class Baz {}
+                ',
+                'error_message' => 'InvalidAttribute',
+            ],
+            'repeatNonRepeatableAttribute' => [
+                'code' => '<?php
+                    #[Attribute]
+                    class Foo {}
+
+                    #[Foo, Foo]
+                    class Baz {}
+                ',
+                'error_message' => 'InvalidAttribute - src' . DIRECTORY_SEPARATOR . 'somefile.php:5:28 - Attribute Foo is not repeatable',
+            ],
+            'invalidAttributeConstructionWithReturningFunction' => [
+                'code' => '<?php
+                    enum Enumm
+                    {
+                        case SOME_CASE;
+                    }
+
+                    #[Attribute]
+                    final class Attr
+                    {
+                        public function __construct(public Enumm $e) {}
+                    }
+
+                    final class SomeClass
+                    {
+                        #[Attr(Enumm::WRONG_CASE)]
+                        public function anotherMethod(): string
+                        {
+                            return "";
+                        }
+                    }
+                ',
+                'error_message' => 'UndefinedConstant',
+                'error_levels' => [],
+                'php_version' => '8.1',
+            ],
+            'sensitiveParameterOnMethod' => [
+                'code' => '<?php
+
+                    namespace SensitiveParameter;
+
+                    use SensitiveParameter;
+
+                    class HelloWorld {
+                        #[SensitiveParameter]
+                        public function __construct(
+                            string $password
+                        ) {}
+                    }
+                ',
+                'error_message' => 'Attribute SensitiveParameter cannot be used on a method',
+                'error_levels' => [],
+                'php_version' => '8.2',
+            ],
+            'delayedTargetValidationKeepsUserAttributeTargetCheck' => [
+                'code' => '<?php
+                    #[Attribute(Attribute::TARGET_METHOD)]
+                    class MethodOnly {}
+
+                    #[\DelayedTargetValidation]
+                    #[MethodOnly]
+                    class Foo {}
+                ',
+                'error_message' => 'InvalidAttribute - src' . DIRECTORY_SEPARATOR . 'somefile.php:6:23 - Attribute MethodOnly cannot be used on a class',
+                'error_levels' => [],
+                'php_version' => '8.5',
+            ],
+            'delayedTargetValidationUndefinedBelowPhp85' => [
+                'code' => '<?php
+                    #[\DelayedTargetValidation]
+                    class Foo {}
+                ',
+                'error_message' => 'UndefinedAttributeClass - src' . DIRECTORY_SEPARATOR . 'somefile.php:2:23',
+                'error_levels' => [],
+                'php_version' => '8.4',
+            ],
+            'delayedTargetValidationPolyfillBelowPhp85' => [
+                'code' => '<?php
+                    #[Attribute]
+                    final class DelayedTargetValidation {}
+
+                    #[\DelayedTargetValidation]
+                    #[\Override]
+                    final class Delayed {}
+                ',
+                'error_message' => 'InvalidAttribute - src' . DIRECTORY_SEPARATOR . 'somefile.php:6:23 - Attribute Override cannot be used on a class',
+                'error_levels' => [],
+                'php_version' => '8.4',
+            ],
+            'deprecatedAttributeOnTraitBeforePhp85' => [
+                'code' => '<?php
+                    #[\Deprecated("t")]
+                    trait T {}
+                ',
+                'error_message' => 'InvalidAttribute - src' . DIRECTORY_SEPARATOR . 'somefile.php:2:23 - Attribute Deprecated cannot be used on a class',
+                'error_levels' => [],
+                'php_version' => '8.4',
+            ],
+            'deprecatedAttributeOnClass' => [
+                'code' => '<?php
+                    #[\Deprecated("c")]
+                    class C {}
+                ',
+                'error_message' => 'Attribute Deprecated cannot be used on a class',
+                'error_levels' => [],
+                'php_version' => '8.5',
+            ],
+            'deprecatedAttributeOnTrait' => [
+                'code' => '<?php
+                    #[\Deprecated("use Logger instead")]
+                    trait LegacyLogger {}
+
+                    final class Service {
+                        use LegacyLogger;
+                    }
+                ',
+                'error_message' => 'DeprecatedTrait - src' . DIRECTORY_SEPARATOR . 'somefile.php:6:29 - Trait LegacyLogger is deprecated, use Logger instead',
+                'error_levels' => [],
+                'php_version' => '8.5',
+            ],
+            'userAttributeOnTraitWithInvalidTarget' => [
+                'code' => '<?php
+                    #[Attribute(Attribute::TARGET_METHOD)]
+                    final class OnlyMethods {}
+
+                    #[OnlyMethods]
+                    trait T {}
+                ',
+                'error_message' => 'InvalidAttribute - src' . DIRECTORY_SEPARATOR . 'somefile.php:5:23 - Attribute OnlyMethods cannot be used on a class',
+                'error_levels' => [],
+                'php_version' => '8.5',
+            ],
+        ];
+    }
+}

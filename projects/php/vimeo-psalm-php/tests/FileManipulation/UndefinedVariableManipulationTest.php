@@ -1,0 +1,306 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Psalm\Tests\FileManipulation;
+
+use Override;
+
+/**
+ * @psalm-immutable
+ */
+final class UndefinedVariableManipulationTest extends FileManipulationTestCase
+{
+    /**
+     * @psalm-pure
+     */
+    #[Override]
+    public static function providerValidCodeParse(): array
+    {
+        return [
+            'possiblyUndefinedVariableInIfElseifOfAFunction' => [
+                'input' => '<?php
+                    function g(): void {
+                        if (rand(0, 1)) {
+                            $a = 1;
+                        } elseif (rand(0, 1)) {
+                            $a = "b";
+                        }
+
+                        echo $a;
+                    }',
+                'output' => '<?php
+                    function g(): void {
+                        $a = null;
+                        if (rand(0, 1)) {
+                            $a = 1;
+                        } elseif (rand(0, 1)) {
+                            $a = "b";
+                        }
+
+                        echo $a;
+                    }',
+                'php_version' => '7.1',
+                'issues_to_fix' => ['PossiblyUndefinedVariable'],
+                'safe_types' => true,
+            ],
+            'possiblyUndefinedVariable' => [
+                'input' => '<?php
+                    $flag = rand(0, 1);
+                    $otherflag = rand(0, 1);
+                    $yetanotherflag = rand(0, 1);
+
+                    if ($flag) {
+                        if ($otherflag) {
+                            $a = 5;
+                        }
+
+                        echo $a;
+                    }
+
+                    if ($flag) {
+                        if ($yetanotherflag) {
+                            $a = 5;
+                        }
+
+                        echo $a;
+                    }',
+                'output' => '<?php
+                    $flag = rand(0, 1);
+                    $otherflag = rand(0, 1);
+                    $yetanotherflag = rand(0, 1);
+
+                    $a = null;
+                    if ($flag) {
+                        if ($otherflag) {
+                            $a = 5;
+                        }
+
+                        echo $a;
+                    }
+
+                    if ($flag) {
+                        if ($yetanotherflag) {
+                            $a = 5;
+                        }
+
+                        echo $a;
+                    }',
+                'php_version' => '5.6',
+                'issues_to_fix' => ['PossiblyUndefinedGlobalVariable'],
+                'safe_types' => true,
+            ],
+            'twoPossiblyUndefinedVariables' => [
+                'input' => '<?php
+                    if (rand(0, 1)) {
+                      $a = 1;
+                      $b = 2;
+                    }
+
+                    echo $a;
+                    echo $b;',
+                'output' => '<?php
+                    $a = null;
+                    $b = null;
+                    if (rand(0, 1)) {
+                      $a = 1;
+                      $b = 2;
+                    }
+
+                    echo $a;
+                    echo $b;',
+                'php_version' => '5.6',
+                'issues_to_fix' => ['PossiblyUndefinedGlobalVariable'],
+                'safe_types' => true,
+            ],
+            'possiblyUndefinedVariableInElse' => [
+                'input' => '<?php
+                    if (rand(0, 1)) {
+                      // do nothing
+                    } else {
+                        $a = 5;
+                    }
+
+                    echo $a;',
+                'output' => '<?php
+                    $a = null;
+                    if (rand(0, 1)) {
+                      // do nothing
+                    } else {
+                        $a = 5;
+                    }
+
+                    echo $a;',
+                'php_version' => '5.6',
+                'issues_to_fix' => ['PossiblyUndefinedGlobalVariable'],
+                'safe_types' => true,
+            ],
+            'possiblyUndefinedVariableDefinedByAPreviousIteration' => [
+                'input' => '<?php
+                    function f(array $xs): void {
+                        foreach ($xs as $x) {
+                            if ($x) {
+                                echo $a;
+                            }
+                            $a = "s";
+                        }
+                    }',
+                'output' => '<?php
+                    function f(array $xs): void {
+                        $a = null;
+                        foreach ($xs as $x) {
+                            if ($x) {
+                                echo $a;
+                            }
+                            $a = "s";
+                        }
+                    }',
+                'php_version' => '7.1',
+                'issues_to_fix' => ['PossiblyUndefinedVariable'],
+                'safe_types' => true,
+            ],
+            'possiblyUndefinedGlobalVariableDefinedByAPreviousIteration' => [
+                'input' => '<?php
+                    foreach ([1, 0] as $x) {
+                        if ($x) {
+                            echo $a;
+                        }
+                        $a = "s";
+                    }',
+                'output' => '<?php
+                    $a = null;
+                    foreach ([1, 0] as $x) {
+                        if ($x) {
+                            echo $a;
+                        }
+                        $a = "s";
+                    }',
+                'php_version' => '7.1',
+                'issues_to_fix' => ['PossiblyUndefinedGlobalVariable'],
+                'safe_types' => true,
+            ],
+            'suppressedPossiblyUndefinedVariable' => [
+                'input' => '<?php
+                    /** @psalm-suppress PossiblyUndefinedVariable */
+                    function f(): void {
+                        if (rand(0, 1)) {
+                            $a = 5;
+                        }
+                        echo $a;
+                    }',
+                'output' => '<?php
+                    /** @psalm-suppress PossiblyUndefinedVariable */
+                    function f(): void {
+                        if (rand(0, 1)) {
+                            $a = 5;
+                        }
+                        echo $a;
+                    }',
+                'php_version' => '7.1',
+                'issues_to_fix' => ['PossiblyUndefinedVariable'],
+                'safe_types' => true,
+            ],
+            'suppressedPossiblyUndefinedGlobalVariable' => [
+                'input' => '<?php
+                    if (rand(0, 1)) {
+                        $a = 5;
+                    }
+                    /** @psalm-suppress PossiblyUndefinedGlobalVariable */
+                    echo $a;',
+                'output' => '<?php
+                    if (rand(0, 1)) {
+                        $a = 5;
+                    }
+                    /** @psalm-suppress PossiblyUndefinedGlobalVariable */
+                    echo $a;',
+                'php_version' => '7.1',
+                'issues_to_fix' => ['PossiblyUndefinedGlobalVariable'],
+                'safe_types' => true,
+            ],
+            'suppressedPossiblyUndefinedVariableDefinedByAPreviousIteration' => [
+                'input' => '<?php
+                    /** @psalm-suppress PossiblyUndefinedVariable */
+                    function f(array $xs): void {
+                        foreach ($xs as $x) {
+                            if ($x) {
+                                echo $a;
+                            }
+                            $a = "s";
+                        }
+                    }',
+                'output' => '<?php
+                    /** @psalm-suppress PossiblyUndefinedVariable */
+                    function f(array $xs): void {
+                        foreach ($xs as $x) {
+                            if ($x) {
+                                echo $a;
+                            }
+                            $a = "s";
+                        }
+                    }',
+                'php_version' => '7.1',
+                'issues_to_fix' => ['PossiblyUndefinedVariable'],
+                'safe_types' => true,
+            ],
+            'suppressedPossiblyUndefinedGlobalVariableDefinedByAPreviousIteration' => [
+                'input' => '<?php
+                    foreach ([1, 0] as $x) {
+                        if ($x) {
+                            /** @psalm-suppress PossiblyUndefinedGlobalVariable */
+                            echo $a;
+                        }
+                        $a = "s";
+                    }',
+                'output' => '<?php
+                    foreach ([1, 0] as $x) {
+                        if ($x) {
+                            /** @psalm-suppress PossiblyUndefinedGlobalVariable */
+                            echo $a;
+                        }
+                        $a = "s";
+                    }',
+                'php_version' => '7.1',
+                'issues_to_fix' => ['PossiblyUndefinedGlobalVariable'],
+                'safe_types' => true,
+            ],
+            'unsetPossiblyUndefinedVariable' => [
+                'input' => '<?php
+                    if (rand(0, 1)) {
+                      $a = "bar";
+                    }
+                    unset($a);',
+                'output' => '<?php
+                    if (rand(0, 1)) {
+                      $a = "bar";
+                    }
+                    unset($a);',
+                'php_version' => '5.6',
+                'issues_to_fix' => ['PossiblyUndefinedGlobalVariable'],
+                'safe_types' => true,
+            ],
+            'useUnqualifierPlugin' => [
+                'input' => '<?php
+                    namespace A\B\C {
+                        class D {}
+                    }
+                    namespace Foo\Bar {
+                        use A\B\C\D;
+
+                        new \A\B\C\D();
+                    }',
+                'output' => '<?php
+                    namespace A\B\C {
+                        class D {}
+                    }
+                    namespace Foo\Bar {
+                        use A\B\C\D;
+
+                        new D();
+                    }',
+                'php_version' => '7.4',
+                'issues_to_fix' => [],
+                'safe_types' => true,
+            ],
+        ];
+    }
+}
