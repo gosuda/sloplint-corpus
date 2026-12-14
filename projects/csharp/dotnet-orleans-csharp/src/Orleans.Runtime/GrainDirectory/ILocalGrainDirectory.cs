@@ -1,0 +1,97 @@
+using System;
+using System.Diagnostics.CodeAnalysis;
+using System.Threading.Tasks;
+using Orleans.GrainDirectory;
+
+namespace Orleans.Runtime.GrainDirectory
+{
+    internal interface ILocalGrainDirectory : IDhtGrainDirectory
+    {
+        /// <summary>
+        /// Starts the local portion of the directory service.
+        /// </summary>
+        void Start();
+
+        /// <summary>
+        /// Stops the local portion of the directory service.
+        /// </summary>
+        Task StopAsync();
+
+        RemoteGrainDirectory RemoteGrainDirectory { get; }
+        RemoteGrainDirectory CacheValidator { get; }
+
+        /// <summary>
+        /// Removes the record for an non-existing activation from the directory service.
+        /// This is used when a request is received for an activation that cannot be found, 
+        /// to lazily clean up the remote directory.
+        /// The timestamp is used to prevent removing a valid entry in a possible (but unlikely)
+        /// race where a request is received for a new activation before the request that causes the
+        /// new activation to be created.
+        /// Note that this method is a no-op if the global configuration parameter DirectoryLazyDeregistrationDelay
+        /// is a zero or negative TimeSpan.
+        /// <para>This method must be called from a scheduler thread.</para>
+        /// </summary>
+        /// <param name="address">The address of the activation to remove.</param>
+        /// <param name="origin"> the silo from which the message to the non-existing activation was sent</param>
+        Task UnregisterAfterNonexistingActivation(GrainAddress address, SiloAddress origin);
+
+        /// <summary>
+        /// Invalidates cache entry for the given activation address.
+        /// This method is intended to be called whenever a directory client tries to access 
+        /// an activation returned from the previous directory lookup and gets a reject from the target silo 
+        /// notifying him that the activation does not exist.
+        /// </summary>
+        /// <param name="activation">The address of the activation that needs to be invalidated in the directory cache for the given grain.</param>
+        void InvalidateCacheEntry(GrainAddress activation);
+
+        /// <summary>
+        /// Invalidates cache entry for the given grain.
+        /// </summary>
+        void InvalidateCacheEntry(GrainId grainId);
+
+        /// <summary>
+        /// Adds or updates a cache entry for the given activation address.
+        /// This method is intended to be called whenever a placement decision is made.
+        /// </summary>
+        void AddOrUpdateCacheEntry(GrainId grainId, SiloAddress siloAddress);
+
+        /// <summary>
+        /// For testing purposes only.
+        /// Returns the silo that this silo thinks is the primary owner of directory information for
+        /// the provided grain ID.
+        /// </summary>
+        /// <param name="grain"></param>
+        /// <returns></returns>
+        SiloAddress? GetPrimaryForGrain(GrainId grain);
+
+        /// <summary>
+        /// Returns the directory information held in a local directory partition for the provided grain ID.
+        /// The result will be null if no information is held.
+        /// </summary>
+        /// <param name="grain"></param>
+        /// <returns></returns>
+        AddressAndTag GetLocalDirectoryData(GrainId grain);
+
+        /// <summary>
+        /// Attempts to find the grain address in this silo's local cache or authoritative local directory partition.
+        /// </summary>
+        /// <param name="grainId">The grain id to find.</param>
+        /// <param name="address">The resulting grain address, if found, or <see langword="null"/> if not found.</param>
+        /// <returns>A value indicating whether a valid entry was found.</returns>
+        bool TryLocalLookup(GrainId grainId, [NotNullWhen(true)] out GrainAddress? address);
+
+        /// <summary>
+        /// For testing and troubleshooting purposes only.
+        /// Returns the directory information held in a local directory cache for the provided grain ID.
+        /// The result will be null if no information is held.
+        /// </summary>
+        /// <param name="grain"></param>
+        /// <returns></returns>
+        GrainAddress? GetLocalCacheData(GrainId grain);
+
+        /// <summary>
+        /// Attempts to find the specified grain in the directory cache.
+        /// </summary>
+        bool TryCachedLookup(GrainId grainId, [NotNullWhen(true)] out GrainAddress? address);
+    }
+}
