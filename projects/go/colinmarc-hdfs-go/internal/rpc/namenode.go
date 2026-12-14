@@ -1,0 +1,571 @@
+package rpc
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"sync"
+	"time"
+
+	hadoop "github.com/colinmarc/hdfs/v2/internal/protocol/hadoop_common"
+	hdfs "github.com/colinmarc/hdfs/v2/internal/protocol/hadoop_hdfs"
+	krb "github.com/jcmturner/gokrb5/v8/client"
+	"google.golang.org/protobuf/proto"
+)
+
+const (
+	rpcVersion            byte = 0x09
+	serviceClass          byte = 0x0
+	noneAuthProtocol      byte = 0x0
+	saslAuthProtocol      byte = 0xdf
+	protocolClass              = "org.apache.hadoop.hdfs.protocol.ClientProtocol"
+	protocolClassVersion       = 1
+	handshakeCallID            = -3
+	standbyExceptionClass      = "org.apache.hadoop.ipc.StandbyException"
+)
+
+const (
+	backoffDuration    = 5 * time.Second
+	leaseRenewInterval = 1 * time.Second
+	// maxIdempotentRetries bounds how many times a read-only RPC is retried
+	// after a transport error.
+	maxIdempotentRetries = 2
+)
+
+// idempotentRPCMethods are the namenode calls that can safely be sent again
+// after a connection failure. Mutating calls are deliberately absent: a
+// retry could duplicate a create, rename, or delete.
+var idempotentRPCMethods = map[string]bool{
+	"getBlockLocations":              true,
+	"getServerDefaults":              true,
+	"getFileInfo":                    true,
+	"getListing":                     true,
+	"getBatchedListing":              true,
+	"getContentSummary":              true,
+	"getQuotaUsage":                  true,
+	"getFsStats":                     true,
+	"getFsReplicatedBlockStats":      true,
+	"getFsECBlockGroupStats":         true,
+	"getDatanodeReport":              true,
+	"getDatanodeStorageReport":       true,
+	"getPreferredBlockSize":          true,
+	"getStoragePolicies":             true,
+	"getStoragePolicy":               true,
+	"getAclStatus":                   true,
+	"getXAttrs":                      true,
+	"listXAttrs":                     true,
+	"checkAccess":                    true,
+	"getEZForPath":                   true,
+	"listEncryptionZones":            true,
+	"listReencryptionStatus":         true,
+	"getErasureCodingPolicies":       true,
+	"getErasureCodingPolicy":         true,
+	"getErasureCodingCodecs":         true,
+	"getECTopologyResultForPolicies": true,
+	"getSnapshotDiffReport":          true,
+	"getSnapshotDiffReportListing":   true,
+	"getSnapshottableDirListing":     true,
+	"getHAServiceState":              true,
+	"getCurrentEditLogTxid":          true,
+	"getEditsFromTxid":               true,
+	"getDataEncryptionKey":           true,
+	"renewLease":                     true,
+	"isFileClosed":                   true,
+}
+
+// NamenodeConnection represents an open connection to a namenode.
+type NamenodeConnection struct {
+	ClientID   []byte
+	ClientName string
+	User       string
+
+	currentRequestID int32
+
+	kerberosClient               *krb.Client
+	kerberosServicePrincipleName string
+	kerberosRealm                string
+	delegationToken              *hadoop.TokenProto
+
+	dialFunc     func(ctx context.Context, network, addr string) (net.Conn, error)
+	readTimeout  time.Duration
+	writeTimeout time.Duration
+	conn         net.Conn
+	reader       *bufio.Reader
+	host         *namenodeHost
+	hostList     []*namenodeHost
+	transport    transport
+
+	reqLock   sync.Mutex
+	closed    bool
+	closeOnce sync.Once
+	done      chan struct{}
+}
+
+// NamenodeConnectionOptions represents the configurable options available
+// for a NamenodeConnection.
+type NamenodeConnectionOptions struct {
+	// Addresses specifies the namenode(s) to connect to.
+	Addresses []string
+	// User specifies which HDFS user the client will act as. It is required
+	// unless kerberos authentication is enabled, in which case it is overridden
+	// by the username set in KerberosClient.
+	User string
+	// DialFunc is used to connect to the namenodes. If nil, then
+	// (&net.Dialer{}).DialContext is used.
+	DialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
+	// ReadTimeout is the maximum amount of time to wait for a response from
+	// the namenode. This includes the initial handshake and every RPC call.
+	// A zero value means no timeout.
+	ReadTimeout time.Duration
+	// WriteTimeout is the maximum amount of time to wait for a request to be
+	// written to the namenode. A zero value means no timeout.
+	WriteTimeout time.Duration
+	// KerberosClient is used to connect to kerberized HDFS clusters. If provided,
+	// the NamenodeConnection will always mutually athenticate when connecting
+	// to the namenode(s).
+	KerberosClient *krb.Client
+	// KerberosServicePrincipleName specifiesthe Service Principle Name
+	// (<SERVICE>/<FQDN>) for the namenode(s). Like in the
+	// dfs.namenode.kerberos.principal property of core-site.xml, the special
+	// string '_HOST' can be substituted for the hostname in a multi-namenode
+	// setup (for example: 'nn/_HOST@EXAMPLE.COM'). It is required if
+	// KerberosClient is provided.
+	KerberosServicePrincipleName string
+	// Token is an HDFS delegation token (e.g. loaded from the
+	// HADOOP_TOKEN_FILE_LOCATION file). If provided, the connection
+	// authenticates with the SASL TOKEN (DIGEST-MD5) mechanism instead of
+	// kerberos, and User must be set to the token's owner.
+	Token *hadoop.TokenProto
+}
+
+type namenodeHost struct {
+	address     string
+	lastError   error
+	lastErrorAt time.Time
+}
+
+// NewNamenodeConnectionWithOptions creates a new connection to a namenode with
+// the given options and performs an initial handshake.
+func NewNamenodeConnection(options NamenodeConnectionOptions) (*NamenodeConnection, error) {
+	// Build the list of hosts to be used for failover.
+	hostList := make([]*namenodeHost, len(options.Addresses))
+	for i, addr := range options.Addresses {
+		hostList[i] = &namenodeHost{address: addr}
+	}
+
+	var user, realm string
+	user = options.User
+	if options.Token != nil {
+		// The effective user is the owner of the token, regardless of the
+		// local user or a configured kerberos principal.
+		user = options.User
+	} else if options.KerberosClient != nil {
+		creds := options.KerberosClient.Credentials
+		if creds == nil {
+			return nil, errors.New("kerberos client is missing credentials")
+		}
+		// Keep the full principal component: the namenode compares the
+		// connection context user with the SASL-authenticated identity.
+		user = creds.UserName()
+		realm = creds.Realm()
+	} else if user == "" {
+		return nil, errors.New("user not specified")
+	}
+
+	// The ClientID is reused here both in the RPC headers (which requires a
+	// "globally unique" ID) and as the "client name" in various requests.
+	clientId := newClientID()
+	c := &NamenodeConnection{
+		ClientID:   clientId,
+		ClientName: "go-hdfs-" + string(clientId),
+		User:       user,
+
+		kerberosClient:               options.KerberosClient,
+		kerberosServicePrincipleName: options.KerberosServicePrincipleName,
+		kerberosRealm:                realm,
+		delegationToken:              options.Token,
+
+		dialFunc:     options.DialFunc,
+		readTimeout:  options.ReadTimeout,
+		writeTimeout: options.WriteTimeout,
+		reader:       bufio.NewReaderSize(nil, 4096),
+		hostList:     hostList,
+		transport:    &basicTransport{clientID: clientId},
+
+		done: make(chan struct{}),
+	}
+
+	if err := c.resolveConnection(); err != nil {
+		return nil, err
+	}
+
+	// Periodically renew any file leases.
+	go c.renewLeases()
+
+	return c, nil
+}
+
+func (c *NamenodeConnection) resolveConnection() error {
+	_, err := c.resolveConnectionTracked()
+	return err
+}
+
+func (c *NamenodeConnection) resolveConnectionTracked() (reused bool, err error) {
+	if c.conn != nil {
+		// Refresh the deadlines before every request. If refreshing fails
+		// (e.g. closed/broken socket), drop the stale connection and fall
+		// through to reconnect.
+		if err := c.setTimeout(); err == nil {
+			return true, nil
+		}
+		c.closeConn()
+	}
+
+	if c.host != nil {
+		err = c.host.lastError
+	}
+
+	for _, host := range c.hostList {
+		if time.Since(host.lastErrorAt) < backoffDuration {
+			continue
+		}
+
+		if c.dialFunc == nil {
+			c.dialFunc = (&net.Dialer{}).DialContext
+		}
+
+		c.host = host
+		c.transport = &basicTransport{clientID: c.ClientID}
+
+		dialCtx := context.Background()
+		var cancel context.CancelFunc
+		if d := c.dialTimeout(); d > 0 {
+			dialCtx, cancel = context.WithTimeout(dialCtx, d)
+		}
+		conn, dialErr := c.dialFunc(dialCtx, "tcp", host.address)
+		if cancel != nil {
+			cancel()
+		}
+		if dialErr != nil {
+			err = dialErr
+			c.markFailure(err)
+			continue
+		}
+
+		c.conn = conn
+		if c.reader == nil {
+			c.reader = bufio.NewReaderSize(conn, 4096)
+		} else {
+			c.reader.Reset(conn)
+		}
+
+		if err = c.setTimeout(); err != nil {
+			c.markFailure(err)
+			continue
+		}
+
+		err = c.doNamenodeHandshake()
+		if err != nil {
+			c.markFailure(err)
+			continue
+		}
+
+		break
+	}
+
+	if c.conn == nil {
+		if err == nil {
+			return false, errors.New("no namenode addresses configured")
+		}
+
+		return false, fmt.Errorf("no available namenodes: %w", err)
+	}
+
+	return false, nil
+}
+
+func (c *NamenodeConnection) dialTimeout() time.Duration {
+	if c.readTimeout > 0 && c.writeTimeout > 0 {
+		if c.readTimeout < c.writeTimeout {
+			return c.readTimeout
+		}
+		return c.writeTimeout
+	}
+	if c.readTimeout > 0 {
+		return c.readTimeout
+	}
+	return c.writeTimeout
+}
+
+func (c *NamenodeConnection) connReader() io.Reader {
+	if c.reader != nil {
+		return c.reader
+	}
+	return c.conn
+}
+
+func (c *NamenodeConnection) closeConn() {
+	if c.conn != nil {
+		c.conn.Close()
+		c.conn = nil
+	}
+}
+
+func (c *NamenodeConnection) markFailure(err error) {
+	c.closeConn()
+	if c.host != nil {
+		c.host.lastError = err
+		c.host.lastErrorAt = time.Now()
+	}
+}
+
+func (c *NamenodeConnection) setTimeout() error {
+	if c.readTimeout > 0 {
+		if err := c.conn.SetReadDeadline(time.Now().Add(c.readTimeout)); err != nil {
+			return err
+		}
+	}
+	if c.writeTimeout > 0 {
+		if err := c.conn.SetWriteDeadline(time.Now().Add(c.writeTimeout)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Execute performs an rpc call. It does this by sending req over the wire and
+// unmarshaling the result into resp.
+func (c *NamenodeConnection) Execute(method string, req proto.Message, resp proto.Message) error {
+	c.reqLock.Lock()
+	defer c.reqLock.Unlock()
+
+	if c.closed {
+		return io.ErrClosedPipe
+	}
+
+	c.currentRequestID++
+	if c.currentRequestID <= 0 {
+		c.currentRequestID = 1
+	}
+	requestID := c.currentRequestID
+
+	retries := 0
+	standbyRetries := 0
+	maxStandbyRetries := len(c.hostList) * 2
+	if maxStandbyRetries < 2 {
+		maxStandbyRetries = 2
+	}
+	var lastNetworkErr error
+
+	for {
+		reused, err := c.resolveConnectionTracked()
+		if err != nil {
+			// A retry can find every namenode in its backoff window. Report
+			// the original transport error instead, which is more useful.
+			if lastNetworkErr != nil {
+				return lastNetworkErr
+			}
+			return err
+		}
+
+		err = c.transport.writeRequest(c.conn, method, requestID, req)
+		if err != nil {
+			if reused {
+				// Failure on an existing idle connection may simply be a
+				// server-side reap; drop the socket without penalizing the
+				// host so an immediate reconnect can succeed.
+				c.closeConn()
+			} else {
+				c.markFailure(err)
+			}
+			lastNetworkErr = err
+			if idempotentRPCMethods[method] && retries < maxIdempotentRetries {
+				retries++
+				continue
+			}
+			return err
+		}
+
+		err = c.transport.readResponse(c.connReader(), method, requestID, resp)
+		if err != nil {
+			if nerr, ok := err.(*NamenodeError); ok {
+				// Only retry on a standby exception (bounded so slow standbys
+				// cannot loop indefinitely).
+				if nerr.exception == standbyExceptionClass {
+					c.markFailure(err)
+					if standbyRetries < maxStandbyRetries {
+						standbyRetries++
+						continue
+					}
+					return err
+				}
+
+				// The response was read successfully; the connection is still
+				// usable, so keep it open.
+				return err
+			}
+
+			// A network error (including a timeout) leaves the connection in
+			// an unknown state, so don't reuse it for the next request.
+			if reused {
+				c.closeConn()
+			} else {
+				c.markFailure(err)
+			}
+			lastNetworkErr = err
+			if idempotentRPCMethods[method] && retries < maxIdempotentRetries {
+				retries++
+				continue
+			}
+			return err
+		}
+
+		break
+	}
+
+	return nil
+}
+
+// A handshake packet:
+// +-----------------------------------------------------------+
+// |  Header, 4 bytes ("hrpc")                                 |
+// +-----------------------------------------------------------+
+// |  Version, 1 byte (default verion 0x09)                    |
+// +-----------------------------------------------------------+
+// |  RPC service class, 1 byte (0x00)                         |
+// +-----------------------------------------------------------+
+// |  Auth protocol, 1 byte (Auth method None = 0x00)          |
+// +-----------------------------------------------------------+
+//
+//	If the auth protocol is something other than 'none', the authentication
+//	handshake happens here. Otherwise, everything can be sent as one packet.
+//
+// +-----------------------------------------------------------+
+// |  uint32 length of the next two parts                      |
+// +-----------------------------------------------------------+
+// |  varint length + RpcRequestHeaderProto                    |
+// +-----------------------------------------------------------+
+// |  varint length + IpcConnectionContextProto                |
+// +-----------------------------------------------------------+
+func (c *NamenodeConnection) doNamenodeHandshake() error {
+	authProtocol := noneAuthProtocol
+	kerberos := false
+	token := false
+	if c.delegationToken != nil {
+		authProtocol = saslAuthProtocol
+		token = true
+	} else if c.kerberosClient != nil {
+		authProtocol = saslAuthProtocol
+		kerberos = true
+	}
+
+	rpcHeader := []byte{
+		0x68, 0x72, 0x70, 0x63, // "hrpc"
+		rpcVersion, serviceClass, authProtocol,
+	}
+
+	rrh := newRPCRequestHeader(handshakeCallID, c.ClientID)
+	cc := newConnectionContext(c.User, c.kerberosRealm)
+	packet, err := makeRPCPacket(rrh, cc)
+	if err != nil {
+		return err
+	}
+
+	if !token && !kerberos {
+		combined := append(rpcHeader, packet...)
+		_, err = c.conn.Write(combined)
+		return err
+	}
+
+	_, err = c.conn.Write(rpcHeader)
+	if err != nil {
+		return err
+	}
+
+	if token {
+		err = c.doTokenHandshake()
+		if err != nil {
+			return fmt.Errorf("SASL handshake: %w", err)
+		}
+	} else if kerberos {
+		err = c.doKerberosHandshake()
+		if err != nil {
+			return fmt.Errorf("SASL handshake: %w", err)
+		}
+	}
+
+	_, err = c.conn.Write(packet)
+	return err
+}
+
+// renewLeases periodically renews all leases for the connection.
+func (c *NamenodeConnection) renewLeases() {
+	ticker := time.NewTicker(leaseRenewInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ticker.C:
+			req := &hdfs.RenewLeaseRequestProto{ClientName: proto.String(c.ClientName)}
+			resp := &hdfs.RenewLeaseResponseProto{}
+
+			// Ignore any errors.
+			c.Execute("renewLease", req, resp)
+		case <-c.done:
+			return
+		}
+	}
+}
+
+// Close terminates all underlying socket connections to remote server.
+func (c *NamenodeConnection) Close() error {
+	c.closeOnce.Do(func() {
+		close(c.done)
+	})
+
+	// Ensure that we're not concurrently renewing leases or executing RPCs.
+	c.reqLock.Lock()
+	defer c.reqLock.Unlock()
+
+	c.closed = true
+	if c.conn != nil {
+		err := c.conn.Close()
+		c.conn = nil
+		return err
+	}
+
+	return nil
+}
+
+func newRPCRequestHeader(id int32, clientID []byte) *hadoop.RpcRequestHeaderProto {
+	return &hadoop.RpcRequestHeaderProto{
+		RpcKind:  hadoop.RpcKindProto_RPC_PROTOCOL_BUFFER.Enum(),
+		RpcOp:    hadoop.RpcRequestHeaderProto_RPC_FINAL_PACKET.Enum(),
+		CallId:   proto.Int32(id),
+		ClientId: clientID,
+	}
+}
+
+func newRequestHeader(methodName string) *hadoop.RequestHeaderProto {
+	return &hadoop.RequestHeaderProto{
+		MethodName:                 proto.String(methodName),
+		DeclaringClassProtocolName: proto.String(protocolClass),
+		ClientProtocolVersion:      proto.Uint64(uint64(protocolClassVersion)),
+	}
+}
+
+func newConnectionContext(user, kerberosRealm string) *hadoop.IpcConnectionContextProto {
+	if kerberosRealm != "" {
+		user = user + "@" + kerberosRealm
+	}
+
+	return &hadoop.IpcConnectionContextProto{
+		UserInfo: &hadoop.UserInformationProto{
+			EffectiveUser: proto.String(user),
+		},
+		Protocol: proto.String(protocolClass),
+	}
+}

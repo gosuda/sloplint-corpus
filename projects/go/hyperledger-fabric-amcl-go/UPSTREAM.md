@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/hyperledger/fabric-amcl
+rev: 9e02669dceb2b9973d4f9dcce4babcda6b35290f
+retrieved: 2026-12-14
+spdx: Apache-2.0
+subset: amcl/AES.go, amcl/FP256BN/ARCH.go, amcl/FP256BN/ARCH_32.go, amcl/FP256BN/BIG.go, amcl/FP256BN/BIG_32.go, amcl/FP256BN/BLS.go, amcl/FP256BN/BLS_32.go, amcl/FP256BN/CONFIG_BIG.go, amcl/FP256BN/CONFIG_BIG_32.go, amcl/FP256BN/CONFIG_CURVE.go, amcl/FP256BN/CONFIG_FIELD.go, amcl/FP256BN/CONFIG_FIELD_32.go, amcl/FP256BN/DBIG.go, amcl/FP256BN/DBIG_32.go, amcl/FP256BN/ECDH.go, amcl/FP256BN/ECDH_32.go, amcl/FP256BN/ECP.go, amcl/FP256BN/ECP2.go, amcl/FP256BN/ECP2_32.go, amcl/FP256BN/ECP_32.go, amcl/FP256BN/FP.go, amcl/FP256BN/FP12.go, amcl/FP256BN/FP12_32.go, amcl/FP256BN/FP2.go, amcl/FP256BN/FP2_32.go, amcl/FP256BN/FP4.go, amcl/FP256BN/FP4_32.go, amcl/FP256BN/FP_32.go, amcl/FP256BN/MPIN.go, amcl/FP256BN/MPIN_32.go, amcl/FP256BN/PAIR.go, amcl/FP256BN/PAIR_32.go, amcl/FP256BN/ROM.go, amcl/FP256BN/ROM_32.go, amcl/GCM.go, amcl/HASH256.go, amcl/HASH384.go, amcl/HASH512.go, amcl/NHS.go, amcl/RAND.go, amcl/SHA3.go, core/AES.go, core/DILITHIUM.go, core/FP256BN/ARCH.go, core/FP256BN/ARCH_32.go, core/FP256BN/BIG.go, core/FP256BN/BIG_32.go, core/FP256BN/BLS.go, core/FP256BN/BLS_32.go, core/FP256BN/CONFIG_BIG.go, core/FP256BN/CONFIG_BIG_32.go, core/FP256BN/CONFIG_CURVE.go, core/FP256BN/CONFIG_FIELD.go, core/FP256BN/CONFIG_FIELD_32.go, core/FP256BN/DBIG.go, core/FP256BN/ECDH.go, core/FP256BN/ECDH_32.go, core/FP256BN/ECP.go, core/FP256BN/ECP2.go, core/FP256BN/EDDSA.go, core/FP256BN/EDDSA_32.go, core/FP256BN/FP.go, core/FP256BN/FP12.go, core/FP256BN/FP2.go, core/FP256BN/FP2_32.go, core/FP256BN/FP4.go, core/FP256BN/FP4_32.go, core/FP256BN/FP_32.go, core/FP256BN/HPKE.go, core/FP256BN/HPKE_32.go, core/FP256BN/MPIN.go, core/FP256BN/MPIN_32.go, core/FP256BN/PAIR.go, core/FP256BN/ROM.go, core/FP256BN/ROM_32.go, core/GCM.go, core/HASH256.go, core/HASH384.go, core/HASH512.go, core/HMAC.go, core/KYBER.go, core/RAND.go, core/SHA3.go, core/SHARE.go
+added_by: sloplint-corpus
+reason: hyperledger/fabric-amcl go source for syntax and diagnostic coverage
+modifications: unmodified subset copy

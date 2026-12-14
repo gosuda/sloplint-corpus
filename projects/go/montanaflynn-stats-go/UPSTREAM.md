@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/montanaflynn/stats
+rev: 49cd37441f030cf1421f7ad048b85d794f670fab
+retrieved: 2026-12-14
+spdx: MIT
+subset: clip.go, clip_test.go, coefficient_of_variation.go, coefficient_of_variation_test.go, correlation.go, correlation_test.go, cumulative.go, cumulative_sum.go, cumulative_sum_test.go, cumulative_test.go, data.go, data_test.go, describe.go, describe_test.go, deviation.go, deviation_test.go, diff.go, diff_test.go, distances.go, distances_test.go, doc.go, entropy.go, entropy_test.go, errors.go, errors_test.go, ewma.go, ewma_test.go, examples_test.go, extremes.go, extremes_test.go, geometric_distribution.go, geometric_distribution_test.go, histogram.go, histogram_test.go, interp.go, interp_test.go, kendall.go, kendall_test.go, kurtosis.go, kurtosis_test.go, legacy.go, legacy_test.go, load.go, load_test.go, max.go, max_test.go, mean.go, mean_test.go, median.go, median_test.go, min.go, min_test.go, mode.go, mode_test.go, moving.go, moving_test.go, mutation_test.go, nan_test.go, nist_test.go, norm.go, norm_test.go, outlier.go, outlier_test.go, percentile.go, percentile_of_score.go, percentile_of_score_test.go, percentile_test.go, percentile_weighted.go, percentile_weighted_test.go, product.go, product_test.go, quartile.go, quartile_test.go, random.go, random_test.go, rank.go, rank_test.go, ranksum.go, ranksum_test.go, regression.go, regression_test.go, rescale.go, rescale_test.go, rms.go, rms_test.go, robustness_test.go, rolling.go, rolling_test.go, round.go, round_test.go, sample.go, sample_test.go, sem.go, sem_test.go, sigmoid.go, sigmoid_test.go, skewness.go, skewness_test.go, softmax.go, softmax_test.go, sum.go, sum_test.go, test_utils_test.go, trimmed_mean.go, trimmed_mean_test.go, ttest.go, ttest_internal_test.go, ttest_test.go, util.go, util_internal_test.go, util_test.go, variance.go, variance_test.go, weighted_mean.go, weighted_mean_test.go, winsorize.go, winsorize_test.go, zscore.go, zscore_test.go, ztest.go, ztest_test.go
+added_by: sloplint-corpus
+reason: montanaflynn/stats go source for syntax and diagnostic coverage
+modifications: unmodified subset copy

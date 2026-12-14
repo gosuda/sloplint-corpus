@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/aziontech/azionapi-go-sdk
+rev: d936610eeb5beb0b8aafb428a4725ad4300f0177
+retrieved: 2026-12-14
+spdx: MIT
+subset: data_streaming/test/api_data_streaming_domain_test.go, data_streaming/test/api_data_streaming_templates_test.go, data_streaming/test/api_data_streaming_test.go, digital_certificates/test/api_create_csr_test.go, digital_certificates/test/api_create_digital_certificate_test.go, digital_certificates/test/api_delete_digital_certificate_test.go, digital_certificates/test/api_overwrite_digital_certificate_test.go, digital_certificates/test/api_retrieve_digital_certificate_by_id_test.go, digital_certificates/test/api_retrieve_digital_certificate_list_test.go, digital_certificates/test/api_update_digital_certificate_test.go, domains/test/api_domains_test.go, edgeapplications/test/api_edge_applications_cache_settings_test.go, edgeapplications/test/api_edge_applications_device_groups_test.go, edgeapplications/test/api_edge_applications_edge_functions_instances_test.go, edgeapplications/test/api_edge_applications_main_settings_test.go, edgeapplications/test/api_edge_applications_origins_test.go, edgeapplications/test/api_edge_applications_rules_engine_test.go, edgefirewall/test/api_default_test.go, edgefunctions/test/api_edge_functions_test.go, edgefunctionsinstance_edgefirewall/test/api_default_test.go, edgenode/test/api_default_test.go, idns/test/api_dnssec_test.go, idns/test/api_records_test.go, idns/test/api_zones_test.go, networklist/test/api_default_test.go, personal_tokens/test/api_personal_token_test.go, realtimepurge/test/api_real_time_purge_test.go, services/test/api_default_test.go, storage/test/api_buckets_test.go, storage/test/api_storage_test.go, storageapi/test/api_default_test.go, variables/test/api_api_test.go, variables/test/api_variables_test.go, waf/test/api_waf_test.go
+added_by: sloplint-corpus
+reason: aziontech/azionapi-go-sdk go source for syntax and diagnostic coverage
+modifications: unmodified subset copy

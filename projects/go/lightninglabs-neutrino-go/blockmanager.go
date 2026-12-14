@@ -1,0 +1,1362 @@
+// NOTE: THIS API IS UNSTABLE RIGHT NOW AND WILL GO MOSTLY PRIVATE SOON.
+
+package neutrino
+
+// This file holds the block manager: the header executor's state and block
+// handler loop, plus the wiring that constructs and starts both executors. The
+// filter header executor, cfHeaderSync, lives in filter_sync.go.
+
+import (
+	"container/list"
+	"context"
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/btcsuite/btcd/blockchain"
+	"github.com/btcsuite/btcd/btcutil/v2"
+	"github.com/btcsuite/btcd/chaincfg/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/wire/v2"
+	"github.com/lightninglabs/neutrino/banman"
+	"github.com/lightninglabs/neutrino/blockntfns"
+	"github.com/lightninglabs/neutrino/chainstore"
+	"github.com/lightninglabs/neutrino/chainsync"
+	"github.com/lightninglabs/neutrino/headerfs"
+	"github.com/lightninglabs/neutrino/headerlist"
+	"github.com/lightninglabs/neutrino/headersync"
+	"github.com/lightninglabs/neutrino/headersync/querydispatch"
+	querysyncwm "github.com/lightninglabs/neutrino/querysync/workmanager"
+	"github.com/lightningnetwork/lnd/actor"
+)
+
+const (
+	// retryTimeout is the time we'll wait between failed queries to fetch
+	// filter checkpoints and headers.
+	retryTimeout = 3 * time.Second
+
+	// defaultHeaderSyncTimeout is the time we'll wait for the active block
+	// header sync peer to answer a getheaders request before failing over
+	// to another candidate.
+	defaultHeaderSyncTimeout = 30 * time.Second
+
+	// headerSyncOpTimeout bounds one driver event from the block handler.
+	// Shutdown cancels it early.
+	headerSyncOpTimeout = 5 * time.Second
+
+	// headerTipProbeInterval is how long header sync may sit with nothing
+	// in flight while the tip is not current, before a connected peer is
+	// asked for headers past it. A peer that is itself still syncing, such
+	// as a full node in initial block download, announces no blocks, so
+	// the height it advertised at connect time falls behind what it can
+	// serve, and nothing else would ask it again.
+	headerTipProbeInterval = 30 * time.Second
+
+	// maxHeaderSyncTimeout caps RTT-derived header sync timeouts. This
+	// keeps a very slow ping sample from creating another long global
+	// stall.
+	maxHeaderSyncTimeout = 2 * time.Minute
+
+	// headerSyncRTTMultiplier scales the latest ping RTT into a per-peer
+	// header request timeout floor.
+	headerSyncRTTMultiplier = 8
+
+	// defaultHeaderPeerCooldown is the minimum decay interval before a
+	// blocked or quarantined header peer can be considered schedulable
+	// again if it remains connected.
+	defaultHeaderPeerCooldown = headersync.DefaultPeerCooldown
+
+	// defaultHeaderPeerQueryQuarantine is the short exact-address
+	// exclusion used to keep a rejected header peer out of query dispatch
+	// immediately after a fork/timeout. This is intentionally shorter than
+	// the header scheduling cooldown so legitimate reorg recovery can
+	// still happen promptly when that peer's chain later becomes best.
+	defaultHeaderPeerQueryQuarantine = 10 * time.Second
+
+	// headerSyncBootstrapMinPeers is the minimum candidate peer set we try
+	// to collect before leasing the first header range. This avoids giving
+	// the genesis checkpoint range to the first peer that happens to
+	// connect when we have no RTT or response-quality samples yet.
+	headerSyncBootstrapMinPeers = 3
+
+	// headerSyncBootstrapMaxWait caps the cold-start admission delay so
+	// sparse networks can still sync from a single viable peer.
+	headerSyncBootstrapMaxWait = 2 * time.Second
+
+	// maxCFCheckptsPerQuery is the maximum number of filter header
+	// checkpoints we can query for within a single message over the wire.
+	maxCFCheckptsPerQuery = wire.MaxCFHeadersPerMsg / wire.CFCheckptInterval
+
+	// maxCFHeadersMsgsPerWriteBatch caps how many contiguous cfheaders
+	// responses we commit in a single ordered store transaction. Each
+	// response carries up to wire.MaxCFHeadersPerMsg filter hashes, so
+	// this caps the hot initial-sync write at roughly 64k rows while
+	// avoiding thousands of tiny sqlite transactions.
+	maxCFHeadersMsgsPerWriteBatch = 32
+
+	// cfHeaderCollectTimeout bounds uncheckpointed response collection.
+	// Early agreement is not authentication: collect remaining peers so a
+	// prompt honest conflict still reaches mismatch detection.
+	cfHeaderCollectTimeout = 2 * time.Second
+
+	// cfHeaderCollectTries is how many times an uncheckpointed cfheaders
+	// query is sent to a peer that hasn't answered yet, each attempt
+	// waiting cfHeaderCollectTimeout. A peer that learned of the stop block
+	// after we did gets asked again once it has caught up, rather than
+	// dropping out of the round.
+	cfHeaderCollectTries = 3
+
+	// cfHeaderQuorumHold is how long a peer that disconnected during an
+	// uncheckpointed cfheaders round keeps counting toward the quorum of
+	// the rounds after it. It's longer than a permanent peer takes to
+	// reconnect, so a peer that left can come back and answer before it
+	// stops counting.
+	cfHeaderQuorumHold = 30 * time.Second
+)
+
+// zeroHash is the zero value hash (all zeros). It is defined as a convenience.
+var zeroHash chainhash.Hash
+
+// newPeerMsg signifies a newly connected peer to the block handler.
+type newPeerMsg struct {
+	peer *ServerPeer
+}
+
+// invMsg packages a bitcoin inv message and the peer it came from together so
+// the block handler has access to that information.
+type invMsg struct {
+	inv  *wire.MsgInv
+	peer *ServerPeer
+}
+
+// headersMsg packages a bitcoin headers message and the peer it came from
+// together so the block handler has access to that information.
+type headersMsg struct {
+	headers *wire.MsgHeaders
+	peer    *ServerPeer
+}
+
+// donePeerMsg signifies a newly disconnected peer to the block handler.
+type donePeerMsg struct {
+	peer *ServerPeer
+}
+
+// headerSyncTimeoutMsg is sent when the active block header sync peer has not
+// answered the outstanding getheaders request within the derived timeout.
+type headerSyncTimeoutMsg struct {
+	peer        *ServerPeer
+	requestID   uint64
+	startHeight uint32
+	timeout     time.Duration
+	rangeID     headersync.RangeID
+	leaseEpoch  uint64
+	anchor      bool
+}
+
+// headerSyncBootstrapMsg asks the block handler to retry initial header sync
+// after the cold-start peer admission window expires.
+type headerSyncBootstrapMsg struct{}
+
+// headerSyncCooldownMsg wakes the block handler when a header peer's cooldown
+// expires, so the peer can be scheduled again without waiting for an
+// unrelated event.
+type headerSyncCooldownMsg struct {
+	generation uint64
+}
+
+// headerTipProbeMsg wakes the block handler to ask a peer for headers past a
+// tip that is not current, when nothing else is in flight.
+type headerTipProbeMsg struct {
+	generation uint64
+}
+
+// headerSyncCommitRetryMsg retries retained staging after a storage failure.
+type headerSyncCommitRetryMsg struct {
+	generation uint64
+}
+
+// blockManagerCfg holds options and dependencies needed by the blockManager
+// during operation.
+type blockManagerCfg struct {
+	// ChainParams is the chain that we're running on.
+	ChainParams chaincfg.Params
+
+	// BlockHeaders is the store where blockheaders are persistently
+	// stored.
+	BlockHeaders headerfs.BlockHeaderStore
+
+	// RegFilterHeaders is the store where filter headers for the regular
+	// compact filters are persistently stored.
+	RegFilterHeaders headerfs.FilterHeaderStore
+
+	// TimeSource is used to access a time estimate based on the clocks of
+	// the connected peers.
+	TimeSource blockchain.MedianTimeSource
+
+	// QueryDispatcher is used to make queries to connected Bitcoin peers.
+	QueryDispatcher querysyncwm.Dispatcher
+
+	// BanPeer bans and disconnects the given peer.
+	BanPeer func(addr string, reason banman.Reason) error
+
+	// DisconnectPeer disconnects a peer without recording a ban.
+	DisconnectPeer func(addr string) error
+
+	// QuarantinePeer temporarily excludes one exact peer address from
+	// query dispatch without applying an IP-wide ban.
+	QuarantinePeer func(addr string, duration time.Duration)
+
+	// GetBlock fetches a block from the p2p network.
+	GetBlock func(chainhash.Hash, ...QueryOption) (*btcutil.Block, error)
+
+	// firstPeerSignal is a channel that's sent upon once the main daemon
+	// has made its first peer connection. We use this to ensure we don't
+	// try to perform any queries before we have our first peer.
+	firstPeerSignal <-chan struct{}
+
+	// HeaderSyncTimeout is the base timeout for block header getheaders
+	// requests. If zero, defaultHeaderSyncTimeout is used.
+	HeaderSyncTimeout time.Duration
+
+	// HeaderTransport sends header requests to the peer. If nil, requests
+	// use the existing Bitcoin peer transport.
+	HeaderTransport headerTransport
+
+	// Broadcaster sends a single message to all connected peers and
+	// collects their responses. It backs the all-peer checks used to
+	// sanity check compact filter headers and checkpoints.
+	Broadcaster querysyncwm.Broadcaster
+
+	// CFHeaderPeers returns the connections a Broadcast goes to.
+	// Uncheckpointed filter headers are only written once a majority of
+	// the peers that answered or disconnected during the round agree on
+	// them. If nil, the peers that answer are taken to be every peer
+	// asked.
+	CFHeaderPeers func() []cfHeaderPeer
+}
+
+// blockManager provides a concurrency safe block manager for handling all
+// incoming blocks.
+type blockManager struct { // nolint:maligned
+	started  int32 // To be used atomically.
+	shutdown int32 // To be used atomically.
+
+	cfg *blockManagerCfg
+
+	// blkHeaderProgressLogger is a progress logger that we'll use to
+	// update the number of blocker headers we've processed in the past 10
+	// seconds within the log.
+	blkHeaderProgressLogger *headerProgressLogger
+
+	// fltrHeaderProgessLogger is a process logger similar to the one
+	// above, but we'll use it to update the progress of the set of filter
+	// headers that we've verified in the past 10 seconds.
+	fltrHeaderProgessLogger *headerProgressLogger
+
+	// cfSync is the filter header executor. It shares the config, the chain
+	// store client, the tip feed and the quit signals with the block
+	// handler, and nothing else.
+	cfSync *cfHeaderSync
+
+	// tipFeed holds the block header tip and the filter header tip that
+	// the chain store has made visible. The chain store publishes to it,
+	// and the filter header handler waits on it. Reading a snapshot never
+	// waits on a store write.
+	tipFeed chainstore.TipFeed
+
+	// syncPeer is the peer we sync headers from. Only the block handler
+	// writes it, through setSyncPeer, and other goroutines read it as a
+	// snapshot.
+	syncPeer atomic.Pointer[ServerPeer]
+
+	// handler is the block handler actor. Every message the block manager
+	// reacts to is queued in its mailbox: messages from peers, departed
+	// peers, timers, deadlines and the results of chain store mutations.
+	handler *actor.Actor[blockInput, struct{}]
+
+	// deliver queues a message in the handler's mailbox. Tests that drive
+	// the handlers themselves replace it to collect the messages.
+	deliver atomic.Pointer[func(message any)]
+
+	// chainStore owns runtime header store mutations once integrated.
+	chainStore          *chainstore.Client
+	storeOps            *chainstore.Store
+	pendingHeaderCommit *pendingChainHeaderCommit
+
+	// blockNtfnChan is a channel in which the latest block notifications
+	// for the tip of the chain will be sent upon.
+	blockNtfnChan chan blockntfns.BlockNtfn
+
+	wg   sync.WaitGroup
+	quit chan struct{}
+
+	// quitCtx is cancelled on shutdown, so pending headersync driver events
+	// return at once instead of waiting out their deadline.
+	quitCtx    context.Context
+	quitCancel context.CancelFunc
+
+	// announced is the getheaders the last block inv drew. Invs of the
+	// same block from other peers draw no second request while it is in
+	// flight, and if it is lost, another peer that announced the block is
+	// asked instead.
+	announced announcedRequest
+
+	headerSyncTimeout time.Duration
+
+	// serialRequestID identifies the serial getheaders deadline. It is
+	// separate from the driver's request IDs so that arming a range or
+	// discovery deadline does not void a serial timeout that is still
+	// pending.
+	serialRequestID uint64
+
+	headerSyncTimer        *time.Timer
+	headerCommitRetryTimer *time.Timer
+	headerCommitRetryID    uint64
+
+	headerCooldownTimer *time.Timer
+	headerCooldownID    uint64
+
+	headerTipProbeTimer *time.Timer
+	headerTipProbeID    uint64
+
+	// headerTipProbePeer is the peer the last tip probe asked. The next
+	// probe asks the candidate after it, so that probes rotate across
+	// every candidate.
+	headerTipProbePeer *ServerPeer
+
+	// headerNoProgress records, for each candidate whose serial reply was
+	// empty while it advertised more than our tip, the tip and advertised
+	// heights at that reply. startSync passes over such a peer until one
+	// of the two heights moves, so a set of peers that all answer empty
+	// stays in the candidate list without being asked in a loop.
+	headerNoProgress map[*ServerPeer]noProgressMark
+
+	headerSyncBootstrapFirstSeen time.Time
+	headerSyncBootstrapTimer     *time.Timer
+
+	headerSync *headersync.Runtime
+
+	minRetargetTimespan int64 // target timespan / adjustment factor
+	maxRetargetTimespan int64 // target timespan * adjustment factor
+	blocksPerRetarget   int32 // target timespan / target time per block
+}
+
+// newBlockManager returns a new bitcoin block manager. Use Start to begin
+// processing asynchronous block and inv updates.
+func newBlockManager(cfg *blockManagerCfg) (*blockManager, error) {
+	retarget, err := chainsync.NewRetarget(cfg.ChainParams)
+	if err != nil {
+		return nil, err
+	}
+
+	bm := blockManager{
+		cfg:           cfg,
+		blockNtfnChan: make(chan blockntfns.BlockNtfn),
+		blkHeaderProgressLogger: newBlockProgressLogger(
+			"Processed", "block", log,
+		),
+		fltrHeaderProgessLogger: newBlockProgressLogger(
+			"Verified", "filter header", log,
+		),
+		headerSyncTimeout:   cfg.HeaderSyncTimeout,
+		quit:                make(chan struct{}),
+		blocksPerRetarget:   retarget.BlocksPerRetarget,
+		minRetargetTimespan: retarget.MinRetargetTimespan,
+		maxRetargetTimespan: retarget.MaxRetargetTimespan,
+	}
+	bm.storeOps = chainstore.NewStore(&chainStoreHost{manager: &bm})
+	if bm.headerSyncTimeout == 0 {
+		bm.headerSyncTimeout = defaultHeaderSyncTimeout
+	}
+	bm.quitCtx, bm.quitCancel = context.WithCancel(context.Background())
+	if err := bm.newBlockHandler(); err != nil {
+		return nil, err
+	}
+
+	// We fetch the genesis header to use for verifying the first received
+	// interval.
+	genesisHeader, err := cfg.RegFilterHeaders.FetchHeaderByHeight(0)
+	if err != nil {
+		return nil, err
+	}
+	cfGenesis := *genesisHeader
+
+	// Initialize the next checkpoint based on the current height.
+	header, height, err := cfg.BlockHeaders.ChainTip()
+	if err != nil {
+		return nil, err
+	}
+	tipNode := headerlist.Node{
+		Header: *header,
+		Height: int32(height),
+	}
+	bm.tipFeed.SetBlockTip(height, header.BlockHash(), header.Timestamp)
+	if err := bm.initHeaderSyncManager(tipNode); err != nil {
+		return nil, err
+	}
+
+	// Finally, we'll set the filter header tip so any goroutines waiting
+	// on the feed obtain the correct initial state.
+	_, filterHeight, err := cfg.RegFilterHeaders.ChainTip()
+	if err != nil {
+		return nil, err
+	}
+
+	// We must also ensure the filter header tip hash is set to the block
+	// hash at the filter tip height.
+	fh, err := cfg.BlockHeaders.FetchHeaderByHeight(filterHeight)
+	if err != nil {
+		return nil, err
+	}
+	bm.tipFeed.SetFilterTip(filterHeight, fh.BlockHash())
+
+	// The chain store actor exists from construction so that every
+	// header and filter header write goes through it, whether or not
+	// the handlers run. Stop joins it.
+	bm.chainStore, err = chainstore.NewClient(bm.storeOps)
+	if err != nil {
+		return nil, err
+	}
+
+	bm.cfSync = &cfHeaderSync{
+		cfg:           cfg,
+		chainStore:    bm.chainStore,
+		tipFeed:       &bm.tipFeed,
+		headersSynced: bm.BlockHeadersSynced,
+		genesisHeader: cfGenesis,
+		quit:          bm.quit,
+		quitCtx:       bm.quitCtx,
+	}
+
+	return &bm, nil
+}
+
+// driverConfig returns what the header sync driver needs from the block
+// manager: the validation cache's dependencies, the network's path choice,
+// and readers of the state the block manager keeps changing.
+func (b *blockManager) driverConfig() headersync.DriverConfig {
+	return headersync.DriverConfig{
+		Tip: headersync.TipConfig{
+			Params:              &b.cfg.ChainParams,
+			BlocksPerRetarget:   b.blocksPerRetarget,
+			MinRetargetTimespan: b.minRetargetTimespan,
+			MaxRetargetTimespan: b.maxRetargetTimespan,
+
+			// The stores and the time source can be replaced after
+			// construction, so validation reads them on each use.
+			TimeSource: func() blockchain.MedianTimeSource {
+				return b.cfg.TimeSource
+			},
+			BlockHeaders: func() headerfs.BlockHeaderStore {
+				return b.cfg.BlockHeaders
+			},
+		},
+		SerialFallback: b.allowSerialHeaderFallback(),
+		PublishedTip: func() uint32 {
+			return b.tipFeed.Snapshot().BlockHeight
+		},
+		RequestTimeout: func() time.Duration {
+			return b.headerSyncTimeout
+		},
+		LogProgress: func(timestamp time.Time, height int32) {
+			b.blkHeaderProgressLogger.LogBlockHeight(
+				timestamp, height,
+			)
+		},
+	}
+}
+
+// initHeaderSyncManager replaces the headersync runtime with one at the node,
+// and resets the validation cache that the runtime's driver owns to the same
+// node. The cache is reset through the plain method rather than an event,
+// since the runtime is not yet installed when the reset has to happen.
+func (b *blockManager) initHeaderSyncManager(node headerlist.Node) error {
+	if b.headerSync != nil {
+		b.headerSync.Stop()
+	}
+
+	height := uint32(node.Height)
+	hash := node.Header.BlockHash()
+	runtime, seededCheckpoints := querydispatch.NewRuntime(
+		headersync.ChainPoint{
+			Height: height,
+			Hash:   hash,
+		},
+		b.cfg.ChainParams.Checkpoints,
+		b.driverConfig(),
+	)
+	runtime.Driver().ResetTip(node)
+	b.headerSync = runtime
+
+	log.Infof("Initialized headersync manager at tip height=%d "+
+		"hash=%s with %d trusted checkpoint anchors", height,
+		hash, seededCheckpoints)
+
+	return nil
+}
+
+// ResetHeaderState re-reads the chain tips from the header stores and
+// reinitializes the block manager's internal tracking state. This must be
+// called after headers have been imported into the stores outside of the block
+// manager (e.g., via chainimport) but before the block manager is started, so
+// that it begins syncing from the correct chain tip rather than the stale
+// state captured at construction time.
+func (b *blockManager) ResetHeaderState() error {
+	// Re-read the block header chain tip from the store.
+	header, height, err := b.cfg.BlockHeaders.ChainTip()
+	if err != nil {
+		return fmt.Errorf("failed to read block header chain "+
+			"tip: %w", err)
+	}
+	b.tipFeed.SetBlockTip(height, header.BlockHash(), header.Timestamp)
+	tipNode := headerlist.Node{
+		Header: *header,
+		Height: int32(height),
+	}
+	if err := b.initHeaderSyncManager(tipNode); err != nil {
+		return err
+	}
+
+	// Re-read the filter header chain tip from the store.
+	_, filterHeight, err := b.cfg.RegFilterHeaders.ChainTip()
+	if err != nil {
+		return fmt.Errorf("failed to read filter header chain "+
+			"tip: %w", err)
+	}
+
+	// Ensure the filter header tip hash is set to the block hash at the
+	// filter tip height.
+	fh, err := b.cfg.BlockHeaders.FetchHeaderByHeight(filterHeight)
+	if err != nil {
+		return fmt.Errorf("failed to fetch block header at filter "+
+			"tip height %d: %w", filterHeight, err)
+	}
+	b.tipFeed.SetFilterTip(filterHeight, fh.BlockHash())
+
+	log.Infof("Block manager header state reset: block tip=%d, "+
+		"filter tip=%d", height, filterHeight)
+
+	return nil
+}
+
+// Start begins the core block handler which processes block and inv messages.
+func (b *blockManager) Start() {
+	// Already started?
+	if atomic.AddInt32(&b.started, 1) != 1 {
+		return
+	}
+
+	log.Trace("Starting block manager")
+	b.startHeaderSyncActors()
+
+	b.wg.Add(1)
+	b.startBlockHandler()
+	go func() {
+		defer b.wg.Done()
+
+		log.Debug("Waiting for peer connection...")
+
+		// Before starting the filter sync loop we want to make sure we
+		// are connected with at least one peer.
+		select {
+		case <-b.cfg.firstPeerSignal:
+		case <-b.quit:
+			return
+		}
+
+		log.Debug("Peer connected, starting filter sync.")
+		b.cfSync.filterSyncLoop()
+	}()
+}
+
+// Stop gracefully shuts down the block manager by stopping all asynchronous
+// handlers and waiting for them to finish.
+func (b *blockManager) Stop() error {
+	if atomic.AddInt32(&b.shutdown, 1) != 1 {
+		log.Warnf("Block manager is already in the process of " +
+			"shutting down")
+		return nil
+	}
+
+	log.Infof("Block manager shutting down")
+	close(b.quit)
+	b.quitCancel()
+	b.stopBlockHandler()
+	b.wg.Wait()
+
+	// Stop every block handler timer. A callback that fires after the
+	// handler stopped finds its mailbox closed and drops the message.
+	b.cancelHeaderCommitRetry()
+	b.disarmHeaderSyncTimeout()
+	b.clearHeaderSyncBootstrapDelay()
+	b.cancelHeaderCooldownWakeup()
+	b.cancelHeaderTipProbe()
+	b.stopHeaderSyncActors()
+
+	return b.chainStore.Stop()
+}
+
+func (b *blockManager) startHeaderSyncActors() {
+	if b.headerSync == nil {
+		return
+	}
+
+	b.headerSync.Start(context.Background())
+	log.Infof("Started headersync manager with querysync-backed " +
+		"dispatch")
+}
+
+func (b *blockManager) stopHeaderSyncActors() {
+	b.headerSync.Stop()
+}
+
+// NewPeer informs the block manager of a newly active peer.
+func (b *blockManager) NewPeer(sp *ServerPeer) {
+	// Ignore if we are shutting down.
+	if atomic.LoadInt32(&b.shutdown) != 0 {
+		return
+	}
+
+	b.post(&newPeerMsg{peer: sp})
+}
+
+// handleNewPeerMsg deals with new peers that have signalled they may be
+// considered as a sync peer (they have already successfully negotiated). It
+// also starts syncing if needed. It is invoked from the syncHandler goroutine.
+func (b *blockManager) handleNewPeerMsg(peers *list.List, sp *ServerPeer) {
+	// Ignore if in the process of shutting down.
+	if atomic.LoadInt32(&b.shutdown) != 0 {
+		return
+	}
+
+	log.Infof("New valid peer %s (%s)", sp, sp.UserAgent())
+
+	// Ignore the peer if it's not a sync candidate.
+	if !b.isSyncCandidate(sp) {
+		return
+	}
+
+	// Add the peer as a candidate to sync from.
+	peers.PushBack(sp)
+	b.registerHeaderSyncPeer(sp)
+
+	// If we're current with our sync peer and the new peer is advertising
+	// a higher block than the newest one we know of, request headers from
+	// the new peer.
+	_, height, err := b.cfg.BlockHeaders.ChainTip()
+	if err != nil {
+		log.Criticalf("Couldn't retrieve block header chain tip: %s",
+			err)
+		return
+	}
+	if height < uint32(sp.StartingHeight()) && b.BlockHeadersSynced() {
+		locator, err := b.cfg.BlockHeaders.LatestBlockLocator()
+		if err != nil {
+			log.Criticalf("Couldn't retrieve latest block "+
+				"locator: %s", err)
+			return
+		}
+		stopHash := &zeroHash
+		err = b.requestHeaders(sp, locator, stopHash, height)
+		if err != nil {
+			log.Warnf("Failed to send getheaders message to "+
+				"peer %s: %s", sp.Addr(), err)
+		}
+	}
+
+	// While parallel header sync is running, startSync returns at once,
+	// so hand the new peer work directly. Otherwise a sync whose other
+	// peers are all blocked, with no request or timer outstanding, never
+	// schedules anything again: a new peer is the event that unsticks it.
+	if b.SyncPeer() != nil && !b.allowSerialHeaderFallback() {
+		b.handleDriverEvent(peers, headersync.Continue{})
+		return
+	}
+
+	// Start syncing by choosing the best candidate if needed.
+	b.startSync(peers)
+}
+
+// DonePeer informs the blockmanager that a peer has disconnected.
+func (b *blockManager) DonePeer(sp *ServerPeer) {
+	// Ignore if we are shutting down.
+	if atomic.LoadInt32(&b.shutdown) != 0 {
+		return
+	}
+
+	b.post(&donePeerMsg{peer: sp})
+}
+
+// handleDonePeerMsg deals with peers that have signalled they are done. It
+// removes the peer as a candidate for syncing and in the case where it was the
+// current sync peer, attempts to select a new best peer to sync from. It is
+// invoked from the syncHandler goroutine.
+func (b *blockManager) handleDonePeerMsg(peers *list.List, sp *ServerPeer) {
+	// Remove the peer from the list of candidate peers.
+	for e := peers.Front(); e != nil; e = e.Next() {
+		if e.Value == sp {
+			peers.Remove(e)
+			break
+		}
+	}
+
+	delete(b.headerNoProgress, sp)
+
+	log.Infof("Lost peer %s", sp)
+
+	// Ask before the driver reacts to the loss, so a sync restart that
+	// follows arms its own deadline last.
+	b.reaskAnnounced(peers, sp)
+
+	// The driver abandons the peer's requests and decides what the loss
+	// means: a lost sync peer starts sync over, a lost worker carries on.
+	b.handleDriverEvent(peers, headersync.PeerGone{PeerID: sp.Addr()}, sp)
+}
+
+// sendHeaderTimeout keeps timeout decisions behind queued peer responses
+// while allowing other controls to run during a store mutation. A response
+// arriving just after a deadline can also be handled before punishment.
+func (b *blockManager) sendHeaderTimeout(msg *headerSyncTimeoutMsg) {
+	b.post(msg)
+}
+
+// dispatchInbound hands a message from a peer, or an expired deadline, to the
+// driver. The driver holds it back while a chain store mutation is in flight,
+// since handling it reads the header stores that the mutation holds, and
+// otherwise returns it as a Deliver effect for the executor to handle.
+func (b *blockManager) dispatchInbound(peers *list.List, message any) {
+	if b.headerSync == nil {
+		b.handlePeerMessage(peers, message)
+		return
+	}
+
+	b.handleDriverEvent(peers, headersync.Inbound{Message: message})
+}
+
+// handlePeerMessage is the serialized peer-event entry point. Keeping dispatch
+// separate from the goroutine lets virtual-time transports exercise the same
+// response, disconnect, and timer handlers without starting filter sync.
+func (b *blockManager) handlePeerMessage(peers *list.List, message any) {
+	// Whatever the message did, a tip that is not current must be left
+	// with a request in flight or a probe armed.
+	defer b.armHeaderTipProbe()
+
+	switch msg := message.(type) {
+	case *newPeerMsg:
+		if peerDisconnected(msg.peer) {
+			return
+		}
+		b.handleNewPeerMsg(peers, msg.peer)
+	case *invMsg:
+		if peerDisconnected(msg.peer) {
+			return
+		}
+		b.handleInvMsg(msg)
+	case *headersMsg:
+		if peerDisconnected(msg.peer) {
+			return
+		}
+		b.handleHeadersMsgWithPeers(peers, msg)
+	case *headerSyncTimeoutMsg:
+		b.handleHeaderSyncTimeoutMsg(peers, msg)
+	case *headerSyncBootstrapMsg:
+		b.headerSyncBootstrapTimer = nil
+		b.startSync(peers)
+	case *headerSyncCooldownMsg:
+		if msg.generation != b.headerCooldownID {
+			return
+		}
+		b.headerCooldownTimer = nil
+
+		// Dispatch recovers every peer whose cooldown expired; the
+		// driver then arms the next wakeup for any still cooling
+		// down. A serial request in flight rules out a fresh start.
+		b.handleDriverEvent(peers, headersync.CooldownElapsed{
+			SerialRequestPending: b.headerSyncTimer != nil,
+		})
+	case *headerSyncCommitRetryMsg:
+		if msg.generation != b.headerCommitRetryID {
+			return
+		}
+		b.headerCommitRetryTimer = nil
+		b.handleDriverEvent(peers, headersync.RetryCommit{})
+	case *headerTipProbeMsg:
+		if msg.generation != b.headerTipProbeID {
+			return
+		}
+		b.headerTipProbeTimer = nil
+		b.probeHeaderTip(peers)
+	case *donePeerMsg:
+		b.handleDonePeerMsg(peers, msg.peer)
+	default:
+		log.Warnf("Invalid message type in block handler: %T", msg)
+	}
+}
+
+// peerDisconnected rejects queued work from a peer whose disconnect overtook
+// its message while a chain store mutation was pending.
+func peerDisconnected(sp *ServerPeer) bool {
+	if sp == nil || sp.Peer == nil {
+		return false
+	}
+	select {
+	case <-sp.Done():
+		return true
+	default:
+		return false
+	}
+}
+
+// setSyncPeer records a new sync peer, or none, and moves the FSM's
+// tip-following lease with it, so the lease always names the sync peer. Only
+// the block handler calls it.
+func (b *blockManager) setSyncPeer(sp *ServerPeer) {
+	b.syncPeer.Store(sp)
+	if b.headerSync == nil {
+		return
+	}
+
+	var peerID string
+	if sp != nil {
+		peerID = sp.Addr()
+	}
+	b.handleDriverEvent(nil, headersync.FollowTip{PeerID: peerID})
+}
+
+// SyncPeer returns the current sync peer.
+func (b *blockManager) SyncPeer() *ServerPeer {
+	return b.syncPeer.Load()
+}
+
+// isSyncCandidate returns whether or not the peer is a candidate to consider
+// syncing from.
+func (b *blockManager) isSyncCandidate(sp *ServerPeer) bool {
+	// The peer is not a candidate for sync if it's not a full node.
+	return sp.Services()&wire.SFNodeNetwork == wire.SFNodeNetwork
+}
+
+type syncPeerCandidate struct {
+	peer   *ServerPeer
+	height int32
+	rtt    time.Duration
+	addr   string
+}
+
+func newSyncPeerCandidate(peer *ServerPeer) syncPeerCandidate {
+	return syncPeerCandidate{
+		peer:   peer,
+		height: peer.LastBlock(),
+		rtt:    time.Duration(peer.LastPingMicros()) * time.Microsecond,
+		addr:   peer.Addr(),
+	}
+}
+
+func syncPeerOrdersBefore(candidate, current syncPeerCandidate) bool {
+	if candidate.height != current.height {
+		return candidate.height > current.height
+	}
+
+	switch {
+	case candidate.rtt > 0 && current.rtt > 0 &&
+		candidate.rtt != current.rtt:
+		return candidate.rtt < current.rtt
+
+	case candidate.rtt > 0 && current.rtt == 0:
+		return true
+
+	case candidate.rtt == 0 && current.rtt > 0:
+		return false
+	}
+
+	return candidate.addr < current.addr
+}
+
+func (b *blockManager) headerTimeoutForPeer(peer *ServerPeer) time.Duration {
+	timeout := b.headerSyncTimeout
+	if timeout == 0 {
+		timeout = defaultHeaderSyncTimeout
+	}
+
+	rtt := time.Duration(peer.LastPingMicros()) * time.Microsecond
+	if rtt > 0 {
+		rttTimeout := rtt * headerSyncRTTMultiplier
+		if rttTimeout > timeout {
+			timeout = rttTimeout
+		}
+	}
+
+	if timeout > maxHeaderSyncTimeout {
+		return maxHeaderSyncTimeout
+	}
+
+	return timeout
+}
+
+func (b *blockManager) armHeaderSyncTimeout(peer *ServerPeer,
+	startHeight uint32) {
+
+	b.serialRequestID++
+	requestID := b.serialRequestID
+	timeout := b.headerTimeoutForPeer(peer)
+
+	if b.headerSyncTimer != nil {
+		b.headerSyncTimer.Stop()
+	}
+
+	b.headerSyncTimer = time.AfterFunc(timeout, func() {
+		b.sendHeaderTimeout(&headerSyncTimeoutMsg{
+			peer:        peer,
+			requestID:   requestID,
+			startHeight: startHeight,
+			timeout:     timeout,
+		})
+	})
+}
+
+// noProgressMark is the tip height and the peer's advertised height when a
+// sync peer last answered a serial request with no headers.
+type noProgressMark struct {
+	tip        uint32
+	advertised int32
+}
+
+// skipNoProgressPeer reports whether a peer answered empty at the current tip
+// without advertising anything new since.
+func (b *blockManager) skipNoProgressPeer(sp *ServerPeer, tip uint32) bool {
+	mark, ok := b.headerNoProgress[sp]
+
+	return ok && mark.tip == tip && mark.advertised == sp.LastBlock()
+}
+
+// handleNoProgressReply settles an empty serial reply. From a peer that is
+// not the sync peer it means nothing. From the sync peer it answers the
+// request: if the peer advertises nothing past our tip, sync is done and the
+// deadline is disarmed. If it advertises more but sent none, it cannot serve
+// us from our locator yet. It is not punished, since it did answer, and it
+// stays a candidate: Bitcoin Core answers this way for most of its initial
+// block download, and announces nothing once past it. It stops being the sync
+// peer, and startSync passes over it until our tip or its advertised height
+// moves, so a set of peers that all answer empty is not asked in a loop. The
+// tip probe asks each of them again in turn.
+func (b *blockManager) handleNoProgressReply(peers *list.List,
+	peer *ServerPeer) {
+
+	// With no serial request in flight the reply answers nothing, for
+	// example an unsolicited or late empty message, so it is no reason
+	// to demote the best peer.
+	if peer != b.SyncPeer() || b.headerSyncTimer == nil {
+		return
+	}
+	b.disarmHeaderSyncTimeout()
+
+	_, height, err := b.cfg.BlockHeaders.ChainTip()
+	if err != nil {
+		log.Errorf("Unable to read header tip: %v", err)
+		return
+	}
+	if peer.LastBlock() <= int32(height) {
+		return
+	}
+
+	log.Infof("Sync peer %s advertises height %d but sent no headers "+
+		"past %d; trying another sync peer", peer.Addr(),
+		peer.LastBlock(), height)
+
+	if b.headerNoProgress == nil {
+		b.headerNoProgress = make(map[*ServerPeer]noProgressMark)
+	}
+	b.headerNoProgress[peer] = noProgressMark{
+		tip:        height,
+		advertised: peer.LastBlock(),
+	}
+
+	b.setSyncPeer(nil)
+	b.startSync(peers)
+}
+
+// disarmHeaderSyncTimeout cancels the serial getheaders deadline. Bumping the
+// request ID also voids a timeout callback that already fired but has not been
+// handled yet.
+func (b *blockManager) disarmHeaderSyncTimeout() {
+	if b.headerSyncTimer != nil {
+		b.headerSyncTimer.Stop()
+		b.headerSyncTimer = nil
+	}
+	b.serialRequestID++
+}
+
+func (b *blockManager) requestHeaders(peer *ServerPeer,
+	locator blockchain.BlockLocator, stopHash *chainhash.Hash,
+	startHeight uint32) error {
+
+	if err := b.sendHeaderRequest(peer, locator, stopHash); err != nil {
+		return err
+	}
+
+	b.armHeaderSyncTimeout(peer, startHeight)
+	return nil
+}
+
+func (b *blockManager) shouldDeferHeaderSyncBootstrap(peers *list.List,
+	bestHeight uint32) bool {
+
+	if b.headerSync == nil || b.driver().NextCheckpoint() == nil ||
+		b.headerSync.Driver().Activity().HasWork() || bestHeight == 0 {
+
+		return false
+	}
+
+	_, height, err := b.cfg.BlockHeaders.ChainTip()
+	if err != nil || height != 0 {
+		return false
+	}
+
+	if peers.Len() >= headerSyncBootstrapMinPeers {
+		b.clearHeaderSyncBootstrapDelay()
+		return false
+	}
+
+	now := time.Now()
+	if b.headerSyncBootstrapFirstSeen.IsZero() {
+		b.headerSyncBootstrapFirstSeen = now
+		log.Infof("headersync bootstrap_deferred peers=%d "+
+			"min_peers=%d max_wait=%v", peers.Len(),
+			headerSyncBootstrapMinPeers,
+			headerSyncBootstrapMaxWait)
+	}
+
+	if now.Sub(b.headerSyncBootstrapFirstSeen) >=
+		headerSyncBootstrapMaxWait {
+
+		b.clearHeaderSyncBootstrapDelay()
+		return false
+	}
+
+	if b.headerSyncBootstrapTimer == nil {
+		b.headerSyncBootstrapTimer = time.AfterFunc(
+			headerSyncBootstrapMaxWait, func() {
+				b.post(&headerSyncBootstrapMsg{})
+			},
+		)
+	}
+
+	return true
+}
+
+func (b *blockManager) clearHeaderSyncBootstrapDelay() {
+	b.headerSyncBootstrapFirstSeen = time.Time{}
+	if b.headerSyncBootstrapTimer != nil {
+		b.headerSyncBootstrapTimer.Stop()
+		b.headerSyncBootstrapTimer = nil
+	}
+}
+
+// startSync will choose the best peer among the available candidate peers to
+// download/sync the blockchain from. When syncing is already running, it
+// simply returns. It also examines the candidates for any which are no longer
+// candidates and removes them as needed.
+func (b *blockManager) startSync(peers *list.List) {
+	if b.pendingHeaderCommit != nil {
+		return
+	}
+	// Return now if we're already syncing.
+	if b.syncPeer.Load() != nil {
+		return
+	}
+
+	_, bestHeight, err := b.cfg.BlockHeaders.ChainTip()
+	if err != nil {
+		log.Errorf("Failed to get hash and height for the "+
+			"latest block: %s", err)
+		return
+	}
+
+	var bestPeer *ServerPeer
+	var bestCandidate syncPeerCandidate
+	var enext *list.Element
+	for e := peers.Front(); e != nil; e = enext {
+		enext = e.Next()
+		sp := e.Value.(*ServerPeer)
+
+		// Remove sync candidate peers that are no longer candidates
+		// due to passing their latest known block.
+		//
+		// NOTE: The < is intentional as opposed to <=. While
+		// techcnically the peer doesn't have a later block when it's
+		// equal, it will likely have one soon so it is a reasonable
+		// choice. It also allows the case where both are at 0 such as
+		// during regression test.
+		//
+		// A peer behind our tip stays in the list. The height it
+		// advertised may be stale, as it is for a peer that is itself
+		// still syncing, and probeHeaderTip asks it again later.
+		if sp.LastBlock() < int32(bestHeight) {
+			continue
+		}
+
+		// A peer that answered empty at this tip is left to the tip
+		// probe until it advertises more.
+		if b.skipNoProgressPeer(sp, bestHeight) {
+			continue
+		}
+
+		candidate := newSyncPeerCandidate(sp)
+		if bestPeer == nil ||
+			syncPeerOrdersBefore(candidate, bestCandidate) {
+
+			bestPeer = sp
+			bestCandidate = candidate
+		}
+	}
+
+	if bestPeer == nil {
+		log.Warnf("No sync peer candidates available")
+		return
+	}
+
+	// Start syncing from the best peer. The driver takes the parallel path
+	// when the network and the peer's height allow it, and asks for the
+	// serial path through StartSerialSync otherwise.
+	var peerHeight uint32
+	if bestPeer.LastBlock() > 0 {
+		peerHeight = uint32(bestPeer.LastBlock())
+		if b.shouldDeferHeaderSyncBootstrap(peers, peerHeight) {
+			return
+		}
+	}
+
+	b.handleDriverEvent(peers, headersync.BeginSync{
+		BestPeerID: bestPeer.Addr(),
+		BestHeight: peerHeight,
+		TipHeight:  bestHeight,
+	}, bestPeer)
+}
+
+// startSerialSync starts the serial path from the peer: it becomes the sync
+// peer and is asked for the headers after our locator, up to the stop hash the
+// driver chose.
+func (b *blockManager) startSerialSync(peers *list.List, bestPeer *ServerPeer,
+	effect headersync.StartSerialSync) {
+
+	locator, err := b.cfg.BlockHeaders.LatestBlockLocator()
+	if err != nil {
+		log.Errorf("Failed to get block locator for the "+
+			"latest block: %s", err)
+		return
+	}
+
+	log.Infof("Syncing to block height %d from peer %s",
+		bestPeer.LastBlock(), bestPeer.Addr())
+
+	// Now that we know we have a new sync peer, we'll lock it in
+	// within the proper attribute.
+	b.setSyncPeer(bestPeer)
+
+	// By default will use the zero hash as our stop hash to query
+	// for all the headers beyond our view of the network based on
+	// our latest block locator.
+	stopHash := &zeroHash
+
+	// If we're still within the range of the set checkpoints, then
+	// we'll use the next checkpoint to guide the set of headers we
+	// fetch, setting our stop hash to the next checkpoint hash.
+	if effect.StopHeight > 0 {
+		log.Infof("Downloading headers for blocks %d to "+
+			"%d from peer %s", effect.StartHeight+1,
+			effect.StopHeight, bestPeer.Addr())
+
+		stopHash = &effect.StopHash
+	} else {
+		log.Infof("Fetching set of headers from tip "+
+			"(height=%v) from peer %s", effect.StartHeight,
+			bestPeer.Addr())
+	}
+
+	// With our stop hash selected, we'll kick off the sync from
+	// this peer with an initial GetHeaders message.
+	err = b.requestHeaders(bestPeer, locator, stopHash, effect.StartHeight)
+	if err != nil {
+		log.Warnf("Failed to send getheaders message to "+
+			"peer %s: %s", bestPeer.Addr(), err)
+
+		removeSyncCandidate(peers, bestPeer)
+
+		if b.syncPeer.Load() == bestPeer {
+			b.setSyncPeer(nil)
+		}
+
+		b.startSync(peers)
+	}
+}
+
+// IsFullySynced returns whether or not the block manager believed it is fully
+// synced to the connected peers, meaning both block headers and filter headers
+// are current.
+func (b *blockManager) IsFullySynced() bool {
+	_, blockHeaderHeight, err := b.cfg.BlockHeaders.ChainTip()
+	if err != nil {
+		return false
+	}
+
+	_, filterHeaderHeight, err := b.cfg.RegFilterHeaders.ChainTip()
+	if err != nil {
+		return false
+	}
+
+	// If the block headers and filter headers are not at the same height,
+	// we cannot be fully synced.
+	if blockHeaderHeight != filterHeaderHeight {
+		return false
+	}
+
+	// Block and filter headers being at the same height, return whether
+	// our block headers are synced.
+	return b.BlockHeadersSynced()
+}
+
+// BlockHeadersSynced returns whether or not the block manager believes its
+// block headers are synced with the connected peers.
+func (b *blockManager) BlockHeadersSynced() bool {
+	// Read the sync peer once, so every check below sees the same one.
+	syncPeer := b.syncPeer.Load()
+
+	// Status must not wait on a store write holding the backend lock.
+	tips := b.tipFeed.Snapshot()
+	height := tips.BlockHeight
+
+	// There is no last checkpoint if checkpoints are disabled or there are
+	// none for this current network.
+	checkpoints := b.cfg.ChainParams.Checkpoints
+	if len(checkpoints) != 0 {
+		// We aren't current if the newest block we know of isn't ahead
+		// of all checkpoints.
+		if checkpoints[len(checkpoints)-1].Height >= int32(height) {
+			return false
+		}
+	}
+
+	// If we have a syncPeer and are below the block we are syncing to, we
+	// are not current.
+	if syncPeer != nil && int32(height) < syncPeer.LastBlock() {
+		return false
+	}
+
+	// If our time source (median times of all the connected peers) is at
+	// least 24 hours ahead of our best known block, we aren't current.
+	minus24Hours := b.cfg.TimeSource.AdjustedTime().Add(-24 * time.Hour)
+	if tips.BlockTime.Before(minus24Hours) {
+		return false
+	}
+
+	// If we have no sync peer, we can assume we're current for now.
+	if syncPeer == nil {
+		return true
+	}
+
+	// If we have a syncPeer and the peer reported a higher known block
+	// height on connect than we know the peer already has, we're probably
+	// not current. If the peer is lying to us, other code will disconnect
+	// it and then we'll re-check and notice that we're actually current.
+	return syncPeer.LastBlock() >= syncPeer.StartingHeight()
+}
+
+// QueueInv adds the passed inv message and peer to the block handling queue.
+func (b *blockManager) QueueInv(inv *wire.MsgInv, sp *ServerPeer) {
+	// No channel handling here because peers do not need to block on inv
+	// messages.
+	if atomic.LoadInt32(&b.shutdown) != 0 {
+		return
+	}
+
+	b.post(&invMsg{inv: inv, peer: sp})
+}
+
+// QueueHeaders adds the passed headers message and peer to the block handling
+// queue.
+func (b *blockManager) QueueHeaders(headers *wire.MsgHeaders, sp *ServerPeer) {
+	// No channel handling here because peers do not need to block on
+	// headers messages.
+	if atomic.LoadInt32(&b.shutdown) != 0 {
+		return
+	}
+
+	b.post(&headersMsg{headers: headers, peer: sp})
+}
+
+// onBlockConnected queues a block notification that extends the current chain.
+func (b *blockManager) onBlockConnected(
+	header wire.BlockHeader,
+	height uint32,
+) {
+
+	select {
+	case b.blockNtfnChan <- blockntfns.NewBlockConnected(header, height):
+	case <-b.quit:
+	}
+}
+
+// onBlockDisconnected queues a block notification that reorgs the current
+// chain.
+func (b *blockManager) onBlockDisconnected(headerDisconnected wire.BlockHeader,
+	heightDisconnected uint32, newChainTip wire.BlockHeader) {
+
+	select {
+	case b.blockNtfnChan <- blockntfns.NewBlockDisconnected(
+		headerDisconnected, heightDisconnected, newChainTip,
+	):
+	case <-b.quit:
+	}
+}
+
+// Notifications exposes a receive-only channel in which the latest block
+// notifications for the tip of the chain can be received.
+func (b *blockManager) Notifications() <-chan blockntfns.BlockNtfn {
+	return b.blockNtfnChan
+}
+
+// NotificationsSinceHeight returns a backlog of block notifications starting
+// from the given height to the tip of the chain. When providing a height of 0,
+// a backlog will not be delivered.
+func (b *blockManager) NotificationsSinceHeight(
+	height uint32) ([]blockntfns.BlockNtfn, uint32, error) {
+
+	bestHeight := b.tipFeed.Snapshot().FilterHeight
+
+	// If a height of 0 is provided by the caller, then a backlog of
+	// notifications is not needed.
+	if height == 0 {
+		return nil, bestHeight, nil
+	}
+
+	// If the best height matches the filter header tip, then we're done
+	// and don't need to proceed any further.
+	if bestHeight == height {
+		return nil, bestHeight, nil
+	}
+
+	// If the request has a height later than a height we've yet to come
+	// across in the chain, we'll return an error to indicate so to the
+	// caller.
+	if height > bestHeight {
+		return nil, 0, fmt.Errorf("request with height %d is greater "+
+			"than best height known %d", height, bestHeight)
+	}
+
+	// Otherwise, we need to read block headers from disk to deliver a
+	// backlog to the caller before we proceed.
+	blocks := make([]blockntfns.BlockNtfn, 0, bestHeight-height)
+	for i := height + 1; i <= bestHeight; i++ {
+		header, err := b.cfg.BlockHeaders.FetchHeaderByHeight(i)
+		if err != nil {
+			return nil, 0, err
+		}
+
+		blocks = append(
+			blocks,
+			blockntfns.NewBlockConnected(*header, i),
+		)
+	}
+
+	return blocks, bestHeight, nil
+}

@@ -1,0 +1,51 @@
+package compat
+
+import (
+	"io"
+	"runtime"
+	"testing"
+)
+
+func BenchmarkHeapCompression(b *testing.B) {
+	h := newHeapTestHelper()
+	fs := h.generateMemProfileRecords(512, 32)
+	h.rng.Seed(239)
+	nmutations := int(h.rng.Int63() % int64(len(fs)))
+
+	b.ResetTimer()
+	for i := range b.N {
+		if i == 1000 {
+			v := h.rng.Int63()
+			if v != 7817861117094116717 {
+				b.Errorf("unexpected random value: %d. "+
+					"The bench should be deterministic for better comparison.", v)
+			}
+		}
+		_ = WriteHeapProto(h.dp, h.opt, io.Discard, fs, int64(runtime.MemProfileRate))
+		h.mutate(nmutations, fs)
+	}
+}
+
+func BenchmarkMutexCompression(b *testing.B) {
+	prevMutexProfileFraction := runtime.SetMutexProfileFraction(-1)
+	runtime.SetMutexProfileFraction(5)
+	defer runtime.SetMutexProfileFraction(prevMutexProfileFraction)
+
+	h := newMutexTestHelper()
+	fs := h.generateBlockProfileRecords(512, 32)
+	h.rng.Seed(239)
+	nmutations := int(h.rng.Int63() % int64(len(fs)))
+	b.ResetTimer()
+
+	for i := range b.N {
+		if i == 1000 {
+			v := h.rng.Int63()
+			if v != 7817861117094116717 {
+				b.Errorf("unexpected random value: %d. "+
+					"The bench should be deterministic for better comparison.", v)
+			}
+		}
+		_ = PrintCountCycleProfile(h.dp, h.opt, io.Discard, fs)
+		h.mutate(nmutations, fs)
+	}
+}

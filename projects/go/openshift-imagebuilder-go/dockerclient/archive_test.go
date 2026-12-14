@@ -1,0 +1,534 @@
+package dockerclient
+
+import (
+	"archive/tar"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"reflect"
+	"sort"
+	"testing"
+
+	"go.podman.io/storage/pkg/archive"
+)
+
+type testDirectoryCheck map[string]bool
+
+func (c testDirectoryCheck) IsDirectory(path string) (bool, error) {
+	if c == nil {
+		return false, nil
+	}
+
+	isDir, ok := c[path]
+	if !ok {
+		return false, fmt.Errorf("no path defined for %s", path)
+	}
+	return isDir, nil
+}
+
+type archiveGenerator struct {
+	Headers []*tar.Header
+}
+
+func newArchiveGenerator() *archiveGenerator {
+	return &archiveGenerator{}
+}
+
+func typeflagAsString(b byte) string {
+	switch b {
+	case tar.TypeDir:
+		return "dir"
+	case tar.TypeReg:
+		return "reg"
+	case tar.TypeRegA:
+		return "rega"
+	default:
+		return fmt.Sprintf("%d", b)
+	}
+}
+
+func (g *archiveGenerator) String() string {
+	s := "["
+	for i := range g.Headers {
+		if i > 0 {
+			s += ", "
+		}
+		s += fmt.Sprintf("{%q: %v}", g.Headers[i].Name, typeflagAsString(g.Headers[i].Typeflag))
+	}
+	s += "]"
+	return s
+}
+
+func (g *archiveGenerator) File(name string) *archiveGenerator {
+	g.Headers = append(g.Headers, &tar.Header{Name: name, Typeflag: tar.TypeReg, Size: 1})
+	return g
+}
+
+func (g *archiveGenerator) Dir(name string) *archiveGenerator {
+	g.Headers = append(g.Headers, &tar.Header{Name: name, Typeflag: tar.TypeDir})
+	return g
+}
+
+func (g *archiveGenerator) Reader() io.Reader {
+	pr, pw := io.Pipe()
+	go func() {
+		err := func() error {
+			w := tar.NewWriter(pw)
+			for _, h := range g.Headers {
+				if err := w.WriteHeader(h); err != nil {
+					return err
+				}
+				if h.Typeflag&tar.TypeDir == tar.TypeDir {
+					continue
+				}
+				for i := int64(0); i < h.Size; i++ {
+					if _, err := w.Write([]byte{byte(i)}); err != nil {
+						return err
+					}
+				}
+			}
+			return w.Close()
+		}()
+		pw.CloseWithError(err)
+	}()
+	return pr
+}
+
+func Test_archiveFromFile(t *testing.T) {
+	f, err := os.CreateTemp("", "test-tar")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rc, err := archive.TarWithOptions("testdata/dir", &archive.TarOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.Copy(f, rc); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(f.Name())
+
+	testArchive := f.Name()
+	testCases := []struct {
+		file     string
+		gen      *archiveGenerator
+		src      string
+		closeErr error
+		dst      string
+		excludes []string
+		expect   []string
+		check    map[string]bool
+	}{
+		{
+			file: testArchive,
+			src:  "/*",
+			dst:  "test",
+			expect: []string{
+				"test/Dockerfile",
+				"test/file",
+				"test/subdir",
+				"test/subdir/file2",
+			},
+		},
+		{
+			file: testArchive,
+			src:  ".",
+			dst:  "test",
+			expect: []string{
+				"test/Dockerfile",
+				"test/file",
+				"test/subdir",
+				"test/subdir/file2",
+			},
+		},
+		{
+			file: testArchive,
+			src:  "fil?",
+			dst:  "test",
+			expect: []string{
+				"test/file",
+			},
+		},
+		{
+			file: testArchive,
+			src:  "fil?",
+			dst:  "",
+			expect: []string{
+				"file",
+			},
+		},
+		{
+			file: testArchive,
+			src:  "subdir",
+			dst:  "",
+			expect: []string{
+				"file2",
+			},
+		},
+		{
+			file: testArchive,
+			src:  "subdir/",
+			dst:  "",
+			expect: []string{
+				"file2",
+			},
+		},
+		{
+			file: testArchive,
+			src:  "subdir/",
+			dst:  "test/",
+			expect: []string{
+				"test",
+				"test/file2",
+			},
+		},
+		{
+			file: testArchive,
+			src:  "subdir/file?",
+			dst:  "test/",
+			expect: []string{
+				"test/file2",
+			},
+		},
+		{
+			file: testArchive,
+			src:  "subdi?",
+			dst:  "test",
+			expect: []string{
+				"test/subdir",
+				"test/subdir/file2",
+			},
+		},
+		{
+			file: testArchive,
+			src:  "subdi?",
+			dst:  "test/",
+			expect: []string{
+				"test/subdir",
+				"test/subdir/file2",
+			},
+		},
+		{
+			file:     testArchive,
+			src:      "subdi?",
+			dst:      "test/",
+			excludes: []string{"**/file*"},
+			expect: []string{
+				"test/subdir",
+			},
+		},
+		{
+			file:     testArchive,
+			src:      ".",
+			dst:      "",
+			excludes: []string{"unknown"},
+			expect: []string{
+				"Dockerfile",
+				"file",
+				"subdir",
+				"subdir/file2",
+			},
+		},
+		{
+			file:     testArchive,
+			src:      ".",
+			dst:      "",
+			excludes: []string{"subdir"},
+			expect: []string{
+				"Dockerfile",
+				"file",
+			},
+		},
+		{
+			file:     testArchive,
+			src:      ".",
+			dst:      "",
+			excludes: []string{"file"},
+			expect: []string{
+				"Dockerfile",
+				"subdir",
+				"subdir/file2",
+			},
+		},
+		{
+			file:     testArchive,
+			src:      ".",
+			dst:      "",
+			excludes: []string{"*/file2"},
+			expect: []string{
+				"Dockerfile",
+				"file",
+				"subdir",
+			},
+		},
+		{
+			file:     testArchive,
+			src:      "subdir/no-such-file",
+			closeErr: os.ErrNotExist,
+		},
+	}
+	for i := range testCases {
+		testCase := testCases[i]
+		t.Run(fmt.Sprintf("%d", i), func(t *testing.T) {
+			r, c, err := archiveFromFile(
+				testCase.file,
+				testCase.src,
+				testCase.dst,
+				testCase.excludes,
+				testDirectoryCheck(testCase.check),
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tr := tar.NewReader(r)
+			var found []string
+			for {
+				h, err := tr.Next()
+				if err != nil {
+					if err == io.EOF {
+						break
+					}
+					t.Fatal(err)
+				}
+				found = append(found, h.Name)
+			}
+			closeErr := c.Close()
+			if !errors.Is(closeErr, testCase.closeErr) {
+				t.Fatalf("expected error %v, got %v", testCase.closeErr, closeErr)
+			}
+			sort.Strings(found)
+			if !reflect.DeepEqual(testCase.expect, found) {
+				t.Errorf("unexpected files:\n%v\n%v", testCase.expect, found)
+			}
+		})
+	}
+}
+
+func Test_archiveFromContainer(t *testing.T) {
+	testCases := []struct {
+		gen      *archiveGenerator
+		src      string
+		closeErr error
+		dst      string
+		excludes []string
+		expect   []string
+		path     string
+		check    map[string]bool
+	}{
+		{
+			gen:   newArchiveGenerator().File("file").Dir("test").File("test/file2"),
+			src:   "/*",
+			dst:   "test",
+			check: map[string]bool{"test": true},
+			path:  "/",
+			expect: []string{
+				"test/file",
+				"test/test",
+				"test/test/file2",
+			},
+		},
+		{
+			gen:  newArchiveGenerator().File("file").Dir("test").File("test/file2"),
+			src:  "/",
+			dst:  "test",
+			path: "/",
+			expect: []string{
+				"test/file",
+				"test/test",
+				"test/test/file2",
+			},
+		},
+		{
+			gen:  newArchiveGenerator().File("file").Dir("test").File("test/file2"),
+			src:  ".",
+			dst:  "test",
+			path: ".",
+			expect: []string{
+				"test/file",
+				"test/test",
+				"test/test/file2",
+			},
+		},
+		{
+			gen:  newArchiveGenerator().File("file").Dir("test").File("test/file2"),
+			src:  ".",
+			dst:  "test/",
+			path: ".",
+			expect: []string{
+				"test/file",
+				"test/test",
+				"test/test/file2",
+			},
+		},
+		{
+			gen:  newArchiveGenerator().File("file").Dir("test").File("test/file2"),
+			src:  ".",
+			dst:  "/test",
+			path: ".",
+			expect: []string{
+				"/test/file",
+				"/test/test",
+				"/test/test/file2",
+			},
+		},
+		{
+			gen:  newArchiveGenerator().File("file").Dir("test").File("test/file2"),
+			src:  ".",
+			dst:  "/test/",
+			path: ".",
+			expect: []string{
+				"/test/file",
+				"/test/test",
+				"/test/test/file2",
+			},
+		},
+		{
+			gen:  newArchiveGenerator().File("b/file").Dir("b/test").File("b/test/file2"),
+			src:  "/a/b/",
+			dst:  "/b",
+			path: "/a/b",
+			expect: []string{
+				"/b/file",
+				"/b/test",
+				"/b/test/file2",
+			},
+		},
+		{
+			gen:   newArchiveGenerator().File("/b/file").Dir("/b/test").File("/b/test/file2"),
+			src:   "/a/b/*",
+			dst:   "/b",
+			check: map[string]bool{"/b": true},
+			path:  "/a/b",
+			expect: []string{
+				"/b/file",
+				"/b/test",
+				"/b/test/file2",
+			},
+		},
+
+		// DownloadFromContainer returns tar archive paths prefixed with a slash when
+		// the base directory is the root
+		{
+			gen:  newArchiveGenerator().File("/a").Dir("/b").File("/b/1"),
+			src:  "/a",
+			dst:  "/",
+			path: "/",
+			expect: []string{
+				"/a",
+			},
+		},
+		{
+			gen:  newArchiveGenerator().File("/a").Dir("/b").File("/b/1"),
+			src:  "/a",
+			dst:  "/a",
+			path: "/",
+			expect: []string{
+				"/a",
+			},
+		},
+		{
+			gen:  newArchiveGenerator().Dir("b/").File("b/1").File("b/2"),
+			src:  "/a/b/",
+			dst:  "/b/",
+			path: "/a/b",
+			expect: []string{
+				"/b",
+				"/b/1",
+				"/b/2",
+			},
+		},
+		{
+			gen:      newArchiveGenerator().Dir("").File("b"),
+			src:      "/a/b",
+			closeErr: os.ErrNotExist,
+			dst:      "/a",
+			path:     "/a",
+			expect:   nil,
+		},
+		{
+			gen:      newArchiveGenerator().File("b"),
+			src:      "/a/b",
+			closeErr: os.ErrNotExist,
+			dst:      "/a",
+			check:    map[string]bool{"/a": true},
+			path:     "/a",
+			expect:   nil,
+		},
+		{
+			gen:  newArchiveGenerator().Dir("a/").File("a/b"),
+			src:  "/a/b",
+			dst:  "/a",
+			path: "/a",
+			expect: []string{
+				"/a",
+			},
+		},
+		{
+			gen:    newArchiveGenerator().Dir("./a").File("./a/b"),
+			src:    "a",
+			dst:    "/a",
+			path:   ".",
+			expect: []string{"/a/b"},
+		},
+		{
+			gen:      newArchiveGenerator().Dir("/a").File("/a/b"),
+			src:      "/a/c",
+			path:     "/a",
+			closeErr: os.ErrNotExist,
+		},
+		{
+			gen:      newArchiveGenerator().Dir("/a").File("/a/b"),
+			src:      "/a/c*",
+			path:     "/a",
+			closeErr: os.ErrNotExist,
+		},
+	}
+	for i := range testCases {
+		testCase := testCases[i]
+		t.Run(fmt.Sprintf("%d", i), func(t *testing.T) {
+			rc, path, err := archiveFromContainer(
+				testCase.gen.Reader(),
+				testCase.src,
+				testCase.dst,
+				testCase.excludes,
+				testDirectoryCheck(testCase.check),
+				func(pw *io.PipeWriter) {
+					_, err := io.Copy(pw, testCase.gen.Reader())
+					pw.CloseWithError(err)
+				},
+				false,
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if filepath.Clean(path) != testCase.path {
+				t.Errorf("unexpected path for root of archive: %q != expected value %q", filepath.Clean(path), testCase.path)
+			}
+			tr := tar.NewReader(rc)
+			var found []string
+			for {
+				h, err := tr.Next()
+				if err != nil {
+					if err == io.EOF {
+						break
+					}
+					t.Fatal(err)
+				}
+				found = append(found, h.Name)
+			}
+			closeErr := rc.Close()
+			if !errors.Is(closeErr, testCase.closeErr) {
+				t.Fatalf("expected error %v, got %v", testCase.closeErr, closeErr)
+			}
+			sort.Strings(found)
+			if !reflect.DeepEqual(testCase.expect, found) {
+				t.Errorf("from %q to %q with content: %v\nunexpected files:\nexpected: %v\nfound:    %v", testCase.src, testCase.dst, testCase.gen, testCase.expect, found)
+			}
+		})
+	}
+}
