@@ -1,0 +1,96 @@
+// RUN: %target-swift-frontend -verify -target %target-swift-5.1-abi-triple -strict-concurrency=complete -emit-sil -o /dev/null %s
+
+// REQUIRES: concurrency
+// REQUIRES: asserts
+
+@globalActor
+actor MyActor {
+  static let shared = MyActor()
+  @MyActor static var ns: NotSendable?
+  @MyActor static func ohNo() { ns!.x += 1 }
+}
+
+@globalActor
+actor YourActor {
+  static let shared = YourActor()
+  @YourActor static var ns: NotSendable?
+  @YourActor static func ohNo() { ns!.x += 1 }
+}
+
+class NotSendable {
+  var x: Int = 0
+
+  @MyActor init() {
+    MyActor.ns = self
+  }
+
+  init(x: Int) {
+    self.x = x
+  }
+
+  @MyActor func stash() {
+    MyActor.ns = self
+  }
+}
+
+@MyActor func exhibitRace1() async {
+  let ns = NotSendable(x: 0)
+  MyActor.ns = ns
+
+  await { @YourActor in
+    // expected-warning @+2 {{sending 'ns' risks causing data races}}
+    // expected-note @+1 {{global actor 'MyActor'-isolated 'ns' is captured by a global actor 'YourActor'-isolated closure. global actor 'YourActor'-isolated uses in closure may race against later global actor 'MyActor'-isolated uses}}
+    YourActor.ns = ns
+  }()
+
+  await withTaskGroup(of: Void.self) {
+    $0.addTask {
+      await MyActor.ohNo()
+    }
+
+    $0.addTask {
+      await YourActor.ohNo()
+    }
+  }
+}
+
+@MyActor func exhibitRace2() async {
+  let ns = NotSendable(x: 0)
+  ns.stash()
+
+  await { @YourActor in
+    // expected-warning @+2 {{sending 'ns' risks causing data races}}
+    // expected-note @+1 {{global actor 'MyActor'-isolated 'ns' is captured by a global actor 'YourActor'-isolated closure. global actor 'YourActor'-isolated uses in closure may race against later global actor 'MyActor'-isolated uses}}
+    YourActor.ns = ns
+  }()
+
+  await withTaskGroup(of: Void.self) {
+    $0.addTask {
+      await MyActor.ohNo()
+    }
+
+    $0.addTask {
+      await YourActor.ohNo()
+    }
+  }
+}
+
+@MyActor func exhibitRace3() async {
+  let ns = NotSendable()
+
+  await { @YourActor in
+    // expected-warning @+2 {{sending 'ns' risks causing data races}}
+    // expected-note @+1 {{global actor 'MyActor'-isolated 'ns' is captured by a global actor 'YourActor'-isolated closure. global actor 'YourActor'-isolated uses in closure may race against later global actor 'MyActor'-isolated uses}}
+    YourActor.ns = ns
+  }()
+
+  await withTaskGroup(of: Void.self) {
+    $0.addTask {
+      await MyActor.ohNo()
+    }
+
+    $0.addTask {
+      await YourActor.ohNo()
+    }
+  }
+}
