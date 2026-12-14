@@ -1,0 +1,191 @@
+#![expect(clippy::print_stdout)]
+
+use std::{
+    fmt::Write as _,
+    fs::{self, File},
+    io::{self, Write},
+    path::Path,
+};
+
+use brotli::CompressorWriter;
+use cow_utils::CowUtils;
+use flate2::{Compression, write::GzEncoder};
+use humansize::{DECIMAL, format_size};
+use pico_args::Arguments;
+
+use oxc_allocator::Allocator;
+use oxc_codegen::{Codegen, CodegenOptions};
+use oxc_minifier::{
+    CompressOptions, MangleOptions, ManglePropertiesOptions, Minifier, MinifierOptions,
+};
+use oxc_parser::Source;
+use oxc_semantic::SemanticBuilder;
+use oxc_span::SourceType;
+use oxc_tasks_common::{TestFile, TestFiles, project_root};
+use oxc_transformer_plugins::{ReplaceGlobalDefines, ReplaceGlobalDefinesConfig};
+
+#[test]
+#[cfg(any(coverage, coverage_nightly))]
+fn test() {
+    run().unwrap();
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Options {
+    compress_only: bool,
+}
+
+/// # Panics
+/// # Errors
+pub fn run() -> Result<(), io::Error> {
+    let mut args = Arguments::from_env();
+
+    let options = Options { compress_only: args.contains("--compress-only") };
+
+    let marker = args.free_from_str().unwrap_or_else(|_| "default".to_string());
+
+    let files = TestFiles::minifier();
+
+    let path = project_root().join("tasks/minsize/minsize.snap");
+
+    let mut out = String::new();
+
+    let width = 11;
+    writeln!(
+        out,
+        "{:width$} | {:width$} | {:width$} | {:width$} | {:width$} | File",
+        "Original",
+        "Minified",
+        "Gzip",
+        "Brotli",
+        "Iterations",
+        width = width,
+    )
+    .unwrap();
+
+    let fixture_width = files
+        .files()
+        .iter()
+        .max_by(|x, y| x.file_name.len().cmp(&y.file_name.len()))
+        .unwrap()
+        .file_name
+        .len();
+    out.push_str(&str::repeat("-", (width + 3) * 5 + fixture_width));
+    out.push('\n');
+
+    let save_path = Path::new("./target/minifier").join(marker);
+
+    for file in files.files() {
+        let (minified, iterations) = minify_twice(file, options);
+
+        fs::create_dir_all(&save_path).unwrap();
+        fs::write(save_path.join(&file.file_name), &minified).unwrap();
+
+        let s = format!(
+            "{:width$} | {:width$} | {:width$} | {:width$} | {:width$} | {}\n\n",
+            format_size(file.source_text.len(), DECIMAL),
+            format_bytes(minified.len()),
+            format_bytes(gzip_size(&minified)),
+            format_bytes(brotli_size(&minified)),
+            iterations,
+            file.file_name,
+            width = width
+        );
+        out.push_str(&s);
+    }
+
+    println!("{out}");
+
+    if !options.compress_only {
+        let mut snapshot = File::create(path)?;
+        snapshot.write_all(out.as_bytes())?;
+        snapshot.flush()?;
+    }
+    Ok(())
+}
+
+fn minify_twice(file: &TestFile, options: Options) -> (String, u8) {
+    let source_type = SourceType::cjs().with_script(true);
+    let (code1, iterations) = minify(&file.source_text, source_type, options, true);
+    // Property mangling runs once. Compression may expose new matching keys on the second pass.
+    let (code2, _) = minify(&code1, source_type, options, false);
+    assert_eq_minified_code(&code1, &code2, &file.file_name);
+    (code2, iterations)
+}
+
+fn minify(
+    source_text: &str,
+    source_type: SourceType,
+    options: Options,
+    mangle_properties: bool,
+) -> (String, u8) {
+    let allocator = Allocator::default();
+    let ret = Source::from_str(source_text, source_type, &allocator).parse();
+    assert!(ret.diagnostics.is_empty());
+    let mut program = ret.program;
+    let scoping = SemanticBuilder::new().build(&program).semantic.into_scoping();
+    let _ = ReplaceGlobalDefines::new(
+        &allocator,
+        ReplaceGlobalDefinesConfig::new(&[("process.env.NODE_ENV", "'development'")]).unwrap(),
+    )
+    .build(scoping, &mut program);
+    let ret = Minifier::new(MinifierOptions {
+        mangle: (!options.compress_only).then(MangleOptions::default),
+        mangle_properties: (mangle_properties && !options.compress_only)
+            .then(property_mangle_options),
+        compress: Some(CompressOptions::default()),
+    })
+    .minify(&allocator, &mut program);
+    let code = Codegen::new()
+        .with_options(CodegenOptions { minify: !options.compress_only, ..CodegenOptions::minify() })
+        .with_scoping(ret.scoping)
+        .build(&program)
+        .code;
+    (code, ret.iterations)
+}
+
+fn property_mangle_options() -> ManglePropertiesOptions {
+    let mut options = ManglePropertiesOptions::from_pattern("^_").expect("valid property regex");
+    options.mangle_quoted = true;
+    options
+}
+
+/// Exact byte count, e.g. `3,311,949 B`, so that every byte of change shows in the snapshot.
+fn format_bytes(bytes: usize) -> String {
+    let digits = bytes.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3 + 2);
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out.push_str(" B");
+    out
+}
+
+fn gzip_size(s: &str) -> usize {
+    let mut e = GzEncoder::new(Vec::new(), Compression::best());
+    e.write_all(s.as_bytes()).unwrap();
+    let s = e.finish().unwrap();
+    s.len()
+}
+
+fn brotli_size(s: &str) -> usize {
+    // Use the highest quality with Brotli's default window size.
+    let mut encoder = CompressorWriter::new(Vec::new(), 4096, 11, 22);
+    encoder.write_all(s.as_bytes()).unwrap();
+    encoder.finish().unwrap().len()
+}
+
+fn assert_eq_minified_code(s1: &str, s2: &str, filename: &str) {
+    if s1 != s2 {
+        let left = normalize_minified_code(s1);
+        let right = normalize_minified_code(s2);
+        similar_asserts::assert_eq!(left, right, "Minification failed for {filename}");
+    }
+}
+
+fn normalize_minified_code(code: &str) -> String {
+    code.cow_replace(";", ";\n").cow_replace(",", ",\n").into_owned()
+}

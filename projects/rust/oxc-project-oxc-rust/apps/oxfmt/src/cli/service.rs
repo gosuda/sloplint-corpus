@@ -1,0 +1,114 @@
+use std::{
+    fs,
+    path::Path,
+    sync::{Arc, mpsc},
+    time::{Duration, Instant},
+};
+
+use cow_utils::CowUtils;
+use rayon::prelude::*;
+use tracing::debug_span;
+
+use oxc_allocator::AllocatorPool;
+use oxc_diagnostics::{DiagnosticSender, OxcDiagnostic};
+use oxc_formatter::{Source, SourceType};
+
+use super::{command::OutputMode, reporter::wrap_diagnostics};
+use crate::core::{FormatPlan, FormatResult, SourceFormatter};
+
+pub enum SuccessResult {
+    /// Path with elapsed time, only measured in check mode
+    Changed(String, Option<Duration>),
+    Unchanged,
+}
+
+pub struct FormatService {
+    cwd: Box<Path>,
+    format_mode: OutputMode,
+    formatter: SourceFormatter,
+    /// Pool of allocators. Each file is read into an allocator from the pool, and formatted in it.
+    allocator_pool: AllocatorPool,
+}
+
+impl FormatService {
+    /// Create a [`FormatService`].
+    ///
+    /// `num_of_threads` is the number of threads which files are formatted on.
+    pub fn new<T>(
+        cwd: T,
+        format_mode: OutputMode,
+        formatter: SourceFormatter,
+        num_of_threads: usize,
+    ) -> Self
+    where
+        T: Into<Box<Path>>,
+    {
+        let allocator_pool = AllocatorPool::new(num_of_threads);
+        Self { cwd: cwd.into(), format_mode, formatter, allocator_pool }
+    }
+
+    /// Process entries as they are received from the channel
+    pub fn run_streaming(
+        &self,
+        rx_entry: mpsc::Receiver<FormatPlan>,
+        tx_error: &DiagnosticSender,
+        tx_success: &mpsc::Sender<SuccessResult>,
+    ) {
+        rx_entry.into_iter().par_bridge().for_each(|plan| {
+            let start_time = matches!(self.format_mode, OutputMode::Check).then(Instant::now);
+
+            let path = Arc::clone(&plan.path);
+            // Read the file directly into the arena
+            let allocator = self.allocator_pool.get();
+            let source = debug_span!("oxfmt::read", path = %path.display()).in_scope(|| {
+                Source::read_from_file_with_source_type(&path, SourceType::default(), &allocator)
+            });
+            let Ok(source) = source else {
+                let error = OxcDiagnostic::error("Failed to read file");
+                let _ = tx_error.send(wrap_diagnostics(&self.cwd, &path, "", vec![error]));
+                return;
+            };
+
+            let (code, is_changed) = match self.formatter.format(source, plan) {
+                FormatResult::Success { code, is_changed, .. } => (code, is_changed),
+                FormatResult::Error { source_text, diagnostics } => {
+                    let _ =
+                        tx_error.send(wrap_diagnostics(&self.cwd, &path, source_text, diagnostics));
+                    return;
+                }
+            };
+
+            // Write back if needed
+            if matches!(self.format_mode, OutputMode::Write) && is_changed {
+                match fs::write(&path, &code) {
+                    Ok(()) => (),
+                    Err(err) => {
+                        let error =
+                            OxcDiagnostic::error("Failed to save file").with_help(err.to_string());
+                        let _ = tx_error.send(wrap_diagnostics(&self.cwd, &path, "", vec![error]));
+                        return;
+                    }
+                }
+            }
+
+            // Report result
+            let result = match (&self.format_mode, is_changed) {
+                (OutputMode::Check | OutputMode::ListDifferent, true) => {
+                    let display_path = path
+                        // Show path relative to `cwd` for cleaner output
+                        .strip_prefix(&self.cwd)
+                        .unwrap_or(path.as_ref())
+                        .to_string_lossy()
+                        // Normalize path separators for consistent output across platforms
+                        .cow_replace('\\', "/")
+                        .to_string();
+
+                    let elapsed = start_time.map(|start| start.elapsed());
+                    SuccessResult::Changed(display_path, elapsed)
+                }
+                _ => SuccessResult::Unchanged,
+            };
+            let _ = tx_success.send(result);
+        });
+    }
+}

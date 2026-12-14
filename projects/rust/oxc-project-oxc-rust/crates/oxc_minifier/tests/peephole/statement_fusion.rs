@@ -1,0 +1,455 @@
+/// Statement Fusion
+///
+/// Tries to fuse all the statements in a block into a one statement by using COMMAs or statements.
+///
+/// <https://github.com/google/closure-compiler/blob/v20240609/src/com/google/javascript/jscomp/StatementFusion.java>
+use oxc_span::SourceType;
+
+use crate::{
+    default_options, test, test_options, test_options_source_type, test_options_with_iterations,
+    test_same, test_same_options, test_same_options_source_type, test_same_smallest, test_smallest,
+};
+
+#[test]
+fn fold_block_with_statements() {
+    test("a;b;c", "a,b,c");
+    test("a();b();c();", "a(),b(),c()");
+    test("a(),b();c(),d()", "a(),b(),c(),d()");
+    test("a();b(),c(),d()", "a(),b(),c(),d()");
+    test("a(),b(),c();d()", "a(),b(),c(),d()");
+}
+
+#[test]
+fn fold_block_into_if() {
+    test("a;b;c;if(x){}", "a,b,c,x");
+    test("a;b;c;if(x,y){}else{}", "a, b, c, x, y");
+    test("a;b;c;if(x,y){}", "a, b, c, x, y");
+    test("a;b;c;if(x,y,z){}", "a, b, c, x, y, z");
+    test("a();if(a()){}a()", "a(), a(), a()");
+}
+
+#[test]
+fn fold_block_return() {
+    test("a;b;c;return x", "return a,b,c,x");
+    test("a;b;c;return x+y", "return a,b,c,x+y");
+    test("a();b();c();return x();a();b();c()", "return a(),b(),c(),x()");
+}
+
+#[test]
+fn fold_block_throw() {
+    test("a;b;c;throw x", "throw a,b,c,x");
+    test("a;b;c;throw x+y", "throw a,b,c,x+y");
+    test("a();b();c();throw x();a();b();c", "throw a(),b(),c(),x()");
+}
+
+#[test]
+fn fold_switch() {
+    test("a;b;c;switch(x){}", "a,b,c,x");
+    test("a;b;c;switch(x){case a:b();case b:c()}", "switch(a,b,c,x){case a:b();case b:c()}");
+}
+
+#[test]
+fn fuse_into_for_in1() {
+    test("a;b;c;for(x in y){}", "for(x in a,b,c,y);");
+}
+
+#[test]
+fn fuse_into_for_in2() {
+    // this should not be compressed into `for (var x = a() in b(), [0])`
+    // as the side effect order of `a()` and `b()` changes
+    test_same("a();for(var x = b() in y);");
+    test("a = 1; for(var x = 2 in y);", "for(var x = 2 in a = 1, y);");
+    // this can be compressed because b() runs after a()
+    test("a(); for (var { x = b() } in y);", "for (var { x = b() } in a(), y);");
+}
+
+#[test]
+fn fuse_into_vanilla_for1() {
+    test("a;b;c;for(;g;){}", "for(a,b,c;g;);");
+    test("a;b;c;for(d;g;){}", "for(a,b,c,d;g;);");
+    test("a;b;c;for(d,e;g;){}", "for(a,b,c,d,e;g;);");
+    test_same("a();for(var x;g;);");
+}
+
+#[test]
+fn fuse_into_vanilla_for2() {
+    test("a;b;c;for(var d;g;){}", "a,b,c;for(var d;g;);");
+    test("a;b;c;for(let d;g;){}", "a,b,c;for(let d;g;);");
+    test("a;b;c;for(const d = 5;g;){}", "a,b,c;for(let d = 5;g;);");
+}
+
+#[test]
+#[ignore = "TODO: Label statement fusion optimization not yet implemented"]
+fn fuse_into_label() {
+    test("a;b;c;label:for(x in y){}", "label:for(x in a,b,c,y);");
+    test("a;b;c;label:for(;g;){}", "label:for(a,b,c;g;);");
+    test("a;b;c;l1:l2:l3:for(;g;){}", "l1:l2:l3:for(a,b,c;g;);");
+    test("a;b;c;label:while(true){}", "label:for(a,b,c;;);");
+}
+
+#[test]
+fn fuse_into_block() {
+    test("a;b;c;{d;e;f}", "a,b,c,d,e,f");
+    // test(
+    // "a;b; label: { if(q) break label; bar(); }",
+    // "label: { if(a,b,q) break label; bar(); }",
+    // );
+    test("a;b;c;{var x;d;e;}", "a,b,c;var x;d,e;");
+    test("a;b;c;label:{break label;d;e;}", "a,b,c");
+}
+
+#[test]
+fn fuse_into_switch_cases() {
+    test("switch (_) { case _: a; return b }", "switch (_) { case _: return a, b }");
+}
+
+#[test]
+fn no_fuse_into_while() {
+    test("a;b;c;while(x){}", "for(a,b,c;x;);");
+}
+
+#[test]
+fn no_fuse_into_do() {
+    test("a;b;c;do;while(x)", "a,b,c;do;while(x)");
+}
+
+#[test]
+fn no_fuse_into_block() {
+    // Never fuse a statement into a block that contains let/const/class declarations, or you risk
+    // colliding variable names. (unless the AST is normalized).
+    test("a; {b;}", "a,b");
+    test("a; {b; var a = 1;}", "b; var a = 1;");
+    test_same("a; { b; let a = 1; }");
+    test("a; { b; const a = 1; }", "a; { b; let a = 1; }");
+    test_same("a; { b; class a {} }");
+    test_same("a; { b; function a() {} }");
+    test("a; { b; const otherVariable = 1; }", "a; { b; let otherVariable = 1; }");
+
+    // test(
+    // "function f(a) { if (COND) { a; { b; let otherVariable = 1; } } }",
+    // "function f(a) { if (COND) {  { a,b; let otherVariable = 1; } } }",
+    // );
+}
+
+#[test]
+fn no_global_scope_changes() {
+    test_same("a,b,c");
+}
+
+#[test]
+fn no_function_block_changes() {
+    test_same("function foo() { a,b,c }");
+}
+
+#[test]
+fn collapse_assignment_into_following_read() {
+    test("function f(a) { a = g(); return a }", "function f(a) { return a = g() }");
+    test("function f(a) { a += g(); return a }", "function f(a) { return a += g() }");
+    test("function f(a) { a ||= g(); throw a }", "function f(a) { throw a ||= g() }");
+    test("function f(a) { h(); a = g(); return a }", "function f(a) { return h(), a = g() }");
+    test(
+        "function f(a, b) { b = a, a = g(); return a }",
+        "function f(a, b) { return b = a, a = g() }",
+    );
+    test(
+        "function f(a) { a = g(); if (a) return a; h() }",
+        "function f(a) { if (a = g()) return a; h() }",
+    );
+    test(
+        "function f(a) { a = g(); switch (a) { case 1: h(); case 2: i() } }",
+        "function f(a) { switch (a = g()) { case 1: h(); case 2: i() } }",
+    );
+    test(
+        "function f(a) { a = g(); for (var b in a) h(b) }",
+        "function f(a) { for (var b in a = g()) h(b) }",
+    );
+    test(
+        "var a = 1; a = g(); switch (a) { case 1: h(); case 2: i() }",
+        "var a = 1; switch (a = g()) { case 1: h(); case 2: i() }",
+    );
+    test_smallest(
+        "export function f(hint) { var msg = ''; msg = g(hint); return msg }",
+        "export function f(hint) { return g(hint) }",
+    );
+
+    test("function f(a) { a = g(); return a < 16 }", "function f(a) { return (a = g()) < 16 }");
+    test("function f(a) { a = g(); h(); return a }", "function f(a) { return a = g(), h(), a }");
+    test("function f(a, b) { a = g(); return b }", "function f(a, b) { return a = g(), b }");
+    test("function f(a) { a.b = g(); return a.b }", "function f(a) { return a.b = g(), a.b }");
+    test("function f(a) { a.b = g(); return a }", "function f(a) { return a.b = g(), a }");
+    test("function f() { x = g(); return x }", "function f() { return x = g(), x }");
+    test("x = function a() { a = g(); return a }", "x = function a() { return a = g(), a }");
+    test_options_source_type(
+        "var a = 1; a = g(); switch (a) { case 1: h(); case 2: i() }",
+        "var a = 1; switch (a = g(), a) { case 1: h(); case 2: i() }",
+        SourceType::script(),
+        &default_options(),
+    );
+}
+
+#[test]
+fn collapse_assignment_during_fusion() {
+    test_options_with_iterations(
+        "function f(a) { g(); a = h(); return a < 16 }",
+        "function f(a) { return g(), (a = h()) < 16 }",
+        1,
+        &default_options(),
+    );
+    test_options_with_iterations(
+        "function f(a, b) { return b ?? (a = g(), b = a ? h() : i()) }",
+        "function f(a, b) { return b ??= (a = g()) ? h() : i() }",
+        1,
+        &default_options(),
+    );
+    test(
+        "function f(a) { var b; return b = g(), a = h(), a < b }",
+        "function f(a) { var b = g(); return (a = h()) < b }",
+    );
+    test(
+        "function f(a) { var b = g(), c = (a = h(), a < b); use(b, c) }",
+        "function f(a) { var b = g(), c = (a = h()) < b; use(b, c) }",
+    );
+}
+
+#[test]
+fn collapse_assignment_in_sequence() {
+    test("function f(a) { return a = g(), a }", "function f(a) { return a = g() }");
+    test("function f(a) { return a = g(), !a }", "function f(a) { return !(a = g()) }");
+    test("function f(a) { return a = g(), a && h() }", "function f(a) { return (a = g()) && h() }");
+    test(
+        "function f(a) { return a = g(), a ? h() : i() }",
+        "function f(a) { return (a = g()) ? h() : i() }",
+    );
+    test("function f(a) { return a += g(), a > 0 }", "function f(a) { return (a += g()) > 0 }");
+    test(
+        "function f(a, b) { return a ||= g(), a === b }",
+        "function f(a, b) { return (a ||= g()) === b }",
+    );
+    test(
+        "function f(a) { a = a || 0; if (a === 0) return g(); h(); i(); return g() }",
+        "function f(a) { return (a ||= 0) === 0 || (h(), i()), g() }",
+    );
+    test(
+        "async function f(a) { return a = g(), await a }",
+        "async function f(a) { return await (a = g()) }",
+    );
+    test("function* f(a) { return a = g(), yield a }", "function* f(a) { return yield (a = g()) }");
+    test(
+        "function f(a) { return a = g(), a && h(), a = i(), j(a), a++, !a }",
+        "function f(a) { return (a = g()) && h(), a = i(), j(a), !++a }",
+    );
+    test_smallest(
+        "export function f(a) { a = g(); return a < 16 }",
+        "export function f(a) { return (a = g()) < 16 }",
+    );
+    test(
+        "let a = 0; export function f() { return a = g(), a < 16 }",
+        "let a = 0; export function f() { return (a = g()) < 16 }",
+    );
+
+    test_same("function f(a) { return a = g(), h() + a }");
+    test_same("function f(a, b) { return a = g(), b && a }");
+    test_same("function f(a, b) { return a = g(), b ? a : c }");
+    test_same("function f(a) { return a = g(), delete a }");
+    test_same("function f(a) { return a = g(), h(a) }");
+    test_same("function f(a) { return a = g(), a.x }");
+    test_same("function f() { return x = g(), x < 16 }");
+    test_same("x = function a() { return a = g(), a < 16 }");
+    test_same("function f(a) { return a = eval(s), a < 16 }");
+    test_same_options_source_type(
+        "var a = 0; foo((a = g(), a < 16))",
+        SourceType::script(),
+        &default_options(),
+    );
+    test_same_options_source_type(
+        "function f(a) { with (obj) return a = g(), a < 16 }",
+        SourceType::script(),
+        &default_options(),
+    );
+
+    let mut options = default_options();
+    options.sequences = false;
+    test_same_options("function f(a) { a = g(); return a < 16 }", &options);
+    test_options(
+        "function f(a) { return a = g(), a < 16 }",
+        "function f(a) { return (a = g()) < 16 }",
+        &options,
+    );
+}
+
+#[test]
+fn collapse_assignment_into_local_copy() {
+    test("function f(a, b) { return a = g(), b = a }", "function f(a, b) { return b = a = g() }");
+    test(
+        "function f(a, b) { return a = () => 1, b = a }",
+        "function f(a, b) { return b = a = () => 1 }",
+    );
+    test_options_with_iterations(
+        "function f(a, b, c) { a = g(); b = a; return c = b }",
+        "function f(a, b, c) { return c = b = a = g() }",
+        1,
+        &default_options(),
+    );
+    test(
+        "function f(a, b) { return a += g(), b = a, h(), a ||= i(), b = a, b < 16 }",
+        "function f(a, b) { return b = a += g(), h(), (b = a ||= i()) < 16 }",
+    );
+    test(
+        "function f(a, b) { return a = g(), b = a, a = h(), obj.x = a, a = i(), b = a }",
+        "function f(a, b) { return b = a = g(), a = h(), obj.x = a, b = a = i() }",
+    );
+    test(
+        "function f(b) { var a; return a = g(), b = a, [a,b] }",
+        "function f(b) { var a = g(); return b = a, [a,b] }",
+    );
+    test("let a = 0, b = 0; use((a = g(), b = a))", "let a = 0, b = 0; use(b = a = g())");
+    test_smallest(
+        "export function f(a, b) { a = g(); b = a; return [a, b] }",
+        "export function f(a, b) { return b = a = g(), [a, b] }",
+    );
+    test_smallest(
+        "export function f(b) { var a = 0; return a = g(), b = a }",
+        "export function f(b) { return b = g() }",
+    );
+}
+
+#[test]
+fn preserve_observable_copy_source_writes() {
+    test_same_smallest(
+        "export function f(b) { let a = init(); return a = () => 1, b = a, b.name }",
+    );
+    test_same_smallest(
+        "export function f(b) { var a = init(); return a = class { static x = this.name }, b = a, b.x }",
+    );
+    test_same_smallest(
+        "export function f(b) { try { run() } catch (err) { return [b, err.name] } let a = init(); function run() { a = g(), b = a } return b }",
+    );
+    test_same_smallest(
+        "export function f(b) { switch (b) { case 1: let a = init(); break; case 2: a = g(), b = a } return b }",
+    );
+    test_smallest(
+        "export function f(a) { try { a = g(); b = a; let b } catch (err) { return [a, err.name] } }",
+        "export function f(a) { try { b = a = g(); let b } catch (err) { return [a, err.name] } }",
+    );
+}
+
+#[test]
+fn keep_non_local_or_non_copy_assignments() {
+    test_same("function f(a) { return a = g(), a = a }");
+    test_same("function f(a, b) { return a = g(), b = a + 1 }");
+    test_same("function f(a, b) { return a = g(), b += a }");
+    test_same("function f(a, b) { return a = g(), b ||= a }");
+    test_same("function f(a, b) { return a = g(), [b] = a }");
+    test_same("function f(a, b) { return a++, b = a }");
+    test_same("function f(a, b) { return a = g(), b = h(a) }");
+    test_same("function f(a, b) { return a = g(), h(), b = a }");
+    test_same("function f(a) { return a = g(), obj.x = a }");
+    test_same("function f(a) { return a = g(), obj[h()] = a }");
+    test_same("function f(a) { return a = g(), x = a }");
+    test_same("function f(b) { return x = g(), b = x }");
+    test_same("function f(a) { const b = h(); return a = g(), b = a }");
+    test_same("function f(b) { const a = h(); return a = g(), b = a }");
+    test_same("import { b } from 'm'; function f(a) { return a = g(), b = a }");
+    test_same("import { a } from 'm'; function f(b) { return a = g(), b = a }");
+    test_same("x = function b(a) { return a = g(), b = a }");
+    test_same("function f(a, b) { return a = eval(s), b = a }");
+    test_same_options_source_type(
+        "var b = 0; function f(a) { return a = g(), b = a }",
+        SourceType::script(),
+        &default_options(),
+    );
+    test_same_options_source_type(
+        "function f(b) { with (obj) { let a = 0; return a = g(), b = a } }",
+        SourceType::script(),
+        &default_options(),
+    );
+
+    let mut options = default_options();
+    options.sequences = false;
+    test_same_options("function f(a, b) { a = g(); return b = a }", &options);
+    test_options(
+        "function f(a, b) { return a = g(), b = a }",
+        "function f(a, b) { return b = a = g() }",
+        &options,
+    );
+}
+
+#[test]
+fn limit_local_copy_chain_depth() {
+    let mut names = (0..65).map(|index| format!("a{index}")).collect::<Vec<_>>();
+    let function = format!("function f({})", names.join(","));
+    let copies = (1..65).map(|index| format!("a{index}=a{}", index - 1)).collect::<Vec<_>>();
+    names[..32].reverse();
+    names[32..64].reverse();
+    let first = names[..32].join("=");
+    let second = names[32..64].join("=");
+    let expected = format!("{function} {{ return {first}=g(),{second}=a31,a64=a63 }}");
+    test(&format!("{function} {{ return a0=g(),{} }}", copies.join(",")), &expected);
+    test(&format!("{function} {{ a0=g();{};return a64=a63 }}", copies[..63].join(";")), &expected);
+}
+
+#[test]
+fn collapse_update_into_following_read() {
+    test_smallest("export function f(a) { return a++, a }", "export function f(a) { return ++a }");
+    test_same("function f(a) { return a.x++, a.x }");
+    test_same("function f() { return x++, x }");
+    test("function f(a) { return a--, a }", "function f(a) { return --a }");
+    test("function f(a) { return ++a, a }", "function f(a) { return ++a }");
+    test("function f(a) { return a++, a, a }", "function f(a) { return ++a }");
+    test("function f(a) { return a++, a++, a }", "function f(a) { return a++, ++a }");
+    test("function f(a, b) { return a++, b++, a, b }", "function f(a, b) { return a++, ++b }");
+    test("function f(a) { return a++, !a }", "function f(a) { return !++a }");
+    test("function f(a) { return a--, -a }", "function f(a) { return - --a }");
+    test("function f(a) { return a++, +a }", "function f(a) { return + ++a }");
+    test("function f(a) { return a--, typeof a }", "function f(a) { return typeof --a }");
+    test("function f(a) { return a--, a ** 2 }", "function f(a) { return --a ** 2 }");
+    test("function f(a) { return a--, a === 0 }", "function f(a) { return --a === 0 }");
+    test("function f(a) { return a--, 0 === a }", "function f(a) { return --a === 0 }");
+    test("function f(a) { return a--, a ? g() : h() }", "function f(a) { return --a ? g() : h() }");
+    test("function f(a) { return a--, a && g() }", "function f(a) { return --a && g() }");
+    test("function f(a) { a--; if (a === 0) g() }", "function f(a) { --a === 0 && g() }");
+    test(
+        "function f(a) { return g(), a--, a === 0 && h(), k() }",
+        "function f(a) { return g(), --a === 0 && h(), k() }",
+    );
+    test(
+        "function f(a) { return a++, a && g(), a++, a && h(), k() }",
+        "function f(a) { return ++a && g(), ++a && h(), k() }",
+    );
+    test("async function f(a) { return a--, await a }", "async function f(a) { return await --a }");
+    test("function* f(a) { return a--, yield a }", "function* f(a) { return yield --a }");
+    test("function f(a) { return (a--, a)() }", "function f(a) { return (--a)() }");
+    test("function f(a) { return new (a--, a)() }", "function f(a) { return new (--a)() }");
+    test(
+        "let a = 0; export function f() { return a--, a === 0 }",
+        "let a = 0; export function f() { return --a === 0 }",
+    );
+
+    test_same("function f(a) { return a--, g() === a }");
+    test_same("function f(a, b) { return a--, b + a }");
+    test_same("function f(a) { return a--, a.b }");
+    test_same("function f(a) { return a--, a-- }");
+    test_same("function f(a) { return a--, delete a }");
+    test_same("x = function a() { return a--, a === 0 }");
+    test_options_source_type(
+        "var a = 0; foo((a--, a === 0))",
+        "var a = 0; foo((a--, a === 0))",
+        SourceType::script(),
+        &default_options(),
+    );
+}
+
+/// <https://github.com/oxc-project/oxc/issues/27463>: JavaScriptCore rejects an `in` inside
+/// an arrow's block body in a `for` init, so codegen wraps arrows there.
+#[test]
+fn fold_arrow_into_for_init() {
+    let output = crate::run(
+        "globalThis.f = () => { if ('a' in globalThis) return 1; }; for (;;) break;",
+        SourceType::mjs(),
+        Some(default_options()),
+    );
+    assert_eq!(
+        output,
+        "for (globalThis.f = (() => {\n\tif ('a' in globalThis) return 1;\n});;) break;\n"
+    );
+}

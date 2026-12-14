@@ -1,0 +1,44 @@
+use oxc_span::SourceType;
+use oxc_transformer::TransformOptions;
+
+use crate::{test, test_with_source_type};
+
+#[test]
+fn preserve_file_coverage_comment_when_typescript_import_is_removed() {
+    // https://github.com/oxc-project/oxc/issues/23667
+    // Transform conformance clears comments before codegen, so this cross-cutting
+    // parser + transformer + codegen behavior needs the integration harness.
+    let cases = [
+        (
+            "/* v8 ignore file */\nimport unusedDefault, { unusedNamed } from './side-effects';\nexport default {};",
+            "/* v8 ignore file */\nexport default {};\n",
+        ),
+        (
+            "/* v8 ignore file */\nimport type { Foo } from './types';\nexport default { typed: 'stuff' } satisfies Foo;",
+            "/* v8 ignore file */\nexport default { typed: 'stuff' };\n",
+        ),
+    ];
+
+    for (source_text, expected) in cases {
+        let output =
+            test_with_source_type(source_text, SourceType::ts(), &TransformOptions::default())
+                .expect("transform should succeed");
+        assert_eq!(output, expected);
+    }
+}
+
+#[test]
+fn lowered_class_field_keeps_trailing_function_comment_inside_call() {
+    // The lowered `_defineProperty(...)` call reuses the field's span. Without a `;` after the
+    // field, the comment before the function's closing `}` sits at the call's `span.end - 1`.
+    // It must not split the call's arguments over lines, or a second transform prints
+    // differently.
+    let source_text = "class C {\n  method = function() {\n    x();\n    // trailing\n  }\n}\n";
+    let expected = "import _defineProperty from '@oxc-project/runtime/helpers/defineProperty';\nclass C {\n\tconstructor() {\n\t\t_defineProperty(this, 'method', function() {\n\t\t\tx();\n\t\t\t// trailing\n\t\t});\n\t}\n}\n";
+    let options = TransformOptions::from_target("es2021").unwrap();
+
+    let output = test(source_text, &options).expect("transform should succeed");
+    assert_eq!(output, expected);
+    let output2 = test(&output, &options).expect("transform should succeed");
+    assert_eq!(output2, expected);
+}

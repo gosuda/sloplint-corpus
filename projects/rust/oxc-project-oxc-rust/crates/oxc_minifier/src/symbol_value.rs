@@ -1,0 +1,229 @@
+use oxc_ecmascript::constant_evaluation::ConstantValue;
+use oxc_syntax::reference::ReferenceFlags;
+
+/// The kind of fresh value a binding was initialized with, or `None` when the
+/// value may alias another binding (or is untracked).
+///
+/// A fresh value cannot alias another binding, so a property write to a
+/// provably-unused fresh local is normally unobservable and droppable. But the
+/// *kind* matters: writing certain keys on a function/class/array throws a
+/// strict-mode `TypeError` (non-writable own properties, the `caller` /
+/// `arguments` poison) or has an observable value-domain effect (`Array`
+/// `length`). The kind drives the key denylist in
+/// `remove_unused_member_assignment` that keeps those writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FreshValueKind {
+    /// Not a fresh value (may alias another binding), or not tracked.
+    None,
+    /// Function expression, arrow function, or function declaration
+    /// (including generator and async forms).
+    Function,
+    /// Class expression or class declaration.
+    Class,
+    /// Object literal.
+    Object,
+    /// Array literal.
+    Array,
+}
+
+/// Counts of a symbol's resolved references that are still in the AST.
+///
+/// `SymbolState`'s usage table holds one per symbol and keeps it exact:
+/// minting a reference records it, adding `Read` counts the read, and
+/// dropping a reference forgets it at once. A symbol value layers one rule on
+/// top through `SymbolState::references`: a write dropped during the pass
+/// still counts until the next one (see `SymbolValue::written`). Declaration
+/// removal uses the live count (`TraverseCtx::symbol_has_no_live_references`);
+/// that is sound because a merged write such as `var x; x = 1` → `var x = 1`
+/// leaves no assignment behind. See
+/// `TraverseCtx::debug_assert_reference_counts_current`.
+///
+/// Keep queries here so consumers do not have to coordinate related counters
+/// or repeat the invariant that member-write target reads are a subset of all
+/// reads.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReferenceCounts {
+    reads: u32,
+    writes: u32,
+    member_write_target_reads: u32,
+    /// Resolved references still in the AST, reads and writes alike. Unlike
+    /// `writes`, this drops when a write reference is dropped, so it answers
+    /// "is the binding referenced at all" within a pass.
+    live: u32,
+}
+
+impl ReferenceCounts {
+    #[inline]
+    pub fn record(&mut self, flags: ReferenceFlags) {
+        debug_assert!(!flags.is_member_write_target() || flags.is_read());
+        self.live += 1;
+        if flags.is_read() {
+            self.reads += 1;
+        }
+        if flags.is_write() {
+            self.writes += 1;
+        }
+        if flags.is_member_write_target() {
+            self.member_write_target_reads += 1;
+        }
+    }
+
+    /// Count `Read` added to a reference that [`Self::record`] already counted.
+    #[inline]
+    pub fn add_read(&mut self) {
+        self.reads += 1;
+    }
+
+    /// Undo [`Self::record`] for a reference that left the AST.
+    #[inline]
+    pub fn forget(&mut self, flags: ReferenceFlags) -> bool {
+        debug_assert!(self.live > 0);
+        self.live -= 1;
+        let became_unused = self.live == 0;
+        if flags.is_read() {
+            debug_assert!(self.reads > 0);
+            self.reads -= 1;
+        }
+        if flags.is_write() {
+            debug_assert!(self.writes > 0);
+            self.writes -= 1;
+        }
+        if flags.is_member_write_target() {
+            debug_assert!(self.member_write_target_reads > 0);
+            self.member_write_target_reads -= 1;
+        }
+        became_unused
+    }
+
+    /// These counts, but with at least one write when `written` is set.
+    #[inline]
+    #[must_use]
+    pub fn with_written(mut self, written: bool) -> Self {
+        if written && self.writes == 0 {
+            self.writes = 1;
+        }
+        self
+    }
+
+    /// No resolved reference to the binding is left in the AST.
+    #[inline]
+    pub fn is_unused(self) -> bool {
+        self.live == 0
+    }
+
+    #[inline]
+    pub fn has_reads(self) -> bool {
+        self.reads > 0
+    }
+
+    #[inline]
+    pub fn has_writes(self) -> bool {
+        self.writes > 0
+    }
+
+    #[inline]
+    pub fn has_single_read(self) -> bool {
+        self.reads == 1
+    }
+
+    #[inline]
+    pub fn has_multiple_reads(self) -> bool {
+        self.reads > 1
+    }
+
+    #[inline]
+    pub fn has_only_member_write_target_reads(self) -> bool {
+        self.writes == 0 && self.reads == self.member_write_target_reads
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum ValueOrigin {
+    Other,
+    /// IIFE arguments stay at the call site, so their constants guide folding but are not inlined.
+    IifeArgument,
+    /// Inert class initializer at a straight-line declarator in its own binding scope.
+    /// Only later reads in that body during the in-order walk may use this fact.
+    /// `derived` records that the default constructor also calls its current superclass.
+    InertClass {
+        derived: bool,
+    },
+}
+
+#[derive(Debug)]
+pub struct SymbolValue<'a> {
+    pub origin: ValueOrigin,
+
+    /// Initialized constant value evaluated from expressions.
+    /// `None` when the value is not a constant evaluated value.
+    pub initialized_constant: Option<ConstantValue<'a>>,
+
+    /// The `initialized_constant` originates from the implicit `undefined` of
+    /// a declaration with no initializer, possibly through direct aliases.
+    /// Textually inlining such a read prints `void 0` — longer than a mangled
+    /// identifier read — and can also preempt more profitable alias collapsing,
+    /// so `inline_identifier_reference` skips it (rolldown#10174).
+    /// Constant-driven folds (`if (x)`, `x === void 0`, `return x`) are
+    /// unaffected: they resolve the value through `initialized_constant`.
+    pub implicit_undefined: bool,
+
+    /// The binding had a write when this value was initialized, or gained
+    /// one later in the pass.
+    ///
+    /// Read counts live in [`crate::symbol_state::SymbolState::references`]
+    /// and drop as soon as a reference leaves the AST. A dropped write does
+    /// not always drop the write: merging `var x; x = 1` into `var x = 1`
+    /// moves the value into an initializer that `initialized_constant` never
+    /// saw. So for a value, a write stays counted until the next pass.
+    pub written: bool,
+
+    /// The kind of fresh value the symbol holds (cannot alias another binding),
+    /// or `FreshValueKind::None` when the value may alias. Set for function/class
+    /// declarations and variable declarations initialized with
+    /// object/array/function/class literals. See `FreshValueKind`.
+    pub kind: FreshValueKind,
+
+    /// The symbol is provably falsy in **boolean context** but not necessarily
+    /// foldable in value context. Set for a write-once binding with a falsy
+    /// constant initializer whose `initialized_constant` was withheld (a hoisted
+    /// `var` whose declarative prelude isn't clean): a read before the
+    /// initializer sees `undefined`, but `undefined` and the falsy init are
+    /// indistinguishable inside `if (x)` / `x ? …` / `!x`, so such reads fold to
+    /// `false` there. See `minimize_expression_in_boolean_context` / #14001.
+    pub boolean_falsy: bool,
+}
+
+impl SymbolValue<'_> {
+    /// Constants with one read can always be inlined without duplication:
+    /// `const value = "a long string"; use(value)` -> `use("a long string")`.
+    ///
+    /// With multiple reads, only integers in `-99..=999`, strings with `len() <= 3`,
+    /// booleans, `null`, and `undefined` can be inlined. Bindings with writes or an
+    /// implicit `undefined` cannot be inlined.
+    ///
+    /// Inspired by [esbuild's constant inliner][esbuild] and [SWC's variable inliner][swc].
+    ///
+    /// [esbuild]: https://github.com/evanw/esbuild/blob/f6058f8364fe7ab91ca57a83e02577ed74c9cae4/internal/js_ast/js_ast.go#L1650-L1685
+    /// [swc]: https://github.com/swc-project/swc/blob/6c778430811853d4feee2ab3af1473669deb7b2a/crates/swc_ecma_minifier/src/compress/optimize/inline.rs#L277-L295
+    pub fn can_inline_initialized_constant(&self, references: ReferenceCounts) -> bool {
+        if matches!(self.origin, ValueOrigin::IifeArgument)
+            || references.has_writes()
+            || self.implicit_undefined
+        {
+            return false;
+        }
+        let Some(constant) = &self.initialized_constant else { return false };
+        Self::can_inline_constant(constant, references)
+    }
+
+    pub fn can_inline_constant(constant: &ConstantValue<'_>, references: ReferenceCounts) -> bool {
+        references.has_single_read()
+            || match constant {
+                ConstantValue::Number(n) => n.fract() == 0.0 && *n >= -99.0 && *n <= 999.0,
+                ConstantValue::BigInt(_) => false,
+                // A lone surrogate is 3 bytes but prints as a 6-character escape.
+                ConstantValue::String(s) => s.as_str().is_some_and(|s| s.len() <= 3),
+                ConstantValue::Boolean(_) | ConstantValue::Undefined | ConstantValue::Null => true,
+            }
+    }
+}
