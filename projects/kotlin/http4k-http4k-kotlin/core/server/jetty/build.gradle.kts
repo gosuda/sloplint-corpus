@@ -1,0 +1,24 @@
+
+
+description = "http4k HTTP Server built on top of jetty"
+
+plugins {
+    id("org.http4k.default-license")
+}
+
+dependencies {
+    api(project(":http4k-core"))
+    api(project(":http4k-realtime-core"))
+
+    api(platform(libs.jetty.bom))
+    api(libs.jetty.server)
+    api(libs.jetty.websocket.jetty.server)
+
+    // this list is for reference since http2 support is optional
+    implementation(libs.jetty.http2.server)
+    implementation(libs.jetty.alpn.java.server)
+    implementation(libs.alpn.boot)
+
+    testImplementation(testFixtures(project(":http4k-core")))
+    testImplementation(testFixtures(project(":http4k-realtime-core")))
+}

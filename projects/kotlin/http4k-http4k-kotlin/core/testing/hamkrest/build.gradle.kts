@@ -1,0 +1,14 @@
+
+
+description = "A set of Hamkrest matchers for common http4k types"
+
+plugins {
+    id("org.http4k.default-license")
+}
+
+dependencies {
+    api(project(":http4k-core"))
+    implementation(project(":http4k-format-core"))
+    api(libs.hamkrest)
+    testImplementation(project(":http4k-format-jackson"))
+}

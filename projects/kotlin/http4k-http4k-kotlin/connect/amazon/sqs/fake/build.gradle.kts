@@ -1,0 +1,14 @@
+
+
+plugins {
+    id("org.http4k.default-license")
+    id("org.http4k.connect.module")
+    id("org.http4k.connect.fake")
+}
+
+dependencies {
+//    testFixturesApi(Libs.sqs)  FIXME why doesn't this work?
+    testFixturesApi(platform(libs.awssdk.bom))
+    testFixturesApi(libs.awssdk.sqs)
+    testFixturesApi(testFixtures(project(":http4k-connect-amazon-core")))
+}

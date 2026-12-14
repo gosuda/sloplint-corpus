@@ -1,0 +1,31 @@
+
+import org.jetbrains.kotlin.gradle.tasks.KotlinJvmCompile
+
+description = "http4k Servirtium module"
+
+plugins {
+    id("org.http4k.default-license")
+}
+
+dependencies {
+    api(project(":http4k-core"))
+    api(platform(libs.junit.bom))
+    api(libs.junit.jupiter.api)
+    api(project(":http4k-client-apache"))
+    api(project(":http4k-format-moshi"))
+    api(project(":http4k-platform-core"))
+    api(project(":http4k-tools-traffic-capture"))
+    testImplementation(libs.apiguardian.api)
+
+    testImplementation(project(":http4k-format-jackson"))
+    testImplementation(project(":http4k-testing-approval"))
+    testImplementation(testFixtures(project(":http4k-core")))
+}
+
+tasks {
+    withType<KotlinJvmCompile>().configureEach {
+        compilerOptions {
+            freeCompilerArgs.add("-jvm-default=enable")
+        }
+    }
+}
