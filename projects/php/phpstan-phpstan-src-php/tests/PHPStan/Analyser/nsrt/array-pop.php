@@ -1,0 +1,114 @@
+<?php declare(strict_types = 1);
+
+namespace ArrayPop;
+
+use function PHPStan\Testing\assertNativeType;
+use function PHPStan\Testing\assertType;
+
+class Foo
+{
+
+	public function nonEmpty(array $arr): void
+	{
+		/** @var non-empty-array<string> $arr */
+		assertType('string', array_pop($arr));
+		assertType('array<string>', $arr);
+	}
+
+	public function normalArrays(array $arr): void
+	{
+		/** @var array<int, string> $arr */
+		assertType('string|null', array_pop($arr));
+		assertType('array<int, string>', $arr);
+	}
+
+	public function compoundTypes(array $arr): void
+	{
+		/** @var string[]|int[] $arr */
+		assertType('int|string|null', array_pop($arr));
+		assertType('array<int|string>', $arr);
+	}
+
+	public function constantArrays(array $arr): void
+	{
+		$arr = ['a' => 0, 'b' => 1, 'c' => 2];
+		assertType('2', array_pop($arr));
+		assertType('array{a: 0, b: 1}', $arr);
+
+		$arr = [];
+		assertType('null', array_pop($arr));
+		assertType('array{}', $arr);
+	}
+
+	public function constantArraysWithOptionalKeys(array $arr): void
+	{
+		$arr = ['a' => 0, 'b' => 1, 'c' => 2];
+		if (rand(0, 1)) {
+			unset($arr['a']);
+		}
+		assertType('2', array_pop($arr));
+		assertType('array{a?: 0, b: 1}', $arr);
+
+		$arr = ['a' => 0, 'b' => 1, 'c' => 2];
+		if (rand(0, 1)) {
+			unset($arr['b']);
+		}
+		assertType('2', array_pop($arr));
+		assertType('array{a: 0, b?: 1}', $arr);
+
+		$arr = ['a' => 0, 'b' => 1, 'c' => 2];
+		if (rand(0, 1)) {
+			unset($arr['c']);
+		}
+		assertType('1|2', array_pop($arr));
+		assertType('array{a: 0, b?: 1}', $arr);
+
+		$arr = ['a' => 0, 'b' => 1, 'c' => 2];
+		if (rand(0, 1)) {
+			unset($arr['a']);
+		}
+		if (rand(0, 1)) {
+			unset($arr['b']);
+		}
+		if (rand(0, 1)) {
+			unset($arr['c']);
+		}
+		assertType('0|1|2|null', array_pop($arr));
+		assertType('array{a?: 0, b?: 1}', $arr);
+	}
+
+	public function list(array $arr): void
+	{
+		/** @var list<string> $arr */
+		assertType('string|null', array_pop($arr));
+		assertType('list<string>', $arr);
+	}
+
+	public function mixed($mixed): void
+	{
+		assertType('mixed', array_pop($mixed));
+		assertType('array', $mixed);
+	}
+
+	public function foo1($mixed): void
+	{
+		if(is_array($mixed)) {
+			assertType('mixed', array_pop($mixed));
+		} else {
+			assertType('mixed~array<mixed, mixed>', $mixed);
+			assertType('mixed', array_pop($mixed));
+			assertType('*ERROR*', $mixed);
+		}
+	}
+
+	/** @param non-empty-array<string> $arr1 */
+	public function nativeTypes(array $arr1, array $arr2): void
+	{
+		assertType('string', array_pop($arr1));
+		assertType('array<string>', $arr1);
+
+		assertNativeType('mixed', array_pop($arr2));
+		assertNativeType('array', $arr2);
+	}
+
+}

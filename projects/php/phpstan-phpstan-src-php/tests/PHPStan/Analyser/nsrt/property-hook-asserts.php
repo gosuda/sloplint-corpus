@@ -1,0 +1,165 @@
+<?php // lint >= 8.4
+
+declare(strict_types = 1);
+
+namespace PropertyHookAsserts;
+
+use function PHPStan\Testing\assertType;
+
+final class Sponsor
+{
+
+	public ?string $sponsorName = null;
+
+	public ?string $sponsorUrl = null;
+
+	public bool $sponsored {
+		/**
+		 * @phpstan-assert-if-true !null $this->sponsorName
+		 * @phpstan-assert-if-true !null $this->sponsorUrl
+		 */
+		get => $this->sponsorName !== null && $this->sponsorUrl !== null;
+	}
+
+	public bool $named {
+		/** @phpstan-assert-if-false null $this->sponsorName */
+		get => $this->sponsorName !== null;
+	}
+
+	/** @phpstan-assert-if-true !null $this->sponsorName */
+	public bool $assertAboveProperty {
+		get => $this->sponsorName !== null;
+	}
+
+	public bool $unnamed {
+		/** @phpstan-assert-if-true null $this->sponsorName */
+		get => $this->sponsorName === null;
+	}
+
+}
+
+interface HasValue
+{
+
+	public bool $hasValue {
+		/** @phpstan-assert-if-true int $this->value */
+		get;
+	}
+
+	public ?int $value { get; }
+
+}
+
+final class ValueImpl implements HasValue
+{
+
+	public ?int $value = null;
+
+	public bool $hasValue {
+		get => $this->value !== null;
+	}
+
+}
+
+/** @template T of object */
+class Box
+{
+
+	/** @var T|null */
+	public ?object $value = null;
+
+	public bool $full {
+		/** @phpstan-assert-if-true T $this->value */
+		get => $this->value !== null;
+	}
+
+}
+
+/** @extends Box<\stdClass> */
+final class StdClassBox extends Box
+{
+
+}
+
+/** @extends Box<\DateTime> */
+final class DateTimeBox extends Box
+{
+
+	public bool $full {
+		get => $this->value !== null;
+	}
+
+}
+
+function doFoo(Sponsor $sponsor): void
+{
+	if ($sponsor->sponsored) {
+		assertType('string', $sponsor->sponsorName);
+		assertType('string', $sponsor->sponsorUrl);
+	} else {
+		assertType('string|null', $sponsor->sponsorName);
+		assertType('string|null', $sponsor->sponsorUrl);
+	}
+	assertType('string|null', $sponsor->sponsorName);
+
+	if (!$sponsor->sponsored) {
+		return;
+	}
+	assertType('string', $sponsor->sponsorUrl);
+}
+
+function doBar(Sponsor $sponsor): void
+{
+	if ($sponsor->named) {
+		assertType('string', $sponsor->sponsorName);
+	} else {
+		assertType('null', $sponsor->sponsorName);
+	}
+
+	if ($sponsor->unnamed) {
+		assertType('null', $sponsor->sponsorName);
+	} else {
+		assertType('string', $sponsor->sponsorName);
+	}
+
+	if ($sponsor->assertAboveProperty) {
+		assertType('string|null', $sponsor->sponsorName);
+	}
+}
+
+/**
+ * @param Box<\DateTimeImmutable> $box
+ */
+function doBaz(HasValue $hasValue, ValueImpl $valueImpl, Box $box, StdClassBox $stdClassBox, DateTimeBox $dateTimeBox): void
+{
+	if ($hasValue->hasValue) {
+		assertType('int', $hasValue->value);
+	}
+
+	if ($valueImpl->hasValue) {
+		assertType('int', $valueImpl->value);
+	}
+
+	if ($box->full) {
+		assertType('DateTimeImmutable', $box->value);
+	} else {
+		assertType('null', $box->value);
+	}
+
+	if ($stdClassBox->full) {
+		assertType('stdClass', $stdClassBox->value);
+	}
+
+	if ($dateTimeBox->full) {
+		assertType('DateTime', $dateTimeBox->value);
+	}
+}
+
+function doLorem(?Sponsor $sponsor): void
+{
+	if ($sponsor?->sponsored) {
+		assertType('string', $sponsor->sponsorName);
+	} else {
+		assertType('string|null', $sponsor?->sponsorName);
+	}
+}
