@@ -1,0 +1,132 @@
+/*
+ * Copyright (C) 2024 Square, Inc.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package com.squareup.wire.swift
+
+import com.squareup.wire.schema.Extend
+import com.squareup.wire.schema.Field
+import com.squareup.wire.schema.ProtoType
+import com.squareup.wire.schema.Schema
+import com.squareup.wire.schema.SchemaHandler
+import com.squareup.wire.schema.Service
+import com.squareup.wire.schema.Type
+import io.outfoxx.swiftpoet.FileSpec
+import java.io.IOException
+import okio.Path
+
+class SwiftSchemaHandler : SchemaHandler() {
+  private lateinit var generator: SwiftGenerator
+
+  /** Keys are written file paths with case ignored. Values are the path and what it came from. */
+  private val writtenPaths = mutableMapOf<String, Pair<Path, String>>()
+
+  override fun handle(schema: Schema, context: Context) {
+    writtenPaths.clear()
+    generator = SwiftGenerator(
+      schema,
+      context.module?.upstreamTypes ?: mapOf(),
+      generatedTypes(schema, context),
+    )
+    context.fileSystem.createDirectories(context.outDirectory)
+    super.handle(schema, context)
+  }
+
+  override fun handle(type: Type, context: Context): Path? {
+    if (SwiftGenerator.builtInType(type.type)) return null
+
+    val modulePath = context.outDirectory
+    val typeName = generator.generatedTypeName(type)
+    val swiftFile = FileSpec.builder(typeName.moduleName, with(generator) { typeName.declarationName })
+      .addComment(CODE_GENERATED_BY_WIRE)
+      .addComment("\nSource: %L in %L", type.type, sourcePathForComment(type.location))
+      .indent("    ")
+      .apply {
+        generator.generateTypeTo(type, this)
+      }
+      .build()
+
+    val filePath = modulePath / "${swiftFile.name}.swift"
+    checkPathInOutDirectory(filePath, modulePath)
+    checkNoCaseOnlyCollision(filePath, "${type.type} at ${type.location}", context)
+    try {
+      context.fileSystem.write(filePath) {
+        writeUtf8(swiftFile.toString())
+      }
+    } catch (e: IOException) {
+      throw IOException(
+        "Error emitting ${swiftFile.moduleName}.${typeName.canonicalName} to $modulePath",
+        e,
+      )
+    }
+
+    context.logger.artifactHandled(
+      outputPath = modulePath,
+      qualifiedName = "${swiftFile.moduleName}.${typeName.canonicalName} declared in ${type.location.withPathOnly()}",
+      targetName = "Swift",
+    )
+    return filePath
+  }
+
+  override fun handle(service: Service, context: Context) = emptyList<Path>()
+  override fun handle(
+    extend: Extend,
+    field: Field,
+    context: Context,
+  ): Path? = null
+
+  /**
+   * Returns the top-level types that [handle] will generate. This applies the same filters as
+   * [SchemaHandler.handle]. Types that an earlier target claimed are already in
+   * [Context.claimedDefinitions].
+   */
+  private fun generatedTypes(schema: Schema, context: Context): Set<ProtoType> {
+    val moduleTypes = context.module?.types
+    val claimedDefinitions = context.claimedDefinitions
+    return schema.protoFiles
+      .filter { context.inSourcePath(it) }
+      .flatMap { it.types }
+      .map { it.type }
+      .filterTo(mutableSetOf()) { type ->
+        (moduleTypes == null || type in moduleTypes) &&
+          (claimedDefinitions == null || type !in claimedDefinitions) &&
+          context.emittingRules.includes(type)
+      }
+  }
+
+  /**
+   * Warns if [filePath] differs only by case from a file written earlier. Such files overwrite
+   * each other on a case-insensitive file system, so this throws if the file system folds case.
+   * It does when [filePath] already exists and holds the same text as the earlier file.
+   */
+  private fun checkNoCaseOnlyCollision(filePath: Path, description: String, context: Context) {
+    val previous = writtenPaths.getOrPut(filePath.toString().lowercase()) { filePath to description }
+    if (previous.first == filePath) return
+
+    val message = "Files $filePath and ${previous.first} differ only by case and would " +
+      "overwrite each other on a case-insensitive file system:\n" +
+      "  ${previous.second}\n" +
+      "  $description"
+    val fileSystem = context.fileSystem
+    check(
+      !fileSystem.exists(filePath) ||
+        fileSystem.read(filePath) { readUtf8() } != fileSystem.read(previous.first) { readUtf8() },
+    ) { message }
+    context.logger.warning(message)
+  }
+
+  companion object {
+    private const val CODE_GENERATED_BY_WIRE = "Code generated by Wire protocol buffer compiler, do not edit."
+  }
+}

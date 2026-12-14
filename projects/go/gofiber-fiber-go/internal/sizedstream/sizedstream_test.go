@@ -1,0 +1,231 @@
+package sizedstream
+
+import (
+	"bufio"
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"runtime"
+	"strings"
+	"testing"
+	"testing/iotest"
+
+	"github.com/stretchr/testify/require"
+	"github.com/valyala/fasthttp"
+)
+
+func Test_Read(t *testing.T) {
+	t.Parallel()
+	reset := errors.New("connection reset")
+	for name, tc := range map[string]struct {
+		stream   func() io.Reader
+		body     string
+		declared int
+		complete bool
+		cut      bool
+	}{
+		"exact":  {stream: func() io.Reader { return strings.NewReader("hello") }, declared: 5, complete: true, body: "hello"},
+		"empty":  {stream: func() io.Reader { return strings.NewReader("") }, complete: true},
+		"short":  {stream: func() io.Reader { return strings.NewReader("hel") }, declared: 5, cut: true},
+		"longer": {stream: func() io.Reader { return strings.NewReader("hello, world") }, declared: 5, cut: true},
+		"failed": {
+			stream:   func() io.Reader { return io.MultiReader(strings.NewReader("hel"), iotest.ErrReader(reset)) },
+			declared: 5, cut: true,
+		},
+		"failed at the end": {
+			stream:   func() io.Reader { return io.MultiReader(strings.NewReader("hello"), iotest.ErrReader(reset)) },
+			declared: 5,
+		},
+	} {
+		for kind, stream := range map[string]func() io.Reader{
+			"written":  tc.stream,
+			"read":     func() io.Reader { return struct{ io.Reader }{tc.stream()} },
+			"one byte": func() io.Reader { return iotest.OneByteReader(tc.stream()) },
+		} {
+			t.Run(name+"/"+kind, func(t *testing.T) {
+				t.Parallel()
+				var resp fasthttp.Response
+				resp.SetBodyStream(stream(), tc.declared)
+				require.Equal(t, tc.complete, Read(&resp, tc.declared))
+				if tc.complete {
+					require.False(t, resp.IsBodyStream())
+					require.Equal(t, tc.body, string(resp.Body()))
+					return
+				}
+
+				// Still a stream of the declared length, never the read error as a whole body.
+				require.True(t, resp.IsBodyStream())
+				require.Equal(t, tc.declared, resp.Header.ContentLength())
+				var wire strings.Builder
+				err := resp.Write(bufio.NewWriter(&wire))
+				require.Equal(t, tc.cut, err != nil)
+				require.NotContains(t, wire.String(), reset.Error())
+			})
+		}
+	}
+}
+
+func Test_Read_DoesNotDrainALongerStream(t *testing.T) {
+	t.Parallel()
+	// No WriteTo, so the stream is pulled through a copy buffer rather than written whole.
+	stream := strings.NewReader(strings.Repeat("x", 1<<20))
+	var resp fasthttp.Response
+	resp.SetBodyStream(struct{ io.Reader }{stream}, 10)
+	require.False(t, Read(&resp, 10))
+	require.Greater(t, stream.Len(), 1<<20-64<<10)
+}
+
+// Sequential: testing.AllocsPerRun panics during a parallel test. The fewest of many single runs,
+// since under -race sync.Pool drops a quarter of what it is handed.
+func Test_Read_DoesNotAllocate(t *testing.T) {
+	stream := strings.NewReader("")
+	var resp fasthttp.Response
+	fewest := math.MaxFloat64
+	for range 200 {
+		fewest = min(fewest, testing.AllocsPerRun(1, func() {
+			stream.Reset("hello")
+			resp.SetBodyStream(stream, 5)
+			Read(&resp, 5)
+		}))
+	}
+	require.Zero(t, fewest)
+	require.Equal(t, "hello", string(resp.Body()))
+}
+
+// Sequential, as above. Growing by append left about 6x the body as garbage on every read of a
+// chunked stream, and a buffer past 1 MiB was never pooled.
+func Test_Read_ChunkedStreamDoesNotAllocate(t *testing.T) {
+	for _, size := range []int{900 << 10, 4 << 20} {
+		body := bytes.Repeat([]byte("x"), size)
+		src := bytes.NewReader(nil)
+		var stream io.Reader = struct{ io.Reader }{src} // no WriteTo, so it arrives in chunks
+		var resp fasthttp.Response
+		resp.KeepBodyBuffer = true // as a server without ReduceMemoryUsage, so the shared body pool never sees it
+		fewest := math.MaxFloat64
+		for range 50 {
+			fewest = min(fewest, testing.AllocsPerRun(1, func() {
+				src.Reset(body)
+				resp.SetBodyStream(stream, size)
+				Read(&resp, size)
+			}))
+		}
+		require.Zero(t, fewest, size)
+		require.Equal(t, body, resp.Body())
+	}
+}
+
+// Sequential, as above, and it counts the whole process's bytes. Once fasthttp's body pool has settled on
+// 1000-byte bodies, as on a server of small files, a body of exactly a size class must stay pooled, and a
+// larger one may cost no more than Response.Body, which Read replaces.
+// conventions:ignore parallel: reads runtime.MemStats, which parallel tests would disturb
+func Test_Read_CostsNoMoreThanBodyOnceThePoolSettled(t *testing.T) {
+	var resp fasthttp.Response
+	src := bytes.NewReader(nil)
+	var stream io.Reader = struct{ io.Reader }{src} // no WriteTo, so it arrives in chunks, as a file does
+	fewestBytes := func(reads int, body []byte, read func()) uint64 {
+		fewest := uint64(math.MaxUint64)
+		var before, after runtime.MemStats
+		for range reads {
+			src.Reset(body)
+			resp.SetBodyStream(stream, len(body))
+			runtime.ReadMemStats(&before)
+			read()
+			runtime.ReadMemStats(&after)
+			fewest = min(fewest, after.TotalAlloc-before.TotalAlloc)
+		}
+		require.Equal(t, body, resp.Body())
+		return fewest
+	}
+
+	small := bytes.Repeat([]byte("x"), 1000)
+	for range 50000 {
+		src.Reset(small)
+		resp.SetBodyStream(stream, len(small))
+		require.True(t, Read(&resp, len(small)))
+	}
+
+	// The fewest of 50: a read takes two buffers from pools, and under -race sync.Pool drops a quarter of what
+	// it is handed, so about 7 reads in 16 allocate; all of 10 did about once in 1,500 runs.
+	exact := bytes.Repeat([]byte("x"), 1024)
+	require.Zero(t, fewestBytes(50, exact, func() { Read(&resp, len(exact)) }))
+
+	// Here dropped buffers add under 2 KB, while the two costs differ by some 600 KB.
+	large := bytes.Repeat([]byte("x"), 1500000)
+	viaBody := fewestBytes(10, large, func() { resp.Body() })
+	require.LessOrEqual(t, fewestBytes(10, large, func() { Read(&resp, len(large)) }), viaBody)
+}
+
+func Test_ReadRequest_FailureLeavesNoBufferInThePool(t *testing.T) {
+	t.Parallel()
+	const limit = 3 << 20
+	var req fasthttp.Request
+	req.SetBodyStream(bytes.NewReader(make([]byte, limit+1)), -1)
+	require.ErrorIs(t, ReadRequest(&req, limit), fasthttp.ErrBodyTooLarge)
+
+	w := acquire(1)
+	defer buffers.Put(w)
+	require.Less(t, cap(w.b), limit)
+}
+
+func Test_ReadFrom_DeclaredLengthDoesNotGrowAFullBuffer(t *testing.T) {
+	t.Parallel()
+	errBroken := errors.New("broken")
+	for _, tc := range []struct {
+		stream  io.Reader
+		err     error
+		name    string
+		want    string
+		size    int
+		wantCap int
+	}{
+		{name: "ends at the declared length", stream: strings.NewReader("hello"), size: 5, want: "hello", wantCap: 5},
+		{name: "empty", stream: strings.NewReader(""), size: 0, wantCap: 0},
+		{name: "runs longer", stream: strings.NewReader("hello world"), size: 5, want: "hello world", wantCap: 100},
+		{name: "breaks off after it", stream: io.MultiReader(strings.NewReader("hello"), iotest.ErrReader(errBroken)), size: 5, want: "hello", err: errBroken, wantCap: 5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			w := &buffer{b: make([]byte, 0, tc.size), limit: 100, size: tc.size}
+			_, err := w.ReadFrom(struct{ io.Reader }{tc.stream})
+			require.ErrorIs(t, err, tc.err)
+			require.Equal(t, tc.want, string(w.b))
+			require.Equal(t, tc.wantCap, cap(w.b))
+		})
+	}
+}
+
+// dataErrReader returns its data and its error from one Read.
+type dataErrReader struct {
+	err  error
+	data string
+}
+
+func (r dataErrReader) Read(p []byte) (int, error) { return copy(p, r.data), r.err }
+
+func Test_readAll(t *testing.T) {
+	t.Parallel()
+	errBroken := errors.New("broken")
+	for _, tc := range []struct {
+		stream io.Reader
+		err    error
+		name   string
+		want   string
+		limit  int
+	}{
+		{name: "within the limit", stream: strings.NewReader("hello"), limit: 5, want: "hello"},
+		{name: "past the limit", stream: strings.NewReader("hello!"), limit: 5, want: "hello!", err: errTooLong},
+		{name: "no limit", stream: strings.NewReader("hello"), limit: math.MaxInt, want: "hello"},
+		{name: "wrapped EOF", stream: io.MultiReader(strings.NewReader("hello"), iotest.ErrReader(fmt.Errorf("done: %w", io.EOF))), limit: 5, want: "hello"},
+		{name: "broken", stream: io.MultiReader(strings.NewReader("hel"), iotest.ErrReader(errBroken)), limit: 5, want: "hel", err: errBroken},
+		{name: "past the limit with an error", stream: dataErrReader{data: "hello!", err: errBroken}, limit: 5, want: "hello!", err: errTooLong},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := readAll(tc.stream, tc.limit)
+			require.ErrorIs(t, err, tc.err)
+			require.Equal(t, tc.want, string(got))
+		})
+	}
+}
