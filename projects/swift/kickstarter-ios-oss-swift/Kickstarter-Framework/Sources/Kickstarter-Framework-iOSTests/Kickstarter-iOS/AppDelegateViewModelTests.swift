@@ -1,0 +1,1589 @@
+import GraphAPI
+@testable import Kickstarter_Framework
+@testable import KsApi
+@testable import KsApiTestHelpers
+@testable import Library
+@testable import LibraryTestHelpers
+import Prelude
+import ReactiveExtensions
+import ReactiveExtensions_TestHelpers
+import ReactiveSwift
+import UserNotifications
+import XCTest
+
+final class AppDelegateViewModelTests: TestCase {
+  var vm: AppDelegateViewModelType!
+
+  private let applicationIconBadgeNumber = TestObserver<Int, Never>()
+  private let configureFirebase = TestObserver<(), Never>()
+  private let configureSegmentWithBraze = TestObserver<String, Never>()
+  private let didAcceptReceivingRemoteNotifications = TestObserver<(), Never>()
+  private let forceLogout = TestObserver<(), Never>()
+  private let goToActivity = TestObserver<(), Never>()
+  private let goToDiscovery = TestObserver<DiscoveryParams?, Never>()
+  private let goToLoginWithIntent = TestObserver<LoginIntent, Never>()
+  private let goToMobileSafari = TestObserver<URL, Never>()
+  private let postNotificationName = TestObserver<Notification.Name, Never>()
+  private let presentViewController = TestObserver<Int, Never>()
+  private let pushRegistrationStarted = TestObserver<(), Never>()
+  private let pushTokenSuccessfullyRegistered = TestObserver<String, Never>()
+  private let registerPushTokenInBraze = TestObserver<Data, Never>()
+  private let requestATTrackingAuthorizationStatus = TestObserver<Void, Never>()
+  private let setApplicationShortcutItems = TestObserver<[ShortcutItem], Never>()
+  private let segmentIsEnabled = TestObserver<Bool, Never>()
+  private let showAlert = TestObserver<Notification, Never>()
+  private let trackingAuthorizationStatus = TestObserver<AppTrackingAuthorization, Never>()
+  private let triggerOnboardingFlow = TestObserver<(), Never>()
+  private let unregisterForRemoteNotifications = TestObserver<(), Never>()
+  private let updateCurrentUserInEnvironment = TestObserver<User, Never>()
+  private let updateConfigInEnvironment = TestObserver<Config, Never>()
+  private var disposables: [any Disposable] = []
+
+  private var defaultRootCategoriesTemplate: RootCategoriesEnvelope {
+    RootCategoriesEnvelope.template
+      |> RootCategoriesEnvelope.lens.categories .~ [
+        .art,
+        .filmAndVideo,
+        .illustration,
+        .documentary
+      ]
+  }
+
+  override func setUp() {
+    super.setUp()
+
+    self.vm = AppDelegateViewModel()
+
+    self.vm.outputs.applicationIconBadgeNumber.observe(self.applicationIconBadgeNumber.observer)
+    self.vm.outputs.configureFirebase.observe(self.configureFirebase.observer)
+    self.vm.outputs.configureSegmentWithBraze.observe(self.configureSegmentWithBraze.observer)
+    self.vm.outputs.forceLogout.observe(self.forceLogout.observer)
+    self.vm.outputs.goToActivity.observe(self.goToActivity.observer)
+    self.vm.outputs.goToDiscovery.observe(self.goToDiscovery.observer)
+    self.vm.outputs.goToLoginWithIntent.observe(self.goToLoginWithIntent.observer)
+    self.vm.outputs.goToMobileSafari.observe(self.goToMobileSafari.observer)
+    self.vm.outputs.postNotification.map { $0.name }.observe(self.postNotificationName.observer)
+    self.vm.outputs.presentViewController.map { ($0 as! UINavigationController).viewControllers.count }
+      .observe(self.presentViewController.observer)
+    self.vm.outputs.pushTokenRegistrationStarted.observe(self.pushRegistrationStarted.observer)
+    self.vm.outputs.pushTokenSuccessfullyRegistered.observe(self.pushTokenSuccessfullyRegistered.observer)
+    self.vm.outputs.registerPushTokenInBraze.observe(self.registerPushTokenInBraze.observer)
+    self.vm.outputs.requestATTrackingAuthorizationStatus
+      .observe(self.requestATTrackingAuthorizationStatus.observer)
+    self.vm.outputs.setApplicationShortcutItems.observe(self.setApplicationShortcutItems.observer)
+    self.vm.outputs.showAlert.observe(self.showAlert.observer)
+    self.vm.outputs.segmentIsEnabled.observe(self.segmentIsEnabled.observer)
+    self.disposables
+      .append(self.vm.outputs.trackingAuthorizationStatus.start(self.trackingAuthorizationStatus.observer))
+    self.vm.outputs.triggerOnboardingFlow.observe(self.triggerOnboardingFlow.observer)
+    self.vm.outputs.unregisterForRemoteNotifications.observe(self.unregisterForRemoteNotifications.observer)
+    self.vm.outputs.updateCurrentUserInEnvironment.observe(self.updateCurrentUserInEnvironment.observer)
+    self.vm.outputs.updateConfigInEnvironment.observe(self.updateConfigInEnvironment.observer)
+  }
+
+  func testResetApplicationIconBadgeNumber_registeredForPushNotifications_WillEnterForeground() {
+    MockPushRegistration.hasAuthorizedNotificationsProducer = .init(value: true)
+
+    withEnvironment(pushRegistrationType: MockPushRegistration.self) {
+      self.applicationIconBadgeNumber.assertValues([])
+
+      self.vm.inputs.applicationWillEnterForeground()
+
+      self.applicationIconBadgeNumber.assertValues([0])
+    }
+  }
+
+  func testResetApplicationIconBadgeNumber_notRegisteredForPushNotifications_WillEnterForeground() {
+    MockPushRegistration.hasAuthorizedNotificationsProducer = .init(value: false)
+
+    withEnvironment(pushRegistrationType: MockPushRegistration.self) {
+      self.applicationIconBadgeNumber.assertValues([])
+
+      self.vm.inputs.applicationWillEnterForeground()
+
+      self.applicationIconBadgeNumber.assertValues([])
+    }
+  }
+
+  func testResetApplicationIconBadgeNumber_registeredForPushNotifications_AppLaunch() {
+    MockPushRegistration.hasAuthorizedNotificationsProducer = .init(value: true)
+
+    withEnvironment(pushRegistrationType: MockPushRegistration.self) {
+      self.applicationIconBadgeNumber.assertValues([])
+
+      self.vm.inputs.applicationDidFinishLaunching(application: UIApplication.shared, launchOptions: nil)
+
+      self.applicationIconBadgeNumber.assertValues([0])
+    }
+  }
+
+  func testResetApplicationIconBadgeNumber_notRegisteredForPushNotifications_AppLaunch() {
+    MockPushRegistration.hasAuthorizedNotificationsProducer = .init(value: false)
+
+    withEnvironment(pushRegistrationType: MockPushRegistration.self) {
+      self.applicationIconBadgeNumber.assertValues([])
+
+      self.vm.inputs.applicationDidFinishLaunching(application: UIApplication.shared, launchOptions: nil)
+
+      self.applicationIconBadgeNumber.assertValues([])
+    }
+  }
+
+  func testConfigureFirebase() {
+    self.vm.inputs.applicationDidFinishLaunching(application: UIApplication.shared, launchOptions: nil)
+
+    self.configureFirebase.assertValueCount(1)
+  }
+
+  func testCurrentUserUpdating_NothingHappensWhenLoggedOut() {
+    self.vm.inputs.applicationDidFinishLaunching(
+      application: UIApplication.shared,
+      launchOptions: [:]
+    )
+    self.vm.inputs.applicationWillEnterForeground()
+    self.vm.inputs.applicationDidEnterBackground()
+
+    self.updateCurrentUserInEnvironment.assertDidNotEmitValue()
+  }
+
+  func testCurrentUserUpdating_WhenLoggedIn() {
+    let env = AccessTokenEnvelope(accessToken: "deadbeef", user: User.template)
+    AppEnvironment.login(env)
+
+    self.vm.inputs.applicationDidFinishLaunching(
+      application: UIApplication.shared,
+      launchOptions: [:]
+    )
+
+    self.scheduler.advance(by: .seconds(5))
+
+    self.updateCurrentUserInEnvironment.assertValues([env.user])
+    self.postNotificationName.assertDidNotEmitValue()
+
+    self.vm.inputs.currentUserUpdatedInEnvironment()
+
+    self.updateCurrentUserInEnvironment.assertValues([env.user])
+    self.postNotificationName.assertValues([.ksr_userUpdated])
+
+    self.vm.inputs.applicationWillEnterForeground()
+    self.scheduler.advance(by: .seconds(5))
+
+    self.updateCurrentUserInEnvironment.assertValues([env.user, env.user])
+    self.postNotificationName.assertValues([.ksr_userUpdated])
+
+    self.vm.inputs.currentUserUpdatedInEnvironment()
+
+    self.updateCurrentUserInEnvironment.assertValues([env.user, env.user])
+    self.postNotificationName.assertValues(
+      [.ksr_userUpdated, .ksr_userUpdated]
+    )
+  }
+
+  func testAppStateEnteringBackground_SendNotification_Success() {
+    let env = AccessTokenEnvelope(accessToken: "deadbeef", user: User.template)
+    AppEnvironment.login(env)
+
+    self.vm.inputs.applicationDidFinishLaunching(
+      application: UIApplication.shared,
+      launchOptions: [:]
+    )
+
+    self.scheduler.advance(by: .seconds(5))
+
+    self.postNotificationName.assertDidNotEmitValue()
+
+    self.vm.inputs.applicationDidEnterBackground()
+    self.scheduler.advance(by: .seconds(5))
+
+    self.postNotificationName.assertValues(
+      [.ksr_applicationDidEnterBackground]
+    )
+  }
+
+  func testCurrentUserUpdating_WithLegacyUserDefaultsUser() {
+    // No current user in the environment, but the api has an oauth token. This can happen when an oauth
+    // token is resurrected from the legacy user defaults.
+    withEnvironment(apiService: MockService(oauthToken: OauthToken(token: "deadbeef"))) {
+      self.vm.inputs.applicationDidFinishLaunching(
+        application: UIApplication.shared,
+        launchOptions: [:]
+      )
+
+      self.scheduler.advance(by: .seconds(5))
+
+      self.updateCurrentUserInEnvironment.assertValues([.template])
+      self.postNotificationName.assertDidNotEmitValue()
+
+      self.vm.inputs.currentUserUpdatedInEnvironment()
+
+      self.updateCurrentUserInEnvironment.assertValues([.template])
+      self.postNotificationName.assertValues([.ksr_userUpdated])
+    }
+  }
+
+  func testInvalidAccessToken() {
+    let error = ErrorEnvelope(
+      errorMessages: ["invalid deadbeef"],
+      ksrCode: .AccessTokenInvalid,
+      httpCode: 401,
+      exception: nil
+    )
+
+    withEnvironment(apiService: MockService(fetchUserSelfError: error), currentUser: .template) {
+      self.forceLogout.assertValueCount(0)
+
+      self.vm.inputs.applicationDidFinishLaunching(
+        application: UIApplication.shared,
+        launchOptions: [:]
+      )
+      self.scheduler.advance(by: .seconds(5))
+
+      self.updateCurrentUserInEnvironment.assertDidNotEmitValue()
+      self.forceLogout.assertValueCount(1)
+    }
+  }
+
+  func testConfig() {
+    let config1 = Config.template |> Config.lens.countryCode .~ "US"
+    withEnvironment(apiService: MockService(fetchConfigResponse: config1)) {
+      self.vm.inputs.applicationDidFinishLaunching(
+        application: UIApplication.shared,
+        launchOptions: [:]
+      )
+      self.updateConfigInEnvironment.assertValues([config1])
+
+      self.vm.inputs.didUpdateConfig(config1)
+      self.postNotificationName.assertValues([.ksr_configUpdated])
+    }
+
+    let config2 = Config.template |> Config.lens.countryCode .~ "GB"
+    withEnvironment(apiService: MockService(fetchConfigResponse: config2)) {
+      self.vm.inputs.applicationWillEnterForeground()
+      self.updateConfigInEnvironment.assertValues([config1, config2])
+
+      self.vm.inputs.didUpdateConfig(config2)
+      self.postNotificationName.assertValues([.ksr_configUpdated, .ksr_configUpdated])
+    }
+
+    let config3 = Config.template |> Config.lens.countryCode .~ "CZ"
+    withEnvironment(apiService: MockService(fetchConfigResponse: config3)) {
+      self.vm.inputs.userSessionEnded()
+      self.updateConfigInEnvironment.assertValues([config1, config2, config3])
+
+      self.vm.inputs.didUpdateConfig(config3)
+      self.postNotificationName.assertValues([.ksr_configUpdated, .ksr_configUpdated, .ksr_configUpdated])
+    }
+
+    let config4 = Config.template |> Config.lens.countryCode .~ "CA"
+    withEnvironment(apiService: MockService(fetchConfigResponse: config4)) {
+      self.vm.inputs.userSessionStarted()
+      self.updateConfigInEnvironment.assertValues([config1, config2, config3, config4])
+
+      self.vm.inputs.didUpdateConfig(config4)
+      self.postNotificationName.assertValues([
+        .ksr_configUpdated,
+        .ksr_configUpdated,
+        .ksr_configUpdated,
+        .ksr_configUpdated
+      ])
+    }
+  }
+
+  func testRegisterPushNotifications_Prompted() {
+    let segmentClient = MockTrackingClient()
+
+    MockPushRegistration.hasAuthorizedNotificationsProducer = .init(value: false)
+    MockPushRegistration.registerProducer = .init(value: true)
+
+    withEnvironment(
+      apiService: MockService(),
+      currentUser: .template,
+      ksrAnalytics: KSRAnalytics(segmentClient: segmentClient),
+      pushRegistrationType: MockPushRegistration.self
+    ) {
+      self.pushRegistrationStarted.assertValueCount(0)
+      self.pushTokenSuccessfullyRegistered.assertValueCount(0)
+
+      self.vm.inputs.applicationDidFinishLaunching(application: UIApplication.shared, launchOptions: [:])
+      self.vm.inputs.userSessionStarted()
+      self.vm.inputs.didAcceptReceivingRemoteNotifications()
+
+      self.pushRegistrationStarted.assertValueCount(1)
+
+      self.vm.inputs.didRegisterForRemoteNotifications(withDeviceTokenData: "token".data(using: .utf8)!)
+
+      self.scheduler.advance(by: .seconds(5))
+
+      self.pushTokenSuccessfullyRegistered.assertValueCount(1)
+
+      XCTAssertEqual([], segmentClient.events)
+    }
+  }
+
+  func testRegisterPushNotifications_PreviouslyAccepted() {
+    let segmentClient = MockTrackingClient()
+
+    MockPushRegistration.hasAuthorizedNotificationsProducer = .init(value: true)
+    MockPushRegistration.registerProducer = .init(value: true)
+
+    withEnvironment(
+      apiService: MockService(),
+      currentUser: .template,
+      ksrAnalytics: KSRAnalytics(segmentClient: segmentClient),
+      pushRegistrationType: MockPushRegistration.self
+    ) {
+      self.pushRegistrationStarted.assertValueCount(0)
+      self.pushTokenSuccessfullyRegistered.assertValueCount(0)
+
+      self.vm.inputs.applicationDidFinishLaunching(application: UIApplication.shared, launchOptions: [:])
+      self.vm.inputs.userSessionStarted()
+
+      self.pushRegistrationStarted.assertValueCount(1)
+
+      self.vm.inputs.didRegisterForRemoteNotifications(withDeviceTokenData: "token".data(using: .utf8)!)
+
+      self.scheduler.advance(by: .seconds(5))
+
+      self.pushTokenSuccessfullyRegistered.assertValueCount(1)
+
+      XCTAssertEqual([], segmentClient.events)
+    }
+  }
+
+  func testRegisterPushNotifications_WhenNotPreviouslyAccepted() {
+    let segmentClient = MockTrackingClient()
+    MockPushRegistration.hasAuthorizedNotificationsProducer = .init(value: true)
+    MockPushRegistration.registerProducer = .init(value: true)
+
+    withEnvironment(
+      apiService: MockService(),
+      currentUser: .template,
+      ksrAnalytics: KSRAnalytics(segmentClient: segmentClient),
+      pushRegistrationType: MockPushRegistration.self
+    ) {
+      self.pushRegistrationStarted.assertValueCount(0)
+      self.pushTokenSuccessfullyRegistered.assertValueCount(0)
+
+      self.vm.inputs.applicationDidFinishLaunching(application: UIApplication.shared, launchOptions: [:])
+      self.vm.inputs.userSessionStarted()
+
+      self.pushRegistrationStarted.assertValueCount(1)
+
+      self.vm.inputs.didRegisterForRemoteNotifications(withDeviceTokenData: "token".data(using: .utf8)!)
+
+      self.scheduler.advance(by: .seconds(5))
+
+      self.pushTokenSuccessfullyRegistered.assertValueCount(1)
+
+      XCTAssertEqual([], segmentClient.events)
+    }
+  }
+
+  func testTrackingPushAuthorizationOptIn() {
+    let segmentClient = MockTrackingClient()
+
+    MockPushRegistration.hasAuthorizedNotificationsProducer = .init(value: false)
+    MockPushRegistration.registerProducer = .init(value: true)
+
+    withEnvironment(
+      currentUser: .template,
+      ksrAnalytics: KSRAnalytics(segmentClient: segmentClient),
+      pushRegistrationType: MockPushRegistration.self
+    ) {
+      XCTAssertEqual([], segmentClient.events)
+
+      self.vm.inputs.applicationDidFinishLaunching(application: UIApplication.shared, launchOptions: [:])
+      self.vm.inputs.userSessionStarted()
+
+      self.vm.inputs.didAcceptReceivingRemoteNotifications()
+    }
+  }
+
+  func testRegisterDeviceToken() {
+    withEnvironment(currentUser: .template) {
+      self.vm.inputs.applicationDidFinishLaunching(
+        application: UIApplication.shared,
+        launchOptions: [:]
+      )
+      self.vm.inputs.didRegisterForRemoteNotifications(withDeviceTokenData: "deadbeef".data(using: .utf8)!)
+      self.scheduler.advance(by: .seconds(5))
+
+      self.pushTokenSuccessfullyRegistered.assertValueCount(1)
+    }
+  }
+
+  func testRegisterPushTokenInBraze() {
+    let data = Data("deadbeef".utf8)
+
+    self.registerPushTokenInBraze.assertDidNotEmitValue()
+
+    withEnvironment(currentUser: .template) {
+      self.vm.inputs.applicationDidFinishLaunching(
+        application: UIApplication.shared,
+        launchOptions: [:]
+      )
+      self.vm.inputs.didRegisterForRemoteNotifications(withDeviceTokenData: data)
+
+      self.registerPushTokenInBraze.assertValueCount(1)
+    }
+  }
+
+  func testOpenPushNotification_WhileInBackground() {
+    withEnvironment(apiService: MockService(fetchProjectResult: .success(.template))) {
+      self.vm.inputs.applicationDidFinishLaunching(
+        application: UIApplication.shared,
+        launchOptions: [:]
+      )
+
+      self.presentViewController.assertValueCount(0)
+
+      self.vm.inputs.didReceive(remoteNotification: friendBackingPushData)
+
+      self.presentViewController.assertValueCount(1)
+    }
+  }
+
+  func testOpenNotification_NewBacking_ForCreator_WithBadData() {
+    var badPushData = backingForCreatorPushData
+    var badActivityData = badPushData["activity"] as? [String: AnyObject]
+    badActivityData?["project_id"] = nil
+    badPushData["activity"] = badActivityData
+
+    self.vm.inputs.didReceive(remoteNotification: badPushData)
+  }
+
+  func testOpenNotification_Order() {
+    self.vm.inputs.didReceive(remoteNotification: orderPushData)
+
+    self.presentViewController.assertValueCount(1)
+  }
+
+  func testOpenNotification_Order_BadData() {
+    var badPushData = orderPushData
+    badPushData["order"]?["id"] = nil
+
+    self.vm.inputs.didReceive(remoteNotification: badPushData)
+
+    self.presentViewController.assertValueCount(0)
+  }
+
+  func testOpenNotification_ProjectUpdate() {
+    withEnvironment(apiService: MockService(fetchProjectResult: .success(.template))) {
+      self.vm.inputs.didReceive(remoteNotification: updatePushData)
+
+      self.presentViewController.assertValueCount(1)
+    }
+  }
+
+  func testOpenNotification_ProjectUpdate_BadData() {
+    var badPushData = updatePushData
+    badPushData["activity"]?["update_id"] = nil
+
+    self.vm.inputs.didReceive(remoteNotification: badPushData)
+
+    self.presentViewController.assertValueCount(0)
+  }
+
+  func testOpenNotification_SurveyResponse() {
+    self.vm.inputs.didReceive(remoteNotification: surveyResponsePushData)
+
+    self.presentViewController.assertValueCount(1)
+  }
+
+  func testOpenNotification_SurveyResponse_BadData() {
+    var badPushData = surveyResponsePushData
+    badPushData["survey"]?["id"] = nil
+
+    self.vm.inputs.didReceive(remoteNotification: badPushData)
+
+    self.presentViewController.assertValueCount(0)
+  }
+
+  func testOpenNotification_UpdateComment() {
+    withEnvironment(apiService: MockService(fetchProjectResult: .success(.template))) {
+      self.vm.inputs.didReceive(remoteNotification: updateCommentPushData)
+
+      self.presentViewController.assertValueCount(1)
+    }
+  }
+
+  func testOpenNotification_UpdateComment_BadData() {
+    var badPushData = updatePushData
+    badPushData["activity"]?["update_id"] = nil
+
+    self.vm.inputs.didReceive(remoteNotification: badPushData)
+
+    self.presentViewController.assertValueCount(0)
+  }
+
+  func testOpenNotification_ProjectComment() {
+    withEnvironment(apiService: MockService(fetchProjectResult: .success(.template))) {
+      self.vm.inputs.didReceive(remoteNotification: projectCommentPushData)
+
+      self.presentViewController.assertValueCount(1)
+    }
+  }
+
+  func testOpenNotification_ProjectComment_WithBadData() {
+    withEnvironment(apiService: MockService(fetchProjectResult: .success(.template))) {
+      var badPushData = updatePushData
+      badPushData["activity"]?["project_id"] = nil
+
+      self.vm.inputs.didReceive(remoteNotification: badPushData)
+
+      self.presentViewController.assertValueCount(0)
+    }
+  }
+
+  func testOpenNotification_GenericProject() {
+    withEnvironment(apiService: MockService(fetchProjectResult: .success(.template))) {
+      self.vm.inputs.didReceive(remoteNotification: genericProjectPushData)
+
+      self.presentViewController.assertValueCount(1)
+    }
+  }
+
+  func testOpenNotification_ProjectStateChanges() {
+    withEnvironment(apiService: MockService(fetchProjectResult: .success(.template))) {
+      let states: [Activity.Category] = [.failure, .launch, .success, .cancellation, .suspension]
+
+      self.vm.inputs.applicationDidFinishLaunching(
+        application: UIApplication.shared,
+        launchOptions: [:]
+      )
+
+      states.enumerated().forEach { idx, state in
+        var pushData = genericActivityPushData
+        pushData["activity"]?["category"] = state.rawValue
+
+        self.vm.inputs.didReceive(remoteNotification: pushData)
+
+        self.presentViewController.assertValueCount(
+          idx + 1, "Presents controller for \(state.rawValue) state change."
+        )
+      }
+    }
+  }
+
+  func testOpenNotification_PostLike() {
+    withEnvironment(apiService: MockService(fetchProjectResult: .success(.template))) {
+      let pushData: [String: Any] = [
+        "aps": [
+          "alert": "Blob liked your update: Important message..."
+        ],
+        "post": [
+          "id": 1,
+          "project_id": 2
+        ]
+      ]
+
+      self.vm.inputs.didReceive(remoteNotification: pushData)
+
+      self.presentViewController.assertValues([2])
+    }
+  }
+
+  func testOpenNotification_UnrecognizedActivityType() {
+    let categories: [Activity.Category] = [.follow, .funding, .unknown, .watch]
+
+    self.vm.inputs.applicationDidFinishLaunching(
+      application: UIApplication.shared,
+      launchOptions: [:]
+    )
+
+    categories.enumerated().forEach { _, state in
+      var pushData = genericActivityPushData
+      pushData["activity"]?["category"] = state.rawValue
+
+      self.vm.inputs.didReceive(remoteNotification: pushData)
+
+      self.goToDiscovery.assertValueCount(0)
+      self.presentViewController.assertValueCount(0)
+    }
+  }
+
+  func testOpenNotification_Follow_GoesToActivity() {
+    self.vm.inputs.applicationDidFinishLaunching(
+      application: UIApplication.shared,
+      launchOptions: [:]
+    )
+
+    self.goToActivity.assertValueCount(0)
+
+    var pushData = genericActivityPushData
+    pushData["activity"]?["category"] = Activity.Category.follow.rawValue
+
+    self.vm.inputs.didReceive(remoteNotification: pushData)
+
+    self.goToActivity.assertValueCount(1)
+    self.presentViewController.assertValueCount(0)
+  }
+
+  func testSetApplicationShortcutItems() {
+    self.setApplicationShortcutItems.assertValues([])
+
+    self.vm.inputs.applicationDidFinishLaunching(application: .shared, launchOptions: [:])
+
+    self.setApplicationShortcutItems.assertValues([])
+
+    self.scheduler.advance(by: .seconds(5))
+
+    self.setApplicationShortcutItems.assertValues([[.projectsWeLove, .search]])
+
+    self.vm.inputs.applicationDidEnterBackground()
+    self.vm.inputs.applicationWillEnterForeground()
+    self.scheduler.advance(by: .seconds(5))
+
+    self.setApplicationShortcutItems.assertValues(
+      [
+        [.projectsWeLove, .search],
+        [.projectsWeLove, .search]
+      ]
+    )
+  }
+
+  func testSetApplicationShortcutItems_LoggedInUser_NonMember() {
+    let currentUser = User.template
+      |> \.stats.memberProjectsCount .~ 0
+
+    withEnvironment(apiService: MockService(fetchUserSelfResponse: currentUser), currentUser: currentUser) {
+      self.setApplicationShortcutItems.assertValues([])
+
+      self.vm.inputs.applicationDidFinishLaunching(application: .shared, launchOptions: [:])
+
+      self.setApplicationShortcutItems.assertValues([])
+
+      self.scheduler.advance(by: .seconds(5))
+
+      self.setApplicationShortcutItems.assertValues([
+        [.recommendedForYou, .projectsWeLove, .search]
+      ])
+    }
+  }
+
+  func testSetApplicationShortcutItems_LoggedInUser_Member() {
+    let currentUser = User.template
+      |> \.stats.memberProjectsCount .~ 2
+
+    withEnvironment(apiService: MockService(fetchUserSelfResponse: currentUser), currentUser: currentUser) {
+      self.setApplicationShortcutItems.assertValues([])
+
+      self.vm.inputs.applicationDidFinishLaunching(application: .shared, launchOptions: [:])
+
+      self.setApplicationShortcutItems.assertValues([])
+
+      self.scheduler.advance(by: .seconds(5))
+
+      self.setApplicationShortcutItems.assertValues([
+        [.recommendedForYou, .projectsWeLove, .search]
+      ])
+    }
+  }
+
+  func testVisitorCookies_ApplicationDidFinishLaunching() {
+    self.vm.inputs.applicationDidFinishLaunching(
+      application: UIApplication.shared,
+      launchOptions: [:]
+    )
+
+    XCTAssertEqual(["vis", "vis"], AppEnvironment.current.cookieStorage.cookies!.map { $0.name })
+    XCTAssertEqual(
+      ["DEADBEEF-DEAD-BEEF-DEAD-DEADBEEFBEEF", "DEADBEEF-DEAD-BEEF-DEAD-DEADBEEFBEEF"],
+      AppEnvironment.current.cookieStorage.cookies!.map { $0.value }
+    )
+    XCTAssertEqual(
+      [
+        AppEnvironment.current.apiService.serverConfig.apiBaseUrl.host,
+        AppEnvironment.current.apiService.serverConfig.webBaseUrl.host
+      ]
+      .compact(),
+      AppEnvironment.current.cookieStorage.cookies!.map { $0.domain }.sorted()
+    )
+  }
+
+  func testVisitorCookies_ApplicationWillEnterForeground() {
+    let existingCookie = HTTPCookie(
+      properties: [
+        .name: "existing-cookie",
+        .value: "existing-cookie-value",
+        .domain: AppEnvironment.current.apiService.serverConfig.apiBaseUrl.host as Any,
+        .path: "/",
+        .version: 0,
+        .expires: Date.distantFuture,
+        .secure: true
+      ]
+    )
+
+    AppEnvironment.current.cookieStorage.setCookie(existingCookie!)
+
+    self.vm.inputs.applicationWillEnterForeground()
+
+    XCTAssertEqual(
+      ["existing-cookie", "vis", "vis"],
+      AppEnvironment.current.cookieStorage.cookies!.map { $0.name }.sorted()
+    )
+    XCTAssertEqual(
+      [
+        "DEADBEEF-DEAD-BEEF-DEAD-DEADBEEFBEEF",
+        "DEADBEEF-DEAD-BEEF-DEAD-DEADBEEFBEEF",
+        "existing-cookie-value"
+      ],
+      AppEnvironment.current.cookieStorage.cookies!.map { $0.value }.sorted()
+    )
+    XCTAssertEqual(
+      [
+        AppEnvironment.current.apiService.serverConfig.apiBaseUrl.host,
+        AppEnvironment.current.apiService.serverConfig.apiBaseUrl.host,
+        AppEnvironment.current.apiService.serverConfig.webBaseUrl.host
+      ]
+      .compact(),
+      AppEnvironment.current.cookieStorage.cookies!.map { $0.domain }.sorted()
+    )
+  }
+
+  func testVisitorCookies_UserSessionStarted() {
+    let existingCookie = HTTPCookie(
+      properties: [
+        .name: "existing-cookie",
+        .value: "existing-cookie-value",
+        .domain: AppEnvironment.current.apiService.serverConfig.apiBaseUrl.host as Any,
+        .path: "/",
+        .version: 0,
+        .expires: Date.distantFuture,
+        .secure: true
+      ]
+    )
+
+    AppEnvironment.current.cookieStorage.setCookie(existingCookie!)
+
+    self.vm.inputs.userSessionStarted()
+
+    XCTAssertEqual(
+      ["existing-cookie", "vis", "vis"],
+      AppEnvironment.current.cookieStorage.cookies!.map { $0.name }.sorted()
+    )
+    XCTAssertEqual(
+      [
+        "DEADBEEF-DEAD-BEEF-DEAD-DEADBEEFBEEF",
+        "DEADBEEF-DEAD-BEEF-DEAD-DEADBEEFBEEF",
+        "existing-cookie-value"
+      ],
+      AppEnvironment.current.cookieStorage.cookies!.map { $0.value }.sorted()
+    )
+    XCTAssertEqual(
+      [
+        AppEnvironment.current.apiService.serverConfig.apiBaseUrl.host,
+        AppEnvironment.current.apiService.serverConfig.apiBaseUrl.host,
+        AppEnvironment.current.apiService.serverConfig.webBaseUrl.host
+      ]
+      .compact(),
+      AppEnvironment.current.cookieStorage.cookies!.map { $0.domain }.sorted()
+    )
+  }
+
+  func testVisitorCookies_UserSessionEnded() {
+    let existingCookie = HTTPCookie(
+      properties: [
+        .name: "existing-cookie",
+        .value: "existing-cookie-value",
+        .domain: AppEnvironment.current.apiService.serverConfig.apiBaseUrl.host as Any,
+        .path: "/",
+        .version: 0,
+        .expires: Date.distantFuture,
+        .secure: true
+      ]
+    )
+
+    AppEnvironment.current.cookieStorage.setCookie(existingCookie!)
+
+    self.vm.inputs.userSessionEnded()
+
+    XCTAssertEqual(
+      ["existing-cookie", "vis", "vis"],
+      AppEnvironment.current.cookieStorage.cookies!.map { $0.name }.sorted()
+    )
+    XCTAssertEqual(
+      [
+        "DEADBEEF-DEAD-BEEF-DEAD-DEADBEEFBEEF",
+        "DEADBEEF-DEAD-BEEF-DEAD-DEADBEEFBEEF",
+        "existing-cookie-value"
+      ],
+      AppEnvironment.current.cookieStorage.cookies!.map { $0.value }.sorted()
+    )
+    XCTAssertEqual(
+      [
+        AppEnvironment.current.apiService.serverConfig.apiBaseUrl.host,
+        AppEnvironment.current.apiService.serverConfig.apiBaseUrl.host,
+        AppEnvironment.current.apiService.serverConfig.webBaseUrl.host
+      ]
+      .compact(),
+      AppEnvironment.current.cookieStorage.cookies!.map { $0.domain }.sorted()
+    )
+  }
+
+  func testErroredPledgePushDeepLink_LoggedIn() {
+    let project = Project.template
+      |> \.personalization.backing .~ .template
+    let service = MockService(fetchProjectResult: .success(project))
+
+    withEnvironment(apiService: service, currentUser: .template) {
+      self.goToLoginWithIntent.assertDidNotEmitValue()
+      self.presentViewController.assertDidNotEmitValue()
+
+      let pushData: [String: Any] = [
+        "aps": [
+          "alert": "You have an errored pledge."
+        ],
+        "errored_pledge": [
+          "project_id": 2
+        ]
+      ]
+
+      self.vm.inputs.didReceive(remoteNotification: pushData)
+
+      self.goToLoginWithIntent.assertDidNotEmitValue()
+      self.presentViewController.assertValues([2])
+    }
+  }
+
+  func testErroredPledgePushDeepLink_LoggedOut() {
+    withEnvironment(apiService: MockService(fetchProjectResult: .success(.template)), currentUser: nil) {
+      self.goToLoginWithIntent.assertDidNotEmitValue()
+      self.presentViewController.assertDidNotEmitValue()
+
+      let pushData: [String: Any] = [
+        "aps": [
+          "alert": "You have an errored pledge."
+        ],
+        "errored_pledge": [
+          "project_id": 2
+        ]
+      ]
+
+      self.vm.inputs.didReceive(remoteNotification: pushData)
+
+      self.goToLoginWithIntent.assertValues([.erroredPledge])
+      self.presentViewController.assertDidNotEmitValue()
+    }
+  }
+
+  func testGoToLoginWithIntent_EmitsCorrectIntents() {
+    self.goToLoginWithIntent.assertDidNotEmitValue()
+
+    self.vm.inputs.goToLoginSignup(from: .generic)
+    self.vm.inputs.goToLoginSignup(from: .onboarding)
+
+    XCTAssertEqual(self.goToLoginWithIntent.values, [.generic, .onboarding])
+  }
+
+  func testShowAlertEmitsIf_CanShowDialog() {
+    let notification = Notification(
+      name: Notification.Name(rawValue: "deadbeef"),
+      userInfo: ["context": PushNotificationDialog.Context.login]
+    )
+
+    userDefaults.set(["message"], forKey: "com.kickstarter.KeyValueStoreType.deniedNotificationContexts")
+    MockPushRegistration.hasAuthorizedNotificationsProducer = .init(value: false)
+
+    withEnvironment(
+      currentUser: .template,
+      pushRegistrationType: MockPushRegistration.self,
+      userDefaults: userDefaults
+    ) {
+      self.vm.inputs.applicationWillEnterForeground()
+      self.vm.inputs.didReceive(remoteNotification: updatePushData)
+      self.vm.inputs.showNotificationDialog(notification: notification)
+
+      self.showAlert.assertValue(notification)
+    }
+  }
+
+  func testShowAlertDoesNotEmitIf_CanNotShowDialog() {
+    let notification = Notification(
+      name: Notification.Name(rawValue: "deadbeef"),
+      userInfo: ["context": PushNotificationDialog.Context.login]
+    )
+
+    userDefaults.set(["login"], forKey: "com.kickstarter.KeyValueStoreType.deniedNotificationContexts")
+
+    withEnvironment(currentUser: .template, userDefaults: userDefaults) {
+      self.vm.inputs.applicationWillEnterForeground()
+      self.vm.inputs.didReceive(remoteNotification: updatePushData)
+      self.vm.inputs.showNotificationDialog(notification: notification)
+
+      self.showAlert.assertDidNotEmitValue()
+    }
+  }
+
+  func testFeatureFlagsRetainedInConfig_NotRelease() {
+    let mockBundle = MockBundle(
+      bundleIdentifier: KickstarterBundleIdentifier.beta.rawValue
+    )
+
+    let config = Config.template
+      |> Config.lens.features .~ [
+        "my_enabled_feature": true,
+        "my_disabled_feature": false
+      ]
+
+    let incomingConfig = Config.template
+      |> Config.lens.features .~ [
+        "my_enabled_feature": false,
+        "my_disabled_feature": true,
+        "my_new_feature": true
+      ]
+
+    let service = MockService(fetchConfigResponse: incomingConfig)
+
+    self.updateConfigInEnvironment.assertDidNotEmitValue()
+
+    withEnvironment(apiService: service, config: config, mainBundle: mockBundle) {
+      self.vm.inputs.applicationDidFinishLaunching(
+        application: .shared,
+        launchOptions: [:]
+      )
+
+      self.updateConfigInEnvironment.assertValueCount(1)
+
+      let updatedFeatures = self.updateConfigInEnvironment.lastValue?.features
+
+      XCTAssertEqual(updatedFeatures?["my_enabled_feature"], true, "Retains stored value")
+      XCTAssertEqual(updatedFeatures?["my_disabled_feature"], false, "Retains stored value")
+      XCTAssertEqual(updatedFeatures?["my_new_feature"], true, "Uses incoming value")
+    }
+  }
+
+  func testFeatureFlagsRetainedInConfig_Release() {
+    let mockBundle = MockBundle(
+      bundleIdentifier: KickstarterBundleIdentifier.release.rawValue
+    )
+
+    let config = Config.template
+      |> Config.lens.features .~ [
+        "my_enabled_feature": true,
+        "my_disabled_feature": false
+      ]
+
+    let incomingConfig = Config.template
+      |> Config.lens.features .~ [
+        "my_enabled_feature": false,
+        "my_disabled_feature": true,
+        "my_new_feature": true
+      ]
+
+    let service = MockService(fetchConfigResponse: incomingConfig)
+
+    self.updateConfigInEnvironment.assertDidNotEmitValue()
+
+    withEnvironment(apiService: service, config: config, mainBundle: mockBundle) {
+      self.vm.inputs.applicationDidFinishLaunching(
+        application: .shared,
+        launchOptions: [:]
+      )
+
+      self.updateConfigInEnvironment.assertValueCount(1)
+
+      let updatedFeatures = self.updateConfigInEnvironment.lastValue?.features
+
+      XCTAssertEqual(updatedFeatures?["my_enabled_feature"], false, "Uses incoming value")
+      XCTAssertEqual(updatedFeatures?["my_disabled_feature"], true, "Uses incoming value")
+      XCTAssertEqual(updatedFeatures?["my_new_feature"], true, "Uses incoming value")
+    }
+  }
+
+  func testConfigureSegment_Release() {
+    let mockBundle = MockBundle(
+      bundleIdentifier: KickstarterBundleIdentifier.release.rawValue
+    )
+
+    self.configureSegmentWithBraze.assertDidNotEmitValue()
+
+    withEnvironment(mainBundle: mockBundle) {
+      self.vm.inputs.applicationDidFinishLaunching(
+        application: .shared,
+        launchOptions: [:]
+      )
+
+      self.configureSegmentWithBraze.assertValues([Secrets.Segment.production])
+    }
+  }
+
+  func testConfigureSegment_NotRelease() {
+    let mockBundle = MockBundle(
+      bundleIdentifier: KickstarterBundleIdentifier.beta.rawValue
+    )
+
+    self.configureSegmentWithBraze.assertDidNotEmitValue()
+
+    withEnvironment(mainBundle: mockBundle) {
+      self.vm.inputs.applicationDidFinishLaunching(
+        application: .shared,
+        launchOptions: [:]
+      )
+
+      self.configureSegmentWithBraze.assertValues([Secrets.Segment.staging])
+    }
+  }
+
+  func testSegmentIsEnabled_IsEnabled_DidUpdateConfig() {
+    self.segmentIsEnabled.assertDidNotEmitValue()
+
+    let config = Config.template
+      |> Config.lens.features .~ [Feature.segment.rawValue: true]
+
+    withEnvironment(config: config) {
+      self.vm.inputs.didUpdateConfig(config)
+
+      self.segmentIsEnabled.assertValues([true])
+    }
+  }
+
+  func testSegmentIsEnabled_IsDisabled_ConfigUpdatedNotificationObserved() {
+    self.segmentIsEnabled.assertDidNotEmitValue()
+
+    let config = Config.template
+      |> Config.lens.features .~ [Feature.segment.rawValue: false]
+
+    withEnvironment(config: config) {
+      self.vm.inputs.configUpdatedNotificationObserved()
+
+      self.segmentIsEnabled.assertValues([false])
+    }
+  }
+
+  func testRequestATTrackingAuthorizationStatus_WhenAppBecomesActive_WhenAdvertisingIdentifierNil_WhenShouldRequestAuthorizationStatusTrue_RequestAllowed_ShowsConsentDialogAndUpdatesAdId_whenHasSeenOnboardingIsTrue(
+  ) {
+    let appTrackingTransparency = MockAppTrackingTransparency()
+    appTrackingTransparency.requestAndSetAuthorizationStatusFlag = true
+    appTrackingTransparency.shouldRequestAuthStatus = true
+
+    userDefaults.set(true, forKey: AppKeys.hasSeenOnboarding.rawValue)
+
+    withEnvironment(
+      appTrackingTransparency: appTrackingTransparency
+    ) {
+      self.requestATTrackingAuthorizationStatus.assertValueCount(0)
+
+      XCTAssertNil(appTrackingTransparency.advertisingIdentifier)
+
+      self.vm.inputs.applicationActive(state: false)
+      self.vm.inputs.applicationDidFinishLaunching(application: UIApplication.shared, launchOptions: nil)
+      self.vm.inputs.applicationActive(state: true)
+
+      self.scheduler.advance(by: .seconds(1))
+
+      XCTAssertEqual(appTrackingTransparency.advertisingIdentifier, "advertisingIdentifier")
+      self.requestATTrackingAuthorizationStatus.assertValueCount(1)
+    }
+  }
+
+  func testRequestATTrackingAuthorizationStatus_WhenAppBecomesActive_WhenAdvertisingIdentifierNil_WhenShouldRequestAuthorizationStatusTrue_RequestAllowed_ShowsConsentDialogAndUpdatesAdId_WhenHasSeenOnboardingIsFalse(
+  ) {
+    let appTrackingTransparency = MockAppTrackingTransparency()
+    appTrackingTransparency.requestAndSetAuthorizationStatusFlag = true
+    appTrackingTransparency.shouldRequestAuthStatus = true
+
+    withEnvironment(
+      appTrackingTransparency: appTrackingTransparency
+    ) {
+      self.requestATTrackingAuthorizationStatus.assertValueCount(0)
+
+      XCTAssertNil(appTrackingTransparency.advertisingIdentifier)
+
+      self.vm.inputs.applicationActive(state: false)
+      self.vm.inputs.applicationDidFinishLaunching(application: UIApplication.shared, launchOptions: nil)
+      self.vm.inputs.applicationActive(state: true)
+
+      self.scheduler.advance(by: .seconds(1))
+
+      XCTAssertNil(appTrackingTransparency.advertisingIdentifier)
+      self.requestATTrackingAuthorizationStatus.assertValueCount(0)
+    }
+  }
+
+  func testRequestATTrackingAuthorizationStatus_WhenAppBecomesActive_WhenAdvertisingIdentifierNil_WhenConsentManagementFeatureFlagOn_WhenShouldRequestAuthorizationStatusTrue_RequestAllowed_DoesNot_ShowConsentDialogAndUpdateAdId(
+  ) {
+    let appTrackingTransparency = MockAppTrackingTransparency()
+    appTrackingTransparency.requestAndSetAuthorizationStatusFlag = true
+    appTrackingTransparency.shouldRequestAuthStatus = true
+
+    withEnvironment(
+      appTrackingTransparency: appTrackingTransparency
+    ) {
+      self.requestATTrackingAuthorizationStatus.assertValueCount(0)
+
+      XCTAssertNil(appTrackingTransparency.advertisingIdentifier)
+
+      self.vm.inputs.applicationActive(state: false)
+      self.vm.inputs.applicationDidFinishLaunching(application: UIApplication.shared, launchOptions: nil)
+      self.vm.inputs.applicationActive(state: true)
+
+      self.scheduler.advance(by: .seconds(1))
+
+      XCTAssertNil(appTrackingTransparency.advertisingIdentifier)
+      self.requestATTrackingAuthorizationStatus.assertValueCount(0)
+    }
+  }
+
+  func testRequestATTrackingAuthorizationStatus_WhenAppBecomesActive_WhenAdvertisingIdentifierNil_WhenConsentManagementFeatureFlagOn_WhenShouldRequestAuthorizationStatusFalse_RequestAllowed_DoesNotShowConsentDialogAndDoesNotUpdateAdId(
+  ) {
+    let appTrackingTransparency = MockAppTrackingTransparency()
+    appTrackingTransparency.requestAndSetAuthorizationStatusFlag = true
+    appTrackingTransparency.shouldRequestAuthStatus = false
+
+    userDefaults.set(true, forKey: AppKeys.hasSeenOnboarding.rawValue)
+
+    withEnvironment(
+      appTrackingTransparency: appTrackingTransparency
+    ) {
+      self.requestATTrackingAuthorizationStatus.assertValueCount(0)
+
+      XCTAssertNil(appTrackingTransparency.advertisingIdentifier)
+
+      self.vm.inputs.applicationActive(state: false)
+      self.vm.inputs.applicationDidFinishLaunching(application: UIApplication.shared, launchOptions: nil)
+      self.vm.inputs.applicationActive(state: true)
+
+      self.scheduler.advance(by: .seconds(1))
+
+      XCTAssertNil(appTrackingTransparency.advertisingIdentifier)
+      self.requestATTrackingAuthorizationStatus.assertValueCount(1)
+    }
+  }
+
+  func testTriggerOnboardingFlow_WhenUserHasNotDeterminedPushNotificationsOrATTPermissions(
+  ) {
+    MockPushRegistration.hasAuthorizedNotificationsProducer = .init(value: false)
+    MockPushRegistration.registerProducer = .init(value: true)
+
+    let appTrackingTransparency = MockAppTrackingTransparency()
+    appTrackingTransparency.requestAndSetAuthorizationStatusFlag = true
+    appTrackingTransparency.shouldRequestAuthStatus = true
+
+    withEnvironment(
+      appTrackingTransparency: appTrackingTransparency,
+      pushRegistrationType: MockPushRegistration.self
+    ) {
+      self.triggerOnboardingFlow.assertValueCount(0)
+
+      self.pushRegistrationStarted.assertValueCount(0)
+      self.pushTokenSuccessfullyRegistered.assertValueCount(0)
+
+      XCTAssertNil(appTrackingTransparency.advertisingIdentifier)
+
+      self.vm.inputs.applicationActive(state: false)
+      self.vm.inputs.applicationDidFinishLaunching(application: UIApplication.shared, launchOptions: nil)
+      self.vm.inputs.applicationActive(state: true)
+
+      self.scheduler.advance(by: .seconds(5))
+
+      self.pushRegistrationStarted.assertValueCount(0)
+      XCTAssertNil(appTrackingTransparency.advertisingIdentifier)
+      self.requestATTrackingAuthorizationStatus.assertValueCount(0)
+
+      self.triggerOnboardingFlow.assertValueCount(1)
+    }
+  }
+
+  func testTriggerOnboardingFlow_IsNotCalled_WhenUserHasAuthorizedPushNotifications_ButNotATTPermissions(
+  ) {
+    MockPushRegistration.hasAuthorizedNotificationsProducer = .init(value: true)
+    MockPushRegistration.registerProducer = .init(value: true)
+
+    let appTrackingTransparency = MockAppTrackingTransparency()
+    appTrackingTransparency.requestAndSetAuthorizationStatusFlag = false
+    appTrackingTransparency.shouldRequestAuthStatus = false
+
+    withEnvironment(
+      appTrackingTransparency: appTrackingTransparency,
+      pushRegistrationType: MockPushRegistration.self
+    ) {
+      self.triggerOnboardingFlow.assertValueCount(0)
+
+      self.vm.inputs.applicationActive(state: false)
+      self.vm.inputs.applicationDidFinishLaunching(application: UIApplication.shared, launchOptions: nil)
+      self.vm.inputs.applicationActive(state: true)
+
+      self.scheduler.advance(by: .seconds(5))
+
+      self.triggerOnboardingFlow.assertValueCount(0)
+    }
+  }
+
+  func testTriggerOnboardingFlow_IsNotCalled_WhenUserHasAuthorizedATTPermissions_ButNotPushNotifications(
+  ) {
+    MockPushRegistration.hasAuthorizedNotificationsProducer = .init(value: false)
+    MockPushRegistration.registerProducer = .init(value: false)
+
+    let appTrackingTransparency = MockAppTrackingTransparency()
+    appTrackingTransparency.requestAndSetAuthorizationStatusFlag = true
+    appTrackingTransparency.shouldRequestAuthStatus = false
+
+    withEnvironment(
+      appTrackingTransparency: appTrackingTransparency,
+      pushRegistrationType: MockPushRegistration.self
+    ) {
+      self.triggerOnboardingFlow.assertValueCount(0)
+
+      self.vm.inputs.applicationActive(state: false)
+      self.vm.inputs.applicationDidFinishLaunching(application: UIApplication.shared, launchOptions: nil)
+      self.vm.inputs.applicationActive(state: true)
+
+      self.scheduler.advance(by: .seconds(5))
+
+      self.triggerOnboardingFlow.assertValueCount(0)
+    }
+  }
+
+  func testTriggerOnboardingFlow_IsNotCalled_WhenOnboardingFlowFeatureFlagDisabled(
+  ) {
+    MockPushRegistration.hasAuthorizedNotificationsProducer = .init(value: false)
+    MockPushRegistration.registerProducer = .init(value: false)
+
+    let appTrackingTransparency = MockAppTrackingTransparency()
+    appTrackingTransparency.requestAndSetAuthorizationStatusFlag = false
+    appTrackingTransparency.shouldRequestAuthStatus = false
+
+    withEnvironment(
+      appTrackingTransparency: appTrackingTransparency,
+      pushRegistrationType: MockPushRegistration.self
+    ) {
+      self.triggerOnboardingFlow.assertValueCount(0)
+
+      self.vm.inputs.applicationActive(state: false)
+      self.vm.inputs.applicationDidFinishLaunching(application: UIApplication.shared, launchOptions: nil)
+      self.vm.inputs.applicationActive(state: true)
+
+      self.scheduler.advance(by: .seconds(5))
+
+      self.triggerOnboardingFlow.assertValueCount(0)
+    }
+  }
+
+  func testTriggerOnboardingFlow_IsNotCalled_UserDefaultsHasSeenOnboardingIsTrue(
+  ) {
+    MockPushRegistration.hasAuthorizedNotificationsProducer = .init(value: false)
+    MockPushRegistration.registerProducer = .init(value: true)
+
+    let appTrackingTransparency = MockAppTrackingTransparency()
+    appTrackingTransparency.requestAndSetAuthorizationStatusFlag = true
+    appTrackingTransparency.shouldRequestAuthStatus = true
+
+    userDefaults.set(true, forKey: AppKeys.hasSeenOnboarding.rawValue)
+
+    withEnvironment(
+      appTrackingTransparency: appTrackingTransparency,
+      pushRegistrationType: MockPushRegistration.self
+    ) {
+      self.triggerOnboardingFlow.assertValueCount(0)
+
+      self.pushRegistrationStarted.assertValueCount(0)
+      self.pushTokenSuccessfullyRegistered.assertValueCount(0)
+
+      XCTAssertNil(appTrackingTransparency.advertisingIdentifier)
+
+      self.vm.inputs.applicationActive(state: false)
+      self.vm.inputs.applicationDidFinishLaunching(application: UIApplication.shared, launchOptions: nil)
+      self.vm.inputs.applicationActive(state: true)
+
+      self.scheduler.advance(by: .seconds(5))
+
+      self.pushRegistrationStarted.assertValueCount(0)
+      XCTAssertEqual(appTrackingTransparency.advertisingIdentifier, "advertisingIdentifier")
+      self.requestATTrackingAuthorizationStatus.assertValueCount(1)
+
+      self.triggerOnboardingFlow.assertValueCount(0)
+    }
+  }
+
+  func testTriggerOnboardingFlow_WhenUserDefaultsHasSeenOnboardingIsFalse(
+  ) {
+    MockPushRegistration.hasAuthorizedNotificationsProducer = .init(value: false)
+    MockPushRegistration.registerProducer = .init(value: true)
+
+    let appTrackingTransparency = MockAppTrackingTransparency()
+    appTrackingTransparency.requestAndSetAuthorizationStatusFlag = true
+    appTrackingTransparency.shouldRequestAuthStatus = true
+
+    withEnvironment(
+      appTrackingTransparency: appTrackingTransparency,
+      pushRegistrationType: MockPushRegistration.self
+    ) {
+      self.triggerOnboardingFlow.assertValueCount(0)
+
+      self.pushRegistrationStarted.assertValueCount(0)
+      self.pushTokenSuccessfullyRegistered.assertValueCount(0)
+
+      XCTAssertNil(appTrackingTransparency.advertisingIdentifier)
+
+      self.vm.inputs.applicationActive(state: false)
+      self.vm.inputs.applicationDidFinishLaunching(application: UIApplication.shared, launchOptions: nil)
+      self.vm.inputs.applicationActive(state: true)
+
+      self.scheduler.advance(by: .seconds(5))
+
+      self.pushRegistrationStarted.assertValueCount(0)
+      XCTAssertNil(appTrackingTransparency.advertisingIdentifier)
+      self.requestATTrackingAuthorizationStatus.assertValueCount(0)
+
+      XCTAssertFalse(userDefaults.bool(forKey: AppKeys.hasSeenOnboarding.rawValue))
+
+      self.triggerOnboardingFlow.assertValueCount(1)
+    }
+  }
+
+  func testRequestATTrackingAuthorizationStatus_WhenAppBecomesActive_WhenAdvertisingIdentifierNil_WhenShouldRequestAuthorizationStatusTrue_RequestDenied_DoesNotShowConsentDialogAndDoesNotUpdateAdId(
+  ) {
+    let appTrackingTransparency = MockAppTrackingTransparency()
+    appTrackingTransparency.requestAndSetAuthorizationStatusFlag = false
+    appTrackingTransparency.shouldRequestAuthStatus = true
+
+    withEnvironment(
+      appTrackingTransparency: appTrackingTransparency
+    ) {
+      self.requestATTrackingAuthorizationStatus.assertValueCount(0)
+
+      XCTAssertNil(appTrackingTransparency.advertisingIdentifier)
+
+      self.vm.inputs.applicationActive(state: false)
+      self.vm.inputs.applicationDidFinishLaunching(application: UIApplication.shared, launchOptions: nil)
+      self.vm.inputs.applicationActive(state: true)
+
+      self.scheduler.advance(by: .seconds(1))
+
+      XCTAssertNil(appTrackingTransparency.advertisingIdentifier)
+      self.requestATTrackingAuthorizationStatus.assertValueCount(0)
+    }
+  }
+
+  func testRequestAppTrackingSignalAuthorize() {
+    let appTrackingTransparency = MockAppTrackingTransparency()
+    withEnvironment(
+      appTrackingTransparency: appTrackingTransparency
+    ) {
+      self.vm.inputs.applicationActive(state: false)
+      self.vm.inputs.applicationDidFinishLaunching(application: UIApplication.shared, launchOptions: nil)
+
+      appTrackingTransparency.authorizationStatusValue = .notDetermined
+      XCTAssertEqual(self.trackingAuthorizationStatus.values, [.notDetermined])
+      XCTAssertTrue(appTrackingTransparency.shouldRequestAuthStatus)
+
+      appTrackingTransparency.requestAndSetAuthorizationStatus()
+      XCTAssertEqual(self.trackingAuthorizationStatus.values, [.notDetermined, .authorized])
+      XCTAssertFalse(appTrackingTransparency.shouldRequestAuthStatus)
+    }
+  }
+
+  func testRequestAppTrackingSignalDeny() {
+    let appTrackingTransparency = MockAppTrackingTransparency()
+    withEnvironment(
+      appTrackingTransparency: appTrackingTransparency
+    ) {
+      self.vm.inputs.applicationActive(state: false)
+      self.vm.inputs.applicationDidFinishLaunching(application: UIApplication.shared, launchOptions: nil)
+
+      appTrackingTransparency.authorizationStatusValue = .notDetermined
+      XCTAssertEqual(self.trackingAuthorizationStatus.values, [.notDetermined])
+      XCTAssertTrue(appTrackingTransparency.shouldRequestAuthStatus)
+
+      appTrackingTransparency.authorizationStatusValue = .denied
+      XCTAssertEqual(self.trackingAuthorizationStatus.values, [.notDetermined, .denied])
+      XCTAssertFalse(appTrackingTransparency.shouldRequestAuthStatus)
+    }
+  }
+
+  func testPresentViewController_BrazeInAppNotificationDeeplink_ProjectCommentThread_Success() {
+    self.vm.inputs.applicationDidFinishLaunching(
+      application: UIApplication.shared,
+      launchOptions: [:]
+    )
+
+    withEnvironment(apiService: MockService(fetchCommentRepliesEnvelopeResult: .success(
+      CommentRepliesEnvelope
+        .successfulRepliesTemplate
+    ), fetchProjectResult: .success(.template))) {
+      let url =
+        "https://\(AppEnvironment.current.apiService.serverConfig.webBaseUrl.host ?? "")/projects/fjorden/fjorden-iphone-photography-reinvented/"
+
+      self.presentViewController.assertValues([])
+
+      self.vm.inputs.urlFromBrazeNotification(URL(string: url)!)
+
+      self.presentViewController.assertValues([1])
+    }
+  }
+
+  func testGoToMobileSafari_BrazeInAppNotificaton() {
+    self.vm.inputs.applicationDidFinishLaunching(
+      application: UIApplication.shared,
+      launchOptions: [:]
+    )
+
+    let url = URL(string: "https://fake-url.com")!
+    self.vm.inputs.urlFromBrazeNotification(url)
+
+    self.goToMobileSafari.assertValues([url])
+    self.presentViewController.assertValues([])
+  }
+
+  func testRemoteConfigClientConfiguredNotification_Success() {
+    let mockService = MockService(serverConfig: ServerConfig.staging)
+
+    withEnvironment(apiService: mockService) {
+      self.postNotificationName.assertDidNotEmitValue()
+
+      self.vm.inputs.applicationDidFinishLaunching(application: UIApplication.shared, launchOptions: nil)
+
+      self.vm.inputs.didUpdateRemoteConfigClient()
+
+      self.postNotificationName.assertValues([.ksr_remoteConfigClientConfigured])
+    }
+  }
+
+  func testRemoteConfigClientConfigurationFailedNotification() {
+    let mockService = MockService(serverConfig: ServerConfig.staging)
+
+    withEnvironment(apiService: mockService) {
+      self.postNotificationName.assertDidNotEmitValue()
+
+      self.vm.inputs.applicationDidFinishLaunching(application: UIApplication.shared, launchOptions: nil)
+
+      self.vm.inputs.remoteConfigClientConfigurationFailed()
+
+      self.postNotificationName.assertValues([.ksr_remoteConfigClientConfigurationFailed])
+    }
+  }
+
+  func testUserSessionStarted_fetchesUserEmail_andClearsOnLogout() {
+    let fetchUserSetupQueryData = GraphAPI.FetchUserSetupQuery.Data(
+      me: GraphAPI.FetchUserSetupQuery.Data.Me(
+        email: "user@example.com",
+        enabledFeatures: []
+      )
+    )
+
+    guard let envelope = UserEnvelope<GraphUserSetup>.userEnvelope(from: fetchUserSetupQueryData) else {
+      XCTFail()
+      return
+    }
+
+    let mockService = MockService(
+      fetchGraphUserSetupResult: .success(envelope)
+    )
+
+    withEnvironment(apiService: mockService) {
+      XCTAssertNil(AppEnvironment.current.currentUserEmail)
+
+      self.vm.inputs.userSessionStarted()
+
+      XCTAssertEqual(AppEnvironment.current.currentUserEmail, "user@example.com")
+
+      AppEnvironment.logout()
+
+      XCTAssertNil(AppEnvironment.current.currentUserEmail)
+    }
+  }
+}
+
+private let backingForCreatorPushData: [String: Any] = [
+  "aps": [
+    "alert": "HEYYYY"
+  ],
+  "activity": [
+    "category": "backing",
+    "id": 1,
+    "project_id": 1
+  ],
+  "for_creator": true
+]
+
+private let friendBackingPushData = [
+  "aps": [
+    "alert": "HEYYYY"
+  ],
+  "activity": [
+    "category": "backing",
+    "id": 1,
+    "project_id": 1
+  ]
+]
+
+private let genericActivityPushData = [
+  "aps": [
+    "alert": "HEYYYY"
+  ],
+  "activity": [
+    "category": "success",
+    "id": 1,
+    "project_id": 1
+  ]
+]
+
+private let genericProjectPushData = [
+  "aps": [
+    "alert": "HEYYYY"
+  ],
+  "project": [
+    "id": 1
+  ]
+]
+private let projectCommentPushData = [
+  "aps": [
+    "alert": "HEYYYY"
+  ],
+  "activity": [
+    "category": "comment-project",
+    "id": 1,
+    "project_id": 1
+  ]
+]
+
+private let orderPushData = [
+  "aps": [
+    "alert": "Response needed! Get your reward for backing some project."
+  ],
+  "order": [
+    "id": 1,
+    "project_id": 1,
+    "pledge_manager_path": "/projects/fakeCreatorId/1/backing/redeem"
+  ]
+]
+
+private let surveyResponsePushData = [
+  "aps": [
+    "alert": "Response needed! Get your reward for backing some project."
+  ],
+  "survey": [
+    "id": 1,
+    "project_id": 1,
+    "urls": [
+      "web": [
+        "survey": "/projects/fakeCreatorId/1/surveys/0"
+      ]
+    ]
+  ]
+]
+
+private let updateCommentPushData = [
+  "aps": [
+    "alert": "HEYYYY"
+  ],
+  "activity": [
+    "category": "comment-post",
+    "id": 1,
+    "project_id": 1,
+    "update_id": 1
+  ]
+]
+
+private let updatePushData = [
+  "aps": [
+    "alert": "HEYYYY"
+  ],
+  "activity": [
+    "category": "update",
+    "id": 1,
+    "project_id": 1,
+    "update_id": 1
+  ]
+]

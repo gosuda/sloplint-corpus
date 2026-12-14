@@ -1,0 +1,13 @@
+//go:build !linux
+
+package baggageclaimcmd
+
+import (
+	"code.cloudfoundry.org/lager/v3"
+	"github.com/concourse/concourse/v8/worker/baggageclaim/volume"
+	"github.com/concourse/concourse/v8/worker/baggageclaim/volume/driver"
+)
+
+func (cmd *BaggageclaimCommand) driver(logger lager.Logger) (volume.Driver, error) {
+	return &driver.NaiveDriver{}, nil
+}
