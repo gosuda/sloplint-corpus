@@ -1,0 +1,265 @@
+# Copyright 2010-2025 Google LLC
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Description: python wrapping of (some of) the code in ../.
+
+load("@rules_python//python:py_library.bzl", "py_library")
+load("@rules_python//python:py_test.bzl", "py_test")
+load("//bazel:or_cc_rules.bzl", "or_cc_binary", "or_cc_library")
+load("//bazel:or_pybind_rules.bzl", "or_pybind_extension", "or_pybind_library")
+
+package(default_visibility = ["//visibility:public"])
+
+or_cc_library(
+    name = "sorted_interval_list_doc_cc",
+    hdrs = ["sorted_interval_list_doc.h"],
+    visibility = ["//visibility:public"],
+)
+
+or_pybind_extension(
+    name = "sorted_interval_list",
+    srcs = ["sorted_interval_list.cc"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":sorted_interval_list_doc_cc",
+        "//ortools/util:sorted_interval_list",
+        "@abseil-cpp//absl/strings",
+    ],
+)
+
+or_pybind_library(
+    name = "sorted_interval_list_deps",
+    srcs = ["sorted_interval_list.cc"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":sorted_interval_list_doc_cc",
+        "//ortools/util:sorted_interval_list",
+        "@abseil-cpp//absl/strings",
+    ],
+)
+
+py_test(
+    name = "sorted_interval_list_test",
+    srcs = ["sorted_interval_list_test.py"],
+    deps = [
+        ":sorted_interval_list",
+        "@pip_deps//absl_py",
+    ],
+)
+
+or_pybind_extension(
+    name = "piecewise_linear_function",
+    srcs = ["piecewise_linear_function.cc"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//ortools/util:piecewise_linear_function",
+    ],
+)
+
+or_pybind_library(
+    name = "piecewise_linear_function_deps",
+    srcs = ["piecewise_linear_function.cc"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//ortools/util:piecewise_linear_function",
+    ],
+)
+
+or_cc_library(
+    name = "py_solve_interrupter_lib",
+    srcs = ["py_solve_interrupter.cc"],
+    hdrs = ["py_solve_interrupter.h"],
+
+    # This library is not meant to be consumed end users; only by C++ code of
+    # Clif libraries that needs a SolverInterrupter.
+    visibility = [
+        "//ortools/math_opt/core/python:__subpackages__",
+        "//ortools/math_opt/python:__subpackages__",
+    ],
+    deps = [
+        "//ortools/util:solve_interrupter",
+        "@abseil-cpp//absl/base:core_headers",
+        "@abseil-cpp//absl/base:nullability",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/synchronization",
+    ],
+)
+
+or_cc_library(
+    name = "py_solve_interrupter_testing_lib",
+    testonly = True,
+    srcs = ["py_solve_interrupter_testing.cc"],
+    hdrs = ["py_solve_interrupter_testing.h"],
+    deps = [
+        ":py_solve_interrupter_lib",
+        "@abseil-cpp//absl/base:nullability",
+    ],
+)
+
+or_pybind_extension(
+    name = "pybind_solve_interrupter",
+    srcs = ["pybind_solve_interrupter.cc"],
+
+    # This library is not meant to be consumed end users; only pybind11 code
+    # that needs a SolverInterrupter.
+    visibility = ["//visibility:public"],
+    deps = [":py_solve_interrupter_lib"],
+)
+
+or_pybind_extension(
+    name = "pybind_solve_interrupter_testing",
+    testonly = True,
+    srcs = ["pybind_solve_interrupter_testing.cc"],
+    visibility = ["//visibility:public"],
+    deps = [":py_solve_interrupter_testing_lib"],
+)
+
+py_test(
+    name = "pybind_solve_interrupter_test",
+    srcs = ["pybind_solve_interrupter_test.py"],
+    deps = [
+        ":pybind_solve_interrupter",
+        ":pybind_solve_interrupter_testing",
+        "@pip_deps//absl_py",
+    ],
+)
+
+py_library(
+    name = "solve_interrupter",
+    srcs = ["solve_interrupter.py"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":py_solve_interrupter_lib",
+        ":pybind_solve_interrupter",
+        "@pip_deps//absl_py",
+    ],
+)
+
+py_test(
+    name = "solve_interrupter_test",
+    srcs = ["solve_interrupter_test.py"],
+    deps = [
+        ":py_solve_interrupter_testing_lib",
+        ":pybind_solve_interrupter_testing",
+        ":solve_interrupter",
+        "@pip_deps//absl_py",
+    ],
+)
+
+or_cc_library(
+    name = "wrappers",
+    srcs = ["wrappers.cc"],
+    hdrs = ["wrappers.h"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "@abseil-cpp//absl/algorithm:container",
+        "@abseil-cpp//absl/base:nullability",
+        "@abseil-cpp//absl/container:flat_hash_map",
+        "@abseil-cpp//absl/container:flat_hash_set",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/log:die_if_null",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/types:span",
+        "@protobuf",
+    ],
+)
+
+or_cc_binary(
+    name = "gen_proto_pybind11",
+    srcs = ["gen_proto_pybind11.cc"],
+    deps = [
+        ":wrappers",
+        "//ortools/base",
+        "@abseil-cpp//absl/flags:flag",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/strings",  # IWYU pragma: keep
+        "@protobuf",
+    ],
+)
+
+# TODO(user): Use a bazel macro to pack filegroup/genrule/pybind_library
+# together.
+# Wrap the proto_library in a filegroup so genrule receives its DefaultInfo
+# output (the direct descriptor set) instead of its transitive .proto sources.
+filegroup(
+    name = "wrappers_test_message_proto_descriptor_set",
+    testonly = True,
+    srcs = [
+        "//ortools/util/testdata:wrappers_test_message_proto",
+    ],
+)
+
+genrule(
+    name = "gen_wrappers_test_message_pybind11",
+    testonly = True,
+    srcs = [
+        ":wrappers_test_message_proto_descriptor_set",
+    ],
+    outs = [
+        "pybind_wrappers_test_message.h",
+        "pybind_wrappers_test_message.cc",
+    ],
+    cmd = """
+      $(execpath :gen_proto_pybind11) --name=WrappersTestMessage --namespace_name=operations_research::util --roots=operations_research.util.WrappersTestMessage --descriptor_set=$< --output_filebase=$(@D)/pybind_wrappers_test_message
+      """,
+    tools = [":gen_proto_pybind11"],
+)
+
+or_pybind_library(
+    name = "pybind_wrappers_test_message",
+    testonly = True,
+    srcs = ["pybind_wrappers_test_message.cc"],
+    hdrs = ["pybind_wrappers_test_message.h"],
+    deps = [
+        ":gen_wrappers_test_message_pybind11",
+        "//ortools/port:proto_utils",
+        "//ortools/util/testdata:wrappers_test_message_cc_proto",
+        "@abseil-cpp//absl/strings",
+        "@protobuf",
+    ],
+)
+
+or_pybind_extension(
+    name = "wrappers_test_message_extension",
+    testonly = True,
+    srcs = ["wrappers_test_message_extension.cc"],
+    visibility = ["//visibility:public"],
+    deps = [":pybind_wrappers_test_message"],
+)
+
+py_test(
+    name = "wrappers_test_message_test",
+    srcs = ["wrappers_test_message_test.py"],
+    deps = [
+        ":wrappers_test_message_extension",
+        "@pip_deps//absl_py",
+    ],
+)
+
+py_library(
+    name = "status_streaming",
+    srcs = ["status_streaming.py"],
+    deps = ["//ortools/util:status_py_pb2"],
+)
+
+py_test(
+    name = "status_streaming_test",
+    srcs = ["status_streaming_test.py"],
+    deps = [
+        ":status_streaming",
+        "//ortools/util:status_py_pb2",
+        "@pip_deps//absl_py",
+    ],
+)

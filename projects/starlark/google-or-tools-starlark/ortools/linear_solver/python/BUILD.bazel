@@ -1,0 +1,190 @@
+# Copyright 2010-2025 Google LLC
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+load("@rules_python//python:py_binary.bzl", "py_binary")
+load("@rules_python//python:py_library.bzl", "py_library")
+load("@rules_python//python:py_test.bzl", "py_test")
+load("//bazel:or_pybind_rules.bzl", "or_pybind_extension")
+
+package(default_visibility = ["//visibility:public"])
+
+_USE_BOP = select({
+    "//ortools/linear_solver:use_bop": [],
+    "//conditions:default": ["@platforms//:incompatible"],
+})
+
+_USE_GLOP = select({
+    "//ortools/linear_solver:use_glop": [],
+    "//conditions:default": ["@platforms//:incompatible"],
+})
+
+# Python wrapper for model_builder.
+or_pybind_extension(
+    name = "model_builder_helper",
+    srcs = ["model_builder_helper.cc"],
+    tags = [
+        "not_build:arm",
+        "not_run:arm",
+    ],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//ortools/linear_solver:enabled_solvers",
+        "//ortools/linear_solver:linear_solver_cc_proto",
+        "//ortools/linear_solver:model_exporter",
+        "//ortools/linear_solver/wrappers:model_builder_helper",
+        "@abseil-cpp//absl/base:dynamic_annotations",
+        "@abseil-cpp//absl/hash",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/types:span",
+        "@eigen",
+        "@pybind11_protobuf//pybind11_protobuf:native_proto_caster",
+    ],
+)
+
+py_test(
+    name = "model_builder_helper_test",
+    srcs = ["model_builder_helper_test.py"],
+    data = [
+        "//ortools/linear_solver/testdata:large_model.mps.gz",
+        "//ortools/linear_solver/testdata:maximization.mps",
+    ],
+    tags = [
+        "not_build:arm",
+        "not_run:arm",
+        "oss:no_ci",  # Disabled on OSS CI: too long (50.3s)
+    ],
+    deps = [
+        ":model_builder_helper",
+        "//ortools/linear_solver:linear_solver_glop",
+        "//ortools/linear_solver:linear_solver_py_pb2",
+        "@pip_deps//absl_py",
+        "@pip_deps//numpy",
+        "@pip_deps//scipy",
+    ] + select({
+        "//ortools/linear_solver:use_pdlp": [
+            "//ortools/linear_solver:linear_solver_pdlp",
+        ],
+        "//conditions:default": [],
+    }),
+)
+
+py_library(
+    name = "model_builder_numbers",
+    srcs = ["model_builder_numbers.py"],
+    deps = [
+        "@pip_deps//numpy",
+    ],
+)
+
+py_library(
+    name = "model_builder",
+    srcs = ["model_builder.py"],
+    tags = [
+        "not_build:arm",
+        "not_run:arm",
+    ],
+    deps = [
+        ":model_builder_helper",
+        ":model_builder_numbers",
+        "//ortools/linear_solver:linear_solver_py_pb2",
+        "@pip_deps//numpy",
+        "@pip_deps//pandas",
+    ],
+)
+
+py_test(
+    name = "model_builder_test",
+    srcs = ["model_builder_test.py"],
+    data = [
+        "//ortools/linear_solver/testdata:maximization.mps",
+        "//ortools/linear_solver/testdata:small_model.lp",
+    ],
+    tags = [
+        "not_build:arm",
+        "not_run:arm",
+        "oss:no_ci",  # Disabled on OSS CI: too long (127.7s)
+    ],
+    deps = [
+        ":model_builder",
+        ":model_builder_helper",
+        "//ortools/linear_solver:linear_solver_glop",
+        "//ortools/linear_solver:linear_solver_py_pb2",
+        "@pip_deps//absl_py",
+        "@pip_deps//numpy",
+        "@pip_deps//pandas",
+        "@protobuf//:protobuf_python",
+    ],
+)
+
+py_binary(
+    name = "solve_model",
+    srcs = ["solve_model.py"],
+    tags = [
+        "not_build:arm",
+        "not_run:arm",
+    ],
+    deps = [
+        ":model_builder",
+        "@pip_deps//absl_py",
+    ],
+)
+
+or_pybind_extension(
+    name = "pywraplp",
+    srcs = ["pywraplp.cc"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//ortools/linear_solver:enabled_solvers",
+        "//ortools/linear_solver:linear_solver_cc_proto",
+        "//ortools/linear_solver:linear_solver_lib",
+        "//ortools/linear_solver:model_exporter",
+        "//ortools/linear_solver:model_validator",
+        "//ortools/linear_solver:solve_mp_model",
+        "@abseil-cpp//absl/algorithm:container",
+        "@abseil-cpp//absl/container:flat_hash_map",
+        "@abseil-cpp//absl/container:inlined_vector",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/time",
+        "@pybind11_protobuf//pybind11_protobuf:native_proto_caster",
+    ],
+)
+
+py_test(
+    name = "pywraplp_test",
+    size = "small",
+    srcs = ["pywraplp_test.py"],
+    target_compatible_with = _USE_BOP + _USE_GLOP,
+    deps = [
+        ":pywraplp",
+        "//ortools/linear_solver:linear_solver_bop",
+        "//ortools/linear_solver:linear_solver_glop",
+        "//ortools/linear_solver:linear_solver_py_pb2",
+        "@pip_deps//absl_py",
+        "@protobuf//:protobuf_python",
+    ],
+)
+
+py_test(
+    name = "set_starting_basis_test",
+    size = "small",
+    srcs = ["set_starting_basis_test.py"],
+    deps = [
+        ":pywraplp",
+        "//ortools/linear_solver:linear_solver_glop",
+        "@pip_deps//absl_py",
+    ],
+)

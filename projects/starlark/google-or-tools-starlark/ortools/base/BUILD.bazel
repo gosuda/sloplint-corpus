@@ -1,0 +1,590 @@
+# Copyright 2010-2025 Google LLC
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+load("@protobuf//bazel:cc_proto_library.bzl", "cc_proto_library")
+load("@protobuf//bazel:proto_library.bzl", "proto_library")
+load("//bazel:or_cc_rules.bzl", "or_cc_binary", "or_cc_library", "or_cc_test")
+
+package(default_visibility = ["//visibility:public"])
+
+filegroup(
+    name = "base_swig",
+    srcs = ["base.i"],
+)
+
+or_cc_library(
+    name = "accurate_sum",
+    hdrs = ["accurate_sum.h"],
+)
+
+or_cc_test(
+    name = "accurate_sum_test",
+    srcs = ["accurate_sum_test.cc"],
+    deps = [
+        ":accurate_sum",
+        ":gmock_main",
+    ],
+)
+
+or_cc_library(
+    name = "adjustable_priority_queue",
+    hdrs = ["adjustable_priority_queue.h"],
+)
+
+or_cc_library(
+    name = "base",
+    hdrs = ["init_google.h"],
+    linkopts = select({
+        "@platforms//os:macos": ["-framework CoreFoundation"],
+        "//conditions:default": [],
+    }),
+    deps = [
+        "@abseil-cpp//absl/flags:flag",
+        "@abseil-cpp//absl/flags:parse",
+        "@abseil-cpp//absl/flags:usage",
+        "@abseil-cpp//absl/log:initialize",
+        "@abseil-cpp//absl/strings:string_view",
+    ],
+)
+
+or_cc_library(
+    name = "version",
+    srcs = ["version.cc"],
+    hdrs = ["version.h"],
+    local_defines = [
+        "OR_TOOLS_MAJOR=10",
+        "OR_TOOLS_MINOR=0",
+        "OR_TOOLS_PATCH=9999",
+    ],
+    deps = ["@abseil-cpp//absl/strings"],
+)
+
+or_cc_library(
+    name = "base_export",
+    hdrs = ["base_export.h"],
+)
+
+or_cc_library(
+    name = "constant_divisor",
+    srcs = ["constant_divisor.cc"],
+    hdrs = ["constant_divisor.h"],
+    deps = [
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/numeric:int128",
+    ],
+)
+
+or_cc_test(
+    name = "constant_divisor_test",
+    srcs = ["constant_divisor_test.cc"],
+    deps = [
+        ":constant_divisor",
+        ":gmock_main",
+        ":types",
+        "@abseil-cpp//absl/flags:flag",
+        "@abseil-cpp//absl/random",
+        "@abseil-cpp//absl/random:bit_gen_ref",
+        "@abseil-cpp//absl/random:distributions",
+    ],
+)
+
+or_cc_binary(
+    name = "constant_divisor_benchmark",
+    testonly = True,
+    srcs = ["constant_divisor_benchmark.cc"],
+    deps = [
+        ":constant_divisor",
+        "@abseil-cpp//absl/random",
+        "@abseil-cpp//absl/random:bit_gen_ref",
+        "@abseil-cpp//absl/random:distributions",
+        "@google_benchmark//:benchmark_main",
+    ],
+)
+
+or_cc_library(
+    name = "container_logging",
+    hdrs = ["container_logging.h"],
+    deps = [":types"],
+)
+
+or_cc_library(
+    name = "dump_vars",
+    hdrs = ["dump_vars.h"],
+    deps = [":strong_int"],
+)
+
+or_cc_test(
+    name = "dump_vars_test",
+    size = "small",
+    srcs = ["dump_vars_test.cc"],
+    deps = [
+        ":dump_vars",
+        ":strong_int",
+        ":strong_vector",
+        "@abseil-cpp//absl/numeric:int128",
+        "@googletest//:gtest_main",
+    ],
+)
+
+or_cc_library(
+    name = "file",
+    srcs = [
+        "file.cc",
+        "filesystem.cc",
+        "helpers.cc",
+    ],
+    hdrs = [
+        "basictypes.h",
+        "file.h",
+        "filesystem.h",
+        "helpers.h",
+        "options.h",
+    ],
+    deps = [
+        "@abseil-cpp//absl/base:config",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:status_macros",
+        "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/strings",
+        "@protobuf",
+    ],
+)
+
+or_cc_test(
+    name = "file_test",
+    size = "small",
+    srcs = ["file_test.cc"],
+    deps = [
+        ":file",
+        ":gmock",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:status_matchers",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/strings:string_view",
+        "@googletest//:gtest_main",
+    ],
+)
+
+or_cc_library(
+    name = "gmock",
+    testonly = True,
+    hdrs = ["gmock.h"],
+    deps = [
+        "@abseil-cpp//absl/status:status_matchers",
+        "@googletest//:gtest",
+        "@protobuf-matchers//protobuf-matchers",
+    ],
+)
+
+or_cc_library(
+    name = "gmock_main",
+    testonly = True,
+    deps = [
+        ":gmock",
+        "@googletest//:gtest_main",
+    ],
+)
+
+or_cc_library(
+    name = "gzipstring",
+    hdrs = ["gzipstring.h"],
+    deps = [
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/strings:string_view",
+        "@zlib",
+    ],
+)
+
+or_cc_library(
+    name = "hash",
+    srcs = ["hash.cc"],
+    hdrs = ["hash.h"],
+)
+
+or_cc_library(
+    name = "iterator_adaptors",
+    hdrs = ["iterator_adaptors.h"],
+)
+
+or_cc_library(
+    name = "map_util",
+    hdrs = ["map_util.h"],
+    deps = ["@abseil-cpp//absl/log:check"],
+)
+
+or_cc_library(
+    name = "mathutil",
+    srcs = ["mathutil.cc"],
+    hdrs = ["mathutil.h"],
+    deps = [
+        "@abseil-cpp//absl/base",
+        "@abseil-cpp//absl/log:check",
+    ],
+)
+
+or_cc_library(
+    name = "murmur",
+    hdrs = ["murmur.h"],
+    deps = [":hash"],
+)
+
+or_cc_library(
+    name = "parse_text_proto",
+    hdrs = ["parse_text_proto.h"],
+    deps = [
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:status_macros",
+        "@abseil-cpp//absl/strings:string_view",
+        "@protobuf",
+    ],
+)
+
+or_cc_library(
+    name = "parse_test_proto",
+    testonly = True,
+    hdrs = ["parse_test_proto.h"],
+    deps = [
+        ":gmock",
+        "@protobuf",
+    ],
+)
+
+or_cc_test(
+    name = "parse_test_proto_test",
+    srcs = ["parse_test_proto_test.cc"],
+    deps = [
+        ":gmock_main",
+        ":parse_test_proto",
+        ":parse_test_proto_test_cc_proto",
+    ],
+)
+
+proto_library(
+    name = "parse_test_proto_test_proto",
+    testonly = True,
+    srcs = ["parse_test_proto_test_proto.proto"],
+)
+
+cc_proto_library(
+    name = "parse_test_proto_test_cc_proto",
+    testonly = True,
+    deps = [":parse_test_proto_test_proto"],
+)
+
+or_cc_library(
+    name = "path",
+    srcs = ["path.cc"],
+    hdrs = ["path.h"],
+    deps = [
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/strings:string_view",
+    ],
+)
+
+or_cc_library(
+    name = "protobuf_util",
+    hdrs = ["protobuf_util.h"],
+    deps = [
+        "@abseil-cpp//absl/log:check",
+        "@protobuf",
+    ],
+)
+
+or_cc_library(
+    name = "protoutil",
+    srcs = ["protoutil.cc"],
+    hdrs = ["protoutil.h"],
+    deps = [
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/time",
+        "@protobuf//:duration_cc_proto",
+    ],
+)
+
+or_cc_library(
+    name = "proto_enum_utils",
+    hdrs = ["proto_enum_utils.h"],
+    deps = ["@protobuf"],
+)
+
+or_cc_library(
+    name = "recordio",
+    srcs = ["recordio.cc"],
+    hdrs = ["recordio.h"],
+    deps = [
+        ":base_export",
+        ":file",
+        "@abseil-cpp//absl/base:nullability",
+        "@abseil-cpp//absl/log",
+        "@zlib",
+    ],
+)
+
+or_cc_test(
+    name = "recordio_test",
+    srcs = ["recordio_test.cc"],
+    deps = [
+        ":file",
+        ":gmock_main",
+        ":recordio",
+        ":recordio_test_cc_proto",
+        ":temp_file",
+        "//ortools/port:attributes",
+        "@abseil-cpp//absl/base:core_headers",
+        "@abseil-cpp//absl/log:check",
+    ],
+)
+
+or_cc_library(
+    name = "safe_hash_map",
+    hdrs = ["safe_hash_map.h"],
+)
+
+or_cc_library(
+    name = "status_builder",
+    hdrs = ["status_builder.h"],
+    deps = [
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:status_builder",
+        "@abseil-cpp//absl/strings",
+    ],
+)
+
+or_cc_test(
+    name = "status_builder_test",
+    srcs = ["status_builder_test.cc"],
+    deps = [
+        ":gmock_main",
+        ":status_builder",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:status_builder",
+    ],
+)
+
+or_cc_library(
+    name = "stl_util",
+    hdrs = ["stl_util.h"],
+)
+
+or_cc_library(
+    name = "strong_int",
+    hdrs = ["strong_int.h"],
+    deps = [
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/strings:str_format",
+        "@abseil-cpp//absl/strings:string_view",
+    ],
+)
+
+or_cc_test(
+    name = "strong_int_test",
+    size = "small",
+    timeout = "long",
+    srcs = ["strong_int_test.cc"],
+    deps = [
+        ":gmock_main",
+        ":strong_int",
+        "@abseil-cpp//absl/container:node_hash_map",
+        "@abseil-cpp//absl/flags:marshalling",
+        "@abseil-cpp//absl/hash:hash_testing",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/numeric:int128",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/strings:str_format",
+    ],
+)
+
+or_cc_library(
+    name = "strong_vector",
+    hdrs = ["strong_vector.h"],
+    deps = [
+        ":strong_int",
+        "@abseil-cpp//absl/log:check",
+    ],
+)
+
+or_cc_library(
+    name = "temp_file",
+    srcs = ["temp_file.cc"],
+    hdrs = ["temp_file.h"],
+    deps = [
+        "//ortools/base/macros:os_support",
+        "@abseil-cpp//absl/hash",
+        "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/strings:str_format",
+        "@abseil-cpp//absl/time",
+    ],
+)
+
+or_cc_library(
+    name = "temp_path",
+    srcs = ["temp_path.cc"],
+    hdrs = ["temp_path.h"],
+    deps = [
+        ":file",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/strings:string_view",
+        "@abseil-cpp//absl/time",
+    ],
+)
+
+or_cc_library(
+    name = "threadpool",
+    srcs = ["threadpool.cc"],
+    hdrs = ["threadpool.h"],
+    deps = [
+        "@abseil-cpp//absl/algorithm:container",
+        "@abseil-cpp//absl/base:core_headers",
+        "@abseil-cpp//absl/base:nullability",
+        "@abseil-cpp//absl/functional:any_invocable",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/strings:string_view",
+        "@abseil-cpp//absl/synchronization",
+    ],
+)
+
+or_cc_library(
+    name = "timer",
+    srcs = ["timer.cc"],
+    hdrs = ["timer.h"],
+    deps = [
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/time",
+    ],
+)
+
+or_cc_test(
+    name = "timer_test",
+    size = "small",
+    srcs = ["timer_test.cc"],
+    deps = [
+        ":timer",
+        "@abseil-cpp//absl/time",
+        "@googletest//:gtest_main",
+    ],
+)
+
+or_cc_library(
+    name = "top_n",
+    hdrs = ["top_n.h"],
+)
+
+or_cc_library(
+    name = "types",
+    hdrs = ["types.h"],
+)
+
+or_cc_library(
+    name = "zipfile",
+    srcs = ["zipfile.cc"],
+    hdrs = ["zipfile.h"],
+    deps = [
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/strings:string_view",
+    ],
+)
+
+or_cc_library(
+    name = "log_severity",
+    hdrs = ["log_severity.h"],
+    deps = [
+        "@abseil-cpp//absl/base:log_severity",
+    ],
+)
+
+or_cc_library(
+    name = "unique_array",
+    srcs = ["unique_array.cc"],
+    hdrs = ["unique_array.h"],
+    deps = [
+        "@abseil-cpp//absl/base:core_headers",
+        "@abseil-cpp//absl/base:nullability",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/strings:str_format",
+    ],
+)
+
+or_cc_library(
+    name = "gzipfile",
+    srcs = ["gzipfile.cc"],
+    hdrs = ["gzipfile.h"],
+    deps = [
+        ":file",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/strings:string_view",
+        "@zlib",
+    ],
+)
+
+or_cc_test(
+    name = "gzipfile_test",
+    size = "small",
+    srcs = ["gzipfile_test.cc"],
+    deps = [
+        ":file",
+        ":gzipfile",
+        "@abseil-cpp//absl/status:status_matchers",
+        "@abseil-cpp//absl/strings",
+        "@googletest//:gtest_main",
+        "@zlib",
+    ],
+)
+
+or_cc_library(
+    name = "bzip2file",
+    srcs = ["bzip2file.cc"],
+    hdrs = ["bzip2file.h"],
+    deps = [
+        ":file",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/strings:string_view",
+        "@bzip2//:bz2",
+    ],
+)
+
+or_cc_test(
+    name = "bzip2file_test",
+    size = "small",
+    srcs = ["bzip2file_test.cc"],
+    deps = [
+        ":bzip2file",
+        ":file",
+        "@abseil-cpp//absl/status:status_matchers",
+        "@abseil-cpp//absl/strings",
+        "@bzip2//:bz2",
+        "@googletest//:gtest_main",
+    ],
+)
+
+proto_library(
+    name = "recordio_test_proto",
+    testonly = True,
+    srcs = ["recordio_test.proto"],
+)
+
+cc_proto_library(
+    name = "recordio_test_cc_proto",
+    testonly = True,
+    deps = [":recordio_test_proto"],
+)

@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/firebase/firebase-ios-sdk
+rev: c517c8a2f15b4c66c156d0591fd63888c66315f5
+retrieved: 2026-12-14
+spdx: Apache-2.0
+subset: FirebaseFunctions/Backend/start.sh, FirebaseInAppMessaging/ProtoSupport/generate_nanopb_protos.sh, FirebaseInAppMessaging/generate_project.sh, FirebaseMessaging/ProtoSupport/generate_protos.sh, FirebasePerformance/ProtoSupport/generate_protos.sh, FirebasePerformance/generate_project.sh, FirebaseRemoteConfig/generate_featureRolloutsTestApp.sh, FirebaseSessions/generate_project.sh, FirebaseSessions/generate_protos.sh, FirebaseSessions/generate_testapp.sh, IntegrationTesting/CocoapodsIntegrationTest/scripts/build_all_environments.sh, IntegrationTesting/CocoapodsIntegrationTest/scripts/build_with_environment.sh, scripts/add_copyright.sh, scripts/ai-infra/export_repo_skills.sh, scripts/api_diff_report/prerequisite.sh, scripts/build.sh, scripts/check.sh, scripts/check_copyright.sh, scripts/check_filename_spaces.sh, scripts/check_firestore_symbols.sh, scripts/check_spm_warnings.sh, scripts/check_whitespace.sh, scripts/collect_metrics.sh, scripts/docsgen/jazzy_generate_mixed.sh, scripts/docsgen/jazzy_generate_objc.sh, scripts/docsgen/jazzy_generate_swift.sh, scripts/install_prereqs.sh, scripts/nanopb/generate_protos.sh, scripts/quickstart_build_spm.sh, scripts/reconcile_test_counts.sh, scripts/release_testing_setup.sh, scripts/remove_data.sh, scripts/repo.sh, scripts/run_codeql_locally.sh, scripts/run_database_emulator.sh, scripts/run_firestore_emulator.sh, scripts/setup_bundler.sh, scripts/setup_check.sh, scripts/setup_quickstart.sh, scripts/setup_simulator.sh, scripts/setup_spm_tests.sh, scripts/spec_testing/get_updated_files.sh, scripts/spm_analyze.sh, scripts/style.sh, scripts/test_archiving.sh, scripts/test_catalyst.sh, scripts/test_quickstart.sh, scripts/test_quickstart_framework.sh, scripts/test_quickstart_ftl.sh, scripts/update_firebase_spm_dependency.sh, scripts/update_vertexai_responses.sh
+added_by: sloplint-corpus
+reason: firebase/firebase-ios-sdk bash source for syntax and diagnostic coverage
+modifications: unmodified subset copy

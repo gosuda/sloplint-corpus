@@ -1,0 +1,1399 @@
+# Copyright 2010-2025 Google LLC
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+load("@protobuf//bazel:cc_proto_library.bzl", "cc_proto_library")
+load("@protobuf//bazel:java_proto_library.bzl", "java_proto_library")
+load("@protobuf//bazel:proto_library.bzl", "proto_library")
+load("@protobuf//bazel:py_proto_library.bzl", "py_proto_library")
+load("@rules_go//proto:def.bzl", "go_proto_library")
+load("//bazel:compilation_flags.bzl", "FP_ROUNDING_CODE")
+load("//bazel:or_cc_rules.bzl", "or_cc_binary", "or_cc_library", "or_cc_test")
+
+package(default_visibility = ["//visibility:public"])
+
+# OptionalBoolean
+proto_library(
+    name = "optional_boolean_proto",
+    srcs = ["optional_boolean.proto"],
+)
+
+cc_proto_library(
+    name = "optional_boolean_cc_proto",
+    deps = [":optional_boolean_proto"],
+)
+
+py_proto_library(
+    name = "optional_boolean_py_pb2",
+    visibility = ["//visibility:public"],
+    deps = [":optional_boolean_proto"],
+)
+
+or_cc_library(
+    name = "affine_relation",
+    hdrs = ["affine_relation.h"],
+    deps = [
+        "//ortools/base:iterator_adaptors",
+        "@abseil-cpp//absl/log:check",
+    ],
+)
+
+or_cc_library(
+    name = "filelineiter",
+    hdrs = ["filelineiter.h"],
+    deps = [
+        "//ortools/base:bzip2file",
+        "//ortools/base:file",
+        "//ortools/base:gzipfile",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/strings:string_view",
+    ],
+)
+
+or_cc_library(
+    name = "bitset",
+    srcs = ["bitset.cc"],
+    hdrs = ["bitset.h"],
+    deps = [
+        "@abseil-cpp//absl/algorithm:container",
+        "@abseil-cpp//absl/base:core_headers",
+        "@abseil-cpp//absl/log:check",
+    ],
+)
+
+or_cc_library(
+    name = "cached_log",
+    srcs = ["cached_log.cc"],
+    hdrs = ["cached_log.h"],
+    deps = [
+        "@abseil-cpp//absl/log:check",
+    ],
+)
+
+or_cc_library(
+    name = "permutation",
+    hdrs = ["permutation.h"],
+    deps = [
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/log:check",
+    ],
+)
+
+or_cc_library(
+    name = "saturated_arithmetic",
+    hdrs = ["saturated_arithmetic.h"],
+    deps = [
+        "//ortools/base:types",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/numeric:bits",
+    ],
+)
+
+or_cc_library(
+    name = "piecewise_linear_function",
+    srcs = ["piecewise_linear_function.cc"],
+    hdrs = ["piecewise_linear_function.h"],
+    deps = [
+        ":saturated_arithmetic",
+        "//ortools/base:dump_vars",
+        "//ortools/base:mathutil",
+        "//ortools/base:types",
+        "@abseil-cpp//absl/algorithm:container",
+        "@abseil-cpp//absl/container:btree",
+        "@abseil-cpp//absl/container:inlined_vector",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/strings:str_format",
+        "@abseil-cpp//absl/strings:string_view",
+    ],
+)
+
+or_cc_library(
+    name = "rational_approximation",
+    srcs = ["rational_approximation.cc"],
+    hdrs = ["rational_approximation.h"],
+    deps = ["@abseil-cpp//absl/log:check"],
+)
+
+or_cc_library(
+    name = "sorted_interval_list",
+    srcs = ["sorted_interval_list.cc"],
+    hdrs = ["sorted_interval_list.h"],
+    deps = [
+        ":saturated_arithmetic",
+        "//ortools/base:types",
+        "@abseil-cpp//absl/base:core_headers",
+        "@abseil-cpp//absl/container:inlined_vector",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/numeric:int128",
+        "@abseil-cpp//absl/strings:str_format",
+        "@abseil-cpp//absl/types:span",
+    ],
+)
+
+or_cc_library(
+    name = "string_array",
+    hdrs = ["string_array.h"],
+    deps = ["@abseil-cpp//absl/strings"],
+)
+
+or_cc_library(
+    name = "tuple_set",
+    hdrs = ["tuple_set.h"],
+    deps = [
+        "@abseil-cpp//absl/container:flat_hash_map",
+        "@abseil-cpp//absl/container:flat_hash_set",
+        "@abseil-cpp//absl/hash",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/types:span",
+    ],
+)
+
+or_cc_library(
+    name = "stats",
+    srcs = ["stats.cc"],
+    hdrs = ["stats.h"],
+    deps = [
+        "//ortools/port:sysinfo",
+        "@abseil-cpp//absl/container:flat_hash_map",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/strings:str_format",
+        "@abseil-cpp//absl/strings:string_view",
+        "@abseil-cpp//absl/time",
+    ],
+)
+
+or_cc_library(
+    name = "time_limit",
+    srcs = ["time_limit.cc"],
+    hdrs = ["time_limit.h"],
+    deps = [
+        ":running_stat",
+        "//ortools/base:base_export",
+        "//ortools/base:log_severity",
+        "//ortools/base:threadpool",
+        "//ortools/base:timer",
+        "//ortools/base:types",
+        "//ortools/base/macros:buildenv",
+        "//ortools/base/macros:os_support",
+        "@abseil-cpp//absl/base:core_headers",
+        "@abseil-cpp//absl/container:flat_hash_map",
+        "@abseil-cpp//absl/flags:flag",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/log:die_if_null",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/synchronization",
+        "@abseil-cpp//absl/time",
+    ],
+)
+
+or_cc_library(
+    name = "deterministic_time",
+    srcs = ["deterministic_time.cc"],
+    hdrs = ["deterministic_time.h"],
+    deps = [
+        ":time_limit",
+        "@abseil-cpp//absl/base:core_headers",
+        "@abseil-cpp//absl/container:btree",
+        "@abseil-cpp//absl/container:flat_hash_map",
+        "@abseil-cpp//absl/debugging:stacktrace",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/numeric:int128",
+        "@abseil-cpp//absl/strings:str_format",
+        "@abseil-cpp//absl/synchronization",
+        "@abseil-cpp//absl/time",
+        "@abseil-cpp//absl/types:source_location",
+    ],
+)
+
+or_cc_library(
+    name = "sigint",
+    srcs = ["sigint.cc"],
+    hdrs = ["sigint.h"],
+    deps = [
+        "//ortools/base:threadpool",
+        "//ortools/base/macros:os_support",
+        "@abseil-cpp//absl/log",
+    ],
+)
+
+or_cc_library(
+    name = "fp_utils",
+    srcs = ["fp_utils.cc"],
+    hdrs = ["fp_utils.h"],
+    # -frounding-math is needed for code that uses IEEE-754 rounding modes.
+    # You must also set this flag if you depend on this target and use its methods related to
+    # IEEE-754 rounding modes.
+    copts = FP_ROUNDING_CODE,
+    deps = [
+        ":bitset",
+        ":full_precision_inequalities",
+        ":saturated_arithmetic",
+        "//ortools/base:types",
+        "@abseil-cpp//absl/algorithm:container",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/types:span",
+    ],
+)
+
+or_cc_library(
+    name = "monoid_operation_tree",
+    hdrs = ["monoid_operation_tree.h"],
+    deps = [
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/strings:str_format",
+    ],
+)
+
+or_cc_library(
+    name = "return_macros",
+    hdrs = ["return_macros.h"],
+    deps = [
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/log:check",
+    ],
+)
+
+or_cc_library(
+    name = "running_stat",
+    hdrs = ["running_stat.h"],
+    deps = ["@abseil-cpp//absl/log:check"],
+)
+
+or_cc_library(
+    name = "proto_tools",
+    srcs = ["proto_tools.cc"],
+    hdrs = ["proto_tools.h"],
+    deps = [
+        "//ortools/base:murmur",
+        "@abseil-cpp//absl/base:core_headers",
+        "@abseil-cpp//absl/container:flat_hash_map",
+        "@abseil-cpp//absl/container:flat_hash_set",
+        "@abseil-cpp//absl/numeric:int128",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/strings:str_format",
+        "@protobuf",
+    ],
+)
+
+# helper library for the swig wrappers.
+or_cc_library(
+    name = "functions_swig_helpers",
+    hdrs = ["functions_swig_helpers.h"],
+    visibility = ["//visibility:public"],
+)
+
+or_cc_library(
+    name = "functions_swig_test_helpers",
+    testonly = True,
+    hdrs = ["functions_swig_test_helpers.h"],
+)
+
+or_cc_library(
+    name = "range_minimum_query",
+    hdrs = ["range_minimum_query.h"],
+    deps = [
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/numeric:bits",
+    ],
+)
+
+or_cc_library(
+    name = "range_query_function",
+    srcs = ["range_query_function.cc"],
+    hdrs = ["range_query_function.h"],
+    deps = [
+        ":range_minimum_query",
+        "//ortools/base:types",
+        "@abseil-cpp//absl/log:check",
+    ],
+)
+
+or_cc_library(
+    name = "rev",
+    hdrs = ["rev.h"],
+    deps = [
+        "//ortools/base:strong_vector",
+        "@abseil-cpp//absl/container:flat_hash_map",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/log:check",
+    ],
+)
+
+# Parsers and readers.
+
+or_cc_library(
+    name = "qap_reader",
+    srcs = ["qap_reader.cc"],
+    hdrs = ["qap_reader.h"],
+    deps = [
+        ":filelineiter",
+        "//ortools/base:types",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/strings:string_view",
+    ],
+)
+
+or_cc_library(
+    name = "sort",
+    hdrs = ["sort.h"],
+    visibility = ["//visibility:public"],
+)
+
+or_cc_library(
+    name = "file_util",
+    srcs = ["file_util.cc"],
+    hdrs = ["file_util.h"],
+    deps = [
+        "//ortools/base:file",
+        "//ortools/base:gzipstring",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:status_builder",
+        "@abseil-cpp//absl/status:status_macros",
+        "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/strings:str_format",
+        "@abseil-cpp//absl/strings:string_view",
+        "@protobuf",
+    ],
+)
+
+proto_library(
+    name = "file_util_test_proto",
+    testonly = True,
+    srcs = ["file_util_test.proto"],
+)
+
+proto_library(
+    name = "status_proto",
+    srcs = ["status.proto"],
+)
+
+cc_proto_library(
+    name = "status_cc_proto",
+    deps = [":status_proto"],
+)
+
+java_proto_library(
+    name = "status_java_proto",
+    deps = [":status_proto"],
+)
+
+py_proto_library(
+    name = "status_py_pb2",
+    deps = [":status_proto"],
+)
+
+go_proto_library(
+    name = "status_go_proto",
+    protos = [":status_proto"],
+)
+
+cc_proto_library(
+    name = "file_util_test_cc_proto",
+    testonly = True,
+    deps = [":file_util_test_proto"],
+)
+
+or_cc_test(
+    name = "file_util_test",
+    size = "small",
+    srcs = ["file_util_test.cc"],
+    deps = [
+        ":file_util",
+        ":file_util_test_cc_proto",
+        "//ortools/base:file",
+        "//ortools/base:gmock_main",
+        "//ortools/base:gzipstring",
+        "//ortools/base:parse_test_proto",
+        "//ortools/base:temp_file",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/strings",
+        "@protobuf",
+    ],
+)
+
+or_cc_library(
+    name = "random_engine",
+    hdrs = ["random_engine.h"],
+)
+
+or_cc_library(
+    name = "integer_pq",
+    hdrs = ["integer_pq.h"],
+    visibility = ["//visibility:public"],
+    deps = ["@abseil-cpp//absl/log:check"],
+)
+
+or_cc_library(
+    name = "adaptative_parameter_value",
+    hdrs = ["adaptative_parameter_value.h"],
+)
+
+or_cc_library(
+    name = "lazy_mutable_copy",
+    hdrs = ["lazy_mutable_copy.h"],
+)
+
+or_cc_library(
+    name = "logging",
+    srcs = ["logging.cc"],
+    hdrs = ["logging.h"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":time_limit",
+        "//ortools/base:timer",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/strings:str_format",
+    ],
+)
+
+or_cc_library(
+    name = "testing_utils",
+    srcs = ["testing_utils.cc"],
+    hdrs = ["testing_utils.h"],
+    deps = [
+        "//ortools/base:log_severity",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/synchronization",
+    ],
+)
+
+or_cc_library(
+    name = "strong_integers",
+    hdrs = ["strong_integers.h"],
+    deps = [
+        "@abseil-cpp//absl/base:core_headers",
+        "@abseil-cpp//absl/strings:str_format",
+        "@abseil-cpp//absl/strings:string_view",
+    ],
+)
+
+or_cc_library(
+    name = "status_macros",
+    hdrs = ["status_macros.h"],
+    deps = ["@abseil-cpp//absl/status:status_macros"],
+)
+
+or_cc_library(
+    name = "fp_roundtrip_conv",
+    srcs = ["fp_roundtrip_conv.cc"],
+    hdrs = ["fp_roundtrip_conv.h"],
+    deps = [
+        "//ortools/base:base_export",
+        "//ortools/base:status_builder",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/status:status_macros",
+        "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/strings:str_format",
+        "@abseil-cpp//absl/strings:string_view",
+    ],
+)
+
+or_cc_library(
+    name = "flat_matrix",
+    hdrs = ["flat_matrix.h"],
+    deps = ["@abseil-cpp//absl/types:span"],
+)
+
+or_cc_library(
+    name = "fp_roundtrip_conv_testing",
+    testonly = True,
+    hdrs = ["fp_roundtrip_conv_testing.h"],
+    deps = ["@abseil-cpp//absl/strings:string_view"],
+)
+
+or_cc_library(
+    name = "parse_proto",
+    srcs = ["parse_proto.cc"],
+    hdrs = ["parse_proto.h"],
+    deps = [
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/strings:string_view",
+        "@protobuf",
+    ],
+)
+
+or_cc_library(
+    name = "fixed_shape_binary_tree",
+    hdrs = ["fixed_shape_binary_tree.h"],
+    deps = [
+        ":strong_integers",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/numeric:bits",
+    ],
+)
+
+or_cc_library(
+    name = "solve_interrupter",
+    srcs = ["solve_interrupter.cc"],
+    hdrs = ["solve_interrupter.h"],
+    deps = [
+        "//ortools/base:strong_int",
+        "@abseil-cpp//absl/base:core_headers",
+        "@abseil-cpp//absl/base:nullability",
+        "@abseil-cpp//absl/container:linked_hash_map",
+        "@abseil-cpp//absl/functional:any_invocable",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/synchronization",
+    ],
+)
+
+or_cc_library(
+    name = "dense_set",
+    hdrs = ["dense_set.h"],
+    deps = [
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/types:span",
+    ],
+)
+
+or_cc_library(
+    name = "scheduling",
+    hdrs = ["scheduling.h"],
+    deps = ["@abseil-cpp//absl/log:check"],
+)
+
+or_cc_test(
+    name = "dense_set_test",
+    srcs = ["dense_set_test.cc"],
+    deps = [
+        ":dense_set",
+        "//ortools/base:gmock_main",
+        "//ortools/base:strong_int",
+        "@abseil-cpp//absl/container:flat_hash_set",
+        "@abseil-cpp//absl/random",
+        "@abseil-cpp//absl/random:bit_gen_ref",
+    ],
+)
+
+or_cc_binary(
+    name = "dense_set_benchmark",
+    testonly = True,
+    srcs = ["dense_set_benchmark.cc"],
+    deps = [
+        ":dense_set",
+        "@abseil-cpp//absl/container:flat_hash_set",
+        "@abseil-cpp//absl/random",
+        "@abseil-cpp//absl/random:bit_gen_ref",
+        "@google_benchmark//:benchmark_main",
+    ],
+)
+
+or_cc_test(
+    name = "solve_interrupter_test",
+    srcs = ["solve_interrupter_test.cc"],
+    deps = [
+        ":solve_interrupter",
+        "//ortools/base:gmock_main",
+        "@abseil-cpp//absl/strings",
+    ],
+)
+
+or_cc_test(
+    name = "fp_roundtrip_conv_testing_test",
+    srcs = ["fp_roundtrip_conv_testing_test.cc"],
+    deps = [
+        ":fp_roundtrip_conv",
+        ":fp_roundtrip_conv_testing",
+        "//ortools/base:gmock_main",
+    ],
+)
+
+or_cc_test(
+    name = "flat_matrix_test",
+    srcs = ["flat_matrix_test.cc"],
+    deps = [
+        ":flat_matrix",
+        ":random_engine",
+        "//ortools/base:dump_vars",
+        "//ortools/base:gmock_main",
+        "@abseil-cpp//absl/base",
+        "@abseil-cpp//absl/log:check",
+    ],
+)
+
+or_cc_binary(
+    name = "flat_matrix_benchmark",
+    testonly = True,
+    srcs = ["flat_matrix_benchmark.cc"],
+    deps = [
+        ":flat_matrix",
+        ":random_engine",
+        "@abseil-cpp//absl/log:check",
+        "@google_benchmark//:benchmark_main",
+    ],
+)
+
+or_cc_test(
+    name = "status_macros_test",
+    srcs = ["status_macros_test.cc"],
+    deps = [
+        ":status_macros",
+        "//ortools/base:gmock_main",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:status_macros",
+        "@abseil-cpp//absl/status:statusor",
+    ],
+)
+
+or_cc_test(
+    name = "logging_test",
+    size = "small",
+    srcs = ["logging_test.cc"],
+    deps = [
+        ":logging",
+        "//ortools/base:gmock_main",
+        "//ortools/port:scoped_std_stream_capture",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/strings",
+    ],
+)
+
+or_cc_test(
+    name = "lazy_mutable_copy_test",
+    srcs = ["lazy_mutable_copy_test.cc"],
+    deps = [
+        ":lazy_mutable_copy",
+        "//ortools/base:gmock_main",
+        "@abseil-cpp//absl/strings",
+    ],
+)
+
+or_cc_test(
+    name = "adaptative_parameter_value_test",
+    srcs = ["adaptative_parameter_value_test.cc"],
+    deps = [
+        ":adaptative_parameter_value",
+        "//ortools/base:gmock_main",
+        "@abseil-cpp//absl/random",
+    ],
+)
+
+or_cc_test(
+    name = "random_engine_test",
+    srcs = ["random_engine_test.cc"],
+    deps = [
+        ":random_engine",
+        "//ortools/base:gmock_main",
+    ],
+)
+
+or_cc_test(
+    name = "rev_test",
+    srcs = ["rev_test.cc"],
+    deps = [
+        ":rev",
+        ":strong_integers",
+        "//ortools/base:gmock_main",
+        "@abseil-cpp//absl/container:btree",
+        "@abseil-cpp//absl/container:flat_hash_map",
+        "@abseil-cpp//absl/random:distributions",
+    ],
+)
+
+or_cc_test(
+    name = "range_query_function_test",
+    srcs = ["range_query_function_test.cc"],
+    deps = [
+        ":range_query_function",
+        "//ortools/base:gmock_main",
+        "//ortools/base:log_severity",
+        "//ortools/base:types",
+        "@abseil-cpp//absl/log:check",
+    ],
+)
+
+or_cc_test(
+    name = "running_stat_test",
+    size = "small",
+    srcs = ["running_stat_test.cc"],
+    deps = [
+        ":running_stat",
+        "//ortools/base:gmock_main",
+    ],
+)
+
+or_cc_test(
+    name = "fp_utils_test",
+    size = "small",
+    srcs = ["fp_utils_test.cc"],
+    deps = [
+        ":fp_utils",
+        ":fp_utils_testing",
+        ":full_precision_inequalities",
+        "//ortools/base:gmock_main",
+        "//ortools/base:types",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/random",
+        "@abseil-cpp//absl/random:distributions",
+        "@abseil-cpp//absl/types:span",
+    ],
+)
+
+or_cc_test(
+    name = "time_limit_test",
+    size = "small",
+    srcs = ["time_limit_test.cc"],
+    flaky = 1,  # 2014-05-21: 102 failures over 10000 runs (forge, fastbuild).
+    tags = ["oss:no_ci"],  # Disabled on OSS CI: flaky
+    deps = [
+        ":testing_utils",
+        ":time_limit",
+        "//ortools/base:gmock_main",
+        "//ortools/base:log_severity",
+        "//ortools/base:threadpool",
+        "@abseil-cpp//absl/base:core_headers",
+        "@abseil-cpp//absl/flags:flag",
+        "@abseil-cpp//absl/log:log_streamer",
+        "@abseil-cpp//absl/random",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/strings:str_format",
+        "@abseil-cpp//absl/time",
+    ],
+)
+
+or_cc_binary(
+    name = "time_limit_benchmark",
+    testonly = True,
+    srcs = ["time_limit_benchmark.cc"],
+    deps = [
+        ":time_limit",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/strings",
+        "@google_benchmark//:benchmark_main",
+    ],
+)
+
+or_cc_test(
+    name = "tuple_set_test",
+    size = "small",
+    srcs = ["tuple_set_test.cc"],
+    deps = [
+        ":tuple_set",
+        "//ortools/base:gmock_main",
+    ],
+)
+
+or_cc_test(
+    name = "rational_approximation_test",
+    size = "small",
+    srcs = ["rational_approximation_test.cc"],
+    deps = [
+        ":fp_utils_testing",
+        ":rational_approximation",
+        "//ortools/base:gmock_main",
+    ],
+)
+
+or_cc_test(
+    name = "saturated_arithmetic_test",
+    srcs = ["saturated_arithmetic_test.cc"],
+    deps = [
+        ":saturated_arithmetic",
+        ":strong_integers",
+        "//ortools/base:gmock_main",
+        "//ortools/base:types",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/numeric:int128",
+        "@abseil-cpp//absl/random",
+    ],
+)
+
+or_cc_binary(
+    name = "saturated_arithmetic_benchmark",
+    testonly = True,
+    srcs = ["saturated_arithmetic_benchmark.cc"],
+    deps = [
+        ":saturated_arithmetic",
+        "//ortools/base:types",
+        "@abseil-cpp//absl/log",
+        "@google_benchmark//:benchmark_main",
+    ],
+)
+
+or_cc_test(
+    name = "permutation_test",
+    size = "small",
+    srcs = ["permutation_test.cc"],
+    deps = [
+        ":permutation",
+        "//ortools/base:gmock_main",
+    ],
+)
+
+or_cc_test(
+    name = "cached_log_test",
+    size = "small",
+    srcs = ["cached_log_test.cc"],
+    deps = [
+        ":cached_log",
+        "//ortools/base:gmock_main",
+    ],
+)
+
+or_cc_test(
+    name = "affine_relation_test",
+    size = "small",
+    srcs = [
+        "affine_relation_test.cc",
+    ],
+    deps = [
+        ":affine_relation",
+        "//ortools/base:gmock_main",
+    ],
+)
+
+or_cc_library(
+    name = "status_streaming",
+    srcs = ["status_streaming.cc"],
+    hdrs = ["status_streaming.h"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":status_cc_proto",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/strings:cord",
+        "@abseil-cpp//absl/strings:string_view",
+        "@abseil-cpp//absl/types:source_location",
+    ],
+)
+
+or_cc_test(
+    name = "status_streaming_test",
+    srcs = ["status_streaming_test.cc"],
+    deps = [
+        ":status_cc_proto",
+        ":status_streaming",
+        "//ortools/base:gmock_main",
+        "//ortools/base:log_severity",
+        "@abseil-cpp//absl/log:scoped_mock_log",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/types:source_location",
+    ],
+)
+
+or_cc_library(
+    name = "random_subset",
+    hdrs = ["random_subset.h"],
+    deps = [
+        "//ortools/base:types",
+        "@abseil-cpp//absl/algorithm:container",
+        "@abseil-cpp//absl/container:flat_hash_set",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/random:bit_gen_ref",
+        "@abseil-cpp//absl/random:distributions",
+        "@abseil-cpp//absl/types:span",
+    ],
+)
+
+or_cc_library(
+    name = "data_path_resolver",
+    srcs = ["data_path_resolver.cc"],
+    hdrs = ["data_path_resolver.h"],
+    defines = ["ORTOOLS_USE_RUNFILES=1"],
+    deps = [
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/strings:string_view",
+        "@rules_cc//cc/runfiles",
+    ],
+)
+
+or_cc_test(
+    name = "random_subset_test",
+    srcs = ["random_subset_test.cc"],
+    tags = ["oss:no_ci"],  # Disabled on OSS CI: too long (79.6s)
+    deps = [
+        ":random_engine",
+        ":random_subset",
+        ":testing_utils",
+        "//ortools/algorithms:n_choose_k",
+        "//ortools/base:dump_vars",
+        "//ortools/base:gmock_main",
+        "//ortools/base:log_severity",
+        "//ortools/base:mathutil",
+        "@abseil-cpp//absl/algorithm:container",
+        "@abseil-cpp//absl/container:btree",
+        "@abseil-cpp//absl/container:flat_hash_map",
+        "@abseil-cpp//absl/container:flat_hash_set",
+        "@abseil-cpp//absl/numeric:int128",
+        "@abseil-cpp//absl/random",
+        "@abseil-cpp//absl/random:distributions",
+        "@abseil-cpp//absl/strings:str_format",
+        "@abseil-cpp//absl/time",
+    ],
+)
+
+or_cc_binary(
+    name = "random_subset_benchmark",
+    testonly = True,
+    srcs = ["random_subset_benchmark.cc"],
+    deps = [
+        ":random_subset",
+        "@abseil-cpp//absl/random",
+        "@google_benchmark//:benchmark_main",
+    ],
+)
+
+or_cc_library(
+    name = "strong_index_map",
+    hdrs = ["strong_index_map.h"],
+    deps = [
+        "//ortools/base:strong_vector",
+        "//ortools/graph:hash_or_tree_container",
+        "//ortools/graph:index",
+        "@abseil-cpp//absl/base",
+    ],
+)
+
+or_cc_library(
+    name = "fp_utils_testing",
+    testonly = True,
+    hdrs = ["fp_utils_testing.h"],
+    deps = [
+        ":fp_roundtrip_conv",
+        ":fp_utils",
+        "//ortools/base:gmock",
+        "@abseil-cpp//absl/strings:str_format",
+    ],
+)
+
+or_cc_test(
+    name = "strong_index_map_test",
+    srcs = ["strong_index_map_test.cc"],
+    deps = [
+        ":strong_index_map",
+        "//ortools/base:gmock_main",
+        "//ortools/base:strong_int",
+        "@abseil-cpp//absl/strings:string_view",
+    ],
+)
+
+or_cc_library(
+    name = "full_precision_inequalities",
+    srcs = ["full_precision_inequalities.cc"],
+    hdrs = ["full_precision_inequalities.h"],
+    deps = [
+        "//ortools/base:types",
+        "//ortools/port:attributes",
+        "@abseil-cpp//absl/base:core_headers",
+        "@abseil-cpp//absl/container:inlined_vector",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/numeric:bits",
+        "@abseil-cpp//absl/numeric:int128",
+        "@abseil-cpp//absl/types:span",
+    ],
+)
+
+or_cc_library(
+    name = "mp_model_solution_checker",
+    srcs = ["mp_model_solution_checker.cc"],
+    hdrs = ["mp_model_solution_checker.h"],
+    deps = [
+        ":fp_roundtrip_conv",
+        ":full_precision_inequalities",
+        ":logging",
+        "//ortools/base:status_builder",
+        "//ortools/linear_solver:linear_solver_cc_proto",
+        "//ortools/sat:mip_model_cc_proto",
+        "//ortools/sat:mp_model_wrapper",
+        "@abseil-cpp//absl/base:core_headers",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:status_macros",
+        "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/strings:string_view",
+        "@abseil-cpp//absl/types:source_location",
+        "@abseil-cpp//absl/types:span",
+    ],
+)
+
+or_cc_test(
+    name = "mp_model_solution_checker_test",
+    srcs = ["mp_model_solution_checker_test.cc"],
+    deps = [
+        ":full_precision_inequalities",
+        ":logging",
+        ":mp_model_solution_checker",
+        "//ortools/base:gmock_main",
+        "//ortools/base:parse_text_proto",
+        "//ortools/linear_solver:linear_solver_cc_proto",
+        "//ortools/sat:mip_model_cc_proto",
+        "//ortools/sat:mp_model_wrapper",
+        "@abseil-cpp//absl/status",
+    ],
+)
+
+or_cc_test(
+    name = "full_precision_inequalities_test",
+    srcs = ["full_precision_inequalities_test.cc"],
+    tags = ["oss:no_ci"],  # Disabled on OSS CI: too long (30.2s)
+    deps = [
+        ":full_precision_inequalities",
+        "//ortools/base:gmock_main",
+        "@abseil-cpp//absl/types:span",
+    ],
+)
+
+or_cc_binary(
+    name = "full_precision_inequalities_benchmark",
+    testonly = True,
+    srcs = ["full_precision_inequalities_benchmark.cc"],
+    deps = [
+        ":full_precision_inequalities",
+        "@abseil-cpp//absl/random:distributions",
+        "@google_benchmark//:benchmark_main",
+    ],
+)
+
+or_cc_test(
+    name = "filelineiter_test",
+    size = "small",
+    srcs = ["filelineiter_test.cc"],
+    deps = [
+        ":filelineiter",
+        "//ortools/base:file",
+        "//ortools/base:gmock_main",
+        "//ortools/base:temp_file",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/strings:str_format",
+    ],
+)
+
+or_cc_test(
+    name = "bitset_test",
+    size = "small",
+    srcs = ["bitset_test.cc"],
+    deps = [
+        ":bitset",
+        ":strong_integers",
+        "//ortools/base:gmock_main",
+        "//ortools/base:stl_util",
+        "@abseil-cpp//absl/base:core_headers",
+        "@abseil-cpp//absl/container:flat_hash_set",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/random",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/strings:str_format",
+    ],
+)
+
+or_cc_binary(
+    name = "bitset_benchmark",
+    testonly = True,
+    srcs = ["bitset_benchmark.cc"],
+    deps = [
+        ":bitset",
+        ":strong_integers",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/random",
+        "@google_benchmark//:benchmark_main",
+    ],
+)
+
+or_cc_library(
+    name = "piecewise_linear_function_test_utils",
+    testonly = True,
+    srcs = ["piecewise_linear_function_test_utils.cc"],
+    hdrs = ["piecewise_linear_function_test_utils.h"],
+    deps = [
+        ":piecewise_linear_function",
+        ":random_engine",
+        "//ortools/routing:lp_scheduling_test_utils",
+        "@abseil-cpp//absl/container:inlined_vector",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/random:distributions",
+    ],
+)
+
+or_cc_library(
+    name = "recycled_var_guard",
+    hdrs = ["recycled_var_guard.h"],
+    deps = [
+        "@abseil-cpp//absl/base:core_headers",
+        "@abseil-cpp//absl/log:check",
+    ],
+)
+
+or_cc_test(
+    name = "piecewise_linear_function_test",
+    size = "small",
+    srcs = ["piecewise_linear_function_test.cc"],
+    deps = [
+        ":piecewise_linear_function",
+        ":piecewise_linear_function_test_utils",
+        ":random_engine",
+        ":saturated_arithmetic",
+        "//ortools/base:gmock_main",
+        "//ortools/base:log_severity",
+        "//ortools/base:stl_util",
+        "//ortools/base:types",
+        "@abseil-cpp//absl/random:distributions",
+    ],
+)
+
+or_cc_test(
+    name = "sorted_interval_list_test",
+    size = "small",
+    srcs = ["sorted_interval_list_test.cc"],
+    deps = [
+        ":saturated_arithmetic",
+        ":sorted_interval_list",
+        "//ortools/base:dump_vars",
+        "//ortools/base:gmock_main",
+        "//ortools/base:log_severity",
+        "//ortools/base:types",
+        "@abseil-cpp//absl/numeric:int128",
+        "@abseil-cpp//absl/random:distributions",
+        "@abseil-cpp//absl/types:span",
+    ],
+)
+
+or_cc_binary(
+    name = "sorted_interval_list_benchmark",
+    testonly = True,
+    srcs = ["sorted_interval_list_benchmark.cc"],
+    deps = [
+        ":sorted_interval_list",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/random:distributions",
+        "@google_benchmark//:benchmark_main",
+    ],
+)
+
+or_cc_test(
+    name = "stats_test",
+    size = "small",
+    srcs = ["stats_test.cc"],
+    deps = [
+        ":fp_utils_testing",
+        ":stats",
+        ":testing_utils",
+        "//ortools/base:gmock_main",
+        "//ortools/base:log_severity",
+        "@abseil-cpp//absl/random",
+        "@abseil-cpp//absl/random:distributions",
+        "@abseil-cpp//absl/time",
+    ],
+)
+
+or_cc_binary(
+    name = "stats_benchmark",
+    testonly = True,
+    srcs = ["stats_benchmark.cc"],
+    deps = [
+        ":stats",
+        "@google_benchmark//:benchmark_main",
+    ],
+)
+
+or_cc_test(
+    name = "monoid_operation_tree_test",
+    size = "small",
+    srcs = ["monoid_operation_tree_test.cc"],
+    deps = [
+        ":monoid_operation_tree",
+        "//ortools/base:gmock_main",
+        "@abseil-cpp//absl/strings:str_format",
+    ],
+)
+
+or_cc_test(
+    name = "range_minimum_query_test",
+    srcs = ["range_minimum_query_test.cc"],
+    deps = [
+        ":range_minimum_query",
+        "//ortools/base:gmock_main",
+        "//ortools/base:log_severity",
+        "//ortools/base:types",
+        "@abseil-cpp//absl/container:flat_hash_map",
+        "@abseil-cpp//absl/strings",
+    ],
+)
+
+or_cc_binary(
+    name = "range_minimum_query_benchmark",
+    testonly = True,
+    srcs = ["range_minimum_query_benchmark.cc"],
+    deps = [
+        ":bitset",
+        ":range_minimum_query",
+        "@google_benchmark//:benchmark_main",
+    ],
+)
+
+or_cc_test(
+    name = "qap_reader_test",
+    size = "small",
+    srcs = ["qap_reader_test.cc"],
+    data = ["//ortools/util/testdata:qap_example1.txt"],
+    deps = [
+        ":data_path_resolver",
+        ":qap_reader",
+        "//ortools/base:gmock_main",
+    ],
+)
+
+or_cc_test(
+    name = "sort_test",
+    size = "large",
+    srcs = ["sort_test.cc"],
+    tags = ["oss:no_ci"],  # Disabled on OSS CI: too long (159.3s)
+    deps = [
+        ":sort",
+        "//ortools/base:gmock_main",
+        "@abseil-cpp//absl/random:bit_gen_ref",
+        "@abseil-cpp//absl/random:distributions",
+    ],
+)
+
+or_cc_binary(
+    name = "sort_benchmark",
+    testonly = True,
+    srcs = ["sort_benchmark.cc"],
+    deps = [
+        ":sort",
+        "@abseil-cpp//absl/random:bit_gen_ref",
+        "@abseil-cpp//absl/random:distributions",
+        "@google_benchmark//:benchmark_main",
+    ],
+)
+
+or_cc_test(
+    name = "integer_pq_test",
+    size = "small",
+    srcs = ["integer_pq_test.cc"],
+    deps = [
+        ":integer_pq",
+        "//ortools/base:gmock_main",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/random",
+    ],
+)
+
+or_cc_binary(
+    name = "integer_pq_benchmark",
+    testonly = True,
+    srcs = ["integer_pq_benchmark.cc"],
+    deps = [
+        ":integer_pq",
+        "//ortools/base:adjustable_priority_queue",
+        "@abseil-cpp//absl/random",
+        "@google_benchmark//:benchmark_main",
+    ],
+)
+
+or_cc_test(
+    name = "fp_roundtrip_conv_test",
+    srcs = ["fp_roundtrip_conv_test.cc"],
+    deps = [
+        ":fp_roundtrip_conv",
+        ":random_subset",
+        "//ortools/base:gmock_main",
+        "//ortools/base:types",
+        "@abseil-cpp//absl/base:no_destructor",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/random",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/strings:str_format",
+        "@abseil-cpp//absl/time",
+    ],
+)
+
+or_cc_binary(
+    name = "fp_roundtrip_conv_benchmark",
+    testonly = True,
+    srcs = ["fp_roundtrip_conv_benchmark.cc"],
+    deps = [
+        ":fp_roundtrip_conv",
+        "@abseil-cpp//absl/base:no_destructor",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/random",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/strings:str_format",
+        "@google_benchmark//:benchmark_main",
+    ],
+)
+
+or_cc_test(
+    name = "parse_proto_test",
+    srcs = ["parse_proto_test.cc"],
+    deps = [
+        ":parse_proto",
+        ":status_cc_proto",
+        "//ortools/base:gmock_main",
+        "@abseil-cpp//absl/strings",
+    ],
+)
+
+or_cc_test(
+    name = "fixed_shape_binary_tree_test",
+    srcs = ["fixed_shape_binary_tree_test.cc"],
+    tags = ["oss:no_ci"],  # Disabled on OSS CI: too long (169.0s)
+    deps = [
+        ":fixed_shape_binary_tree",
+        "//ortools/base:gmock_main",
+        "//ortools/base:strong_vector",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/numeric:bits",
+    ],
+)
+
+or_cc_test(
+    name = "scheduling_test",
+    srcs = ["scheduling_test.cc"],
+    deps = [
+        ":scheduling",
+        ":strong_integers",
+        "//ortools/base:gmock_main",
+    ],
+)
+
+or_cc_test(
+    name = "recycled_var_guard_test",
+    srcs = ["recycled_var_guard_test.cc"],
+    deps = [
+        ":recycled_var_guard",
+        "//ortools/base:gmock_main",
+        "@abseil-cpp//absl/base:core_headers",
+    ],
+)
+
+or_cc_binary(
+    name = "scheduling_benchmark",
+    testonly = True,
+    srcs = ["scheduling_benchmark.cc"],
+    deps = [
+        ":random_engine",
+        ":scheduling",
+        ":strong_integers",
+        "@google_benchmark//:benchmark_main",
+    ],
+)

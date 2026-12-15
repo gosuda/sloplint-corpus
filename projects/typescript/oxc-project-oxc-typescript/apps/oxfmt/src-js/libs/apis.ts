@@ -1,0 +1,253 @@
+/**
+ * API functions for Prettier integration.
+ *
+ * These must be plain functions because:
+ * - They can be called as `tinypool` RPC functions via `cli-worker.ts`
+ *   - Tinypool runs workers as `worker_threads`, so each worker has its own module instance
+ *   - Module-level caches are shared only within each worker thread
+ * - They can also be imported directly via `index.ts` (Node.js API)
+ *   - In this case, module-level caches are shared globally
+ *
+ * The `CACHES.xxx` are for lazy loading
+ * and avoiding redundant dynamic imports within the same thread.
+ */
+
+import type { Options, Plugin } from "prettier";
+
+const CACHES = {
+  prettier: null as typeof import("prettier") | null,
+  sveltePlugin: null as Plugin | null,
+  astroPlugin: null as Plugin | null,
+  tailwindPlugin: null as typeof import("prettier-plugin-tailwindcss") | null,
+  tailwindSorter: null as typeof import("prettier-plugin-tailwindcss/sorter") | null,
+  oxfmtPlugin: null as Plugin | null,
+};
+
+async function loadCached<K extends keyof typeof CACHES>(
+  key: K,
+  loader: () => Promise<NonNullable<(typeof CACHES)[K]>>,
+): Promise<NonNullable<(typeof CACHES)[K]>> {
+  CACHES[key] ??= await loader();
+  return CACHES[key]!;
+}
+
+// ---
+
+async function loadPrettier(): Promise<typeof import("prettier")> {
+  return loadCached("prettier", async () => {
+    const prettier = await import("prettier");
+
+    // NOTE: This is needed for `formatEmbeddedDoc()` to work correctly.
+    //
+    // Prettier internally extends `options` with hidden fields for embedded-formatters during printing.
+    // However, `__debug.printToDoc()` runs `normalizeFormatOptions()` which strips unknown keys.
+    // Only keys registered in `formatOptionsHiddenDefaults` survive (via `passThrough` option).
+    // Since `__debug.printToDoc()` does NOT use `passThrough: true` (unlike internal `textToDoc()`!),
+    // our custom fields would be dropped without this registration.
+    //
+    // The default values MUST be falsy, truthy default would affect all Prettier calls, not just ours.
+    // In call sites, Prettier checks `if (!options.parentParser)`, so as long as the default is falsy,
+    // there should be no side effects on other calls that don't set these fields.
+    // @ts-expect-error: Use internal API
+    const { formatOptionsHiddenDefaults } = prettier.__internal;
+    // For every embedded call, as Prettier's `textToDoc()` always sets it.
+    // For html-family children, this prevents attribute level formatting from running.
+    // (e.g., CSS in `style="..."` attributes, JS in `onclick="..."` event handlers)
+    // This does NOT affect `<style>`/`<script>` tags, they are always formatted.
+    // Ideally we'd only block JS attributes while allowing CSS attributes (because no nesting is possible in CSS),
+    // but Prettier's `!options.parentParser` check is all-or-nothing.
+    formatOptionsHiddenDefaults.parentParser = null;
+
+    return prettier;
+  });
+}
+
+// ---
+
+export type FormatFileParam = {
+  code: string;
+  options: Options;
+};
+
+/**
+ * Format non-js file
+ *
+ * @returns Formatted code
+ */
+export async function formatFile({ code, options }: FormatFileParam): Promise<string> {
+  const prettier = CACHES.prettier ?? (await loadPrettier());
+
+  // NOTE: Plugins order matters here!
+  // This plugin add `svelte` parser to support for `.svelte` files, and is also needed for `svelte-in-mdx` to work
+  if ("_useSveltePlugin" in options) await setupSveltePlugin(options);
+  // Same as above, for `astro-in-mdx` (`.astro` files format natively)
+  if ("_useAstroPlugin" in options) await setupAstroPlugin(options);
+  // Enable Tailwind CSS plugin, this plugin transforms `parsers` already installed by prior plugins
+  if ("_useTailwindPlugin" in options) await setupTailwindPlugin(options);
+  // This plugin overrides `babel(-ts)` and `typescript` parsers to use `oxc_formatter` instead of built-in parsers
+  if ("_oxfmtPluginOptionsJson" in options) await setupOxfmtPlugin(options);
+
+  return prettier.format(code, options);
+}
+
+// ---
+
+export type FormatEmbeddedDocParam = {
+  code: string;
+  options: Options;
+};
+
+/**
+ * Format a part of another file into a Prettier `Doc` JSON string,
+ * which the Rust side converts into its IR, so the part is laid out at its place in the host (`printWidth`, indentation).
+ *
+ * Only for the languages without a Rust formatter (Svelte, Handlebars, MDX: `PrettierLanguage` on the Rust side),
+ * when another file holds them:
+ * - a Markdown code block (` ```svelte `, ` ```hbs `), Markdown in JS included
+ * - a `<script type="text/x-handlebars-template">` in HTML / Vue, or a Vue block whose `lang` names one
+ *
+ * @returns `Doc` JSON string
+ */
+export async function formatEmbeddedDoc({
+  code,
+  options,
+}: FormatEmbeddedDocParam): Promise<string> {
+  const prettier = CACHES.prettier ?? (await loadPrettier());
+
+  // NOTE: Plugins order matters here, same as `formatFile()`
+  // Add `svelte` parser for ` ```svelte ` code blocks in Markdown
+  if ("_useSveltePlugin" in options) await setupSveltePlugin(options);
+  // Add `astro` parser for ` ```astro ` code blocks in MDX (e.g. mdx-in-md)
+  if ("_useAstroPlugin" in options) await setupAstroPlugin(options);
+  // Enable Tailwind CSS plugin for embedded code (e.g., a ` ```svelte ` code block in Markdown) if needed
+  if ("_useTailwindPlugin" in options) await setupTailwindPlugin(options);
+
+  // Every caller is an embedding parent (Markdown, HTML, Vue), as Prettier's `textToDoc()` sets it:
+  // see the comment in `loadPrettier()` for rationale. Any truthy value works
+  options.parentParser = "OXFMT";
+
+  // NOTE: This will throw if:
+  // - Specified parser is not available
+  // - Or, code has syntax errors
+  // In such cases, Rust side will fallback to original code
+  // @ts-expect-error: Use internal API, but it's necessary and only way to get `Doc`
+  const doc = await prettier.__debug.printToDoc(code, options);
+
+  // Serialize, handling special values:
+  // - Symbol group IDs → numeric counters
+  // - -Infinity (dedentToRoot) → marker string
+  const symbolToNumber = new Map<symbol, number>();
+  let nextId = 1;
+  return JSON.stringify(doc, (_key, value) => {
+    if (typeof value === "symbol") {
+      if (!symbolToNumber.has(value)) symbolToNumber.set(value, nextId++);
+      return symbolToNumber.get(value);
+    }
+    if (value === -Infinity) return "__NEGATIVE_INFINITY__";
+    return value;
+  });
+}
+
+// ---
+// Tailwind CSS support
+// ---
+
+/**
+ * Load Tailwind CSS plugin.
+ * Option mapping (sortTailwindcss.xxx → tailwindXxx) is also done in Rust side.
+ */
+async function setupTailwindPlugin(options: Options): Promise<void> {
+  CACHES.tailwindPlugin ??= await loadCached(
+    "tailwindPlugin",
+    () => import("prettier-plugin-tailwindcss"),
+  );
+  options.plugins ??= [];
+  options.plugins.push(CACHES.tailwindPlugin as Plugin);
+}
+
+// ---
+
+export interface SortTailwindClassesArgs {
+  classes: string[];
+  options: {
+    filepath?: string;
+    tailwindStylesheet?: string;
+    tailwindConfig?: string;
+    tailwindPreserveWhitespace?: boolean;
+    tailwindPreserveDuplicates?: boolean;
+  };
+}
+
+/**
+ * Process Tailwind CSS classes found in JS/TS files in batch.
+ * @param args - Object containing classes and options (filepath is in options.filepath)
+ * @returns Array of sorted class strings (same order/length as input)
+ */
+export async function sortTailwindClasses({
+  classes,
+  options,
+}: SortTailwindClassesArgs): Promise<string[]> {
+  CACHES.tailwindSorter ??= await loadCached(
+    "tailwindSorter",
+    () => import("prettier-plugin-tailwindcss/sorter"),
+  );
+  const { createSorter } = CACHES.tailwindSorter;
+
+  const sorter = await createSorter({
+    filepath: options.filepath,
+    stylesheetPath: options.tailwindStylesheet,
+    configPath: options.tailwindConfig,
+    preserveWhitespace: options.tailwindPreserveWhitespace,
+    preserveDuplicates: options.tailwindPreserveDuplicates,
+  });
+
+  return sorter.sortClassAttributes(classes);
+}
+
+// ---
+// Svelte plugin support
+// ---
+
+/**
+ * Load prettier-plugin-svelte to provide the `svelte` parser.
+ */
+async function setupSveltePlugin(options: Options): Promise<void> {
+  CACHES.sveltePlugin ??= await loadCached(
+    "sveltePlugin",
+    async () => (await import("prettier-plugin-svelte")) as Plugin,
+  );
+  options.plugins ??= [];
+  options.plugins.push(CACHES.sveltePlugin);
+}
+
+// ---
+// Astro plugin support
+// ---
+
+/**
+ * Load prettier-plugin-astro to provide the `astro` parser.
+ */
+async function setupAstroPlugin(options: Options): Promise<void> {
+  CACHES.astroPlugin ??= await loadCached(
+    "astroPlugin",
+    async () => (await import("prettier-plugin-astro")) as Plugin,
+  );
+  options.plugins ??= [];
+  options.plugins.push(CACHES.astroPlugin);
+}
+
+// ---
+// Oxfmt plugin support for (j|t)-in-xxx files
+// ---
+
+/**
+ * Load oxfmt plugin for js-in-xxx parsers.
+ */
+async function setupOxfmtPlugin(options: Options): Promise<void> {
+  CACHES.oxfmtPlugin ??= await loadCached(
+    "oxfmtPlugin",
+    async () => (await import("./prettier-plugin-oxfmt/index")) as Plugin,
+  );
+  options.plugins ??= [];
+  options.plugins.push(CACHES.oxfmtPlugin);
+}

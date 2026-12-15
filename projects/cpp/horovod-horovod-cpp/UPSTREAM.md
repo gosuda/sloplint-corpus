@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/horovod/horovod
+rev: 369fe98d228e40c374e21a65fb2028e2a78bd0dc
+retrieved: 2026-12-14
+spdx: Apache-2.0
+subset: horovod/common/common.cc, horovod/common/controller.cc, horovod/common/fusion_buffer_manager.cc, horovod/common/gloo/gloo_context.cc, horovod/common/gloo/gloo_controller.cc, horovod/common/gloo/http_store.cc, horovod/common/gloo/memory_store.cc, horovod/common/group_table.cc, horovod/common/half.cc, horovod/common/logging.cc, horovod/common/message.cc, horovod/common/mpi/ddl_mpi_context_manager.cc, horovod/common/mpi/mpi_context.cc, horovod/common/mpi/mpi_controller.cc, horovod/common/nvtx_op_range.cc, horovod/common/operations.cc, horovod/common/ops/adasum/adasum_mpi.cc, horovod/common/ops/adasum_gpu_operations.cc, horovod/common/ops/adasum_mpi_operations.cc, horovod/common/ops/ccl_operations.cc, horovod/common/ops/collective_operations.cc, horovod/common/ops/cuda_operations.cc, horovod/common/ops/ddl_operations.cc, horovod/common/ops/gloo_operations.cc, horovod/common/ops/gpu_context_impl.cc, horovod/common/ops/gpu_operations.cc, horovod/common/ops/hip_operations.cc, horovod/common/ops/mpi_gpu_operations.cc, horovod/common/ops/mpi_operations.cc, horovod/common/ops/nccl_operations.cc, horovod/common/ops/operation_manager.cc, horovod/common/optim/bayesian_optimization.cc, horovod/common/optim/gaussian_process.cc, horovod/common/parameter_manager.cc, horovod/common/process_set.cc, horovod/common/response_cache.cc, horovod/common/stall_inspector.cc, horovod/common/tensor_queue.cc, horovod/common/thread_pool.cc, horovod/common/timeline.cc, horovod/mxnet/adapter.cc, horovod/mxnet/cuda_util.cc, horovod/mxnet/mpi_ops.cc, horovod/mxnet/tensor_util.cc, horovod/tensorflow/mpi_ops.cc, horovod/tensorflow/xla_mpi_ops.cc, horovod/torch/adapter_v2.cc, horovod/torch/cuda_util.cc, horovod/torch/handle_manager.cc, horovod/torch/mpi_ops_v2.cc, horovod/torch/ready_event.cc
+added_by: sloplint-corpus
+reason: horovod/horovod cpp source for syntax and diagnostic coverage
+modifications: unmodified subset copy

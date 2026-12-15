@@ -1,0 +1,2309 @@
+#!/usr/bin/env/python
+
+# TODO
+#   - hmm what is "normalized" boolean at KNN indexing time? -- COSINE similarity sets this to true
+#   - try turning diversity off -- faster forceMerge?  better recall?
+#   - why force merge 12X slower
+#   - why only one thread
+#   - report net concurrency utilized in the table
+#   - report total cpu for all indexing threads too
+#   - hmm how come so much faster to compute exact NN at queryStartIndex=0 than 10000, 20000?  60 sec vs ~470 sec!?
+#     - not always the first run!  sometimes 2nd run is super-fast
+
+import argparse
+import itertools
+import logging
+import mmap
+import multiprocessing
+import os
+import re
+import shlex
+import shutil
+import statistics
+import struct
+import subprocess
+import sys
+from datetime import datetime
+from pathlib import Path
+
+from constants import TOOL_LOGS_DIR
+
+logger = logging.getLogger(__name__)
+logger.setLevel(logging.INFO)
+
+log_timestamp = datetime.now().strftime("%Y%m%d-%H%M%f")
+log_base_name = f"knnPerfTest.py_{log_timestamp}"
+os.makedirs(TOOL_LOGS_DIR, exist_ok=True)
+log_path = f"{TOOL_LOGS_DIR}/{log_base_name}.log"
+console_handler = logging.StreamHandler()
+console_handler.setLevel(logging.INFO)
+logging.basicConfig(level=logging.DEBUG, format="%(levelname)s: %(message)s", handlers=[logging.FileHandler(log_path), console_handler])
+
+
+class ConsoleLogFormatter(logging.Formatter):
+  def format(self, record):  # noqa: PLR6301
+    if record.levelno <= logging.INFO:
+      return record.message
+    return f"\x1b[31m{record.levelname}: {record.message}\x1b[0m"
+
+
+console_handler.setFormatter(ConsoleLogFormatter())
+
+
+try:
+  import numpy as np  # noqa: F401  imported here so the helpful error fires at startup if env is broken
+except ImportError:
+  logger.exception("""numpy is required but not installed.
+  To fix, run from the luceneutil root directory:
+    make env
+    source .venv/bin/activate
+    python -u src/python/knnPerfTest.py
+  """)
+  raise SystemExit(1) from None
+
+import benchUtil
+import constants
+import knnExactNN
+import ps_head
+from benchUtil import GNUPLOT_PATH, PERF_EXE
+from common import getLuceneDirFromGradleProperties
+
+# posix_fadvise is linux-only; skip silently on other platforms
+_FADV_WILLNEED = getattr(os, "POSIX_FADV_WILLNEED", None)
+
+
+def _fadvise(fd, offset, length, advice):
+  # no-op on platforms without posix_fadvise (hints only, not required for correctness)
+  if hasattr(os, "posix_fadvise") and advice is not None:
+    os.posix_fadvise(fd, offset, length, advice)
+
+
+# toggle between 'pread' and 'mmap' for concurrent random vector reads when smelling vectors -- pread is
+# maybe a bit faster?
+IO_METHOD = "pread"
+# IO_METHOD = "mmap"
+
+
+def advise_will_need(file_name, offset_bytes=0, length_bytes=0):
+  """Proactively hint to the OS to load a range of file into RAM, using the configured IO_METHOD."""
+  if not os.path.exists(file_name):
+    return
+
+  file_size = os.path.getsize(file_name)
+  if length_bytes <= 0 or offset_bytes + length_bytes > file_size:
+    length_bytes = file_size - offset_bytes
+
+  if length_bytes <= 0:
+    return
+
+  with open(file_name, "rb") as f:
+    if IO_METHOD == "pread":
+      _fadvise(f.fileno(), offset_bytes, length_bytes, _FADV_WILLNEED)
+    elif IO_METHOD == "mmap":
+      # map the part of the file we need
+      mm = mmap.mmap(f.fileno(), length_bytes, offset=offset_bytes, access=mmap.ACCESS_READ)
+      try:
+        mm.madvise(mmap.MADV_WILLNEED)
+      finally:
+        mm.close()
+
+
+# see also https://share.google/aimode/IDYCxtTyGhFUwC1pX for clean-ish
+# ways to use io_uring-like async io from Python
+
+# Measure vector search recall and latency while exploring hyperparameters
+
+# SETUP:
+### Download and extract data files: Wikipedia line docs + GloVe
+# python src/python/initial_setup.py -download    OR    curl -O  https://downloads.cs.stanford.edu/nlp/data/glove.6B.zip -k
+# cd ../data
+# unzip glove.6B.zip
+# unlzma enwiki-20120502-lines-1k.txt.lzma    OR    xz enwiki-20120502-lines-1k.txt.lzma
+### Create document and task vectors
+# ./gradlew vectors-100
+#
+# change the parameters below and then run (you can still manually run this file, but using gradle command
+# below will auto recompile if you made any changes to java files in luceneutils)
+# ./gradlew runKnnPerfTest
+#
+# for the median result of n runs with the same parameters:
+# ./gradlew runKnnPerfTest -Pruns=n
+#
+# you may want to modify the following settings:
+
+# uses CPUTime sampling (newly available/experimental in Java 25, seems to work on the tasks benchmark)
+DO_PROFILING = False
+DO_PS = True
+# TODO: add macOS telemetry using vm_stat as an equivalent to vmstat
+DO_VMSTAT = benchUtil.VMSTAT_PATH is not None
+
+# precompute exact NN using numpy (multi-threaded BLAS matmul).  when False,
+# KnnGraphTester.java computes exact NN itself (slower, single-threaded Java).
+USE_NUMPY_EXACT_NN = True
+
+# Enable to also catch duplicates within the doc set or within the query set
+CHECK_DOC_DOC_DUPLICATES = False
+CHECK_QUERY_QUERY_DUPLICATES = False
+
+# Sample doc and query vectors and statistically compare their distributions to
+# detect dual-encoder model mismatch (e.g. someone re-embedded one side with a
+# different model/checkpoint).  Cheap (~seconds): computes per-dim z-scores plus
+# cross-score spread vs within-side spread.  Raises if mismatch looks severe.
+CHECK_QUERY_DOC_MODEL_CONSISTENCY = True
+QUERY_DOC_MODEL_CONSISTENCY_SAMPLE = 5000
+
+# Set this to True to use perf tool to record instructions executed and confirm SIMD
+# instructions were executed
+# TODO: how much overhead / perf impact from this?  can we always run?
+CONFIRM_SIMD_ASM_MODE = False
+
+# perf stat SIMD validation: uses hardware counters to confirm SIMD (SSE/AVX2/AVX-512)
+# is actually used during vector operations.  negligible overhead -- always on when perf
+# is available.
+DO_PERF_STAT_SIMD = PERF_EXE is not None
+
+# set this to True to collect all HNSW traversal scores and generate a histogram
+DO_HNSW_SCORE_HISTOGRAM = False
+
+# sample 1 in every N HNSW traversal scores when building the histogram (to keep HTML size reasonable)
+HNSW_SAMPLE_EVERY_N = 100
+
+# set this to True to count the strongly connected components of each graph level
+DO_STRONGLY_CONNECTED_COMPONENTS = True
+
+# set this to True to compute sampled all query x doc distances and generate a histogram
+DO_ALL_DISTANCES_HISTOGRAM = False
+
+# sample 1 in every N all-distances scores (sampling done in Java).
+# with 400K docs and 10K queries (4B distances), 1000 -> ~4M samples -> ~40 MB HTML
+ALL_DISTANCES_SAMPLE_EVERY_N = 1000
+
+if CONFIRM_SIMD_ASM_MODE and PERF_EXE is None:
+  raise RuntimeError("CONFIRM_SIMD_ASM_MODE is True but PERF_EXE is not found; install 'perf' tool and rerun?")
+
+# e.g. to compile KnnIndexer:
+#
+#   javac -d build -cp /l/trunk/lucene/core/build/libs/lucene-core-10.0.0-SNAPSHOT.jar:/l/trunk/lucene/join/build/libs/lucene-join-10.0.0-SNAPSHOT.jar src/main/knn/*.java src/main/WikiVectors.java src/main/perf/VectorDictionary.java
+#
+
+# TODO
+#  - can we expose greediness (global vs local queue exploration in KNN search) here?
+
+# set to a DBpedia OpenAI variant (e.g. "openai3-large-trunc1024d") to test those vectors instead of Cohere;
+# see run_knn_benchmark, or pass --dbpedia-variant
+DBPEDIA_VARIANTS = ("openai3-large-trunc1024d", "openai3-large-trunc1536d", "openai3-large-3072d", "ada002-1536d")
+DBPEDIA_VARIANT = None
+
+# test parameters. This script will run KnnGraphTester on every combination of these parameters
+PARAMS = {
+  "ndoc": (500_000,),
+  "maxConn": (64,),
+  "beamWidthIndex": (250,),
+  "fanout": (100,),
+  "numMergeWorker": (24,),
+  "numMergeThread": (8,),
+  "numSearchThread": (4,),
+  "encoding": ("float32",),
+  "metric": ("dot_product",),
+  "quantizeBits": (
+    1,
+    2,
+    4,
+  ),
+  "overSample": (
+    1,
+    2,
+    5,
+  ),
+  "topK": (100,),
+  "quantizeCompress": (True,),
+  "forceMerge": (True,),
+  "nquery": (10000,),
+  "rerank": (
+    True,
+    False,
+  ),
+  "rerankQuantizeBits": (32, 8, 4),
+}
+
+
+OUTPUT_HEADERS = [
+  "recall",
+  "latency(ms)",
+  "netCPU",
+  "avgCpuCount",
+  "nDoc",
+  "searchType",
+  "topK",
+  "fanout",
+  "resultSimilarity",
+  "decay",
+  "resultCount",
+  "maxConn",
+  "beamWidth",
+  "quantized",
+  "visited",
+  "index(s)",
+  "index_docs/s",
+  "merge(s)",
+  "force_merge(s)",
+  "num_segments",
+  "index_size(MB)",
+  "filterStrategy",
+  "filterSelectivity",
+  "overSample",
+  "vec_disk(MB)",
+  "vec_RAM(MB)",
+  "bp-reorder",
+  "indexType",
+  "rerank",
+]
+# TODO:  "bp",
+
+# output metrics (right-hand side of table); everything else is a hyperparameter
+_METRIC_HEADERS = {"recall", "latency(ms)", "netCPU", "avgCpuCount"}
+
+_ANSI_GREEN = "\033[32m"
+_ANSI_YELLOW = "\033[33m"
+_ANSI_RED = "\033[31m"
+_ANSI_RESET = "\033[0m"
+
+
+def _try_float(s):
+  try:
+    return float(s)
+  except (ValueError, TypeError):
+    return None
+
+
+def advance(ix, values):
+  for i in reversed(range(len(ix))):
+    # scary to rely on dict key enumeration order?  but i guess if dict never changes while we do this, it's stable?
+    param = list(values.keys())[i]
+    # print("advance " + param)
+    if type(values[param]) in (list, tuple) and ix[i] == len(values[param]) - 1:
+      ix[i] = 0
+    else:
+      ix[i] += 1
+      return True
+  return False
+
+
+import smell_vectors as _smell
+
+# default: smelling enabled; --no-smell-vectors disables it
+SMELL_VECTORS_ENABLED = True
+
+
+def smell_vectors(dim, file_name, label):
+  """Sync IO_METHOD into smell_vectors module then run the smell."""
+  _smell.IO_METHOD = IO_METHOD
+  _smell.smell_vectors(dim, file_name, label)
+
+
+# all candidate perf stat counters for SIMD validation -- probed at import time
+# to discover which ones this CPU actually supports.
+#
+# two families:
+#   fp_arith_inst_retired.*  -- counts float SIMD instructions (float32 vectors)
+#   int_vec_retired.*        -- counts integer SIMD instructions (quantized vectors)
+#                               available on Ice Lake+ (different naming on older CPUs)
+_FP_SIMD_CANDIDATE_COUNTERS = (
+  "fp_arith_inst_retired.scalar_single",
+  "fp_arith_inst_retired.128b_packed_single",
+  "fp_arith_inst_retired.256b_packed_single",
+  "fp_arith_inst_retired.512b_packed_single",
+)
+
+_INT_SIMD_CANDIDATE_COUNTERS = (
+  "int_vec_retired.128bit",
+  "int_vec_retired.256bit",
+  "int_vec_retired.512bit",
+)
+
+# label, counter name, weight (proportional to SIMD width so FP and INT are comparable)
+_FP_SIMD_LEVEL_DEFS = (
+  ("FP-scalar", "fp_arith_inst_retired.scalar_single", 1),
+  ("FP-SSE", "fp_arith_inst_retired.128b_packed_single", 4),
+  ("FP-AVX2", "fp_arith_inst_retired.256b_packed_single", 8),
+  ("FP-AVX512", "fp_arith_inst_retired.512b_packed_single", 16),
+)
+
+_INT_SIMD_LEVEL_DEFS = (
+  ("INT-SSE", "int_vec_retired.128bit", 4),
+  ("INT-AVX2", "int_vec_retired.256bit", 8),
+  ("INT-AVX512", "int_vec_retired.512bit", 16),
+)
+
+
+def _probe_perf_counter(counter):
+  """Return True if perf recognizes this counter on the current CPU."""
+  try:
+    result = subprocess.run(
+      [PERF_EXE, "stat", "-e", counter, "--", "true"],
+      capture_output=True,
+      text=True,
+      timeout=5,
+      check=False,
+    )
+    # perf exits 0 and prints the counter (possibly "<not counted>" for short
+    # commands) when the counter is valid.  it exits non-zero or prints
+    # "<not supported>" when the counter doesn't exist on this CPU.
+    return result.returncode == 0 and "<not supported>" not in result.stderr
+  except (subprocess.TimeoutExpired, OSError):
+    return False
+
+
+def _probe_simd_perf_counters():
+  """Probe which SIMD perf counters this CPU supports.
+
+  Probes each counter individually because perf refuses to run at all if any
+  counter name is unrecognized (e.g. 512b on a non-AVX-512 CPU).
+
+  Returns (available_counters, fp_levels, int_levels).
+  """
+  if PERF_EXE is None:
+    return (), (), ()
+
+  available = []
+  for counter in _FP_SIMD_CANDIDATE_COUNTERS + _INT_SIMD_CANDIDATE_COUNTERS:
+    if _probe_perf_counter(counter):
+      available.append(counter)
+
+  available_set = set(available)
+  counters = tuple(available)
+  fp_levels = tuple(t for t in _FP_SIMD_LEVEL_DEFS if t[1] in available_set)
+  int_levels = tuple(t for t in _INT_SIMD_LEVEL_DEFS if t[1] in available_set)
+  return counters, fp_levels, int_levels
+
+
+# probe once at import time
+_AVAILABLE_SIMD_COUNTERS, FP_SIMD_LEVELS, INT_SIMD_LEVELS = _probe_simd_perf_counters()
+if _AVAILABLE_SIMD_COUNTERS:
+  fp_names = [c for c in _AVAILABLE_SIMD_COUNTERS if c.startswith("fp_")]
+  int_names = [c for c in _AVAILABLE_SIMD_COUNTERS if c.startswith("int_")]
+  parts = []
+  if fp_names:
+    parts.append(f"FP: {', '.join(fp_names)}")
+  if int_names:
+    parts.append(f"INT: {', '.join(int_names)}")
+  logger.info("perf SIMD counters available: %s", "; ".join(parts))
+  if not int_names:
+    logger.info("integer SIMD counters (int_vec_retired.*) not available on this CPU; quantized runs will only show FP counters")
+elif DO_PERF_STAT_SIMD:
+  logger.warning("perf SIMD counters not available on this CPU; disabling SIMD validation")
+  DO_PERF_STAT_SIMD = False
+
+
+def wrap_cmd_with_perf_stat_simd(cmd, output_file):
+  """Prepend perf stat with SIMD counters to a command, writing stats to output_file."""
+  return [
+    PERF_EXE,
+    "stat",
+    "-o",
+    output_file,
+    "-e",
+    ",".join(_AVAILABLE_SIMD_COUNTERS),
+    "--",
+  ] + cmd
+
+
+def parse_perf_stat_file(path):
+  """Parse a perf stat output file and return dict of counter_name -> count (int).
+
+  Returns empty dict if file is missing or unparseable.
+  """
+  result = {}
+  try:
+    text = Path(path).read_text()
+  except OSError:
+    return result
+  for line in text.splitlines():
+    # format: "     12,345,678      cpu_core/fp_arith_inst_retired.256b_packed_single/    (88.34%)"
+    # or:     "     12345678      fp_arith_inst_retired.256b_packed_single"
+    # or:     "     12345678      int_vec_retired.256bit"
+    m = re.match(r"^\s+([\d,]+)\s+(?:\S+/)?((?:fp_arith_inst_retired|int_vec_retired)\.\S+?)(?:/|\s)", line)
+    if m:
+      count = int(m.group(1).replace(",", ""))
+      counter = m.group(2)
+      result[counter] = count
+  return result
+
+
+def _summarize_levels(counters, level_defs):
+  """Compute per-level breakdown for a set of SIMD level defs.
+
+  Returns (parts_list, total_ops, dominant_label) where parts_list has
+  (label, count, ops) tuples for levels with count > 0.
+  """
+  parts = []
+  total_ops = 0
+  dominant_label = None
+  dominant_ops = 0
+  for label, counter, ops_per_insn in level_defs:
+    count = counters.get(counter, 0)
+    ops = count * ops_per_insn
+    total_ops += ops
+    if count > 0:
+      parts.append((label, count, ops))
+    if ops > dominant_ops:
+      dominant_ops = ops
+      dominant_label = label
+  return parts, total_ops, dominant_label
+
+
+def format_simd_report(counters, is_quantized=False):
+  """Format a one-line SIMD usage summary from parsed perf stat counters.
+
+  Combines FP (fp_arith_inst_retired) and integer (int_vec_retired) counters
+  into a single flat percentage breakdown weighted by SIMD width, so all
+  percentages sum to 100%.
+
+  Returns (report_string, dominant_level) where dominant_level is
+  "FP-scalar", "FP-SSE", "FP-AVX2", "FP-AVX512",
+  "INT-SSE", "INT-AVX2", "INT-AVX512", or "none".
+  """
+  if not counters:
+    return "SIMD: no perf data", "none"
+
+  all_levels = list(FP_SIMD_LEVELS) + list(INT_SIMD_LEVELS)
+  all_parts, grand_total, dominant = _summarize_levels(counters, all_levels)
+
+  if grand_total == 0:
+    if is_quantized and not INT_SIMD_LEVELS:
+      return "SIMD: no FP instructions (expected for quantized); integer SIMD counters not available on this CPU", "none"
+    return "SIMD: no instructions detected", "none"
+
+  pct_parts = []
+  for label, _count, ops in all_parts:
+    pct_parts.append(f"{label} {100.0 * ops / grand_total:.1f}%")
+
+  report = f"SIMD: {' | '.join(pct_parts)} (dominant: {dominant})"
+
+  # warn only when the relevant family shows no SIMD
+  if dominant == "FP-scalar" and not is_quantized:
+    report += " WARNING: no SIMD vectorization detected!"
+  elif is_quantized and not any(label.startswith("INT-") for label, _, _ in all_parts):
+    if not INT_SIMD_LEVELS:
+      report += " (int_vec_retired counters not available on this CPU)"
+    else:
+      report += " WARNING: no integer SIMD detected!"
+
+  return report, dominant
+
+
+def get_unique_log_name(log_path, sub_tool):
+  log_dir_name, log_base_name = log_path
+  upto = 0
+  while True:
+    log_file_name = f"{log_dir_name}/{log_base_name}-{sub_tool}"
+    if upto > 0:
+      log_file_name += f"-{upto}"
+    log_file_name += ".log"
+    if not os.path.exists(log_file_name):
+      return log_file_name
+    upto += 1
+
+
+def print_run_summary(values):
+  options = []
+  fixed = []
+  combos = 1
+
+  # print these important params first, in this order:
+  print_order = ["forceMerge", "ndoc", "nquery", "topK", "quantizeBits"]
+  key_to_ord = {}
+  other_keys = []
+
+  max_key_len = 0
+
+  for key, value in values.items():
+    max_key_len = max(max_key_len, len(key))
+    try:
+      key_ord = print_order.index(key)
+    except ValueError:
+      other_keys.append(key)
+
+  for key_ord, key in enumerate(print_order):
+    key_to_ord[key] = key_ord
+  other_keys.sort()
+  for key_ord, key in enumerate(other_keys):
+    key_to_ord[key] = len(print_order) + key_ord
+  ord_to_key = [-1] * len(key_to_ord)
+  for key, key_ord in key_to_ord.items():
+    ord_to_key[key_ord] = key
+
+  for key in ord_to_key:
+    value = values[key]
+    if len(value) > 1:
+      # yay, it turns out you can nest {...} in f-strings!
+      options.append(f"  {key:<{max_key_len}s}: {','.join(str(v) for v in value)}")
+      combos *= len(value)
+    else:
+      # yay, it turns out you can nest {...} in f-strings!
+      fixed.append(f"  {key:<{max_key_len}s}: {value[0]}")
+
+  msg = ""
+  for s in options:
+    msg += s + "\n"
+  for s in fixed:
+    msg += s + "\n"
+  if len(options) == 0:
+    assert combos == 1
+    logger.info("will run single warmup+test with these params:\n%s", msg)
+  else:
+    logger.info("will run %s total warmups+tests with all combinations of:\n%s", combos, msg)
+
+
+METRIC_LABELS = {
+  "dot_product": ("dot_product similarity", "higher --->"),
+  "angular": ("dot_product similarity", "higher --->"),
+  "cosine": ("cosine similarity", "higher --->"),
+  "euclidean": ("euclidean distance", "<--- lower"),
+  "mip": ("max inner product", "higher --->"),
+}
+
+
+def generate_exact_nn_histogram(scores_path, output_dir, log_base_name, metric=None):
+  """Read the binary exact NN scores file and generate an HTML histogram using Google Charts."""
+  if not os.path.exists(scores_path):
+    logger.warning("exact NN scores file not found: %s", scores_path)
+    return
+
+  file_size = os.path.getsize(scores_path)
+  num_floats = file_size // 4
+  if num_floats == 0:
+    logger.warning("exact NN scores file is empty")
+    return
+
+  all_scores = struct.unpack(f"<{num_floats}f", Path(scores_path).read_bytes())
+
+  metric_name, direction = METRIC_LABELS.get(metric or "", ("similarity score", ""))
+
+  min_score = min(all_scores)
+  max_score = max(all_scores)
+
+  if min_score == max_score:
+    logger.warning("all exact NN scores are identical (%s); skipping histogram", min_score)
+    return
+
+  # Sort scores so JS can use binary search for fast range queries
+  sorted_scores = sorted(all_scores)
+
+  # Emit as a compact JSON array (6 decimal places keeps file reasonable)
+  scores_js_lines = []
+  chunk_size = 500
+  for i in range(0, len(sorted_scores), chunk_size):
+    chunk = sorted_scores[i : i + chunk_size]
+    scores_js_lines.append(",".join(f"{s:.6f}" for s in chunk))
+  scores_js = ",\n".join(scores_js_lines)
+
+  html = f"""<!DOCTYPE html>
+<html>
+  <head>
+    <script type="text/javascript" src="https://www.google.com/jsapi"></script>
+    <script type="text/javascript">
+      google.load("visualization", "1", {{packages:["corechart"]}});
+      google.setOnLoadCallback(init);
+
+      // sorted scores for fast range queries via binary search
+      var scores = [
+{scores_js}
+      ];
+      var globalMin = {min_score:.6f};
+      var globalMax = {max_score:.6f};
+      var curMin = globalMin;
+      var curMax = globalMax;
+      var chart, chartDiv;
+      var zoomStack = [];
+
+      function lowerBound(arr, val) {{
+        var lo = 0, hi = arr.length;
+        while (lo < hi) {{
+          var mid = (lo + hi) >> 1;
+          if (arr[mid] < val) lo = mid + 1; else hi = mid;
+        }}
+        return lo;
+      }}
+
+      function buildHistogram(lo, hi, numBins) {{
+        var range = hi - lo;
+        var binWidth = range / numBins;
+        var bins = new Array(numBins).fill(0);
+        var startIdx = lowerBound(scores, lo);
+        var endIdx = lowerBound(scores, hi);
+        var count = 0;
+        for (var i = startIdx; i < scores.length && scores[i] <= hi; i++) {{
+          var idx = Math.floor((scores[i] - lo) / binWidth);
+          if (idx >= numBins) idx = numBins - 1;
+          if (idx < 0) idx = 0;
+          bins[idx]++;
+          count++;
+        }}
+        return {{bins: bins, binWidth: binWidth, count: count}};
+      }}
+
+      function drawChart(lo, hi) {{
+        var numBins = 50;
+        var h = buildHistogram(lo, hi, numBins);
+        var rows = [['{metric_name} ({direction})', 'Count']];
+        for (var i = 0; i < numBins; i++) {{
+          var center = lo + (i + 0.5) * h.binWidth;
+          rows.push([center, h.bins[i]]);
+        }}
+        var data = google.visualization.arrayToDataTable(rows);
+
+        var zoomLabel = (lo === globalMin && hi === globalMax) ? '' : ' [zoomed]';
+        var options = {{
+          title: 'Exact NN {metric_name} distribution (' + h.count + ' of {num_floats} scores)' + zoomLabel,
+          legend: {{position: 'none'}},
+          hAxis: {{
+            title: '{metric_name} ({direction})',
+            viewWindow: {{min: lo, max: hi}}
+          }},
+          vAxis: {{title: 'Count'}},
+          bar: {{groupWidth: '95%'}},
+          chartArea: {{left: 80, right: 20, top: 40, bottom: 60}}
+        }};
+
+        chart.draw(data, options);
+        document.getElementById('info').innerHTML =
+          'Range: ' + lo.toFixed(6) + ' .. ' + hi.toFixed(6) +
+          ' &nbsp; Bin width: ' + h.binWidth.toFixed(6) +
+          ' &nbsp; Scores in view: ' + h.count;
+      }}
+
+      function init() {{
+        chartDiv = document.getElementById('chart_div');
+        chart = new google.visualization.ColumnChart(chartDiv);
+        drawChart(globalMin, globalMax);
+
+        // drag-to-zoom
+        var dragStart = null;
+        var overlay = document.getElementById('overlay');
+
+        chartDiv.addEventListener('mousedown', function(e) {{
+          var rect = chartDiv.getBoundingClientRect();
+          dragStart = {{x: e.clientX - rect.left, clientX: e.clientX}};
+          overlay.style.left = dragStart.x + 'px';
+          overlay.style.width = '0px';
+          overlay.style.display = 'block';
+        }});
+
+        chartDiv.addEventListener('mousemove', function(e) {{
+          if (!dragStart) return;
+          var rect = chartDiv.getBoundingClientRect();
+          var curX = e.clientX - rect.left;
+          var left = Math.min(dragStart.x, curX);
+          var width = Math.abs(curX - dragStart.x);
+          overlay.style.left = left + 'px';
+          overlay.style.width = width + 'px';
+        }});
+
+        chartDiv.addEventListener('mouseup', function(e) {{
+          if (!dragStart) return;
+          overlay.style.display = 'none';
+          var rect = chartDiv.getBoundingClientRect();
+          var endX = e.clientX - rect.left;
+          var x0 = Math.min(dragStart.x, endX);
+          var x1 = Math.max(dragStart.x, endX);
+          dragStart = null;
+
+          // need at least 5px drag to count as zoom
+          if (x1 - x0 < 5) return;
+
+          var cli = chart.getChartLayoutInterface();
+          var val0 = cli.getHAxisValue(x0);
+          var val1 = cli.getHAxisValue(x1);
+          if (val0 === null || val1 === null) return;
+          var newMin = Math.max(Math.min(val0, val1), globalMin);
+          var newMax = Math.min(Math.max(val0, val1), globalMax);
+          if (newMax - newMin < (globalMax - globalMin) * 0.001) return;
+
+          zoomStack.push({{min: curMin, max: curMax}});
+          curMin = newMin;
+          curMax = newMax;
+          drawChart(curMin, curMax);
+          document.getElementById('resetBtn').style.display = 'inline';
+          document.getElementById('backBtn').style.display = 'inline';
+        }});
+
+        document.getElementById('resetBtn').addEventListener('click', function() {{
+          zoomStack = [];
+          curMin = globalMin;
+          curMax = globalMax;
+          drawChart(curMin, curMax);
+          this.style.display = 'none';
+          document.getElementById('backBtn').style.display = 'none';
+        }});
+
+        document.getElementById('backBtn').addEventListener('click', function() {{
+          if (zoomStack.length === 0) return;
+          var prev = zoomStack.pop();
+          curMin = prev.min;
+          curMax = prev.max;
+          drawChart(curMin, curMax);
+          if (zoomStack.length === 0) {{
+            document.getElementById('resetBtn').style.display = 'none';
+            this.style.display = 'none';
+          }}
+        }});
+      }}
+    </script>
+    <style>
+      #chart_container {{ position: relative; width: 1200px; height: 600px; }}
+      #chart_div {{ width: 100%; height: 100%; }}
+      #overlay {{ position: absolute; top: 0; height: 100%; background: rgba(66,133,244,0.15);
+                  border-left: 1px solid rgba(66,133,244,0.5); border-right: 1px solid rgba(66,133,244,0.5);
+                  display: none; pointer-events: none; z-index: 10; }}
+      button {{ margin: 4px 4px 4px 0; padding: 4px 12px; }}
+    </style>
+  </head>
+  <body>
+    <div id="chart_container">
+      <div id="chart_div"></div>
+      <div id="overlay"></div>
+    </div>
+    <button id="backBtn" style="display:none">Back</button>
+    <button id="resetBtn" style="display:none">Reset zoom</button>
+    <p id="info"></p>
+    <p style="color:#888">Click and drag on the chart to zoom in. Source: {scores_path}</p>
+  </body>
+</html>
+"""
+  output_file = f"{output_dir}/{log_base_name}-knnDistanceHistogram.html"
+  Path(output_file).write_text(html)
+  logger.info("Wrote exact NN distance histogram to %s", output_file)
+
+
+def generate_all_distances_histogram(scores_path, output_dir, log_base_name, metric=None, sample_every_n=None):
+  """Read the sampled all-distances binary file and generate an HTML histogram.
+
+  The binary format is raw little-endian float32 scores (no per-query structure).
+  """
+  if not os.path.exists(scores_path):
+    logger.warning("all-distances scores file not found: %s", scores_path)
+    return
+
+  file_size = os.path.getsize(scores_path)
+  num_floats = file_size // 4
+  if num_floats == 0:
+    logger.warning("all-distances scores file is empty")
+    return
+
+  all_scores = struct.unpack(f"<{num_floats}f", Path(scores_path).read_bytes())
+
+  sample_label = ""
+  if sample_every_n is not None:
+    sample_label = f" (sampled 1-in-{sample_every_n})"
+
+  metric_name, direction = METRIC_LABELS.get(metric or "", ("similarity score", ""))
+
+  min_score = min(all_scores)
+  max_score = max(all_scores)
+
+  if min_score == max_score:
+    logger.warning("all distances scores are identical (%s); skipping histogram", min_score)
+    return
+
+  sorted_scores = sorted(all_scores)
+
+  scores_js_lines = []
+  chunk_size = 500
+  for i in range(0, len(sorted_scores), chunk_size):
+    chunk = sorted_scores[i : i + chunk_size]
+    scores_js_lines.append(",".join(f"{s:.6f}" for s in chunk))
+  scores_js = ",\n".join(scores_js_lines)
+
+  html = f"""<!DOCTYPE html>
+<html>
+  <head>
+    <script type="text/javascript" src="https://www.google.com/jsapi"></script>
+    <script type="text/javascript">
+      google.load("visualization", "1", {{packages:["corechart"]}});
+      google.setOnLoadCallback(init);
+
+      var scores = [
+{scores_js}
+      ];
+      var globalMin = {min_score:.6f};
+      var globalMax = {max_score:.6f};
+      var curMin = globalMin;
+      var curMax = globalMax;
+      var chart, chartDiv;
+      var zoomStack = [];
+
+      function lowerBound(arr, val) {{
+        var lo = 0, hi = arr.length;
+        while (lo < hi) {{
+          var mid = (lo + hi) >> 1;
+          if (arr[mid] < val) lo = mid + 1; else hi = mid;
+        }}
+        return lo;
+      }}
+
+      function buildHistogram(lo, hi, numBins) {{
+        var range = hi - lo;
+        var binWidth = range / numBins;
+        var bins = new Array(numBins).fill(0);
+        var startIdx = lowerBound(scores, lo);
+        var count = 0;
+        for (var i = startIdx; i < scores.length && scores[i] <= hi; i++) {{
+          var idx = Math.floor((scores[i] - lo) / binWidth);
+          if (idx >= numBins) idx = numBins - 1;
+          if (idx < 0) idx = 0;
+          bins[idx]++;
+          count++;
+        }}
+        return {{bins: bins, binWidth: binWidth, count: count}};
+      }}
+
+      function drawChart(lo, hi) {{
+        var numBins = 50;
+        var h = buildHistogram(lo, hi, numBins);
+        var rows = [['{metric_name} ({direction})', 'Count']];
+        for (var i = 0; i < numBins; i++) {{
+          var center = lo + (i + 0.5) * h.binWidth;
+          rows.push([center, h.bins[i]]);
+        }}
+        var data = google.visualization.arrayToDataTable(rows);
+
+        var zoomLabel = (lo === globalMin && hi === globalMax) ? '' : ' [zoomed]';
+        var options = {{
+          title: 'All query x doc distances{sample_label} (' + h.count + ' of {num_floats} scores)' + zoomLabel,
+          legend: {{position: 'none'}},
+          hAxis: {{
+            title: '{metric_name} ({direction})',
+            viewWindow: {{min: lo, max: hi}}
+          }},
+          vAxis: {{title: 'Count'}},
+          bar: {{groupWidth: '95%'}},
+          chartArea: {{left: 80, right: 20, top: 40, bottom: 60}}
+        }};
+
+        chart.draw(data, options);
+        document.getElementById('info').innerHTML =
+          'Range: ' + lo.toFixed(6) + ' .. ' + hi.toFixed(6) +
+          ' &nbsp; Bin width: ' + h.binWidth.toFixed(6) +
+          ' &nbsp; Scores in view: ' + h.count;
+      }}
+
+      function init() {{
+        chartDiv = document.getElementById('chart_div');
+        chart = new google.visualization.ColumnChart(chartDiv);
+        drawChart(globalMin, globalMax);
+
+        var dragStart = null;
+        var overlay = document.getElementById('overlay');
+
+        chartDiv.addEventListener('mousedown', function(e) {{
+          var rect = chartDiv.getBoundingClientRect();
+          dragStart = {{x: e.clientX - rect.left, clientX: e.clientX}};
+          overlay.style.left = dragStart.x + 'px';
+          overlay.style.width = '0px';
+          overlay.style.display = 'block';
+        }});
+
+        chartDiv.addEventListener('mousemove', function(e) {{
+          if (!dragStart) return;
+          var rect = chartDiv.getBoundingClientRect();
+          var curX = e.clientX - rect.left;
+          var left = Math.min(dragStart.x, curX);
+          var width = Math.abs(curX - dragStart.x);
+          overlay.style.left = left + 'px';
+          overlay.style.width = width + 'px';
+        }});
+
+        chartDiv.addEventListener('mouseup', function(e) {{
+          if (!dragStart) return;
+          overlay.style.display = 'none';
+          var rect = chartDiv.getBoundingClientRect();
+          var endX = e.clientX - rect.left;
+          var x0 = Math.min(dragStart.x, endX);
+          var x1 = Math.max(dragStart.x, endX);
+          dragStart = null;
+
+          if (x1 - x0 < 5) return;
+
+          var cli = chart.getChartLayoutInterface();
+          var val0 = cli.getHAxisValue(x0);
+          var val1 = cli.getHAxisValue(x1);
+          if (val0 === null || val1 === null) return;
+          var newMin = Math.max(Math.min(val0, val1), globalMin);
+          var newMax = Math.min(Math.max(val0, val1), globalMax);
+          if (newMax - newMin < (globalMax - globalMin) * 0.001) return;
+
+          zoomStack.push({{min: curMin, max: curMax}});
+          curMin = newMin;
+          curMax = newMax;
+          drawChart(curMin, curMax);
+          document.getElementById('resetBtn').style.display = 'inline';
+          document.getElementById('backBtn').style.display = 'inline';
+        }});
+
+        document.getElementById('resetBtn').addEventListener('click', function() {{
+          zoomStack = [];
+          curMin = globalMin;
+          curMax = globalMax;
+          drawChart(curMin, curMax);
+          this.style.display = 'none';
+          document.getElementById('backBtn').style.display = 'none';
+        }});
+
+        document.getElementById('backBtn').addEventListener('click', function() {{
+          if (zoomStack.length === 0) return;
+          var prev = zoomStack.pop();
+          curMin = prev.min;
+          curMax = prev.max;
+          drawChart(curMin, curMax);
+          if (zoomStack.length === 0) {{
+            document.getElementById('resetBtn').style.display = 'none';
+            this.style.display = 'none';
+          }}
+        }});
+      }}
+    </script>
+    <style>
+      #chart_container {{ position: relative; width: 1200px; height: 600px; }}
+      #chart_div {{ width: 100%; height: 100%; }}
+      #overlay {{ position: absolute; top: 0; height: 100%; background: rgba(66,133,244,0.15);
+                  border-left: 1px solid rgba(66,133,244,0.5); border-right: 1px solid rgba(66,133,244,0.5);
+                  display: none; pointer-events: none; z-index: 10; }}
+      button {{ margin: 4px 4px 4px 0; padding: 4px 12px; }}
+    </style>
+  </head>
+  <body>
+    <div id="chart_container">
+      <div id="chart_div"></div>
+      <div id="overlay"></div>
+    </div>
+    <button id="backBtn" style="display:none">Back</button>
+    <button id="resetBtn" style="display:none">Reset zoom</button>
+    <p id="info"></p>
+    <p style="color:#888">Click and drag on the chart to zoom in. Source: {scores_path}</p>
+  </body>
+</html>
+"""
+  output_file = f"{output_dir}/{log_base_name}-allDistancesHistogram.html"
+  Path(output_file).write_text(html)
+  logger.info("Wrote all-distances histogram to %s", output_file)
+
+
+def generate_hnsw_traversal_histogram(scores_path, output_dir, log_base_name, metric=None):
+  """Read the HNSW traversal scores binary file and generate an HTML histogram.
+
+  The binary format is: for each query, a little-endian int32 count followed
+  by that many little-endian float32 scores.
+  """
+  if not os.path.exists(scores_path):
+    logger.warning("HNSW traversal scores file not found: %s", scores_path)
+    return
+
+  all_scores = []
+  total_scores = 0
+  data = Path(scores_path).read_bytes()
+
+  offset = 0
+  while offset < len(data):
+    count = struct.unpack_from("<i", data, offset)[0]
+    offset += 4
+    scores = struct.unpack_from(f"<{count}f", data, offset)
+    offset += count * 4
+    total_scores += count
+    all_scores.extend(scores[::HNSW_SAMPLE_EVERY_N])
+
+  num_sampled = len(all_scores)
+  logger.info("HNSW traversal: %s total scores, sampled 1-in-%s -> %s scores for histogram", total_scores, HNSW_SAMPLE_EVERY_N, num_sampled)
+  if num_sampled == 0:
+    logger.warning("HNSW traversal scores file is empty")
+    return
+
+  metric_name, direction = METRIC_LABELS.get(metric or "", ("similarity score", ""))
+
+  min_score = min(all_scores)
+  max_score = max(all_scores)
+
+  if min_score == max_score:
+    logger.warning("all HNSW traversal scores are identical (%s); skipping histogram", min_score)
+    return
+
+  sorted_scores = sorted(all_scores)
+
+  scores_js_lines = []
+  chunk_size = 500
+  for i in range(0, len(sorted_scores), chunk_size):
+    chunk = sorted_scores[i : i + chunk_size]
+    scores_js_lines.append(",".join(f"{s:.6f}" for s in chunk))
+  scores_js = ",\n".join(scores_js_lines)
+
+  html = f"""<!DOCTYPE html>
+<html>
+  <head>
+    <script type="text/javascript" src="https://www.google.com/jsapi"></script>
+    <script type="text/javascript">
+      google.load("visualization", "1", {{packages:["corechart"]}});
+      google.setOnLoadCallback(init);
+
+      var scores = [
+{scores_js}
+      ];
+      var globalMin = {min_score:.6f};
+      var globalMax = {max_score:.6f};
+      var curMin = globalMin;
+      var curMax = globalMax;
+      var chart, chartDiv;
+      var zoomStack = [];
+
+      function lowerBound(arr, val) {{
+        var lo = 0, hi = arr.length;
+        while (lo < hi) {{
+          var mid = (lo + hi) >> 1;
+          if (arr[mid] < val) lo = mid + 1; else hi = mid;
+        }}
+        return lo;
+      }}
+
+      function buildHistogram(lo, hi, numBins) {{
+        var range = hi - lo;
+        var binWidth = range / numBins;
+        var bins = new Array(numBins).fill(0);
+        var startIdx = lowerBound(scores, lo);
+        var count = 0;
+        for (var i = startIdx; i < scores.length && scores[i] <= hi; i++) {{
+          var idx = Math.floor((scores[i] - lo) / binWidth);
+          if (idx >= numBins) idx = numBins - 1;
+          if (idx < 0) idx = 0;
+          bins[idx]++;
+          count++;
+        }}
+        return {{bins: bins, binWidth: binWidth, count: count}};
+      }}
+
+      function drawChart(lo, hi) {{
+        var numBins = 50;
+        var h = buildHistogram(lo, hi, numBins);
+        var rows = [['{metric_name} ({direction})', 'Count']];
+        for (var i = 0; i < numBins; i++) {{
+          var center = lo + (i + 0.5) * h.binWidth;
+          rows.push([center, h.bins[i]]);
+        }}
+        var data = google.visualization.arrayToDataTable(rows);
+
+        var zoomLabel = (lo === globalMin && hi === globalMax) ? '' : ' [zoomed]';
+        var options = {{
+          title: 'HNSW traversal {metric_name} distribution (' + h.count + ' of {num_sampled} sampled from {total_scores} total, 1-in-{HNSW_SAMPLE_EVERY_N})' + zoomLabel,
+          legend: {{position: 'none'}},
+          hAxis: {{
+            title: '{metric_name} ({direction})',
+            viewWindow: {{min: lo, max: hi}}
+          }},
+          vAxis: {{title: 'Count'}},
+          bar: {{groupWidth: '95%'}},
+          chartArea: {{left: 80, right: 20, top: 40, bottom: 60}}
+        }};
+
+        chart.draw(data, options);
+        document.getElementById('info').innerHTML =
+          'Range: ' + lo.toFixed(6) + ' .. ' + hi.toFixed(6) +
+          ' &nbsp; Bin width: ' + h.binWidth.toFixed(6) +
+          ' &nbsp; Scores in view: ' + h.count;
+      }}
+
+      function init() {{
+        chartDiv = document.getElementById('chart_div');
+        chart = new google.visualization.ColumnChart(chartDiv);
+        drawChart(globalMin, globalMax);
+
+        var dragStart = null;
+        var overlay = document.getElementById('overlay');
+
+        chartDiv.addEventListener('mousedown', function(e) {{
+          var rect = chartDiv.getBoundingClientRect();
+          dragStart = {{x: e.clientX - rect.left, clientX: e.clientX}};
+          overlay.style.left = dragStart.x + 'px';
+          overlay.style.width = '0px';
+          overlay.style.display = 'block';
+        }});
+
+        chartDiv.addEventListener('mousemove', function(e) {{
+          if (!dragStart) return;
+          var rect = chartDiv.getBoundingClientRect();
+          var curX = e.clientX - rect.left;
+          var left = Math.min(dragStart.x, curX);
+          var width = Math.abs(curX - dragStart.x);
+          overlay.style.left = left + 'px';
+          overlay.style.width = width + 'px';
+        }});
+
+        chartDiv.addEventListener('mouseup', function(e) {{
+          if (!dragStart) return;
+          overlay.style.display = 'none';
+          var rect = chartDiv.getBoundingClientRect();
+          var endX = e.clientX - rect.left;
+          var x0 = Math.min(dragStart.x, endX);
+          var x1 = Math.max(dragStart.x, endX);
+          dragStart = null;
+
+          if (x1 - x0 < 5) return;
+
+          var cli = chart.getChartLayoutInterface();
+          var val0 = cli.getHAxisValue(x0);
+          var val1 = cli.getHAxisValue(x1);
+          if (val0 === null || val1 === null) return;
+          var newMin = Math.max(Math.min(val0, val1), globalMin);
+          var newMax = Math.min(Math.max(val0, val1), globalMax);
+          if (newMax - newMin < (globalMax - globalMin) * 0.001) return;
+
+          zoomStack.push({{min: curMin, max: curMax}});
+          curMin = newMin;
+          curMax = newMax;
+          drawChart(curMin, curMax);
+          document.getElementById('resetBtn').style.display = 'inline';
+          document.getElementById('backBtn').style.display = 'inline';
+        }});
+
+        document.getElementById('resetBtn').addEventListener('click', function() {{
+          zoomStack = [];
+          curMin = globalMin;
+          curMax = globalMax;
+          drawChart(curMin, curMax);
+          this.style.display = 'none';
+          document.getElementById('backBtn').style.display = 'none';
+        }});
+
+        document.getElementById('backBtn').addEventListener('click', function() {{
+          if (zoomStack.length === 0) return;
+          var prev = zoomStack.pop();
+          curMin = prev.min;
+          curMax = prev.max;
+          drawChart(curMin, curMax);
+          if (zoomStack.length === 0) {{
+            document.getElementById('resetBtn').style.display = 'none';
+            this.style.display = 'none';
+          }}
+        }});
+      }}
+    </script>
+    <style>
+      #chart_container {{ position: relative; width: 1200px; height: 600px; }}
+      #chart_div {{ width: 100%; height: 100%; }}
+      #overlay {{ position: absolute; top: 0; height: 100%; background: rgba(66,133,244,0.15);
+                  border-left: 1px solid rgba(66,133,244,0.5); border-right: 1px solid rgba(66,133,244,0.5);
+                  display: none; pointer-events: none; z-index: 10; }}
+      button {{ margin: 4px 4px 4px 0; padding: 4px 12px; }}
+    </style>
+  </head>
+  <body>
+    <div id="chart_container">
+      <div id="chart_div"></div>
+      <div id="overlay"></div>
+    </div>
+    <button id="backBtn" style="display:none">Back</button>
+    <button id="resetBtn" style="display:none">Reset zoom</button>
+    <p id="info"></p>
+    <p style="color:#888">Click and drag on the chart to zoom in. Source: {scores_path}</p>
+    <p style="color:#888">These are all scores computed during HNSW graph traversal, not just the final top-K results.</p>
+  </body>
+</html>
+"""
+  output_file = f"{output_dir}/{log_base_name}-hnswTraversalHistogram.html"
+  Path(output_file).write_text(html)
+  logger.info("Wrote HNSW traversal score histogram to %s", output_file)
+
+
+def precompute_exact_nn(values, dim, doc_vectors, query_vectors):
+  """Precompute exact nearest neighbors using numpy for all parameter combinations."""
+  ndoc = values.get("ndoc", (1000,))
+  nquery = values.get("nquery", (1000,))
+  metrics = values.get("metric", ("dot_product",))
+  top_ks = values.get("topK", (100,))
+  query_start_indices = values.get("queryStartIndex", (0,))
+  encodings = values.get("encoding", ("float32",))
+
+  # wrap scalar values
+  if not isinstance(ndoc, (tuple, list)):
+    ndoc = (ndoc,)
+  if not isinstance(nquery, (tuple, list)):
+    nquery = (nquery,)
+  if not isinstance(metrics, (tuple, list)):
+    metrics = (metrics,)
+  if not isinstance(top_ks, (tuple, list)):
+    top_ks = (top_ks,)
+  if not isinstance(query_start_indices, (tuple, list)):
+    query_start_indices = (query_start_indices,)
+  if not isinstance(encodings, (tuple, list)):
+    encodings = (encodings,)
+
+  combos = list(itertools.product(ndoc, nquery, metrics, top_ks, query_start_indices, encodings))
+  logger.info("precomputing exact NN for %s parameter combination(s) using numpy...", len(combos))
+  knnExactNN.check_blas_config()
+  for ndoc, nquery, metric, top_k, query_start_index, encoding in combos:
+    knnExactNN.run_one(doc_vectors, query_vectors, dim, ndoc, nquery, metric, top_k, query_start_index, encoding)
+
+
+def run_knn_benchmark(checkout, values, log_path):
+  indexes = [0] * len(values.keys())
+  indexes[-1] = -1
+  args = []
+  # dim = 100
+  # doc_vectors = "%s/lucene_util/tasks/enwiki-20120502-lines-1k-100d.vec" % constants.BASE_DIR
+  # query_vectors = "%s/lucene_util/tasks/vector-task-100d.vec" % constants.BASE_DIR
+
+  # Cohere Wikipedia en vectors - see cohere-v3-README.txt -- download your copy with "initial_setup.py -download"
+  v3 = True
+
+  # DBpedia OpenAI vectors (950K docs, 50K queries) - see dbpedia-openai3-README.txt.  Set to one of
+  # the variants below to use them instead of Cohere; download your copy with e.g.:
+  #
+  #   python src/python/initial_setup.py --dbpedia trunc1024d
+  #
+  # all variants are unit-length so use "metric": ("dot_product",), and keep ndoc <= 950_000 and
+  # nquery <= 50_000.  Lucene's default max is 1024 dims; KnnGraphTester raises it (HighDimsKnnVectorsFormat)
+  # so the 1536d and 3072d variants work too.  You can also pick a variant with --dbpedia-variant.
+  dbpedia_variant = DBPEDIA_VARIANT
+  # dbpedia_variant = "openai3-large-trunc1024d"  # text-embedding-3-large, first 1024 dims, re-normalized
+  # dbpedia_variant = "openai3-large-trunc1536d"  # text-embedding-3-large, first 1536 dims, re-normalized
+  # dbpedia_variant = "openai3-large-3072d"       # text-embedding-3-large, full 3072 dims
+  # dbpedia_variant = "ada002-1536d"              # text-embedding-ada-002
+
+  beastly = os.path.exists("/l/logs.nightly")
+
+  data_path = f"{constants.BASE_DIR}/data"
+  if dbpedia_variant is not None:
+    dim = int(re.search(r"(\d+)d$", dbpedia_variant).group(1))
+    # use the original copy on hosts that have it, else your download in ../data
+    dbpedia_path = "/lucenedata/qdrant/dbpedia-openai3"
+    if not os.path.exists(f"{dbpedia_path}/dbpedia-{dbpedia_variant}.docs.vec"):
+      dbpedia_path = data_path
+    doc_vectors = f"{dbpedia_path}/dbpedia-{dbpedia_variant}.docs.vec"
+    query_vectors = f"{dbpedia_path}/dbpedia-{dbpedia_variant}.queries.vec"
+  elif v3:
+    dim = 1024
+    if beastly:
+      doc_vectors = "/lucenedata/enwiki/cohere-v3/cohere-v3-wikipedia-en-scattered-1024d.docs.vec"
+      query_vectors = "/lucenedata/enwiki/cohere-v3/cohere-v3-wikipedia-en-scattered-1024d.queries.vec"
+    else:
+      doc_vectors = f"{data_path}/cohere-v3-wikipedia-en-scattered-1024d.docs.first1M.vec"
+      query_vectors = f"{data_path}/cohere-v3-wikipedia-en-scattered-1024d.queries.first200K.vec"
+  else:
+    dim = 768
+    doc_vectors = f"{data_path}/cohere-wikipedia-docs-{dim}d.vec"
+    query_vectors = f"{data_path}/cohere-wikipedia-queries-{dim}d.vec"
+
+  # parentJoin_meta_file = f"{constants.BASE_DIR}/data/{'cohere-wikipedia'}-metadata.csv"
+
+  # doc_vectors = '/lucenedata/enwiki/enwiki-20120502-lines-1k-mpnet.vec'
+  # query_vectors = '/lucenedata/enwiki/enwiki-20120502.mpnet.vec'
+  # dim = 384
+  # doc_vectors = '%s/data/enwiki-20120502-lines-1k-minilm.vec' % constants.BASE_DIR
+  # query_vectors = '%s/luceneutil/tasks/vector-task-minilm.vec' % constants.BASE_DIR
+  # dim = 300
+  # doc_vectors = '%s/data/enwiki-20120502-lines-1k-300d.vec' % constants.BASE_DIR
+  # query_vectors = '%s/luceneutil/tasks/vector-task-300d.vec' % constants.BASE_DIR
+
+  jfr_output = f"{constants.LOGS_DIR}/knn-perf-test.jfr"
+
+  cp = benchUtil.classPathToString(benchUtil.getClassPath(checkout) + (f"{constants.BENCH_BASE_DIR}/build",))
+  cmd = constants.JAVA_EXE.split(" ") + [
+    "-cp",
+    cp,
+    "--add-modules",
+    "jdk.incubator.vector",  # no need to add these flags -- they are on by default now?
+    "--enable-native-access=ALL-UNNAMED",
+    f"-Djava.util.concurrent.ForkJoinPool.common.parallelism={multiprocessing.cpu_count()}",  # so that brute force computeNN uses all cores
+    "-XX:+UnlockDiagnosticVMOptions",
+    "-XX:+DebugNonSafepoints",
+  ]
+
+  if DO_PROFILING:
+    cmd += [
+      f"-XX:StartFlightRecording=jdk.CPUTimeSample#enabled=true,dumponexit=true,maxsize={constants.JFR_MAX_SIZE_MB}M,settings={constants.BENCH_BASE_DIR}/src/python/profiling.jfc,filename={jfr_output}"
+    ]
+
+  cmd += ["knn.KnnGraphTester"]
+
+  print_run_summary(values)
+
+  if SMELL_VECTORS_ENABLED:
+    smell_vectors(dim, doc_vectors, "docs")
+    smell_vectors(dim, query_vectors, "queries")
+
+  n_doc_check = max(values.get("ndoc", (1000,)))
+  n_query_check = max(values.get("nquery", (1000,)))
+  query_start_check = min(values.get("queryStartIndex", (0,)))
+  encoding_check = values.get("encoding", ("float32",))[0]
+  knnExactNN.check_vector_overlap(
+    doc_vectors, 0, n_doc_check, query_vectors, query_start_check, n_query_check, dim, encoding_check, check_doc_doc=CHECK_DOC_DOC_DUPLICATES, check_query_query=CHECK_QUERY_QUERY_DUPLICATES
+  )
+
+  if CHECK_QUERY_DOC_MODEL_CONSISTENCY:
+    metric_check = values.get("metric", ("dot_product",))[0]
+    knnExactNN.check_query_doc_distribution_match(
+      doc_vectors, 0, n_doc_check, query_vectors, query_start_check, n_query_check, dim, encoding_check, metric=metric_check, n_sample=QUERY_DOC_MODEL_CONSISTENCY_SAMPLE
+    )
+
+  # precompute exact nearest neighbors using numpy (much faster than Java brute force)
+  if USE_NUMPY_EXACT_NN:
+    precompute_exact_nn(values, dim, doc_vectors, query_vectors)
+
+  index_run = 1
+  all_results = []
+  all_simd_reports = []
+  log_dir_name, log_file_name = log_path
+  if DO_VMSTAT and GNUPLOT_PATH is not None:
+    vmstat_index_html_path = f"{log_dir_name}/{log_file_name}-vmstats.html"
+    logger.info("open %s in browser to see CPU/IO telemetry of each run", vmstat_index_html_path)
+    vmstat_index_out = open(vmstat_index_html_path, "w")
+    vmstat_index_out.write("<h2>vmstat results for each run</h2>\n\n")
+  while advance(indexes, values):
+    pv = {}
+    args = []
+    quantize_bits = None
+    do_quantize_compress = False
+    do_rerank = False
+    rerank_quantize_bits = 32
+    msg = "NEXT:"
+    for i, p in enumerate(values.keys()):
+      if values[p]:
+        value = values[p][indexes[i]]
+        if p == "quantizeBits":
+          if value != 32:
+            pv[p] = value
+            msg += f"  -{p}={value}\n"
+            msg += "  -quantize\n"
+            args += ["-quantize"]
+            quantize_bits = value
+        elif p == "rerank":
+          if value:
+            do_rerank = True
+        elif p == "rerankQuantizeBits":
+          rerank_quantize_bits = value
+        elif type(value) is bool:
+          if p == "quantizeCompress":
+            # carefully only add this flag (below) if we are quantizing to 4 bits:
+            do_quantize_compress = True
+          elif value:
+            args += ["-" + p]
+            msg += f"  -{p}\n"
+        else:
+          msg += f"  -{p}={value}\n"
+          pv[p] = value
+      else:
+        args += ["-" + p]
+        msg += f"  -{p}\n"
+
+    if not do_rerank and "rerankQuantizeBits" in values:
+      rerank_qb_vals = values["rerankQuantizeBits"]
+      if type(rerank_qb_vals) in (list, tuple) and rerank_quantize_bits != rerank_qb_vals[0]:
+        continue
+
+    if quantize_bits == 4 and do_quantize_compress:
+      args += ["-quantizeCompress"]
+      msg += "  -quantizeCompress\n"
+
+    if do_rerank:
+      args += ["-rerank"]
+      msg += "  -rerank\n"
+      if rerank_quantize_bits != 32:
+        args += ["-rerankQuantizeBits", str(rerank_quantize_bits)]
+        msg += f"  -rerankQuantizeBits={rerank_quantize_bits}\n"
+
+    logger.debug(msg)
+
+    args += [a for (k, v) in pv.items() for a in ("-" + k, str(v)) if a]
+
+    this_cmd = (
+      cmd
+      + args
+      + [
+        "-dim",
+        str(dim),
+        "-docs",
+        doc_vectors,
+        # "-reindex",
+        "-search-and-stats",
+        query_vectors,
+        "-numIndexThreads",
+        "8",
+        # "-metric",
+        # "mip",
+        # "-parentJoin",
+        # parentJoin_meta_file,
+        # '-numMergeThread', '8', '-numMergeWorker', '8',
+        #'-forceMerge',
+        #'-stats',
+      ]
+    )
+
+    if DO_HNSW_SCORE_HISTOGRAM:
+      this_cmd += ["-hnswScoreHistogram"]
+
+    if DO_STRONGLY_CONNECTED_COMPONENTS:
+      this_cmd += ["-stronglyConnectedComponents"]
+
+    if DO_ALL_DISTANCES_HISTOGRAM:
+      this_cmd += ["-allDistancesHistogram", "-allDistancesSampleEveryN", str(ALL_DISTANCES_SAMPLE_EVERY_N)]
+
+    if CONFIRM_SIMD_ASM_MODE:
+      perf_data_file = f"perf{index_run}.data"
+      logger.info("adding 'perf record' command, to %s, to sample instructions being executed to later confirm SIMD usage", perf_data_file)
+      this_cmd = [PERF_EXE, "record", "-m", "2M", "-v", "--call-graph", "lbr", "-e", "instructions:u", "-o", perf_data_file, "-g"] + this_cmd
+
+    perf_stat_simd_file = None
+    if DO_PERF_STAT_SIMD:
+      perf_stat_simd_file = get_unique_log_name(log_path, "perf-simd").replace(".log", ".txt")
+      this_cmd = wrap_cmd_with_perf_stat_simd(this_cmd, perf_stat_simd_file)
+
+    if logger.level > logging.DEBUG:
+      this_cmd += ["-quiet"]
+
+    logger.debug("  cmd: %s", this_cmd)
+
+    # hint that we will read the vectors files, to get the OS starting on the I/O now:
+    vec_size_bytes = dim * 4
+    query_start_byte = pv.get("queryStartIndex", 0) * vec_size_bytes
+    advise_will_need(query_vectors, query_start_byte, pv.get("nquery", 0) * vec_size_bytes)
+    if "-reindex" in this_cmd or DO_ALL_DISTANCES_HISTOGRAM:
+      advise_will_need(doc_vectors, 0, pv.get("ndoc", 0) * vec_size_bytes)
+
+    if DO_PS:
+      # TODO: get k=v into log file name instead of confusing/error-prone 0, 1, 2, ...
+      ps_log_file_name = get_unique_log_name(log_path, "ps")
+      ps_process = ps_head.PSTopN(1, ps_log_file_name)
+      logger.debug("saving top (ps) processes: %s", ps_process.cmd)
+    else:
+      logger.warning("top (ps) processes is disabled!")
+      ps_process = None
+
+    if DO_VMSTAT:
+      vmstat_log_file_name = get_unique_log_name(log_path, "vmstat")
+      vmstat_cmd = f"{benchUtil.VMSTAT_PATH} --active --wide --timestamp --unit M 1 > {vmstat_log_file_name} 2>/dev/null &"
+      logger.debug('saving vmstat: "%s"', vmstat_cmd)
+      vmstat_process = subprocess.Popen(vmstat_cmd, shell=True, preexec_fn=os.setsid)
+    else:
+      logger.warning("vmstat is disabled!")
+
+    try:
+      job = subprocess.Popen(this_cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8")
+      re_summary = re.compile(r"^SUMMARY: (.*?)$", re.MULTILINE)
+      re_scores_path = re.compile(r"^EXACT_NN_SCORES_PATH: (.+)$")
+      re_nn_metric = re.compile(r"^EXACT_NN_METRIC: (.+)$")
+      re_hnsw_scores_path = re.compile(r"^HNSW_TRAVERSAL_SCORES_PATH: (.+)$")
+      re_hnsw_metric = re.compile(r"^HNSW_TRAVERSAL_METRIC: (.+)$")
+      re_all_distances_path = re.compile(r"^ALL_DISTANCES_SCORES_PATH: (.+)$")
+      re_all_distances_metric = re.compile(r"^ALL_DISTANCES_METRIC: (.+)$")
+      re_all_distances_sample = re.compile(r"^ALL_DISTANCES_SAMPLE_EVERY_N: (.+)$")
+      summary = None
+      exact_nn_scores_path = None
+      exact_nn_metric = None
+      hnsw_traversal_scores_path = None
+      hnsw_traversal_metric = None
+      all_distances_scores_path = None
+      all_distances_metric = None
+      all_distances_sample_every_n = None
+      hit_exception = False
+      while job.poll() is None:
+        line = job.stdout.readline()
+        if not line:
+          continue
+        logger.info(line[:-1])
+        m = re_summary.match(line)
+        if m is not None:
+          summary = m.group(1)
+        m = re_scores_path.match(line)
+        if m is not None:
+          exact_nn_scores_path = m.group(1).strip()
+        m = re_nn_metric.match(line)
+        if m is not None:
+          exact_nn_metric = m.group(1).strip()
+        m = re_hnsw_scores_path.match(line)
+        if m is not None:
+          hnsw_traversal_scores_path = m.group(1).strip()
+        m = re_hnsw_metric.match(line)
+        if m is not None:
+          hnsw_traversal_metric = m.group(1).strip()
+        m = re_all_distances_path.match(line)
+        if m is not None:
+          all_distances_scores_path = m.group(1).strip()
+        m = re_all_distances_metric.match(line)
+        if m is not None:
+          all_distances_metric = m.group(1).strip()
+        m = re_all_distances_sample.match(line)
+        if m is not None:
+          all_distances_sample_every_n = int(m.group(1).strip())
+        if "Exception in" in line:
+          logger.error(line)
+          hit_exception = True
+    finally:
+      if DO_PS:
+        logger.debug("now stop ps process...")
+        ps_process.stop()
+
+      if DO_VMSTAT:
+        logger.debug("now stop vmstat (pid=%s)...", vmstat_process.pid)
+        # TODO: messy!  can we get process group working so we can kill bash and its child reliably?
+        subprocess.check_call(["pkill", "-u", benchUtil.get_username(), "vmstat"])
+        if vmstat_process.poll() is None:
+          raise RuntimeError("failed to kill vmstat child process?  pid={vmstat_process.pid}")
+
+    if DO_VMSTAT and GNUPLOT_PATH is not None:
+      vmstat_subdir_name = write_vmstat_pretties(vmstat_log_file_name, this_cmd)
+      str_this_cmd = shlex.join(this_cmd)
+      # each run creates a new subdir with the N (cpu, io, memory, ...) charts
+      vmstat_index_out.write(f'\n<a href="{vmstat_subdir_name}/index.html"><tt>run {index_run}</tt>: <tt>{str_this_cmd}</tt></a><br><br>\n')
+
+    if hit_exception:
+      raise RuntimeError("unhandled java exception while running")
+    job.wait()
+    if job.returncode != 0:
+      raise RuntimeError(f"command failed with exit {job.returncode}")
+    if summary is None:
+      raise RuntimeError("could not find summary line in output! ")
+
+    if exact_nn_scores_path is not None:
+      generate_exact_nn_histogram(exact_nn_scores_path, log_dir_name, log_file_name, exact_nn_metric)
+
+    if hnsw_traversal_scores_path is not None:
+      generate_hnsw_traversal_histogram(hnsw_traversal_scores_path, log_dir_name, log_file_name, hnsw_traversal_metric)
+
+    if all_distances_scores_path is not None:
+      generate_all_distances_histogram(all_distances_scores_path, log_dir_name, log_file_name, all_distances_metric, all_distances_sample_every_n)
+
+    summary_fields = summary.split("\t")
+    if len(summary_fields) != len(OUTPUT_HEADERS):
+      raise RuntimeError(f"SUMMARY has {len(summary_fields)} fields but expected {len(OUTPUT_HEADERS)}; summary line was: {summary!r}")
+    all_results.append((summary, args))
+    if DO_PROFILING:
+      benchUtil.profilerOutput(constants.JAVA_EXE, jfr_output, benchUtil.checkoutToPath(checkout), 30, (1, 4, 12))
+
+    if perf_stat_simd_file is not None:
+      counters = parse_perf_stat_file(perf_stat_simd_file)
+      is_quant = quantize_bits is not None and quantize_bits != 32
+      report, dominant = format_simd_report(counters, is_quantized=is_quant)
+      all_simd_reports.append((index_run, report, dominant))
+      logger.info("  run %s %s", index_run, report)
+      if dominant in ("FP-scalar", "none"):
+        logger.info("  raw perf stat output (%s):", perf_stat_simd_file)
+        try:
+          for line in Path(perf_stat_simd_file).read_text().splitlines():
+            logger.info("    %s", line)
+        except OSError as e:
+          logger.exception("    (could not read)")
+
+    index_run += 1
+
+  skip_headers = set()
+
+  # skip columns that have the same value for every row
+  if len(all_results) > 1:
+    for col in range(len(OUTPUT_HEADERS)):
+      unique_values = set([result[0].split("\t")[col] for result in all_results])
+      if len(unique_values) == 1:
+        skip_headers.add(OUTPUT_HEADERS[col])
+        logger.info("%s = %s for all runs; skipping column", OUTPUT_HEADERS[col], unique_values.pop())
+
+  print_fixed_width(all_results, skip_headers)
+  print_chart(all_results)
+
+  # SIMD summary across all runs
+  if all_simd_reports:
+    logger.info("SIMD validation summary:")
+    for run_num, report, dominant in all_simd_reports:
+      logger.info("  run %s: %s", run_num, report)
+    # warn if any run had scalar-dominant or no SIMD
+    bad_runs = [(r, d) for r, _, d in all_simd_reports if d in ("FP-scalar", "none")]
+    if bad_runs:
+      logger.warning("%s run(s) without SIMD vectorization: runs %s", len(bad_runs), ", ".join(str(r) for r, _ in bad_runs))
+      logger.info("  Check that JVM is using --add-modules jdk.incubator.vector and that the Lucene")
+      logger.info("  codec supports vectorized similarity functions for your metric/encoding.")
+    else:
+      levels = {d for _, _, d in all_simd_reports}
+      logger.info("  All %s run(s) used SIMD: %s", len(all_simd_reports), ", ".join(sorted(levels)))
+
+  if DO_VMSTAT and GNUPLOT_PATH is not None:
+    logger.info("open %s in browser to see CPU/IO telemetry of each run", vmstat_index_html_path)
+  return all_results, skip_headers
+
+
+def write_vmstat_pretties(vmstat_log_file_name, full_cmd):
+  # print(f"write vmstat pretties from log={vmstat_log_file_name}")
+
+  vmstat_log_path = Path(vmstat_log_file_name)
+  dir_name = vmstat_log_path.parent
+  base_name = vmstat_log_path.stem
+  ext = vmstat_log_path.suffix
+
+  vmstat_dir_name = f"{dir_name}/{base_name}-vmstat-charts"
+  job_index_html_file = f"{vmstat_dir_name}/index.html"
+
+  # print(f"see {vmstat_dir_name}/index.html for vmstat visualization")
+  os.mkdir(vmstat_dir_name)
+
+  # our own little pushd/popd!
+  cwd = os.getcwd()
+  try:
+    # TODO: optimize to single shared copy!
+    # /usr/share/gnuplot holds a per-version dir (e.g. 6.0) but may hold other files too (e.g. gnuplot.gih)
+    gnuplot_svg_js = sorted(Path("/usr/share/gnuplot").glob("*/js/gnuplot_svg.js"))
+    if not gnuplot_svg_js:
+      raise RuntimeError("could not find /usr/share/gnuplot/<version>/js/gnuplot_svg.js")
+    shutil.copy(gnuplot_svg_js[-1], vmstat_dir_name)
+    shutil.copy(f"{constants.BENCH_BASE_DIR}/src/vmstat/index.html.template", f"{vmstat_dir_name}/index.html")
+
+    # because gnuplot needs to be in this directory (?)
+    # the gnuplot script (src/vmstat/vmstat.gpi) writes output to ".":
+    # print(f"cd {vmstat_dir_name=}")
+    os.chdir(dir_name)
+    try:
+      subprocess.check_call(f"{GNUPLOT_PATH} -c {constants.BENCH_BASE_DIR}/src/vmstat/vmstat.gpi {vmstat_log_file_name} {base_name}-vmstat-charts", shell=True)
+    except subprocess.CalledProcessError as e:
+      logger.exception("gnuplot failed to generate vmstat charts (run may have been too short?)")
+  finally:
+    os.chdir(cwd)
+
+  return os.path.split(vmstat_dir_name)[1]
+
+
+def print_fixed_width(all_results, columns_to_skip):
+  headers = OUTPUT_HEADERS
+  num_columns = len(headers)
+  skip_column_index = {headers.index(h) for h in columns_to_skip}
+
+  data_rows = [result[0].split("\t") for result in all_results]
+
+  for row in data_rows:
+    if len(row) != num_columns:
+      raise RuntimeError(f'wrong number of columns: expected {num_columns} but got {len(row)} in row "{chr(9).join(row)}"')
+
+  # active columns (not skipped), split into hyperparams (inputs) and metrics (outputs)
+  active_cols = [i for i in range(num_columns) if i not in skip_column_index]
+  metric_col_indices = {i for i, h in enumerate(headers) if h in _METRIC_HEADERS}
+  hyperparam_cols = [c for c in active_cols if c not in metric_col_indices]
+  metric_cols = [c for c in active_cols if c in metric_col_indices]
+
+  # sort hyperparam columns by transition count: fewest transitions = slowest-changing = leftmost (odometer MSB)
+  def count_transitions(col):
+    if len(data_rows) <= 1:
+      return 0
+    return sum(1 for r in range(1, len(data_rows)) if data_rows[r][col] != data_rows[r - 1][col])
+
+  hyperparam_cols.sort(key=count_transitions)
+
+  # sort rows by hyperparam column values in that odometer order; numeric comparison where possible
+  def row_sort_key(row):
+    key = []
+    for col in hyperparam_cols:
+      f = _try_float(row[col])
+      key.append((0, f) if f is not None else (1, row[col]))
+    return key
+
+  data_rows_sorted = sorted(data_rows, key=row_sort_key)
+
+  # final column order: hyperparams (odometer) then metrics
+  ordered_cols = hyperparam_cols + metric_cols
+
+  # compute max column widths (plain text, no ANSI codes)
+  all_rows = [headers] + data_rows_sorted
+  max_by_col = [0] * num_columns
+  for row in all_rows:
+    for i, s in enumerate(row):
+      max_by_col[i] = max(max_by_col[i], len(s))
+
+  # ANSI color setup (only when writing to a terminal)
+  use_color = sys.stdout.isatty()
+
+  recall_col = headers.index("recall") if "recall" in headers else None
+  latency_col = headers.index("latency(ms)") if "latency(ms)" in headers else None
+
+  lat_floats = []
+  if latency_col is not None and latency_col not in skip_column_index:
+    for row in data_rows_sorted:
+      f = _try_float(row[latency_col])
+      if f is not None:
+        lat_floats.append(f)
+  min_lat_ms = min(lat_floats) if lat_floats else None
+  max_lat_ms = max(lat_floats) if lat_floats else None
+
+  def colorize(col_idx, val_str):
+    if not use_color:
+      return val_str
+    code = None
+    if col_idx == recall_col:
+      f = _try_float(val_str)
+      if f is not None:
+        if f >= 0.99:
+          code = _ANSI_GREEN
+        elif f >= 0.9:
+          code = _ANSI_YELLOW
+        else:
+          code = _ANSI_RED
+    elif col_idx == latency_col and min_lat_ms is not None and max_lat_ms != min_lat_ms:
+      f = _try_float(val_str)
+      if f is not None:
+        t = (f - min_lat_ms) / (max_lat_ms - min_lat_ms)
+        if t <= 0.33:
+          code = _ANSI_GREEN
+        elif t <= 0.67:
+          code = _ANSI_YELLOW
+        else:
+          code = _ANSI_RED
+    if code is not None:
+      return f"{code}{val_str}{_ANSI_RESET}"
+    return val_str
+
+  for row_idx, row in enumerate(all_rows):
+    is_header = row_idx == 0
+    parts = []
+    for col in ordered_cols:
+      w = max_by_col[col]
+      val = row[col]
+      # pad first (plain), then wrap value in color so ANSI codes don't affect alignment
+      padding = w - len(val)
+      cell = " " * padding + (val if is_header else colorize(col, val))
+      parts.append(cell)
+    print("  ".join(parts))
+
+
+def arglist_to_argmap(arglist):
+  """Map args starting with - to the next value in the list unless it starts with -
+  in which case map to the empty string
+  """
+  argmap = dict()
+  for i in range(len(arglist)):
+    if arglist[i][0] == "-":
+      if i < len(arglist) - 1 and arglist[i + 1][0] != "-":
+        argmap[arglist[i]] = arglist[i + 1]
+      else:
+        argmap[arglist[i]] = ""
+  return argmap
+
+
+def remove_common_args(argmaps):
+  common_args = argmaps[0].copy()
+  for args in argmaps[1:]:
+    for k in list(common_args.keys()):
+      if k not in args or args[k] != common_args[k]:
+        del common_args[k]
+  # don't use fanout as a dimension in a data series label
+  # TODO: also remove other "minor" dimensions such as beam_width and maxconn?
+  # or place under user control somehow
+  common_args["-fanout"] = 1
+  # everything remaining is in common to all rows, now remove them
+  unique_args = []
+  for args in argmaps:
+    ua = dict()
+    for k, v in args.items():
+      if k not in common_args:
+        ua[k] = v
+    unique_args.append(ua)
+  return unique_args
+
+
+CHART_HEADER = """
+<!DOCTYPE html>
+<html>
+  <head>
+    <script type="text/javascript" src="https://www.google.com/jsapi"></script>
+    <script type="text/javascript">
+      google.load("visualization", "1", {packages:["corechart"]});
+      google.setOnLoadCallback(drawChart);
+      function drawChart() {
+        var data = google.visualization.arrayToDataTable([
+"""
+
+CHART_FOOTER = """        ]);
+
+        var options = {
+          //title: '$TITLE$',
+          pointSize: 5,
+          //legend: {position: 'none'},
+          hAxis: {title: 'Recall'},
+          vAxis: {title: 'CPU (msec)', direction: -1},
+          interpolateNulls: true
+        };
+
+        var chart = new google.visualization.LineChart(document.getElementById('chart_div'));
+        chart.draw(data, options);
+      }
+    </script>
+  </head>
+  <body>
+    <div id="chart_div" style="width: 1200px; height: 600px;"></div>
+  </body>
+</html>
+"""
+
+
+def print_chart(results):
+  # (recall, nCpu) for each result
+  argmaps = [arglist_to_argmap(r[1]) for r in results]
+  argmaps = remove_common_args(argmaps)
+  # TODO: also remove "minor" args that may vary the performance but are not shown on the axes
+  # and then show the corresponding value(s) in the tooltips
+  output = CHART_HEADER
+  labels = dict()
+  for argmap in argmaps:
+    label = chart_args_label(argmap)
+    if label in labels:
+      index = labels[label]
+    else:
+      index = len(labels)
+      labels[label] = index
+
+  output += str([""] + list(labels.keys()))
+  output += ",\n"
+
+  for i, row in enumerate(results):
+    values = row[0].split("\t")
+    label = chart_args_label(argmaps[i])
+    index = labels[label]
+    # recall on x axis, cpu on y axis. nulls for the other label indices
+    data_row = [float(values[0])] + ["null"] * index + [float(values[2])] + ["null"] * (len(labels) - index - 1)
+    output += str(data_row).replace("'null'", "null")
+    output += ",\n"
+
+  output += CHART_FOOTER
+  with open("knnPerfChart.html", "w") as fout:
+    print(output, file=fout)
+
+
+def chart_args_label(args):
+  if len(args) == 0:
+    return "baseline"
+  return str(args)
+
+
+def print_cpu_info():
+  """Read and print CPU information from /proc/cpuinfo if present (linux only)"""
+  cpuinfo_path = "/proc/cpuinfo"
+
+  if not os.path.exists(cpuinfo_path):
+    logger.warning("CPU info: /proc/cpuinfo not found (not running on Linux)")
+    return
+
+  # parse /proc/cpuinfo - it repeats info for each logical core
+  cpu_info = {}
+  processor_count = 0
+
+  with open(cpuinfo_path) as f:
+    for line in f:
+      line = line.strip()
+      if not line:
+        continue
+
+      if ":" in line:
+        key, value = line.split(":", 1)
+        key = key.strip()
+        value = value.strip()
+
+        # count processors
+        if key == "processor":
+          processor_count += 1
+
+        # capture these fields (they repeat for each core, so we only need one)
+        elif key == "model name" and "model_name" not in cpu_info:
+          cpu_info["model_name"] = value
+        elif key == "cpu cores" and "cpu_cores" not in cpu_info:
+          cpu_info["cpu_cores"] = value
+        elif key == "microcode" and "microcode" not in cpu_info:
+          cpu_info["microcode"] = value
+        elif key == "flags" and "flags" not in cpu_info:
+          cpu_info["flags"] = value
+        elif key == "vmx flags" and "vmx_flags" not in cpu_info:
+          cpu_info["vmx_flags"] = value
+        elif key == "bugs" and "bugs" not in cpu_info:
+          cpu_info["bugs"] = value
+
+  # print cpu information
+  msg = f"""CPU Information:
+    model: {cpu_info.get("model_name", "unknown")}
+    logical cores: {processor_count}
+    physical cores per socket: {cpu_info.get("cpu_cores", "unknown")}
+    microcode: {cpu_info.get("microcode", "unknown")}
+  """
+
+  flags = cpu_info.get("flags", "")
+  if flags:
+    msg += f"  flags: {flags}\n"
+  else:
+    msg += "  flags: unknown\n"
+
+  vmx_flags = cpu_info.get("vmx_flags", "")
+  if vmx_flags:
+    msg += f"  vmx flags: {vmx_flags}\n"
+  else:
+    msg += "  vmx flags: none\n"
+
+  bugs = cpu_info.get("bugs", "")
+  if bugs:
+    msg += f"  bugs: {bugs}\n"
+  else:
+    msg += "  bugs: none\n"
+
+  logger.debug(msg)
+
+
+def format_memory_kb(value_str):
+  """Convert memory value from kB to appropriate units (kB, MB, GB, TB)"""
+  try:
+    # parse value (format is like "65916396 kB")
+    parts = value_str.split()
+    if len(parts) < 1:
+      return value_str
+
+    value_kb = int(parts[0])
+
+    # choose appropriate unit
+    if value_kb >= 1024 * 1024 * 1024:  # >= 1 TB
+      return f"{value_kb / (1024 * 1024 * 1024):.2f} TB"
+    if value_kb >= 1024 * 1024:  # >= 1 GB
+      return f"{value_kb / (1024 * 1024):.2f} GB"
+    if value_kb >= 1024:  # >= 1 MB
+      return f"{value_kb / 1024:.2f} MB"
+    return f"{value_kb} kB"
+  except (ValueError, IndexError):
+    return value_str
+
+
+def print_mem_info():
+  """Read and print memory information from /proc/meminfo if present (linux only)"""
+  meminfo_path = "/proc/meminfo"
+
+  if not os.path.exists(meminfo_path):
+    logger.warning("Memory info: /proc/meminfo not found (not running on Linux)")
+    return
+
+  mem_info = {}
+
+  with open(meminfo_path) as f:
+    for line in f:
+      line = line.strip()
+      if not line:
+        continue
+
+      if ":" in line:
+        key, value = line.split(":", 1)
+        key = key.strip()
+        value = value.strip()
+
+        # capture memory fields
+        if key == "MemTotal":
+          mem_info["mem_total"] = value
+        elif key == "MemFree":
+          mem_info["mem_free"] = value
+        elif key == "MemAvailable":
+          mem_info["mem_available"] = value
+        elif key == "Dirty":
+          mem_info["mem_dirty"] = value
+
+  # print memory information
+  msg = "Memory Information:\n"
+
+  mem_total = mem_info.get("mem_total", "unknown")
+  mem_free = mem_info.get("mem_free", "unknown")
+  mem_available = mem_info.get("mem_available", "unknown")
+  mem_dirty = mem_info.get("mem_dirty", "unknown")
+
+  msg += f"  total RAM: {format_memory_kb(mem_total) if mem_total != 'unknown' else 'unknown'}\n"
+  msg += f"  free RAM: {format_memory_kb(mem_free) if mem_free != 'unknown' else 'unknown'}\n"
+  msg += f"  available RAM: {format_memory_kb(mem_available) if mem_available != 'unknown' else 'unknown'}\n"
+
+  # calculate used ram if we have total and available
+  if "mem_total" in mem_info and "mem_available" in mem_info:
+    try:
+      # parse values (they come in format like "65916396 kB")
+      total_kb = int(mem_info["mem_total"].split()[0])
+      available_kb = int(mem_info["mem_available"].split()[0])
+      used_kb = total_kb - available_kb
+      msg += f"  used RAM: {format_memory_kb(f'{used_kb} kB')}\n"
+    except (ValueError, IndexError):
+      msg += "  used RAM: unknown\n"
+  else:
+    msg += "  used RAM: unknown\n"
+
+  msg += f"  dirty RAM: {format_memory_kb(mem_dirty) if mem_dirty != 'unknown' else 'unknown'}"
+  logger.debug(msg)
+
+
+def check_knn_compiled():
+  """Hard exit if KNN Java classes are missing or out of date vs source files."""
+  build_dir = Path(constants.BENCH_BASE_DIR) / "build"
+  src_dir = Path(constants.BENCH_BASE_DIR) / "src" / "main"
+
+  marker = build_dir / "knn" / "KnnGraphTester.class"
+
+  source_files = list((src_dir / "knn").glob("*.java"))
+  source_files.extend([src_dir / "WikiVectors.java", src_dir / "perf" / "VectorDictionary.java"])
+
+  gradle_cmd = "  JAVA_HOME=/usr/lib/jvm/java-26-openjdk ./gradlew compileKnn"
+
+  if not marker.exists():
+    logger.error("%s does not exist. Run:\n\n%s", marker, gradle_cmd)
+    raise SystemExit(1)
+
+  marker_mtime = marker.stat().st_mtime
+  stale = [src for src in source_files if src.exists() and src.stat().st_mtime > marker_mtime]
+
+  if len(stale) > 0:
+    msg = "KNN Java classes are out of date. Stale source files:\n"
+    for src in stale:
+      msg += f"  {src}\n"
+    msg += f"Run:\n\n{gradle_cmd}"
+    logger.error(msg)
+    raise SystemExit(1)
+
+  lucene_checkout = getLuceneDirFromGradleProperties()
+  lucene_path = benchUtil.checkoutToPath(lucene_checkout)
+  lucene_gradle_cmd = f"  JAVA_HOME=/usr/lib/jvm/java-26-openjdk ./gradlew compileJava\n  (in {lucene_path})"
+
+  try:
+    cp_entries = benchUtil.getClassPath(lucene_checkout)
+  except RuntimeError as e:
+    logger.exception("Lucene checkout at %s is missing built artifacts\n\nRun:\n\n%s", lucene_path, lucene_gradle_cmd)
+    raise SystemExit(1) from e
+
+  for entry in cp_entries:
+    p = Path(entry)
+    if not str(p).startswith(lucene_path):
+      continue
+    if not p.exists():
+      logger.error("Lucene classpath entry missing: %s\n\nRun:\n\n%s", p, lucene_gradle_cmd)
+      raise SystemExit(1)
+
+
+def build_java_base_cmd(checkout):
+  """Build the base Java command (JVM flags + classpath) for KnnGraphTester."""
+  cp = benchUtil.classPathToString(benchUtil.getClassPath(checkout) + (f"{constants.BENCH_BASE_DIR}/build",))
+  cmd = constants.JAVA_EXE.split(" ") + [
+    "-cp",
+    cp,
+    "--add-modules",
+    "jdk.incubator.vector",
+    "--enable-native-access=ALL-UNNAMED",
+    f"-Djava.util.concurrent.ForkJoinPool.common.parallelism={multiprocessing.cpu_count()}",
+    "-XX:+UnlockDiagnosticVMOptions",
+    "-XX:+DebugNonSafepoints",
+  ]
+  cmd += ["knn.KnnGraphTester"]
+  return cmd
+
+
+def build_knn_args_from_params(params):
+  """Convert a flat dict of param_name->value into the arg list for KnnGraphTester."""
+  args = []
+  quantize_bits = None
+  do_quantize_compress = False
+  do_rerank = False
+  rerank_quantize_bits = 32
+  for p, value in params.items():
+    if p == "quantizeBits":
+      if value != 32:
+        args += ["-quantize", "-quantizeBits", str(value)]
+        quantize_bits = value
+    elif p == "quantizeCompress":
+      do_quantize_compress = value
+    elif p == "rerank":
+      if value:
+        do_rerank = True
+    elif p == "rerankQuantizeBits":
+      rerank_quantize_bits = value
+    elif isinstance(value, bool):
+      if value:
+        args += ["-" + p]
+    else:
+      args += ["-" + p, str(value)]
+
+  if quantize_bits == 4 and do_quantize_compress:
+    args += ["-quantizeCompress"]
+
+  if do_rerank:
+    args += ["-rerank"]
+    if rerank_quantize_bits != 32:
+      args += ["-rerankQuantizeBits", str(rerank_quantize_bits)]
+
+  return args
+
+
+def run_single_knn_iteration(checkout, params, dim, doc_vectors, query_vectors, work_dir, extra_java_args=None):
+  """Run a single KNN benchmark iteration in work_dir.  Always reindexes.
+
+  params: flat dict of param_name -> single value (not tuple)
+  Returns (summary_string, full_output_string) or raises on failure.
+  """
+  base_cmd = build_java_base_cmd(checkout)
+  knn_args = build_knn_args_from_params(params)
+
+  full_cmd = (
+    base_cmd
+    + knn_args
+    + [
+      "-dim",
+      str(dim),
+      "-docs",
+      str(doc_vectors),
+      "-reindex",
+      "-search-and-stats",
+      str(query_vectors),
+      "-numIndexThreads",
+      "8",
+    ]
+  )
+
+  if extra_java_args is not None:
+    full_cmd += extra_java_args
+
+  perf_stat_simd_file = None
+  if DO_PERF_STAT_SIMD:
+    perf_stat_simd_file = str(Path(work_dir) / "perf-simd.txt")
+    full_cmd = wrap_cmd_with_perf_stat_simd(full_cmd, perf_stat_simd_file)
+
+  logger.info("[variance] running in %s", work_dir)
+  logger.info("[variance] cmd: %s", full_cmd)
+
+  os.makedirs(work_dir, exist_ok=True)
+
+  job = subprocess.Popen(
+    full_cmd,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.STDOUT,
+    encoding="utf-8",
+    cwd=str(work_dir),
+  )
+
+  output_lines = []
+  re_summary = re.compile(r"^SUMMARY: (.*?)$", re.MULTILINE)
+  summary = None
+  hit_exception = False
+
+  while job.poll() is None:
+    line = job.stdout.readline()
+    if not line:
+      continue
+    output_lines.append(line)
+    sys.stdout.write(line)
+    sys.stdout.flush()
+    m = re_summary.match(line)
+    if m is not None:
+      summary = m.group(1)
+    if "Exception in" in line:
+      hit_exception = True
+
+  # drain remaining output
+  for line in job.stdout:
+    output_lines.append(line)
+    sys.stdout.write(line)
+    sys.stdout.flush()
+    m = re_summary.match(line)
+    if m is not None:
+      summary = m.group(1)
+    if "Exception in" in line:
+      hit_exception = True
+
+  full_output = "".join(output_lines)
+
+  if hit_exception:
+    raise RuntimeError(f"java exception in {work_dir}:\n{full_output}")
+  job.wait()
+  if job.returncode != 0:
+    raise RuntimeError(f"command failed with exit {job.returncode} in {work_dir}:\n{full_output}")
+  if summary is None:
+    raise RuntimeError(f"could not find SUMMARY line in output from {work_dir}:\n{full_output}")
+
+  if perf_stat_simd_file is not None:
+    counters = parse_perf_stat_file(perf_stat_simd_file)
+    is_quant = params.get("quantizeBits", 32) != 32
+    report, dominant = format_simd_report(counters, is_quantized=is_quant)
+    logger.info("  %s", report)
+    if dominant in ("scalar", "none"):
+      logger.info("  raw perf stat output (%s):", perf_stat_simd_file)
+      try:
+        for line in Path(perf_stat_simd_file).read_text().splitlines():
+          logger.info("    %s", line)
+      except OSError as e:
+        logger.info("    (could not read: %s)", e)
+
+  return summary, full_output
+
+
+def run_n_knn_benchmarks(LUCENE_CHECKOUT, PARAMS, n, log_path):
+  rec, lat, net, avg = [], [], [], []
+  tests = []
+  for i in range(n):
+    results, skip_headers = run_knn_benchmark(LUCENE_CHECKOUT, PARAMS, log_path)
+    tests.append(results)
+    first_4_numbers = results[0][0].split("\t")[:4]
+    first_4_numbers = [float(num) for num in first_4_numbers]
+
+    # store relevant data points
+    rec.append(first_4_numbers[0])
+    lat.append(first_4_numbers[1])
+    net.append(first_4_numbers[2])
+    avg.append(first_4_numbers[3])
+
+  # reconstruct string with median results
+  med_results = []
+  med_string = ""
+  med_string += f"{round(statistics.median(rec), 3)}\t"
+  med_string += f"{round(statistics.median(lat), 3)}\t"
+  med_string += f"{round(statistics.median(net), 3)}\t"
+  med_string += f"{round(statistics.median(avg), 3)}\t"
+
+  split_results = results[0][0].split("\t")
+  split_string = "\t".join(split_results[4:])
+  med_string += split_string
+  med_tuple = (med_string, results[0][1])
+  med_results.append(med_tuple)
+
+  # re-print all tables in a row
+  logger.info("Final Results:")
+  for i in range(n):
+    logger.info("Test %s:", i + 1)
+    print_fixed_width(tests[i], skip_headers)
+
+  # print median results in table
+  logger.info("Median Results:")
+  print_chart(med_results)
+  print_fixed_width(med_results, skip_headers)
+
+
+if __name__ == "__main__":
+  # print cpu and memory information at the start
+  print_cpu_info()
+  print_mem_info()
+
+  parser = argparse.ArgumentParser(description="Run KNN benchmarks")
+  parser.add_argument("--runs", type=int, default=1, help="Number of times to run the benchmark (default: 1)")
+  parser.add_argument(
+    "--no-smell-vectors",
+    action="store_true",
+    help="Skip the per-dim distribution smell-test of doc/query .vec files (enabled by default).",
+  )
+  parser.add_argument("--verbose", action="store_true", help="log at debug level")
+  parser.add_argument("--quiet", action="store_true", help="log at warn level")
+  parser.add_argument("--dbpedia-variant", choices=DBPEDIA_VARIANTS, help="test these DBpedia OpenAI vectors instead of Cohere (see dbpedia-openai3-README.txt)")
+  n = parser.parse_args()
+  if n.dbpedia_variant is not None:
+    globals()["DBPEDIA_VARIANT"] = n.dbpedia_variant
+  if n.no_smell_vectors:
+    # mutate the module-level flag so run_knn_benchmark sees it
+    globals()["SMELL_VECTORS_ENABLED"] = False
+    globals()["CHECK_QUERY_DOC_MODEL_CONSISTENCY"] = False
+  if n.verbose:
+    if n.quiet:
+      print("--verbose and --quiet are incompatible")
+      raise SystemExit(1)
+    console_handler.setLevel(logging.DEBUG)
+  elif n.quiet:
+    console_handler.setLevel(logging.WARNING)
+  else:
+    console_handler.setLevel(logging.INFO)
+
+  constants.check_java_home()
+  check_knn_compiled()
+
+  # Where the version of Lucene is that will be tested. Now this will be sourced from gradle.properties
+  LUCENE_CHECKOUT = getLuceneDirFromGradleProperties()
+  if n.runs == 1:
+    run_knn_benchmark(LUCENE_CHECKOUT, PARAMS, (TOOL_LOGS_DIR, log_base_name))
+  else:
+    run_n_knn_benchmarks(LUCENE_CHECKOUT, PARAMS, n.runs, (TOOL_LOGS_DIR, log_base_name))

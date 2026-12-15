@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/jvm-profiling-tools/async-profiler
+rev: 95ee0c7c685e6f85ed23192ef7aa24857b2c13a4
+retrieved: 2026-12-14
+spdx: Apache-2.0
+subset: src/allocTracer.cpp, src/arguments.cpp, src/asprof.cpp, src/callTraceStorage.cpp, src/chk.cpp, src/codeCache.cpp, src/cpuEngine.cpp, src/ctimer_linux.cpp, src/demangle.cpp, src/dictionary.cpp, src/dwarf.cpp, src/engine.cpp, src/event.cpp, src/fdtransferClient_linux.cpp, src/flameGraph.cpp, src/flightRecorder.cpp, src/frameName.cpp, src/hooks.cpp, src/httpClient.cpp, src/instrument.cpp, src/itimer.cpp, src/j9Ext.cpp, src/j9ObjectSampler.cpp, src/j9StackTraces.cpp, src/j9WallClock.cpp, src/javaApi.cpp, src/jfrMetadata.cpp, src/linearAllocator.cpp, src/lockTracer.cpp, src/log.cpp, src/lookup.cpp, src/main/fdtransferServer_linux.cpp, src/main/main.cpp, src/mallocTracer.cpp, src/matcher.cpp, src/mutex.cpp, src/nativeLockTracer.cpp, src/objectSampler.cpp, src/os_linux.cpp, src/os_macos.cpp, src/otlp.cpp, src/perfEvents_linux.cpp, src/processSampler.cpp, src/profiler.cpp, src/rateLimit.cpp, src/rustDemangle.cpp, src/safeAccess.cpp, src/stackFrame_aarch64.cpp, src/stackFrame_arm.cpp, src/stackFrame_i386.cpp, src/stackFrame_loongarch64.cpp, src/stackFrame_ppc64.cpp, src/stackFrame_riscv64.cpp, src/stackFrame_x64.cpp, src/stackWalker.cpp, src/symbols_linux.cpp, src/symbols_macos.cpp, src/threadFilter.cpp, src/threadLocalData.cpp, src/trap.cpp, src/tsc.cpp, src/userEvents.cpp, src/vmEntry.cpp, src/vmStructs.cpp, src/wallClock.cpp, src/writer.cpp, src/zInit.cpp, test/native/argumentsTest.cpp, test/native/demangleTest.cpp, test/native/instrumentTest.cpp, test/native/nativeLockTest.cpp, test/native/perfEventsLinuxTest.cpp, test/native/processInfoTest.cpp, test/native/protobufBufferTest.cpp, test/native/safeAccessTest.cpp, test/native/symbolsTest.cpp, test/native/testRunner.cpp, test/native/testRunner.hpp, test/test/nonjava/non_java_app.cpp
+added_by: sloplint-corpus
+reason: jvm-profiling-tools/async-profiler cpp source for syntax and diagnostic coverage
+modifications: unmodified subset copy

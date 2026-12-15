@@ -1,0 +1,16 @@
+load("@io_bazel_rules_go//go:def.bzl", "go_library")
+
+package(
+    default_visibility = ["//visibility:public"],
+    licenses = ["notice"],  # Apache 2.0
+)
+
+go_library(
+    name = "go_default_library",
+    srcs = ["alias.go"],
+    importpath = "github.com/google/cel-go/common/containers",
+    deps = [
+        "@dev_cel_cel_go//common/ast:go_default_library",
+        "@dev_cel_cel_go//common/containers:go_default_library",
+    ],
+)

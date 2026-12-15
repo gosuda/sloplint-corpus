@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/apple/foundationdb
+rev: b054a49bb95424cf87981be1cd0a2a3592b90df5
+retrieved: 2026-12-14
+spdx: Apache-2.0
+subset: bindings/bindingtester/run_binding_tester.sh, bindings/bindingtester/run_tester_loop.sh, contrib/Joshua/scripts/bindingTest.sh, contrib/Joshua/scripts/bindingTestScript.sh, contrib/Joshua/scripts/bindingTimeout.sh, contrib/Joshua/scripts/binding_test_start.sh, contrib/Joshua/scripts/binding_test_timeout.sh, contrib/Joshua/scripts/correctnessTest.sh, contrib/Joshua/scripts/correctnessTimeout.sh, contrib/Joshua/scripts/localClusterStart.sh, contrib/Joshua/scripts/longRunningCorrectnessTest.sh, contrib/Joshua/scripts/longRunningCorrectnessTimeout.sh, contrib/Joshua/scripts/valgrindTest.sh, contrib/Joshua/scripts/valgrindTimeout.sh, contrib/Joshua/tests/correctnessTest_test.sh, contrib/check_glibc_symbol_versions.sh, contrib/generate_profile.sh, contrib/mako_storage_bench.sh, contrib/metadata_audit/metadata-audit.sh, contrib/mtlsbenchmark/client.sh, contrib/mtlsbenchmark/server.sh, fdbbackup/tests/backup_tests_common.sh, fdbbackup/tests/dir_backup_test.sh, fdbbackup/tests/s3_backup_bulkdump_bulkload.sh, fdbbackup/tests/s3_backup_status_bad_url_test.sh, fdbclient/tests/bulkload_test.sh, fdbclient/tests/s3client_test.sh, fdbclient/tests/tests_common.sh, packaging/deb/builddebs.sh, packaging/docker/build-images.sh, packaging/docker/entrypoint.bash, packaging/docker/fdb.bash, packaging/docker/fdb_single.bash, packaging/docker/run_ycsb.sh, packaging/docker/run_ycsb_standalone.sh, packaging/osx/buildpkg.sh, packaging/osx/uninstall-FoundationDB.sh, packaging/rpm/buildrpms.sh, packaging/rpm/scripts/postclients.sh, packaging/rpm/scripts/postserver.sh, packaging/rpm/scripts/preclients.sh, packaging/rpm/scripts/preserver.sh, packaging/rpm/scripts/preunserver.sh, swift_get_latest_toolchain.sh, tests/loopback_cluster/run_cluster.sh, tests/loopback_cluster/run_custom_cluster.sh
+added_by: sloplint-corpus
+reason: apple/foundationdb bash source for syntax and diagnostic coverage
+modifications: unmodified subset copy

@@ -1,0 +1,610 @@
+# Copyright 2010-2025 Google LLC
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+load("//bazel:or_cc_rules.bzl", "or_cc_binary", "or_cc_library", "or_cc_test")
+
+package(default_visibility = ["//visibility:public"])
+
+or_cc_library(
+    name = "binary_search",
+    hdrs = ["binary_search.h"],
+    deps = [
+        "//ortools/base:log_severity",
+        "@abseil-cpp//absl/functional:function_ref",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/numeric:int128",
+        "@abseil-cpp//absl/types:span",
+    ],
+)
+
+or_cc_test(
+    name = "binary_search_test",
+    srcs = ["binary_search_test.cc"],
+    deps = [
+        ":binary_search",
+        "//ortools/base:gmock_main",
+        "//ortools/base:log_severity",
+        "//ortools/base:types",
+        "@abseil-cpp//absl/hash",
+        "@abseil-cpp//absl/numeric:int128",
+        "@abseil-cpp//absl/random",
+        "@abseil-cpp//absl/random:distributions",
+        "@abseil-cpp//absl/strings:str_format",
+        "@abseil-cpp//absl/strings:string_view",
+        "@abseil-cpp//absl/time",
+    ],
+)
+
+or_cc_binary(
+    name = "binary_search_benchmark",
+    testonly = True,
+    srcs = ["binary_search_benchmark.cc"],
+    deps = [
+        ":binary_search",
+        "@abseil-cpp//absl/numeric:int128",
+        "@google_benchmark//:benchmark_main",
+    ],
+)
+
+or_cc_library(
+    name = "radix_sort",
+    hdrs = ["radix_sort.h"],
+    deps = [
+        "//ortools/base:log_severity",
+        "//ortools/base:types",
+        "@abseil-cpp//absl/algorithm:container",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/numeric:bits",
+        "@abseil-cpp//absl/types:span",
+    ],
+)
+
+or_cc_test(
+    name = "radix_sort_test",
+    srcs = ["radix_sort_test.cc"],
+    shard_count = 10,
+    tags = ["oss:no_ci"],  # Disabled on OSS CI: too long (140.9s)
+    deps = [
+        ":radix_sort",
+        "//ortools/base:dump_vars",
+        "//ortools/base:gmock_main",
+        "//ortools/base:mathutil",
+        "@abseil-cpp//absl/algorithm:container",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/numeric:bits",
+        "@abseil-cpp//absl/numeric:int128",
+        "@abseil-cpp//absl/random",
+        "@abseil-cpp//absl/random:bit_gen_ref",
+        "@abseil-cpp//absl/random:distributions",
+        "@abseil-cpp//absl/types:span",
+    ],
+)
+
+or_cc_binary(
+    name = "radix_sort_benchmark",
+    testonly = True,
+    srcs = ["radix_sort_benchmark.cc"],
+    deps = [
+        ":radix_sort",
+        "@abseil-cpp//absl/algorithm:container",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/random",
+        "@abseil-cpp//absl/random:bit_gen_ref",
+        "@abseil-cpp//absl/random:distributions",
+        "@abseil-cpp//absl/types:span",
+        "@google_benchmark//:benchmark_main",
+    ],
+)
+
+or_cc_binary(
+    name = "radix_sort_release_benchmark",
+    testonly = True,
+    srcs = ["radix_sort_release_benchmark.cc"],
+    deps = [
+        ":radix_sort",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/random:bit_gen_ref",
+        "@abseil-cpp//absl/random:distributions",
+        "@abseil-cpp//absl/types:span",
+        "@google_benchmark//:benchmark_main",
+    ],
+)
+
+or_cc_library(
+    name = "duplicate_remover",
+    srcs = ["duplicate_remover.cc"],
+    hdrs = ["duplicate_remover.h"],
+    deps = [
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/random",
+        "@abseil-cpp//absl/random:distributions",
+        "@abseil-cpp//absl/types:span",
+        "@protobuf",
+    ],
+)
+
+or_cc_test(
+    name = "duplicate_remover_test",
+    srcs = ["duplicate_remover_test.cc"],
+    tags = ["oss:no_ci"],  # Disabled on OSS CI: too long (30.3s)
+    deps = [
+        ":duplicate_remover",
+        "//ortools/base:dump_vars",
+        "//ortools/base:gmock_main",
+        "@abseil-cpp//absl/container:flat_hash_set",
+        "@abseil-cpp//absl/random",
+        "@abseil-cpp//absl/random:distributions",
+        "@abseil-cpp//absl/types:span",
+        "@protobuf",
+    ],
+)
+
+or_cc_binary(
+    name = "duplicate_remover_benchmark",
+    testonly = True,
+    srcs = ["duplicate_remover_benchmark.cc"],
+    deps = [
+        ":duplicate_remover",
+        "//ortools/util:random_engine",
+        "@abseil-cpp//absl/container:flat_hash_set",
+        "@abseil-cpp//absl/random:distributions",
+        "@google_benchmark//:benchmark_main",
+    ],
+)
+
+or_cc_library(
+    name = "hungarian",
+    srcs = ["hungarian.cc"],
+    hdrs = ["hungarian.h"],
+    deps = [
+        "@abseil-cpp//absl/container:flat_hash_map",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/strings:str_format",
+        "@abseil-cpp//absl/types:span",
+    ],
+)
+
+or_cc_test(
+    name = "hungarian_test",
+    size = "medium",
+    srcs = ["hungarian_test.cc"],
+    deps = [
+        ":hungarian",
+        "//ortools/base:gmock_main",
+        "//ortools/base:map_util",
+        "@abseil-cpp//absl/base:core_headers",
+        "@abseil-cpp//absl/container:flat_hash_map",
+        "@abseil-cpp//absl/random:distributions",
+        "@abseil-cpp//absl/types:span",
+    ],
+)
+
+or_cc_library(
+    name = "adjustable_k_ary_heap",
+    hdrs = ["adjustable_k_ary_heap.h"],
+    deps = [
+        "//ortools/base:strong_int",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/types:span",
+    ],
+)
+
+or_cc_test(
+    name = "adjustable_k_ary_heap_test",
+    size = "medium",
+    srcs = ["adjustable_k_ary_heap_test.cc"],
+    deps = [
+        ":adjustable_k_ary_heap",
+        "//ortools/base:gmock_main",
+        "//ortools/base:strong_int",
+        "//ortools/base:strong_vector",
+        "@abseil-cpp//absl/random",
+    ],
+)
+
+or_cc_test(
+    name = "adjustable_k_ary_heap_stress_test",
+    size = "large",
+    timeout = "eternal",
+    srcs = ["adjustable_k_ary_heap_stress_test.cc"],
+    shard_count = 10,
+    tags = ["manual"],
+    deps = [
+        ":adjustable_k_ary_heap",
+        "//ortools/base:gmock_main",
+        "@abseil-cpp//absl/flags:flag",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/random",
+    ],
+)
+
+or_cc_library(
+    name = "knapsack_solver",
+    srcs = ["knapsack_solver.cc"],
+    hdrs = ["knapsack_solver.h"],
+    deps = [
+        "//ortools/base:stl_util",
+        "//ortools/base:types",
+        "//ortools/linear_solver:linear_solver_lib",
+        "//ortools/sat:cp_model",
+        "//ortools/sat:cp_model_cc_proto",
+        "//ortools/sat:cp_model_solver",
+        "//ortools/sat:sat_parameters_cc_proto",
+        "//ortools/util:bitset",
+        "//ortools/util:time_limit",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/strings:string_view",
+        "@abseil-cpp//absl/time",
+    ] + select({
+        "//ortools/linear_solver:use_cbc": [
+            "//ortools/linear_solver:linear_solver_cbc",
+        ],
+        "//conditions:default": [],
+    }) + select({
+        "//ortools/linear_solver:use_glpk": [
+            "//ortools/linear_solver:linear_solver_glpk",
+        ],
+        "//conditions:default": [],
+    }) + select({
+        "//ortools/linear_solver:use_scip": [
+            "//ortools/linear_solver:linear_solver_scip",
+        ],
+        "//conditions:default": [],
+    }),
+)
+
+or_cc_test(
+    name = "knapsack_solver_test",
+    size = "medium",
+    srcs = ["knapsack_solver_test.cc"],
+    deps = [
+        ":knapsack_solver",
+        "//ortools/base:gmock_main",
+        "//ortools/util:time_limit",
+        "@abseil-cpp//absl/base:core_headers",
+        "@abseil-cpp//absl/types:span",
+    ],
+)
+
+or_cc_library(
+    name = "dense_doubly_linked_list",
+    hdrs = ["dense_doubly_linked_list.h"],
+    deps = [
+        "//ortools/base:log_severity",
+        "@abseil-cpp//absl/log:check",
+    ],
+)
+
+or_cc_test(
+    name = "dense_doubly_linked_list_test",
+    srcs = ["dense_doubly_linked_list_test.cc"],
+    deps = [
+        ":dense_doubly_linked_list",
+        "//ortools/base:gmock_main",
+    ],
+)
+
+or_cc_library(
+    name = "dynamic_partition",
+    srcs = ["dynamic_partition.cc"],
+    hdrs = ["dynamic_partition.h"],
+    deps = [
+        "//ortools/base:murmur",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/types:span",
+    ],
+)
+
+or_cc_test(
+    name = "dynamic_partition_test",
+    srcs = ["dynamic_partition_test.cc"],
+    deps = [
+        ":dynamic_partition",
+        "//ortools/base:gmock_main",
+        "//ortools/base:log_severity",
+        "//ortools/base:stl_util",
+        "@abseil-cpp//absl/random",
+        "@abseil-cpp//absl/random:bit_gen_ref",
+        "@abseil-cpp//absl/types:span",
+    ],
+)
+
+or_cc_library(
+    name = "space_saving_most_frequent",
+    hdrs = ["space_saving_most_frequent.h"],
+    deps = [
+        "//ortools/base:log_severity",
+        "@abseil-cpp//absl/base:nullability",
+        "@abseil-cpp//absl/container:flat_hash_set",
+        "@abseil-cpp//absl/hash",
+        "@abseil-cpp//absl/log:check",
+    ],
+)
+
+or_cc_test(
+    name = "space_saving_most_frequent_test",
+    srcs = ["space_saving_most_frequent_test.cc"],
+    deps = [
+        ":space_saving_most_frequent",
+        "//ortools/base:gmock_main",
+        "@abseil-cpp//absl/algorithm:container",
+        "@abseil-cpp//absl/base:nullability",
+        "@abseil-cpp//absl/hash",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/random",
+        "@abseil-cpp//absl/random:distributions",
+    ],
+)
+
+or_cc_binary(
+    name = "space_saving_most_frequent_benchmark",
+    testonly = True,
+    srcs = ["space_saving_most_frequent_benchmark.cc"],
+    deps = [
+        ":space_saving_most_frequent",
+        "@abseil-cpp//absl/algorithm:container",
+        "@abseil-cpp//absl/base:nullability",
+        "@abseil-cpp//absl/hash",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/random",
+        "@abseil-cpp//absl/random:distributions",
+        "@google_benchmark//:benchmark_main",
+    ],
+)
+
+or_cc_library(
+    name = "sparse_permutation",
+    srcs = ["sparse_permutation.cc"],
+    hdrs = ["sparse_permutation.h"],
+    deps = [
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/types:span",
+    ],
+)
+
+or_cc_test(
+    name = "sparse_permutation_test",
+    srcs = ["sparse_permutation_test.cc"],
+    deps = [
+        ":sparse_permutation",
+        "//ortools/base:gmock_main",
+        "@abseil-cpp//absl/container:flat_hash_set",
+        "@abseil-cpp//absl/random:distributions",
+    ],
+)
+
+or_cc_library(
+    name = "dynamic_permutation",
+    srcs = ["dynamic_permutation.cc"],
+    hdrs = ["dynamic_permutation.h"],
+    deps = [
+        ":sparse_permutation",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/types:span",
+    ],
+)
+
+or_cc_library(
+    name = "find_graph_symmetries",
+    srcs = ["find_graph_symmetries.cc"],
+    hdrs = ["find_graph_symmetries.h"],
+    deps = [
+        ":dense_doubly_linked_list",
+        ":dynamic_partition",
+        ":dynamic_permutation",
+        ":sparse_permutation",
+        "//ortools/base:log_severity",
+        "//ortools/base:murmur",
+        "//ortools/base:types",
+        "//ortools/graph",
+        "//ortools/graph:iterators",
+        "//ortools/graph:util",
+        "//ortools/util:bitset",
+        "//ortools/util:stats",
+        "//ortools/util:time_limit",
+        "@abseil-cpp//absl/algorithm:container",
+        "@abseil-cpp//absl/container:flat_hash_map",
+        "@abseil-cpp//absl/container:flat_hash_set",
+        "@abseil-cpp//absl/flags:flag",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/numeric:int128",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/strings:str_format",
+        "@abseil-cpp//absl/time",
+        "@abseil-cpp//absl/types:span",
+    ],
+)
+
+or_cc_test(
+    name = "find_graph_symmetries_test",
+    srcs = ["find_graph_symmetries_test.cc"],
+    deps = [
+        ":dynamic_partition",
+        ":dynamic_permutation",
+        ":find_graph_symmetries",
+        ":sparse_permutation",
+        "//ortools/base:dump_vars",
+        "//ortools/base:file",
+        "//ortools/base:gmock_main",
+        "//ortools/base:log_severity",
+        "//ortools/base:map_util",
+        "//ortools/base:path",
+        "//ortools/graph",
+        "//ortools/graph:io",
+        "//ortools/graph:random_graph",
+        "//ortools/graph:util",
+        "//ortools/util:time_limit",
+        "@abseil-cpp//absl/container:flat_hash_map",
+        "@abseil-cpp//absl/container:flat_hash_set",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/numeric:int128",
+        "@abseil-cpp//absl/random",
+        "@abseil-cpp//absl/random:bit_gen_ref",
+        "@abseil-cpp//absl/random:distributions",
+        "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/strings:str_format",
+        "@abseil-cpp//absl/strings:string_view",
+        "@abseil-cpp//absl/time",
+        "@abseil-cpp//absl/types:span",
+    ],
+)
+
+or_cc_library(
+    name = "binary_indexed_tree",
+    hdrs = ["binary_indexed_tree.h"],
+    deps = ["@abseil-cpp//absl/log:check"],
+)
+
+or_cc_test(
+    name = "binary_indexed_tree_test",
+    srcs = ["binary_indexed_tree_test.cc"],
+    deps = [
+        ":binary_indexed_tree",
+        "//ortools/base:gmock_main",
+    ],
+)
+
+or_cc_test(
+    name = "dynamic_permutation_test",
+    srcs = ["dynamic_permutation_test.cc"],
+    deps = [
+        ":dynamic_permutation",
+        "//ortools/base:gmock_main",
+    ],
+)
+
+or_cc_library(
+    name = "n_choose_k",
+    srcs = ["n_choose_k.cc"],
+    hdrs = ["n_choose_k.h"],
+    deps = [
+        ":binary_search",
+        "//ortools/base:mathutil",
+        "//ortools/base:types",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/numeric:int128",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/strings:str_format",
+        "@abseil-cpp//absl/time",
+    ],
+)
+
+or_cc_library(
+    name = "float_ordinal_bijection",
+    hdrs = ["float_ordinal_bijection.h"],
+    deps = ["@abseil-cpp//absl/log:check"],
+)
+
+or_cc_test(
+    name = "float_ordinal_bijection_test",
+    srcs = ["float_ordinal_bijection_test.cc"],
+    deps = [
+        ":float_ordinal_bijection",
+        "//ortools/base:gmock_main",
+        "@abseil-cpp//absl/random",
+        "@abseil-cpp//absl/random:distributions",
+    ],
+)
+
+or_cc_binary(
+    name = "float_ordinal_bijection_benchmark",
+    testonly = True,
+    srcs = ["float_ordinal_bijection_benchmark.cc"],
+    deps = [
+        ":float_ordinal_bijection",
+        "@google_benchmark//:benchmark_main",
+    ],
+)
+
+or_cc_library(
+    name = "auto_radix_sort",
+    hdrs = ["auto_radix_sort.h"],
+    deps = [
+        ":float_ordinal_bijection",
+        "@abseil-cpp//absl/algorithm:container",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/numeric:bits",
+    ],
+)
+
+or_cc_library(
+    name = "multikey_radix_sort",
+    hdrs = ["multikey_radix_sort.h"],
+    deps = [":auto_radix_sort"],
+)
+
+or_cc_test(
+    name = "n_choose_k_test",
+    srcs = ["n_choose_k_test.cc"],
+    tags = ["oss:no_ci"],  # Disabled on OSS CI: too long (31.7s)
+    deps = [
+        ":n_choose_k",
+        "//ortools/base:dump_vars",
+        "//ortools/base:gmock_main",
+        "//ortools/base:types",
+        "//ortools/util:flat_matrix",
+        "@abseil-cpp//absl/numeric:int128",
+        "@abseil-cpp//absl/random",
+        "@abseil-cpp//absl/random:distributions",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:statusor",
+    ],
+)
+
+or_cc_test(
+    name = "auto_radix_sort_test",
+    srcs = ["auto_radix_sort_test.cc"],
+    shard_count = 10,
+    tags = ["oss:no_ci"],  # Disabled on OSS CI: too long (201.7s)
+    deps = [
+        ":auto_radix_sort",
+        ":radix_sort",
+        "//ortools/base:gmock_main",
+        "//ortools/base:log_severity",
+        "//ortools/base:strong_int",
+        "//ortools/base:strong_vector",
+        "@abseil-cpp//absl/algorithm:container",
+        "@abseil-cpp//absl/log:absl_log",
+        "@abseil-cpp//absl/numeric:bits",
+        "@abseil-cpp//absl/random",
+        "@abseil-cpp//absl/time",
+        "@abseil-cpp//absl/types:span",
+    ],
+)
+
+or_cc_binary(
+    name = "auto_radix_sort_benchmark",
+    testonly = True,
+    srcs = ["auto_radix_sort_benchmark.cc"],
+    deps = [
+        ":auto_radix_sort",
+        ":radix_sort",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/random",
+        "@abseil-cpp//absl/types:span",
+        "@google_benchmark//:benchmark_main",
+    ],
+)

@@ -1,0 +1,92 @@
+# Copyright 2010-2025 Google LLC
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Python wrapper for graph libraries.
+#
+# shortest_paths.h is not wrapped; prefer using other, more complete libraries,
+# such as:
+# - graph-tool: https://graph-tool.skewed.de/
+# - NetworkX: https://networkx.org/
+
+load("@rules_python//python:py_test.bzl", "py_test")
+load("//bazel:or_pybind_rules.bzl", "or_pybind_extension")
+
+package(default_visibility = ["//visibility:public"])
+
+or_pybind_extension(
+    name = "linear_sum_assignment",
+    srcs = ["linear_sum_assignment.cc"],
+    visibility = ["//visibility:public"],
+    deps = ["//ortools/graph:assignment"],
+)
+
+py_test(
+    name = "linear_sum_assignment_test",
+    srcs = ["linear_sum_assignment_test.py"],
+    deps = [
+        ":linear_sum_assignment",
+        "@pip_deps//absl_py",
+    ],
+)
+
+or_pybind_extension(
+    name = "max_flow",
+    srcs = ["max_flow.cc"],
+    visibility = ["//visibility:public"],
+    deps = ["//ortools/graph:max_flow"],
+)
+
+py_test(
+    name = "max_flow_test",
+    srcs = ["max_flow_test.py"],
+    deps = [
+        ":max_flow",
+        "@pip_deps//absl_py",
+    ],
+)
+
+or_pybind_extension(
+    name = "min_cost_flow",
+    srcs = ["min_cost_flow.cc"],
+    visibility = ["//visibility:public"],
+    deps = ["//ortools/graph:min_cost_flow"],
+)
+
+py_test(
+    name = "min_cost_flow_test",
+    srcs = ["min_cost_flow_test.py"],
+    deps = [
+        ":min_cost_flow",
+        "@pip_deps//absl_py",
+    ],
+)
+
+or_pybind_extension(
+    name = "dag_shortest_path",
+    srcs = ["dag_shortest_path.cc"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//ortools/graph",
+        "//ortools/graph:dag_shortest_path",
+        "@abseil-cpp//absl/strings",
+    ],
+)
+
+py_test(
+    name = "dag_shortest_path_test",
+    srcs = ["dag_shortest_path_test.py"],
+    deps = [
+        ":dag_shortest_path",
+        "@pip_deps//absl_py",
+    ],
+)

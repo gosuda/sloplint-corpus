@@ -1,0 +1,1200 @@
+# Copyright 2010-2025 Google LLC
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Home of constraint solver constraint_solver
+
+load("@protobuf//bazel:cc_proto_library.bzl", "cc_proto_library")
+load("@protobuf//bazel:java_proto_library.bzl", "java_proto_library")
+load("@protobuf//bazel:proto_library.bzl", "proto_library")
+load("@protobuf//bazel:py_proto_library.bzl", "py_proto_library")
+load("@rules_python//python:py_library.bzl", "py_library")
+load("//bazel:or_cc_rules.bzl", "or_cc_binary", "or_cc_library", "or_cc_test")
+load("//tools/testing:bintest.bzl", "bintest")
+
+proto_library(
+    name = "assignment_proto",
+    srcs = ["assignment.proto"],
+    visibility = ["//visibility:public"],
+)
+
+cc_proto_library(
+    name = "assignment_cc_proto",
+    visibility = ["//visibility:public"],
+    deps = [":assignment_proto"],
+)
+
+proto_library(
+    name = "search_limit_proto",
+    srcs = ["search_limit.proto"],
+    visibility = ["//visibility:public"],
+)
+
+cc_proto_library(
+    name = "search_limit_cc_proto",
+    visibility = ["//visibility:public"],
+    deps = [":search_limit_proto"],
+)
+
+java_proto_library(
+    name = "search_limit_java_proto",
+    visibility = ["//visibility:public"],
+    deps = [":search_limit_proto"],
+)
+
+proto_library(
+    name = "search_stats_proto",
+    srcs = ["search_stats.proto"],
+    visibility = ["//visibility:public"],
+)
+
+cc_proto_library(
+    name = "search_stats_cc_proto",
+    visibility = ["//visibility:public"],
+    deps = [":search_stats_proto"],
+)
+
+java_proto_library(
+    name = "search_stats_java_proto",
+    visibility = ["//visibility:public"],
+    deps = [":search_stats_proto"],
+)
+
+proto_library(
+    name = "solver_parameters_proto",
+    srcs = ["solver_parameters.proto"],
+    visibility = ["//visibility:public"],
+)
+
+cc_proto_library(
+    name = "solver_parameters_cc_proto",
+    visibility = ["//visibility:public"],
+    deps = [":solver_parameters_proto"],
+)
+
+java_proto_library(
+    name = "solver_parameters_java_proto",
+    visibility = ["//visibility:public"],
+    deps = [":solver_parameters_proto"],
+)
+
+py_proto_library(
+    name = "assignment_py_pb2",
+    visibility = ["//visibility:public"],
+    deps = [":assignment_proto"],
+)
+
+py_proto_library(
+    name = "search_limit_py_pb2",
+    visibility = ["//visibility:public"],
+    deps = [":search_limit_proto"],
+)
+
+py_proto_library(
+    name = "search_stats_py_pb2",
+    visibility = ["//visibility:public"],
+    deps = [":search_stats_proto"],
+)
+
+py_proto_library(
+    name = "solver_parameters_py_pb2",
+    visibility = ["//visibility:public"],
+    deps = [":solver_parameters_proto"],
+)
+
+py_library(
+    name = "constraint_solver_py_pb2",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":assignment_py_pb2",
+        ":search_limit_py_pb2",
+        ":search_stats_py_pb2",
+        ":solver_parameters_py_pb2",
+    ],
+)
+
+# ----- Constraint Programming core engine -----
+
+# This is the main library.
+or_cc_library(
+    name = "model_cache",
+    srcs = ["model_cache.cc"],
+    hdrs = ["model_cache.h"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//ortools/base:safe_hash_map",
+        "//ortools/base:stl_util",
+        "@abseil-cpp//absl/flags:flag",
+        "@abseil-cpp//absl/log:check",
+    ],
+)
+
+or_cc_library(
+    name = "reversible_engine",
+    srcs = ["reversible_engine.cc"],
+    hdrs = ["reversible_engine.h"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":solver_parameters_cc_proto",
+        "//ortools/base:gzipstring",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/strings:string_view",
+        "@zlib",
+    ],
+)
+
+or_cc_library(
+    name = "reversible_data",
+    srcs = ["reversible_data.cc"],
+    hdrs = ["reversible_data.h"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":reversible_engine",
+        "//ortools/util:bitset",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/strings",
+    ],
+)
+
+or_cc_library(
+    name = "utilities",
+    srcs = ["utilities.cc"],
+    hdrs = ["utilities.h"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//ortools/base:types",
+        "@abseil-cpp//absl/log:check",
+    ],
+)
+
+or_cc_library(
+    name = "core",
+    srcs = [
+        "assignment.cc",
+        "constraint_solver.cc",
+        "expr_array.cc",
+        "expr_cst.cc",
+        "expressions.cc",
+        "interval.cc",
+        "range_cst.cc",
+        "sched_expr.cc",
+        "sequence_var.cc",
+        "trace.cc",
+        "variables.cc",
+        "visitor.cc",
+    ],
+    hdrs = [
+        "assignment.h",
+        "constraint_solver.h",
+        "expr_array.h",
+        "expr_cst.h",
+        "expressions.h",
+        "interval.h",
+        "range_cst.h",
+        "sched_expr.h",
+        "sequence_var.h",
+        "trace.h",
+        "variables.h",
+        "visitor.h",
+    ],
+    visibility = ["//visibility:private"],
+    deps = [
+        ":assignment_cc_proto",
+        ":model_cache",
+        ":reversible_data",
+        ":reversible_engine",
+        ":search_stats_cc_proto",
+        ":solver_parameters_cc_proto",
+        ":utilities",
+        "//ortools/base:base_export",
+        "//ortools/base:file",
+        "//ortools/base:log_severity",
+        "//ortools/base:map_util",
+        "//ortools/base:recordio",
+        "//ortools/base:safe_hash_map",
+        "//ortools/base:stl_util",
+        "//ortools/base:timer",
+        "//ortools/base:types",
+        "//ortools/port:sysinfo",
+        "//ortools/util:bitset",
+        "//ortools/util:piecewise_linear_function",
+        "//ortools/util:saturated_arithmetic",
+        "//ortools/util:sorted_interval_list",
+        "//ortools/util:string_array",
+        "//ortools/util:tuple_set",
+        "@abseil-cpp//absl/algorithm:container",
+        "@abseil-cpp//absl/base:core_headers",
+        "@abseil-cpp//absl/container:flat_hash_map",
+        "@abseil-cpp//absl/container:flat_hash_set",
+        "@abseil-cpp//absl/flags:flag",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/random",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/strings:str_format",
+        "@abseil-cpp//absl/time",
+        "@abseil-cpp//absl/time:clock_interface",
+        "@abseil-cpp//absl/types:span",
+    ],
+)
+
+or_cc_library(
+    name = "alldiff_cst",
+    srcs = ["alldiff_cst.cc"],
+    hdrs = ["alldiff_cst.h"],
+    visibility = ["//visibility:private"],
+    deps = [
+        ":core",
+        ":reversible_data",
+        "//ortools/util:string_array",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/strings:str_format",
+    ],
+)
+
+or_cc_library(
+    name = "constraints",
+    srcs = ["constraints.cc"],
+    hdrs = ["constraints.h"],
+    visibility = ["//visibility:private"],
+    deps = [
+        ":alldiff_cst",  # buildcleaner: keep
+        ":core",
+        ":reversible_data",
+        "//ortools/base:types",
+        "//ortools/util:saturated_arithmetic",
+        "//ortools/util:string_array",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/strings:str_format",
+    ],
+)
+
+or_cc_library(
+    name = "count_cst",
+    srcs = ["count_cst.cc"],
+    hdrs = ["count_cst.h"],
+    visibility = ["//visibility:private"],
+    deps = [
+        ":core",
+        ":reversible_data",
+        ":utilities",
+        "//ortools/base:types",
+        "//ortools/util:string_array",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/strings:str_format",
+    ],
+)
+
+or_cc_library(
+    name = "deviation",
+    srcs = ["deviation.cc"],
+    hdrs = ["deviation.h"],
+    visibility = ["//visibility:private"],
+    deps = [
+        ":core",
+        "//ortools/base:mathutil",
+        "//ortools/util:string_array",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/strings:str_format",
+    ],
+)
+
+or_cc_library(
+    name = "element",
+    srcs = ["element.cc"],
+    hdrs = ["element.h"],
+    visibility = ["//visibility:private"],
+    deps = [
+        ":core",
+        ":model_cache",
+        ":utilities",
+        "//ortools/base:types",
+        "//ortools/util:range_minimum_query",
+        "//ortools/util:string_array",
+        "@abseil-cpp//absl/flags:flag",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/strings:str_format",
+    ],
+)
+
+or_cc_library(
+    name = "pack",
+    srcs = ["pack.cc"],
+    hdrs = ["pack.h"],
+    visibility = ["//visibility:private"],
+    deps = [
+        ":core",
+        ":reversible_data",
+        ":reversible_engine",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/strings:str_format",
+        "@abseil-cpp//absl/types:span",
+    ],
+)
+
+or_cc_library(
+    name = "table",
+    srcs = ["table.cc"],
+    hdrs = ["table.h"],
+    visibility = ["//visibility:private"],
+    deps = [
+        ":core",
+        ":reversible_data",
+        "//ortools/base:types",
+        "//ortools/util:bitset",
+        "//ortools/util:string_array",
+        "//ortools/util:tuple_set",
+        "@abseil-cpp//absl/container:flat_hash_map",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/strings:str_format",
+        "@abseil-cpp//absl/types:span",
+    ],
+)
+
+or_cc_library(
+    name = "timetabling",
+    srcs = ["timetabling.cc"],
+    hdrs = ["timetabling.h"],
+    visibility = ["//visibility:private"],
+    deps = [
+        ":core",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/strings:str_format",
+    ],
+)
+
+or_cc_library(
+    name = "graph_constraints",
+    srcs = ["graph_constraints.cc"],
+    hdrs = ["graph_constraints.h"],
+    visibility = ["//visibility:private"],
+    deps = [
+        ":alldiff_cst",  # buildcleaner: keep
+        ":core",
+        ":reversible_data",
+        "//ortools/util:bitset",
+        "//ortools/util:saturated_arithmetic",
+        "//ortools/util:string_array",
+        "@abseil-cpp//absl/container:flat_hash_map",
+        "@abseil-cpp//absl/container:flat_hash_set",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/strings:str_format",
+        "@abseil-cpp//absl/types:span",
+    ],
+)
+
+or_cc_library(
+    name = "sched_constraints",
+    srcs = ["sched_constraints.cc"],
+    hdrs = ["sched_constraints.h"],
+    visibility = ["//visibility:private"],
+    deps = [
+        ":core",
+        ":reversible_data",
+        "//ortools/base:types",
+        "//ortools/util:string_array",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/strings:str_format",
+    ],
+)
+
+or_cc_library(
+    name = "resource",
+    srcs = ["resource.cc"],
+    hdrs = ["resource.h"],
+    visibility = ["//visibility:private"],
+    deps = [
+        ":alldiff_cst",  # buildcleaner: keep
+        ":core",
+        ":graph_constraints",  # buildcleaner: keep
+        ":reversible_data",
+        ":solver_parameters_cc_proto",
+        ":timetabling",  # buildcleaner: keep
+        ":utilities",
+        "//ortools/base:mathutil",
+        "//ortools/base:stl_util",
+        "//ortools/base:types",
+        "//ortools/util:monoid_operation_tree",
+        "//ortools/util:saturated_arithmetic",
+        "//ortools/util:string_array",
+        "@abseil-cpp//absl/container:flat_hash_map",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/strings:str_format",
+    ],
+)
+
+or_cc_library(
+    name = "diffn",
+    srcs = ["diffn.cc"],
+    hdrs = ["diffn.h"],
+    visibility = ["//visibility:private"],
+    deps = [
+        ":core",
+        ":resource",
+        ":utilities",
+        "//ortools/base:types",
+        "//ortools/util:string_array",
+        "@abseil-cpp//absl/container:flat_hash_set",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/strings:str_format",
+        "@abseil-cpp//absl/types:span",
+    ],
+)
+
+or_cc_library(
+    name = "sched_search",
+    srcs = ["sched_search.cc"],
+    hdrs = ["sched_search.h"],
+    visibility = ["//visibility:private"],
+    deps = [
+        ":core",
+        ":reversible_data",
+        "//ortools/base:types",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/strings:str_format",
+    ],
+)
+
+or_cc_library(
+    name = "search",
+    srcs = ["search.cc"],
+    hdrs = ["search.h"],
+    visibility = ["//visibility:private"],
+    deps = [
+        ":constraints",  # buildcleaner: keep
+        ":core",
+        ":element",  # buildcleaner: keep
+        ":reversible_data",
+        ":reversible_engine",
+        ":search_limit_cc_proto",
+        ":utilities",
+        "//ortools/base:map_util",
+        "//ortools/base:timer",
+        "//ortools/base:types",
+        "//ortools/util:bitset",
+        "//ortools/util:saturated_arithmetic",
+        "//ortools/util:stats",
+        "//ortools/util:string_array",
+        "@abseil-cpp//absl/container:flat_hash_map",
+        "@abseil-cpp//absl/flags:flag",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/log:vlog_is_on",
+        "@abseil-cpp//absl/random:distributions",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/strings:str_format",
+        "@abseil-cpp//absl/time",
+        "@abseil-cpp//absl/types:span",
+    ],
+)
+
+or_cc_library(
+    name = "default_search",
+    srcs = ["default_search.cc"],
+    hdrs = ["default_search.h"],
+    visibility = ["//visibility:private"],
+    deps = [
+        ":core",
+        ":reversible_engine",
+        ":search",  # buildcleaner: keep
+        "//ortools/base:stl_util",
+        "//ortools/util:cached_log",
+        "//ortools/util:string_array",
+        "@abseil-cpp//absl/container:flat_hash_map",
+        "@abseil-cpp//absl/flags:flag",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/random:distributions",
+        "@abseil-cpp//absl/strings:str_format",
+    ],
+)
+
+or_cc_library(
+    name = "local_search",
+    srcs = ["local_search.cc"],
+    hdrs = ["local_search.h"],
+    visibility = ["//visibility:private"],
+    deps = [
+        ":core",
+        ":reversible_engine",
+        ":search",  # buildcleaner: keep
+        "//ortools/base:base_export",
+        "//ortools/base:iterator_adaptors",
+        "//ortools/base:log_severity",
+        "//ortools/base:strong_int",
+        "//ortools/base:strong_vector",
+        "//ortools/base:types",
+        "//ortools/graph:hamiltonian_path",
+        "//ortools/util:bitset",
+        "//ortools/util:saturated_arithmetic",
+        "@abseil-cpp//absl/algorithm:container",
+        "@abseil-cpp//absl/base:nullability",
+        "@abseil-cpp//absl/container:flat_hash_set",
+        "@abseil-cpp//absl/container:inlined_vector",
+        "@abseil-cpp//absl/flags:flag",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/random",
+        "@abseil-cpp//absl/random:distributions",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/time",
+        "@abseil-cpp//absl/types:span",
+    ],
+)
+
+or_cc_library(
+    name = "cp",
+    hdrs = [
+        "assignment.h",
+        "constraint_solver.h",
+        "expressions.h",
+        "interval.h",
+        "local_search.h",
+        "pack.h",
+        "search.h",
+        "sequence_var.h",
+        "trace.h",
+        "variables.h",
+        "visitor.h",
+    ],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":alldiff_cst",  # buildcleaner: keep
+        ":constraints",  # buildcleaner: keep
+        ":core",  # buildcleaner: keep
+        ":count_cst",  # buildcleaner: keep
+        ":default_search",  # buildcleaner: keep
+        ":deviation",  # buildcleaner: keep
+        ":diffn",  # buildcleaner: keep
+        ":element",  # buildcleaner: keep
+        ":graph_constraints",  # buildcleaner: keep
+        ":local_search",  # buildcleaner: keep
+        ":pack",  # buildcleaner: keep
+        ":resource",  # buildcleaner: keep
+        ":reversible_data",
+        ":reversible_engine",
+        ":sched_constraints",  # buildcleaner: keep
+        ":sched_search",  # buildcleaner: keep
+        ":search",  # buildcleaner: keep
+        ":search_stats_cc_proto",
+        ":solver_parameters_cc_proto",
+        ":table",  # buildcleaner: keep
+        ":timetabling",  # buildcleaner: keep
+        "//ortools/base:base_export",
+        "//ortools/base:log_severity",
+        "//ortools/base:strong_int",
+        "//ortools/base:strong_vector",
+        "//ortools/base:timer",
+        "//ortools/base:types",
+        "//ortools/util:bitset",
+        "//ortools/util:piecewise_linear_function",
+        "//ortools/util:saturated_arithmetic",
+        "//ortools/util:sorted_interval_list",
+        "//ortools/util:tuple_set",
+        "@abseil-cpp//absl/algorithm:container",
+        "@abseil-cpp//absl/base:core_headers",
+        "@abseil-cpp//absl/container:flat_hash_map",
+        "@abseil-cpp//absl/container:flat_hash_set",
+        "@abseil-cpp//absl/container:inlined_vector",
+        "@abseil-cpp//absl/flags:flag",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/random",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/strings:str_format",
+        "@abseil-cpp//absl/strings:string_view",
+        "@abseil-cpp//absl/time",
+        "@abseil-cpp//absl/time:clock_interface",
+        "@abseil-cpp//absl/types:span",
+    ],
+)
+
+or_cc_library(
+    name = "constraint_solver_test_util",
+    testonly = True,
+    srcs = ["constraint_solver_test_util.cc"],
+    hdrs = ["constraint_solver_test_util.h"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":core",
+        "//ortools/base:gmock",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/types:span",
+    ],
+)
+
+or_cc_test(
+    name = "alldiff_test",
+    size = "small",
+    srcs = ["alldiff_test.cc"],
+    deps = [
+        ":alldiff_cst",  # buildcleaner: keep
+        ":constraint_solver_test_util",
+        ":core",
+        ":search",  # buildcleaner: keep
+        "//ortools/base:gmock_main",
+        "@abseil-cpp//absl/strings",
+    ],
+)
+
+or_cc_test(
+    name = "assignment_test",
+    size = "small",
+    srcs = ["assignment_test.cc"],
+    deps = [
+        ":constraint_solver_test_util",
+        ":core",
+        ":resource",  # buildcleaner: keep
+        ":search",  # buildcleaner: keep
+        "//ortools/base:gmock_main",
+        "//ortools/base:path",
+        "//ortools/base:types",
+        "@abseil-cpp//absl/container:flat_hash_set",
+        "@abseil-cpp//absl/types:span",
+    ],
+)
+
+or_cc_binary(
+    name = "assignment_benchmark",
+    testonly = True,
+    srcs = ["assignment_benchmark.cc"],
+    deps = [
+        ":core",
+        "@google_benchmark//:benchmark_main",
+    ],
+)
+
+or_cc_test(
+    name = "compact_table_test",
+    size = "small",
+    srcs = ["table_test.cc"],
+    local_defines = ["USE_COMPACT_TABLE"],
+    deps = [
+        ":constraint_solver_test_util",
+        ":core",
+        ":search",  # buildcleaner: keep
+        ":table",  # buildcleaner: keep
+        "//ortools/base:gmock_main",
+        "//ortools/util:tuple_set",
+        "@abseil-cpp//absl/base:core_headers",
+        "@abseil-cpp//absl/flags:flag",
+        "@abseil-cpp//absl/log",
+    ],
+)
+
+or_cc_test(
+    name = "constraints_test",
+    size = "small",
+    srcs = ["constraints_test.cc"],
+    deps = [
+        ":alldiff_cst",  # buildcleaner: keep
+        ":constraint_solver_test_util",
+        ":constraints",  # buildcleaner: keep
+        ":core",
+        ":search",  # buildcleaner: keep
+        "//ortools/base:gmock_main",
+        "//ortools/base:types",
+    ],
+)
+
+or_cc_test(
+    name = "count_cst_test",
+    size = "small",
+    srcs = ["count_cst_test.cc"],
+    deps = [
+        ":constraint_solver_test_util",
+        ":core",
+        ":count_cst",  # buildcleaner: keep
+        ":search",  # buildcleaner: keep
+        "//ortools/base:gmock_main",
+    ],
+)
+
+or_cc_test(
+    name = "diffn_test",
+    size = "small",
+    srcs = ["diffn_test.cc"],
+    deps = [
+        ":constraint_solver_test_util",
+        ":core",
+        ":diffn",  # buildcleaner: keep
+        "//ortools/base:gmock_main",
+    ],
+)
+
+or_cc_test(
+    name = "default_search_test",
+    size = "small",
+    srcs = ["default_search_test.cc"],
+    deps = [
+        ":alldiff_cst",  # buildcleaner: keep
+        ":core",
+        ":default_search",  # buildcleaner: keep
+        "//ortools/base:gmock_main",
+    ],
+)
+
+or_cc_test(
+    name = "domain_test",
+    size = "medium",
+    srcs = ["domain_test.cc"],
+    deps = [
+        ":core",
+        "//ortools/base:gmock_main",
+    ],
+)
+
+or_cc_test(
+    name = "deviation_test",
+    size = "small",
+    srcs = ["deviation_test.cc"],
+    deps = [
+        ":constraint_solver_test_util",
+        ":core",
+        ":deviation",  # buildcleaner: keep
+        ":search",  # buildcleaner: keep
+        "//ortools/base:gmock_main",
+    ],
+)
+
+or_cc_test(
+    name = "element_test",
+    size = "small",
+    srcs = ["element_test.cc"],
+    deps = [
+        ":constraint_solver_test_util",
+        ":core",
+        ":element",  # buildcleaner: keep
+        "//ortools/base:gmock_main",
+        "//ortools/base:types",
+        "@abseil-cpp//absl/flags:flag",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/strings:str_format",
+    ],
+)
+
+or_cc_binary(
+    name = "element_benchmark",
+    testonly = True,
+    srcs = ["element_benchmark.cc"],
+    deps = [
+        ":core",
+        ":element",  # buildcleaner: keep
+        "@abseil-cpp//absl/flags:flag",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/random:distributions",
+        "@google_benchmark//:benchmark_main",
+    ],
+)
+
+or_cc_test(
+    name = "expressions_test",
+    size = "large",
+    timeout = "short",
+    srcs = ["expressions_test.cc"],
+    shard_count = 50,
+    deps = [
+        ":constraint_solver_test_util",
+        ":core",
+        ":reversible_data",
+        ":reversible_engine",
+        ":search",  # buildcleaner: keep
+        "//ortools/base:gmock_main",
+        "//ortools/base:types",
+        "//ortools/util:piecewise_linear_function",
+        "//ortools/util:saturated_arithmetic",
+        "@abseil-cpp//absl/container:linked_hash_set",
+        "@abseil-cpp//absl/flags:flag",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/strings:str_format",
+    ],
+)
+
+or_cc_test(
+    name = "expr_array_test",
+    size = "small",
+    srcs = ["expr_array_test.cc"],
+    deps = [
+        ":constraint_solver_test_util",
+        ":core",
+        ":solver_parameters_cc_proto",
+        "//ortools/base:gmock_main",
+        "//ortools/base:types",
+        "@abseil-cpp//absl/strings:str_format",
+    ],
+)
+
+or_cc_test(
+    name = "small_expr_array_test",
+    size = "small",
+    srcs = ["expr_array_test.cc"],
+    local_defines = ["SMALL_ARRAY"],
+    deps = [
+        ":constraint_solver_test_util",
+        ":core",
+        ":solver_parameters_cc_proto",
+        "//ortools/base:gmock_main",
+        "//ortools/base:types",
+        "@abseil-cpp//absl/strings:str_format",
+    ],
+)
+
+or_cc_test(
+    name = "expr_cst_test",
+    size = "small",
+    srcs = ["expr_cst_test.cc"],
+    deps = [
+        ":constraint_solver_test_util",
+        ":core",
+        ":element",  # buildcleaner: keep
+        ":search",  # buildcleaner: keep
+        "//ortools/base:gmock_main",
+        "//ortools/base:types",
+        "//ortools/util:sorted_interval_list",
+        "@abseil-cpp//absl/log",
+    ],
+)
+
+or_cc_test(
+    name = "graph_constraints_test",
+    size = "small",
+    srcs = ["graph_constraints_test.cc"],
+    deps = [
+        ":alldiff_cst",  # buildcleaner: keep
+        ":constraint_solver_test_util",
+        ":core",
+        ":element",  # buildcleaner: keep
+        ":graph_constraints",  # buildcleaner: keep
+        "//ortools/base:gmock_main",
+        "@abseil-cpp//absl/container:flat_hash_map",
+    ],
+)
+
+or_cc_test(
+    name = "graph_delayed_constraints_test",
+    size = "small",
+    srcs = ["graph_constraints_test.cc"],
+    local_defines = ["DELAYED_PATH_CUMUL"],
+    deps = [
+        ":alldiff_cst",  # buildcleaner: keep
+        ":constraint_solver_test_util",
+        ":core",
+        ":element",  # buildcleaner: keep
+        ":graph_constraints",  # buildcleaner: keep
+        "//ortools/base:gmock_main",
+        "@abseil-cpp//absl/container:flat_hash_map",
+    ],
+)
+
+or_cc_test(
+    name = "interval_test",
+    size = "small",
+    srcs = ["interval_test.cc"],
+    deps = [
+        ":constraint_solver_test_util",
+        ":core",
+        "//ortools/base:gmock_main",
+        "//ortools/base:types",
+    ],
+)
+
+or_cc_test(
+    name = "constraint_solver_test",
+    size = "small",
+    srcs = ["constraint_solver_test.cc"],
+    deps = [
+        ":constraint_solver_test_util",
+        ":core",
+        ":reversible_data",
+        ":reversible_engine",
+        ":search",  # buildcleaner: keep
+        "//ortools/base:gmock_main",
+        "//ortools/base:gzipstring",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/strings:str_format",
+        "@abseil-cpp//absl/time",
+    ],
+)
+
+or_cc_test(
+    name = "local_search_test",
+    size = "medium",
+    srcs = ["local_search_test.cc"],
+    tags = ["oss:no_ci"],  # Disabled on OSS CI: failing - to investigate
+    deps = [
+        ":constraint_solver_test_util",
+        ":core",
+        ":local_search",
+        ":search",  # buildcleaner: keep
+        ":search_stats_cc_proto",
+        ":solver_parameters_cc_proto",
+        "//ortools/base:gmock_main",
+        "//ortools/base:log_severity",
+        "//ortools/base:strong_vector",
+        "//ortools/base:types",
+        "//ortools/util:testing_utils",
+        "@abseil-cpp//absl/container:flat_hash_set",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/strings:str_format",
+        "@abseil-cpp//absl/time",
+        "@abseil-cpp//absl/types:span",
+    ],
+)
+
+or_cc_binary(
+    name = "local_search_benchmark",
+    testonly = True,
+    srcs = ["local_search_benchmark.cc"],
+    deps = [
+        ":core",
+        ":local_search",
+        ":solver_parameters_cc_proto",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/types:span",
+        "@google_benchmark//:benchmark_main",
+    ],
+)
+
+or_cc_test(
+    name = "model_cache_test",
+    size = "small",
+    srcs = ["model_cache_test.cc"],
+    deps = [
+        ":core",
+        ":model_cache",
+        "//ortools/base:gmock_main",
+    ],
+)
+
+or_cc_test(
+    name = "pack_test",
+    size = "small",
+    srcs = ["pack_test.cc"],
+    deps = [
+        ":constraint_solver_test_util",
+        ":core",
+        ":pack",
+        "//ortools/base:gmock_main",
+    ],
+)
+
+or_cc_test(
+    name = "range_cst_test",
+    size = "small",
+    srcs = ["range_cst_test.cc"],
+    deps = [
+        ":constraint_solver_test_util",
+        ":core",
+        "//ortools/base:gmock_main",
+        "//ortools/base:types",
+        "@abseil-cpp//absl/log",
+    ],
+)
+
+or_cc_test(
+    name = "resource_test",
+    size = "small",
+    srcs = ["resource_test.cc"],
+    deps = [
+        ":constraint_solver_test_util",
+        ":core",
+        ":resource",  # buildcleaner: keep
+        ":sched_search",  # buildcleaner: keep
+        ":search",  # buildcleaner: keep
+        "//ortools/base:gmock_main",
+        "//ortools/base:types",
+        "@abseil-cpp//absl/flags:flag",
+        "@abseil-cpp//absl/log:check",
+    ],
+)
+
+or_cc_test(
+    name = "search_test",
+    size = "small",
+    srcs = ["search_test.cc"],
+    deps = [
+        ":alldiff_cst",  # buildcleaner: keep
+        ":constraint_solver_test_util",
+        ":core",
+        ":element",  # buildcleaner: keep
+        ":local_search",  # buildcleaner: keep
+        ":search",
+        ":search_limit_cc_proto",
+        "//ortools/base:gmock_main",
+        "//ortools/base:types",
+        "//ortools/graph:index",
+        "@abseil-cpp//absl/container:flat_hash_map",
+        "@abseil-cpp//absl/container:flat_hash_set",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/log:log_entry",
+        "@abseil-cpp//absl/log:log_sink",
+        "@abseil-cpp//absl/log:log_sink_registry",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/strings:str_format",
+        "@abseil-cpp//absl/time",
+    ],
+)
+
+or_cc_test(
+    name = "sched_search_test",
+    size = "small",
+    srcs = ["sched_search_test.cc"],
+    deps = [
+        ":core",
+        ":resource",  # buildcleaner: keep
+        ":sched_search",  # buildcleaner: keep
+        "//ortools/base:gmock_main",
+        "@abseil-cpp//absl/log",
+    ],
+)
+
+or_cc_test(
+    name = "sched_constraints_test",
+    size = "small",
+    srcs = ["sched_constraints_test.cc"],
+    deps = [
+        ":constraint_solver_test_util",
+        ":core",
+        ":resource",  # buildcleaner: keep
+        ":sched_constraints",  # buildcleaner: keep
+        "//ortools/base:gmock_main",
+    ],
+)
+
+or_cc_test(
+    name = "sched_expr_test",
+    size = "small",
+    srcs = ["sched_expr_test.cc"],
+    deps = [
+        ":constraint_solver_test_util",
+        ":core",
+        "//ortools/base:gmock_main",
+    ],
+)
+
+or_cc_test(
+    name = "table_test",
+    size = "small",
+    srcs = ["table_test.cc"],
+    deps = [
+        ":constraint_solver_test_util",
+        ":core",
+        ":search",  # buildcleaner: keep
+        ":table",  # buildcleaner: keep
+        "//ortools/base:gmock_main",
+        "//ortools/util:tuple_set",
+        "@abseil-cpp//absl/base:core_headers",
+        "@abseil-cpp//absl/flags:flag",
+        "@abseil-cpp//absl/log",
+    ],
+)
+
+or_cc_test(
+    name = "timetabling_test",
+    size = "small",
+    srcs = ["timetabling_test.cc"],
+    deps = [
+        ":constraint_solver_test_util",
+        ":core",
+        ":timetabling",  # buildcleaner: keep
+        "//ortools/base:gmock_main",
+    ],
+)
+
+or_cc_test(
+    name = "reversible_data_test",
+    size = "small",
+    srcs = ["reversible_data_test.cc"],
+    deps = [
+        ":constraint_solver_test_util",
+        ":core",
+        ":reversible_data",
+        "//ortools/base:gmock_main",
+    ],
+)
+
+or_cc_test(
+    name = "watcher_test",
+    size = "small",
+    srcs = ["watcher_test.cc"],
+    deps = [
+        ":constraint_solver_test_util",
+        ":core",
+        ":search",  # buildcleaner: keep
+        "//ortools/base:gmock_main",
+    ],
+)
+
+or_cc_test(
+    name = "tsp_test",
+    size = "small",
+    srcs = ["tsp_test.cc"],
+    deps = [
+        ":alldiff_cst",  # buildcleaner: keep
+        ":core",
+        ":element",  # buildcleaner: keep
+        ":local_search",  # buildcleaner: keep
+        ":search",  # buildcleaner: keep
+        "//ortools/base:gmock_main",
+        "//ortools/base:types",
+        "//ortools/routing/parsers:simple_graph",
+        "@abseil-cpp//absl/flags:flag",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/strings:str_format",
+        "@abseil-cpp//absl/time",
+        "@abseil-cpp//absl/types:span",
+    ],
+)
+
+or_cc_binary(
+    name = "alldiff_bench",
+    srcs = ["alldiff_bench.cc"],
+    deps = [
+        ":alldiff_cst",  # buildcleaner: keep
+        ":core",
+        ":search",  # buildcleaner: keep
+        "//ortools/base",
+        "@abseil-cpp//absl/flags:flag",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/strings:str_format",
+    ],
+)
+
+bintest(
+    name = "alldiff_bench_test",
+    size = "medium",
+    srcs = [":alldiff_bench_test.bintest"],
+    named_data = {
+        "alldiff_bench": ":alldiff_bench",
+    },
+)
