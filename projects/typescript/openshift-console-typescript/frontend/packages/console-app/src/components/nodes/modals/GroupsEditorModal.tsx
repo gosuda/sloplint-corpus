@@ -1,0 +1,425 @@
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Alert,
+  AlertVariant,
+  Bullseye,
+  Button,
+  ButtonVariant,
+  Checkbox,
+  Content,
+  ContentVariants,
+  EmptyState,
+  EmptyStateBody,
+  EmptyStateVariant,
+  Flex,
+  FlexItem,
+  Form,
+  FormGroup,
+  HelperText,
+  HelperTextItem,
+  Modal,
+  ModalBody,
+  ModalFooter,
+  ModalHeader,
+  SimpleList,
+  SimpleListItem,
+  Spinner,
+  TextInput,
+} from '@patternfly/react-core';
+import { RhUiTrashIcon } from '@patternfly/react-icons';
+import * as _ from 'lodash';
+import { useTranslation } from 'react-i18next';
+import type { OverlayComponent } from '@console/dynamic-plugin-sdk/src/app/modal-support/OverlayProvider';
+import type { NodeKind } from '@console/dynamic-plugin-sdk/src/extensions/console-types';
+import { k8sPatchResource } from '@console/dynamic-plugin-sdk/src/utils/k8s';
+import { useK8sWatchResource } from '@console/dynamic-plugin-sdk/src/utils/k8s/hooks';
+import { ExpandableAlert } from '@console/internal/components/utils';
+import { NodeModel } from '@console/internal/models';
+import { useDeepCompareMemoize } from '@console/shared/src/hooks/useDeepCompareMemoize';
+import type { ModalComponentProps } from '@console/shared/src/types/modal';
+import type { GroupNameMap } from '../utils/NodeGroupUtils';
+import {
+  GROUP_SEPARATOR,
+  getGroupsByNameFromNodes,
+  getGroupsFromGroupAnnotation,
+  getNodeGroupAnnotationFromGroupNameMap,
+  getNodeGroupAnnotationFromGroups,
+  getNodeGroups,
+  GROUP_ANNOTATION,
+} from '../utils/NodeGroupUtils';
+
+import './node-group-editor-modal.scss';
+
+type PatchError = {
+  title: string;
+  message: string;
+};
+
+const GroupsEditorModal: OverlayComponent<ModalComponentProps> = ({ closeOverlay }) => {
+  const { t } = useTranslation('console-app');
+  const [selectedGroup, setSelectedGroup] = useState<string | undefined>();
+  const [groupsByName, setGroupsByName] = useState<GroupNameMap>({});
+  const currentGroupsByName = useRef<GroupNameMap>(undefined);
+  const [newGroupName, setNewGroupName] = useState<string>('');
+  const [backgroundChange, setBackgroundChange] = useState<boolean>(false);
+  const [inProgress, setInProgress] = useState<boolean>(false);
+  const [errors, setErrors] = useState<PatchError[]>([]);
+
+  const [nodes, nodesLoaded, nodesLoadError] = useK8sWatchResource<NodeKind[]>({
+    groupVersionKind: {
+      kind: 'Node',
+      version: 'v1',
+    },
+    isList: true,
+  });
+
+  const nodeNames = useDeepCompareMemoize(
+    nodes.map((n) => n.metadata.name).sort((a, b) => a.localeCompare(b)),
+  );
+
+  useEffect(() => {
+    if (!nodesLoaded || nodesLoadError) {
+      return;
+    }
+
+    const updatedGroupsByName = getGroupsByNameFromNodes(nodes);
+
+    if (!currentGroupsByName.current) {
+      currentGroupsByName.current = { ...updatedGroupsByName };
+      setGroupsByName(updatedGroupsByName);
+    } else if (!_.isEqual(updatedGroupsByName, currentGroupsByName.current)) {
+      setBackgroundChange(true);
+    }
+  }, [nodes, nodesLoaded, nodesLoadError]);
+
+  const nodeSelections = useMemo(
+    () =>
+      nodeNames.map((nodeName) => ({
+        nodeName,
+        selected: !!selectedGroup && groupsByName[selectedGroup]?.includes(nodeName),
+      })),
+    [nodeNames, selectedGroup, groupsByName],
+  );
+
+  const handleNodeSelect = (event: React.FormEvent<HTMLInputElement>, checked: boolean) => {
+    const target = event.currentTarget;
+    const { name } = target;
+    const updatedNodes = checked
+      ? [...groupsByName[selectedGroup], name]
+      : groupsByName[selectedGroup].filter((node) => node !== name);
+
+    setGroupsByName((prev) => {
+      const updatedGroupsByName = { ...prev };
+      updatedGroupsByName[selectedGroup] = updatedNodes;
+      return updatedGroupsByName;
+    });
+  };
+
+  const removeGroup = (groupName: string) => {
+    setGroupsByName((prev) => {
+      const update = { ...prev };
+      delete update[groupName];
+      return update;
+    });
+    if (selectedGroup === groupName) {
+      setSelectedGroup(undefined);
+    }
+  };
+
+  const addNewGroup = () => {
+    const groupNames = newGroupName
+      .split(GROUP_SEPARATOR)
+      .map((g) => g.trim())
+      .filter(Boolean);
+
+    if (groupNames.length) {
+      setGroupsByName((prev) => {
+        const newGroupsByName = { ...prev };
+        groupNames.forEach((groupName) => {
+          if (newGroupsByName[groupName] === undefined) {
+            newGroupsByName[groupName] = [];
+          }
+        });
+        return newGroupsByName;
+      });
+
+      setSelectedGroup(groupNames[0]);
+    }
+
+    setNewGroupName('');
+  };
+
+  const handleNameKeyDown = (event: React.KeyboardEvent) => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      addNewGroup();
+    }
+  };
+
+  const handleNameChange = (_ev: React.FormEvent<HTMLInputElement>, value: string) => {
+    setNewGroupName(value);
+  };
+
+  const onReload = (e): void => {
+    e.preventDefault();
+    const updatedGroupsByName = getGroupsByNameFromNodes(nodes);
+
+    currentGroupsByName.current = { ...updatedGroupsByName };
+    setGroupsByName(updatedGroupsByName);
+    setSelectedGroup(undefined);
+    setBackgroundChange(false);
+    setErrors([]);
+  };
+
+  const onSubmit = (e): void => {
+    e.preventDefault();
+    setInProgress(true);
+    setErrors([]);
+    const patchErrors = [];
+
+    const patchNode = async (
+      node: NodeKind,
+      updatedGroups: string[],
+    ): Promise<PatchError | undefined> => {
+      const updatedAnnotations = {
+        ...(node.metadata.annotations || {}),
+        [GROUP_ANNOTATION]: getNodeGroupAnnotationFromGroups(updatedGroups),
+      };
+
+      const data = [
+        {
+          op: !node.metadata.annotations ? 'add' : 'replace',
+          path: '/metadata/annotations',
+          value: updatedAnnotations,
+        },
+      ];
+
+      return k8sPatchResource({
+        model: NodeModel,
+        resource: node,
+        data,
+      })
+        .then(() => undefined)
+        .catch((error) => {
+          patchErrors.push({
+            title: t('Error updating {{nodeName}}', {
+              nodeName: node.metadata.name,
+            }),
+            message: error instanceof Error ? error.message : String(error),
+          });
+        });
+    };
+
+    const updates = nodes.reduce<Promise<PatchError | undefined>[]>((acc, nextNode) => {
+      const nodeGroups = getNodeGroups(nextNode);
+      const updatedLabel = getNodeGroupAnnotationFromGroupNameMap(
+        nextNode.metadata.name,
+        groupsByName,
+      );
+      const updatedGroups = getGroupsFromGroupAnnotation(updatedLabel);
+
+      if (
+        nodeGroups.length !== updatedGroups.length ||
+        nodeGroups.find((group) => !updatedGroups.includes(group))
+      ) {
+        acc.push(patchNode(nextNode, updatedGroups));
+      }
+      return acc;
+    }, []);
+
+    if (!updates.length) {
+      setInProgress(false);
+      closeOverlay();
+      return;
+    }
+
+    Promise.allSettled(updates)
+      .then((results) => {
+        setInProgress(false);
+
+        const failures = results.filter((result) => result.status === 'rejected');
+        failures.forEach((f) =>
+          patchErrors.push({
+            title: t('Failure updating a node:'),
+            message: f.reason instanceof Error ? f.reason.message : String(f.reason),
+          }),
+        );
+
+        setErrors(patchErrors);
+
+        if (!patchErrors.length) {
+          closeOverlay();
+        }
+      })
+      .catch((error) => {
+        setErrors([
+          {
+            title: t('Unable to update nodes'),
+            message: error.toString(),
+          },
+        ]);
+        setInProgress(false);
+      });
+  };
+
+  return (
+    <Modal isOpen onClose={closeOverlay} variant="small" className="co-node-group-editor-modal">
+      <ModalHeader
+        title={t('Edit groups')}
+        description={t('Groups help you organize and select resources.')}
+      />
+      <ModalBody>
+        {!nodesLoaded ? (
+          <Bullseye className="co-node-group-editor-modal__loading-box">
+            <Spinner />
+          </Bullseye>
+        ) : !nodes.length ? (
+          <EmptyState
+            headingLevel="h5"
+            titleText={<>{t('No existing nodes')}</>}
+            variant={EmptyStateVariant.full}
+          >
+            <EmptyStateBody>
+              {t('You can create groups only when there are existing nodes.')}
+            </EmptyStateBody>
+          </EmptyState>
+        ) : (
+          <Form>
+            <FormGroup label={t('Groups')} fieldId="groups">
+              <div className="co-node-group-editor-modal__groups-list">
+                {!Object.keys(groupsByName).length ? (
+                  <Content component={ContentVariants.small} className="pf-v6-u-m-md">
+                    {t('To get started, add a group')}
+                  </Content>
+                ) : (
+                  <SimpleList key={selectedGroup}>
+                    {Object.keys(groupsByName)
+                      .sort((a, b) => a.localeCompare(b))
+                      .map((groupName) => (
+                        <SimpleListItem
+                          key={groupName}
+                          isActive={groupName === selectedGroup}
+                          onClick={() => setSelectedGroup(groupName)}
+                        >
+                          <Flex justifyContent={{ default: 'justifyContentSpaceBetween' }}>
+                            <FlexItem>{groupName}</FlexItem>
+                            <FlexItem>
+                              <Button
+                                variant={ButtonVariant.plain}
+                                aria-label={t('Delete group {{groupName}}', {
+                                  groupName,
+                                })}
+                                hasNoPadding
+                                icon={<RhUiTrashIcon />}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  removeGroup(groupName);
+                                }}
+                              />
+                            </FlexItem>
+                          </Flex>
+                        </SimpleListItem>
+                      ))}
+                  </SimpleList>
+                )}
+              </div>
+            </FormGroup>
+            <FormGroup fieldId="new-group" label={t('Add new group')}>
+              <Flex spaceItems={{ default: 'spaceItemsSm' }} flexWrap={{ default: 'nowrap' }}>
+                <FlexItem flex={{ default: 'flex_1' }}>
+                  <TextInput
+                    placeholder={t('Enter a group name')}
+                    aria-label={t('Enter a group name')}
+                    value={newGroupName}
+                    onChange={handleNameChange}
+                    onKeyDown={handleNameKeyDown}
+                  />
+                </FlexItem>
+                <FlexItem>
+                  <Button
+                    variant={ButtonVariant.link}
+                    onClick={() => addNewGroup()}
+                    isDisabled={!newGroupName || groupsByName[newGroupName] !== undefined}
+                  >
+                    {t('Add')}
+                  </Button>
+                </FlexItem>
+              </Flex>
+              <HelperText component="ul" className="pf-v6-u-mt-xs">
+                <HelperTextItem component="li">
+                  {t('Separate multiple group names with commas.')}
+                </HelperTextItem>
+              </HelperText>
+            </FormGroup>
+            <FormGroup fieldId="nodes">
+              <label>
+                {selectedGroup ? `${t('Nodes for group')} ${selectedGroup}` : t('Select a group')}
+              </label>
+
+              <div className="co-node-group-editor-modal__groups-list">
+                {nodeSelections.length ? (
+                  <SimpleList key={selectedGroup}>
+                    {nodeSelections.map((nodeSelection) => (
+                      <SimpleListItem isActive={false} key={nodeSelection.nodeName}>
+                        <Checkbox
+                          id={nodeSelection.nodeName}
+                          isDisabled={!selectedGroup}
+                          isChecked={nodeSelection.selected}
+                          name={nodeSelection.nodeName}
+                          onChange={handleNodeSelect}
+                          label={nodeSelection.nodeName}
+                        />
+                      </SimpleListItem>
+                    ))}
+                  </SimpleList>
+                ) : null}
+              </div>
+            </FormGroup>
+          </Form>
+        )}
+        {backgroundChange && (
+          <Alert
+            isInline
+            className="pf-v6-u-mt-md"
+            variant="info"
+            title={t('Groups have been updated.')}
+          >
+            {t('Click Reload to see the changes.')}
+          </Alert>
+        )}
+        {!inProgress && errors.length > 0 && (
+          <div className="pf-v6-u-mt-md">
+            <ExpandableAlert
+              variant={AlertVariant.danger}
+              alerts={_.map(errors, (error, index) => (
+                <Fragment key={index}>
+                  <strong>{error.title}</strong>
+                  <br />
+                  {error.message}
+                </Fragment>
+              ))}
+            />
+          </div>
+        )}{' '}
+      </ModalBody>
+      <ModalFooter>
+        <Button
+          type="submit"
+          variant="primary"
+          onClick={onSubmit}
+          isDisabled={backgroundChange || inProgress}
+        >
+          {t('Save')}
+        </Button>
+        <Button variant="secondary" onClick={onReload} type="button">
+          {t('Reload')}
+        </Button>
+        <Button variant="secondary" onClick={closeOverlay} type="button">
+          {t('Cancel')}
+        </Button>
+      </ModalFooter>
+    </Modal>
+  );
+};
+
+export default GroupsEditorModal;

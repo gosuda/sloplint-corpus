@@ -1,0 +1,210 @@
+import type { FC } from 'react';
+import { useMemo, Suspense } from 'react';
+import { useTranslation } from 'react-i18next';
+import { ConsoleDataView } from '@console/app/src/components/data-view/ConsoleDataView';
+import type {
+  ConsoleDataViewColumn,
+  GetDataViewRows,
+} from '@console/dynamic-plugin-sdk/src/extensions/console-types';
+import {
+  ListPageBody,
+  ListPageCreate,
+  ListPageHeader,
+} from '@console/dynamic-plugin-sdk/src/lib-core';
+import { sorts } from '@console/internal/components/factory/table';
+import { sortResourceByValue } from '@console/internal/components/factory/Table/sort';
+import type { PageComponentProps } from '@console/internal/components/utils/horizontal-nav';
+import { useK8sWatchResource } from '@console/internal/components/utils/k8s-watch-hook';
+import { ResourceLink } from '@console/internal/components/utils/resource-link';
+import { humanizeBinaryBytes } from '@console/internal/components/utils/units';
+import {
+  VolumeSnapshotModel,
+  VolumeSnapshotClassModel,
+  VolumeSnapshotContentModel,
+} from '@console/internal/models';
+import type { VolumeSnapshotContentKind } from '@console/internal/module/k8s';
+import { referenceForModel } from '@console/internal/module/k8s';
+import { Timestamp } from '@console/shared/src/components/datetime/Timestamp';
+import { LoadingBox } from '@console/shared/src/components/loading/LoadingBox';
+import { Status } from '@console/shared/src/components/status/Status';
+import { DASH } from '@console/shared/src/constants/ui';
+import { snapshotStatus } from '@console/shared/src/sorts/snapshot';
+
+const kind = referenceForModel(VolumeSnapshotContentModel);
+
+const tableColumnInfo = [
+  { id: 'name' },
+  { id: 'status' },
+  { id: 'size' },
+  { id: 'volumeSnapshot' },
+  { id: 'snapshotClass' },
+  { id: 'createdAt' },
+  { id: '' },
+];
+
+const getDataViewRows: GetDataViewRows<VolumeSnapshotContentKind> = (data, columns) =>
+  data.map(({ obj }) => {
+    const name = obj.metadata?.name || '';
+    const creationTimestamp = obj.metadata?.creationTimestamp || '';
+    const snapshotName = obj.spec?.volumeSnapshotRef?.name || '';
+    const snapshotNamespace = obj.spec?.volumeSnapshotRef?.namespace || '';
+    const size = obj.status?.restoreSize;
+    const sizeMetrics = size ? humanizeBinaryBytes(size).string : DASH;
+
+    const rowCells = {
+      [tableColumnInfo[0].id]: {
+        cell: <ResourceLink kind={kind} name={name} />,
+      },
+      [tableColumnInfo[1].id]: {
+        cell: <Status status={snapshotStatus(obj)} />,
+      },
+      [tableColumnInfo[2].id]: {
+        cell: sizeMetrics,
+      },
+      [tableColumnInfo[3].id]: {
+        cell: (
+          <ResourceLink
+            kind={referenceForModel(VolumeSnapshotModel)}
+            name={snapshotName}
+            namespace={snapshotNamespace}
+          />
+        ),
+      },
+      [tableColumnInfo[4].id]: {
+        cell: (
+          <ResourceLink
+            kind={referenceForModel(VolumeSnapshotClassModel)}
+            name={obj.spec?.volumeSnapshotClassName}
+          />
+        ),
+      },
+      [tableColumnInfo[5].id]: {
+        cell: <Timestamp timestamp={creationTimestamp} />,
+      },
+    };
+
+    return columns.map(({ id }) => {
+      if (id === tableColumnInfo[6].id) return { id };
+      const cell = rowCells[id]?.cell || DASH;
+      return {
+        id,
+        cell,
+      };
+    });
+  });
+
+const useVolumeSnapshotContentColumns = (): {
+  columns: ConsoleDataViewColumn<VolumeSnapshotContentKind>[];
+} => {
+  const { t } = useTranslation('console-app');
+
+  const columns: ConsoleDataViewColumn<VolumeSnapshotContentKind>[] = useMemo(
+    () => [
+      {
+        type: 'name' as const,
+        id: tableColumnInfo[0].id,
+      },
+      {
+        title: t('Status'),
+        sort: (data, direction) =>
+          data.sort(sortResourceByValue(direction, sorts.volumeSnapshotStatus)),
+        id: tableColumnInfo[1].id,
+        props: { modifier: 'nowrap' as const },
+      },
+      {
+        title: t('Size'),
+        sort: (data, direction) =>
+          data.sort(sortResourceByValue(direction, sorts.volumeSnapshotContentSize)),
+        id: tableColumnInfo[2].id,
+        props: { modifier: 'nowrap' as const },
+      },
+      {
+        title: t('VolumeSnapshot'),
+        sort: 'spec.volumeSnapshotRef.name',
+        id: tableColumnInfo[3].id,
+        props: { modifier: 'nowrap' as const },
+      },
+      {
+        title: t('SnapshotClass'),
+        sort: 'spec.volumeSnapshotClassName',
+        id: tableColumnInfo[4].id,
+        props: { modifier: 'nowrap' as const },
+      },
+      {
+        title: t('Created at'),
+        sort: 'metadata.creationTimestamp',
+        id: tableColumnInfo[5].id,
+        props: { modifier: 'nowrap' as const },
+      },
+      { type: 'actions' as const, id: tableColumnInfo[6].id },
+    ],
+    [t],
+  );
+
+  return { columns };
+};
+
+const VolumeSnapshotContentTable: FC<VolumeSnapshotContentTableProps> = ({
+  data,
+  loaded,
+  ...props
+}) => {
+  const { columns } = useVolumeSnapshotContentColumns();
+
+  return (
+    <Suspense fallback={<LoadingBox />}>
+      <ConsoleDataView<VolumeSnapshotContentKind>
+        {...props}
+        id={VolumeSnapshotContentModel}
+        label={VolumeSnapshotContentModel.labelPlural}
+        data={data}
+        loaded={loaded}
+        columns={columns}
+        getDataViewRows={getDataViewRows}
+      />
+    </Suspense>
+  );
+};
+
+const VolumeSnapshotContentPage: FC<VolumeSnapshotContentPageProps> = ({
+  showTitle = true,
+  canCreate = true,
+}) => {
+  const { t } = useTranslation('console-app');
+
+  const [resources, loaded, loadError] = useK8sWatchResource<VolumeSnapshotContentKind[]>({
+    groupVersionKind: {
+      group: VolumeSnapshotContentModel.apiGroup,
+      kind: VolumeSnapshotContentModel.kind,
+      version: VolumeSnapshotContentModel.apiVersion,
+    },
+    isList: true,
+  });
+
+  return (
+    <>
+      <ListPageHeader title={showTitle ? t(VolumeSnapshotContentModel.labelPluralKey || '') : ''}>
+        {canCreate && (
+          <ListPageCreate groupVersionKind={kind}>
+            {t('Create VolumeSnapshotContent')}
+          </ListPageCreate>
+        )}
+      </ListPageHeader>
+      <ListPageBody>
+        <VolumeSnapshotContentTable data={resources} loaded={loaded} loadError={loadError} />
+      </ListPageBody>
+    </>
+  );
+};
+
+type VolumeSnapshotContentPageProps = {
+  canCreate?: boolean;
+} & PageComponentProps;
+
+type VolumeSnapshotContentTableProps = {
+  data: VolumeSnapshotContentKind[];
+  loaded: boolean;
+  loadError: unknown;
+};
+
+export default VolumeSnapshotContentPage;

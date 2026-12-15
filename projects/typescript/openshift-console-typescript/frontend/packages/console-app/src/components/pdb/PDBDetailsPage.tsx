@@ -1,0 +1,59 @@
+import type { FC } from 'react';
+import { DescriptionList, Grid, GridItem } from '@patternfly/react-core';
+import * as _ from 'lodash';
+import { useTranslation } from 'react-i18next';
+import { DetailsPage } from '@console/internal/components/factory';
+import { DetailsItem } from '@console/internal/components/utils/details-item';
+import { ResourceSummary } from '@console/internal/components/utils/details-page';
+import { SectionHeading } from '@console/internal/components/utils/headings';
+import { navFactory } from '@console/internal/components/utils/horizontal-nav';
+import PaneBody from '@console/shared/src/components/layout/PaneBody';
+import type { PodDisruptionBudgetKind } from './types';
+
+const PodDisruptionBudgetDetails: FC<PodDisruptionBudgetDetailsProps> = ({ obj }) => {
+  const { t } = useTranslation('console-app');
+  return (
+    <PaneBody>
+      <SectionHeading text={t('PodDisruptionBudget details')} />
+      <Grid hasGutter>
+        <GridItem sm={6}>
+          <ResourceSummary resource={obj} showPodSelector />
+        </GridItem>
+        <GridItem sm={6}>
+          <DescriptionList>
+            <DetailsItem
+              label={!_.isNil(obj.spec.minAvailable) ? t('Min available') : t('Max unavailable')}
+              obj={obj}
+              path={!_.isNil(obj.spec.minAvailable) ? 'spec.minAvailable' : 'spec.maxUnavailable'}
+            >
+              {!_.isNil(obj.spec.minAvailable) ? obj.spec.minAvailable : obj.spec.maxUnavailable}
+            </DetailsItem>
+            <DetailsItem label={t('Allowed disruption')} obj={obj} path="status.disruptionsAllowed">
+              {obj.status.disruptionsAllowed}
+            </DetailsItem>
+          </DescriptionList>
+        </GridItem>
+      </Grid>
+    </PaneBody>
+  );
+};
+
+export const PodDisruptionBudgetDetailsPage: FC<PodDisruptionBudgetDetailsPageProps> = (props) => (
+  <DetailsPage
+    {...props}
+    kind={props.kind}
+    pages={[
+      navFactory.details(PodDisruptionBudgetDetails),
+      navFactory.editYaml(),
+      navFactory.pods(),
+    ]}
+  />
+);
+
+export type PodDisruptionBudgetDetailsPageProps = {
+  match: any;
+  kind: string;
+};
+type PodDisruptionBudgetDetailsProps = {
+  obj: PodDisruptionBudgetKind;
+};

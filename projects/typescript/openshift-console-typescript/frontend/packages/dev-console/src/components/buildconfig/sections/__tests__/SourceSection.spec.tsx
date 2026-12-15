@@ -1,0 +1,287 @@
+import type { FC, ReactNode } from 'react';
+import { screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import type { FormikConfig } from 'formik';
+import { Formik } from 'formik';
+import * as rbacModule from '@console/dynamic-plugin-sdk/src/app/components/utils/rbac';
+import { GitProvider } from '@console/git-service/src/types/git';
+import * as serverlessFxUtils from '@console/git-service/src/utils/serverless-strategy-detector';
+import { renderWithProviders } from '@console/shared/src/test-utils/unit-test-utils';
+import { BuildStrategyType } from '../../types';
+import type { SourceSectionFormData } from '../SourceSection';
+import SourceSection from '../SourceSection';
+
+// Skip network calls to any external git service
+jest.mock('@console/git-service/src/services/git-service', () => ({
+  ...jest.requireActual('@console/git-service/src/services/git-service'),
+  getGitService: function mockedGetGitService() {
+    return null;
+  },
+}));
+
+jest.mock('../EditorField', () => {
+  const { TextAreaField } = jest.requireActual(
+    '@console/shared/src/components/formik-fields/TextAreaField',
+  );
+  return { __esModule: true, default: TextAreaField };
+});
+
+jest.mock('@console/dynamic-plugin-sdk/src/app/components/utils/rbac', () => ({
+  ...jest.requireActual('@console/dynamic-plugin-sdk/src/app/components/utils/rbac'),
+  useAccessReview: jest.fn(),
+}));
+
+jest.mock('@console/git-service/src/utils/serverless-strategy-detector', () => ({
+  ...jest.requireActual('@console/git-service/src/utils/serverless-strategy-detector'),
+  evaluateFunc: jest.fn(),
+}));
+
+const spyUseAccessReview = rbacModule.useAccessReview as jest.Mock;
+const spyEvaluateFunc = serverlessFxUtils.evaluateFunc as jest.Mock;
+
+interface WrapperProps extends FormikConfig<SourceSectionFormData> {
+  children?: ReactNode;
+}
+
+const Wrapper: FC<WrapperProps> = ({ children, ...formikConfig }) => (
+  <Formik {...formikConfig}>
+    {(formikProps) => (
+      <form onSubmit={formikProps.handleSubmit}>
+        {children}
+        <input type="submit" value="Submit" />
+      </form>
+    )}
+  </Formik>
+);
+
+const getPatternFlyInputForLabel = (label: string) => screen.getByRole('textbox', { name: label });
+
+const initialValues: SourceSectionFormData = {
+  formData: {
+    source: {
+      type: 'none',
+      git: {
+        formType: 'edit',
+        name: '',
+        git: {
+          url: '',
+          type: GitProvider.INVALID,
+          ref: '',
+          dir: '/',
+          showGitType: false,
+          secret: '',
+          isUrlValidating: false,
+        },
+        image: {
+          selectedKey: '',
+          selected: '',
+          recommended: '',
+          // tag: '',
+          tagObj: '',
+          // ports: [],
+          // isRecommending: false,
+          couldNotRecommend: false,
+        },
+        application: {
+          selected: '',
+          selectedKey: '',
+          name: '',
+          isInContext: null,
+        },
+        build: {
+          strategy: BuildStrategyType.Source,
+        },
+        project: {
+          name: '',
+        },
+      },
+      dockerfile: '',
+    },
+  },
+};
+
+describe('SourceSection', () => {
+  beforeEach(() => {
+    jest.resetAllMocks();
+  });
+
+  it('should render form with minimal form data', () => {
+    const onSubmit = jest.fn();
+
+    renderWithProviders(
+      <Wrapper initialValues={initialValues} onSubmit={onSubmit}>
+        <SourceSection />
+      </Wrapper>,
+    );
+
+    expect(screen.getByTestId('section source')).toBeInTheDocument();
+    expect(screen.getByText('Source type')).toBeVisible();
+    expect(screen.getByText('Please select your source type')).toBeVisible();
+
+    // Expect that git input form and docker input field are not visible yet
+    expect(screen.queryByText('Git Repo URL')).toBeFalsy();
+    expect(screen.queryByText('Show advanced Git options')).toBeFalsy();
+    expect(screen.queryAllByText('Dockerfile')).toHaveLength(0);
+
+    expect(onSubmit).toHaveBeenCalledTimes(0);
+  });
+
+  it('should render git input field when user selects git', async () => {
+    const user = userEvent.setup();
+    const onSubmit = jest.fn();
+    spyUseAccessReview.mockReturnValue([true]);
+    renderWithProviders(
+      <Wrapper initialValues={initialValues} onSubmit={onSubmit}>
+        <SourceSection />
+      </Wrapper>,
+    );
+
+    // Select git
+    await user.click(screen.getByText('Please select your source type'));
+    await user.click(screen.getByText('Git'));
+
+    // Assert subforms
+    await waitFor(() => {
+      expect(screen.getByText('Git Repo URL')).toBeVisible();
+      expect(screen.getByText('Show advanced Git options')).toBeVisible();
+      expect(screen.queryAllByText('Dockerfile')).toHaveLength(0);
+    });
+
+    expect(onSubmit).toHaveBeenCalledTimes(0);
+  });
+
+  it('should render dockerfile input field when user selects dockerfile', async () => {
+    const user = userEvent.setup();
+    const onSubmit = jest.fn();
+
+    renderWithProviders(
+      <Wrapper initialValues={initialValues} onSubmit={onSubmit}>
+        <SourceSection />
+      </Wrapper>,
+    );
+
+    // Select Dockerfile
+    expect(screen.queryAllByText('Dockerfile')).toHaveLength(0);
+    await user.click(screen.getByText('Please select your source type'));
+
+    expect(screen.queryAllByText('Dockerfile')).toHaveLength(1);
+    await user.click(screen.getByText('Dockerfile'));
+
+    // Assert subforms
+    await waitFor(() => {
+      expect(screen.queryByText('Git Repo URL')).toBeFalsy();
+      expect(screen.queryByText('Show advanced Git options')).toBeFalsy();
+      expect(screen.queryAllByText('Dockerfile')).toHaveLength(2);
+    });
+
+    expect(onSubmit).toHaveBeenCalledTimes(0);
+  });
+
+  it('should update form data correct after entering a git url and branch (ref)', async () => {
+    const user = userEvent.setup();
+    const onSubmit = jest.fn();
+    spyUseAccessReview.mockReturnValue([true]);
+    renderWithProviders(
+      <Wrapper initialValues={initialValues} onSubmit={onSubmit}>
+        <SourceSection />
+      </Wrapper>,
+    );
+
+    // Fill out subform
+    await user.click(screen.getByText('Please select your source type'));
+    await user.click(screen.getByText('Git'));
+    await user.click(screen.getByText('Show advanced Git options'));
+
+    await user.type(
+      getPatternFlyInputForLabel('Git Repo URL'),
+      'https://github.com/openshift/console',
+    );
+
+    // Submit
+    const submitButton = screen.getByRole('button', { name: 'Submit' });
+    await user.click(submitButton);
+    await waitFor(() => {
+      expect(onSubmit).toHaveBeenCalledTimes(1);
+    });
+
+    const expectedFormData: SourceSectionFormData = {
+      formData: {
+        source: {
+          type: 'git',
+          git: {
+            formType: 'edit',
+            name: '',
+            git: {
+              type: GitProvider.INVALID,
+              url: 'https://github.com/openshift/console',
+              ref: '',
+              dir: '/',
+              secret: '',
+              isUrlValidating: false,
+              showGitType: false,
+            },
+            image: expect.anything(),
+            application: expect.anything(),
+            build: expect.anything(),
+            project: expect.anything(),
+          },
+          dockerfile: '',
+        },
+      },
+    };
+    expect(onSubmit).toHaveBeenLastCalledWith(expectedFormData, expect.anything());
+  }, 30000); // userEvent.type is slow
+
+  it('should update form data correct after selecting and entering a dockerfile', async () => {
+    const user = userEvent.setup();
+    const onSubmit = jest.fn();
+    spyEvaluateFunc.mockReturnValue({
+      isBuilderS2I: false,
+      values: {},
+    });
+    renderWithProviders(
+      <Wrapper initialValues={initialValues} onSubmit={onSubmit}>
+        <SourceSection />
+      </Wrapper>,
+    );
+
+    // Fill out subform
+    await user.click(screen.getByText('Please select your source type'));
+    await user.click(screen.getByText('Dockerfile'));
+    await user.type(screen.getByRole('textbox'), 'FROM: centos\nRUN echo hello world');
+
+    // Submit
+    const submitButton = screen.getByRole('button', { name: 'Submit' });
+    await user.click(submitButton);
+    await waitFor(() => {
+      expect(onSubmit).toHaveBeenCalledTimes(1);
+    });
+
+    const expectedFormData: SourceSectionFormData = {
+      formData: {
+        source: {
+          type: 'dockerfile',
+          git: {
+            formType: 'edit',
+            name: '',
+            git: {
+              type: GitProvider.INVALID,
+              url: '',
+              ref: '',
+              dir: '/',
+              secret: '',
+              isUrlValidating: false,
+              showGitType: false,
+            },
+            image: expect.anything(),
+            application: expect.anything(),
+            build: expect.anything(),
+            project: expect.anything(),
+          },
+          dockerfile: 'FROM: centos\nRUN echo hello world',
+        },
+      },
+    };
+    expect(onSubmit).toHaveBeenLastCalledWith(expectedFormData, expect.anything());
+  }, 30000); // userEvent.type is slow
+});

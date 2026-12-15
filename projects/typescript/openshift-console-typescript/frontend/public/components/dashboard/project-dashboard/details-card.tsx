@@ -1,0 +1,88 @@
+import { useContext, memo } from 'react';
+import {
+  Card,
+  CardBody,
+  CardHeader,
+  CardTitle,
+  Button,
+  DescriptionList,
+} from '@patternfly/react-core';
+import { css } from '@patternfly/react-styles';
+import * as _ from 'lodash';
+import { useTranslation } from 'react-i18next';
+import { Link } from 'react-router';
+import { OverviewDetailItem } from '@console/internal/components/overview/OverviewDetailItem';
+import { GreenCheckCircleIcon } from '@console/shared/src/components/status/icons';
+import { getName } from '@console/shared/src/selectors/common';
+import { getRequester } from '@console/shared/src/selectors/namespace';
+import { ProjectModel } from '../../../models';
+import { LabelList } from '../../utils/label-list';
+import { resourcePathFromModel } from '../../utils/resource-link';
+import { ProjectDashboardContext } from './project-dashboard-context';
+
+export const DetailsCard = memo(() => {
+  const { obj } = useContext(ProjectDashboardContext);
+  const keys = _.keys(obj.metadata.labels).sort();
+  const labelsSubset = _.take(keys, 3);
+  const firstThreelabels = _.pick(obj.metadata.labels, labelsSubset);
+  const description = obj.metadata.annotations?.['openshift.io/description'];
+  const detailsLink = `${resourcePathFromModel(ProjectModel, obj.metadata.name)}/details`;
+  const serviceMeshEnabled = obj.metadata?.labels?.['maistra.io/member-of'];
+  const { t } = useTranslation('public');
+  return (
+    <Card data-test="details-card" data-test-id="details-card">
+      <CardHeader
+        actions={{
+          actions: (
+            <>
+              <Link to={detailsLink} data-test="details-card-view-all">
+                {t('View all')}
+              </Link>
+            </>
+          ),
+          hasNoOffset: false,
+          className: 'co-overview-card__actions',
+        }}
+      >
+        <CardTitle>{t('Details')}</CardTitle>
+      </CardHeader>
+      <CardBody>
+        <DescriptionList>
+          <OverviewDetailItem isLoading={!obj} title={t('Name')}>
+            {getName(obj)}
+          </OverviewDetailItem>
+          <OverviewDetailItem isLoading={!obj} title={t('Requester')}>
+            {getRequester(obj) || (
+              <span className="pf-v6-u-text-color-subtle">{t('No requester')}</span>
+            )}
+          </OverviewDetailItem>
+          <OverviewDetailItem isLoading={!obj} title={t('Labels')}>
+            <div className="co-project-dashboard__details-labels">
+              <LabelList kind={ProjectModel.kind} labels={firstThreelabels} />
+              {keys.length > 3 && (
+                <Button variant="link">
+                  <Link to={detailsLink}>{t('View all')}</Link>
+                </Button>
+              )}
+            </div>
+          </OverviewDetailItem>
+          <OverviewDetailItem isLoading={!obj} title={t('Description')}>
+            <span
+              className={css({
+                'pf-v6-u-text-color-subtle': !description,
+                'co-project-dashboard-details-card__description': description,
+              })}
+            >
+              {description || t('No description')}
+            </span>
+          </OverviewDetailItem>
+          {serviceMeshEnabled && (
+            <OverviewDetailItem isLoading={!obj} title={t('Service mesh')}>
+              <GreenCheckCircleIcon /> {t('Service mesh enabled')}
+            </OverviewDetailItem>
+          )}
+        </DescriptionList>
+      </CardBody>
+    </Card>
+  );
+});

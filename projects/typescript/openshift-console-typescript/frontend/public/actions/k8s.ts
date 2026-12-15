@@ -1,0 +1,86 @@
+import * as _ from 'lodash';
+import type { Dispatch } from 'redux';
+import {
+  watchK8sList,
+  getResourcesInFlight,
+  receivedResources,
+} from '@console/dynamic-plugin-sdk/src/app/k8s/actions/k8s';
+import { checkAccess } from '@console/internal/components/utils/rbac';
+import { makeReduxID } from '../components/utils/k8s-watcher';
+import { CustomResourceDefinitionModel } from '../models';
+import type { CustomResourceDefinitionKind, K8sResourceKind } from '../module/k8s';
+import { cacheResources, getResources as getResources_ } from '../module/k8s/get-resources';
+
+export {
+  watchK8sList,
+  stopK8sWatch,
+  receivedResources,
+} from '@console/dynamic-plugin-sdk/src/app/k8s/actions/k8s';
+
+export const API_DISCOVERY_POLL_INTERVAL = 60000;
+
+const POLLs = {};
+const apiDiscovery = 'apiDiscovery';
+
+type K8sEvent = { type: 'ADDED' | 'DELETED' | 'MODIFIED'; object: K8sResourceKind };
+
+export const getResources = () => (dispatch: Dispatch) => {
+  dispatch(getResourcesInFlight());
+
+  getResources_()
+    .then((resources) => {
+      // Cache the resources whenever discovery completes to improve console load times.
+      cacheResources(resources);
+      dispatch(receivedResources(resources));
+    })
+    .catch((err) => console.error('Fetching resource failed:', err));
+};
+
+export const startAPIDiscovery = () => (dispatch) => {
+  const reduxID = makeReduxID(CustomResourceDefinitionModel, {});
+  checkAccess({
+    group: CustomResourceDefinitionModel.apiGroup,
+    resource: CustomResourceDefinitionModel.plural,
+    verb: 'list',
+  })
+    .then((res) => {
+      if (res.status.allowed) {
+        console.log('API discovery method: Watching');
+        // Always dispatch an initial call
+        dispatch(getResources());
+        // Watch CRDs and dispatch refreshAPI action whenever an event is received
+        dispatch(
+          watchK8sList(
+            reduxID,
+            {},
+            CustomResourceDefinitionModel,
+            // Re-run API discovery on added or removed CRDs.
+            // Note: This extraAction callback is initially called with all items (CRD resources),
+            // and later with all changes (K8ssEvents).
+            (_id: string, crdsOrEvents: CustomResourceDefinitionKind[] | K8sEvent[]) => {
+              if (crdsOrEvents.some((e) => e.type === 'ADDED' || e.type === 'DELETED')) {
+                return getResources();
+              }
+              return _.noop;
+            },
+          ),
+        );
+      } else {
+        console.log('API discovery method: Polling');
+        // Always dispatch an initial call
+        dispatch(getResources());
+        // Poll API discovery every 30 seconds since we can't watch CRDs
+        if (POLLs[apiDiscovery]) {
+          clearTimeout(POLLs[apiDiscovery]);
+          delete POLLs[apiDiscovery];
+        }
+        POLLs[apiDiscovery] = setTimeout(
+          () => dispatch(startAPIDiscovery()),
+          API_DISCOVERY_POLL_INTERVAL,
+        );
+      }
+    })
+    .catch((e) => {
+      console.warn('Error while start API discovery', e);
+    });
+};

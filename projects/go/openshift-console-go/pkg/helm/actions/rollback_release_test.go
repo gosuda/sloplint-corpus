@@ -1,0 +1,110 @@
+package actions
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"testing"
+
+	"helm.sh/helm/v4/pkg/action"
+	"helm.sh/helm/v4/pkg/chart/common"
+	kubefake "helm.sh/helm/v4/pkg/kube/fake"
+	releasecommon "helm.sh/helm/v4/pkg/release/common"
+	releasev1 "helm.sh/helm/v4/pkg/release/v1"
+	"helm.sh/helm/v4/pkg/storage"
+	"helm.sh/helm/v4/pkg/storage/driver"
+)
+
+func TestRollbackRelease(t *testing.T) {
+	tests := []struct {
+		name       string
+		release    releasev1.Release
+		err        error
+		rollbackTo int
+	}{
+		{
+			name: "rolling back to existing previous release should rollback successfully",
+			release: releasev1.Release{
+				Version: 1,
+				Name:    "valid-release",
+				Info: &releasev1.Info{
+					Status: releasecommon.StatusDeployed,
+				},
+			},
+			rollbackTo: 1,
+		},
+		{
+			name: "rolling back to invalid release no. should throw an error",
+			release: releasev1.Release{
+				Version: 1,
+				Name:    "valid-release",
+				Info: &releasev1.Info{
+					Status: releasecommon.StatusDeployed,
+				},
+			},
+			err:        errors.New("Revision no. should be more than 0"),
+			rollbackTo: 0,
+		},
+	}
+
+	for _, tt := range tests {
+		store := storage.Init(driver.NewMemory())
+		t.Run(tt.name, func(t *testing.T) {
+			// create fake release
+			actionConfig := &action.Configuration{
+				Releases:     store,
+				KubeClient:   &kubefake.PrintingKubeClient{Out: io.Discard},
+				Capabilities: common.DefaultCapabilities,
+			}
+
+			err := store.Create(&tt.release)
+			if err != nil {
+				t.Error(err)
+			}
+
+			r, err := RollbackRelease(tt.release.Name, tt.rollbackTo, actionConfig)
+			if err != nil && err.Error() != tt.err.Error() {
+				t.Error(err)
+			}
+			if err != nil && err.Error() == tt.err.Error() {
+				return
+			}
+			if r.Info.Description != fmt.Sprintf("Rollback to %d", tt.rollbackTo) {
+				t.Errorf("Rollback description mismatch received is %s", r.Info.Description)
+			}
+
+		})
+	}
+}
+
+func TestRollbackNonExistRelease(t *testing.T) {
+	tests := []struct {
+		name        string
+		releaseName string
+		err         error
+		rollbackTo  int
+	}{
+		{
+			name:        "rolling back non exist release should error out with no release found",
+			releaseName: "invalid-release",
+			err:         ErrReleaseNotFound,
+			rollbackTo:  1,
+		},
+	}
+
+	for _, tt := range tests {
+		store := storage.Init(driver.NewMemory())
+		t.Run(tt.name, func(t *testing.T) {
+			actionConfig := &action.Configuration{
+				Releases:     store,
+				KubeClient:   &kubefake.PrintingKubeClient{Out: io.Discard},
+				Capabilities: common.DefaultCapabilities,
+			}
+
+			_, err := RollbackRelease(tt.releaseName, tt.rollbackTo, actionConfig)
+			if err != nil && err.Error() != tt.err.Error() {
+				t.Error(err)
+			}
+		})
+	}
+}

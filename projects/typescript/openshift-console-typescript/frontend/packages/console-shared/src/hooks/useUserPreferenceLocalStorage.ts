@@ -1,0 +1,108 @@
+import type { SetStateAction, Dispatch } from 'react';
+import { useRef, useEffect, useState, useCallback } from 'react';
+import { deserializeData, serializeData } from '../utils/user-settings';
+
+export const useUserPreferenceLocalStorage = <T>(
+  key: string,
+  storageKey: string,
+  defaultValue: T,
+  sync = false,
+  session = false, // use sessionStorage if set to `true`
+): [T, Dispatch<SetStateAction<T>>] => {
+  // Mount status for safety state updates
+  const mounted = useRef(true);
+  useEffect(
+    () => () => {
+      mounted.current = false;
+    },
+    [],
+  );
+
+  const storage = session ? sessionStorage : localStorage;
+  const keyRef = useRef(key);
+  const [data, setData] = useState(() => {
+    const valueInStorage =
+      storage.getItem(storageKey) !== null && deserializeData(storage.getItem(storageKey));
+    return valueInStorage?.hasOwnProperty(key) && valueInStorage[key] !== undefined
+      ? valueInStorage[key]
+      : defaultValue;
+  });
+  const dataRef = useRef<T>(data);
+  useEffect(() => {
+    dataRef.current = data;
+  });
+
+  const storageUpdated = useCallback(
+    (event: StorageEvent) => {
+      if (mounted.current && event.storageArea === storage && event.key === storageKey) {
+        const configMapData = deserializeData(event.newValue);
+        const newData = configMapData?.[keyRef.current];
+
+        if (newData !== undefined && serializeData(newData) !== serializeData(dataRef.current)) {
+          setData(newData);
+        }
+      }
+    },
+    [storageKey, storage],
+  );
+
+  useEffect(() => {
+    if (sync) {
+      window.addEventListener('storage', storageUpdated);
+    }
+    return () => {
+      if (sync) {
+        window.removeEventListener('storage', storageUpdated);
+      }
+    };
+  }, [storageUpdated, sync]);
+
+  const updateData = useCallback<React.Dispatch<React.SetStateAction<T>>>(
+    (action: SetStateAction<T>) => {
+      const previousData = dataRef.current;
+      const newState =
+        typeof action === 'function' ? (action as (prevState: T) => T)(previousData) : action;
+      const configMapData = deserializeData(storage.getItem(storageKey)) ?? {};
+      if (
+        newState !== undefined &&
+        serializeData(newState) !== serializeData(configMapData?.[keyRef.current])
+      ) {
+        if (mounted.current) {
+          setData(newState);
+        }
+
+        // Trigger update also when unmounted
+        const dataToUpdate = {
+          ...configMapData,
+          ...{
+            [keyRef.current]: newState,
+          },
+        };
+        const newValue = serializeData(dataToUpdate);
+
+        // create a storage event to dispatch locally since browser windows do not fire the
+        // storage event if the change originated from the current window
+        const event = new StorageEvent('storage', {
+          storageArea: storage,
+          key: storageKey,
+          newValue,
+          oldValue: storage.getItem(storageKey),
+          url: window.location.toString(),
+        });
+
+        try {
+          // update storage
+          storage.setItem(storageKey, newValue);
+        } catch (err) {
+          console.error(`Error while updating local storage for key ${storageKey}`, err);
+        }
+
+        // dispatch storage event
+        window.dispatchEvent(event);
+      }
+    },
+    [storageKey, storage],
+  );
+
+  return [data, updateData];
+};

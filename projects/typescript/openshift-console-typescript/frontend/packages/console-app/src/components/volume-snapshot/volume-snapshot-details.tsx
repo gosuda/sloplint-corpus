@@ -1,0 +1,130 @@
+import type { FC } from 'react';
+import {
+  DescriptionList,
+  DescriptionListDescription,
+  DescriptionListGroup,
+  DescriptionListTerm,
+  Grid,
+  GridItem,
+} from '@patternfly/react-core';
+import { useTranslation } from 'react-i18next';
+import { ResourceEventStream } from '@console/internal/components/events';
+import type { DetailsPageProps } from '@console/internal/components/factory';
+import { DetailsPage } from '@console/internal/components/factory';
+import { ResourceSummary } from '@console/internal/components/utils/details-page';
+import { SectionHeading } from '@console/internal/components/utils/headings';
+import { navFactory } from '@console/internal/components/utils/horizontal-nav';
+import { ResourceLink } from '@console/internal/components/utils/resource-link';
+import { convertToBaseValue, humanizeBinaryBytes } from '@console/internal/components/utils/units';
+import {
+  PersistentVolumeClaimModel,
+  VolumeSnapshotContentModel,
+  VolumeSnapshotClassModel,
+} from '@console/internal/models';
+import type { VolumeSnapshotKind } from '@console/internal/module/k8s';
+import { referenceForModel } from '@console/internal/module/k8s';
+import PaneBody from '@console/shared/src/components/layout/PaneBody';
+import { Status } from '@console/shared/src/components/status/Status';
+import { FLAGS } from '@console/shared/src/constants/common';
+import { useFlag } from '@console/shared/src/hooks/useFlag';
+import { snapshotSource, snapshotStatus } from '@console/shared/src/sorts/snapshot';
+
+const { editYaml, events } = navFactory;
+
+const Details: FC<DetailsProps> = ({ obj }) => {
+  const { t } = useTranslation('console-app');
+  const namespace = obj?.metadata?.namespace || '';
+  const sourceModel = obj?.spec?.source?.persistentVolumeClaimName
+    ? PersistentVolumeClaimModel
+    : VolumeSnapshotContentModel;
+  const sourceName = snapshotSource(obj);
+  const size = obj.status?.restoreSize;
+  const sizeBase = convertToBaseValue(size);
+  const sizeMetrics = size ? humanizeBinaryBytes(sizeBase).string : '-';
+  const snapshotContent = obj?.status?.boundVolumeSnapshotContentName;
+  const snapshotClass = obj?.spec?.volumeSnapshotClassName;
+
+  const canListVSC = useFlag(FLAGS.CAN_LIST_VSC);
+
+  return (
+    <PaneBody>
+      <SectionHeading text={t('VolumeSnapshot details')} />
+      <Grid hasGutter>
+        <GridItem md={6}>
+          <ResourceSummary resource={obj}>
+            <DescriptionListGroup>
+              <DescriptionListTerm>{t('Status')}</DescriptionListTerm>
+              <DescriptionListDescription>
+                <Status status={snapshotStatus(obj)} />
+              </DescriptionListDescription>
+            </DescriptionListGroup>
+          </ResourceSummary>
+        </GridItem>
+        <GridItem md={6}>
+          <DescriptionList>
+            <DescriptionListGroup>
+              <DescriptionListTerm>{t('Size')}</DescriptionListTerm>
+              <DescriptionListDescription>{size ? sizeMetrics : '-'}</DescriptionListDescription>
+            </DescriptionListGroup>
+            <DescriptionListGroup>
+              <DescriptionListTerm>{t('Source')}</DescriptionListTerm>
+              <DescriptionListDescription>
+                <ResourceLink
+                  kind={referenceForModel(sourceModel)}
+                  name={sourceName}
+                  namespace={namespace}
+                />
+              </DescriptionListDescription>
+            </DescriptionListGroup>
+            {canListVSC && (
+              <DescriptionListGroup>
+                <DescriptionListTerm>{t('VolumeSnapshotContent')}</DescriptionListTerm>
+                <DescriptionListDescription data-test="details-item-value__VSC">
+                  {snapshotContent ? (
+                    <ResourceLink
+                      kind={referenceForModel(VolumeSnapshotContentModel)}
+                      name={snapshotContent}
+                    />
+                  ) : (
+                    '-'
+                  )}
+                </DescriptionListDescription>
+              </DescriptionListGroup>
+            )}
+            <DescriptionListGroup>
+              <DescriptionListTerm>{t('VolumeSnapshotClass')}</DescriptionListTerm>
+              <DescriptionListDescription data-test="details-item-value__SC">
+                {snapshotClass ? (
+                  <ResourceLink
+                    kind={referenceForModel(VolumeSnapshotClassModel)}
+                    name={snapshotClass}
+                  />
+                ) : (
+                  '-'
+                )}
+              </DescriptionListDescription>
+            </DescriptionListGroup>
+          </DescriptionList>
+        </GridItem>
+      </Grid>
+    </PaneBody>
+  );
+};
+
+export const VolumeSnapshotDetailsPage: FC<DetailsPageProps> = (props) => {
+  const pages = [
+    {
+      href: '',
+      // t('console-app~Details')
+      nameKey: 'console-app~Details',
+      component: Details,
+    },
+    editYaml(),
+    events(ResourceEventStream),
+  ];
+  return <DetailsPage {...props} getResourceStatus={snapshotStatus} pages={pages} />;
+};
+
+type DetailsProps = {
+  obj: VolumeSnapshotKind;
+};

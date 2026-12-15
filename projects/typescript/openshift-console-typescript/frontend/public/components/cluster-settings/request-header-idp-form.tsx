@@ -1,0 +1,229 @@
+import { useState } from 'react';
+import { ActionGroup, Button, Title } from '@patternfly/react-core';
+import { useTranslation } from 'react-i18next';
+import { useNavigate } from 'react-router';
+import { DocumentTitle } from '@console/shared/src/components/document-title/DocumentTitle';
+import { PageHeading } from '@console/shared/src/components/heading/PageHeading';
+import PaneBody from '@console/shared/src/components/layout/PaneBody';
+import { ConfigMapModel } from '../../models';
+import type { IdentityProvider, OAuthKind, K8sResourceKind } from '../../module/k8s';
+import { k8sCreate } from '../../module/k8s';
+import { ButtonBar } from '../utils/button-bar';
+import { ListInput } from '../utils/list-input';
+import { IDPCAFileInput } from './idp-cafile-input';
+import { IDPNameInput } from './idp-name-input';
+import { addIDP, getOAuthResource as getOAuth, redirectToOAuthPage, mockNames } from '.';
+
+export const AddRequestHeaderPage = () => {
+  const navigate = useNavigate();
+  const [inProgress, setInProgress] = useState(false);
+  const [errorMessage, setErrorMessage] = useState('');
+  const [name, setName] = useState('request-header');
+  const [challengeURL, setChallengeURL] = useState('');
+  const [loginURL, setLoginURL] = useState('');
+  const [clientCommonNames, setClientCommonNames] = useState([]);
+  const [headers, setHeaders] = useState([]);
+  const [preferredUsernameHeaders, setPreferredUsernameHeaders] = useState([]);
+  const [nameHeaders, setNameHeaders] = useState([]);
+  const [emailHeaders, setEmailHeaders] = useState([]);
+  const [caFileContent, setCaFileContent] = useState('');
+
+  const { t } = useTranslation('public');
+
+  const thenPromise = (res) => {
+    setInProgress(false);
+    setErrorMessage('');
+    return res;
+  };
+
+  const catchError = (error) => {
+    const err = error.message || t('An error occurred. Please try again.');
+    setInProgress(false);
+    setErrorMessage(err);
+    return Promise.reject(err);
+  };
+
+  const handlePromise = (promise) => {
+    setInProgress(true);
+
+    return promise.then(
+      (res) => thenPromise(res),
+      (error) => catchError(error),
+    );
+  };
+
+  const getOAuthResource = () => handlePromise(getOAuth());
+
+  const createCAConfigMap = () => {
+    if (!caFileContent) {
+      return Promise.resolve(null);
+    }
+
+    const ca = {
+      apiVersion: 'v1',
+      kind: 'ConfigMap',
+      metadata: {
+        generateName: 'request-header-ca-',
+        namespace: 'openshift-config',
+      },
+      data: {
+        'ca.crt': caFileContent,
+      },
+    };
+
+    return handlePromise(k8sCreate(ConfigMapModel, ca));
+  };
+
+  const addRequestHeaderIDP = (oauth: OAuthKind, caName: string, dryRun?: boolean) => {
+    const idp: IdentityProvider = {
+      name,
+      type: 'RequestHeader',
+      mappingMethod: 'claim',
+      requestHeader: {
+        loginURL,
+        challengeURL,
+        clientCommonNames,
+        headers,
+        preferredUsernameHeaders,
+        nameHeaders,
+        emailHeaders,
+        ca: {
+          name: caName,
+        },
+      },
+    };
+
+    return handlePromise(addIDP(oauth, idp, dryRun));
+  };
+
+  const submit = async (e) => {
+    e.preventDefault();
+    if (!caFileContent) {
+      setErrorMessage(t('You must specify a CA File.'));
+      return;
+    }
+
+    // Clear any previous errors.
+    setErrorMessage('');
+    try {
+      const oauth: OAuthKind = await getOAuthResource();
+      await addRequestHeaderIDP(oauth, mockNames.ca, true);
+      const configMap: K8sResourceKind = await createCAConfigMap();
+      await addRequestHeaderIDP(oauth, configMap.metadata.name);
+      redirectToOAuthPage(navigate);
+    } catch (err) {
+      setErrorMessage(err);
+    }
+  };
+
+  const title = t('Add Identity Provider: Request Header');
+
+  return (
+    <div className="co-m-pane__form">
+      <DocumentTitle>{title}</DocumentTitle>
+      <PageHeading
+        title={title}
+        helpText={t(
+          'Use request header to identify users from request header values. It is typically used in combination with an authenticating proxy, which sets the request header value.',
+        )}
+      />
+      <PaneBody>
+        <form onSubmit={submit} name="form">
+          <IDPNameInput value={name} onChange={(e) => setName(e.currentTarget.value)} />
+          <div className="co-form-section__separator" />
+          <Title headingLevel="h3" className="pf-v6-u-mb-sm co-required">
+            {t('URLs')}
+          </Title>
+          <p className="co-m-pane__explanation">{t('At least one URL must be provided.')}</p>
+          <div className="form-group">
+            <label htmlFor="challenge-url">{t('Challenge URL')}</label>
+            <span className="pf-v6-c-form-control">
+              <input
+                type="url"
+                aria-label={t('Challenge URL')}
+                onChange={(e) => setChallengeURL(e.currentTarget.value)}
+                value={challengeURL}
+                id="challenge-url"
+                aria-describedby="challenge-url-help"
+              />
+            </span>
+            <div className="help-block" id="challenge-url-help">
+              {t(
+                'The URL to redirect unauthenticated requests from OAuth clients which expect interactive logins.',
+              )}
+            </div>
+          </div>
+          <div className="form-group">
+            <label htmlFor="login-url">{t('Login URL')}</label>
+            <span className="pf-v6-c-form-control">
+              <input
+                type="url"
+                aria-label={t('Login URL')}
+                onChange={(e) => setLoginURL(e.currentTarget.value)}
+                value={loginURL}
+                id="login-url"
+                aria-describedby="login-url-help"
+              />
+            </span>
+            <div className="help-block" id="login-url-help">
+              {t(
+                'The URL to redirect unauthenticated requests from OAuth clients which expect WWW-Authenticate challenges.',
+              )}
+            </div>
+          </div>
+          <div className="co-form-section__separator" />
+          <Title headingLevel="h3" className="pf-v6-u-mb-sm">
+            {t('More options')}
+          </Title>
+          <IDPCAFileInput
+            id="ca-file-input"
+            value={caFileContent}
+            onChange={(c: string) => setCaFileContent(c)}
+            isRequired
+          />
+          <ListInput
+            label={t('Client common names')}
+            id="request-header-client-common-names"
+            onChange={(c: string[]) => setClientCommonNames(c)}
+            helpText={t('The set of common names to require a match from.')}
+          />
+          <ListInput
+            label={t('Headers')}
+            id="request-header-headers"
+            onChange={(c: string[]) => setHeaders(c)}
+            helpText={t('The set of headers to check for identity information.')}
+            required
+          />
+          <ListInput
+            label={t('Preferred username headers')}
+            id="request-header-preferred-username-headers"
+            onChange={(c: string[]) => setPreferredUsernameHeaders(c)}
+            helpText={t('The set of headers to check for the preferred username.')}
+          />
+          <ListInput
+            label={t('Name headers')}
+            id="request-header-name-headers"
+            onChange={(c: string[]) => setNameHeaders(c)}
+            helpText={t('The set of headers to check for the display name.')}
+          />
+          <ListInput
+            label={t('Email headers')}
+            id="request-header-email-headers"
+            onChange={(c: string[]) => setEmailHeaders(c)}
+            helpText={t('The set of headers to check for the email address.')}
+          />
+          <ButtonBar errorMessage={errorMessage} inProgress={inProgress}>
+            <ActionGroup className="pf-v6-c-form">
+              <Button type="submit" variant="primary">
+                {t('Add')}
+              </Button>
+              <Button type="button" variant="secondary" onClick={() => navigate(-1)}>
+                {t('Cancel')}
+              </Button>
+            </ActionGroup>
+          </ButtonBar>
+        </form>
+      </PaneBody>
+    </div>
+  );
+};

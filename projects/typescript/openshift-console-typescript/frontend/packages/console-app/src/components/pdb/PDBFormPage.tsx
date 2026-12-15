@@ -1,0 +1,130 @@
+import type { FC } from 'react';
+import { useState } from 'react';
+import { useTranslation } from 'react-i18next';
+import { useParams, useLocation } from 'react-router';
+import { CreateYAML } from '@console/internal/components/create-yaml';
+import { useK8sWatchResource } from '@console/internal/components/utils/k8s-watch-hook';
+import { LoadingBox } from '@console/internal/components/utils/status-box';
+import type { K8sPodControllerKind } from '@console/internal/module/k8s';
+import { getGroupVersionKind } from '@console/internal/module/k8s';
+import { PageHeading } from '@console/shared/src/components/heading/PageHeading';
+import { EditorType } from '@console/shared/src/components/synced-editor/editor-toggle';
+import { SyncedEditor } from '@console/shared/src/components/synced-editor/SyncedEditor';
+import { safeJSToYAML } from '@console/shared/src/utils/yaml';
+import { PodDisruptionBudgetModel } from '../../models';
+import { pdbToK8sResource, mergeInitialYAMLWithExistingResource } from './pdb-models';
+import PDBForm from './PDBForm';
+import type { PodDisruptionBudgetKind } from './types';
+import { getPDBResource } from './utils/get-pdb-resources';
+
+const LAST_VIEWED_EDITOR_TYPE_USER_PREFERENCE_KEY = 'console.pdbForm.editor.lastView';
+
+export const PDBFormPage: FC = () => {
+  const { t } = useTranslation('console-app');
+  const params = useParams();
+  const location = useLocation();
+  const match = {
+    params: { ...params, plural: PodDisruptionBudgetModel.plural, appName: '' },
+    isExact: true,
+    url: '',
+    path: '',
+  };
+  const searchParams = new URLSearchParams(location.search);
+  const name = searchParams.get('name');
+  const groupVersionKind = getGroupVersionKind(params.resourceRef) || [];
+  const [group, version, kind] = groupVersionKind;
+
+  const [resource, loadedResource] = useK8sWatchResource<K8sPodControllerKind>({
+    groupVersionKind: {
+      group,
+      kind,
+      version,
+    },
+    name,
+    namespaced: true,
+    namespace: params.ns,
+  });
+
+  const [pdbResources, loadedPDBResource] = useK8sWatchResource<PodDisruptionBudgetKind[]>({
+    groupVersionKind: {
+      group: PodDisruptionBudgetModel.apiGroup,
+      kind: PodDisruptionBudgetModel.kind,
+      version: PodDisruptionBudgetModel.apiVersion,
+    },
+    isList: true,
+    namespaced: true,
+    namespace: params.ns,
+  });
+
+  const existingResource = getPDBResource(pdbResources, resource);
+
+  const formHelpText = t('Create by completing the form.');
+  const yamlHelpText = t(
+    'Create by manually entering YAML or JSON definitions, or by dragging and dropping a file into the editor.',
+  );
+  const initialPDB = {
+    name: '',
+    namespace: params.ns,
+    selector: { matchLabels: resource?.spec?.template?.metadata?.labels },
+  };
+  const [helpText, setHelpText] = useState(formHelpText);
+  const k8sObj = pdbToK8sResource(initialPDB);
+
+  const YAMLEditor: FC<YAMLEditorProps> = ({ onChange, initialYAML = '' }) => {
+    const yamlData = mergeInitialYAMLWithExistingResource(initialYAML, existingResource);
+
+    return (
+      <CreateYAML
+        hideHeader
+        onChange={onChange}
+        match={match}
+        template={safeJSToYAML(yamlData, 'yamlData', {
+          skipInvalid: true,
+        })}
+        isCreate={!existingResource}
+      />
+    );
+  };
+
+  const title = !existingResource
+    ? t('Create {{label}}', { label: PodDisruptionBudgetModel.label })
+    : t('Edit {{label}}', { label: PodDisruptionBudgetModel.label });
+  const stillLoading = !loadedResource || !loadedPDBResource;
+
+  return (
+    <>
+      {stillLoading ? (
+        <LoadingBox />
+      ) : (
+        <>
+          <PageHeading title={title} helpText={helpText} />
+
+          <SyncedEditor
+            context={{
+              formContext: {
+                existingResource,
+                params: match.params,
+                replicasCount: resource?.spec?.replicas,
+              },
+              yamlContext: {},
+            }}
+            FormEditor={PDBForm}
+            initialData={existingResource || k8sObj}
+            initialType={EditorType.Form}
+            onChangeEditorType={(type) =>
+              setHelpText(type === EditorType.Form ? formHelpText : yamlHelpText)
+            }
+            YAMLEditor={YAMLEditor}
+            lastViewUserPreferenceKey={LAST_VIEWED_EDITOR_TYPE_USER_PREFERENCE_KEY}
+            displayConversionError
+          />
+        </>
+      )}
+    </>
+  );
+};
+
+type YAMLEditorProps = {
+  initialYAML?: string;
+  onChange?: (yaml: string) => void;
+};

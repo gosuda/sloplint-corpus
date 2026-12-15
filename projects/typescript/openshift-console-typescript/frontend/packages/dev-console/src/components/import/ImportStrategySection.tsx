@@ -1,0 +1,168 @@
+import type { FC } from 'react';
+import { useRef, useMemo, useCallback } from 'react';
+import {
+  AlertVariant,
+  Alert,
+  ButtonVariant,
+  Button,
+  SplitItem,
+  Split,
+} from '@patternfly/react-core';
+import { RhUiEditIcon, RhUiUndoIcon } from '@patternfly/react-icons';
+import type { FormikValues } from 'formik';
+import { useFormikContext } from 'formik';
+import { useTranslation } from 'react-i18next';
+import { ImportStrategy } from '@console/git-service/src/types/git';
+import type { NormalizedBuilderImages } from '../../utils/imagestream-utils';
+import BuilderSection from './builder/BuilderSection';
+import DevfileStrategySection from './devfile/DevfileStrategySection';
+import DockerSection from './git/DockerSection';
+import ImportStrategySelector from './ImportStrategySelector';
+import FormSection from './section/FormSection';
+import ServerlessFunctionSection from './serverless-function/ServerlessFunctionSection';
+import './ImportStrategySection.scss';
+
+interface ImportStrategySectionProps {
+  builderImages: NormalizedBuilderImages;
+}
+
+const ImportStrategySection: FC<ImportStrategySectionProps> = ({ builderImages }) => {
+  const { t } = useTranslation('devconsole');
+  const { values, setFieldValue, setValues } = useFormikContext<FormikValues>();
+  const {
+    import: {
+      strategies: importStrategies,
+      loaded,
+      loadError,
+      selectedStrategy,
+      showEditImportStrategy,
+      recommendedStrategy,
+      strategyChanged,
+    },
+    devfile,
+    docker,
+  } = values;
+  const recommendedValues = useRef<FormikValues>(null);
+
+  const strategySections = useMemo(
+    () => ({
+      [ImportStrategy.DEVFILE]: <DevfileStrategySection />,
+      [ImportStrategy.DOCKERFILE]: <DockerSection />,
+      [ImportStrategy.SERVERLESS_FUNCTION]: (
+        <ServerlessFunctionSection builderImages={builderImages} />
+      ),
+      [ImportStrategy.S2I]: <BuilderSection builderImages={builderImages} />,
+    }),
+    [builderImages],
+  );
+
+  const recommendedStrategyDescriptions = useMemo(
+    () => ({
+      [ImportStrategy.DEVFILE]: t('The Devfile at {{filePath}} is recommended.', {
+        filePath: devfile?.devfilePath,
+      }),
+      [ImportStrategy.SERVERLESS_FUNCTION]: t('The Serverless function strategy is recommended.'),
+      [ImportStrategy.DOCKERFILE]: t('The Dockerfile at {{filePath}} is recommended.', {
+        filePath: docker?.dockerfilePath,
+      }),
+      [ImportStrategy.S2I]: t('A Builder Image is recommended.'),
+    }),
+    [devfile, docker, t],
+  );
+
+  const alertInfo = useMemo(() => {
+    let title;
+    let description;
+    let variant;
+    if (loaded && !loadError && importStrategies.length > 0) {
+      variant = AlertVariant.success;
+      if (recommendedStrategy && !strategyChanged) {
+        if (importStrategies.length > 1) {
+          title = t('Multiple import strategies detected');
+        } else if (importStrategies.length === 1) {
+          title = t('{{strategy}} detected.', { strategy: recommendedStrategy.name });
+        }
+        description = recommendedStrategyDescriptions[recommendedStrategy.type];
+      } else if (strategyChanged) {
+        title = t('Import strategy changed to {{strategy}}', {
+          strategy: selectedStrategy.name,
+        });
+        description = '';
+        variant = AlertVariant.info;
+      }
+    } else {
+      variant = AlertVariant.warning;
+      title = t('Unable to detect import strategy');
+      description = (
+        <span>
+          {loadError && (
+            <>
+              <p>{t('Error: {{loadError}}', { loadError })}</p> <br />
+            </>
+          )}
+          <p>{t('Select from the options below.')}</p>
+        </span>
+      );
+    }
+    return { title, description, variant };
+  }, [
+    loaded,
+    loadError,
+    importStrategies.length,
+    recommendedStrategy,
+    strategyChanged,
+    recommendedStrategyDescriptions,
+    t,
+    selectedStrategy.name,
+  ]);
+
+  const handleEditStrategy = useCallback(() => {
+    if (showEditImportStrategy) {
+      setValues(recommendedValues.current);
+    } else {
+      recommendedValues.current = values;
+    }
+    setFieldValue('import.showEditImportStrategy', !showEditImportStrategy);
+    setFieldValue('import.strategyChanged', false);
+  }, [setFieldValue, setValues, showEditImportStrategy, values]);
+
+  return (
+    <>
+      <FormSection>
+        <Alert isInline variant={alertInfo.variant} title={alertInfo.title}>
+          {alertInfo.description}
+        </Alert>
+        {recommendedStrategy && (
+          <Split>
+            <SplitItem isFilled />
+            <SplitItem>
+              <Button
+                variant={ButtonVariant.link}
+                className="odc-import-strategy-section__edit-strategy-button"
+                onClick={handleEditStrategy}
+                icon={!showEditImportStrategy ? <RhUiEditIcon /> : <RhUiUndoIcon />}
+                iconPosition="end"
+                data-test="import-strategy-button"
+              >
+                {!showEditImportStrategy ? t('Edit Import Strategy') : t('Revert to recommended')}
+              </Button>
+            </SplitItem>
+          </Split>
+        )}
+      </FormSection>
+      <div className={recommendedStrategy ? 'odc-import-strategy-section__strategy-selector' : ''}>
+        {showEditImportStrategy && (
+          <>
+            <FormSection>
+              <ImportStrategySelector />
+            </FormSection>
+            <br />
+          </>
+        )}
+        {strategySections[selectedStrategy.type]}
+      </div>
+    </>
+  );
+};
+
+export default ImportStrategySection;

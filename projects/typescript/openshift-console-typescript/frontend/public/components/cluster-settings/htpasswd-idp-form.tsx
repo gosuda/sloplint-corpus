@@ -1,0 +1,145 @@
+import { useState } from 'react';
+import { ActionGroup, Button } from '@patternfly/react-core';
+import { useTranslation } from 'react-i18next';
+import { useNavigate } from 'react-router';
+import { DocumentTitle } from '@console/shared/src/components/document-title/DocumentTitle';
+import { PageHeading } from '@console/shared/src/components/heading/PageHeading';
+import PaneBody from '@console/shared/src/components/layout/PaneBody';
+import { SecretModel } from '../../models';
+import type { IdentityProvider, K8sResourceKind, OAuthKind } from '../../module/k8s';
+import { k8sCreate } from '../../module/k8s';
+import { AsyncComponent } from '../utils/async';
+import { ButtonBar } from '../utils/button-bar';
+import { IDPNameInput } from './idp-name-input';
+import { addIDP, getOAuthResource as getOAuth, redirectToOAuthPage, mockNames } from '.';
+
+const DroppableFileInput = (props: any) => (
+  <AsyncComponent
+    loader={() => import('../utils/file-input').then((c) => c.DroppableFileInput)}
+    {...props}
+  />
+);
+
+export const AddHTPasswdPage = () => {
+  const navigate = useNavigate();
+  const [inProgress, setInProgress] = useState(false);
+  const [errorMessage, setErrorMessage] = useState('');
+  const [name, setName] = useState('htpasswd');
+  const [htpasswdFileContent, setHtpasswdFileContent] = useState('');
+
+  const { t } = useTranslation('public');
+
+  const thenPromise = (res) => {
+    setInProgress(false);
+    setErrorMessage('');
+    return res;
+  };
+
+  const catchError = (error) => {
+    const err = error.message || t('An error occurred. Please try again.');
+    setInProgress(false);
+    setErrorMessage(err);
+    return Promise.reject(err);
+  };
+
+  const handlePromise = (promise) => {
+    setInProgress(true);
+
+    return promise.then(
+      (res) => thenPromise(res),
+      (error) => catchError(error),
+    );
+  };
+
+  const getOAuthResource = () => handlePromise(getOAuth());
+
+  const createHTPasswdSecret = () => {
+    const secret = {
+      apiVersion: 'v1',
+      kind: 'Secret',
+      metadata: {
+        generateName: 'htpasswd-',
+        namespace: 'openshift-config',
+      },
+      stringData: {
+        htpasswd: htpasswdFileContent,
+      },
+    };
+
+    return handlePromise(k8sCreate(SecretModel, secret));
+  };
+
+  const addHTPasswdIDP = (oauth: OAuthKind, secretName: string, dryRun?: boolean) => {
+    const idp: IdentityProvider = {
+      name,
+      type: 'HTPasswd',
+      mappingMethod: 'claim',
+      htpasswd: {
+        fileData: {
+          name: secretName,
+        },
+      },
+    };
+
+    return handlePromise(addIDP(oauth, idp, dryRun));
+  };
+
+  const submit = async (e) => {
+    e.preventDefault();
+    if (!htpasswdFileContent) {
+      setErrorMessage(t('You must specify an HTPasswd file.'));
+      return;
+    }
+
+    // Clear any previous errors.
+    setErrorMessage('');
+    try {
+      const oauth: OAuthKind = await getOAuthResource();
+      await addHTPasswdIDP(oauth, mockNames.secret, true);
+      const secret: K8sResourceKind = await createHTPasswdSecret();
+      await addHTPasswdIDP(oauth, secret.metadata.name);
+      redirectToOAuthPage(navigate);
+    } catch (err) {
+      setErrorMessage(err);
+    }
+  };
+
+  const title = t('Add Identity Provider: HTPasswd');
+
+  return (
+    <div className="co-m-pane__form">
+      <DocumentTitle>{title}</DocumentTitle>
+      <PageHeading
+        title={title}
+        helpText={t(
+          'HTPasswd validates usernames and passwords against a flat file generated using the htpasswd command.',
+        )}
+      />
+      <PaneBody>
+        <form onSubmit={submit} name="form">
+          <IDPNameInput value={name} onChange={(e) => setName(e.currentTarget.value)} />
+          <div className="pf-v6-c-form" style={{ display: 'contents' }}>
+            <DroppableFileInput
+              onChange={(c: string) => setHtpasswdFileContent(c)}
+              inputFileData={htpasswdFileContent}
+              id="htpasswd-file"
+              label={t('HTPasswd file')}
+              filenamePlaceholder={t('Upload an HTPasswd file created using the htpasswd command.')}
+              isRequired
+            />
+          </div>
+          <ButtonBar errorMessage={errorMessage} inProgress={inProgress}>
+            <ActionGroup className="pf-v6-c-form">
+              <Button type="submit" variant="primary">
+                {t('Add')}
+              </Button>
+              <Button type="button" variant="secondary" onClick={() => navigate(-1)}>
+                {t('Cancel')}
+              </Button>
+            </ActionGroup>
+          </ButtonBar>
+        </form>
+      </PaneBody>
+    </div>
+  );
+};

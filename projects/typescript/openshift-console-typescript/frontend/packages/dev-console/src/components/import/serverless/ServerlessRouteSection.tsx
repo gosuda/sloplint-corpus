@@ -1,0 +1,120 @@
+import type { FC } from 'react';
+import { useMemo, useEffect } from 'react';
+import { Alert } from '@patternfly/react-core';
+import { useFormikContext } from 'formik';
+import { useTranslation } from 'react-i18next';
+import type { WatchK8sResource } from '@console/dynamic-plugin-sdk';
+import { LoadingInline } from '@console/internal/components/utils';
+import { useK8sWatchResource } from '@console/internal/components/utils/k8s-watch-hook';
+import type { K8sResourceKind } from '@console/internal/module/k8s';
+import { referenceForModel } from '@console/internal/module/k8s';
+import { DomainMappingModel } from '@console/knative-plugin/src/models';
+import { MultiTypeaheadField } from '@console/shared/src/components/formik-fields/MultiTypeaheadField';
+import type { GitImportFormData, DeployImageFormData, UploadJarFormData } from '../import-types';
+import {
+  getAllOtherDomainMappingInUse,
+  getOtherKsvcFromDomainMapping,
+  hasOtherKsvcDomainMappings,
+  removeDuplicateDomainMappings,
+} from './serverless-utils';
+
+const ServerlessRouteSection: FC = () => {
+  const { t } = useTranslation('devconsole');
+  const {
+    setFieldValue,
+    values: {
+      name,
+      project: { name: namespace },
+      serverless,
+    },
+  } = useFormikContext<DeployImageFormData | GitImportFormData | UploadJarFormData>();
+  const resource: WatchK8sResource = useMemo(
+    () => ({
+      kind: referenceForModel(DomainMappingModel),
+      isList: true,
+      namespace,
+      optional: true,
+    }),
+    [namespace],
+  );
+  const [data, domainMappingLoaded, domainMappingLoadErr] =
+    useK8sWatchResource<K8sResourceKind[]>(resource);
+  const domainMappingResources = useMemo(
+    () =>
+      domainMappingLoaded && !domainMappingLoadErr
+        ? data.map((dm) => {
+            const ksvc = getOtherKsvcFromDomainMapping(dm, name);
+            return {
+              value: ksvc ? `${dm.metadata.name} (${ksvc})` : dm.metadata.name,
+              disabled: false,
+            };
+          })
+        : [],
+    [domainMappingLoaded, domainMappingLoadErr, data, name],
+  );
+
+  useEffect(() => {
+    if (domainMappingLoaded && !domainMappingLoadErr && data?.length) {
+      const mappedDomain = data
+        .filter((domainRes) => domainRes.spec?.ref?.name === name)
+        .map((filterDm) => filterDm.metadata.name);
+      const newDomainMap = [
+        ...(serverless.domainMapping ? serverless.domainMapping : []),
+        ...mappedDomain,
+      ];
+      setFieldValue('serverless', {
+        ...serverless,
+        domainMapping: removeDuplicateDomainMappings(newDomainMap, mappedDomain),
+      });
+    }
+    // eslint-disable-next-line react-hooks-js/exhaustive-deps
+  }, [data, domainMappingLoaded, domainMappingLoadErr, name, setFieldValue]);
+
+  const domainsInUse = getAllOtherDomainMappingInUse(serverless.domainMapping, data, name) ?? [];
+  return (
+    <>
+      {domainMappingLoaded || domainMappingLoadErr ? (
+        <>
+          <MultiTypeaheadField
+            data-test-id="domain-mapping-field"
+            name="serverless.domainMapping"
+            label={t('Domain mapping')}
+            ariaLabel={t('Domain mapping')}
+            options={domainMappingResources}
+            placeholderText={t('Add domain')}
+            helpText={t('Enter custom domain to map to the Knative service')}
+            isCreatable
+          />
+          {hasOtherKsvcDomainMappings(serverless.domainMapping) && (
+            <Alert
+              data-test="domain-mapping-warning"
+              variant="warning"
+              isInline
+              title={t('Domain mapping(s) will be updated')}
+            >
+              <div style={{ marginBottom: 'var(--pf-t--global--spacer--sm)' }}>
+                {t('Warning: The following domain(s) will be removed from the associated service')}
+              </div>
+              {domainsInUse.length > 0 && (
+                <ul>
+                  {domainsInUse.map((dm) => (
+                    <li key={dm.metadata.uid}>
+                      {t(`devconsole~{{domainMapping}} from {{knativeService}}`, {
+                        domainMapping: dm.metadata.name,
+                        knativeService: dm.spec.ref.name,
+                      })}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </Alert>
+          )}
+        </>
+      ) : (
+        <LoadingInline />
+      )}
+    </>
+  );
+};
+
+export default ServerlessRouteSection;

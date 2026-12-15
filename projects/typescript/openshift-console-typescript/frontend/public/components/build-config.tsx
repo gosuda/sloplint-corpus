@@ -1,0 +1,410 @@
+import type { FC } from 'react';
+import { useMemo, Suspense } from 'react';
+import { Grid, GridItem } from '@patternfly/react-core';
+import { useTranslation } from 'react-i18next';
+import { useParams } from 'react-router';
+import { ConsoleDataView } from '@console/app/src/components/data-view/ConsoleDataView';
+import type {
+  ConsoleDataViewColumn,
+  GetDataViewRows,
+} from '@console/dynamic-plugin-sdk/src/extensions/console-types';
+import { getGroupVersionKindForModel } from '@console/dynamic-plugin-sdk/src/utils/k8s/k8s-ref';
+import { LazyActionMenu } from '@console/shared/src/components/actions/LazyActionMenu';
+import { ActionMenuVariant } from '@console/shared/src/components/actions/types';
+import { Timestamp } from '@console/shared/src/components/datetime/Timestamp';
+import { DocumentTitle } from '@console/shared/src/components/document-title/DocumentTitle';
+import PaneBody from '@console/shared/src/components/layout/PaneBody';
+import { Status } from '@console/shared/src/components/status/Status';
+import { DASH } from '@console/shared/src/constants/ui';
+import { BuildModel, BuildConfigModel } from '../models';
+import type { K8sModel, K8sResourceKind, K8sResourceKindReference } from '../module/k8s';
+import { referenceForModel } from '../module/k8s';
+import { BuildsPage, BuildEnvironmentComponent, PipelineBuildStrategyAlert } from './build';
+import { ResourceEventStream } from './events';
+import { DetailsPage } from './factory/details';
+import type { DetailsPageProps } from './factory/details';
+import { ListPage } from './factory/list-page';
+import { sorts } from './factory/table';
+import { sortResourceByValue } from './factory/Table/sort';
+import { BuildHooks } from './utils/build-hooks';
+import { BuildStrategy } from './utils/build-strategy';
+import { BuildStrategyType, displayDurationInWords } from './utils/build-utils';
+import { ResourceSummary } from './utils/details-page';
+import { SectionHeading } from './utils/headings';
+import { navFactory } from './utils/horizontal-nav';
+import { useK8sWatchResource } from './utils/k8s-watch-hook';
+import { ResourceLink } from './utils/resource-link';
+import { LoadingBox } from './utils/status-box';
+import { WebhookTriggers } from './utils/webhooks';
+
+const BuildConfigsReference: K8sResourceKindReference = referenceForModel(BuildConfigModel);
+
+const BuildConfigsDetails: FC<BuildConfigsDetailsProps> = ({ obj: buildConfig }) => {
+  const hasPipeline = buildConfig.spec.strategy.type === BuildStrategyType.JenkinsPipeline;
+  const { t } = useTranslation('public');
+  return (
+    <>
+      <PaneBody>
+        {hasPipeline && <PipelineBuildStrategyAlert obj={buildConfig} />}
+        <SectionHeading text={t('BuildConfig details')} />
+        <Grid hasGutter>
+          <GridItem sm={6}>
+            <ResourceSummary resource={buildConfig} />
+          </GridItem>
+          <GridItem sm={6}>
+            <BuildStrategy resource={buildConfig} />
+          </GridItem>
+        </Grid>
+      </PaneBody>
+      <WebhookTriggers resource={buildConfig} />
+      <BuildHooks resource={buildConfig} />
+    </>
+  );
+};
+
+const BuildsTabPage = ({ obj: buildConfig }) => (
+  <BuildsPage
+    namespace={buildConfig.metadata.namespace}
+    showTitle={false}
+    selector={{ 'openshift.io/build-config.name': buildConfig.metadata.name }}
+  />
+);
+
+const pages = [
+  navFactory.details(BuildConfigsDetails),
+  navFactory.editYaml(),
+  navFactory.builds(BuildsTabPage),
+  navFactory.envEditor(BuildEnvironmentComponent),
+  navFactory.events(ResourceEventStream),
+];
+
+const getLatestBuild = (builds) =>
+  builds.reduce((latestBuild, currentBuild) => {
+    const latestBuildTime = new Date(latestBuild?.metadata?.creationTimestamp).getTime();
+    const currentBuildTime = new Date(currentBuild.metadata.creationTimestamp).getTime();
+
+    return currentBuildTime > latestBuildTime ? currentBuild : latestBuild;
+  }, builds[0]);
+
+export const BuildConfigsDetailsPage: FC<DetailsPageProps> = (props) => {
+  const buildModel = referenceForModel(BuildModel);
+  const [builds, buildsLoaded, buildsLoadError] = useK8sWatchResource<K8sResourceKind[]>({
+    kind: buildModel,
+    namespace: props.namespace,
+    selector: {
+      matchLabels: {
+        'openshift.io/build-config.name': props.name,
+      },
+    },
+    isList: true,
+  });
+  const latestBuild = buildsLoaded && !buildsLoadError ? getLatestBuild(builds) : null;
+  return (
+    <DetailsPage
+      {...props}
+      kind={BuildConfigsReference}
+      customActionMenu={(kindObj: K8sModel, obj: K8sResourceKind) => (
+        <LazyActionMenu
+          context={{ [BuildConfigsReference]: { buildConfig: obj, latestBuild } }}
+          variant={ActionMenuVariant.DROPDOWN}
+        />
+      )}
+      pages={pages}
+      customData={latestBuild}
+    />
+  );
+};
+BuildConfigsDetailsPage.displayName = 'BuildConfigsDetailsPage';
+
+const tableColumnInfo = [
+  { id: 'name' },
+  { id: 'namespace' },
+  { id: 'lastRun' },
+  { id: 'lastRunStatus' },
+  { id: 'lastRunTime' },
+  { id: 'lastRunDuration' },
+  { id: 'actions' },
+];
+
+const getDataViewRows: GetDataViewRows<BuildConfig> = (data, columns) =>
+  data.map(({ obj }) => {
+    const { name, namespace } = obj.metadata;
+    const latestBuild = obj?.latestBuild;
+
+    const rowCells = {
+      [tableColumnInfo[0].id]: {
+        cell: (
+          <ResourceLink
+            groupVersionKind={getGroupVersionKindForModel(BuildConfigModel)}
+            name={name}
+            namespace={namespace}
+          />
+        ),
+      },
+      [tableColumnInfo[1].id]: {
+        cell: <ResourceLink kind="Namespace" name={namespace} />,
+      },
+      [tableColumnInfo[2].id]: {
+        cell: latestBuild ? (
+          <ResourceLink
+            groupVersionKind={getGroupVersionKindForModel(BuildModel)}
+            name={latestBuild.metadata?.name}
+            namespace={latestBuild.metadata?.namespace}
+          />
+        ) : (
+          DASH
+        ),
+      },
+      [tableColumnInfo[3].id]: {
+        cell: latestBuild ? <Status status={latestBuild.status?.phase} /> : DASH,
+      },
+      [tableColumnInfo[4].id]: {
+        cell: latestBuild ? (
+          <Timestamp timestamp={latestBuild.metadata?.creationTimestamp} />
+        ) : (
+          DASH
+        ),
+      },
+      [tableColumnInfo[5].id]: {
+        cell: displayDurationInWords(
+          latestBuild?.status?.startTimestamp,
+          latestBuild?.status?.completionTimestamp,
+        ),
+      },
+      [tableColumnInfo[6].id]: {
+        cell: (
+          <LazyActionMenu
+            context={{ [referenceForModel(BuildConfigModel)]: { buildConfig: obj, latestBuild } }}
+          />
+        ),
+      },
+    };
+
+    return columns.map(({ id }) => {
+      const cell = rowCells[id]?.cell || DASH;
+      return {
+        id,
+        cell,
+      };
+    });
+  });
+
+const isBuildNewerThen = (newBuild: K8sResourceKind, prevBuild: K8sResourceKind | undefined) => {
+  const prevCreationTime = new Date(prevBuild?.metadata?.creationTimestamp);
+  const newCreationTime = new Date(newBuild?.metadata?.creationTimestamp);
+  const timeDifference = newCreationTime.getTime() - prevCreationTime.getTime();
+  return timeDifference > 0;
+};
+
+const buildStrategy = (buildConfig: K8sResourceKind): BuildStrategyType =>
+  buildConfig.spec.strategy.type;
+
+const getBuildStatus = (buildConfig: BuildConfig) =>
+  buildConfig?.latestBuild?.status?.phase || 'Unknown';
+
+const useBuildConfigColumns = (): {
+  columns: ConsoleDataViewColumn<BuildConfig>[];
+} => {
+  const { t } = useTranslation('public');
+
+  const columns = useMemo<ConsoleDataViewColumn<BuildConfig>[]>(
+    () => [
+      {
+        type: 'name' as const,
+        id: tableColumnInfo[0].id,
+      },
+      {
+        type: 'namespace' as const,
+        id: tableColumnInfo[1].id,
+      },
+      {
+        title: t('Last run'),
+        id: tableColumnInfo[2].id,
+        sort: 'latestBuild.metadata.name',
+        props: {
+          modifier: 'nowrap' as const,
+        },
+      },
+      {
+        title: t('Last run status'),
+        id: tableColumnInfo[3].id,
+        sort: 'latestBuild.status.phase',
+        props: {
+          modifier: 'nowrap' as const,
+        },
+      },
+      {
+        title: t('Last run time'),
+        id: tableColumnInfo[4].id,
+        sort: 'latestBuild.metadata.creationTimestamp',
+        props: {
+          modifier: 'nowrap' as const,
+        },
+      },
+      {
+        title: t('Last run duration'),
+        id: tableColumnInfo[5].id,
+        sort: (data, direction) => data.sort(sortResourceByValue(direction, sorts.buildDuration)),
+        props: {
+          modifier: 'nowrap' as const,
+        },
+      },
+      { type: 'actions' as const, id: tableColumnInfo[6].id },
+    ],
+    [t],
+  );
+
+  return { columns };
+};
+
+const BuildConfigsList: FC<BuildConfigsListProps> = ({ data, loaded, ...props }) => {
+  const { columns } = useBuildConfigColumns();
+  const buildModel = referenceForModel(BuildModel);
+  const BUILDCONFIG_TO_BUILD_REFERENCE_LABEL = 'openshift.io/build-config.name';
+  const [builds, buildsLoaded, buildsLoadError] = useK8sWatchResource<K8sResourceKind[]>({
+    kind: buildModel,
+    namespace: props.namespace,
+    isList: true,
+  });
+
+  const buildData = useMemo<CustomData>(
+    () => ({
+      builds: {
+        latestByBuildName: builds.reduce<Record<string, K8sResourceKind>>((acc, build) => {
+          const name = build.metadata.labels?.[BUILDCONFIG_TO_BUILD_REFERENCE_LABEL];
+          if (
+            !acc[`${name}-${build.metadata.namespace}`] ||
+            isBuildNewerThen(build, acc[`${name}-${build.metadata.namespace}`])
+          ) {
+            acc[`${name}-${build.metadata.namespace}`] = build;
+          }
+          return acc;
+        }, {}),
+        loaded: buildsLoaded,
+        error: buildsLoadError,
+      },
+    }),
+    [builds, buildsLoaded, buildsLoadError],
+  );
+
+  const buildResource = data
+    ? data.map((buildConfig) => ({
+        ...buildConfig,
+        latestBuild:
+          buildData.builds.latestByBuildName[
+            `${buildConfig.metadata.name}-${buildConfig.metadata.namespace}`
+          ],
+      }))
+    : [];
+
+  return (
+    <Suspense fallback={<LoadingBox />}>
+      <ConsoleDataView
+        {...props}
+        id={BuildConfigModel}
+        label={BuildConfigModel.labelPlural}
+        data={buildResource}
+        loaded={loaded}
+        columns={columns}
+        getDataViewRows={getDataViewRows}
+      />
+    </Suspense>
+  );
+};
+
+BuildConfigsList.displayName = 'BuildConfigsList';
+
+export const BuildConfigsPage: FC<BuildConfigsPageProps> = (props) => {
+  const { t } = useTranslation('public');
+  const params = useParams();
+  const allStrategies = [
+    { id: BuildStrategyType.Docker, title: t('Docker') },
+    { id: BuildStrategyType.Devfile, title: t('Devfile') },
+    { id: BuildStrategyType.JenkinsPipeline, title: t('JenkinsPipeline') },
+    { id: BuildStrategyType.Source, title: t('Source') },
+    { id: BuildStrategyType.Custom, title: t('Custom') },
+  ];
+
+  const statusFilters = [
+    { id: 'New', title: t('New') },
+    { id: 'Pending', title: t('Pending') },
+    { id: 'Running', title: t('Running') },
+    { id: 'Complete', title: t('Complete') },
+    { id: 'Failed', title: t('Failed') },
+    { id: 'Error', title: t('Error') },
+    { id: 'Cancelled', title: t('Cancelled') },
+    { id: 'Unknown', title: t('Unknown') },
+  ];
+
+  const filters = [
+    {
+      filterGroupName: t('Build strategy'),
+      type: 'build-strategy',
+      reducer: buildStrategy,
+      items: allStrategies,
+    },
+    {
+      filterGroupName: t('Build status'),
+      type: 'build-run-status',
+      reducer: getBuildStatus,
+      items: statusFilters,
+      filter: (filterValue, build: BuildConfig): boolean => {
+        const status = build?.latestBuild?.status?.phase ?? 'Unknown';
+        return !filterValue.selected?.length || (status && filterValue.selected.includes(status));
+      },
+    },
+  ];
+
+  const namespace = props.namespace ?? params?.ns;
+  const createProps = {
+    to: `/k8s/ns/${namespace || 'default'}/buildconfigs/~new/form`,
+  };
+
+  return (
+    <>
+      <DocumentTitle>{t('BuildConfigs')}</DocumentTitle>
+      <ListPage
+        {...props}
+        title={t('BuildConfigs')}
+        kind={BuildConfigsReference}
+        ListComponent={BuildConfigsList}
+        canCreate={props.canCreate ?? true}
+        createProps={createProps}
+        filterLabel={props.filterLabel}
+        rowFilters={filters}
+        omitFilterToolbar
+        hideColumnManagement
+      />
+    </>
+  );
+};
+BuildConfigsPage.displayName = 'BuildConfigsListPage';
+
+type BuildConfigsListProps = {
+  data: any[];
+  loaded: boolean;
+  namespace: string;
+};
+
+type BuildConfigsDetailsProps = {
+  obj: K8sResourceKind;
+};
+
+export type BuildConfigsPageProps = {
+  namespace: string;
+  canCreate?: boolean;
+  filterLabel?: string;
+  mock?: boolean;
+};
+
+type CustomData = {
+  builds: {
+    latestByBuildName: Record<string, K8sResourceKind>;
+    loaded: boolean;
+    error: Error | undefined;
+  };
+};
+
+export type BuildConfig = K8sResourceKind & {
+  latestBuild?: K8sResourceKind;
+};

@@ -1,0 +1,146 @@
+import type { FC } from 'react';
+import { useMemo, Suspense } from 'react';
+import { useTranslation } from 'react-i18next';
+import { ConsoleDataView } from '@console/app/src/components/data-view/ConsoleDataView';
+import type {
+  ConsoleDataViewColumn,
+  GetDataViewRows,
+} from '@console/dynamic-plugin-sdk/src/extensions/console-types';
+import { ResourceLink } from '@console/internal/components/utils/resource-link';
+import { Selector } from '@console/internal/components/utils/selector';
+import { LoadingBox } from '@console/internal/components/utils/status-box';
+import { referenceForModel } from '@console/internal/module/k8s';
+import { Timestamp } from '@console/shared/src/components/datetime/Timestamp';
+import { DASH } from '@console/shared/src/constants/ui';
+import { PodDisruptionBudgetModel } from '../../models';
+import AvailabilityDisplay from './AvailabilityDisplay';
+import DisruptionsAllowed from './DisruptionsAllowed';
+import type { PodDisruptionBudgetKind } from './types';
+
+const tableColumnInfo = [
+  { id: 'name' },
+  { id: 'namespace' },
+  { id: 'selector' },
+  { id: 'minAvailable' },
+  { id: 'disruptionsAllowed' },
+  { id: 'creationTimestamp' },
+  { id: '' },
+];
+
+const getDataViewRows: GetDataViewRows<PodDisruptionBudgetKind> = (data, columns) =>
+  data.map(({ obj: pdb }) => {
+    const { name, namespace } = pdb.metadata;
+    const resourceKind = referenceForModel(PodDisruptionBudgetModel);
+
+    const rowCells = {
+      [tableColumnInfo[0].id]: {
+        cell: <ResourceLink kind={resourceKind} name={name} namespace={namespace} />,
+      },
+      [tableColumnInfo[1].id]: {
+        cell: <ResourceLink kind="Namespace" name={namespace} />,
+      },
+      [tableColumnInfo[2].id]: {
+        cell: <Selector selector={pdb.spec.selector} namespace={namespace} />,
+      },
+      [tableColumnInfo[3].id]: {
+        cell: <AvailabilityDisplay pdb={pdb} />,
+      },
+      [tableColumnInfo[4].id]: {
+        cell: <DisruptionsAllowed pdb={pdb} />,
+      },
+      [tableColumnInfo[5].id]: {
+        cell: <Timestamp timestamp={pdb.metadata.creationTimestamp} />,
+      },
+    };
+
+    return columns.map(({ id }) => {
+      if (id === tableColumnInfo[6].id) return { id };
+      const cell = rowCells[id]?.cell || DASH;
+      return {
+        id,
+        cell,
+      };
+    });
+  });
+
+const usePDBColumns = (): {
+  columns: ConsoleDataViewColumn<PodDisruptionBudgetKind>[];
+} => {
+  const { t } = useTranslation('console-app');
+
+  const columns = useMemo<ConsoleDataViewColumn<PodDisruptionBudgetKind>[]>(
+    () => [
+      {
+        type: 'name' as const,
+        id: tableColumnInfo[0].id,
+      },
+      {
+        type: 'namespace' as const,
+        id: tableColumnInfo[1].id,
+      },
+      {
+        title: t('Selector'),
+        id: tableColumnInfo[2].id,
+        sort: 'spec.selector',
+        props: {
+          modifier: 'nowrap' as const,
+        },
+      },
+      {
+        title: t('Availability'),
+        id: tableColumnInfo[3].id,
+        sort: 'spec.minAvailable',
+        props: {
+          modifier: 'nowrap' as const,
+        },
+      },
+      {
+        title: t('Allowed disruptions'),
+        id: tableColumnInfo[4].id,
+        sort: 'status.disruptionsAllowed',
+        props: {
+          modifier: 'nowrap' as const,
+        },
+      },
+      {
+        title: t('Created'),
+        id: tableColumnInfo[5].id,
+        sort: 'metadata.creationTimestamp',
+        props: {
+          modifier: 'nowrap' as const,
+        },
+      },
+      { type: 'actions' as const, id: tableColumnInfo[6].id },
+    ],
+    [t],
+  );
+
+  return { columns };
+};
+
+const PodDisruptionBudgetList: FC<PodDisruptionBudgetsListProps> = ({ data, loaded, ...props }) => {
+  const { columns } = usePDBColumns();
+
+  return (
+    <Suspense fallback={<LoadingBox />}>
+      <ConsoleDataView<PodDisruptionBudgetKind>
+        {...props}
+        id={PodDisruptionBudgetModel}
+        label={PodDisruptionBudgetModel.labelPlural}
+        data={data}
+        loaded={loaded}
+        columns={columns}
+        getDataViewRows={getDataViewRows}
+      />
+    </Suspense>
+  );
+};
+
+export default PodDisruptionBudgetList;
+
+type PodDisruptionBudgetsListProps = {
+  data: PodDisruptionBudgetKind[];
+  loaded: boolean;
+  loadError?: any;
+  mock?: boolean;
+};

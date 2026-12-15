@@ -1,0 +1,487 @@
+import type { FC } from 'react';
+import { useMemo, useState, Suspense } from 'react';
+import {
+  Alert,
+  Grid,
+  GridItem,
+  Card,
+  CardBody,
+  CardHeader,
+  CardTitle,
+} from '@patternfly/react-core';
+import * as _ from 'lodash';
+import { Trans, useTranslation } from 'react-i18next';
+import { Link } from 'react-router';
+import { ConsoleDataView } from '@console/app/src/components/data-view/ConsoleDataView';
+import Status from '@console/dynamic-plugin-sdk/src/app/components/status/Status';
+import type {
+  ConsoleDataViewColumn,
+  GetDataViewRows,
+} from '@console/dynamic-plugin-sdk/src/extensions/console-types';
+import { getGroupVersionKindForModel } from '@console/dynamic-plugin-sdk/src/utils/k8s/k8s-ref';
+import Dashboard from '@console/shared/src/components/dashboard/Dashboard';
+import { Timestamp } from '@console/shared/src/components/datetime/Timestamp';
+import PaneBody from '@console/shared/src/components/layout/PaneBody';
+import { ExternalLink } from '@console/shared/src/components/links/ExternalLink';
+import { ONE_HOUR, ONE_MINUTE } from '@console/shared/src/constants/time';
+import { ByteDataTypes } from '@console/shared/src/graph-helper/data-utils';
+import { usePrometheusGate } from '@console/shared/src/hooks/usePrometheusGate';
+import { BuildConfigModel, BuildModel } from '../models';
+import type { K8sResourceKindReference, K8sResourceKind } from '../module/k8s';
+import { getBuildNumber } from '../module/k8s/builds';
+import { BuildLogs } from './build-logs';
+import { BuildPipeline, BuildPipelineLogLink } from './build-pipeline';
+import { ResourceEventStream } from './events';
+import { DetailsPage } from './factory/details';
+import { ListPage } from './factory/list-page';
+import { Area } from './graphs';
+import { AsyncComponent } from './utils/async';
+import { BuildHooks } from './utils/build-hooks';
+import { BuildStrategy } from './utils/build-strategy';
+import { BuildStrategyType, getStrategyType, displayDurationInWords } from './utils/build-utils';
+import { timeFormatter, timeFormatterWithSeconds } from './utils/datetime';
+import { DetailsItem } from './utils/details-item';
+import { ResourceSummary } from './utils/details-page';
+import {
+  documentationURLs,
+  getDocumentationURL,
+  isManaged,
+  isUpstream,
+} from './utils/documentation';
+import { SectionHeading } from './utils/headings';
+import { navFactory } from './utils/horizontal-nav';
+import { ResourceLink, resourcePath } from './utils/resource-link';
+import { ConsoleEmptyState, LoadingBox } from './utils/status-box';
+import { humanizeBinaryBytes, humanizeCpuCores } from './utils/units';
+
+const BuildsReference: K8sResourceKindReference = 'Build';
+
+export const BuildLogLink = ({ build }) => {
+  const {
+    metadata: { name, namespace },
+  } = build;
+  const isPipeline = _.get(build, 'spec.strategy.type') === BuildStrategyType.JenkinsPipeline;
+  const { t } = useTranslation('public');
+  return isPipeline ? (
+    <BuildPipelineLogLink obj={build} />
+  ) : (
+    <Link to={`${resourcePath('Build', name, namespace)}/logs`}>{t('View logs')}</Link>
+  );
+};
+
+export const BuildNumberLink = ({ build }) => {
+  const {
+    metadata: { name, namespace },
+  } = build;
+  const buildNumber = getBuildNumber(build);
+  const title = _.isFinite(buildNumber) ? `#${buildNumber}` : name;
+
+  return <Link to={resourcePath('Build', name, namespace)}>{title}</Link>;
+};
+
+// TODO update to use QueryBrowser for each graph
+const BuildMetrics = ({ obj }) => {
+  const { t } = useTranslation('public');
+  const podName = obj.metadata.annotations?.['openshift.io/build.pod-name'];
+  // Sample "now" once while the build is still running (no completion
+  // timestamp yet) and re-derive when it completes.
+  const { completionTimestamp } = obj.status;
+  const [endTime, setEndTime] = useState(() =>
+    completionTimestamp ? new Date(completionTimestamp).getTime() : Date.now(),
+  );
+  const [prevCompletionTimestamp, setPrevCompletionTimestamp] = useState(completionTimestamp);
+  if (prevCompletionTimestamp !== completionTimestamp) {
+    setPrevCompletionTimestamp(completionTimestamp);
+    // Pass an updater so that Date.now() is not evaluated directly during render
+    setEndTime(() => (completionTimestamp ? new Date(completionTimestamp).getTime() : Date.now()));
+  }
+  const runTime = obj.status.startTimestamp
+    ? endTime - new Date(obj.status.startTimestamp).getTime()
+    : ONE_HOUR;
+  const timespan = Math.max(runTime, ONE_MINUTE); // Minimum timespan of one minute
+  const { namespace } = obj.metadata;
+  const domain = useMemo(() => ({ x: [endTime - timespan, endTime] }), [endTime, timespan]);
+  const areaProps = useMemo(
+    () => ({
+      namespace,
+      endTime,
+      timespan,
+      formatDate: (d) =>
+        timespan < 5 * ONE_MINUTE ? timeFormatterWithSeconds.format(d) : timeFormatter.format(d),
+      domain, // force domain to match queried timespan
+    }),
+    [domain, endTime, namespace, timespan],
+  );
+
+  return podName ? (
+    <Dashboard className="resource-metrics-dashboard">
+      <Grid hasGutter>
+        <GridItem xl={6} lg={12}>
+          <Card className="resource-metrics-dashboard__card">
+            <CardHeader>
+              <CardTitle>{t('Memory usage')}</CardTitle>
+            </CardHeader>
+            <CardBody className="resource-metrics-dashboard__card-body">
+              <Area
+                byteDataType={ByteDataTypes.BinaryBytes}
+                humanize={humanizeBinaryBytes}
+                query={`sum(container_memory_working_set_bytes{pod='${podName}',namespace='${namespace}',container=''}) BY (pod, namespace)`}
+                {...areaProps}
+              />
+            </CardBody>
+          </Card>
+        </GridItem>
+        <GridItem xl={6} lg={12}>
+          <Card className="resource-metrics-dashboard__card">
+            <CardHeader>
+              <CardTitle>{t('CPU usage')}</CardTitle>
+            </CardHeader>
+            <CardBody className="resource-metrics-dashboard__card-body">
+              <Area
+                humanize={humanizeCpuCores}
+                query={`pod:container_cpu_usage:sum{pod='${podName}',container='',namespace='${namespace}'}`}
+                {...areaProps}
+              />
+            </CardBody>
+          </Card>
+        </GridItem>
+        <GridItem xl={6} lg={12}>
+          <Card className="resource-metrics-dashboard__card">
+            <CardHeader>
+              <CardTitle>{t('Filesystem')}</CardTitle>
+            </CardHeader>
+            <CardBody className="resource-metrics-dashboard__card-body">
+              <Area
+                byteDataType={ByteDataTypes.BinaryBytes}
+                humanize={humanizeBinaryBytes}
+                query={`pod:container_fs_usage_bytes:sum{pod='${podName}',container='',namespace='${namespace}'}`}
+                {...areaProps}
+              />
+            </CardBody>
+          </Card>
+        </GridItem>
+      </Grid>
+      <br />
+    </Dashboard>
+  ) : null;
+};
+
+const OpenShiftPipelines: FC = () => {
+  const { t } = useTranslation('public');
+  const text = t('OpenShift Pipelines based on Tekton');
+  return isUpstream() || isManaged() ? (
+    <>{text}</>
+  ) : (
+    <ExternalLink href={getDocumentationURL(documentationURLs.pipelines)} text={text} />
+  );
+};
+
+export const PipelineBuildStrategyAlert: FC<BuildsDetailsProps> = () => {
+  const { t } = useTranslation('public');
+  return (
+    <Alert
+      isInline
+      className="co-alert"
+      variant="info"
+      title={t('Pipeline build strategy deprecation')}
+    >
+      <Trans t={t} ns="public">
+        With the release of <OpenShiftPipelines />, the pipelines build strategy has been
+        deprecated. Users should either use Jenkins files directly on Jenkins or use cloud-native
+        CI/CD with Openshift Pipelines.{' '}
+        <ExternalLink
+          href="https://github.com/openshift/pipelines-tutorial/"
+          text={t('Try the OpenShift Pipelines tutorial')}
+        />
+      </Trans>
+    </Alert>
+  );
+};
+
+const BuildsDetails: FC<BuildsDetailsProps> = ({ obj: build }) => {
+  const { logSnippet, message, startTimestamp, completionTimestamp } = build.status;
+  const triggeredBy = _.map(build.spec.triggeredBy, 'message').join(', ');
+  const hasPipeline = build.spec.strategy.type === BuildStrategyType.JenkinsPipeline;
+  const { t } = useTranslation('public');
+  const BUILDCONFIG_TO_BUILD_REFERENCE_LABEL = 'openshift.io/build-config.name';
+  const buildConfigName =
+    build.status.config?.name || build.metadata.labels?.[BUILDCONFIG_TO_BUILD_REFERENCE_LABEL];
+  return (
+    <>
+      <PaneBody>
+        {hasPipeline && <PipelineBuildStrategyAlert obj={build} />}
+        <SectionHeading text={t('Build details')} />
+        <Grid hasGutter>
+          {hasPipeline && (
+            <GridItem>
+              <BuildPipeline obj={build} />
+            </GridItem>
+          )}
+          <GridItem sm={6}>
+            <ResourceSummary resource={build}>
+              <DetailsItem label={t('Triggered by')} obj={build} path="spec.triggeredBy" hideEmpty>
+                {triggeredBy}
+              </DetailsItem>
+            </ResourceSummary>
+          </GridItem>
+          <GridItem sm={6}>
+            <BuildStrategy resource={build}>
+              <DetailsItem label={t('Status')} obj={build} path="status.phase">
+                <Status status={build.status.phase} />
+              </DetailsItem>
+
+              {buildConfigName && (
+                <DetailsItem label={t('BuildConfig')} obj={build} path="status.config">
+                  <ResourceLink
+                    groupVersionKind={getGroupVersionKindForModel(BuildConfigModel)}
+                    namespace={build.metadata.namespace}
+                    name={buildConfigName}
+                  />
+                </DetailsItem>
+              )}
+              <DetailsItem
+                label={t('Start time')}
+                obj={build}
+                path="status.startTimestamp"
+                hideEmpty
+              >
+                <Timestamp timestamp={startTimestamp} />
+              </DetailsItem>
+              <DetailsItem
+                label={t('Completion time')}
+                obj={build}
+                path="status.completionTimestamp"
+                hideEmpty
+              >
+                <Timestamp timestamp={completionTimestamp} />
+              </DetailsItem>
+              <DetailsItem label={t('Duration')} obj={build} path="status.duration">
+                {displayDurationInWords(
+                  build?.status?.startTimestamp,
+                  build?.status?.completionTimestamp,
+                )}
+              </DetailsItem>
+              <DetailsItem label={t('Message')} obj={build} path="status.message" hideEmpty>
+                {message}
+              </DetailsItem>
+              <DetailsItem label={t('Log snippet')} obj={build} path="status.logSnippet" hideEmpty>
+                <pre className="co-pre">{logSnippet}</pre>
+              </DetailsItem>
+            </BuildStrategy>
+          </GridItem>
+        </Grid>
+      </PaneBody>
+      <BuildHooks resource={build} />
+    </>
+  );
+};
+
+const getEnvPath = (props) => {
+  const strategyType = getStrategyType(props.obj.spec.strategy.type);
+  return strategyType ? ['spec', 'strategy', strategyType] : null;
+};
+
+const EnvironmentPage = (props) => (
+  <AsyncComponent
+    loader={() => import('./environment').then((c) => c.EnvironmentPage)}
+    {...props}
+  />
+);
+
+export const BuildEnvironmentComponent = (props) => {
+  const { obj } = props;
+  const readOnly = obj.kind === 'Build';
+  const envPath = getEnvPath(props);
+  const { t } = useTranslation('public');
+  if (envPath) {
+    return (
+      <EnvironmentPage
+        obj={obj}
+        rawEnvData={obj.spec.strategy[getStrategyType(obj.spec.strategy.type)]}
+        envPath={getEnvPath(props)}
+        readOnly={readOnly}
+      />
+    );
+  }
+  return (
+    <ConsoleEmptyState>
+      {t('The environment variable editor does not support build strategy: {{ type }}', {
+        type: obj.spec.strategy.type,
+      })}
+      .
+    </ConsoleEmptyState>
+  );
+};
+
+export const BuildsDetailsPage: FC = (props) => {
+  const prometheusIsAvailable = usePrometheusGate();
+
+  return (
+    <DetailsPage
+      {...props}
+      kind={BuildsReference}
+      pages={[
+        navFactory.details(BuildsDetails),
+        ...(prometheusIsAvailable ? [navFactory.metrics(BuildMetrics)] : []),
+        navFactory.editYaml(),
+        navFactory.envEditor(BuildEnvironmentComponent),
+        navFactory.logs(BuildLogs),
+        navFactory.events(ResourceEventStream),
+      ]}
+    />
+  );
+};
+BuildsDetailsPage.displayName = 'BuildsDetailsPage';
+
+const tableColumnInfo = [
+  { id: 'name' },
+  { id: 'namespace' },
+  { id: 'status' },
+  { id: 'startTime' },
+  { id: 'duration' },
+  { id: 'actions' },
+];
+
+const getDataViewRows: GetDataViewRows<K8sResourceKind> = (data, columns) =>
+  data.map(({ obj }) => {
+    const { name, namespace } = obj.metadata;
+
+    const rowCells = {
+      [tableColumnInfo[0].id]: {
+        cell: <ResourceLink kind={BuildsReference} name={name} namespace={namespace} />,
+      },
+      [tableColumnInfo[1].id]: {
+        cell: <ResourceLink kind="Namespace" name={namespace} />,
+      },
+      [tableColumnInfo[2].id]: {
+        cell: <Status status={obj.status?.phase} />,
+      },
+      [tableColumnInfo[3].id]: {
+        cell: <Timestamp timestamp={obj.status?.startTimestamp} />,
+      },
+      [tableColumnInfo[4].id]: {
+        cell: displayDurationInWords(obj.status?.startTimestamp, obj.status?.completionTimestamp),
+      },
+    };
+
+    return columns.map(({ id }) => {
+      if (id === tableColumnInfo[5].id) return { id };
+      const cell = rowCells[id]?.cell || '-';
+      return {
+        id,
+        cell,
+      };
+    });
+  });
+
+const useBuildsColumns = (): {
+  columns: ConsoleDataViewColumn<K8sResourceKind>[];
+} => {
+  const { t } = useTranslation('public');
+
+  const columns = useMemo<ConsoleDataViewColumn<K8sResourceKind>[]>(
+    () => [
+      {
+        type: 'name' as const,
+        id: tableColumnInfo[0].id,
+      },
+      {
+        type: 'namespace' as const,
+        id: tableColumnInfo[1].id,
+      },
+      {
+        title: t('Status'),
+        id: tableColumnInfo[2].id,
+        sort: 'status.phase',
+        props: {
+          modifier: 'nowrap' as const,
+        },
+      },
+      {
+        title: t('Start time'),
+        id: tableColumnInfo[3].id,
+        sort: 'status.startTimestamp',
+        props: {
+          modifier: 'nowrap' as const,
+        },
+      },
+      {
+        title: t('Duration'),
+        id: tableColumnInfo[4].id,
+        sort: 'status.duration',
+        props: {
+          modifier: 'nowrap' as const,
+        },
+      },
+      { type: 'actions' as const, id: tableColumnInfo[5].id },
+    ],
+    [t],
+  );
+
+  return { columns };
+};
+
+const BuildsList: FC<BuildsListProps> = ({ data, loaded, ...props }) => {
+  const { columns } = useBuildsColumns();
+
+  return (
+    <Suspense fallback={<LoadingBox />}>
+      <ConsoleDataView
+        {...props}
+        id={BuildModel}
+        label={BuildModel.labelPlural}
+        data={data}
+        loaded={loaded}
+        columns={columns}
+        getDataViewRows={getDataViewRows}
+      />
+    </Suspense>
+  );
+};
+
+BuildsList.displayName = 'BuildsList';
+
+const buildPhase = (build) => build.status.phase;
+
+const allPhases = ['New', 'Pending', 'Running', 'Complete', 'Failed', 'Error', 'Cancelled'];
+
+export const BuildsPage: FC<BuildsPageProps> = (props) => {
+  const { t } = useTranslation('public');
+  return (
+    <ListPage
+      {...props}
+      title={t('Builds')}
+      kind={BuildsReference}
+      ListComponent={BuildsList}
+      canCreate={false}
+      rowFilters={[
+        {
+          filterGroupName: t('Status'),
+          type: 'build-status',
+          reducer: buildPhase,
+          items: _.map(allPhases, (phase) => ({
+            id: phase,
+            title: phase,
+          })),
+        },
+      ]}
+      omitFilterToolbar
+    />
+  );
+};
+BuildsPage.displayName = 'BuildsListPage';
+
+export type BuildsDetailsProps = {
+  obj: any;
+};
+
+export type BuildsPageProps = {
+  showTitle?: boolean;
+  namespace?: string;
+  selector?: any;
+};
+
+type BuildsListProps = {
+  data: K8sResourceKind[];
+  loaded: boolean;
+};

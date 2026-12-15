@@ -1,0 +1,179 @@
+import type { FC } from 'react';
+import { Suspense } from 'react';
+import { DescriptionList, Grid, GridItem } from '@patternfly/react-core';
+import { useTranslation } from 'react-i18next';
+import { ConsoleDataView } from '@console/app/src/components/data-view/ConsoleDataView';
+import { PodDisruptionBudgetField } from '@console/app/src/components/pdb/PodDisruptionBudgetField';
+import type { GetDataViewRows } from '@console/dynamic-plugin-sdk/src/extensions/console-types';
+import PaneBody from '@console/shared/src/components/layout/PaneBody';
+import { PodRing } from '@console/shared/src/components/pod/PodRing';
+import { usePodsWatcher } from '@console/shared/src/hooks/usePodsWatcher';
+import { usePrometheusGate } from '@console/shared/src/hooks/usePrometheusGate';
+import { DaemonSetModel } from '../models';
+import type { DaemonSetKind, K8sResourceKind } from '../module/k8s';
+import { referenceForModel } from '../module/k8s';
+import { ResourceEventStream } from './events';
+import { DetailsPage } from './factory/details';
+import { ListPage } from './factory/list-page';
+import { AsyncComponent } from './utils/async';
+import { ContainerTable } from './utils/container-table';
+import { DetailsItem } from './utils/details-item';
+import { ResourceSummary } from './utils/details-page';
+import { SectionHeading } from './utils/headings';
+import { navFactory, PodsComponent } from './utils/horizontal-nav';
+import { LoadingBox, LoadingInline } from './utils/status-box';
+import { VolumesTable } from './volumes-table';
+import { useWorkloadColumns, getWorkloadDataViewRows } from './workload-table';
+
+const kind = referenceForModel(DaemonSetModel);
+
+const getDataViewRows: GetDataViewRows<DaemonSetKind> = (data, columns) =>
+  getWorkloadDataViewRows(data, columns, DaemonSetModel);
+
+export const DaemonSetDetailsList: FC<DaemonSetDetailsListProps> = ({ ds }) => {
+  const { t } = useTranslation('public');
+  return (
+    <DescriptionList>
+      <DetailsItem label={t('Current count')} obj={ds} path="status.currentNumberScheduled" />
+      <DetailsItem label={t('Desired count')} obj={ds} path="status.desiredNumberScheduled" />
+      <PodDisruptionBudgetField obj={ds} />
+    </DescriptionList>
+  );
+};
+
+const DaemonSetDetails: FC<DaemonSetDetailsProps> = ({ obj: daemonset }) => {
+  const { t } = useTranslation('public');
+  const { podData, loaded } = usePodsWatcher(daemonset);
+  return (
+    <>
+      <PaneBody>
+        <SectionHeading text={t('DaemonSet details')} />
+        {loaded ? (
+          <PodRing
+            key={daemonset.metadata.uid}
+            pods={podData?.pods || []}
+            obj={daemonset}
+            resourceKind={DaemonSetModel}
+            enableScaling={false}
+          />
+        ) : (
+          <LoadingInline />
+        )}
+        <Grid hasGutter>
+          <GridItem lg={6}>
+            <ResourceSummary
+              resource={daemonset}
+              showPodSelector
+              showNodeSelector
+              showTolerations
+            />
+          </GridItem>
+          <GridItem lg={6}>
+            <DaemonSetDetailsList ds={daemonset} />
+          </GridItem>
+        </Grid>
+      </PaneBody>
+      <PaneBody>
+        <SectionHeading text={t('Containers')} />
+        <ContainerTable containers={daemonset.spec.template.spec.containers} />
+      </PaneBody>
+      <PaneBody>
+        <VolumesTable resource={daemonset} heading={t('Volumes')} />
+      </PaneBody>
+    </>
+  );
+};
+
+const EnvironmentPage: FC<EnvironmentPageProps> = (props) => (
+  <AsyncComponent
+    loader={() => import('./environment').then((c) => c.EnvironmentPage)}
+    {...props}
+  />
+);
+
+const envPath = ['spec', 'template', 'spec', 'containers'];
+const EnvironmentTab: FC<EnvironmentTabProps> = (props) => (
+  <EnvironmentPage
+    obj={props.obj}
+    rawEnvData={props.obj.spec.template.spec}
+    envPath={envPath}
+    readOnly={false}
+  />
+);
+
+const DaemonSetsList: FC<DaemonSetsListProps> = ({ data, loaded, ...props }) => {
+  const { columns } = useWorkloadColumns<DaemonSetKind>();
+
+  return (
+    <Suspense fallback={<LoadingBox />}>
+      <ConsoleDataView<DaemonSetKind>
+        {...props}
+        id={DaemonSetModel}
+        label={DaemonSetModel.labelPlural}
+        data={data}
+        loaded={loaded}
+        columns={columns}
+        getDataViewRows={getDataViewRows}
+      />
+    </Suspense>
+  );
+};
+
+export const DaemonSetsPage: FC<DaemonSetsPageProps> = (props) => (
+  <ListPage canCreate ListComponent={DaemonSetsList} kind={kind} omitFilterToolbar {...props} />
+);
+
+const DaemonSetPods: FC<DaemonSetPodsProps> = (props) => <PodsComponent {...props} showNodes />;
+
+export const DaemonSetsDetailsPage: FC = (props) => {
+  const prometheusIsAvailable = usePrometheusGate();
+  return (
+    <DetailsPage
+      {...props}
+      kind={kind}
+      pages={[
+        navFactory.details(DaemonSetDetails),
+        ...(prometheusIsAvailable ? [navFactory.metrics()] : []),
+        navFactory.editYaml(),
+        navFactory.pods(DaemonSetPods),
+        navFactory.envEditor(EnvironmentTab),
+        navFactory.events(ResourceEventStream),
+      ]}
+    />
+  );
+};
+
+type DaemonSetsListProps = {
+  data: DaemonSetKind[];
+  loaded: boolean;
+  [key: string]: any;
+};
+
+type DaemonSetDetailsListProps = {
+  ds: DaemonSetKind;
+};
+
+type EnvironmentPageProps = {
+  obj: K8sResourceKind;
+  rawEnvData: any;
+  envPath: string[];
+  readOnly: boolean;
+};
+
+type EnvironmentTabProps = {
+  obj: K8sResourceKind;
+};
+
+type DaemonSetDetailsProps = {
+  obj: DaemonSetKind;
+};
+
+type DaemonSetsPageProps = {
+  showTitle?: boolean;
+  namespace?: string;
+  selector?: any;
+};
+
+type DaemonSetPodsProps = {
+  obj: K8sResourceKind;
+};

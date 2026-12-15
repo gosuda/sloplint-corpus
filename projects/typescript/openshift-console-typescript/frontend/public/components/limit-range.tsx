@@ -1,0 +1,213 @@
+import type { FC } from 'react';
+import { useMemo, Suspense } from 'react';
+import { Grid, GridItem } from '@patternfly/react-core';
+import { Table, Thead, Tbody, Tr, Th, Td } from '@patternfly/react-table';
+import * as _ from 'lodash';
+import { useTranslation } from 'react-i18next';
+import { ConsoleDataView } from '@console/app/src/components/data-view/ConsoleDataView';
+import type {
+  ConsoleDataViewColumn,
+  GetDataViewRows,
+} from '@console/dynamic-plugin-sdk/src/extensions/console-types';
+import { Timestamp } from '@console/shared/src/components/datetime/Timestamp';
+import PaneBody from '@console/shared/src/components/layout/PaneBody';
+import { DASH } from '@console/shared/src/constants/ui';
+import { LimitRangeModel } from '../models';
+import type { K8sResourceKindReference, K8sResourceKind } from '../module/k8s';
+import { referenceForModel } from '../module/k8s';
+import { DetailsPage } from './factory/details';
+import { ListPage } from './factory/list-page';
+import { ResourceSummary } from './utils/details-page';
+import { SectionHeading } from './utils/headings';
+import { navFactory } from './utils/horizontal-nav';
+import { ResourceLink } from './utils/resource-link';
+import { LoadingBox } from './utils/status-box';
+
+const LimitRangeReference: K8sResourceKindReference = LimitRangeModel.kind;
+
+const tableColumnInfo = [{ id: 'name' }, { id: 'namespace' }, { id: 'created' }, { id: 'actions' }];
+
+const getDataViewRows: GetDataViewRows<K8sResourceKind> = (data, columns) =>
+  data.map(({ obj }) => {
+    const { name, namespace, creationTimestamp } = obj.metadata;
+
+    const rowCells = {
+      [tableColumnInfo[0].id]: {
+        cell: <ResourceLink kind={LimitRangeReference} name={name} namespace={namespace} />,
+      },
+      [tableColumnInfo[1].id]: {
+        cell: <ResourceLink kind="Namespace" name={namespace} />,
+      },
+      [tableColumnInfo[2].id]: {
+        cell: <Timestamp timestamp={creationTimestamp} />,
+      },
+    };
+
+    return columns.map(({ id }) => {
+      if (id === tableColumnInfo[3].id) return { id };
+      const cell = rowCells[id]?.cell || DASH;
+      return {
+        id,
+        cell,
+      };
+    });
+  });
+
+const useLimitRangeColumns = (): {
+  columns: ConsoleDataViewColumn<K8sResourceKind>[];
+} => {
+  const { t } = useTranslation('public');
+
+  const columns = useMemo<ConsoleDataViewColumn<K8sResourceKind>[]>(
+    () => [
+      {
+        type: 'name' as const,
+        id: tableColumnInfo[0].id,
+      },
+      {
+        type: 'namespace' as const,
+        id: tableColumnInfo[1].id,
+      },
+      {
+        title: t('Created'),
+        id: tableColumnInfo[2].id,
+        sort: 'metadata.creationTimestamp',
+        props: {
+          modifier: 'nowrap' as const,
+        },
+      },
+      { type: 'actions' as const, id: tableColumnInfo[3].id },
+    ],
+    [t],
+  );
+
+  return { columns };
+};
+
+const LimitRangeList: FC<{ data: K8sResourceKind[]; loaded: boolean }> = (props) => {
+  const { data, loaded } = props;
+  const { columns } = useLimitRangeColumns();
+
+  return (
+    <Suspense fallback={<LoadingBox />}>
+      <ConsoleDataView<K8sResourceKind>
+        id={LimitRangeModel}
+        data={data}
+        loaded={loaded}
+        label={LimitRangeModel.labelPlural}
+        columns={columns}
+        getDataViewRows={getDataViewRows}
+      />
+    </Suspense>
+  );
+};
+
+export const LimitRangeListPage: FC<LimitRangeListPageProps> = (props) => (
+  <ListPage
+    {...props}
+    kind={LimitRangeReference}
+    ListComponent={LimitRangeList}
+    canCreate
+    omitFilterToolbar
+  />
+);
+
+export const LimitRangeDetailsRow: FC<LimitRangeDetailsRowProps> = ({
+  limitType,
+  resource,
+  limit,
+}) => (
+  <Tr>
+    <Td>{limitType}</Td>
+    <Td>{resource}</Td>
+    <Td>{limit.min || '-'}</Td>
+    <Td>{limit.max || '-'}</Td>
+    <Td>{limit.defaultRequest || '-'}</Td>
+    <Td>{limit.default || '-'}</Td>
+    <Td>{limit.maxLimitRequestRatio || '-'}</Td>
+  </Tr>
+);
+
+const LimitRangeDetailsRows: FC<LimitRangeDetailsRowsProps> = ({ limit }) => {
+  const properties = ['max', 'min', 'default', 'defaultRequest', 'maxLimitRequestRatio'];
+  const resources = {};
+  _.each(properties, (property) => {
+    _.each(limit[property], (value, resource) => _.set(resources, [resource, property], value));
+  });
+
+  return (
+    <>
+      {_.map(resources, (resourceLimit, resource) => (
+        <LimitRangeDetailsRow
+          key={resource}
+          limitType={limit.type}
+          resource={resource}
+          limit={resourceLimit}
+        />
+      ))}
+    </>
+  );
+};
+
+const LimitRangeDetailsList = (resource) => {
+  const { t } = useTranslation('public');
+  return (
+    <PaneBody>
+      <SectionHeading text={t('Limits')} />
+      <Table variant="compact" borders>
+        <Thead>
+          <Tr>
+            <Th>{t('Type')}</Th>
+            <Th>{t('Resource')}</Th>
+            <Th>{t('Min')}</Th>
+            <Th>{t('Max')}</Th>
+            <Th>{t('Default request')}</Th>
+            <Th>{t('Default limit')}</Th>
+            <Th>{t('Max limit/request ratio')}</Th>
+          </Tr>
+        </Thead>
+        <Tbody>
+          {_.map(resource.resource.spec.limits, (limit, index) => (
+            <LimitRangeDetailsRows limit={limit} key={index} />
+          ))}
+        </Tbody>
+      </Table>
+    </PaneBody>
+  );
+};
+
+export const LimitRangeDetailsPage = (props) => {
+  const { t } = useTranslation('public');
+  const Details = ({ obj: rq }) => (
+    <>
+      <PaneBody>
+        <SectionHeading text={t('LimitRange details')} />
+        <Grid hasGutter>
+          <GridItem md={6}>
+            <ResourceSummary resource={rq} />
+          </GridItem>
+        </Grid>
+      </PaneBody>
+      <LimitRangeDetailsList resource={rq} />
+    </>
+  );
+  return (
+    <DetailsPage
+      {...props}
+      kind={referenceForModel(LimitRangeModel)}
+      pages={[navFactory.details(Details), navFactory.editYaml()]}
+    />
+  );
+};
+
+export type LimitRangeListPageProps = {
+  filterLabel: string;
+};
+type LimitRangeDetailsRowsProps = {
+  limit: any;
+};
+export type LimitRangeDetailsRowProps = {
+  limitType: string;
+  resource: string;
+  limit: any;
+};

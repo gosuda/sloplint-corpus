@@ -1,0 +1,430 @@
+import type { FC } from 'react';
+import { useMemo, Suspense } from 'react';
+import {
+  Card,
+  DescriptionList,
+  DescriptionListDescription,
+  DescriptionListGroup,
+  DescriptionListTerm,
+  Grid,
+  GridItem,
+  Tooltip,
+} from '@patternfly/react-core';
+import { RhUiPauseCircleIcon, RhUiSyncIcon } from '@patternfly/react-icons';
+import * as _ from 'lodash';
+import { useTranslation } from 'react-i18next';
+import { ConsoleDataView } from '@console/app/src/components/data-view/ConsoleDataView';
+import type {
+  ConsoleDataViewColumn,
+  GetDataViewRows,
+} from '@console/dynamic-plugin-sdk/src/extensions/console-types';
+import type { Action } from '@console/dynamic-plugin-sdk/src/lib-core';
+import PaneBody from '@console/shared/src/components/layout/PaneBody';
+import PaneBodyGroup from '@console/shared/src/components/layout/PaneBodyGroup';
+import { DASH } from '@console/shared/src/constants/ui';
+import { MachineConfigPoolModel } from '../models';
+import type { K8sResourceCondition, MachineConfigPoolKind } from '../module/k8s';
+import {
+  K8sResourceConditionStatus,
+  MachineConfigPoolConditionType,
+  referenceForModel,
+} from '../module/k8s';
+import { MachineConfigPoolsArePausedAlert } from './cluster-settings/cluster-settings';
+import { UpToDateMessage } from './cluster-settings/cluster-status';
+import { Conditions } from './conditions';
+import { ResourceEventStream } from './events';
+import { DetailsPage } from './factory/details';
+import { ListPage } from './factory/list-page';
+import { machineConfigReference, MachineConfigPage } from './machine-config';
+import { DetailsItem } from './utils/details-item';
+import { ResourceSummary } from './utils/details-page';
+import { SectionHeading } from './utils/headings';
+import { navFactory } from './utils/horizontal-nav';
+import { ResourceLink } from './utils/resource-link';
+import { Selector } from './utils/selector';
+import { LoadingBox, LoadingInline } from './utils/status-box';
+import { WorkloadPausedAlert } from './utils/workload-pause';
+
+const machineConfigPoolReference = referenceForModel(MachineConfigPoolModel);
+
+const getConditionStatus = (
+  mcp: MachineConfigPoolKind,
+  type: MachineConfigPoolConditionType,
+): K8sResourceCondition['status'] => {
+  const { conditions } = mcp.status || {};
+  const condition = _.find(conditions, { type });
+  return condition ? condition.status : K8sResourceConditionStatus.Unknown;
+};
+
+enum MCPUpdateStatus {
+  Paused = 'Paused',
+  Updating = 'Updating',
+  Updated = 'Updated',
+}
+
+const getMachineConfigPoolUpdateStatus = (mcp: MachineConfigPoolKind) => {
+  if (mcp.spec?.paused) {
+    return MCPUpdateStatus.Paused;
+  }
+  if (getConditionStatus(mcp, MachineConfigPoolConditionType.Updating) === 'True') {
+    return MCPUpdateStatus.Updating;
+  }
+  if (getConditionStatus(mcp, MachineConfigPoolConditionType.Updated) === 'True') {
+    return MCPUpdateStatus.Updated;
+  }
+  return null;
+};
+
+const MachineConfigPoolCharacteristics: FC<MachineConfigPoolCharacteristicsProps> = ({ obj }) => {
+  const configuration = _.get(obj, 'status.configuration');
+  const maxUnavailable = _.get(obj, 'spec.maxUnavailable', 1);
+  const { t } = useTranslation('public');
+
+  return (
+    <DescriptionList>
+      <DescriptionListGroup>
+        <DescriptionListTerm>{t('Max unavailable machines')}</DescriptionListTerm>
+        <DescriptionListDescription>{maxUnavailable}</DescriptionListDescription>
+      </DescriptionListGroup>
+      {configuration && (
+        <>
+          <DescriptionListGroup>
+            <DescriptionListTerm>{t('Current configuration')}</DescriptionListTerm>
+            <DescriptionListDescription>
+              {configuration.name ? (
+                <ResourceLink
+                  kind={machineConfigReference}
+                  name={configuration.name}
+                  title={configuration.name}
+                />
+              ) : (
+                '-'
+              )}
+            </DescriptionListDescription>
+          </DescriptionListGroup>
+          <DescriptionListGroup>
+            <DescriptionListTerm>{t('Current configuration source')}</DescriptionListTerm>
+            <DescriptionListDescription>
+              {configuration.source
+                ? _.map(configuration.source, ({ apiVersion, kind, name }) => (
+                    <ResourceLink
+                      key={`${apiVersion}-${kind}-${name}`}
+                      kind={machineConfigReference}
+                      name={name}
+                      title={name}
+                    />
+                  ))
+                : '-'}
+            </DescriptionListDescription>
+          </DescriptionListGroup>
+          <DetailsItem label={t('Paused')} obj={obj} path="spec.paused">
+            {obj.spec?.paused ? t('True') : t('False')}
+          </DetailsItem>
+        </>
+      )}
+    </DescriptionList>
+  );
+};
+
+const MachineConfigPoolCounts: FC<MachineConfigPoolCountsProps> = ({ obj }) => {
+  const { t } = useTranslation('public');
+
+  return (
+    <PaneBodyGroup>
+      <DescriptionList className="co-detail-table">
+        <Card>
+          <DescriptionListTerm>{t('Total machine count')}</DescriptionListTerm>
+          <DescriptionListDescription>
+            <Tooltip content={t('Total number of machines in the machine pool.')}>
+              <span>
+                {obj?.status?.machineCount} {t('machine', { count: obj?.status?.machineCount })}
+              </span>
+            </Tooltip>
+          </DescriptionListDescription>
+        </Card>
+        <Card>
+          <DescriptionListTerm>{t('Ready machines')}</DescriptionListTerm>
+          <DescriptionListDescription>
+            <Tooltip content={t('Total number of ready machines targeted by the pool.')}>
+              <span>
+                {obj?.status?.readyMachineCount}{' '}
+                {t('machine', { count: obj?.status?.readyMachineCount })}
+              </span>
+            </Tooltip>
+          </DescriptionListDescription>
+        </Card>
+        <Card>
+          <DescriptionListTerm>{t('Updated count')}</DescriptionListTerm>
+          <DescriptionListDescription>
+            <Tooltip
+              content={t(
+                'Total number of machines targeted by the pool that have the CurrentMachineConfig as their config.',
+              )}
+            >
+              <span>
+                {obj?.status?.updatedMachineCount}{' '}
+                {t('machine', { count: obj?.status?.updatedMachineCount })}
+              </span>
+            </Tooltip>
+          </DescriptionListDescription>
+        </Card>
+        <Card>
+          <DescriptionListTerm>{t('Unavailable count')}</DescriptionListTerm>
+          <DescriptionListDescription>
+            <Tooltip
+              content={t(
+                'Total number of unavailable (non-ready) machines targeted by the pool. A node is marked unavailable if it is in updating state or NodeReady condition is false.',
+              )}
+            >
+              <span>
+                {obj?.status?.unavailableMachineCount}{' '}
+                {t('machine', {
+                  count: obj?.status?.unavailableMachineCount,
+                })}
+              </span>
+            </Tooltip>
+          </DescriptionListDescription>
+        </Card>
+      </DescriptionList>
+    </PaneBodyGroup>
+  );
+};
+
+const MachineConfigPoolSummary: FC<MachineConfigPoolSummaryProps> = ({ obj }) => {
+  const machineConfigSelector = _.get(obj, 'spec.machineConfigSelector');
+  const { t } = useTranslation('public');
+  return (
+    <ResourceSummary resource={obj} showNodeSelector nodeSelector="spec.nodeSelector">
+      <DescriptionListGroup>
+        <DescriptionListTerm>{t('MachineConfig selector')}</DescriptionListTerm>
+        <DescriptionListDescription>
+          <Selector kind={machineConfigReference} selector={machineConfigSelector} />
+        </DescriptionListDescription>
+      </DescriptionListGroup>
+    </ResourceSummary>
+  );
+};
+
+const MachineConfigList: FC<MachineConfigListProps> = ({ obj }) => (
+  <MachineConfigPage
+    canCreate={false}
+    showTitle={false}
+    selector={_.get(obj, 'spec.machineConfigSelector')}
+  />
+);
+
+const MachineConfigPoolDetails: FC<MachineConfigPoolDetailsProps> = ({ obj }) => {
+  const paused = _.get(obj, 'spec.paused');
+  const { t } = useTranslation('public');
+  return (
+    <>
+      <PaneBody>
+        <SectionHeading text={t('MachineConfigPool details')} />
+        {paused && <WorkloadPausedAlert model={MachineConfigPoolModel} obj={obj} />}
+        <MachineConfigPoolCounts obj={obj} />
+        <Grid hasGutter>
+          <GridItem sm={6}>
+            <MachineConfigPoolSummary obj={obj} />
+          </GridItem>
+          <GridItem sm={6}>
+            <MachineConfigPoolCharacteristics obj={obj} />
+          </GridItem>
+        </Grid>
+      </PaneBody>
+      <PaneBody>
+        <SectionHeading text={t('Conditions')} />
+        <Conditions conditions={_.get(obj, 'status.conditions')} />
+      </PaneBody>
+    </>
+  );
+};
+
+const pages = [
+  navFactory.details(MachineConfigPoolDetails),
+  navFactory.editYaml(),
+  navFactory.machineConfigs(MachineConfigList),
+  navFactory.events(ResourceEventStream),
+];
+
+const MachineConfigPoolUpdateStatus: FC<MachineConfigPoolUpdateStatusProps> = ({ obj }) => {
+  const { t } = useTranslation('public');
+  switch (getMachineConfigPoolUpdateStatus(obj)) {
+    case MCPUpdateStatus.Paused:
+      return (
+        <>
+          <RhUiPauseCircleIcon /> {t('Paused')}
+        </>
+      );
+    case MCPUpdateStatus.Updating:
+      return (
+        <>
+          <RhUiSyncIcon className="co-spin co-icon-space-r" />
+          {t('Updating')}
+        </>
+      );
+    case MCPUpdateStatus.Updated:
+      return <UpToDateMessage />;
+    default:
+      return <LoadingInline />;
+  }
+};
+
+export const MachineConfigPoolDetailsPage: FC<any> = (props) => (
+  <DetailsPage {...props} kind={machineConfigPoolReference} pages={pages} />
+);
+
+const tableColumnInfo = [
+  { id: 'name' },
+  { id: 'configuration' },
+  { id: 'degraded' },
+  { id: 'updateStatus' },
+  { id: '' },
+];
+
+const useMachineConfigPoolColumns = (): {
+  columns: ConsoleDataViewColumn<MachineConfigPoolKind>[];
+} => {
+  const { t } = useTranslation('public');
+
+  const columns: ConsoleDataViewColumn<MachineConfigPoolKind>[] = useMemo(
+    () => [
+      {
+        type: 'name' as const,
+        id: tableColumnInfo[0].id,
+      },
+      {
+        title: t('Configuration'),
+        id: tableColumnInfo[1].id,
+        sort: 'status.configuration.name',
+        props: {
+          modifier: 'nowrap' as const,
+        },
+      },
+      {
+        title: t('Degraded'),
+        id: tableColumnInfo[2].id,
+        props: {
+          modifier: 'nowrap' as const,
+        },
+      },
+      {
+        title: t('Update status'),
+        id: tableColumnInfo[3].id,
+        props: {
+          modifier: 'nowrap' as const,
+        },
+      },
+      { type: 'actions' as const, id: tableColumnInfo[4].id },
+    ],
+    [t],
+  );
+
+  return { columns };
+};
+
+const getDataViewRows: GetDataViewRows<MachineConfigPoolKind, Action[]> = (data, columns) =>
+  data.map(({ obj }) => {
+    const { name } = obj.metadata;
+
+    const rowCells = {
+      [tableColumnInfo[0].id]: {
+        cell: <ResourceLink kind={machineConfigPoolReference} name={name} />,
+      },
+      [tableColumnInfo[1].id]: {
+        cell: _.get(obj, 'status.configuration.name') ? (
+          <ResourceLink
+            kind={machineConfigReference}
+            name={obj.status.configuration.name}
+            title={obj.status.configuration.name}
+          />
+        ) : (
+          DASH
+        ),
+      },
+      [tableColumnInfo[2].id]: {
+        cell: getConditionStatus(obj, MachineConfigPoolConditionType.Degraded),
+      },
+      [tableColumnInfo[3].id]: {
+        cell: <MachineConfigPoolUpdateStatus obj={obj} />,
+      },
+    };
+
+    return columns.map(({ id }) => {
+      if (id === tableColumnInfo[4].id) return { id };
+      const cell = rowCells[id]?.cell || DASH;
+      return {
+        id,
+        cell,
+      };
+    });
+  });
+
+const MachineConfigPoolList: FC<MachineConfigPoolListProps> = ({
+  data,
+  loaded,
+  loadError,
+  ...props
+}) => {
+  const { columns } = useMachineConfigPoolColumns();
+
+  return (
+    <>
+      <MachineConfigPoolsArePausedAlert machineConfigPools={data} />
+      <Suspense fallback={<LoadingBox />}>
+        <ConsoleDataView<MachineConfigPoolKind, Action[]>
+          {...props}
+          id={MachineConfigPoolModel}
+          label={MachineConfigPoolModel.labelPlural}
+          data={data}
+          loaded={loaded}
+          loadError={loadError}
+          columns={columns}
+          getDataViewRows={getDataViewRows}
+        />
+      </Suspense>
+    </>
+  );
+};
+
+export const MachineConfigPoolPage: FC<any> = (props) => (
+  <ListPage
+    {...props}
+    ListComponent={MachineConfigPoolList}
+    kind={machineConfigPoolReference}
+    canCreate
+    omitFilterToolbar
+  />
+);
+
+type MachineConfigPoolCountsProps = {
+  obj: MachineConfigPoolKind;
+};
+
+type MachineConfigPoolDetailsProps = {
+  obj: MachineConfigPoolKind;
+};
+
+type MachineConfigListProps = {
+  obj: MachineConfigPoolKind;
+};
+
+type MachineConfigPoolCharacteristicsProps = {
+  obj: MachineConfigPoolKind;
+};
+
+type MachineConfigPoolSummaryProps = {
+  obj: MachineConfigPoolKind;
+};
+
+type MachineConfigPoolUpdateStatusProps = {
+  obj: MachineConfigPoolKind;
+};
+
+type MachineConfigPoolListProps = {
+  data: MachineConfigPoolKind[];
+  loaded: boolean;
+  loadError?: any;
+  hideNameLabelFilters?: boolean;
+  hideLabelFilter?: boolean;
+  hideColumnManagement?: boolean;
+};

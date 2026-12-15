@@ -1,0 +1,153 @@
+import type { FC } from 'react';
+import { useMemo, Suspense } from 'react';
+import { useTranslation } from 'react-i18next';
+import { ConsoleDataView } from '@console/app/src/components/data-view/ConsoleDataView';
+import type {
+  ConsoleDataViewColumn,
+  GetDataViewRows,
+} from '@console/dynamic-plugin-sdk/src/extensions/console-types';
+import { DASH } from '@console/shared/src/constants/ui';
+import { PrometheusModel } from '../models';
+import type { K8sResourceKind } from '../module/k8s';
+import { referenceForModel } from '../module/k8s';
+import { ListPage } from './factory/list-page';
+import type { ListPageProps } from './factory/list-page';
+import { LabelList } from './utils/label-list';
+import { ResourceLink } from './utils/resource-link';
+import { Selector } from './utils/selector';
+import { LoadingBox } from './utils/status-box';
+
+const tableColumnInfo = [
+  { id: 'name' },
+  { id: 'namespace' },
+  { id: 'labels' },
+  { id: 'version' },
+  { id: 'serviceMonitorSelector' },
+  { id: 'actions' },
+];
+
+const getDataViewRows: GetDataViewRows<K8sResourceKind> = (data, columns) =>
+  data.map(({ obj }) => {
+    const { metadata, spec } = obj;
+
+    const rowCells = {
+      [tableColumnInfo[0].id]: {
+        cell: (
+          <ResourceLink
+            kind={referenceForModel(PrometheusModel)}
+            name={metadata.name}
+            namespace={metadata.namespace}
+            title={metadata.uid}
+          />
+        ),
+      },
+      [tableColumnInfo[1].id]: {
+        cell: (
+          <ResourceLink kind="Namespace" name={metadata.namespace} title={metadata.namespace} />
+        ),
+      },
+      [tableColumnInfo[2].id]: {
+        cell: <LabelList kind={PrometheusModel.kind} labels={metadata.labels} />,
+      },
+      [tableColumnInfo[3].id]: {
+        cell: spec.version,
+      },
+      [tableColumnInfo[4].id]: {
+        cell: (
+          <Selector
+            selector={spec.serviceMonitorSelector}
+            kind="ServiceMonitor"
+            namespace={metadata.namespace}
+          />
+        ),
+      },
+    };
+
+    return columns.map(({ id }) => {
+      if (id === tableColumnInfo[5].id) return { id };
+      const cell = rowCells[id]?.cell || DASH;
+      return {
+        id,
+        cell,
+      };
+    });
+  });
+
+const usePrometheusColumns = (): ConsoleDataViewColumn<K8sResourceKind>[] => {
+  const { t } = useTranslation('public');
+  return useMemo(
+    () => [
+      {
+        type: 'name' as const,
+        id: tableColumnInfo[0].id,
+        props: { hasRightBorder: false },
+      },
+      {
+        type: 'namespace' as const,
+        id: tableColumnInfo[1].id,
+      },
+      {
+        title: t('Labels'),
+        id: tableColumnInfo[2].id,
+        sort: 'metadata.labels',
+        props: {
+          modifier: 'nowrap' as const,
+          width: 20,
+        },
+      },
+      {
+        title: t('Version'),
+        id: tableColumnInfo[3].id,
+        sort: 'spec.version',
+        props: {
+          modifier: 'nowrap' as const,
+        },
+      },
+      {
+        title: t('Service monitor selector'),
+        id: tableColumnInfo[4].id,
+        sort: 'spec.serviceMonitorSelector',
+        props: {
+          modifier: 'nowrap' as const,
+          width: 20,
+        },
+      },
+      {
+        type: 'actions' as const,
+        id: tableColumnInfo[5].id,
+        props: { hasLeftBorder: false },
+      },
+    ],
+    [t],
+  );
+};
+
+const PrometheusInstancesList: FC<{ data: K8sResourceKind[]; loaded: boolean }> = (props) => {
+  const { data, loaded } = props;
+  const columns = usePrometheusColumns();
+
+  return (
+    <Suspense fallback={<LoadingBox />}>
+      <ConsoleDataView<K8sResourceKind>
+        {...props}
+        isResizable={false}
+        id={PrometheusModel}
+        data={data}
+        loaded={loaded}
+        label={PrometheusModel.labelPlural}
+        columns={columns}
+        getDataViewRows={getDataViewRows}
+      />
+    </Suspense>
+  );
+};
+
+export const PrometheusInstancesPage = (props: Partial<ListPageProps<never>>) => (
+  <ListPage
+    {...props}
+    ListComponent={PrometheusInstancesList}
+    canCreate
+    kind={referenceForModel(PrometheusModel)}
+    omitFilterToolbar
+  />
+);

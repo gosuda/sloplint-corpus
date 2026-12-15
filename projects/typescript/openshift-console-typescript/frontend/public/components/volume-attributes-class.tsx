@@ -1,0 +1,199 @@
+import type { FC } from 'react';
+import { useMemo, Suspense } from 'react';
+import { DescriptionList, Grid, GridItem } from '@patternfly/react-core';
+import * as _ from 'lodash';
+import { useTranslation } from 'react-i18next';
+import { ConsoleDataView } from '@console/app/src/components/data-view/ConsoleDataView';
+import type {
+  ConsoleDataViewColumn,
+  GetDataViewRows,
+} from '@console/dynamic-plugin-sdk/src/extensions/console-types';
+import PaneBody from '@console/shared/src/components/layout/PaneBody';
+import { DASH } from '@console/shared/src/constants/ui';
+import { VolumeAttributesClassModel } from '../models';
+import type { VolumeAttributesClassKind, K8sGroupVersionKind } from '../module/k8s';
+import type { ListPageProps } from './factory';
+import { DetailsPage, ListPage } from './factory';
+import {
+  DetailsItem,
+  LoadingBox,
+  ResourceLink,
+  ResourceSummary,
+  SectionHeading,
+  navFactory,
+} from './utils';
+
+const [group, version] = VolumeAttributesClassModel.apiVersion.split('/');
+
+const VolumeAttributesClassGVK: K8sGroupVersionKind = {
+  group,
+  version,
+  kind: VolumeAttributesClassModel.kind,
+};
+
+const tableColumnInfo = [{ id: 'name' }, { id: 'driverName' }, { id: 'parameters' }, { id: '' }];
+
+const useVolumeAttributesClassColumns = (): {
+  columns: ConsoleDataViewColumn<VolumeAttributesClassKind>[];
+} => {
+  const { t } = useTranslation('public');
+
+  const columns: ConsoleDataViewColumn<VolumeAttributesClassKind>[] = useMemo(
+    () => [
+      {
+        type: 'name' as const,
+        id: tableColumnInfo[0].id,
+      },
+      {
+        title: t('Driver name'),
+        id: tableColumnInfo[1].id,
+        sort: 'driverName',
+        props: {
+          modifier: 'nowrap' as const,
+        },
+      },
+      {
+        title: t('Parameters'),
+        id: tableColumnInfo[2].id,
+        props: {
+          modifier: 'nowrap' as const,
+        },
+      },
+      { type: 'actions' as const, id: tableColumnInfo[3].id },
+    ],
+    [t],
+  );
+
+  return { columns };
+};
+
+const getDataViewRows: GetDataViewRows<VolumeAttributesClassKind, undefined> = (data, columns) =>
+  data.map(({ obj }) => {
+    const { name } = obj.metadata;
+    const parameterCount = Object.keys(obj?.parameters || {}).length;
+
+    const rowCells = {
+      [tableColumnInfo[0].id]: {
+        cell: (
+          <span className="co-resource-item">
+            <ResourceLink groupVersionKind={VolumeAttributesClassGVK} name={name} />
+          </span>
+        ),
+      },
+      [tableColumnInfo[1].id]: {
+        cell: obj.driverName || DASH,
+      },
+      [tableColumnInfo[2].id]: {
+        cell: parameterCount || DASH,
+      },
+    };
+
+    return columns.map(({ id }) => {
+      if (id === tableColumnInfo[3].id) return { id };
+      const cell = rowCells[id]?.cell || DASH;
+      return {
+        id,
+        cell,
+      };
+    });
+  });
+
+const VolumeAttributesClassList: FC<VolumeAttributesClassListProps> = ({
+  data,
+  loaded,
+  loadError,
+  ...restProps
+}) => {
+  const { columns } = useVolumeAttributesClassColumns();
+  const isLoaded = loaded !== undefined ? loaded : true;
+
+  return (
+    <Suspense fallback={<LoadingBox />}>
+      <ConsoleDataView<VolumeAttributesClassKind>
+        {...restProps}
+        id={VolumeAttributesClassModel}
+        label={VolumeAttributesClassModel.labelPlural}
+        data={data}
+        loaded={isLoaded}
+        loadError={loadError}
+        columns={columns}
+        getDataViewRows={getDataViewRows}
+      />
+    </Suspense>
+  );
+};
+
+export const VolumeAttributesClassPage: FC<ListPageProps> = (props) => (
+  <ListPage
+    {...props}
+    ListComponent={VolumeAttributesClassList}
+    kind={VolumeAttributesClassModel.kind}
+    canCreate
+    omitFilterToolbar
+  />
+);
+
+const VolumeAttributesClassDetails: FC<VolumeAttributesClassDetailsProps> = ({ obj }) => {
+  const { t } = useTranslation('public');
+
+  const parameters = obj?.parameters ?? {};
+
+  return (
+    <PaneBody>
+      <SectionHeading text={t('VolumeAttributesClass details')} />
+      <Grid hasGutter>
+        <GridItem sm={6}>
+          <ResourceSummary resource={obj}>
+            <DetailsItem label={t('Driver name')} obj={obj} path="driverName" />
+          </ResourceSummary>
+        </GridItem>
+        <GridItem sm={6}>
+          <DescriptionList>
+            <DetailsItem label={t('Parameters')} obj={obj} path="parameters">
+              {Object.keys(parameters).length > 0 ? (
+                <>
+                  {Object.entries(parameters).map(([key, value]) => (
+                    <div key={key} className="pf-v6-u-mb-sm co-break-word">
+                      <strong>{_.capitalize(key)}:</strong> {value}
+                    </div>
+                  ))}
+                </>
+              ) : (
+                t('No parameters')
+              )}
+            </DetailsItem>
+          </DescriptionList>
+        </GridItem>
+      </Grid>
+    </PaneBody>
+  );
+};
+
+export const VolumeAttributesClassDetailsPage: FC<VolumeAttributesClassDetailsPageProps> = ({
+  ...restProps
+}) => {
+  const pages = [navFactory.details(VolumeAttributesClassDetails), navFactory.editYaml()];
+
+  return <DetailsPage {...restProps} kind={VolumeAttributesClassModel.kind} pages={pages} />;
+};
+
+type VolumeAttributesClassListProps = {
+  data: VolumeAttributesClassKind[];
+  loaded: boolean;
+  loadError?: Error;
+};
+
+export type VolumeAttributesClassDetailsPageProps = {
+  match?: {
+    params?: {
+      name?: string;
+      ns?: string;
+    };
+  };
+  kind: string;
+  name?: string;
+};
+
+type VolumeAttributesClassDetailsProps = {
+  obj: VolumeAttributesClassKind;
+};

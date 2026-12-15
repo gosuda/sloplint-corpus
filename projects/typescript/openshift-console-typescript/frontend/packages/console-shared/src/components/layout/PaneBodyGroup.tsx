@@ -1,0 +1,12 @@
+import type { FC, ReactNode } from 'react';
+
+const PaneBodyGroup: FC<PaneBodyGroupProps> = ({ children, ...props }) => (
+  <div className="co-m-pane__body-group" {...props}>
+    {children}
+  </div>
+);
+
+type PaneBodyGroupProps = {
+  children: ReactNode;
+};
+export default PaneBodyGroup;

@@ -1,0 +1,62 @@
+import {
+  renderWithProviders,
+  verifyInputField,
+} from '@console/shared/src/test-utils/unit-test-utils';
+import { AddHTPasswdPage } from '../htpasswd-idp-form';
+import {
+  verifyIDPAddAndCancelButtons,
+  verifyPageTitleAndSubtitle,
+  verifyIDPFileFields,
+  mockData,
+  setupFileReaderMock,
+} from './test-utils';
+
+describe('Add Identity Provider: HTPasswd', () => {
+  const renderPage = () => {
+    renderWithProviders(<AddHTPasswdPage />);
+  };
+
+  beforeAll(() => {
+    setupFileReaderMock();
+  });
+
+  afterAll(() => {
+    jest.resetAllMocks();
+  });
+
+  it('should render page title and sub title', () => {
+    renderPage();
+    verifyPageTitleAndSubtitle({
+      title: 'Add Identity Provider: HTPasswd',
+      subtitle:
+        'HTPasswd validates usernames and passwords against a flat file generated using the htpasswd command.',
+    });
+  });
+
+  it('should render the Name label, input element, and help text', async () => {
+    renderPage();
+    await verifyInputField({
+      inputLabel: 'Name',
+      initialValue: 'htpasswd',
+      testValue: mockData.updatedFormValues.name,
+      helpText: 'Unique name of the new identity provider. This cannot be changed later.',
+      isRequired: true,
+    });
+  });
+
+  it('should render the HTPasswd file file label and elements', async () => {
+    renderPage();
+    await verifyIDPFileFields({
+      inputLabel: 'HTPasswd file',
+      fieldId: 'htpasswd-file',
+      helpText: 'Upload an HTPasswd file created using the htpasswd command.',
+      fileName: 'example.htpasswd',
+      fileContent: mockData.testHtpasswdFileContent,
+    });
+  });
+
+  it('should render control buttons in a button bar', () => {
+    renderPage();
+    verifyIDPAddAndCancelButtons();
+  });
+});

@@ -1,0 +1,81 @@
+import { screen } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { renderWithProviders } from '../../../test-utils/unit-test-utils';
+import type { FormFooterProps } from '../form-utils-types';
+import { FormFooter } from '../FormFooter';
+
+describe('FormFooter', () => {
+  let props: FormFooterProps;
+
+  beforeEach(() => {
+    props = {
+      errorMessage: 'error',
+      submitLabel: 'Create',
+      resetLabel: 'Reset',
+      cancelLabel: 'Cancel',
+      handleReset: jest.fn(),
+      handleCancel: jest.fn(),
+      sticky: false,
+      disableSubmit: false,
+      isSubmitting: false,
+    };
+  });
+
+  it('should contain submit, reset and cancel button', () => {
+    renderWithProviders(<FormFooter {...props} />);
+
+    expect(screen.getByRole('button', { name: 'Create' })).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Reset' })).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Cancel' })).toBeVisible();
+  });
+
+  it('should be able to configure data-test-id and labels', () => {
+    renderWithProviders(
+      <FormFooter
+        {...props}
+        submitLabel="submit-lbl"
+        resetLabel="reset-lbl"
+        cancelLabel="cancel-lbl"
+      />,
+    );
+
+    expect(screen.getByRole('button', { name: 'submit-lbl' })).toBeVisible();
+    expect(screen.getByRole('button', { name: 'reset-lbl' })).toBeVisible();
+    expect(screen.getByRole('button', { name: 'cancel-lbl' })).toBeVisible();
+  });
+
+  it('should render with sticky prop', () => {
+    renderWithProviders(<FormFooter {...props} sticky />);
+
+    // Verify buttons still render when sticky is enabled
+    expect(screen.getByRole('button', { name: 'Create' })).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Reset' })).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Cancel' })).toBeVisible();
+  });
+
+  it('should have submit button when handle submit is not passed', () => {
+    renderWithProviders(<FormFooter {...props} />);
+
+    expect(screen.getByRole('button', { name: 'Create' })).toHaveAttribute('type', 'submit');
+  });
+
+  it('should not have submit button when handle submit callback is passed', () => {
+    renderWithProviders(<FormFooter {...props} handleSubmit={jest.fn()} />);
+
+    expect(screen.getByRole('button', { name: 'Create' })).toHaveAttribute('type', 'button');
+  });
+
+  it('should call the handler when a button is clicked', async () => {
+    const user = userEvent.setup();
+    const handleSubmit = jest.fn();
+    renderWithProviders(<FormFooter {...props} handleSubmit={handleSubmit} />);
+
+    await user.click(screen.getByRole('button', { name: 'Create' }));
+    await user.click(screen.getByRole('button', { name: 'Reset' }));
+    await user.click(screen.getByRole('button', { name: 'Cancel' }));
+
+    expect(handleSubmit).toHaveBeenCalledTimes(1);
+    expect(props.handleReset).toHaveBeenCalledTimes(1);
+    expect(props.handleCancel).toHaveBeenCalledTimes(1);
+  });
+});

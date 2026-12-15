@@ -1,0 +1,351 @@
+import type { FC } from 'react';
+import { useMemo, Suspense } from 'react';
+import {
+  Card,
+  DescriptionList,
+  DescriptionListDescription,
+  DescriptionListGroup,
+  DescriptionListTerm,
+  Grid,
+  GridItem,
+  Tooltip,
+} from '@patternfly/react-core';
+import * as _ from 'lodash';
+import { useTranslation } from 'react-i18next';
+import { Link } from 'react-router';
+import { ConsoleDataView } from '@console/app/src/components/data-view/ConsoleDataView';
+import type {
+  ConsoleDataViewColumn,
+  GetDataViewRows,
+} from '@console/dynamic-plugin-sdk/src/extensions/console-types';
+import PaneBody from '@console/shared/src/components/layout/PaneBody';
+import PaneBodyGroup from '@console/shared/src/components/layout/PaneBodyGroup';
+import { DASH } from '@console/shared/src/constants/ui';
+import { ControlPlaneMachineSetModel } from '../models';
+import type { ControlPlaneMachineSetKind } from '../module/k8s';
+import { referenceForModel } from '../module/k8s';
+import { Conditions } from './conditions';
+import { ResourceEventStream } from './events';
+import { DetailsPage } from './factory/details';
+import { ListPage } from './factory/list-page';
+import { MachinePage, machineReference } from './machine';
+import type { MachineTabPageProps } from './machine-set';
+import { ResourceSummary } from './utils/details-page';
+import { SectionHeading } from './utils/headings';
+import { navFactory } from './utils/horizontal-nav';
+import { ResourceLink, resourcePath } from './utils/resource-link';
+import { Selector } from './utils/selector';
+import { LoadingBox } from './utils/status-box';
+
+const controlPlaneMachineSetReference = referenceForModel(ControlPlaneMachineSetModel);
+const getDesiredReplicas = (resource: ControlPlaneMachineSetKind) => resource.spec.replicas;
+const getReadyReplicas = (resource: ControlPlaneMachineSetKind) =>
+  resource?.status?.readyReplicas || 0;
+
+const ControlPlaneMachineSetCounts: FC<ControlPlaneMachineSetCountsProps> = ({ resource }) => {
+  const { t } = useTranslation('public');
+
+  const desiredReplicas = getDesiredReplicas(resource);
+  const replicas = resource?.status?.replicas || 0;
+  const readyReplicas = getReadyReplicas(resource);
+  const updatedReplicas = resource?.status?.updatedReplicas || 0;
+  const unavailableReplicas = resource?.status?.unavailableReplicas || 0;
+
+  return (
+    <PaneBodyGroup>
+      <DescriptionList className="co-detail-table">
+        <Card>
+          <DescriptionListTerm>{t('Desired count')}</DescriptionListTerm>
+          <DescriptionListDescription>
+            <Tooltip content={t('The desired number of replicas.')}>
+              <span>
+                {`${desiredReplicas}  ${t('machines', {
+                  count: desiredReplicas,
+                })}`}
+              </span>
+            </Tooltip>
+          </DescriptionListDescription>
+        </Card>
+        <Card>
+          <DescriptionListTerm>{t('Current count')}</DescriptionListTerm>
+          <DescriptionListDescription>
+            <Tooltip content={t('The most recently observed number of replicas.')}>
+              <span>{t('{{replicas}} machine', { replicas, count: replicas })}</span>
+            </Tooltip>
+          </DescriptionListDescription>
+        </Card>
+        <Card>
+          <DescriptionListTerm>{t('Ready count')}</DescriptionListTerm>
+          <DescriptionListDescription>
+            <Tooltip content={t('The number of ready replicas for this ControlPlaneMachineSet.')}>
+              <span>
+                {t('{{readyReplicas}} machines', {
+                  readyReplicas,
+                  count: readyReplicas,
+                })}
+              </span>
+            </Tooltip>
+          </DescriptionListDescription>
+        </Card>
+        <Card>
+          <DescriptionListTerm>{t('Updated count')}</DescriptionListTerm>
+          <DescriptionListDescription>
+            <Tooltip content={t('The number of updated replicas for this ControlPlaneMachineSet.')}>
+              <span>
+                {t('{{updatedReplicas}} machines', {
+                  updatedReplicas,
+                  count: updatedReplicas,
+                })}
+              </span>
+            </Tooltip>
+          </DescriptionListDescription>
+        </Card>
+        <Card>
+          <DescriptionListTerm>{t('Unavailable count')}</DescriptionListTerm>
+          <DescriptionListDescription>
+            <Tooltip
+              content={t('The number of unavailable replicas for this ControlPlaneMachineSet.')}
+            >
+              {unavailableReplicas ? (
+                <span>
+                  {t('{{unavailableReplicas}} machines', {
+                    unavailableReplicas,
+                    count: unavailableReplicas,
+                  })}
+                </span>
+              ) : (
+                <span>{DASH}</span>
+              )}
+            </Tooltip>
+          </DescriptionListDescription>
+        </Card>
+      </DescriptionList>
+    </PaneBodyGroup>
+  );
+};
+
+const ControlPlaneMachineSetDetails: FC<ControlPlaneMachineSetDetailsProps> = ({ obj }) => {
+  const { t } = useTranslation('public');
+  return (
+    <>
+      <PaneBody>
+        <SectionHeading text={t('ControlPlaneMachineSet details')} />
+        <ControlPlaneMachineSetCounts resource={obj} />
+        <Grid hasGutter>
+          <GridItem md={6}>
+            <ResourceSummary resource={obj}>
+              <DescriptionListGroup>
+                <DescriptionListTerm>{t('Selector')}</DescriptionListTerm>
+                <DescriptionListDescription>
+                  <Selector
+                    kind={machineReference}
+                    selector={obj.spec.selector}
+                    namespace={obj.metadata.namespace}
+                  />
+                </DescriptionListDescription>
+              </DescriptionListGroup>
+              <DescriptionListGroup>
+                <DescriptionListTerm>{t('Strategy')}</DescriptionListTerm>
+                <DescriptionListDescription>
+                  {obj.spec?.strategy?.type || DASH}
+                </DescriptionListDescription>
+              </DescriptionListGroup>
+              <DescriptionListGroup>
+                <DescriptionListTerm>{t('State')}</DescriptionListTerm>
+                <DescriptionListDescription>{obj.spec?.state || DASH}</DescriptionListDescription>
+              </DescriptionListGroup>
+            </ResourceSummary>
+          </GridItem>
+        </Grid>
+      </PaneBody>
+      <PaneBody>
+        <SectionHeading text={t('Conditions')} />
+        <Conditions conditions={_.get(obj, 'status.conditions')} />
+      </PaneBody>
+    </>
+  );
+};
+
+const MachineTabPage: FC<MachineTabPageProps> = ({ obj }) => (
+  <MachinePage
+    namespace={obj.metadata.namespace}
+    showTitle={false}
+    selector={obj.spec.selector}
+    matchClusterAPI={false}
+  />
+);
+
+const pages = [
+  navFactory.details(ControlPlaneMachineSetDetails),
+  navFactory.editYaml(),
+  navFactory.machines(MachineTabPage),
+  navFactory.events(ResourceEventStream),
+];
+
+export const ControlPlaneMachineSetDetailsPage: FC<any> = (props) => (
+  <DetailsPage {...props} kind={controlPlaneMachineSetReference} pages={pages} />
+);
+
+const tableColumnInfo = [
+  { id: 'name' },
+  { id: 'namespace' },
+  { id: 'machines' },
+  { id: 'strategy' },
+  { id: 'state' },
+  { id: '' },
+];
+
+const useControlPlaneMachineSetColumns = (): {
+  columns: ConsoleDataViewColumn<ControlPlaneMachineSetKind>[];
+} => {
+  const { t } = useTranslation('public');
+
+  const columns: ConsoleDataViewColumn<ControlPlaneMachineSetKind>[] = useMemo(
+    () => [
+      {
+        type: 'name' as const,
+        id: tableColumnInfo[0].id,
+      },
+      {
+        type: 'namespace' as const,
+        id: tableColumnInfo[1].id,
+      },
+      {
+        title: t('Machines'),
+        id: tableColumnInfo[2].id,
+        sort: 'status.readyReplicas',
+        props: {
+          modifier: 'nowrap' as const,
+        },
+      },
+      {
+        title: t('Strategy'),
+        id: tableColumnInfo[3].id,
+        sort: 'spec.strategy.type',
+        props: {
+          modifier: 'nowrap' as const,
+        },
+      },
+      {
+        title: t('State'),
+        id: tableColumnInfo[4].id,
+        sort: 'spec.state',
+        props: {
+          modifier: 'nowrap' as const,
+        },
+      },
+      { type: 'actions' as const, id: tableColumnInfo[5].id },
+    ],
+    [t],
+  );
+
+  return { columns };
+};
+
+export const MachinesCell: FC<MachinesCellProps> = ({ desiredReplicas, readyReplicas, path }) => {
+  const { t } = useTranslation('public');
+  return (
+    <Link to={`${path}/machines`}>
+      {t('{{readyReplicas}} of {{count}} machine', {
+        readyReplicas,
+        count: desiredReplicas,
+      })}
+    </Link>
+  );
+};
+
+const getDataViewRows: GetDataViewRows<ControlPlaneMachineSetKind> = (data, columns) =>
+  data.map(({ obj }) => {
+    const { name, namespace } = obj.metadata;
+    const desiredReplicas = getDesiredReplicas(obj);
+    const readyReplicas = getReadyReplicas(obj);
+
+    const rowCells = {
+      [tableColumnInfo[0].id]: {
+        cell: (
+          <ResourceLink kind={controlPlaneMachineSetReference} name={name} namespace={namespace} />
+        ),
+      },
+      [tableColumnInfo[1].id]: {
+        cell: <ResourceLink kind="Namespace" name={namespace} />,
+      },
+      [tableColumnInfo[2].id]: {
+        cell: (
+          <MachinesCell
+            desiredReplicas={desiredReplicas}
+            readyReplicas={readyReplicas}
+            path={resourcePath(controlPlaneMachineSetReference, name, namespace)}
+          />
+        ),
+      },
+      [tableColumnInfo[3].id]: {
+        cell: obj.spec?.strategy?.type || DASH,
+      },
+      [tableColumnInfo[4].id]: {
+        cell: obj.spec?.state || DASH,
+      },
+    };
+
+    return columns.map(({ id }) => {
+      if (id === tableColumnInfo[5].id) return { id };
+      const cell = rowCells[id]?.cell || DASH;
+      return {
+        id,
+        cell,
+      };
+    });
+  });
+
+const ControlPlaneMachineSetList: FC<ControlPlaneMachineSetListProps> = ({
+  data,
+  loaded,
+  loadError,
+  ...props
+}) => {
+  const { columns } = useControlPlaneMachineSetColumns();
+
+  return (
+    <Suspense fallback={<LoadingBox />}>
+      <ConsoleDataView<ControlPlaneMachineSetKind>
+        {...props}
+        id={ControlPlaneMachineSetModel}
+        label={ControlPlaneMachineSetModel.labelPlural}
+        data={data}
+        loaded={loaded}
+        loadError={loadError}
+        columns={columns}
+        getDataViewRows={getDataViewRows}
+      />
+    </Suspense>
+  );
+};
+
+export const ControlPlaneMachineSetListPage: FC<any> = (props) => (
+  <ListPage
+    {...props}
+    ListComponent={ControlPlaneMachineSetList}
+    kind={controlPlaneMachineSetReference}
+    canCreate
+    omitFilterToolbar
+  />
+);
+
+type ControlPlaneMachineSetListProps = {
+  data: ControlPlaneMachineSetKind[];
+  loaded: boolean;
+  loadError?: any;
+};
+
+type ControlPlaneMachineSetCountsProps = {
+  resource: ControlPlaneMachineSetKind;
+};
+
+type ControlPlaneMachineSetDetailsProps = {
+  obj: ControlPlaneMachineSetKind;
+};
+
+export type MachinesCellProps = {
+  desiredReplicas: number;
+  readyReplicas: number;
+  path: string;
+};

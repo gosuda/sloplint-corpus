@@ -1,0 +1,43 @@
+package opcm
+
+import (
+	"fmt"
+	"math/big"
+
+	"github.com/ethereum-optimism/optimism/op-deployer/pkg/deployer/forge"
+	"github.com/ethereum/go-ethereum/common"
+)
+
+type DeployAltDAInput struct {
+	Salt                     common.Hash
+	ProxyAdmin               common.Address
+	ChallengeContractOwner   common.Address
+	ChallengeWindow          *big.Int
+	ResolveWindow            *big.Int
+	BondSize                 *big.Int
+	ResolverRefundPercentage *big.Int
+}
+
+type DeployAltDAOutput struct {
+	DataAvailabilityChallengeProxy common.Address
+	DataAvailabilityChallengeImpl  common.Address
+}
+
+func NewDeployAltDAForgeCaller(client *forge.Client) forge.ScriptCaller[DeployAltDAInput, DeployAltDAOutput] {
+	return forge.NewScriptCaller(
+		client,
+		"scripts/deploy/DeployAltDA.s.sol:DeployAltDA",
+		"runWithBytes(bytes)",
+		&forge.BytesScriptEncoder[DeployAltDAInput]{TypeName: "DeployAltDAInput"},
+		&forge.BytesScriptDecoder[DeployAltDAOutput]{TypeName: "DeployAltDAOutput"},
+	)
+}
+
+// DeployAltDA deploys AltDA contracts using Forge
+func DeployAltDA(env *ForgeEnv, input DeployAltDAInput) (DeployAltDAOutput, error) {
+	output, err := broadcastScript(env, NewDeployAltDAForgeCaller, input)
+	if err != nil {
+		return output, fmt.Errorf("failed to deploy alt-da contracts with Forge: %w", err)
+	}
+	return output, nil
+}

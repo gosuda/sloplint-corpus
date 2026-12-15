@@ -1,0 +1,467 @@
+import type { FC } from 'react';
+import { useMemo, Fragment, Suspense } from 'react';
+import {
+  AlertVariant,
+  Button,
+  DescriptionListDescription,
+  DescriptionListGroup,
+  DescriptionListTerm,
+  Grid,
+  GridItem,
+  Popover,
+} from '@patternfly/react-core';
+import { RhUiQuestionMarkCircleFillIcon } from '@patternfly/react-icons';
+import { Table as PfTable, Thead, Tr, Th, Tbody, Td } from '@patternfly/react-table';
+import * as _ from 'lodash';
+import { Trans, useTranslation } from 'react-i18next';
+import * as semver from 'semver';
+import {
+  ConsoleDataView,
+  getLabelsColumnWidthStyleProp,
+} from '@console/app/src/components/data-view/ConsoleDataView';
+import type {
+  ConsoleDataViewColumn,
+  GetDataViewRows,
+} from '@console/dynamic-plugin-sdk/src/extensions/console-types';
+import { Timestamp } from '@console/shared/src/components/datetime/Timestamp';
+import PaneBody from '@console/shared/src/components/layout/PaneBody';
+import { ExternalLink } from '@console/shared/src/components/links/ExternalLink';
+import { YellowExclamationTriangleIcon } from '@console/shared/src/components/status/icons';
+import { ImageStreamModel } from '../models';
+import type { K8sResourceKind, K8sResourceKindReference } from '../module/k8s';
+import { referenceForModel } from '../module/k8s';
+import { DetailsPage } from './factory/details';
+import { ListPage } from './factory/list-page';
+import { ImageStreamTimeline, getImageStreamTagName } from './image-stream-timeline';
+import { ExpandableAlert } from './utils/alerts';
+import { CopyToClipboard } from './utils/copy-to-clipboard';
+import { ResourceSummary } from './utils/details-page';
+import { DOC_URL_PODMAN } from './utils/documentation';
+import { SectionHeading } from './utils/headings';
+import { navFactory } from './utils/horizontal-nav';
+import { LabelList } from './utils/label-list';
+import { ResourceLink } from './utils/resource-link';
+import { LoadingBox } from './utils/status-box';
+
+const ImageStreamsReference: K8sResourceKindReference = 'ImageStream';
+const ImageStreamTagsReference: K8sResourceKindReference = 'ImageStreamTag';
+const kind = referenceForModel(ImageStreamModel);
+
+export const getAnnotationTags = (specTag: any) =>
+  _.get(specTag, 'annotations.tags', '').split(/\s*,\s*/);
+
+const isBuilderTag = (specTag: any) => {
+  // A spec tag has annotations tags, which is a comma-delimited string (e.g., 'builder,httpd').
+  const annotationTags = getAnnotationTags(specTag);
+  return _.includes(annotationTags, 'builder') && !_.includes(annotationTags, 'hidden');
+};
+
+const getStatusTags = (imageStream: K8sResourceKind): any => {
+  const statusTags = _.get(imageStream, 'status.tags');
+  return _.keyBy(statusTags, 'tag');
+};
+
+const getBuilderTags = (imageStream: K8sResourceKind): any[] => {
+  const statusTags = getStatusTags(imageStream);
+  return _.filter(imageStream.spec.tags, (tag) => isBuilderTag(tag) && statusTags[tag.name]);
+};
+
+// Sort tags in reverse order by semver, falling back to a string comparison if not a valid version.
+export const getBuilderTagsSortedByVersion = (imageStream: K8sResourceKind): any[] =>
+  getBuilderTags(imageStream).sort(({ name: a }, { name: b }) => {
+    const v1 = semver.coerce(a);
+    const v2 = semver.coerce(b);
+    if (!v1 && !v2) {
+      return a.localeCompare(b);
+    }
+    if (!v1) {
+      return 1;
+    }
+    if (!v2) {
+      return -1;
+    }
+    return semver.rcompare(v1, v2);
+  });
+
+export const getMostRecentBuilderTag = (imageStream: K8sResourceKind) => {
+  const tags = getBuilderTagsSortedByVersion(imageStream);
+  return _.head(tags);
+};
+
+// An image stream is a builder image if
+// - It has a spec tag annotated with `builder` and not `hidden`
+// - It has a corresponding status tag
+export const isBuilder = (imageStream: K8sResourceKind) => !_.isEmpty(getBuilderTags(imageStream));
+
+const ImageStreamTagsRow: FC<ImageStreamTagsRowProps> = ({ imageStream, specTag, statusTag }) => {
+  const imageStreamStatus = _.get(imageStream, 'status');
+  const latest = _.get(statusTag, ['items', 0]);
+  const from = _.get(specTag, 'from');
+  const referencesTag = _.get(specTag, 'from.kind') === 'ImageStreamTag';
+  const image = _.get(latest, 'image');
+  const created = _.get(latest, 'created');
+  const dockerRepositoryCheck = _.has(imageStream, [
+    'metadata',
+    'annotations',
+    'openshift.io/image.dockerRepositoryCheck',
+  ]);
+  const { t } = useTranslation('public');
+  return (
+    <Tr>
+      <Td modifier="breakWord">
+        <ResourceLink
+          kind={ImageStreamTagsReference}
+          name={getImageStreamTagName(imageStream.metadata.name, statusTag.tag)}
+          namespace={imageStream.metadata.namespace}
+          title={statusTag.tag}
+          linkTo={!!image}
+        />
+      </Td>
+      <Td modifier="breakWord">
+        {from && referencesTag && (
+          <ResourceLink
+            kind={ImageStreamTagsReference}
+            name={from.name}
+            namespace={imageStream.metadata.namespace}
+            title={from.name}
+          />
+        )}
+        {from && !referencesTag && <>{from.name}</>}
+        {!from && <span className="pf-v6-u-text-color-subtle">{t('pushed image')}</span>}
+      </Td>
+      <Td modifier="breakWord" visibility={['hidden', 'visibleOnSm']}>
+        {!imageStreamStatus && dockerRepositoryCheck && (
+          <>
+            <YellowExclamationTriangleIcon />
+            &nbsp;{t('Unable to resolve')}
+          </>
+        )}
+        {!imageStreamStatus && !dockerRepositoryCheck && !from && <>{t('Not synced yet')}</>}
+        {/* We have no idea why in this case  */}
+        {!imageStreamStatus && !dockerRepositoryCheck && from && <>{t('Unresolved')}</>}
+        {imageStreamStatus && image && <>{image}</>}
+        {imageStreamStatus && !image && (
+          <>
+            <YellowExclamationTriangleIcon />
+            &nbsp;{t('There is no image associated with this tag')}
+          </>
+        )}
+      </Td>
+      <Td visibility={['hidden', 'visibleOnMd']}>
+        {created && <Timestamp timestamp={created} />}
+        {!created && '-'}
+      </Td>
+    </Tr>
+  );
+};
+
+export const ExampleDockerCommandPopover: FC<ImageStreamManipulationHelpProps> = ({
+  imageStream,
+  tag,
+}) => {
+  const publicImageRepository = _.get(imageStream, 'status.publicDockerImageRepository');
+  const { t } = useTranslation('public');
+  if (!publicImageRepository) {
+    return null;
+  }
+  const loginCommand = 'oc registry login';
+  const pushCommand = `docker push ${publicImageRepository}:${tag || '<tag>'}`;
+  const pullCommand = `docker pull ${publicImageRepository}:${tag || '<tag>'}`;
+
+  return (
+    <Popover
+      headerContent={<>{t('Image registry commands')}</>}
+      className="co-example-docker-command__popover"
+      minWidth="600px"
+      bodyContent={
+        <div>
+          <p>
+            {t(
+              'Create a new ImageStreamTag by pushing an image to this ImageStream with the desired tag.',
+            )}
+          </p>
+          <br />
+          <p>{t('Authenticate to the internal registry')}</p>
+          <CopyToClipboard value={loginCommand} />
+          <br />
+          <p>{t('Push an image to this ImageStream')}</p>
+          <CopyToClipboard value={pushCommand} />
+          <br />
+          <p>{t('Pull an image from this ImageStream')}</p>
+          <CopyToClipboard value={pullCommand} />
+          <br />
+          <p>
+            <Trans t={t} ns="public">
+              Red Hat Enterprise Linux users may use the equivalent <strong>podman</strong>{' '}
+              commands.{' '}
+            </Trans>
+            <ExternalLink href={DOC_URL_PODMAN} text={t('Learn more.')} />
+          </p>
+        </div>
+      }
+    >
+      <Button
+        icon={<RhUiQuestionMarkCircleFillIcon className="co-icon-space-r" />}
+        className="pf-v6-u-display-none pf-v6-u-display-inline-flex-on-sm"
+        type="button"
+        variant="link"
+      >
+        {t('Do you need to work with this ImageStream outside of the web console?')}
+      </Button>
+    </Popover>
+  );
+};
+
+const ImageStreamsDetails: FC<ImageStreamsDetailsProps> = ({ obj: imageStream }) => {
+  const { t } = useTranslation('public');
+
+  const getImportErrors = (): string[] =>
+    _.transform(imageStream.status.tags, (acc, tag: any) => {
+      const importErrorCondition = _.find(
+        tag.conditions,
+        (condition) => condition.type === 'ImportSuccess' && condition.status === 'False',
+      );
+      importErrorCondition &&
+        acc.push(
+          t('Unable to sync image for tag {{tag}}. {{message}}', {
+            tag: `${imageStream.metadata.name}:${tag.tag}`,
+            message: importErrorCondition.message,
+          }),
+        );
+    });
+
+  const imageRepository = _.get(imageStream, 'status.dockerImageRepository');
+  const publicImageRepository = _.get(imageStream, 'status.publicDockerImageRepository');
+  const imageCount = _.get(imageStream, 'status.tags.length');
+  const specTagByName = _.keyBy(imageStream.spec.tags, 'name');
+  const importErrors = getImportErrors();
+
+  return (
+    <div>
+      <PaneBody>
+        {!_.isEmpty(importErrors) && (
+          <ExpandableAlert
+            variant={AlertVariant.warning}
+            alerts={_.map(importErrors, (error, i) => (
+              <Fragment key={i}>{error}</Fragment>
+            ))}
+          />
+        )}
+        <SectionHeading text={t('ImageStream details')} />
+        <Grid hasGutter>
+          <GridItem md={6}>
+            <ResourceSummary resource={imageStream}>
+              {imageRepository && (
+                <DescriptionListGroup>
+                  <DescriptionListTerm>{t('Image repository')}</DescriptionListTerm>
+                  <DescriptionListDescription>{imageRepository}</DescriptionListDescription>
+                </DescriptionListGroup>
+              )}
+              {publicImageRepository && (
+                <DescriptionListGroup>
+                  <DescriptionListTerm>{t('Public image repository')}</DescriptionListTerm>
+                  <DescriptionListDescription>{publicImageRepository}</DescriptionListDescription>
+                </DescriptionListGroup>
+              )}
+              <DescriptionListGroup>
+                <DescriptionListTerm>{t('Image count')}</DescriptionListTerm>
+                <DescriptionListDescription>{imageCount || 0}</DescriptionListDescription>
+              </DescriptionListGroup>
+            </ResourceSummary>
+            <ExampleDockerCommandPopover imageStream={imageStream} />
+          </GridItem>
+        </Grid>
+      </PaneBody>
+      <PaneBody>
+        <SectionHeading text={t('Tags')} />
+        {_.isEmpty(imageStream.status.tags) ? (
+          <span className="pf-v6-u-text-color-subtle">{t('No tags')}</span>
+        ) : (
+          <PfTable gridBreakPoint="">
+            <Thead>
+              <Tr>
+                <Th>{t('Name')}</Th>
+                <Th>{t('From')}</Th>
+                <Th visibility={['hidden', 'visibleOnSm']}>{t('Identifier')}</Th>
+                <Th visibility={['hidden', 'visibleOnMd']}>{t('Last updated')}</Th>
+              </Tr>
+            </Thead>
+            <Tbody>
+              {_.map(imageStream.status.tags, (statusTag) => (
+                <ImageStreamTagsRow
+                  key={statusTag.tag}
+                  imageStream={imageStream}
+                  specTag={specTagByName[statusTag.tag]}
+                  statusTag={statusTag}
+                />
+              ))}
+            </Tbody>
+          </PfTable>
+        )}
+      </PaneBody>
+    </div>
+  );
+};
+
+const ImageStreamHistory: FC<ImageStreamHistoryProps> = ({ obj: imageStream }) => {
+  const imageStreamStatusTags = _.get(imageStream, 'status.tags');
+  return (
+    <ImageStreamTimeline
+      imageStreamTags={imageStreamStatusTags}
+      imageStreamName={imageStream.metadata.name}
+      imageStreamNamespace={imageStream.metadata.namespace}
+    />
+  );
+};
+ImageStreamHistory.displayName = 'ImageStreamHistory';
+
+const pages = [
+  navFactory.details(ImageStreamsDetails),
+  navFactory.editYaml(),
+  navFactory.history(ImageStreamHistory),
+];
+export const ImageStreamsDetailsPage: FC = (props) => (
+  <DetailsPage {...props} kind={referenceForModel(ImageStreamModel)} pages={pages} />
+);
+ImageStreamsDetailsPage.displayName = 'ImageStreamsDetailsPage';
+
+const tableColumnInfo = [
+  { id: 'name' },
+  { id: 'namespace' },
+  { id: 'labels' },
+  { id: 'created' },
+  { id: 'actions' },
+];
+
+const getDataViewRows: GetDataViewRows<K8sResourceKind> = (data, columns) =>
+  data.map(({ obj: imageStream }) => {
+    const { name, namespace, labels, creationTimestamp } = imageStream.metadata;
+
+    const rowCells = {
+      [tableColumnInfo[0].id]: {
+        cell: <ResourceLink kind={ImageStreamsReference} name={name} namespace={namespace} />,
+      },
+      [tableColumnInfo[1].id]: {
+        cell: <ResourceLink kind="Namespace" name={namespace} />,
+      },
+      [tableColumnInfo[2].id]: {
+        cell: <LabelList kind={ImageStreamsReference} labels={labels} />,
+      },
+      [tableColumnInfo[3].id]: {
+        cell: <Timestamp timestamp={creationTimestamp} />,
+      },
+    };
+
+    return columns.map(({ id }) => {
+      if (id === tableColumnInfo[4].id) return { id };
+      const cell = rowCells[id]?.cell || '-';
+      return {
+        id,
+        cell,
+      };
+    });
+  });
+
+const useImageStreamColumns = (): {
+  columns: ConsoleDataViewColumn<K8sResourceKind>[];
+} => {
+  const { t } = useTranslation('public');
+
+  const columns: ConsoleDataViewColumn<K8sResourceKind>[] = useMemo(() => {
+    const labelsColumnId = tableColumnInfo[2].id;
+    return [
+      {
+        type: 'name' as const,
+        id: tableColumnInfo[0].id,
+      },
+      {
+        type: 'namespace' as const,
+        id: tableColumnInfo[1].id,
+      },
+      {
+        title: t('Labels'),
+        id: labelsColumnId,
+        sort: 'metadata.labels',
+        props: {
+          modifier: 'nowrap' as const,
+          ...getLabelsColumnWidthStyleProp(),
+        },
+      },
+      {
+        title: t('Created'),
+        id: tableColumnInfo[3].id,
+        sort: 'metadata.creationTimestamp',
+        props: {
+          modifier: 'nowrap' as const,
+        },
+      },
+      { type: 'actions' as const, id: tableColumnInfo[4].id },
+    ];
+  }, [t]);
+
+  return { columns };
+};
+
+const ImageStreamsList: FC<ImageStreamsListProps> = ({ data, loaded, ...props }) => {
+  const { columns } = useImageStreamColumns();
+
+  return (
+    <Suspense fallback={<LoadingBox />}>
+      <ConsoleDataView<K8sResourceKind>
+        {...props}
+        id={ImageStreamModel}
+        label={ImageStreamModel.labelPlural}
+        data={data}
+        loaded={loaded}
+        columns={columns}
+        getDataViewRows={getDataViewRows}
+      />
+    </Suspense>
+  );
+};
+
+ImageStreamsList.displayName = 'ImageStreamsList';
+
+export const ImageStreamsPage: FC<ImageStreamsPageProps> = (props) => {
+  const { t } = useTranslation('public');
+  return (
+    <ListPage
+      {...props}
+      title={t('ImageStreams')}
+      kind={kind}
+      ListComponent={ImageStreamsList}
+      canCreate
+      omitFilterToolbar
+    />
+  );
+};
+
+ImageStreamsPage.displayName = 'ImageStreamsListPage';
+
+type ImageStreamTagsRowProps = {
+  imageStream: K8sResourceKind;
+  specTag: any;
+  statusTag: any;
+};
+
+type ImageStreamHistoryProps = {
+  obj: K8sResourceKind;
+};
+
+export type ImageStreamManipulationHelpProps = {
+  imageStream: K8sResourceKind;
+  tag?: string;
+};
+
+type ImageStreamsDetailsProps = {
+  obj: K8sResourceKind;
+};
+
+export type ImageStreamsPageProps = {
+  filterLabel: string;
+};
+
+type ImageStreamsListProps = {
+  data: K8sResourceKind[];
+  loaded: boolean;
+};

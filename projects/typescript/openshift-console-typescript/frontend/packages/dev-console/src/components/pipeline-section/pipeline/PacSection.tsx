@@ -1,0 +1,68 @@
+import type { FC } from 'react';
+import { useEffect } from 'react';
+import type { FormikValues } from 'formik';
+import { useFormikContext } from 'formik';
+import { useTranslation } from 'react-i18next';
+import { GitProvider } from '@console/git-service/src/types/git';
+import { ExpandCollapse, Loading } from '@console/internal/components/utils';
+import ConfigTypeSection from './ConfigTypeSection';
+import { usePacInfo } from './pac-hook';
+import InfoPanel from './PacInfoPanel';
+import { recommendRepositoryName } from './utils';
+import WebhookSection from './WebhookSection';
+import './PacSection.scss';
+
+enum PacConfigurationTypes {
+  GITHUB = 'github',
+  WEBHOOK = 'webhook',
+}
+
+const PacSection: FC = () => {
+  const { t } = useTranslation('devconsole');
+  const formContextField = 'pac.repository';
+  const { values, setFieldValue } = useFormikContext<FormikValues>();
+  const {
+    git: { url, type },
+  } = values;
+  const [pac, loaded] = usePacInfo();
+  const githubAppAvailable = !!(loaded && pac?.data?.['app-link']);
+
+  useEffect(() => {
+    if (githubAppAvailable) {
+      setFieldValue('pac.repository.githubAppAvailable', true);
+      setFieldValue('pac.repository.method', PacConfigurationTypes.GITHUB);
+    } else {
+      setFieldValue('pac.repository.method', PacConfigurationTypes.WEBHOOK);
+    }
+  }, [githubAppAvailable, setFieldValue]);
+
+  useEffect(() => {
+    setFieldValue('pac.repository.gitUrl', url);
+    setFieldValue('name', recommendRepositoryName(url));
+    setFieldValue('pac.repository.gitProvider', type);
+  }, [setFieldValue, url, type]);
+
+  useEffect(() => {
+    setFieldValue('pac.repository.name', values.name);
+  }, [setFieldValue, values.name]);
+
+  return pac ? (
+    <>
+      <ExpandCollapse textCollapsed={t('View details')} textExpanded={t('Hide details')}>
+        <InfoPanel />
+      </ExpandCollapse>
+
+      {githubAppAvailable && type === GitProvider.GITHUB ? (
+        <div className="odc-pipeline-section-pac__config-type">
+          <ConfigTypeSection pac={pac} formContextField={formContextField} />
+        </div>
+      ) : (
+        <WebhookSection pac={pac} formContextField={formContextField} />
+      )}
+    </>
+  ) : (
+    <Loading />
+  );
+};
+
+export default PacSection;

@@ -1,0 +1,115 @@
+import type { FC } from 'react';
+import { useState, useEffect } from 'react';
+import { FormGroup, Alert } from '@patternfly/react-core';
+import type { FormikValues } from 'formik';
+import { useFormikContext } from 'formik';
+import * as _ from 'lodash';
+import { useTranslation } from 'react-i18next';
+import { LoadingInline } from '@console/internal/components/utils';
+import { getFieldId } from '@console/shared/src/components/formik-fields/field-utils';
+import { ItemSelectorField } from '@console/shared/src/components/formik-fields/item-selector-field/ItemSelectorField';
+import { PIPELINE_RUNTIME_LABEL } from '../../../const';
+import type { PipelineKind } from '../../../types/pipeline';
+import type { NormalizedBuilderImages } from '../../../utils/imagestream-utils';
+
+interface BuilderImageSelectorProps {
+  loadingImageStream: boolean;
+  builderImages: NormalizedBuilderImages;
+  existingPipeline?: PipelineKind;
+}
+
+const PipelineChangeAlert = (alertMessage: string) => (
+  <>
+    <Alert isInline variant="info" title={alertMessage} />
+    <br />
+  </>
+);
+
+const BuilderImageSelector: FC<BuilderImageSelectorProps> = ({
+  loadingImageStream,
+  builderImages,
+  existingPipeline,
+}) => {
+  const { t } = useTranslation('devconsole');
+  const {
+    values: { pipeline, image },
+    setFieldValue,
+    setFieldTouched,
+    validateForm,
+  } = useFormikContext<FormikValues>();
+  const { selected, recommended, isRecommending, couldNotRecommend, tag } = image;
+  const [showPipelineWarning, setShowPipelineWarning] = useState(false);
+
+  const isPipelineAttached = !_.isEmpty(existingPipeline);
+
+  useEffect(() => {
+    if (selected && !tag) {
+      setFieldValue('image.tag', builderImages?.[selected]?.recentTag?.name ?? '');
+      setFieldTouched('image.tag', true);
+    }
+  }, [selected, setFieldValue, setFieldTouched, builderImages, tag]);
+
+  const fieldId = getFieldId('image.name', 'selector');
+  const imageName = builderImages?.[selected]?.title || t('this Builder Image');
+
+  const changedPipelineWarning = pipeline.template
+    ? pipeline.template.metadata?.labels[PIPELINE_RUNTIME_LABEL] !==
+        existingPipeline?.metadata?.labels[PIPELINE_RUNTIME_LABEL] &&
+      PipelineChangeAlert(
+        t(
+          'Changing to this builder image will update your associated Pipeline and remove any customization you may have applied.',
+        ),
+      )
+    : PipelineChangeAlert(
+        t(
+          'There are no supported pipelines available for {{builderImage}}. Changing to this builder image will disconnect your associated Pipeline.',
+          { builderImage: imageName },
+        ),
+      );
+
+  if (_.keys(builderImages).length === 1) {
+    return (
+      <ItemSelectorField
+        itemList={builderImages}
+        name="image.selected"
+        loadingItems={loadingImageStream}
+        recommended={recommended}
+      />
+    );
+  }
+
+  return (
+    <FormGroup fieldId={fieldId} label={t('Builder Image')}>
+      {isRecommending && !recommended && (
+        <>
+          <LoadingInline /> {t('Detecting recommended Builder Images...')}
+        </>
+      )}
+      {(couldNotRecommend || (recommended && !builderImages.hasOwnProperty(recommended))) && (
+        <>
+          <Alert variant="warning" title={t('Unable to detect the Builder Image.')} isInline>
+            {t('Select the most appropriate one from the list to continue.')}
+          </Alert>
+          <br />
+        </>
+      )}
+      {showPipelineWarning && changedPipelineWarning}
+      <ItemSelectorField
+        itemList={builderImages}
+        name="image.selected"
+        loadingItems={loadingImageStream}
+        recommended={image.recommended}
+        onSelect={() => {
+          setFieldValue('image.tag', '', false);
+          setFieldTouched('image.tag', true);
+          if (isPipelineAttached) {
+            setShowPipelineWarning(true);
+          }
+          validateForm();
+        }}
+      />
+    </FormGroup>
+  );
+};
+
+export default BuilderImageSelector;

@@ -1,0 +1,221 @@
+import type { FC } from 'react';
+import { useMemo, Suspense } from 'react';
+import {
+  DescriptionList,
+  DescriptionListDescription,
+  DescriptionListGroup,
+  DescriptionListTerm,
+  Grid,
+  GridItem,
+} from '@patternfly/react-core';
+import type { TFunction } from 'i18next';
+import * as _ from 'lodash';
+import { useTranslation } from 'react-i18next';
+import { ConsoleDataView } from '@console/app/src/components/data-view/ConsoleDataView';
+import { useIsKubevirtPluginActive } from '@console/app/src/utils/kubevirt';
+import type {
+  ConsoleDataViewColumn,
+  GetDataViewRows,
+} from '@console/dynamic-plugin-sdk/src/extensions/console-types';
+import { StorageClassModel } from '@console/internal/models';
+import PaneBody from '@console/shared/src/components/layout/PaneBody';
+import { LoadingBox } from '@console/shared/src/components/loading/LoadingBox';
+import { DASH } from '@console/shared/src/constants/ui';
+import type { StorageClassResourceKind, K8sResourceKind } from '../module/k8s';
+import type { DetailsPageProps } from './factory/details';
+import { DetailsPage } from './factory/details';
+import { ListPage } from './factory/list-page';
+import { DetailsItem } from './utils/details-item';
+import { ResourceSummary } from './utils/details-page';
+import { SectionHeading } from './utils/headings';
+import { navFactory } from './utils/horizontal-nav';
+import { ResourceLink } from './utils/resource-link';
+
+const { kind } = StorageClassModel;
+
+export const defaultClassAnnotation = 'storageclass.kubernetes.io/is-default-class';
+const betaDefaultStorageClassAnnotation = 'storageclass.beta.kubernetes.io/is-default-class';
+const defaultVirtClassAnnotation = 'storageclass.kubevirt.io/is-default-virt-class';
+
+const tableColumnInfo = [
+  { id: 'name' },
+  { id: 'provisioner' },
+  { id: 'reclaimPolicy' },
+  { id: '' },
+];
+
+export const isDefaultClass = (storageClass: K8sResourceKind) => {
+  const annotations = _.get(storageClass, 'metadata.annotations') || {};
+  return (
+    annotations[defaultClassAnnotation] === 'true' ||
+    annotations[betaDefaultStorageClassAnnotation] === 'true'
+  );
+};
+
+const isDefaultVirtClass = (storageClass: K8sResourceKind) => {
+  const annotations = _.get(storageClass, 'metadata.annotations') || {};
+  return annotations[defaultVirtClassAnnotation] === 'true';
+};
+
+const getDataViewRowsCreator: (
+  t: TFunction,
+  isKubevirtPluginActive: boolean,
+) => GetDataViewRows<StorageClassResourceKind> = (t, isKubevirtPluginActive) => (data, columns) =>
+  data.map(({ obj }) => {
+    const name = obj.metadata?.name || '';
+
+    const rowCells = {
+      [tableColumnInfo[0].id]: {
+        cell: (
+          <ResourceLink kind={kind} name={name}>
+            {isDefaultClass(obj) && (
+              <span className="pf-v6-u-font-size-xs pf-v6-u-text-color-subtle co-resource-item__help-text">
+                &ndash; {t('Default')}
+              </span>
+            )}
+            {isDefaultVirtClass(obj) && isKubevirtPluginActive && (
+              <span className="pf-v6-u-font-size-xs pf-v6-u-text-color-subtle co-resource-item__help-text">
+                &ndash; {t('Default for VirtualMachines')}
+              </span>
+            )}
+          </ResourceLink>
+        ),
+      },
+      [tableColumnInfo[1].id]: {
+        cell: obj.provisioner,
+      },
+      [tableColumnInfo[2].id]: {
+        cell: obj.reclaimPolicy || DASH,
+      },
+    };
+
+    return columns.map(({ id }) => {
+      if (id === tableColumnInfo[3].id) return { id };
+      const cell = rowCells[id]?.cell || DASH;
+      return {
+        id,
+        cell,
+      };
+    });
+  });
+
+const useStorageClassColumns = (): {
+  columns: ConsoleDataViewColumn<StorageClassResourceKind>[];
+} => {
+  const { t } = useTranslation('public');
+
+  const columns: ConsoleDataViewColumn<StorageClassResourceKind>[] = useMemo(
+    () => [
+      {
+        type: 'name' as const,
+        id: tableColumnInfo[0].id,
+      },
+      {
+        title: t('Provisioner'),
+        sort: 'provisioner',
+        id: tableColumnInfo[1].id,
+        props: { modifier: 'nowrap' as const },
+      },
+      {
+        title: t('Reclaim policy'),
+        sort: 'reclaimPolicy',
+        id: tableColumnInfo[2].id,
+        props: { modifier: 'nowrap' as const },
+      },
+      { type: 'actions' as const, id: tableColumnInfo[3].id },
+    ],
+    [t],
+  );
+
+  return { columns };
+};
+
+const StorageClassList: FC<StorageClassListProps> = ({ data, loaded, ...props }) => {
+  const { t } = useTranslation('public');
+  const { columns } = useStorageClassColumns();
+  const isKubevirtPluginActive = useIsKubevirtPluginActive();
+  const getDataViewRows = useMemo(
+    () => getDataViewRowsCreator(t, isKubevirtPluginActive),
+    [t, isKubevirtPluginActive],
+  );
+
+  return (
+    <Suspense fallback={<LoadingBox />}>
+      <ConsoleDataView<StorageClassResourceKind>
+        {...props}
+        id={StorageClassModel}
+        label={StorageClassModel.labelPlural}
+        data={data}
+        loaded={loaded}
+        columns={columns}
+        getDataViewRows={getDataViewRows}
+      />
+    </Suspense>
+  );
+};
+
+const StorageClassDetails: FC<StorageClassDetailsProps> = ({ obj }) => {
+  const { t } = useTranslation('public');
+
+  return (
+    <PaneBody>
+      <SectionHeading text={t('StorageClass details')} />
+      <Grid hasGutter>
+        <GridItem sm={6}>
+          <ResourceSummary resource={obj}>
+            <DetailsItem label={t('Provisioner')} obj={obj} path="provisioner" />
+          </ResourceSummary>
+        </GridItem>
+        <GridItem sm={6}>
+          <DescriptionList>
+            <DetailsItem label={t('Reclaim policy')} obj={obj} path="reclaimPolicy" />
+            <DescriptionListGroup>
+              <DescriptionListTerm>{t('Default class')}</DescriptionListTerm>
+              <DescriptionListDescription>
+                {isDefaultClass(obj) ? t('True') : t('False')}
+              </DescriptionListDescription>
+            </DescriptionListGroup>
+            <DetailsItem label={t('Volume binding mode')} obj={obj} path="volumeBindingMode" />
+          </DescriptionList>
+        </GridItem>
+      </Grid>
+    </PaneBody>
+  );
+};
+
+export const StorageClassPage: FC = ({ ...props }) => {
+  const { t } = useTranslation('public');
+
+  const createProps = {
+    to: '/k8s/cluster/storageclasses/~new/form',
+  };
+
+  return (
+    <ListPage
+      {...props}
+      title={t('StorageClasses')}
+      kind={kind}
+      ListComponent={StorageClassList}
+      canCreate
+      omitFilterToolbar
+      createProps={createProps}
+      createButtonText={t('Create StorageClass')}
+    />
+  );
+};
+
+export const StorageClassDetailsPage: FC<DetailsPageProps> = (props) => {
+  const pages = [navFactory.details(StorageClassDetails), navFactory.editYaml()];
+
+  return <DetailsPage {...props} kind={kind} pages={pages} />;
+};
+
+type StorageClassListProps = {
+  data: StorageClassResourceKind[];
+  loaded: boolean;
+  loadError: unknown;
+};
+
+type StorageClassDetailsProps = {
+  obj: StorageClassResourceKind;
+};

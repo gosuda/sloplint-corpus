@@ -1,0 +1,21 @@
+import * as _ from 'lodash';
+import type { K8sResourceCommon } from '@console/internal/module/k8s';
+
+export const getName = <A extends K8sResourceCommon = K8sResourceCommon>(value: A) =>
+  _.get(value, 'metadata.name') as K8sResourceCommon['metadata']['name'];
+export const getNamespace = <A extends K8sResourceCommon = K8sResourceCommon>(value: A) =>
+  _.get(value, 'metadata.namespace') as K8sResourceCommon['metadata']['namespace'];
+export const getUID = <A extends K8sResourceCommon = K8sResourceCommon>(value: A) =>
+  _.get(value, 'metadata.uid') as K8sResourceCommon['metadata']['uid'];
+export const getDeletetionTimestamp = <A extends K8sResourceCommon = K8sResourceCommon>(value: A) =>
+  _.get(value, 'metadata.deletionTimestamp') as K8sResourceCommon['metadata']['deletionTimestamp'];
+export const getOwnerReferences = <A extends K8sResourceCommon = K8sResourceCommon>(value: A) =>
+  _.get(value, 'metadata.ownerReferences') as K8sResourceCommon['metadata']['ownerReferences'];
+export const getLabels = <A extends K8sResourceCommon = K8sResourceCommon>(
+  value: A,
+  defaultValue?: K8sResourceCommon['metadata']['labels'],
+) => (_.has(value, 'metadata.labels') ? value.metadata.labels : defaultValue);
+export const getAnnotations = <A extends K8sResourceCommon = K8sResourceCommon>(
+  value: A,
+  defaultValue?: K8sResourceCommon['metadata']['annotations'],
+) => (_.has(value, 'metadata.annotations') ? value.metadata.annotations : defaultValue);

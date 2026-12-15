@@ -1,0 +1,494 @@
+/* eslint-disable @typescript-eslint/no-use-before-define, import-js/order */
+import {
+  useState,
+  useRef,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  memo,
+  Suspense,
+  useMemo,
+} from 'react';
+import type { FC } from 'react';
+import { PluginStoreProvider } from '@openshift/dynamic-plugin-sdk';
+import { Flex, Page, SkipToContent } from '@patternfly/react-core';
+import * as _ from 'lodash';
+import { createRoot } from 'react-dom/client';
+import { Helmet, HelmetProvider } from 'react-helmet-async';
+import { useTranslation } from 'react-i18next';
+import { Provider } from 'react-redux';
+import { BrowserRouter, useParams, useLocation, Routes, Route } from 'react-router';
+import {
+  ContextProviderExtensionWrapper,
+  DetectContext,
+} from '@console/app/src/providers/detect-context/DetectContext';
+import { FeatureFlagExtensionLoader } from '@console/app/src/components/flags/FeatureFlagExtensionLoader';
+import Lightspeed from '@console/app/src/components/lightspeed/Lightspeed';
+import { Navigation } from '@console/app/src/components/nav';
+import { QuickStartDrawer } from '@console/app/src/components/quick-starts/QuickStartDrawer';
+import { GuidedTour } from '@console/app/src/components/tour';
+import { mapExtensionToRoutes } from '@console/app/src/hooks/usePluginRoutes';
+import { isStandaloneRoutePage, getUser, useActivePerspective } from '@console/dynamic-plugin-sdk';
+import { ModalProvider } from '@console/dynamic-plugin-sdk/src/app/modal-support/ModalProvider';
+import { OverlayProvider } from '@console/dynamic-plugin-sdk/src/app/modal-support/OverlayProvider';
+import { LOGIN_ERROR_PATH } from '@console/internal/module/auth';
+import { useExtensions } from '@console/plugin-sdk/src/api/useExtensions';
+import { LoadingBox } from '@console/shared/src/components/loading/LoadingBox';
+import { FLAGS } from '@console/shared/src/constants/common';
+import { useConsoleDispatch } from '@console/shared/src/hooks/useConsoleDispatch';
+import { useConsoleSelector } from '@console/shared/src/hooks/useConsoleSelector';
+import { useDebounceCallback } from '@console/shared/src/hooks/useDebounceCallback';
+import { useFlag } from '@console/shared/src/hooks/useFlag';
+import { useTelemetry } from '@console/shared/src/hooks/useTelemetry';
+import { coFetch } from '@console/shared/src/utils/console-fetch';
+import { SyncModalLaunchers } from '@console/shared/src/utils/error-modal-handler';
+import { addTestError } from '@console/shared/src/utils/test-errors';
+import CloudShellDrawer from '@console/webterminal-plugin/src/components/cloud-shell/CloudShell';
+import { detectFeatures } from '../actions/features';
+import { setFlag } from '../actions/flags';
+import { receivedResources, startAPIDiscovery } from '../actions/k8s';
+import * as UIActions from '../actions/ui';
+import { init as initI18n } from '../i18n';
+import { fetchSwagger, getCachedResources } from '../module/k8s';
+import { pluginStore } from '../plugins';
+import { isNotificationDrawerExpanded } from '../reducers/ui';
+import store from '../redux';
+import AppContents from './app-contents';
+import { ConsoleNotifier } from './console-notifier';
+import { AuthenticationErrorPage } from './error';
+import { Masthead } from './masthead/masthead';
+import { NotificationDrawer } from './notification-drawer';
+import { ThemeProvider } from '@console/app/src/providers/theme/ThemeProvider';
+import { ToastProvider } from '@console/app/src/providers/toast/ToastProvider';
+import { AsyncComponent } from './utils/async';
+import { getBrandingDetails } from './utils/branding';
+// cloud shell imports must come later than features
+import '../vendor.scss';
+import '../style.scss';
+import '@patternfly/quickstarts/dist/quickstarts.min.css';
+import { PollConsoleUpdates } from './poll-console-updates';
+import { withoutSensitiveInformations, getTelemetryTitle } from './utils/telemetry';
+import { AdmissionWebhookWarningNotifications } from '@console/app/src/components/admission-webhook-warnings/AdmissionWebhookWarningNotifications';
+import { usePackageManifestCheck } from '@console/shared/src/hooks/usePackageManifestCheck';
+import { UserPreferenceProvider } from '@console/app/src/providers/user-preferences/UserPreferenceContext';
+import { useNotificationPoller } from '@console/app/src/hooks/useNotificationPoller';
+import { useImpersonateRefreshFeatures } from './useImpersonateRefreshFeatures';
+
+const PF_BREAKPOINT_MD = 768;
+const PF_BREAKPOINT_XL = 1200;
+const NOTIFICATION_DRAWER_BREAKPOINT = 1800;
+
+const root = createRoot(document.getElementById('app')!); // eslint-disable-line @typescript-eslint/no-non-null-assertion -- we know the dom
+root.render(<LoadingBox blame="Init" />);
+
+// Trigger an early authenticated fetch so unauthenticated users are redirected
+// to the login page immediately, before the app shell renders. coFetch's 401
+// interceptor calls authSvc.handle401() which handles the redirect.
+coFetch(`${window.SERVER_FLAGS.basePath}api/kubernetes/api`, {
+  priority: 'high',
+})
+  .then(() => document.documentElement.classList.remove('co-auth-pending'))
+  .catch(() => {});
+
+initI18n();
+
+const App: FC = () => {
+  const { t } = useTranslation('public');
+  const location = useLocation();
+  const params = useParams();
+
+  const isLargeLayout = () => window.innerWidth >= NOTIFICATION_DRAWER_BREAKPOINT;
+
+  const isDesktop = () => window.innerWidth >= PF_BREAKPOINT_XL;
+
+  const isMobile = () => window.innerWidth < PF_BREAKPOINT_MD;
+
+  const prevLocation = useRef(location);
+  const prevParams = useRef(params);
+
+  const [isMastheadStacked, setIsMastheadStacked] = useState(isMobile());
+  const [isNavOpen, setIsNavOpen] = useState(isDesktop());
+
+  const previousDesktopState = useRef(isDesktop());
+  const previousMobileState = useRef(isMobile());
+
+  const onResize = useCallback(() => {
+    const desktop = isDesktop();
+    const mobile = isMobile();
+    if (previousDesktopState.current !== desktop) {
+      setIsNavOpen(desktop);
+      previousDesktopState.current = desktop;
+    }
+    if (previousMobileState.current !== mobile) {
+      setIsMastheadStacked(mobile);
+      previousMobileState.current = mobile;
+    }
+  }, []);
+
+  useNotificationPoller();
+
+  useEffect(() => {
+    window.addEventListener('resize', onResize);
+    return () => {
+      window.removeEventListener('resize', onResize);
+    };
+  }, [onResize]);
+
+  useLayoutEffect(() => {
+    // Prevent infinite loop in case React Router decides to destroy & recreate the component (changing key)
+    const oldLocation = _.omit(prevLocation.current, ['key']);
+    const newLocation = _.omit(location, ['key']);
+    if (_.isEqual(newLocation, oldLocation) && _.isEqual(params, prevParams.current)) {
+      return;
+    }
+    const { pathname } = location;
+    store.dispatch(UIActions.setCurrentLocation(pathname));
+    prevLocation.current = location;
+    prevParams.current = params;
+  }, [location, params, prevLocation, prevParams]);
+
+  const dispatch = useConsoleDispatch();
+
+  // Handle feature refresh after impersonation changes
+  useImpersonateRefreshFeatures();
+
+  const [, , errorMessage] = usePackageManifestCheck(
+    'lightspeed-operator',
+    'openshift-marketplace',
+  );
+
+  useEffect(() => {
+    const lightspeedButtonCapability = window.SERVER_FLAGS.capabilities?.find(
+      (capability) => capability.name === 'LightspeedButton',
+    );
+    const gettingStartedBannerCapability = window.SERVER_FLAGS.capabilities?.find(
+      (capability) => capability.name === 'GettingStartedBanner',
+    );
+    const guidedTourCapability = window.SERVER_FLAGS.capabilities?.find(
+      (capability) => capability.name === 'GuidedTour',
+    );
+    dispatch(
+      setFlag(
+        FLAGS.CONSOLE_CAPABILITY_LIGHTSPEEDBUTTON_IS_ENABLED,
+        lightspeedButtonCapability?.visibility?.state === 'Enabled',
+      ),
+    );
+    dispatch(
+      setFlag(
+        FLAGS.CONSOLE_CAPABILITY_GETTINGSTARTEDBANNER_IS_ENABLED,
+        gettingStartedBannerCapability?.visibility?.state === 'Enabled',
+      ),
+    );
+    dispatch(
+      setFlag(
+        FLAGS.CONSOLE_CAPABILITY_GUIDEDTOUR_IS_ENABLED,
+        guidedTourCapability?.visibility?.state === 'Enabled',
+      ),
+    );
+    dispatch(setFlag(FLAGS.LIGHTSPEED_IS_AVAILABLE_TO_INSTALL, errorMessage === ''));
+  }, [dispatch, errorMessage]);
+
+  const consoleCapabilityLightspeedButtonIsEnabled = useFlag(
+    FLAGS.CONSOLE_CAPABILITY_LIGHTSPEEDBUTTON_IS_ENABLED,
+  );
+  const lightspeedIsAvailableToInstall = useFlag(FLAGS.LIGHTSPEED_IS_AVAILABLE_TO_INSTALL);
+
+  const onNavToggle = () => {
+    // Some components, like svg charts, need to reflow when nav is toggled.
+    // Fire event after a short delay to allow nav animation to complete.
+    setTimeout(() => {
+      window.dispatchEvent(new Event('sidebar_toggle'));
+    }, 100);
+
+    setIsNavOpen((prevState) => !prevState);
+  };
+
+  const onNotificationDrawerToggle = () => {
+    if (isLargeLayout()) {
+      // Fire event after the drawer animation speed delay.
+      setTimeout(() => {
+        window.dispatchEvent(new Event('sidebar_toggle'));
+      }, 250);
+    }
+  };
+
+  const onNavSelect = () => {
+    // close nav on mobile nav selects
+    if (!isDesktop()) {
+      setIsNavOpen(false);
+    }
+  };
+
+  const isDrawerExpanded = useConsoleSelector(isNotificationDrawerExpanded);
+
+  const drawerRef = useRef<HTMLElement | null>(null);
+
+  const focusDrawer = () => {
+    if (drawerRef.current === null) {
+      return;
+    }
+    // Focus first tabbable item
+    drawerRef.current.querySelector<HTMLAnchorElement | HTMLButtonElement>('a, button')?.focus();
+  };
+
+  const content = (
+    <Suspense fallback={<LoadingBox blame="AppContent" />}>
+      <ConsoleNotifier location="BannerTop" />
+      <QuickStartDrawer>
+        <CloudShellDrawer>
+          <Flex
+            id="app-content"
+            direction={{ default: 'column' }}
+            style={{ flex: '1 0 auto', height: '100%' }}
+          >
+            <Page
+              isContentFilled
+              id="content"
+              // Need to pass mainTabIndex=null to enable keyboard scrolling as default tabIndex is set to -1 by patternfly
+              mainTabIndex={null}
+              onPageResize={() => {}}
+              masthead={
+                <Masthead
+                  isNavOpen={isNavOpen}
+                  onNavToggle={onNavToggle}
+                  isMastheadStacked={isMastheadStacked}
+                />
+              }
+              sidebar={
+                <Navigation
+                  isNavOpen={isNavOpen}
+                  onNavSelect={onNavSelect}
+                  onPerspectiveSelected={onNavSelect}
+                />
+              }
+              skipToContent={
+                <SkipToContent href={`${location.pathname}${location.search}#content-scrollable`}>
+                  {t('Skip to content')}
+                </SkipToContent>
+              }
+              notificationDrawer={
+                <NotificationDrawer
+                  onDrawerChange={onNotificationDrawerToggle}
+                  isDrawerExpanded={isDrawerExpanded}
+                  drawerRef={drawerRef}
+                />
+              }
+              onNotificationDrawerExpand={() => focusDrawer()}
+              isNotificationDrawerExpanded={isDrawerExpanded}
+              style={{ flex: '1', height: '0' }}
+            >
+              <AppContents />
+            </Page>
+            <GuidedTour />
+          </Flex>
+          {consoleCapabilityLightspeedButtonIsEnabled && lightspeedIsAvailableToInstall && (
+            <Lightspeed />
+          )}
+        </CloudShellDrawer>
+      </QuickStartDrawer>
+      <ConsoleNotifier location="BannerBottom" />
+      <FeatureFlagExtensionLoader />
+    </Suspense>
+  );
+
+  return (
+    <DetectContext>
+      <CaptureTelemetry />
+      <ModalProvider>
+        <OverlayProvider>
+          <SyncModalLaunchers />
+          <ContextProviderExtensionWrapper>{content}</ContextProviderExtensionWrapper>
+        </OverlayProvider>
+      </ModalProvider>
+    </DetectContext>
+  );
+};
+
+const AppRouter: FC = () => {
+  const standaloneRouteExtensions = useExtensions(isStandaloneRoutePage);
+
+  const standaloneRoutes = useMemo(
+    () =>
+      _.flatten(
+        standaloneRouteExtensions.map(({ uid, properties: { path, exact, component } }) =>
+          mapExtensionToRoutes({
+            uid,
+            path,
+            exact,
+            getElement: () => <AsyncComponent loader={component} />,
+          }),
+        ),
+      ),
+    [standaloneRouteExtensions],
+  );
+
+  return (
+    <BrowserRouter useTransitions={false} basename={window.SERVER_FLAGS.basePath}>
+      <Routes>
+        {/*
+          Treat the authentication error page as a standalone route.
+          There is no need to render the rest of the app if we know authentication has failed.
+        */}
+        <Route path={LOGIN_ERROR_PATH} element={<AuthenticationErrorPage />} />
+        {standaloneRoutes}
+        <Route path="/*" element={<App />} />
+      </Routes>
+    </BrowserRouter>
+  );
+};
+
+const CaptureTelemetry = memo(() => {
+  const [perspective] = useActivePerspective();
+  const fireTelemetryEvent = useTelemetry();
+  const [debounceTime, setDebounceTime] = useState(5000);
+  const [titleOnLoad, setTitleOnLoad] = useState('');
+  // notify of identity change
+  const user = useConsoleSelector(getUser);
+  const telemetryTitle = getTelemetryTitle();
+  const location = useLocation();
+
+  useEffect(() => {
+    setTimeout(() => {
+      setTitleOnLoad(telemetryTitle);
+      setDebounceTime(500);
+    }, 5000);
+  }, [telemetryTitle]);
+
+  useEffect(() => {
+    if (user?.uid || user?.username) {
+      fireTelemetryEvent('identify', { perspective, user });
+    }
+    // Only trigger identify event when the user identifier changes
+    // eslint-disable-next-line react-hooks-js/exhaustive-deps
+  }, [user?.uid || user?.username, fireTelemetryEvent]);
+
+  // notify url change events
+  // Debouncing the url change events so that redirects don't fire multiple events.
+  // Also because some pages update the URL as the user enters a search term.
+  const fireUrlChangeEvent = useDebounceCallback((newLocation) => {
+    fireTelemetryEvent('page', {
+      perspective,
+      title: getTelemetryTitle(),
+      ...withoutSensitiveInformations(newLocation),
+    });
+  }, debounceTime);
+  useEffect(() => {
+    if (!titleOnLoad) {
+      return;
+    }
+    fireUrlChangeEvent(location);
+  }, [titleOnLoad, location, fireUrlChangeEvent]);
+
+  return null;
+});
+
+let updateSwaggerInterval;
+
+/**
+ * Fetch OpenAPI definitions immediately upon application start and
+ * then poll swagger definitions every 5 minutes to ensure they stay up to date.
+ */
+const updateSwaggerDefinitionContinual = () => {
+  fetchSwagger().catch((e) => {
+    console.error('Could not fetch OpenAPI after application start:', e);
+  });
+  clearInterval(updateSwaggerInterval);
+  updateSwaggerInterval = setInterval(
+    () => {
+      fetchSwagger().catch((e) => {
+        console.error('Could not fetch OpenAPI to stay up to date:', e);
+      });
+    },
+    5 * 60 * 1000,
+  );
+};
+
+// Load cached API resources from localStorage to speed up page load.
+const initApiDiscovery = (storeInstance) => {
+  getCachedResources()
+    .then((resources) => {
+      if (resources) {
+        storeInstance.dispatch(receivedResources(resources));
+      }
+      // Still perform discovery to refresh the cache.
+      storeInstance.dispatch(startAPIDiscovery());
+    })
+    .catch(() => storeInstance.dispatch(startAPIDiscovery()));
+  updateSwaggerDefinitionContinual();
+};
+
+const { productName } = getBrandingDetails();
+store.dispatch<any>(detectFeatures());
+
+initApiDiscovery(store);
+
+// Used by GUI tests to check for unhandled exceptions
+window.onerror = (message, source, lineno, colno, error) => {
+  // ResizeObserver loop errors are non-actionable and can be ignored
+  if (typeof message === 'string' && message.includes('ResizeObserver loop')) {
+    return undefined;
+  }
+
+  const formattedStack = error?.stack?.replace(/\\n/g, '\n');
+  const formattedMessage = `unhandled error: ${message} ${formattedStack || ''}`;
+  addTestError(formattedMessage);
+  console.error(formattedMessage, error || message);
+};
+window.onunhandledrejection = (promiseRejectionEvent) => {
+  const { reason } = promiseRejectionEvent;
+  const formattedMessage = `unhandled promise rejection: ${reason}`;
+  addTestError(formattedMessage);
+  console.error(formattedMessage, reason);
+};
+
+if ('serviceWorker' in navigator) {
+  if (window.SERVER_FLAGS.loadTestFactor > 1) {
+    navigator.serviceWorker
+      .register(`${window.SERVER_FLAGS.basePath}load-test.sw.js`)
+      .then(
+        () =>
+          new Promise<void>((r) => {
+            if (navigator.serviceWorker.controller) {
+              r();
+            } else {
+              navigator.serviceWorker.addEventListener('controllerchange', () => r());
+            }
+          }),
+      )
+      .then(() =>
+        navigator.serviceWorker.controller.postMessage({
+          topic: 'setFactor',
+          value: window.SERVER_FLAGS.loadTestFactor,
+        }),
+      )
+      .catch((e) => {
+        console.warn('Error registering load test service worker', e);
+      });
+  } else {
+    navigator.serviceWorker
+      .getRegistrations()
+      .then((registrations) => registrations.forEach((reg) => reg.unregister()))
+      .catch((e) => console.warn('Error unregistering service workers', e));
+  }
+}
+
+root.render(
+  <Suspense fallback={<LoadingBox blame="Root suspense" />}>
+    <Provider store={store}>
+      <PluginStoreProvider store={pluginStore}>
+        <UserPreferenceProvider>
+          <ThemeProvider>
+            <HelmetProvider>
+              <Helmet titleTemplate={`%s · ${productName}`} defaultTitle={productName} />
+              <ToastProvider>
+                <PollConsoleUpdates />
+                <AdmissionWebhookWarningNotifications />
+                <AppRouter />
+              </ToastProvider>
+            </HelmetProvider>
+          </ThemeProvider>
+        </UserPreferenceProvider>
+      </PluginStoreProvider>
+    </Provider>
+  </Suspense>,
+);

@@ -1,0 +1,279 @@
+import { Base64 } from 'js-base64';
+import type { ActionType as Action } from 'typesafe-actions';
+import { action } from 'typesafe-actions';
+import {
+  beginImpersonate,
+  endImpersonate,
+  getUser,
+  getImpersonate,
+} from '@console/dynamic-plugin-sdk';
+import type {
+  MetricValuesByName,
+  NamespaceMetrics,
+} from '@console/dynamic-plugin-sdk/src/extensions/console-types';
+import type { DeprecatedOperatorWarning } from '@console/operator-lifecycle-manager/src/types';
+import { ALL_NAMESPACES_KEY } from '@console/shared/src/constants/common';
+import type { OverviewItem } from '@console/shared/src/types/resource';
+import type { OverviewSpecialGroup } from '../components/overview/constants';
+import type { K8sResourceKind, PodKind, NodeKind } from '../module/k8s';
+import store from '../redux'; // FIXME(alecmerdler): Do not `import store`
+import { setClusterID, setCreateProjectMessage, ActionType } from './common';
+import { detectFeatures } from './features';
+import { clearSSARFlags } from './flags';
+
+export type { NamespaceMetrics } from '@console/dynamic-plugin-sdk/src/extensions/console-types';
+
+type MetricValuesByNamespace = {
+  [namespace: string]: MetricValuesByName;
+};
+
+export type PodMetrics = {
+  cpu: MetricValuesByNamespace;
+  memory: MetricValuesByNamespace;
+};
+
+export type NodeMetrics = {
+  cpu: MetricValuesByName;
+  totalCPU: MetricValuesByName;
+  pods: MetricValuesByName;
+  usedMemory: MetricValuesByName;
+  totalMemory: MetricValuesByName;
+  usedStorage: MetricValuesByName;
+  totalStorage: MetricValuesByName;
+  runningVms: MetricValuesByName;
+};
+
+export type PVCMetrics = {
+  usedCapacity?: MetricValuesByName;
+};
+
+export type PluginCSPViolations = {
+  [pluginName: string]: boolean;
+};
+
+export const getActiveUserName = (): string => getUser(store.getState())?.username;
+
+export const getNamespaceMetric = (ns: K8sResourceKind, metric: string): number => {
+  const metrics = store.getState().UI.metrics?.namespace;
+  return metrics?.[metric]?.[ns.metadata.name] ?? 0;
+};
+
+export const getPodMetric = (pod: PodKind, metric: string): number => {
+  const metrics = store.getState().UI.metrics?.pod;
+  return metrics?.[metric]?.[pod.metadata.namespace]?.[pod.metadata.name] ?? 0;
+};
+
+export const getNodeMetric = (node: NodeKind, metric: string): number => {
+  const metrics = store.getState().UI.metrics?.node;
+  return metrics?.[metric]?.[node.metadata.name] ?? 0;
+};
+
+export const getPVCMetric = (pvc: K8sResourceKind, metric: string): number => {
+  const metrics = store.getState().UI.metrics?.pvc;
+  return metrics?.[metric]?.[pvc.metadata.namespace]?.[pvc.metadata.name] ?? 0;
+};
+
+export const formatNamespaceRoute = (
+  activeNamespace,
+  originalPath,
+  location?,
+  forceList?: boolean,
+) => {
+  let path = originalPath.substr(window.SERVER_FLAGS.basePath.length);
+
+  let parts = path.split('/').filter((p) => p);
+  const prefix = parts.shift();
+
+  let previousNS;
+  if (parts[0] === 'all-namespaces') {
+    parts.shift();
+    previousNS = ALL_NAMESPACES_KEY;
+  } else if (parts[0] === 'ns') {
+    parts.shift();
+    previousNS = parts.shift();
+  }
+
+  if (!previousNS) {
+    return originalPath;
+  }
+
+  const isNewResource = parts.includes('~new');
+  if (
+    (previousNS !== activeNamespace && !isNewResource) ||
+    (activeNamespace === ALL_NAMESPACES_KEY && isNewResource) ||
+    forceList
+  ) {
+    // a given resource will not exist when we switch namespaces, so pop off the tail end
+    parts = parts.slice(0, 1);
+  }
+
+  const namespacePrefix =
+    activeNamespace === ALL_NAMESPACES_KEY ? 'all-namespaces' : `ns/${activeNamespace}`;
+
+  path = `/${prefix}/${namespacePrefix}`;
+  if (parts.length) {
+    path += `/${parts.join('/')}`;
+  }
+
+  if (location) {
+    // When namespace changes, reset page to 1 but preserve perPage preference
+    if (previousNS !== activeNamespace) {
+      const searchParams = new URLSearchParams(location.search);
+      searchParams.delete('page');
+      const search = searchParams.toString();
+      path += search ? `?${search}` : '';
+      path += location.hash;
+    } else {
+      path += `${location.search}${location.hash}`;
+    }
+  }
+
+  return path;
+};
+
+export const setCurrentLocation = (location: string) =>
+  action(ActionType.SetCurrentLocation, { location });
+
+export const setServiceLevel = (
+  serviceLevel: string,
+  daysRemaining: number = null,
+  clusterID: string = '',
+  trialDateEnd: string = null,
+  hasSecretAccess: boolean = false,
+) =>
+  action(ActionType.SetServiceLevel, {
+    serviceLevel,
+    daysRemaining,
+    clusterID,
+    trialDateEnd,
+    hasSecretAccess,
+  });
+
+export const setActiveApplication = (application: string) =>
+  action(ActionType.SetActiveApplication, { application });
+
+/**
+ * Encodes a string for use in Kubernetes impersonation subprotocols.
+ * Subprotocols are comma-separated, so commas aren't allowed. Also "="
+ * and "/" aren't allowed, so we base64 encode and replace illegal chars.
+ */
+const encodeImpersonationValue = (value: string, textEncoder: TextEncoder): string =>
+  Base64.encode(String.fromCharCode(...textEncoder.encode(value)))
+    .replace(/=/g, '_')
+    .replace(/\//g, '-');
+
+export const startImpersonate =
+  (kind: string, name: string, groups?: string[]) => async (dispatch, getState) => {
+    const textEncoder = new TextEncoder();
+
+    const imp = getImpersonate(getState());
+    if ((imp?.name && imp.name !== name) || (imp?.kind && imp.kind !== kind)) {
+      console.warn('Impersonate race detected. Ignoring stale impersonation request.');
+      return;
+    }
+
+    const encodedName = encodeImpersonationValue(name, textEncoder);
+
+    let subprotocols;
+    if ((kind === 'User' || kind === 'ServiceAccount') && (!groups || groups.length === 0)) {
+      subprotocols = [`Impersonate-User.${encodedName}`];
+    } else if (kind === 'Group') {
+      subprotocols = [`Impersonate-Group.${encodedName}`];
+    } else if (
+      (kind === 'UserWithGroups' || kind === 'ServiceAccount') &&
+      groups &&
+      groups.length > 0
+    ) {
+      // User or service account with multiple groups impersonation
+      subprotocols = [`Impersonate-User.${encodedName}`];
+      groups.forEach((group) => {
+        const encodedGroup = encodeImpersonationValue(group, textEncoder);
+        subprotocols.push(`Impersonate-Group.${encodedGroup}`);
+      });
+    }
+
+    dispatch(beginImpersonate(kind, name, subprotocols, groups));
+
+    // Don't clear/refresh flags here - the App component's useLayoutEffect will handle it
+    // This ensures flags refresh happens in sync with React's render cycle
+  };
+
+export const stopImpersonate = () => (dispatch) => {
+  dispatch(endImpersonate());
+  dispatch(clearSSARFlags());
+  dispatch(detectFeatures());
+};
+
+const selectOverviewItem = (uid: string) => action(ActionType.SelectOverviewItem, { uid });
+export const selectOverviewDetailsTab = (tab: string) =>
+  action(ActionType.SelectOverviewDetailsTab, { tab });
+export const updateOverviewMetrics = (metrics: any) =>
+  action(ActionType.UpdateOverviewMetrics, { metrics });
+const updateOverviewResources = (resources: OverviewItem[]) =>
+  action(ActionType.UpdateOverviewResources, { resources });
+const dismissOverviewDetails = () => action(ActionType.DismissOverviewDetails);
+const updateOverviewSelectedGroup = (group: OverviewSpecialGroup | string) =>
+  action(ActionType.UpdateOverviewSelectedGroup, { group });
+const updateOverviewLabels = (labels: string[]) =>
+  action(ActionType.UpdateOverviewLabels, { labels });
+const updateOverviewFilterValue = (value: string) =>
+  action(ActionType.UpdateOverviewFilterValue, { value });
+export const notificationDrawerToggleExpanded = () =>
+  action(ActionType.NotificationDrawerToggleExpanded);
+export const setPodMetrics = (podMetrics: PodMetrics) =>
+  action(ActionType.SetPodMetrics, { podMetrics });
+export const setNamespaceMetrics = (namespaceMetrics: NamespaceMetrics) =>
+  action(ActionType.SetNamespaceMetrics, { namespaceMetrics });
+export const setNodeMetrics = (nodeMetrics: NodeMetrics) =>
+  action(ActionType.SetNodeMetrics, { nodeMetrics });
+export const setPVCMetrics = (pvcMetrics: PVCMetrics) =>
+  action(ActionType.SetPVCMetrics, { pvcMetrics });
+export const setUtilizationDuration = (duration) =>
+  action(ActionType.SetUtilizationDuration, { duration });
+export const setUtilizationDurationSelectedKey = (key) =>
+  action(ActionType.SetUtilizationDurationSelectedKey, { key });
+export const setUtilizationDurationEndTime = (endTime) =>
+  action(ActionType.SetUtilizationDurationEndTime, { endTime });
+
+export const setShowOperandsInAllNamespaces = (value: boolean) =>
+  action(ActionType.SetShowOperandsInAllNamespaces, { value });
+export const setDeprecatedPackage = (value: DeprecatedOperatorWarning) =>
+  action(ActionType.SetDeprecatedPackage, { value });
+export const setDeprecatedChannel = (value: DeprecatedOperatorWarning) =>
+  action(ActionType.SetDeprecatedChannel, { value });
+export const setDeprecatedVersion = (value: DeprecatedOperatorWarning) =>
+  action(ActionType.SetDeprecatedVersion, { value });
+export const setPluginCSPViolations = (pluginName: string, hasViolation: boolean) =>
+  action(ActionType.SetPluginCSPViolations, { pluginName, hasViolation });
+
+// TODO(alecmerdler): Implement all actions using `typesafe-actions` and add them to this export
+const uiActions = {
+  setCurrentLocation,
+  setShowOperandsInAllNamespaces,
+  setActiveApplication,
+  setCreateProjectMessage,
+  setClusterID,
+  selectOverviewItem,
+  selectOverviewDetailsTab,
+  setServiceLevel,
+  updateOverviewMetrics,
+  updateOverviewResources,
+  dismissOverviewDetails,
+  updateOverviewSelectedGroup,
+  updateOverviewLabels,
+  updateOverviewFilterValue,
+  setPodMetrics,
+  setNamespaceMetrics,
+  setNodeMetrics,
+  setPVCMetrics,
+  notificationDrawerToggleExpanded,
+  setUtilizationDuration,
+  setUtilizationDurationSelectedKey,
+  setUtilizationDurationEndTime,
+  setDeprecatedPackage,
+  setDeprecatedChannel,
+  setDeprecatedVersion,
+  setPluginCSPViolations,
+};
+
+export type UIAction = Action<typeof uiActions>;

@@ -1,0 +1,109 @@
+import type { FC } from 'react';
+import { useMemo } from 'react';
+import { SortByDirection } from '@patternfly/react-table';
+import { useTranslation } from 'react-i18next';
+import { ConsoleDataView } from '@console/app/src/components/data-view/ConsoleDataView';
+import type {
+  ConsoleDataViewColumn,
+  ConsoleDataViewProps,
+  GetDataViewRows,
+} from '@console/dynamic-plugin-sdk/src/extensions/console-types';
+import { sortResourceByValue } from '@console/internal/components/factory/Table/sort';
+import { ResourceLink } from '@console/internal/components/utils/resource-link';
+import { referenceFor } from '@console/internal/module/k8s';
+import { Timestamp } from '@console/shared/src/components/datetime/Timestamp';
+import { BuildRunModel } from '../../models';
+import type { BuildRun } from '../../types';
+import BuildRunDuration, {
+  getBuildRunDurationInSeconds,
+} from '../buildrun-duration/BuildRunDuration';
+import BuildRunStatus, { getBuildRunStatus } from '../buildrun-status/BuildRunStatus';
+import type { BuildRunStatusFilters } from '../useBuildRunStatusFilter';
+import { useBuildRunStatusFilter } from '../useBuildRunStatusFilter';
+
+const useBuildRunColumns = (): {
+  columns: ConsoleDataViewColumn<BuildRun>[];
+} => {
+  const { t } = useTranslation('shipwright-plugin');
+  const columns = useMemo(
+    () => [
+      {
+        type: 'name' as const,
+        id: 'name',
+      },
+      {
+        type: 'namespace' as const,
+        id: 'namespace',
+      },
+      {
+        id: 'status',
+        title: t('Status'),
+        sort: (data, direction) => data.sort(sortResourceByValue(direction, getBuildRunStatus)),
+        props: { modifier: 'nowrap' as const },
+      },
+      {
+        id: 'started',
+        title: t('Started'),
+        sort: 'metadata.creationTimestamp',
+        props: { modifier: 'nowrap' as const },
+      },
+      {
+        id: 'duration',
+        title: t('Duration'),
+        sort: (data, direction) =>
+          data.sort(sortResourceByValue(direction, getBuildRunDurationInSeconds)),
+        props: { modifier: 'nowrap' as const },
+      },
+      { type: 'actions' as const, id: 'actions' },
+    ],
+    [t],
+  );
+  return { columns };
+};
+
+export const getBuildRunDataViewRows: GetDataViewRows<BuildRun> = (data, columns) =>
+  data.map(({ obj: buildRun }) => {
+    const kindReference = referenceFor(buildRun);
+    const rowCells = {
+      name: {
+        cell: (
+          <ResourceLink
+            kind={kindReference}
+            name={buildRun.metadata.name}
+            namespace={buildRun.metadata.namespace}
+          />
+        ),
+      },
+      namespace: { cell: <ResourceLink kind="Namespace" name={buildRun.metadata.namespace} /> },
+      status: { cell: <BuildRunStatus buildRun={buildRun} /> },
+      started: { cell: <Timestamp timestamp={buildRun.metadata?.creationTimestamp} /> },
+      duration: { cell: <BuildRunDuration buildRun={buildRun} /> },
+    };
+    return columns.map(({ id }) => ({ id, ...rowCells[id] }));
+  });
+
+type BuildRunTableProps = Omit<
+  ConsoleDataViewProps<BuildRun, unknown, BuildRunStatusFilters>,
+  'id' | 'columns' | 'getDataViewRows'
+>;
+
+export const BuildRunTable: FC<BuildRunTableProps> = (props) => {
+  const { t } = useTranslation('shipwright-plugin');
+  const { columns } = useBuildRunColumns();
+  const statusFilter = useBuildRunStatusFilter<BuildRun>(t('Status'), getBuildRunStatus);
+
+  return (
+    <ConsoleDataView<BuildRun, unknown, BuildRunStatusFilters>
+      {...props}
+      {...statusFilter}
+      id={BuildRunModel}
+      label={t('BuildRuns')}
+      data={props.data}
+      loaded={props.loaded}
+      columns={columns}
+      getDataViewRows={getBuildRunDataViewRows}
+      defaultSortColumnId="started"
+      defaultSortDirection={SortByDirection.desc}
+    />
+  );
+};

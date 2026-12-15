@@ -1,0 +1,402 @@
+package sysgo
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"encoding/hex"
+	"flag"
+	"time"
+
+	"github.com/urfave/cli/v2"
+
+	altda "github.com/ethereum-optimism/optimism/op-alt-da"
+	"github.com/ethereum/go-ethereum/crypto"
+
+	"github.com/ethereum-optimism/optimism/op-chain-ops/devkeys"
+	"github.com/ethereum-optimism/optimism/op-core/interop/depset"
+	"github.com/ethereum-optimism/optimism/op-devstack/devtest"
+	"github.com/ethereum-optimism/optimism/op-e2e/e2eutils/intentbuilder"
+	"github.com/ethereum-optimism/optimism/op-node/config"
+	opNodeFlags "github.com/ethereum-optimism/optimism/op-node/flags"
+	"github.com/ethereum-optimism/optimism/op-node/p2p"
+	p2pcli "github.com/ethereum-optimism/optimism/op-node/p2p/cli"
+	"github.com/ethereum-optimism/optimism/op-node/rollup/driver"
+	nodeSync "github.com/ethereum-optimism/optimism/op-node/rollup/sync"
+	"github.com/ethereum-optimism/optimism/op-service/clock"
+	"github.com/ethereum-optimism/optimism/op-service/dial"
+	"github.com/ethereum-optimism/optimism/op-service/eth"
+	"github.com/ethereum-optimism/optimism/op-service/log"
+	opmetrics "github.com/ethereum-optimism/optimism/op-service/metrics"
+	"github.com/ethereum-optimism/optimism/op-service/oppprof"
+	"github.com/ethereum-optimism/optimism/op-service/retry"
+	oprpc "github.com/ethereum-optimism/optimism/op-service/rpc"
+	opsigner "github.com/ethereum-optimism/optimism/op-service/signer"
+	"github.com/ethereum-optimism/optimism/op-service/sources"
+	"github.com/ethereum-optimism/optimism/op-test-sequencer/sequencer"
+)
+
+type testSequencer struct {
+	name       string
+	adminRPC   string
+	jwtSecret  [32]byte
+	controlRPC map[eth.ChainID]string
+	service    *sequencer.Service
+}
+
+func applyConfigLocalContractSources(t devtest.T, _ devkeys.Keys, builder intentbuilder.Builder, artifactsPath string) {
+	contractArtifacts, err := localContractSourcesLocator(artifactsPath)
+	t.Require().NoError(err)
+	builder.WithL1ContractsLocator(contractArtifacts)
+	builder.WithL2ContractsLocator(contractArtifacts)
+}
+
+func applyConfigCommons(t devtest.T, keys devkeys.Keys, l1ChainID eth.ChainID, builder intentbuilder.Builder) {
+	WithCommons(l1ChainID)(t, keys, builder)
+}
+
+func applyConfigPrefundedL2(t devtest.T, keys devkeys.Keys, l1ChainID, l2ChainID eth.ChainID, builder intentbuilder.Builder) {
+	_, l2Config := builder.WithL2(l2ChainID)
+	intentbuilder.WithDevkeyVaults(t, keys, l2Config)
+	intentbuilder.WithDevkeyL2Roles(t, keys, l2Config)
+	intentbuilder.WithDevkeyL1Roles(t, keys, l2Config, l1ChainID)
+
+	funderAddr, err := keys.Address(devkeys.UserKey(funderMnemonicIndex))
+	t.Require().NoError(err, "need funder addr")
+	l2Config.WithPrefundedAccount(funderAddr, *eth.BillionEther.ToU256())
+
+	addrFor := intentbuilder.RoleToAddrProvider(t, keys, l2ChainID)
+	l1Config := l2Config.L1Config()
+	l1Config.WithPrefundedAccount(addrFor(devkeys.BatcherRole), *millionEth)
+	l1Config.WithPrefundedAccount(addrFor(devkeys.ProposerRole), *millionEth)
+	l1Config.WithPrefundedAccount(addrFor(devkeys.ChallengerRole), *millionEth)
+	l1Config.WithPrefundedAccount(addrFor(devkeys.SystemConfigOwner), *millionEth)
+}
+
+// startL2CLForKey starts an L2 CL node of the given kind for the given key. depSet is the chain's
+// interop dependency set, from SingleChainInteropSupport.dependencySet. The supernode runtimes
+// don't use it, so their presets skip under kona-node (presets' skipOpNodeOnlyPresetOnKonaNode);
+// a runtime that passes it the kind DEVSTACK_L2CL_KIND selects must not keep that skip in its
+// presets, or the kona-node job skips its tests.
+func startL2CLForKey(
+	t devtest.T,
+	keys devkeys.Keys,
+	l1Net *L1Network,
+	l2Net *L2Network,
+	l1EL L1ELNode,
+	l1CL *L1CLNode,
+	l2EL L2ELNode,
+	jwtSecret [32]byte,
+	clKind MixedL2CLKind,
+	clKey, elKey string,
+	isSequencer bool,
+	followSource string,
+	depSet depset.DependencySet,
+	l2CLOpts []L2CLOption,
+) L2CLNode {
+	switch clKind {
+	case MixedL2CLKona:
+		return startMixedKonaNode(t, keys, l1Net, l2Net, l1EL, l1CL, l2EL, clKey, elKey, konaNodeStartConfig{
+			DependencySet: depSet,
+			L2CLConfig:    resolveKonaL2CLConfig(t, clKey, l2Net.ChainID(), isSequencer, followSource, l2CLOpts),
+		})
+	case MixedL2CLOpNode:
+		return startL2CLNode(t, keys, l1Net, l2Net, l1EL, l1CL, l2EL, jwtSecret, l2CLNodeStartConfig{
+			Key:            clKey,
+			IsSequencer:    isSequencer,
+			NoDiscovery:    true,
+			L2FollowSource: followSource,
+			DependencySet:  depSet,
+			L2CLOptions:    l2CLOpts,
+		})
+	default:
+		t.Require().FailNowf("unsupported L2 CL kind", "unknown L2 CL kind %q", clKind)
+		return nil // unreachable
+	}
+}
+
+// startStoppedSequencerCL starts a sequencer CL of the given kind in the stopped
+// state required while a conductor cluster is being assembled.
+func startStoppedSequencerCL(
+	t devtest.T,
+	keys devkeys.Keys,
+	l1Net *L1Network,
+	l2Net *L2Network,
+	l1EL L1ELNode,
+	l1CL *L1CLNode,
+	l2EL L2ELNode,
+	jwtSecret [32]byte,
+	clKind MixedL2CLKind,
+	key string,
+	l2CLOpts []L2CLOption,
+) L2CLNode {
+	switch clKind {
+	case MixedL2CLKona:
+		return startMixedKonaNode(
+			t, keys, l1Net, l2Net, l1EL, l1CL, l2EL, key, key, konaNodeStartConfig{
+				L2CLConfig:       resolveKonaL2CLConfig(t, key, l2Net.ChainID(), true, "", l2CLOpts),
+				SequencerStopped: true,
+			},
+		)
+	case MixedL2CLOpNode:
+		return startL2CLNode(t, keys, l1Net, l2Net, l1EL, l1CL, l2EL, jwtSecret, l2CLNodeStartConfig{
+			Key:              key,
+			IsSequencer:      true,
+			NoDiscovery:      true,
+			L2CLOptions:      l2CLOpts,
+			SequencerStopped: true,
+		})
+	default:
+		t.Require().FailNowf("unsupported L2 CL kind", "unknown L2 CL kind %q", clKind)
+		return nil // unreachable
+	}
+}
+
+func startSequencerEL(t devtest.T, l2Net *L2Network, jwtPath string, jwtSecret [32]byte, opts ...OpRethOption) *OpReth {
+	return startMixedOpRethNode(t, l2Net, "sequencer", jwtPath, jwtSecret, nil, opts...)
+}
+
+func connectL2ELPeers(t devtest.T, logger log.Logger, initiatorRPC, acceptorRPC string) {
+	require := t.Require()
+	rpc1, err := dial.DialRPCClientWithTimeout(t.Ctx(), logger, initiatorRPC)
+	require.NoError(err, "failed to connect initiator EL RPC")
+	defer rpc1.Close()
+	rpc2, err := dial.DialRPCClientWithTimeout(t.Ctx(), logger, acceptorRPC)
+	require.NoError(err, "failed to connect acceptor EL RPC")
+	defer rpc2.Close()
+	ConnectP2P(t.Ctx(), require, rpc1, rpc2)
+}
+
+func connectL2CLPeers(t devtest.T, logger log.Logger, l2CL1, l2CL2 L2CLNode) {
+	require := t.Require()
+	ctx := t.Ctx()
+
+	p := getP2PClientsAndPeers(ctx, logger, require, l2CL1, l2CL2)
+
+	connectPeer := func(p2pClient *sources.P2PClient, multiAddress string) {
+		err := retry.Do0(ctx, 6, retry.Exponential(), func() error {
+			return p2pClient.ConnectPeer(ctx, multiAddress)
+		})
+		require.NoError(err, "failed to connect L2CL peer")
+	}
+
+	connectPeer(p.client1, p.peerInfo2.Addresses[0])
+	connectPeer(p.client2, p.peerInfo1.Addresses[0])
+
+	peerDump1, err := GetPeers(ctx, p.client1)
+	require.NoError(err)
+	peerDump2, err := GetPeers(ctx, p.client2)
+	require.NoError(err)
+
+	_, ok1 := peerDump1.Peers[p.peerInfo2.PeerID.String()]
+	require.True(ok1, "peer register invalid (cl1 missing cl2)")
+	_, ok2 := peerDump2.Peers[p.peerInfo1.PeerID.String()]
+	require.True(ok2, "peer register invalid (cl2 missing cl1)")
+}
+
+type l2CLNodeStartConfig struct {
+	Key            string
+	IsSequencer    bool
+	NoDiscovery    bool
+	L2FollowSource string
+	DependencySet  depset.DependencySet
+	L2CLOptions    []L2CLOption
+	// SyncMode overrides the sequencer and verifier sync modes; defaults to CLSync if unset.
+	SyncMode nodeSync.Mode
+	// SequencerStopped starts the sequencer in the stopped state (it must be
+	// activated later via the StartSequencer RPC). Only meaningful when IsSequencer.
+	SequencerStopped bool
+}
+
+// renewableP2PSignerSetup mints a fresh signer on every SetupSigner call, so
+// an op-node that is stopped and started again (which closes the previous
+// signer) can keep signing gossip after the restart.
+type renewableP2PSignerSetup struct {
+	priv *ecdsa.PrivateKey
+}
+
+func (s *renewableP2PSignerSetup) SetupSigner(context.Context) (p2p.Signer, error) {
+	return opsigner.NewLocalSigner(s.priv), nil
+}
+
+func startL2CLNode(
+	t devtest.T,
+	keys devkeys.Keys,
+	l1Net *L1Network,
+	l2Net *L2Network,
+	l1EL L1ELNode,
+	l1CL *L1CLNode,
+	l2EL L2ELNode,
+	jwtSecret [32]byte,
+	startCfg l2CLNodeStartConfig,
+) *OpNode {
+	require := t.Require()
+	cfg := DefaultL2CLConfig()
+	cfg.IsSequencer = startCfg.IsSequencer
+	cfg.NoDiscovery = startCfg.NoDiscovery
+	cfg.FollowSource = startCfg.L2FollowSource
+	if len(startCfg.L2CLOptions) > 0 {
+		l2CLTarget := NewComponentTarget(startCfg.Key, l2Net.ChainID())
+		for _, opt := range startCfg.L2CLOptions {
+			if opt == nil {
+				continue
+			}
+			opt.Apply(t, l2CLTarget, cfg)
+		}
+	}
+
+	if startCfg.SyncMode != 0 {
+		cfg.SequencerSyncMode = startCfg.SyncMode
+		cfg.VerifierSyncMode = startCfg.SyncMode
+	}
+
+	syncMode := cfg.VerifierSyncMode
+	if cfg.IsSequencer {
+		syncMode = cfg.SequencerSyncMode
+	}
+
+	logger := t.Logger().New("component", "l2cl-"+startCfg.Key)
+
+	var altDACfg altda.CLIConfig
+	if cfg.AltDAServerURL != "" {
+		altDACfg = altda.CLIConfig{
+			Enabled:      true,
+			DAServerURL:  cfg.AltDAServerURL,
+			VerifyOnRead: true,
+		}
+	}
+
+	// Build P2P config through the same path as sysgo op-node setup.
+	fs := flag.NewFlagSet("", flag.ContinueOnError)
+	for _, f := range opNodeFlags.P2PFlags(opNodeFlags.EnvVarPrefix) {
+		require.NoError(f.Apply(fs))
+	}
+	require.NoError(fs.Set(opNodeFlags.AdvertiseIPName, "127.0.0.1"))
+	require.NoError(fs.Set(opNodeFlags.AdvertiseTCPPortName, "0"))
+	require.NoError(fs.Set(opNodeFlags.AdvertiseUDPPortName, "0"))
+	require.NoError(fs.Set(opNodeFlags.ListenIPName, "127.0.0.1"))
+	require.NoError(fs.Set(opNodeFlags.ListenTCPPortName, "0"))
+	require.NoError(fs.Set(opNodeFlags.ListenUDPPortName, "0"))
+	require.NoError(fs.Set(opNodeFlags.DiscoveryPathName, "memory"))
+	require.NoError(fs.Set(opNodeFlags.PeerstorePathName, "memory"))
+	require.NoError(fs.Set(opNodeFlags.BootnodesName, ""))
+
+	networkPrivKey, err := crypto.GenerateKey()
+	require.NoError(err)
+	networkPrivKeyHex := hex.EncodeToString(crypto.FromECDSA(networkPrivKey))
+	require.NoError(fs.Set(opNodeFlags.P2PPrivRawName, networkPrivKeyHex))
+
+	cliCtx := cli.NewContext(&cli.App{}, fs, nil)
+	var p2pSignerSetup p2p.SignerSetup
+	if cfg.IsSequencer {
+		p2pKey, err := keys.Secret(devkeys.SequencerP2PRole.Key(l2Net.ChainID().ToBig()))
+		require.NoError(err, "need p2p key for sequencer")
+		// Not a PreparedSigner: the node closes its signer on shutdown, and a
+		// PreparedSigner would hand the closed instance back to a restarted
+		// node, leaving it unable to sign gossip ("signer is closed").
+		p2pSignerSetup = &renewableP2PSignerSetup{priv: p2pKey}
+	}
+	p2pConfig, err := p2pcli.NewConfig(cliCtx, l2Net.rollupCfg.BlockTime)
+	require.NoError(err, "failed to load p2p config")
+	p2pConfig.NoDiscovery = cfg.NoDiscovery
+	// Devstack chain timestamps are synthetic: genesis is set in the past and the
+	// chain may lag many seconds behind wallclock during startup (or many minutes
+	// during long tests like dispute games). The production-default 60s gossip
+	// "too old" check then rejects otherwise-valid TestSequencer-produced blocks
+	// — surfacing as "validation failed" out of ts.Next at startup. Match the
+	// multichain devstack (see newDevstackP2PConfig) by loosening to 1 hour.
+	p2pConfig.GossipTimestampThreshold = time.Hour
+
+	nodeCfg := &config.Config{
+		L1: &config.L1EndpointConfig{
+			L1NodeAddr:       l1EL.UserRPC(),
+			L1TrustRPC:       false,
+			L1RPCKind:        sources.RPCKindDebugGeth,
+			RateLimit:        0,
+			BatchSize:        20,
+			HttpPollInterval: 100 * time.Millisecond,
+			MaxConcurrency:   10,
+			CacheSize:        0,
+		},
+		L1ChainConfig: l1Net.genesis.Config,
+		L2: &config.L2EndpointConfig{
+			L2EngineAddr:      l2EL.EngineRPC(),
+			L2EngineJWTSecret: jwtSecret,
+		},
+		L2FollowSource: &config.L2FollowSourceConfig{
+			L2RPCAddr: cfg.FollowSource,
+		},
+		Beacon: &config.L1BeaconEndpointConfig{
+			BeaconAddr: l1CL.beaconHTTPAddr,
+		},
+		Driver: driver.Config{
+			SequencerEnabled:   cfg.IsSequencer,
+			SequencerStopped:   startCfg.SequencerStopped,
+			SequencerConfDepth: 2,
+			VerifierConfDepth:  cfg.VerifierL1Confs,
+		},
+		Rollup:        *l2Net.rollupCfg,
+		DependencySet: startCfg.DependencySet,
+		P2PSigner:     p2pSignerSetup,
+		RPC: oprpc.CLIConfig{
+			ListenAddr:  "127.0.0.1",
+			ListenPort:  0,
+			EnableAdmin: true,
+		},
+		P2P:                         p2pConfig,
+		L1EpochPollInterval:         time.Second * 2,
+		RuntimeConfigReloadInterval: 0,
+		Tracer:                      nil,
+		Sync: nodeSync.Config{
+			SyncMode:                       syncMode,
+			SkipSyncStartCheck:             false,
+			SupportsPostFinalizationELSync: l2EngineKind.SupportsPostFinalizationELSync(),
+			L2FollowSourceEndpoint:         cfg.FollowSource,
+			// Mirror op-node/service.go: a follow-mode sequencer needs a single
+			// initial engine reset to trigger block building (TryInitialResetEngineForSequencer).
+			NeedInitialResetEngine: cfg.IsSequencer && cfg.FollowSource != "",
+			OffsetELSafe:           cfg.OffsetELSafe,
+		},
+		ConfigPersistence:               config.DisabledConfigPersistence{},
+		Metrics:                         opmetrics.CLIConfig{},
+		Pprof:                           oppprof.CLIConfig{},
+		SafeDBPath:                      cfg.SafeDBPath,
+		Cancel:                          nil,
+		ConductorEnabled:                false,
+		ConductorRpc:                    nil,
+		ConductorRpcTimeout:             0,
+		AltDA:                           altDACfg,
+		IgnoreMissingPectraBlobSchedule: false,
+		ExperimentalOPStackAPI:          true,
+	}
+	if cfg.ConductorRPC != "" {
+		require.Positive(cfg.ConductorRPCTimeout, "conductor RPC timeout must be positive")
+		nodeCfg.ConductorEnabled = true
+		nodeCfg.ConductorRpcTimeout = cfg.ConductorRPCTimeout
+		nodeCfg.ConductorRpc = func(context.Context) (string, error) {
+			return cfg.ConductorRPC, nil
+		}
+	}
+	l2CL := &OpNode{
+		name:     startCfg.Key,
+		opNode:   nil,
+		cfg:      nodeCfg,
+		syncMode: syncMode,
+		p:        t,
+		logger:   logger,
+		clock:    clock.SystemClock,
+	}
+	l2CL.Start()
+	t.Cleanup(l2CL.Stop)
+	return l2CL
+}
+
+func copyControlRPCMap(in map[eth.ChainID]string) map[eth.ChainID]string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[eth.ChainID]string, len(in))
+	for chainID, endpoint := range in {
+		out[chainID] = endpoint
+	}
+	return out
+}

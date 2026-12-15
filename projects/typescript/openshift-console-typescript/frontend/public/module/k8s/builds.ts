@@ -1,0 +1,38 @@
+import * as _ from 'lodash';
+import { BuildModel, BuildConfigModel } from '../../models';
+import { k8sCreate } from '.';
+
+const BUILD_NUMBER_ANNOTATION = 'openshift.io/build.number';
+
+export enum BuildPhase {
+  Cancelled = 'Cancelled',
+  Complete = 'Complete',
+  Error = 'Error',
+  Failed = 'Failed',
+  New = 'New',
+  Pending = 'Pending',
+  Running = 'Running',
+}
+
+const createBuildRequest = (obj, model, subresource) => {
+  const req = {
+    kind: 'BuildRequest',
+    apiVersion: 'build.openshift.io/v1',
+    metadata: _.pick(obj.metadata, ['name', 'namespace']),
+  };
+  const opts = {
+    name: obj.metadata.name,
+    path: subresource,
+  };
+  return k8sCreate(model, req, opts);
+};
+
+export const startBuild = (buildConfig) =>
+  createBuildRequest(buildConfig, BuildConfigModel, 'instantiate');
+
+export const cloneBuild = (build) => createBuildRequest(build, BuildModel, 'clone');
+
+export const getBuildNumber = (build) => {
+  const buildNumber = _.get(build, ['metadata', 'annotations', BUILD_NUMBER_ANNOTATION]);
+  return !!buildNumber && parseInt(buildNumber, 10);
+};

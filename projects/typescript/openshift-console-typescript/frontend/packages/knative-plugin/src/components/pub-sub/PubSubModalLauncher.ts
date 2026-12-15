@@ -1,0 +1,40 @@
+import { getLaunchPubSubModalRef } from './pub-sub-state';
+
+// Imperative API for non-React contexts (topology connectors)
+// Uses the launcher from OverlayProvider context to ensure proper accessibility
+export const addPubSubConnectionModal = (props) =>
+  import('./PubSubController' /* webpackChunkName: "pub-sub-connectors" */).then((m) => {
+    const launchPubSubModalRef = getLaunchPubSubModalRef();
+    if (!launchPubSubModalRef) {
+      console.error(
+        'PubSub modal launcher not initialized. Make sure SyncPubSubModalLauncher is rendered in the topology component tree.',
+      );
+      return Promise.reject(new Error('Modal launcher not available'));
+    }
+
+    return new Promise<void>((resolve, reject) => {
+      let settled = false;
+
+      const wrappedResolve = () => {
+        if (!settled) {
+          settled = true;
+          resolve();
+        }
+      };
+
+      const wrappedReject = (error: Error) => {
+        if (!settled) {
+          settled = true;
+          reject(error);
+        }
+      };
+
+      launchPubSubModalRef(m.PubSubModalOverlay, {
+        ...props,
+        close: wrappedResolve,
+        cancel: () => wrappedReject(new Error('User cancelled')),
+        // Handle overlay dismissal (ESC key, click outside, etc.)
+        onOverlayClose: () => wrappedReject(new Error('User cancelled via overlay')),
+      });
+    });
+  });

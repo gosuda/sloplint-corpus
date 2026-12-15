@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/google/promises
+rev: f4a19a3c313dc2616c70bb49d29a799fb16be837
+retrieved: 2026-12-16
+spdx: Apache-2.0
+subset: Sources/FBLPromises/FBLPromise+All.m, Sources/FBLPromises/FBLPromise+Always.m, Sources/FBLPromises/FBLPromise+Any.m, Sources/FBLPromises/FBLPromise+Async.m, Sources/FBLPromises/FBLPromise+Await.m, Sources/FBLPromises/FBLPromise+Catch.m, Sources/FBLPromises/FBLPromise+Delay.m, Sources/FBLPromises/FBLPromise+Do.m, Sources/FBLPromises/FBLPromise+Race.m, Sources/FBLPromises/FBLPromise+Recover.m, Sources/FBLPromises/FBLPromise+Reduce.m, Sources/FBLPromises/FBLPromise+Retry.m, Sources/FBLPromises/FBLPromise+Testing.m, Sources/FBLPromises/FBLPromise+Then.m, Sources/FBLPromises/FBLPromise+Timeout.m, Sources/FBLPromises/FBLPromise+Validate.m, Sources/FBLPromises/FBLPromise+Wrap.m, Sources/FBLPromises/FBLPromise.m, Sources/FBLPromises/FBLPromiseError.m, Sources/FBLPromisesTestHelpers/FBLPromisesTestInteroperability.m, Tests/FBLPromisesInteroperabilityTests/FBLPromise+CatchInteroperabilityTests.m, Tests/FBLPromisesInteroperabilityTests/FBLPromise+ThenInteroperabilityTests.m, Tests/FBLPromisesPerformanceTests/FBLPromise+ThenPerformanceTests.m, Tests/FBLPromisesTests/FBLPromise+AllTests.m, Tests/FBLPromisesTests/FBLPromise+AlwaysTests.m, Tests/FBLPromisesTests/FBLPromise+AnyTests.m, Tests/FBLPromisesTests/FBLPromise+AsyncTests.m, Tests/FBLPromisesTests/FBLPromise+AwaitTests.m, Tests/FBLPromisesTests/FBLPromise+CatchTests.m, Tests/FBLPromisesTests/FBLPromise+DelayTests.m, Tests/FBLPromisesTests/FBLPromise+DoTests.m, Tests/FBLPromisesTests/FBLPromise+RaceTests.m, Tests/FBLPromisesTests/FBLPromise+RecoverTests.m, Tests/FBLPromisesTests/FBLPromise+ReduceTests.m, Tests/FBLPromisesTests/FBLPromise+RetryTests.m, Tests/FBLPromisesTests/FBLPromise+ThenTests.m, Tests/FBLPromisesTests/FBLPromise+TimeoutTests.m, Tests/FBLPromisesTests/FBLPromise+ValidateTests.m, Tests/FBLPromisesTests/FBLPromise+WrapTests.m, Tests/FBLPromisesTests/FBLPromiseTests.m
+added_by: sloplint-corpus
+reason: google/promises objc source for syntax and diagnostic coverage
+modifications: unmodified subset copy

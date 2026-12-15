@@ -1,0 +1,60 @@
+import type { FC } from 'react';
+import {
+  DescriptionListDescription,
+  DescriptionListGroup,
+  DescriptionListTerm,
+  Grid,
+  GridItem,
+} from '@patternfly/react-core';
+import { useTranslation } from 'react-i18next';
+import { ResourceEventStream } from '@console/internal/components/events';
+import type { DetailsPageProps } from '@console/internal/components/factory';
+import { DetailsPage } from '@console/internal/components/factory';
+import { ResourceSummary } from '@console/internal/components/utils/details-page';
+import { SectionHeading } from '@console/internal/components/utils/headings';
+import { navFactory } from '@console/internal/components/utils/horizontal-nav';
+import type { VolumeSnapshotClassKind } from '@console/internal/module/k8s';
+import PaneBody from '@console/shared/src/components/layout/PaneBody';
+
+const { editYaml, events } = navFactory;
+
+const Details: FC<DetailsProps> = ({ obj }) => {
+  const { t } = useTranslation('console-app');
+  return (
+    <PaneBody>
+      <SectionHeading text={t('VolumeSnapshotClass details')} />
+      <Grid hasGutter>
+        <GridItem md={6}>
+          <ResourceSummary resource={obj}>
+            <DescriptionListGroup>
+              <DescriptionListTerm>{t('Driver')}</DescriptionListTerm>
+              <DescriptionListDescription>{obj?.driver}</DescriptionListDescription>
+            </DescriptionListGroup>
+            <DescriptionListGroup>
+              <DescriptionListTerm>{t('Deletion policy')}</DescriptionListTerm>
+              <DescriptionListDescription>{obj?.deletionPolicy}</DescriptionListDescription>
+            </DescriptionListGroup>
+          </ResourceSummary>
+        </GridItem>
+      </Grid>
+    </PaneBody>
+  );
+};
+
+export const VolumeSnapshotClassDetailsPage: FC<DetailsPageProps> = (props) => {
+  const pages = [
+    {
+      href: '',
+      // t('console-app~Details')
+      nameKey: 'console-app~Details',
+      component: Details,
+    },
+    editYaml(),
+    events(ResourceEventStream),
+  ];
+  return <DetailsPage {...props} pages={pages} />;
+};
+
+type DetailsProps = {
+  obj: VolumeSnapshotClassKind;
+};
