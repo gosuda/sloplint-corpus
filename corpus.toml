@@ -61312,3 +61312,17 @@ added_by = "sloplint-corpus"
 added_on = "2026-12-14"
 reason = "zio/zio typescript source for syntax and diagnostic coverage"
 notice_present_upstream = false
+
+[[project]]
+name = "cert-manager-cert-manager-bash"
+language = "bash"
+url = "https://github.com/cert-manager/cert-manager"
+rev = "81a4be03153ef9f5dd391b19f0c3da59e87d961a"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["hack/k8s-codegen.sh", "make/config/lib.sh"]
+tree_hash = "sha256:5bbb7a13424922ef5bf1fd29027fd2876118c3c1d493b5f6e454a0d566b80b49"
+added_by = "sloplint-corpus"
+added_on = "2026-12-15"
+reason = "cert-manager/cert-manager bash source for syntax and diagnostic coverage"
+notice_present_upstream = false
