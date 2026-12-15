@@ -1,0 +1,174 @@
+/*
+Copyright 2020 The Kubernetes Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+// Package util contains common tools for flavorgen.
+package util
+
+import (
+	"reflect"
+	"regexp"
+
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	utilyaml "sigs.k8s.io/cluster-api/util/yaml"
+
+	"sigs.k8s.io/cluster-api-provider-vsphere/packaging/flavorgen/flavors/env"
+)
+
+type Replacement struct {
+	Kind      string
+	Name      string
+	Value     any
+	FieldPath []string
+}
+
+var (
+	DefaultReplacements = []Replacement{
+		{
+			Kind:      "KubeadmControlPlane",
+			Name:      "${CLUSTER_NAME}",
+			Value:     env.ControlPlaneMachineCountVar,
+			FieldPath: []string{"spec", "replicas"},
+		},
+		{
+			Kind:      "MachineDeployment",
+			Name:      "${CLUSTER_NAME}-md-0",
+			Value:     env.WorkerMachineCountVar,
+			FieldPath: []string{"spec", "replicas"},
+		},
+		{
+			Kind:      "MachineDeployment",
+			Name:      "${CLUSTER_NAME}-md-0",
+			Value:     map[string]any{},
+			FieldPath: []string{"spec", "selector", "matchLabels"},
+		},
+		{
+			Kind:      "VSphereCluster",
+			Name:      "${CLUSTER_NAME}",
+			Value:     env.ControlPlaneEndpointPortVar,
+			FieldPath: []string{"spec", "controlPlaneEndpoint", "port"},
+		},
+	}
+
+	stringVars = []string{
+		regexVar(env.ClusterNameVar),
+		regexVar(env.ClusterClassNameVar),
+		regexVar(env.ClusterNameVar + env.MachineDeploymentNameSuffix),
+		regexVar(env.NamespaceVar),
+		regexVar(env.KubernetesVersionVar),
+		regexVar(env.VSphereFolderVar),
+		regexVar(env.VSphereResourcePoolVar),
+		regexVar(env.VSphereSSHAuthorizedKeysVar),
+		regexVar(env.VSphereDataCenterVar),
+		regexVar(env.VSphereDatastoreVar),
+		regexVar(env.VSphereNetworkVar),
+		regexVar(env.VSphereServerVar),
+		regexVar(env.VSphereTemplateVar),
+		regexVar(env.VSphereStoragePolicyVar),
+		regexVar(env.VSphereThumbprint),
+	}
+
+	stringVarsDouble = []string{
+		regexVar(env.VSphereUsername),
+		regexVar(env.VSpherePassword),
+	}
+)
+
+func regexVar(str string) string {
+	return "((?m:\\" + str + "$))"
+}
+
+func GenerateObjectYAML(obj runtime.Object, replacements []Replacement) string {
+	data, err := toUnstructured(obj, obj.GetObjectKind().GroupVersionKind())
+	if err != nil {
+		panic(err)
+	}
+
+	for _, v := range replacements {
+		if v.Name == data.GetName() && v.Kind == data.GetKind() {
+			if err := unstructured.SetNestedField(data.Object, v.Value, v.FieldPath...); err != nil {
+				panic(err)
+			}
+		}
+	}
+	// In the future, if we need to replace nested slice for some other reason,
+	// we could consider creating another utility for it and move this out.
+	if data.GetKind() == "Cluster" {
+		path := []string{"spec", "topology", "workers", "machineDeployments"}
+		slice, found, err := unstructured.NestedSlice(data.Object, path...)
+		if found && err == nil {
+			slice[0].(map[string]any)["replicas"] = env.WorkerMachineCountVar
+			_ = unstructured.SetNestedSlice(data.Object, slice, path...)
+		}
+	}
+
+	bytes, err := utilyaml.FromUnstructured([]unstructured.Unstructured{*data})
+	if err != nil {
+		panic(err)
+	}
+
+	str := string(bytes)
+
+	for _, s := range stringVars {
+		regex := regexp.MustCompile(s)
+		if err != nil {
+			panic(err)
+		}
+		str = regex.ReplaceAllString(str, "'$1'")
+	}
+	for _, s := range stringVarsDouble {
+		regex := regexp.MustCompile(s)
+		if err != nil {
+			panic(err)
+		}
+		str = regex.ReplaceAllString(str, "\"$1\"")
+	}
+
+	return str
+}
+
+func GenerateManifestYaml(objs []runtime.Object, replacements []Replacement) string {
+	bytes := [][]byte{} //nolint:prealloc
+	for _, o := range objs {
+		bytes = append(bytes, []byte(GenerateObjectYAML(o, replacements)))
+	}
+
+	return string(utilyaml.JoinYaml(bytes...))
+}
+
+func TypeToKind(i any) string {
+	return reflect.ValueOf(i).Elem().Type().Name()
+}
+
+// toUnstructured converts an object to Unstructured.
+// We have to pass in a gvk as we can't rely on GVK being set in a runtime.Object.
+func toUnstructured(obj runtime.Object, gvk schema.GroupVersionKind) (*unstructured.Unstructured, error) {
+	// If the incoming object is already unstructured, perform a deep copy first
+	// otherwise DefaultUnstructuredConverter ends up returning the inner map without
+	// making a copy.
+	if _, ok := obj.(runtime.Unstructured); ok {
+		obj = obj.DeepCopyObject()
+	}
+	rawMap, err := runtime.DefaultUnstructuredConverter.ToUnstructured(obj)
+	if err != nil {
+		return nil, err
+	}
+	u := &unstructured.Unstructured{Object: rawMap}
+	u.SetGroupVersionKind(gvk)
+
+	return u, nil
+}
