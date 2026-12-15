@@ -1,0 +1,74 @@
+package capimanager
+
+import (
+	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
+	component "github.com/openshift/hypershift/support/controlplane-component"
+)
+
+const (
+	ComponentName = "cluster-api"
+)
+
+var _ component.ComponentOptions = &CAPIManagerOptions{}
+
+type CAPIManagerOptions struct {
+	imageOverride string
+	// usesBackwardCompatibleImage is set when imageOverride is the
+	// backward-compatible image pinned by the HyperShift Operator (as opposed
+	// to a user-provided override), so the deployment args can be adapted to
+	// the pinned image's capabilities.
+	usesBackwardCompatibleImage bool
+}
+
+// IsRequestServing implements controlplanecomponent.ComponentOptions.
+func (c *CAPIManagerOptions) IsRequestServing() bool {
+	return false
+}
+
+// MultiZoneSpread implements controlplanecomponent.ComponentOptions.
+func (c *CAPIManagerOptions) MultiZoneSpread() bool {
+	return false
+}
+
+// NeedsManagementKASAccess implements controlplanecomponent.ComponentOptions.
+func (c *CAPIManagerOptions) NeedsManagementKASAccess() bool {
+	return true
+}
+
+func NewComponent(imageOverride string, usesBackwardCompatibleImage bool) component.ControlPlaneComponent {
+	capi := &CAPIManagerOptions{
+		imageOverride:               imageOverride,
+		usesBackwardCompatibleImage: usesBackwardCompatibleImage,
+	}
+
+	return component.NewDeploymentComponent(ComponentName, capi).
+		WithAdaptFunction(capi.adaptDeployment).
+		WithPredicate(predicate).
+		WithManifestAdapter(
+			"role.yaml",
+			component.SetHostedClusterAnnotation(),
+		).
+		WithManifestAdapter(
+			"rolebinding.yaml",
+			component.SetHostedClusterAnnotation(),
+		).
+		WithManifestAdapter(
+			"serviceaccount.yaml",
+			component.SetHostedClusterAnnotation(),
+		).
+		WithManifestAdapter(
+			"webhook-tls-secret.yaml",
+			component.WithAdaptFunction(adaptWebhookTLSSecret),
+			component.ReconcileExisting(),
+		).
+		WithManifestAdapter(
+			"podmonitor.yaml",
+			component.WithAdaptFunction(adaptPodMonitor),
+		).
+		Build()
+}
+
+func predicate(cpContext component.WorkloadContext) (bool, error) {
+	_, disable := cpContext.HCP.Annotations[hyperv1.DisableMachineManagement]
+	return !disable, nil
+}

@@ -1,0 +1,434 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+#[cfg(feature = "async")]
+mod r#async;
+mod capability;
+mod layer;
+mod lister;
+mod metadata;
+mod options;
+mod reader;
+mod types;
+mod writer;
+
+#[cfg(feature = "testing")]
+mod test_support;
+
+#[cfg(test)]
+mod options_test;
+
+pub use layer::LayerBuilder;
+
+use std::collections::HashMap;
+use std::sync::LazyLock;
+
+use anyhow::Result;
+use lister::Lister;
+use opendal as od;
+use reader::Reader;
+use writer::Writer;
+
+static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+});
+
+#[cxx::bridge(namespace = "opendal::ffi")]
+mod ffi {
+    struct HashMapValue {
+        key: String,
+        value: String,
+    }
+
+    #[cxx_name = "SeekDir"]
+    enum SeekFrom {
+        Start = 0,
+        Current = 1,
+        End = 2,
+    }
+
+    struct OptionalEntry {
+        has_value: bool,
+        value: Entry,
+    }
+
+    struct Entry {
+        path: String,
+    }
+
+    // Generated from core by `dev/src/generate/cpp.rs`; see src/capability.rs.
+    unsafe extern "C++" {
+        include!("opendal-cpp/src/capability.rs.h");
+        type Capability = crate::capability::ffi::Capability;
+        type Hints = crate::capability::ffi::Hints;
+    }
+
+    // Generated from core by `dev/src/generate/cpp.rs`; see src/metadata.rs.
+    unsafe extern "C++" {
+        include!("opendal-cpp/src/metadata.rs.h");
+        #[namespace = "opendal::ffi::metadata"]
+        type Metadata = crate::metadata::ffi::Metadata;
+    }
+
+    // Generated from core by `dev/src/generate/cpp.rs`; see src/options.rs.
+    unsafe extern "C++" {
+        include!("opendal-cpp/src/options.rs.h");
+        #[namespace = "opendal::ffi::options"]
+        type FfiListOptions = crate::options::ffi::FfiListOptions;
+        #[namespace = "opendal::ffi::options"]
+        type FfiStatOptions = crate::options::ffi::FfiStatOptions;
+        #[namespace = "opendal::ffi::options"]
+        type FfiDeleteOptions = crate::options::ffi::FfiDeleteOptions;
+        #[namespace = "opendal::ffi::options"]
+        type FfiReadOptions = crate::options::ffi::FfiReadOptions;
+        #[namespace = "opendal::ffi::options"]
+        type FfiReaderOptions = crate::options::ffi::FfiReaderOptions;
+        #[namespace = "opendal::ffi::options"]
+        type FfiWriteOptions = crate::options::ffi::FfiWriteOptions;
+        #[namespace = "opendal::ffi::options"]
+        type FfiCopyOptions = crate::options::ffi::FfiCopyOptions;
+        #[namespace = "opendal::ffi::options"]
+        type FfiRenameOptions = crate::options::ffi::FfiRenameOptions;
+    }
+
+    extern "Rust" {
+        type Operator;
+        type Reader;
+        type Lister;
+        type Writer;
+        type LayerBuilder;
+
+        fn layer_builder_new() -> Box<LayerBuilder>;
+        fn add_timeout(self: &mut LayerBuilder, timeout_ns: u64, io_timeout_ns: u64);
+        fn add_retry(
+            self: &mut LayerBuilder,
+            jitter: bool,
+            factor: f32,
+            min_delay_ns: u64,
+            max_delay_ns: u64,
+            max_times: u64,
+        );
+
+        // cxx::UniquePtr isn't yet supported in stable Rust. We'll adopt it once support becomes available
+        fn new_operator(
+            scheme: &str,
+            configs: Vec<HashMapValue>,
+            layers: &LayerBuilder,
+        ) -> Result<*mut Operator>;
+        unsafe fn delete_operator(op: *mut Operator);
+
+        fn read(self: &Operator, path: &str) -> Result<Vec<u8>>;
+        fn read_options(self: &Operator, path: &str, opts: FfiReadOptions) -> Result<Vec<u8>>;
+        fn write(self: &Operator, path: &str, bs: &[u8]) -> Result<()>;
+        fn write_options(
+            self: &Operator,
+            path: &str,
+            bs: &[u8],
+            opts: FfiWriteOptions,
+        ) -> Result<()>;
+        fn exists(self: &Operator, path: &str) -> Result<bool>;
+        fn create_dir(self: &Operator, path: &str) -> Result<()>;
+        fn copy(self: &Operator, src: &str, dst: &str) -> Result<()>;
+        fn copy_options(self: &Operator, src: &str, dst: &str, opts: FfiCopyOptions) -> Result<()>;
+        fn rename(self: &Operator, src: &str, dst: &str) -> Result<()>;
+        fn rename_options(
+            self: &Operator,
+            src: &str,
+            dst: &str,
+            opts: FfiRenameOptions,
+        ) -> Result<()>;
+        fn remove(self: &Operator, path: &str) -> Result<()>;
+        fn remove_options(self: &Operator, path: &str, opts: FfiDeleteOptions) -> Result<()>;
+        fn remove_all(self: &Operator, paths: Vec<String>) -> Result<()>;
+        fn stat(self: &Operator, path: &str) -> Result<Metadata>;
+        fn stat_options(self: &Operator, path: &str, opts: FfiStatOptions) -> Result<Metadata>;
+        fn list(self: &Operator, path: &str) -> Result<Vec<Entry>>;
+        fn list_options(self: &Operator, path: &str, opts: FfiListOptions) -> Result<Vec<Entry>>;
+        fn reader(self: &Operator, path: &str) -> Result<*mut Reader>;
+        fn reader_options(
+            self: &Operator,
+            path: &str,
+            opts: FfiReaderOptions,
+        ) -> Result<*mut Reader>;
+        fn lister(self: &Operator, path: &str) -> Result<*mut Lister>;
+        fn lister_options(self: &Operator, path: &str, opts: FfiListOptions)
+        -> Result<*mut Lister>;
+        fn writer(self: &Operator, path: &str) -> Result<*mut Writer>;
+        fn writer_options(
+            self: &Operator,
+            path: &str,
+            opts: FfiWriteOptions,
+        ) -> Result<*mut Writer>;
+        fn info(self: &Operator) -> Result<Capability>;
+        fn hints(self: &Operator) -> Result<Hints>;
+
+        unsafe fn delete_reader(reader: *mut Reader);
+        fn read(self: &mut Reader, buf: &mut [u8]) -> Result<usize>;
+        fn read_at(self: &Reader, buf: &mut [u8], offset: u64) -> Result<usize>;
+        fn seek(self: &mut Reader, offset: i64, dir: SeekFrom) -> Result<u64>;
+
+        unsafe fn delete_writer(writer: *mut Writer);
+        fn write(self: &mut Writer, bs: &[u8]) -> Result<()>;
+        fn flush(self: &mut Writer) -> Result<()>;
+        fn close(self: &mut Writer) -> Result<()>;
+
+        unsafe fn delete_lister(lister: *mut Lister);
+        fn next(self: &mut Lister) -> Result<OptionalEntry>;
+
+        #[cfg(feature = "testing")]
+        fn new_test_hanging_operator(layers: &LayerBuilder) -> Result<*mut Operator>;
+        #[cfg(feature = "testing")]
+        fn new_test_retryable_operator(layers: &LayerBuilder) -> Result<*mut Operator>;
+        #[cfg(feature = "testing")]
+        fn test_retryable_attempt_count() -> u64;
+        #[cfg(feature = "testing")]
+        fn new_test_content_language_operator(
+            path: &str,
+            content_language: &str,
+        ) -> Result<*mut Operator>;
+    }
+}
+
+pub struct Operator(od::blocking::Operator);
+
+fn into_blocking_operator(op: od::Operator) -> Result<Operator> {
+    let runtime =
+        tokio::runtime::Handle::try_current().unwrap_or_else(|_| RUNTIME.handle().clone());
+    let _guard = runtime.enter();
+    Ok(Operator(od::blocking::Operator::new(op)?))
+}
+
+fn layer_builder_new() -> Box<LayerBuilder> {
+    Box::new(LayerBuilder::new())
+}
+
+fn new_operator(
+    scheme: &str,
+    configs: Vec<ffi::HashMapValue>,
+    layers: &LayerBuilder,
+) -> Result<*mut Operator> {
+    let map: HashMap<String, String> = configs
+        .into_iter()
+        .map(|value| (value.key, value.value))
+        .collect();
+
+    od::install_default();
+
+    let op = od::Operator::via_iter(scheme, map)?;
+    let op = layers.apply(op);
+    let op = into_blocking_operator(op)?;
+
+    let op = Box::into_raw(Box::new(op));
+
+    Ok(op)
+}
+
+#[cfg(feature = "testing")]
+fn new_test_hanging_operator(layers: &LayerBuilder) -> Result<*mut Operator> {
+    test_support::new_hanging_operator(layers)
+}
+
+#[cfg(feature = "testing")]
+fn new_test_retryable_operator(layers: &LayerBuilder) -> Result<*mut Operator> {
+    test_support::new_retryable_operator(layers)
+}
+
+#[cfg(feature = "testing")]
+fn test_retryable_attempt_count() -> u64 {
+    test_support::retryable_attempt_count() as u64
+}
+
+#[cfg(feature = "testing")]
+fn new_test_content_language_operator(path: &str, content_language: &str) -> Result<*mut Operator> {
+    test_support::new_content_language_operator(path, content_language)
+}
+
+unsafe fn delete_operator(op: *mut Operator) {
+    if !op.is_null() {
+        unsafe {
+            drop(Box::from_raw(op));
+        }
+    }
+}
+
+unsafe fn delete_reader(reader: *mut Reader) {
+    if !reader.is_null() {
+        unsafe {
+            drop(Box::from_raw(reader));
+        }
+    }
+}
+
+unsafe fn delete_writer(writer: *mut Writer) {
+    if !writer.is_null() {
+        unsafe {
+            drop(Box::from_raw(writer));
+        }
+    }
+}
+
+unsafe fn delete_lister(lister: *mut Lister) {
+    if !lister.is_null() {
+        unsafe {
+            drop(Box::from_raw(lister));
+        }
+    }
+}
+
+impl Operator {
+    fn read(&self, path: &str) -> Result<Vec<u8>> {
+        Ok(self.0.read(path)?.to_vec())
+    }
+
+    fn read_options(&self, path: &str, opts: ffi::FfiReadOptions) -> Result<Vec<u8>> {
+        Ok(self.0.read_options(path, opts.try_into()?)?.to_vec())
+    }
+
+    fn write(&self, path: &str, bs: &[u8]) -> Result<()> {
+        Ok(self.0.write(path, bs.to_vec()).map(|_| ())?)
+    }
+
+    fn write_options(&self, path: &str, bs: &[u8], opts: ffi::FfiWriteOptions) -> Result<()> {
+        Ok(self
+            .0
+            .write_options(path, bs.to_vec(), opts.into())
+            .map(|_| ())?)
+    }
+
+    fn exists(&self, path: &str) -> Result<bool> {
+        Ok(self.0.exists(path)?)
+    }
+
+    fn create_dir(&self, path: &str) -> Result<()> {
+        Ok(self.0.create_dir(path)?)
+    }
+
+    fn copy(&self, src: &str, dst: &str) -> Result<()> {
+        self.0.copy(src, dst)?;
+        Ok(())
+    }
+
+    fn copy_options(&self, src: &str, dst: &str, opts: ffi::FfiCopyOptions) -> Result<()> {
+        self.0.copy_options(src, dst, opts.into())?;
+        Ok(())
+    }
+
+    fn rename(&self, src: &str, dst: &str) -> Result<()> {
+        Ok(self.0.rename(src, dst)?)
+    }
+
+    fn rename_options(&self, src: &str, dst: &str, opts: ffi::FfiRenameOptions) -> Result<()> {
+        Ok(self.0.rename_options(src, dst, opts.into())?)
+    }
+
+    // We can't name it to delete because it's a keyword in C++
+    fn remove(&self, path: &str) -> Result<()> {
+        Ok(self.0.delete(path)?)
+    }
+
+    fn remove_options(&self, path: &str, opts: ffi::FfiDeleteOptions) -> Result<()> {
+        Ok(self.0.delete_options(path, opts.into())?)
+    }
+
+    fn remove_all(&self, paths: Vec<String>) -> Result<()> {
+        Ok(self.0.delete_iter(paths)?)
+    }
+
+    fn stat(&self, path: &str) -> Result<ffi::Metadata> {
+        Ok(self.0.stat(path)?.into())
+    }
+
+    fn stat_options(&self, path: &str, opts: ffi::FfiStatOptions) -> Result<ffi::Metadata> {
+        Ok(self.0.stat_options(path, opts.try_into()?)?.into())
+    }
+
+    fn list(&self, path: &str) -> Result<Vec<ffi::Entry>> {
+        Ok(self.0.list(path)?.into_iter().map(Into::into).collect())
+    }
+
+    fn list_options(&self, path: &str, opts: ffi::FfiListOptions) -> Result<Vec<ffi::Entry>> {
+        Ok(self
+            .0
+            .list_options(path, opts.into())?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    }
+
+    fn reader(&self, path: &str) -> Result<*mut Reader> {
+        let meta = self.0.stat(path)?;
+        let reader = Box::into_raw(Box::new(Reader::new(
+            self.0.reader(path)?,
+            meta.content_length(),
+        )));
+        Ok(reader)
+    }
+
+    fn reader_options(&self, path: &str, opts: ffi::FfiReaderOptions) -> Result<*mut Reader> {
+        let opts: od::options::ReaderOptions = opts.try_into()?;
+        let content_length = match opts.content_length_hint {
+            Some(v) => v,
+            None => {
+                let stat_opts = od::options::StatOptions {
+                    version: opts.version.clone(),
+                    if_match: opts.if_match.clone(),
+                    if_none_match: opts.if_none_match.clone(),
+                    if_modified_since: opts.if_modified_since,
+                    if_unmodified_since: opts.if_unmodified_since,
+                    ..Default::default()
+                };
+                self.0.stat_options(path, stat_opts)?.content_length()
+            }
+        };
+        let reader = Box::into_raw(Box::new(Reader::new(
+            self.0.reader_options(path, opts)?,
+            content_length,
+        )));
+        Ok(reader)
+    }
+
+    fn lister(&self, path: &str) -> Result<*mut Lister> {
+        let lister = Box::into_raw(Box::new(Lister(self.0.lister(path)?)));
+        Ok(lister)
+    }
+
+    fn lister_options(&self, path: &str, opts: ffi::FfiListOptions) -> Result<*mut Lister> {
+        let lister = Box::into_raw(Box::new(Lister(self.0.lister_options(path, opts.into())?)));
+        Ok(lister)
+    }
+
+    fn writer(&self, path: &str) -> Result<*mut Writer> {
+        let writer = Box::into_raw(Box::new(Writer(self.0.writer(path)?)));
+        Ok(writer)
+    }
+
+    fn writer_options(&self, path: &str, opts: ffi::FfiWriteOptions) -> Result<*mut Writer> {
+        let writer = Box::into_raw(Box::new(Writer(self.0.writer_options(path, opts.into())?)));
+        Ok(writer)
+    }
+
+    fn info(&self) -> Result<capability::ffi::Capability> {
+        Ok(self.0.info().capability().into())
+    }
+
+    fn hints(&self) -> Result<capability::ffi::Hints> {
+        Ok(self.0.info().hints().into())
+    }
+}

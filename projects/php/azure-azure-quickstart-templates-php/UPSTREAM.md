@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/Azure/azure-quickstart-templates
+rev: b19559673565b4a5cba65ded54e4a625df5b1ebd
+retrieved: 2026-12-16
+spdx: MIT
+subset: demos/memcached-multi-vm-ubuntu/cache_test.php
+added_by: sloplint-corpus
+reason: Azure/azure-quickstart-templates php source for syntax and diagnostic coverage
+modifications: unmodified subset copy

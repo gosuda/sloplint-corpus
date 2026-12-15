@@ -1,0 +1,157 @@
+// Copyright 2024 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package pd
+
+import (
+	"context"
+	"time"
+
+	"github.com/onsi/ginkgo/v2"
+	"github.com/onsi/gomega"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	"github.com/pingcap/tidb-operator/api/v2/core/v1alpha1"
+	metav1alpha1 "github.com/pingcap/tidb-operator/api/v2/meta/v1alpha1"
+	"github.com/pingcap/tidb-operator/v2/pkg/apicall"
+	"github.com/pingcap/tidb-operator/v2/pkg/runtime"
+	"github.com/pingcap/tidb-operator/v2/pkg/runtime/scope"
+	"github.com/pingcap/tidb-operator/v2/tests/e2e/data"
+	"github.com/pingcap/tidb-operator/v2/tests/e2e/framework"
+	"github.com/pingcap/tidb-operator/v2/tests/e2e/label"
+	"github.com/pingcap/tidb-operator/v2/tests/e2e/utils/cert"
+	"github.com/pingcap/tidb-operator/v2/tests/e2e/utils/waiter"
+)
+
+var _ = ginkgo.Describe("PD", label.PD, func() {
+	f := framework.New()
+	f.Setup()
+
+	ginkgo.Context("Basic", label.P0, func() {
+		ginkgo.It("support create PD with 1 replica", func(ctx context.Context) {
+			pdg := f.MustCreatePD(ctx, data.WithReplicas[scope.PDGroup](1))
+			f.WaitForPDGroupReady(ctx, pdg)
+		})
+
+		ginkgo.It("support create PD with 3 replica", func(ctx context.Context) {
+			pdg := f.MustCreatePD(ctx, data.WithReplicas[scope.PDGroup](3))
+			f.WaitForPDGroupReady(ctx, pdg)
+		})
+	})
+
+	ginkgo.Context("Scale and Update", label.P0, func() {
+		ginkgo.It("support rolling update PD by change config file", label.Update, func(ctx context.Context) {
+			pdg := f.MustCreatePD(ctx, data.WithReplicas[scope.PDGroup](3))
+			f.WaitForPDGroupReady(ctx, pdg)
+
+			nctx, cancel := context.WithCancel(ctx)
+			done := framework.AsyncWaitPodsRollingUpdateOnce[scope.PDGroup](nctx, f, pdg, 3, false)
+			defer func() { <-done }()
+			defer cancel()
+
+			changeTime := time.Now()
+			ginkgo.By("Change config of the PDGroup")
+			patch := client.MergeFrom(pdg.DeepCopy())
+			pdg.Spec.Template.Spec.Config = `log.level = 'warn'`
+			f.Must(f.Client.Patch(ctx, pdg, patch))
+
+			f.Must(waiter.WaitForPodsRecreated(ctx, f.Client, runtime.FromPDGroup(pdg), changeTime, waiter.LongTaskTimeout))
+			f.WaitForPDGroupReady(ctx, pdg)
+		})
+	})
+
+	ginkgo.Context("Suspend", label.P0, label.Suspend, func() {
+		ginkgo.It("support suspend and resume PD", func(ctx context.Context) {
+			pdg := f.MustCreatePD(ctx, data.WithReplicas[scope.PDGroup](3))
+			f.WaitForPDGroupReadyAndNotSuspended(ctx, pdg)
+
+			patch := client.MergeFrom(f.Cluster.DeepCopy())
+			f.Cluster.Spec.SuspendAction = &v1alpha1.SuspendAction{
+				SuspendCompute: true,
+			}
+
+			ginkgo.By("Suspend cluster")
+			f.Must(f.Client.Patch(ctx, f.Cluster, patch))
+			f.WaitForPDGroupSuspended(ctx, pdg)
+
+			patch = client.MergeFrom(f.Cluster.DeepCopy())
+			f.Cluster.Spec.SuspendAction = nil
+
+			ginkgo.By("Resume cluster")
+			f.Must(f.Client.Patch(ctx, f.Cluster, patch))
+			f.WaitForPDGroupReadyAndNotSuspended(ctx, pdg)
+		})
+	})
+
+	// NOTE: this case is failed in e2e env because of the cgroup v2.
+	// Enable it if env is fixed.
+	ginkgo.PDescribeTableSubtree("PDReadyAPI", label.P1,
+		func(tls bool) {
+			// Setup cluster with UsePDReadyAPI feature gate and optionally TLS
+			if tls {
+				f.SetupCluster(
+					data.WithClusterTLSEnabled(),
+					data.WithFeatureGates(metav1alpha1.UsePDReadyAPI),
+				)
+			} else {
+				f.SetupCluster(data.WithFeatureGates(metav1alpha1.UsePDReadyAPI))
+			}
+
+			ginkgo.It("support create PD with UsePDReadyAPI feature gate enabled", func(ctx context.Context) {
+				if tls {
+					ginkgo.By("Installing TLS certificates")
+					ns := f.Namespace.Name
+					clusterName := f.Cluster.Name
+					f.Must(cert.InstallTiDBIssuer(ctx, f.Client, ns, clusterName))
+					f.Must(cert.InstallTiDBComponentsCertificates(ctx, f.Client, ns, clusterName, "pdg", "kvg", "dbg", "fg", "cg", "pg"))
+				}
+
+				ginkgo.By("Creating PD with UsePDReadyAPI feature gate enabled")
+				pdg := f.MustCreatePD(ctx, data.WithReplicas[scope.PDGroup](3))
+				kvg := f.MustCreateTiKV(ctx)
+				f.WaitForPDGroupReady(ctx, pdg)
+				f.WaitForTiKVGroupReady(ctx, kvg)
+
+				ginkgo.By("Verifying PD pods have correct readiness probe configuration")
+				pods, err := apicall.ListPods[scope.PDGroup](ctx, f.Client, pdg)
+				f.Must(err)
+
+				gomega.Expect(len(pods)).To(gomega.Equal(3), "Should have 3 PD pods")
+				for _, pod := range pods {
+					gomega.Expect(pod.Spec.Containers).To(gomega.HaveLen(1), "PD pod should have 1 container")
+					probe := pod.Spec.Containers[0].ReadinessProbe
+					gomega.Expect(probe).ToNot(gomega.BeNil(), "PD container should have readiness probe")
+					gomega.Expect(probe.Exec).ToNot(gomega.BeNil(), "Readiness probe should use Exec action")
+					gomega.Expect(probe.Exec.Command).To(gomega.ContainElement("curl"), "Should use curl command")
+					gomega.Expect(probe.Exec.Command).To(gomega.ContainElement(gomega.ContainSubstring("/pd/api/v2/ready")), "Should probe /pd/api/v2/ready endpoint")
+				}
+
+				ginkgo.By("Trigger a rolling update")
+				patch := client.MergeFrom(pdg.DeepCopy())
+				pdg.Spec.Template.Spec.Config = `log.level = 'warn'`
+				f.Must(f.Client.Patch(ctx, pdg, patch))
+				f.Must(waiter.WaitForPodsRecreated(ctx, f.Client, runtime.FromPDGroup(pdg), time.Now(), waiter.LongTaskTimeout))
+				f.WaitForPDGroupReady(ctx, pdg)
+			})
+		},
+		func(tls bool) string {
+			if tls {
+				return "TLS"
+			}
+			return "NO TLS"
+		},
+		ginkgo.Entry(nil, false),
+		ginkgo.Entry(nil, label.FeatureTLS, true),
+	)
+})

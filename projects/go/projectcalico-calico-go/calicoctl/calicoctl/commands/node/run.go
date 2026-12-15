@@ -1,0 +1,449 @@
+// Copyright (c) 2016-2019 Tigera, Inc. All rights reserved.
+
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package node
+
+import (
+	"bufio"
+	"errors"
+	"fmt"
+	gonet "net"
+	"os"
+	"os/exec"
+	"regexp"
+	"strings"
+	"time"
+
+	log "github.com/sirupsen/logrus"
+
+	"github.com/projectcalico/calico/calicoctl/calicoctl/commands/argutils"
+	"github.com/projectcalico/calico/calicoctl/calicoctl/commands/clientmgr"
+	"github.com/projectcalico/calico/libcalico-go/lib/apiconfig"
+	"github.com/projectcalico/calico/libcalico-go/lib/names"
+	"github.com/projectcalico/calico/libcalico-go/lib/net"
+)
+
+const (
+	ETCD_KEY_NODE_FILE                  = "/etc/calico/certs/key.pem"
+	ETCD_CERT_NODE_FILE                 = "/etc/calico/certs/cert.crt"
+	ETCD_CA_CERT_NODE_FILE              = "/etc/calico/certs/ca_cert.crt"
+	FELIX_CONFIG_NODE_FILE              = "/etc/calico/felix.cfg"
+	AUTODETECTION_METHOD_FIRST          = "first-found"
+	AUTODETECTION_METHOD_CAN_REACH      = "can-reach="
+	AUTODETECTION_METHOD_INTERFACE      = "interface="
+	AUTODETECTION_METHOD_SKIP_INTERFACE = "skip-interface="
+)
+
+var (
+	checkLogTimeout = 10 * time.Second
+	backendMatch    = regexp.MustCompile("^(none|bird)$")
+)
+
+// RunConfig holds the options for `calicoctl node run`.
+type RunConfig struct {
+	IP                     string
+	IP6                    string
+	AS                     string
+	Name                   string
+	IPAutodetectionMethod  string
+	IP6AutodetectionMethod string
+	LogDir                 string
+	NodeImage              string
+	Backend                string
+	Config                 string
+	FelixConfig            string
+
+	DryRun           bool
+	InitSystem       bool
+	NoDefaultIPPools bool
+}
+
+// Run starts a calico/node container instance that provides Calico networking
+// and network policy on the compute host.
+func Run(c RunConfig) error {
+	var err error
+	ipv4 := c.IP
+	ipv6 := c.IP6
+	ipv4ADMethod := c.IPAutodetectionMethod
+	ipv6ADMethod := c.IP6AutodetectionMethod
+	logDir := c.LogDir
+	asNumber := c.AS
+	img := c.NodeImage
+	backend := c.Backend
+	dryrun := c.DryRun
+	name := c.Name
+	nopools := c.NoDefaultIPPools
+	config := c.Config
+	felixConfig := c.FelixConfig
+	initSystem := c.InitSystem
+
+	// Validate parameters.
+	if ipv4 != "" && ipv4 != "autodetect" {
+		ip := argutils.ValidateIP(ipv4)
+		if ip.Version() != 4 {
+			return fmt.Errorf("error executing command: --ip is wrong IP version")
+		}
+	}
+	if ipv6 != "" && ipv6 != "autodetect" {
+		ip := argutils.ValidateIP(ipv6)
+		if ip.Version() != 6 {
+			return fmt.Errorf("error executing command: --ip6 is wrong IP version")
+		}
+	}
+	if asNumber != "" {
+		// The calico/node image does not accept dotted notation for
+		// the AS number, so convert.
+		asNumber = argutils.ValidateASNumber(asNumber).String()
+	}
+
+	if !backendMatch.MatchString(backend) {
+		return fmt.Errorf("error executing command: unknown backend '%s'", backend)
+	}
+
+	// Validate the IP autodetection methods if specified.
+	if err := validateIpAutodetectionMethod(ipv4ADMethod, 4); err != nil {
+		return err
+	}
+	if err := validateIpAutodetectionMethod(ipv6ADMethod, 6); err != nil {
+		return err
+	}
+
+	// Use the hostname if a name is not specified.  We should always
+	// pass in a fixed value to the node container so that if the user
+	// changes the hostname, the calico/node won't start using a different
+	// name.
+	if name == "" {
+		name, err = names.Hostname()
+		if err != nil || name == "" {
+			return fmt.Errorf("error executing command: unable to determine node name")
+		}
+	}
+
+	// Load the etcd configuration.
+	cfg, err := clientmgr.LoadClientConfig(config)
+	if err != nil {
+		return fmt.Errorf("error executing command: invalid config file")
+	}
+	if cfg.Spec.DatastoreType != apiconfig.EtcdV3 {
+		return fmt.Errorf("error executing command: unsupported backend specified in config")
+	}
+	etcdcfg := cfg.Spec.EtcdConfig
+
+	// Create a mapping of environment variables to values.
+	envs := map[string]string{
+		"NODENAME":                  name,
+		"CALICO_NETWORKING_BACKEND": backend,
+		// Disable CNI management, it is only supported inside k8s.
+		"CALICO_MANAGE_CNI": "false",
+	}
+
+	if nopools {
+		envs["NO_DEFAULT_POOLS"] = "true"
+	}
+	if ipv4ADMethod != AUTODETECTION_METHOD_FIRST {
+		envs["IP_AUTODETECTION_METHOD"] = ipv4ADMethod
+	}
+	if ipv6ADMethod != AUTODETECTION_METHOD_FIRST {
+		envs["IP6_AUTODETECTION_METHOD"] = ipv6ADMethod
+	}
+	if asNumber != "" {
+		envs["AS"] = asNumber
+	}
+	if ipv4 != "" {
+		envs["IP"] = ipv4
+	}
+	if ipv6 != "" {
+		envs["IP6"] = ipv6
+	}
+
+	// Create a struct for volumes to mount.
+	type vol struct {
+		hostPath      string
+		containerPath string
+	}
+
+	// vols is a slice of volume bindings.
+	vols := []vol{
+		{hostPath: logDir, containerPath: "/var/log/calico"},
+		{hostPath: "/var/run/calico", containerPath: "/var/run/calico"},
+		{hostPath: "/var/lib/calico", containerPath: "/var/lib/calico"},
+		{hostPath: "/lib/modules", containerPath: "/lib/modules"},
+		{hostPath: "/run", containerPath: "/run"},
+	}
+
+	// Attach Felix config if file path given
+	if felixConfig != "" {
+		vols = append(vols, vol{hostPath: felixConfig, containerPath: FELIX_CONFIG_NODE_FILE})
+	}
+
+	envs["ETCD_ENDPOINTS"] = etcdcfg.EtcdEndpoints
+	envs["ETCD_DISCOVERY_SRV"] = etcdcfg.EtcdDiscoverySrv
+	if etcdcfg.EtcdCACertFile != "" {
+		envs["ETCD_CA_CERT_FILE"] = ETCD_CA_CERT_NODE_FILE
+		vols = append(vols, vol{hostPath: etcdcfg.EtcdCACertFile, containerPath: ETCD_CA_CERT_NODE_FILE})
+
+	}
+	if etcdcfg.EtcdKeyFile != "" && etcdcfg.EtcdCertFile != "" {
+		envs["ETCD_KEY_FILE"] = ETCD_KEY_NODE_FILE
+		vols = append(vols, vol{hostPath: etcdcfg.EtcdKeyFile, containerPath: ETCD_KEY_NODE_FILE})
+		envs["ETCD_CERT_FILE"] = ETCD_CERT_NODE_FILE
+		vols = append(vols, vol{hostPath: etcdcfg.EtcdCertFile, containerPath: ETCD_CERT_NODE_FILE})
+	}
+
+	// Create the Docker command to execute (or display).  Start with the
+	// fixed parts.  If this is not for an init system, we'll include the
+	// detach flag (to prevent the command blocking), and use Dockers built
+	// in restart mechanism.  If this is for an init-system we want the
+	// command to remain attached and for Docker to remove the dead
+	// container so that it can be restarted by the init system.
+	cmd := []string{
+		"docker", "run", "--net=host", "--privileged",
+		"--name=calico-node",
+	}
+	if initSystem {
+		cmd = append(cmd, "--rm")
+	} else {
+		cmd = append(cmd, "-d", "--restart=always")
+	}
+
+	// Add the environment variable pass-through.
+	for k, v := range envs {
+		cmd = append(cmd, "-e", fmt.Sprintf("%s=%s", k, v))
+	}
+
+	// Add the volume mounts.
+	for _, v := range vols {
+		cmd = append(cmd, "-v", fmt.Sprintf("%s:%s", v.hostPath, v.containerPath))
+	}
+
+	// Add the container image name
+	cmd = append(cmd, img)
+
+	if dryrun {
+		fmt.Println("Use the following command to start the calico/node container:")
+		fmt.Printf("\n%s\n\n", strings.Join(cmd, " "))
+
+		if !initSystem {
+			fmt.Println("If you are running calico/node in an init system, use the --init-system flag")
+			fmt.Println("to display the appropriate start and stop commands.")
+		} else {
+			fmt.Println("Use the following command to stop the calico/node container:")
+			fmt.Printf("\ndocker stop calico-node\n\n")
+		}
+		return nil
+	}
+
+	// This is not a dry run.  Check that we are running as root.
+	enforceRoot()
+
+	// Normally, Felix will load the modules it needs, but when running inside a
+	// container it might not be able to do so. Ensure the required modules are
+	// loaded each time the node starts.
+	// We only make a best effort attempt because the command may fail if the
+	// modules are built in.
+	if !runningInContainer() {
+		log.Info("Running in container")
+		loadModules()
+		if err := setupIPForwarding(); err != nil {
+			return err
+		}
+		setNFConntrackMax()
+	}
+
+	// Make sure the calico-node is not already running before we attempt
+	// to start the node.
+	fmt.Println("Removing old calico-node container (if running).")
+	err = exec.Command("docker", "rm", "-f", "calico-node").Run()
+	if err != nil {
+		log.WithError(err).Debug("Unable to remove calico-node container (ok if container was not running)")
+	}
+
+	// Run the docker command.
+	fmt.Println("Running the following command to start calico-node:")
+	fmt.Printf("\n%s\n\n", strings.Join(cmd, " "))
+	fmt.Println("Image may take a short time to download if it is not available locally.")
+
+	// Now execute the actual Docker run command and check for the
+	// unable to find image message.
+	runCmd := exec.Command(cmd[0], cmd[1:]...)
+	if output, err := runCmd.CombinedOutput(); err != nil {
+		var errStr strings.Builder
+		fmt.Fprintf(&errStr, "Error executing command: %v\n", err)
+		for line := range strings.SplitSeq(string(output), "\n") {
+			fmt.Fprintf(&errStr, " | %s\n", line)
+		}
+		return errors.New(errStr.String())
+	}
+
+	// Create the command to follow the docker logs for the calico/node
+	fmt.Print("Container started, checking progress logs.\n\n")
+	logCmd := exec.Command("docker", "logs", "--follow", "calico-node")
+
+	// Get the stdout pipe
+	outPipe, err := logCmd.StdoutPipe()
+	if err != nil {
+		return fmt.Errorf("error executing command:  unable to check calico/node logs: %v", err)
+	}
+	outScanner := bufio.NewScanner(outPipe)
+
+	// Start following the logs.
+	err = logCmd.Start()
+	if err != nil {
+		return fmt.Errorf("error executing command:  unable to check calico/node logs: %v", err)
+	}
+
+	// Protect against calico processes taking too long to start, or docker
+	// logs hanging without output.
+	time.AfterFunc(checkLogTimeout, func() {
+		err = logCmd.Process.Kill()
+		if err != nil {
+			fmt.Printf("Error attempting to kill process: check logs for details")
+		}
+	})
+
+	// Read stdout until the node fails, or until we see the output
+	// indicating success.
+	started := false
+	for outScanner.Scan() {
+		line := outScanner.Text()
+		fmt.Println(line)
+		if line == "Calico node started successfully" {
+			started = true
+			break
+		}
+	}
+
+	// Kill the process if it is still running.
+	err = logCmd.Process.Kill()
+	if err != nil {
+		return fmt.Errorf("error attempting to kill process: check logs for details")
+	}
+	// Wait for the logging process to terminate.  We expect an error here, because we
+	// just killed it.
+	err = logCmd.Wait()
+	log.WithError(err).Info("Expected error after killing docker logs command")
+
+	// If we didn't successfully start then notify the user.
+	if outScanner.Err() != nil {
+		return fmt.Errorf("error executing command: error reading calico/node logs, check logs for details")
+	} else if !started {
+		return fmt.Errorf("error executing command: calico/node has terminated, check logs for details")
+	}
+
+	return nil
+}
+
+// runningInContainer returns whether we are running calicoctl within a container.
+func runningInContainer() bool {
+	v := os.Getenv("CALICO_CTL_CONTAINER")
+	return v != ""
+}
+
+func loadModules() {
+	cmd := []string{"modprobe", "-a", "xt_set", "ip6_tables"}
+	fmt.Printf("Running command to load modules: %s\n", strings.Join(cmd, " "))
+	err := exec.Command(cmd[0], cmd[1:]...).Run()
+	if err != nil {
+		log.Warning(err)
+	}
+}
+
+func setupIPForwarding() error {
+	fmt.Println("Enabling IPv4 forwarding")
+	err := os.WriteFile("/proc/sys/net/ipv4/ip_forward",
+		[]byte("1"), 0)
+	if err != nil {
+		return fmt.Errorf("ERROR: Could not enable ipv4 forwarding")
+	}
+
+	if _, err := os.Stat("/proc/sys/net/ipv6"); err == nil {
+		fmt.Println("Enabling IPv6 forwarding")
+		err := os.WriteFile("/proc/sys/net/ipv6/conf/all/forwarding",
+			[]byte("1"), 0)
+		if err != nil {
+			return fmt.Errorf("ERROR: Could not enable ipv6 forwarding")
+		}
+	}
+
+	return nil
+}
+
+func setNFConntrackMax() {
+	// A common problem on Linux systems is running out of space in the conntrack
+	// table, which can cause poor iptables performance. This can happen if you
+	// run a lot of workloads on a given host, or if your workloads create a lot
+	// of TCP connections or bidirectional UDP streams.
+	//
+	// To avoid this becoming a problem, we recommend increasing the conntrack
+	// table size. To do so, run the following commands:
+	fmt.Println("Increasing conntrack limit")
+	err := os.WriteFile("/proc/sys/net/netfilter/nf_conntrack_max",
+		[]byte("1000000"), 0)
+	if err != nil {
+		fmt.Println("WARNING: Could not set nf_conntrack_max. This may have an impact at scale.")
+	}
+}
+
+// Validate the IP autodection method string.
+func validateIpAutodetectionMethod(method string, version int) error {
+	if method == AUTODETECTION_METHOD_FIRST {
+		// Auto-detection method is "first-found", no additional validation
+		// required.
+		return nil
+	} else if after, ok := strings.CutPrefix(method, AUTODETECTION_METHOD_CAN_REACH); ok {
+		// Auto-detection method is "can-reach", validate that the address
+		// resolves to at least one IP address of the required version.
+		addrStr := after
+		ips, err := gonet.LookupIP(addrStr)
+		if err != nil {
+			return fmt.Errorf("error executing command: cannot resolve address specified for IP autodetection: %s", addrStr)
+		}
+
+		for _, ip := range ips {
+			cip := net.IP{IP: ip}
+			if cip.Version() == version {
+				return nil
+			}
+		}
+		return fmt.Errorf("error executing command: address for IP autodetection does not resolve to an IPv%d address: %s", version, addrStr)
+	} else if after, ok := strings.CutPrefix(method, AUTODETECTION_METHOD_INTERFACE); ok {
+		// Auto-detection method is "interface", validate that the interface
+		// regex is a valid golang regex.
+		ifStr := after
+
+		// Regexes are provided in a string separated by ","
+		ifRegexes := strings.SplitSeq(ifStr, ",")
+		for ifRegex := range ifRegexes {
+			if _, err := regexp.Compile(ifStr); err != nil {
+				return fmt.Errorf("error executing command: invalid interface regex specified for IP autodetection: %s", ifRegex)
+			}
+		}
+		return nil
+	} else if after, ok := strings.CutPrefix(method, AUTODETECTION_METHOD_SKIP_INTERFACE); ok {
+		// Auto-detection method is "skip-interface", validate that the
+		// interface regexes used are valid golang regexes.
+		ifStr := after
+
+		// Regexes are provided in a string separated by ","
+		ifRegexes := strings.SplitSeq(ifStr, ",")
+		for ifRegex := range ifRegexes {
+			if _, err := regexp.Compile(ifRegex); err != nil {
+				return fmt.Errorf("error executing command: invalid interface regex specified for IP autodetection: %s", ifRegex)
+			}
+		}
+		return nil
+	}
+
+	return fmt.Errorf("error executing command: invalid IP autodetection method: %s", method)
+}

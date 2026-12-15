@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/twitter/util
+rev: 8ea6954b5f8afc602fc5abe66e3987272305ec32
+retrieved: 2026-12-16
+spdx: Apache-2.0
+subset: util-app-lifecycle/src/test/scala/com/twitter/app/lifecycle/BUILD.bazel, util-benchmark/src/main/java/com/twitter/json/BUILD.bazel, util-benchmark/src/main/scala/BUILD.bazel, util-cache-guava/src/test/java/BUILD.bazel, util-cache-guava/src/test/java/com/twitter/cache/guava/BUILD.bazel, util-cache-guava/src/test/scala/BUILD.bazel, util-cache-guava/src/test/scala/com/twitter/cache/guava/BUILD.bazel, util-core/src/benchmark/scala/BUILD.bazel, util-jackson/src/test/java/com/twitter/util/jackson/BUILD.bazel, util-jackson/src/test/java/com/twitter/util/jackson/tests/BUILD.bazel, util-jackson/src/test/scala/com/twitter/util/jackson/BUILD.bazel, util-reflect/src/test/java/com/twitter/util/reflect/BUILD.bazel, util-reflect/src/test/scala/com/twitter/util/reflect/BUILD.bazel, util-routing/src/test/java/com/twitter/util/routing/BUILD.bazel, util-routing/src/test/scala/com/twitter/util/routing/BUILD.bazel, util-routing/src/test/scala/com/twitter/util/routing/dynamic/BUILD.bazel, util-routing/src/test/scala/com/twitter/util/routing/simple/BUILD.bazel, util-security/src/test/java/BUILD.bazel, util-security/src/test/java/com/twitter/util/security/BUILD.bazel, util-security/src/test/scala/BUILD.bazel, util-security/src/test/scala/com/twitter/util/security/BUILD.bazel, util-slf4j-api/src/test/java/BUILD.bazel, util-slf4j-api/src/test/java/com/twitter/util/logging/BUILD.bazel, util-tunable/src/test/java/com/twitter/util/tunable/BUILD.bazel, util-tunable/src/test/scala/BUILD.bazel, util-tunable/src/test/scala/com/twitter/util/tunable/BUILD.bazel, util-validator/src/test/java/com/twitter/util/validation/BUILD.bazel, util-validator/src/test/java/com/twitter/util/validation/tests/BUILD.bazel, util-validator/src/test/scala/com/twitter/util/validation/BUILD.bazel
+added_by: sloplint-corpus
+reason: twitter/util starlark source for syntax and diagnostic coverage
+modifications: unmodified subset copy

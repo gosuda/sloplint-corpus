@@ -1,0 +1,141 @@
+package com.twitter.finagle.stats
+
+import com.twitter.util.{Future, Await}
+
+import org.scalatest.funsuite.AnyFunSuite
+import org.scalatest.matchers.should.Matchers
+
+class BroadcastStatsReceiverTest extends AnyFunSuite with Matchers {
+
+  test("counter") {
+    val recv1 = new InMemoryStatsReceiver
+    val recvA = recv1.scope("scopeA")
+    val recvB = recv1.scope("scopeB")
+
+    val broadcastA = BroadcastStatsReceiver(Seq(recv1, recvA))
+    val counterA = broadcastA.counter("hi")
+    assert(0 == recv1.counters(Seq("hi")))
+    assert(0 == recv1.counters(Seq("scopeA", "hi")))
+
+    counterA.incr(1)
+    assert(1 == recv1.counters(Seq("hi")))
+    assert(1 == recv1.counters(Seq("scopeA", "hi")))
+
+    val broadcastB = BroadcastStatsReceiver(Seq(recv1, recvB))
+    val counterB = broadcastB.counter("hi")
+    assert(0 == recv1.counters(Seq("scopeB", "hi")))
+
+    counterB.incr(1)
+    assert(2 == recv1.counters(Seq("hi")))
+    assert(1 == recv1.counters(Seq("scopeA", "hi")))
+    assert(1 == recv1.counters(Seq("scopeB", "hi")))
+  }
+
+  test("stat") {
+    val recv1 = new InMemoryStatsReceiver
+    val recvA = recv1.scope("scopeA")
+    val recvB = recv1.scope("scopeB")
+
+    val broadcastA = BroadcastStatsReceiver(Seq(recv1, recvA))
+    val statA = broadcastA.stat("hi")
+    assert(Nil == recv1.stats(Seq("hi")))
+    assert(Nil == recv1.stats(Seq("scopeA", "hi")))
+
+    statA.add(5f)
+    assert(Seq(5f) == recv1.stats(Seq("hi")))
+    assert(Seq(5f) == recv1.stats(Seq("scopeA", "hi")))
+
+    val broadcastB = BroadcastStatsReceiver(Seq(recv1, recvB))
+    val statB = broadcastB.stat("hi")
+    assert(Nil == recv1.stats(Seq("scopeB", "hi")))
+
+    statB.add(10f)
+    assert(Seq(5f, 10f) == recv1.stats(Seq("hi")).sorted)
+    assert(Seq(5f) == recv1.stats(Seq("scopeA", "hi")))
+    assert(Seq(10f) == recv1.stats(Seq("scopeB", "hi")))
+  }
+
+  test("gauge") {
+    val recv1 = new InMemoryStatsReceiver
+    val recvA = recv1.scope("scopeA")
+
+    val broadcastA = BroadcastStatsReceiver(Seq(recv1, recvA))
+    assert(None == recv1.gauges.get(Seq("hi")))
+    assert(None == recv1.gauges.get(Seq("scopeA", "hi")))
+
+    // scalafix:off StoreGaugesAsMemberVariables
+    val gaugeA = broadcastA.addGauge("hi") { 5f }
+    // scalafix:on StoreGaugesAsMemberVariables
+    assert(5f == recv1.gauges(Seq("hi"))())
+    assert(5f == recv1.gauges(Seq("scopeA", "hi"))())
+
+    gaugeA.remove()
+    assert(None == recv1.gauges.get(Seq("hi")))
+    assert(None == recv1.gauges.get(Seq("scopeA", "hi")))
+  }
+
+  test("scope") {
+    val base = new InMemoryStatsReceiver
+    val scoped = base.scope("scoped")
+    val subscoped = BroadcastStatsReceiver(Seq(base, scoped)).scope("subscoped")
+
+    val counter = subscoped.counter("yolo")
+    counter.incr(9)
+
+    assert(9 == base.counters(Seq("subscoped", "yolo")))
+    assert(9 == base.counters(Seq("scoped", "subscoped", "yolo")))
+  }
+
+  test("scopeSuffix") {
+    val base = new InMemoryStatsReceiver
+    val scoped = base.scope("scoped")
+    val subscoped = BroadcastStatsReceiver(Seq(base, scoped))
+      .scopeSuffix("suffixed")
+      .scope("sub")
+
+    val counter = subscoped.counter("yolo")
+    counter.incr(9)
+
+    assert(9 == base.counters(Seq("sub", "suffixed", "yolo")))
+    assert(9 == base.counters(Seq("scoped", "sub", "suffixed", "yolo")))
+  }
+
+  test("time") {
+    val recv1 = new InMemoryStatsReceiver
+    val recv2 = new InMemoryStatsReceiver
+    val recv = BroadcastStatsReceiver(Seq(recv1, recv2))
+
+    val statName = Seq("meh")
+    recv1.stats.get(statName).isEmpty should be(true)
+    recv2.stats.get(statName).isEmpty should be(true)
+
+    val stat = recv.stat("meh")
+
+    Stat.time(stat) { () }
+    recv1.stats(statName).size should be(1)
+    recv2.stats(statName).size should be(1)
+
+    Stat.time(stat) { () }
+    recv1.stats(statName).size should be(2)
+    recv2.stats(statName).size should be(2)
+  }
+
+  test("timeFuture") {
+    val recv1 = new InMemoryStatsReceiver
+    val recv2 = new InMemoryStatsReceiver
+    val recv = BroadcastStatsReceiver(Seq(recv1, recv2))
+
+    val statName = Seq("meh")
+    recv1.stats.get(statName).isEmpty should be(true)
+    recv2.stats.get(statName).isEmpty should be(true)
+
+    Await.result(Stat.timeFuture(recv.stat("meh"))(Future.Unit))
+    recv1.stats(statName).size should be(1)
+    recv2.stats(statName).size should be(1)
+
+    Await.result(Stat.timeFuture(recv.stat("meh"))(Future.Unit))
+    recv1.stats(statName).size should be(2)
+    recv2.stats(statName).size should be(2)
+  }
+
+}
