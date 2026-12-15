@@ -1,0 +1,123 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package org.apache.camel.dsl.jbang.core.commands.mcp;
+
+import java.lang.reflect.Method;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.Consumer;
+
+import io.quarkiverse.mcp.server.Tool;
+import io.quarkiverse.mcp.server.ToolArg;
+import io.quarkiverse.mcp.server.ToolCallException;
+import org.apache.camel.dsl.jbang.core.commands.ai.ToolContext;
+import org.apache.camel.util.json.JsonObject;
+import org.junit.jupiter.api.Test;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/**
+ * The requests the MCP runtime tools send to a process, against a recorded runtime: what the tools ask the CLI
+ * connector.
+ */
+class RuntimeToolsWiringTest {
+
+    private static final long PID = 4711;
+
+    /** Records the actions the tools send to the process, and answers each with an empty object. */
+    static class RecordingRuntime extends RuntimeService {
+        final List<JsonObject> actions = new CopyOnWriteArrayList<>();
+
+        @Override
+        public ProcessInfo findSingleProcess(String nameOrPid) {
+            return new ProcessInfo(PID, "shop", "shop");
+        }
+
+        @Override
+        public JsonObject executeAction(long pid, String action, Consumer<JsonObject> configure) {
+            JsonObject request = new JsonObject();
+            request.put("action", action);
+            if (configure != null) {
+                configure.accept(request);
+            }
+            actions.add(request);
+            return new JsonObject();
+        }
+    }
+
+    private final RecordingRuntime runtime = new RecordingRuntime();
+    private final RuntimeTools tools = new RuntimeTools();
+
+    RuntimeToolsWiringTest() {
+        tools.runtimeService = runtime;
+    }
+
+    @Test
+    void memoryLeakStartsOneRecordingByDefault() {
+        tools.camel_runtime_memory_leak(null, "start", null, null, null, null);
+        tools.camel_runtime_memory_leak(null, "compare", null, null, null, null);
+
+        assertThat(runtime.actions).extracting(r -> r.getString("command")).containsExactly("start", "compare");
+        assertThat(runtime.actions.get(0).getString("duration")).isEqualTo("60");
+        assertThat(runtime.actions.get(1)).doesNotContainKey("duration");
+    }
+
+    @Test
+    void memoryLeakRefusesABadDurationOrMode() {
+        assertThatThrownBy(() -> tools.camel_runtime_memory_leak(null, "start", "1m", null, null, null))
+                .isInstanceOf(ToolCallException.class)
+                .hasMessageContaining("whole number of seconds");
+        assertThatThrownBy(() -> tools.camel_runtime_memory_leak(null, "start", "30", "triple", null, null))
+                .isInstanceOf(ToolCallException.class)
+                .hasMessageContaining("single or dual");
+        assertThat(runtime.actions).isEmpty();
+    }
+
+    @Test
+    void aiTraceReportsAFailedQueryAsAnError() {
+        // no process selected: the registry refuses, which must not read as "no AI components"
+        assertThatThrownBy(() -> new AiTraceTools().executeRegistryTool("get_history", new ToolContext(), Map.of()))
+                .isInstanceOf(ToolCallException.class)
+                .hasMessageContaining("get_history");
+    }
+
+    @Test
+    void theHintsMatchWhatTheToolsDo() throws Exception {
+        assertThat(hints("camel_runtime_send", String.class, String.class, String.class, String.class, Integer.class,
+                String.class))
+                .containsExactly(false, true);
+        assertThat(hints("camel_runtime_trace_dump", String.class)).containsExactly(true, false);
+
+        Method aiTrace = AiTraceTools.class.getDeclaredMethod("camel_runtime_ai_trace", String.class, String.class);
+        assertThat(aiTrace.getParameters()[0].getAnnotation(ToolArg.class).required()).isFalse();
+
+        // the conversation of a run: one argument a model must give, the runId from the trace
+        Method conversation = AiTraceTools.class.getDeclaredMethod("camel_runtime_ai_conversation", String.class,
+                String.class);
+        assertThat(conversation.getParameters()[0].getAnnotation(ToolArg.class).required()).isFalse();
+        assertThat(conversation.getParameters()[1].getAnnotation(ToolArg.class).required()).isTrue();
+        Tool.Annotations hints = conversation.getAnnotation(Tool.class).annotations();
+        assertThat(List.of(hints.readOnlyHint(), hints.destructiveHint())).containsExactly(true, false);
+    }
+
+    private static List<Boolean> hints(String tool, Class<?>... parameters) throws Exception {
+        Tool.Annotations a = RuntimeTools.class.getDeclaredMethod(tool, parameters).getAnnotation(Tool.class).annotations();
+        return List.of(a.readOnlyHint(), a.destructiveHint());
+    }
+}

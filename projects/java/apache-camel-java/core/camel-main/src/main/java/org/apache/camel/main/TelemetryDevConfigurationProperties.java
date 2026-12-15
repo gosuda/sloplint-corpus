@@ -1,0 +1,163 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package org.apache.camel.main;
+
+import org.apache.camel.spi.BootstrapCloseable;
+import org.apache.camel.spi.Configurer;
+import org.apache.camel.spi.Metadata;
+
+/**
+ * Global configuration for TelemetryDev component
+ */
+@Configurer(extended = true)
+public class TelemetryDevConfigurationProperties implements BootstrapCloseable {
+
+    private MainConfigurationProperties parent;
+
+    @Metadata(description = "Whether to enable the camel-telemetry-dev tracer, which logs each trace when it completes (with"
+                            + " the logger LOG_TRACE); a tool for development. Setting any other camel.telemetryDev option"
+                            + " also enables it, unless this option is false. Not used when camel.opentelemetry or"
+                            + " camel.opentelemetry2 is enabled.")
+    private boolean enabled;
+
+    @Metadata(description = "Endpoint URIs and processors to leave out of tracing, separated by commas. A processor is"
+                            + " matched by its id and type, such as log1-log. A pattern is an exact value, a wildcard such as"
+                            + " direct:* or a regular expression.")
+    private String excludePatterns;
+
+    @Metadata(description = "Endpoint URIs and processors to trace, separated by commas; when set, only the matching ones"
+                            + " are traced, and excludePatterns still applies. A processor is matched by its id and type, such"
+                            + " as log1-log. All are traced when not set.")
+    private String includePatterns;
+
+    @Metadata(description = "Whether to also create spans for the custom processors (the process steps) of the routes. The"
+                            + " other processors get spans unless disableCoreProcessors is true.")
+    private boolean traceProcessors;
+    private boolean disableCoreProcessors;
+
+    @Metadata(description = "How each completed trace is logged: default (the toString of the trace), tree (the spans as an"
+                            + " indented tree) or json.")
+    private String traceFormat;
+
+    public TelemetryDevConfigurationProperties(MainConfigurationProperties parent) {
+        this.parent = parent;
+    }
+
+    public MainConfigurationProperties end() {
+        return parent;
+    }
+
+    @Override
+    public void close() {
+        parent = null;
+    }
+
+    public boolean isEnabled() {
+        return enabled;
+    }
+
+    /**
+     * Whether to enable the camel-telemetry-dev tracer, which logs each trace when it completes (with the logger
+     * LOG_TRACE); a tool for development. Setting any other camel.telemetryDev option also enables it, unless this
+     * option is false. Not used when camel.opentelemetry or camel.opentelemetry2 is enabled.
+     */
+    public void setEnabled(boolean enabled) {
+        this.enabled = enabled;
+    }
+
+    public String getExcludePatterns() {
+        return excludePatterns;
+    }
+
+    /**
+     * Endpoint URIs and processors to leave out of tracing, separated by commas. A processor is matched by its id and
+     * type, such as log1-log. A pattern is an exact value, a wildcard such as direct:* or a regular expression.
+     */
+    public void setExcludePatterns(String excludePatterns) {
+        this.excludePatterns = excludePatterns;
+    }
+
+    public String getIncludePatterns() {
+        return includePatterns;
+    }
+
+    /**
+     * Endpoint URIs and processors to trace, separated by commas; when set, only the matching ones are traced, and
+     * excludePatterns still applies. A processor is matched by its id and type, such as log1-log. All are traced when
+     * not set.
+     */
+    public void setIncludePatterns(String includePatterns) {
+        this.includePatterns = includePatterns;
+    }
+
+    public boolean isTraceProcessors() {
+        return traceProcessors;
+    }
+
+    /**
+     * Whether to also create spans for the custom processors (the process steps) of the routes. The other processors
+     * get spans unless disableCoreProcessors is true.
+     */
+    public void setTraceProcessors(boolean traceProcessors) {
+        this.traceProcessors = traceProcessors;
+    }
+
+    public boolean isDisableCoreProcessors() {
+        return disableCoreProcessors;
+    }
+
+    /**
+     * Whether to leave the core processors of the routes (the EIPs such as log, bean or choice) out of tracing, so only
+     * the endpoints and, with traceProcessors, the custom processors get spans.
+     */
+    public void setDisableCoreProcessors(Boolean disableCoreProcessors) {
+        this.disableCoreProcessors = disableCoreProcessors;
+    }
+
+    public String getTraceFormat() {
+        return traceFormat;
+    }
+
+    /**
+     * How each completed trace is logged: default (the toString of the trace), tree (the spans as an indented tree) or
+     * json.
+     */
+    public void setTraceFormat(String traceFormat) {
+        this.traceFormat = traceFormat;
+    }
+
+    public TelemetryDevConfigurationProperties withEnabled(boolean enabled) {
+        this.enabled = enabled;
+        return this;
+    }
+
+    public TelemetryDevConfigurationProperties withExcludePatterns(String excludePatterns) {
+        this.excludePatterns = excludePatterns;
+        return this;
+    }
+
+    public TelemetryDevConfigurationProperties withTraceProcessors(boolean traceProcessors) {
+        this.traceProcessors = traceProcessors;
+        return this;
+    }
+
+    public TelemetryDevConfigurationProperties withTraceFromat(String traceFormat) {
+        this.traceFormat = traceFormat;
+        return this;
+    }
+
+}

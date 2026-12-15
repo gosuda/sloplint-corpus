@@ -1,0 +1,493 @@
+/*
+Copyright 2017 The Kubernetes Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package vfs
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gophercloud/gophercloud/v2"
+	"github.com/gophercloud/gophercloud/v2/openstack"
+	swiftcontainer "github.com/gophercloud/gophercloud/v2/openstack/objectstorage/v1/containers"
+	swiftobject "github.com/gophercloud/gophercloud/v2/openstack/objectstorage/v1/objects"
+	"github.com/gophercloud/gophercloud/v2/pagination"
+	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/klog/v2"
+	"k8s.io/kops/util/pkg/hashing"
+	"k8s.io/kops/util/pkg/vfs/openstackconfig"
+)
+
+func NewSwiftClient(ctx context.Context) (*gophercloud.ServiceClient, error) {
+	config := openstackconfig.OpenstackConfig{}
+
+	// Check if env credentials are valid first
+	authOption, err := config.GetCredential()
+	if err != nil {
+		return nil, err
+	}
+
+	pc, err := openstack.NewClient(authOption.IdentityEndpoint)
+	if err != nil {
+		return nil, fmt.Errorf("error building openstack provider client: %v", err)
+	}
+	ua := gophercloud.UserAgent{}
+	ua.Prepend("kops/swift")
+	pc.UserAgent = ua
+	klog.V(4).Infof("Using user-agent %s", ua.Join())
+
+	tlsconfig := &tls.Config{}
+	tlsconfig.InsecureSkipVerify = config.GetInsecureSkipVerify()
+	transport := &http.Transport{TLSClientConfig: tlsconfig}
+	pc.HTTPClient = http.Client{
+		Transport: transport,
+	}
+
+	klog.V(2).Info("authenticating to keystone")
+
+	err = openstack.Authenticate(ctx, pc, authOption)
+	if err != nil {
+		return nil, fmt.Errorf("error building openstack authenticated client: %v", err)
+	}
+
+	var endpointOpt gophercloud.EndpointOpts
+	if region, err := config.GetRegion(); err != nil {
+		klog.Warningf("Retrieving swift configuration from openstack config file: %v", err)
+		endpointOpt, err = config.GetServiceConfig("Swift")
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		endpointOpt = gophercloud.EndpointOpts{
+			Type:   "object-store",
+			Region: region,
+		}
+	}
+
+	client, err := openstack.NewObjectStorageV1(pc, endpointOpt)
+	if err != nil {
+		return nil, fmt.Errorf("error building swift client: %v", err)
+	}
+	return client, nil
+}
+
+// SwiftPath is a vfs path for Openstack Cloud Storage.
+type SwiftPath struct {
+	vfsContext *VFSContext
+	bucket     string
+	key        string
+	hash       string
+}
+
+var (
+	_ Path    = &SwiftPath{}
+	_ HasHash = &SwiftPath{}
+)
+
+// swiftReadBackoff is the backoff strategy for Swift read retries.
+var swiftReadBackoff = wait.Backoff{
+	Duration: time.Second,
+	Factor:   1.5,
+	Jitter:   0.1,
+	Steps:    4,
+}
+
+// swiftWriteBackoff is the backoff strategy for Swift write retries.
+var swiftWriteBackoff = wait.Backoff{
+	Duration: time.Second,
+	Factor:   1.5,
+	Jitter:   0.1,
+	Steps:    5,
+}
+
+func NewSwiftPath(vfsContext *VFSContext, bucket string, key string) (*SwiftPath, error) {
+	bucket = strings.TrimSuffix(bucket, "/")
+	key = strings.TrimPrefix(key, "/")
+
+	return &SwiftPath{
+		vfsContext: vfsContext,
+		bucket:     bucket,
+		key:        key,
+	}, nil
+}
+
+func (p *SwiftPath) Path() string {
+	return "swift://" + p.bucket + "/" + p.key
+}
+
+func (p *SwiftPath) Bucket() string {
+	return p.bucket
+}
+
+func (p *SwiftPath) String() string {
+	return p.Path()
+}
+
+func (p *SwiftPath) getClient(ctx context.Context) (*gophercloud.ServiceClient, error) {
+	return p.vfsContext.getSwiftClient(ctx)
+}
+
+func (p *SwiftPath) Remove(ctx context.Context) error {
+	done, err := RetryWithBackoff(swiftWriteBackoff, func() (bool, error) {
+		client, err := p.getClient(ctx)
+		if err != nil {
+			return false, err
+		}
+		opt := swiftobject.DeleteOpts{}
+		if _, err := swiftobject.Delete(ctx, client, p.bucket, p.key, opt).Extract(); err != nil {
+			if isSwiftNotFound(err) {
+				return true, os.ErrNotExist
+			}
+			return false, fmt.Errorf("error deleting %s: %v", p, err)
+		}
+
+		return true, nil
+	})
+	if err != nil {
+		return err
+	} else if done {
+		return nil
+	} else {
+		return wait.ErrWaitTimeout
+	}
+}
+
+func (p *SwiftPath) RemoveAll(ctx context.Context) error {
+	tree, err := p.ReadTree(ctx)
+	if err != nil {
+		return err
+	}
+
+	objects := make([]string, len(tree))
+	for i := range tree {
+		swiftObject, isSwiftObject := tree[i].(*SwiftPath)
+		if !isSwiftObject {
+			return fmt.Errorf("invalid path in swiftfs tree: %s", tree[i].Path())
+		}
+		objects[i] = swiftObject.key
+	}
+
+	objectsToDelete := []string(nil)
+	for len(objects) > 0 {
+		// BulkDelete can only process 10000 objects per call
+		if len(objects) > 10000 {
+			objectsToDelete = objects[:10000]
+			objects = objects[10000:]
+		} else {
+			objectsToDelete = objects
+			objects = nil
+		}
+
+		done, err := RetryWithBackoff(swiftWriteBackoff, func() (bool, error) {
+			client, err := p.getClient(ctx)
+			if err != nil {
+				return false, err
+			}
+			if _, err := swiftobject.BulkDelete(ctx, client, p.bucket, objectsToDelete).Extract(); err != nil {
+				if isSwiftNotFound(err) {
+					return true, os.ErrNotExist
+				}
+				return false, fmt.Errorf("error remove %d files: %w", len(objectsToDelete), err)
+			}
+
+			return true, nil
+		})
+		if err != nil {
+			return err
+		} else if done {
+			continue
+		} else {
+			return wait.ErrWaitTimeout
+		}
+	}
+
+	return nil
+}
+
+func (p *SwiftPath) RemoveAllVersions(ctx context.Context) error {
+	return p.Remove(ctx)
+}
+
+func (p *SwiftPath) Join(relativePath ...string) Path {
+	args := []string{p.key}
+	args = append(args, relativePath...)
+	joined := path.Join(args...)
+	return &SwiftPath{
+		vfsContext: p.vfsContext,
+		bucket:     p.bucket,
+		key:        joined,
+	}
+}
+
+func (p *SwiftPath) WriteFile(ctx context.Context, data io.ReadSeeker, acl ACL) error {
+	done, err := RetryWithBackoff(swiftWriteBackoff, func() (bool, error) {
+		client, err := p.getClient(ctx)
+		if err != nil {
+			return false, err
+		}
+
+		klog.V(4).Infof("Writing file %q", p)
+		if _, err := data.Seek(0, 0); err != nil {
+			return false, fmt.Errorf("error seeking to start of data stream for %s: %v", p, err)
+		}
+
+		createOpts := swiftobject.CreateOpts{Content: data}
+		if _, err := swiftobject.Create(ctx, client, p.bucket, p.key, createOpts).Extract(); err != nil {
+			return false, fmt.Errorf("error writing %s: %v", p, err)
+		}
+
+		return true, nil
+	})
+	if err != nil {
+		return err
+	} else if done {
+		return nil
+	} else {
+		// Shouldn't happen - we always return a non-nil error with false.
+		return wait.ErrWaitTimeout
+	}
+}
+
+// To prevent concurrent creates on the same file while maintaining atomicity of writes,
+// we take a process-wide lock during the operation.
+// Not a great approach, but fine for a single process (with low concurrency).
+// TODO: should we enable versioning?
+var createFileLockSwift sync.Mutex
+
+func (p *SwiftPath) CreateFile(ctx context.Context, data io.ReadSeeker, acl ACL) error {
+	client, err := p.getClient(ctx)
+	if err != nil {
+		return err
+	}
+
+	createFileLockSwift.Lock()
+	defer createFileLockSwift.Unlock()
+
+	// Check if exists.
+	if _, err := RetryWithBackoff(swiftReadBackoff, func() (bool, error) {
+		klog.V(4).Infof("Getting file %q", p)
+
+		_, err := swiftobject.Get(ctx, client, p.bucket, p.key, swiftobject.GetOpts{}).Extract()
+		if err == nil {
+			return true, nil
+		} else if isSwiftNotFound(err) {
+			return true, os.ErrNotExist
+		} else {
+			return false, fmt.Errorf("error getting %s: %v", p, err)
+		}
+	}); err == nil {
+		return os.ErrExist
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+
+	err = p.createBucket()
+	if err != nil {
+		return err
+	}
+
+	return p.WriteFile(ctx, data, acl)
+}
+
+func (p *SwiftPath) createBucket() error {
+	ctx := context.TODO()
+
+	done, err := RetryWithBackoff(swiftWriteBackoff, func() (bool, error) {
+		client, err := p.getClient(ctx)
+		if err != nil {
+			return false, err
+		}
+
+		if _, err := swiftcontainer.Get(ctx, client, p.bucket, swiftcontainer.GetOpts{}).Extract(); err == nil {
+			return true, nil
+		}
+		if isSwiftNotFound(err) {
+			createOpts := swiftcontainer.CreateOpts{}
+			_, err = swiftcontainer.Create(ctx, client, p.bucket, createOpts).Extract()
+			return err == nil, err
+		}
+		return false, err
+	})
+	if err != nil {
+		return err
+	} else if done {
+		return nil
+	} else {
+		// Shouldn't happen - we always return a non-nil error with false.
+		return wait.ErrWaitTimeout
+	}
+}
+
+// ReadFile implements Path::ReadFile
+func (p *SwiftPath) ReadFile(ctx context.Context) ([]byte, error) {
+	var b bytes.Buffer
+	done, err := RetryWithBackoff(swiftReadBackoff, func() (bool, error) {
+		b.Reset()
+		_, err := p.WriteTo(&b)
+		if err != nil {
+			if os.IsNotExist(err) {
+				// Not recoverable
+				return true, err
+			}
+			return false, err
+		}
+		// Success!
+		return true, nil
+	})
+	if err != nil {
+		return nil, err
+	} else if done {
+		return b.Bytes(), nil
+	} else {
+		// Shouldn't happen - we always return a non-nil error with false
+		return nil, wait.ErrWaitTimeout
+	}
+}
+
+// WriteTo implements io.WriterTo
+func (p *SwiftPath) WriteTo(out io.Writer) (int64, error) {
+	ctx := context.TODO()
+
+	klog.V(4).Infof("Reading file %q", p)
+
+	client, err := p.getClient(ctx)
+	if err != nil {
+		return 0, err
+	}
+
+	opt := swiftobject.DownloadOpts{}
+	result := swiftobject.Download(ctx, client, p.bucket, p.key, opt)
+	if result.Err != nil {
+		if isSwiftNotFound(result.Err) {
+			return 0, os.ErrNotExist
+		}
+		return 0, fmt.Errorf("error reading %s: %v", p, result.Err)
+	}
+	defer result.Body.Close()
+
+	return io.Copy(out, result.Body)
+}
+
+func (p *SwiftPath) readPath(opt swiftobject.ListOpts) ([]Path, error) {
+	ctx := context.TODO()
+
+	var ret []Path
+	done, err := RetryWithBackoff(swiftReadBackoff, func() (bool, error) {
+		client, err := p.getClient(ctx)
+		if err != nil {
+			return false, err
+		}
+
+		var paths []Path
+		pager := swiftobject.List(client, p.bucket, opt)
+		if err := pager.EachPage(ctx, func(ctx context.Context, page pagination.Page) (bool, error) {
+			objects, err1 := swiftobject.ExtractInfo(page)
+			if err1 != nil {
+				return false, err1
+			}
+			for _, o := range objects {
+				child := &SwiftPath{
+					vfsContext: p.vfsContext,
+					bucket:     p.bucket,
+					key:        o.Name,
+					hash:       o.Hash,
+				}
+				paths = append(paths, child)
+			}
+
+			return true, nil
+		}); err != nil {
+			if isSwiftNotFound(err) {
+				return true, os.ErrNotExist
+			}
+			return false, fmt.Errorf("error listing %s: %v", p, err)
+		}
+		klog.V(8).Infof("Listed files in %v: %v", p, paths)
+		ret = paths
+		return true, nil
+	})
+	if err != nil {
+		return nil, err
+	} else if done {
+		return ret, nil
+	} else {
+		return nil, wait.ErrWaitTimeout
+	}
+}
+
+// ReadDir implements Path::ReadDir.
+func (p *SwiftPath) ReadDir() ([]Path, error) {
+	prefix := p.key
+	if prefix != "" && !strings.HasSuffix(prefix, "/") {
+		prefix += "/"
+	}
+	opt := swiftobject.ListOpts{
+		Path: prefix,
+	}
+	return p.readPath(opt)
+}
+
+// ReadTree implements Path::ReadTree.
+func (p *SwiftPath) ReadTree(ctx context.Context) ([]Path, error) {
+	prefix := p.key
+	if prefix != "" && !strings.HasSuffix(prefix, "/") {
+		prefix += "/"
+	}
+	opt := swiftobject.ListOpts{
+		Prefix: prefix,
+	}
+	return p.readPath(opt)
+}
+
+func (p *SwiftPath) Base() string {
+	return path.Base(p.key)
+}
+
+func (p *SwiftPath) PreferredHash() (*hashing.Hash, error) {
+	return p.Hash(hashing.HashAlgorithmMD5)
+}
+
+func (p *SwiftPath) Hash(a hashing.HashAlgorithm) (*hashing.Hash, error) {
+	if a != hashing.HashAlgorithmMD5 {
+		return nil, nil
+	}
+
+	md5 := p.hash
+	if md5 == "" {
+		return nil, nil
+	}
+
+	md5Bytes, err := hex.DecodeString(md5)
+	if err != nil {
+		return nil, fmt.Errorf("etag was not a valid MD5 sum: %q", md5)
+	}
+
+	return &hashing.Hash{Algorithm: hashing.HashAlgorithmMD5, HashValue: md5Bytes}, nil
+}
+
+func isSwiftNotFound(err error) bool {
+	return gophercloud.ResponseCodeIs(err, http.StatusNotFound)
+}

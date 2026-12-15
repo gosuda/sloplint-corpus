@@ -1,0 +1,170 @@
+/*
+Copyright The Kubernetes Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package delayedadmission
+
+import (
+	"time"
+
+	"github.com/onsi/ginkgo/v2"
+	"github.com/onsi/gomega"
+	corev1 "k8s.io/api/core/v1"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	configapi "sigs.k8s.io/kueue/apis/config/v1beta2"
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	"sigs.k8s.io/kueue/pkg/util/admissioncheck"
+	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
+	"sigs.k8s.io/kueue/pkg/workload"
+	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
+	"sigs.k8s.io/kueue/test/integration/framework"
+	"sigs.k8s.io/kueue/test/util/behavioral"
+)
+
+var _ = ginkgo.Describe("SchedulerWithDelayedAdmissionChecks", func() {
+	var (
+		// Values referenced by tests:
+		defaultFlavor *kueue.ResourceFlavor
+		ns            *corev1.Namespace
+		clusterQ      *kueue.ClusterQueue
+		localQ        *kueue.LocalQueue
+		delayedCheck  *kueue.AdmissionCheck
+		realClock     = behavioral.RealClock
+	)
+
+	ginkgo.JustBeforeEach(func() {
+		fwk.StartManagerForSpec(ctx, cfg, managerAndSchedulerSetup(&configapi.Configuration{}))
+
+		defaultFlavor = utiltestingapi.MakeResourceFlavor("default").Obj()
+		behavioral.MustCreate(ctx, k8sClient, defaultFlavor)
+
+		ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "delayed-retry-")
+
+		delayedCheck = utiltestingapi.MakeAdmissionCheck("delayed-check").ControllerName("ctrl").Obj()
+		behavioral.MustCreate(ctx, k8sClient, delayedCheck)
+		behavioral.SetAdmissionCheckActive(ctx, k8sClient, delayedCheck, metav1.ConditionTrue)
+
+		clusterQ = utiltestingapi.MakeClusterQueue("dev-cq").
+			ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "5").Obj()).
+			AdmissionChecks(kueue.AdmissionCheckReference(delayedCheck.Name)).
+			Obj()
+		behavioral.MustCreate(ctx, k8sClient, clusterQ)
+
+		localQ = utiltestingapi.MakeLocalQueue("dev-queue", ns.Name).ClusterQueue(clusterQ.Name).Obj()
+		behavioral.MustCreate(ctx, k8sClient, localQ)
+
+		behavioral.ExpectClusterQueuesToBeActive(ctx, k8sClient, clusterQ)
+	})
+
+	ginkgo.AfterEach(func() {
+		gomega.Expect(behavioral.DeleteNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
+		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, clusterQ, true)
+		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, defaultFlavor, true)
+		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, delayedCheck, true)
+	})
+
+	ginkgo.Context("Delayed admission check", func() {
+		ginkgo.It("should requeue workloads after a delayed retry", framework.SlowSpec, func() {
+			wl := utiltestingapi.MakeWorkload("delayed-ac-retry", ns.Name).
+				RequestAndLimit(corev1.ResourceCPU, "1").
+				Queue(kueue.LocalQueueName(localQ.Name)).
+				Obj()
+
+			ginkgo.By("Creating the job", func() {
+				behavioral.MustCreate(ctx, k8sClient, wl)
+			})
+			wlLookupKey := client.ObjectKeyFromObject(wl)
+			createdWorkload := &kueue.Workload{}
+
+			ginkgo.By("Verifying workload is created but not admitted yet", func() {
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).To(gomega.Succeed())
+					g.Expect(workload.HasQuotaReservation(createdWorkload)).To(gomega.BeTrue())
+					g.Expect(workload.IsAdmitted(createdWorkload)).To(gomega.BeFalse())
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			})
+
+			ginkgo.By("Marking AC as Retry to trigger an immediate retry", func() {
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).To(gomega.Succeed())
+					workloadpatching.SetAdmissionCheckState(&createdWorkload.Status.AdmissionChecks, kueue.AdmissionCheckState{
+						Name:    kueue.AdmissionCheckReference(delayedCheck.Name),
+						State:   kueue.CheckStateRetry,
+						Message: "Retrying admission check",
+					}, realClock)
+					g.Expect(k8sClient.Status().Update(ctx, createdWorkload)).Should(gomega.Succeed())
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			})
+
+			ginkgo.By("Waiting for workload to retry and reserve quota again", func() {
+				behavioral.ExpectAdmissionCheckRetried(ctx, k8sClient, wlLookupKey, delayedCheck.Name, 1)
+				gomega.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).To(gomega.Succeed())
+				gomega.Expect(workload.IsAdmitted(createdWorkload)).To(gomega.BeFalse())
+				gomega.Expect(createdWorkload.Status.RequeueState).To(gomega.BeNil())
+			})
+
+			var retryAt time.Time
+			ginkgo.By("Marking AC as Retry to trigger a delayed retry", func() {
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).To(gomega.Succeed())
+					workloadpatching.SetAdmissionCheckState(&createdWorkload.Status.AdmissionChecks, kueue.AdmissionCheckState{
+						Name:                kueue.AdmissionCheckReference(delayedCheck.Name),
+						State:               kueue.CheckStateRetry,
+						Message:             "Retrying admission check",
+						RequeueAfterSeconds: new(int32(5)),
+					}, realClock)
+					g.Expect(k8sClient.Status().Update(ctx, createdWorkload)).Should(gomega.Succeed())
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+				retryCheck := admissioncheck.FindAdmissionCheck(createdWorkload.Status.AdmissionChecks, kueue.AdmissionCheckReference(delayedCheck.Name))
+				gomega.Expect(retryCheck).NotTo(gomega.BeNil())
+				retryAt = retryCheck.LastTransitionTime.Add(5 * time.Second)
+			})
+
+			ginkgo.By("Waiting for workload to retry and reserve quota again after delay", func() {
+				behavioral.ExpectAdmissionCheckRetried(ctx, k8sClient, wlLookupKey, delayedCheck.Name, 2)
+				gomega.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).To(gomega.Succeed())
+				gomega.Expect(workload.IsAdmitted(createdWorkload)).To(gomega.BeFalse())
+				ac := admissioncheck.FindAdmissionCheck(createdWorkload.Status.AdmissionChecks, kueue.AdmissionCheckReference(delayedCheck.Name))
+				gomega.Expect(ac).NotTo(gomega.BeNil())
+				gomega.Expect(ac.RequeueAfterSeconds).NotTo(gomega.BeNil())
+				quotaReserved := apimeta.FindStatusCondition(createdWorkload.Status.Conditions, kueue.WorkloadQuotaReserved)
+				gomega.Expect(quotaReserved).NotTo(gomega.BeNil())
+				gomega.Expect(quotaReserved.LastTransitionTime.Time).To(gomega.BeTemporally(">=", retryAt))
+			})
+
+			ginkgo.By("Marking AC as Ready", func() {
+				behavioral.SetWorkloadsAdmissionCheck(ctx, k8sClient, createdWorkload, kueue.AdmissionCheckReference(delayedCheck.Name), kueue.CheckStateReady, false)
+			})
+
+			ginkgo.By("Verifying workload is admitted with retry counter", func() {
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).To(gomega.Succeed())
+
+					ac := admissioncheck.FindAdmissionCheck(createdWorkload.Status.AdmissionChecks, kueue.AdmissionCheckReference(delayedCheck.Name))
+					g.Expect(ac.State).To(gomega.Equal(kueue.CheckStateReady))
+					g.Expect(ac.LastTransitionTime).To(gomega.Not(gomega.BeNil()))
+					g.Expect(ac.RetryCount).ToNot(gomega.BeNil())
+					g.Expect(*ac.RetryCount).To(gomega.Equal(int32(2)))
+
+					g.Expect(workload.HasQuotaReservation(createdWorkload)).To(gomega.BeTrue())
+					g.Expect(workload.IsAdmitted(createdWorkload)).To(gomega.BeTrue())
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			})
+		})
+	})
+})

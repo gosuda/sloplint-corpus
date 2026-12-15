@@ -1,0 +1,507 @@
+/*
+Copyright The Kubernetes Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package workload
+
+import (
+	"testing"
+	"time"
+
+	"github.com/google/go-cmp/cmp"
+
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	"sigs.k8s.io/kueue/pkg/constants"
+	"sigs.k8s.io/kueue/pkg/features"
+	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
+)
+
+func testPodSet(name string, count int32) kueue.PodSet {
+	return kueue.PodSet{
+		Name:  kueue.NewPodSetReference(name),
+		Count: count,
+	}
+}
+
+func TestExtractPodSetCounts(t *testing.T) {
+	type args struct {
+		podSets []kueue.PodSet
+	}
+
+	tests := map[string]struct {
+		args args
+		want PodSetsCounts
+	}{
+		"EmptyPodSets": {},
+		"SinglePodSet": {
+			args: args{
+				podSets: []kueue.PodSet{testPodSet("test", 10)},
+			},
+			want: PodSetsCounts{
+				"test": 10,
+			},
+		},
+		"MultiplePodSets": {
+			args: args{
+				podSets: []kueue.PodSet{testPodSet("test-a", 10), testPodSet("test-b", 11)},
+			},
+			want: PodSetsCounts{
+				"test-a": 10,
+				"test-b": 11,
+			},
+		},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			if diff := cmp.Diff(ExtractPodSetCounts(tt.args.podSets), tt.want); diff != "" {
+				t.Errorf("ExtractPodSetCounts() got(-),want(+): %s", diff)
+			}
+		})
+	}
+}
+
+func TestExtractGrantedPodSetCounts(t *testing.T) {
+	tests := map[string]struct {
+		podSets           []kueue.PodSet
+		podSetsAssignment []kueue.PodSetAssignment
+		wantGranted       PodSetsCounts
+	}{
+		"EmptyPodSets": {
+			wantGranted: PodSetsCounts{},
+		},
+		"SinglePodSetAssignment": {
+			podSets: []kueue.PodSet{
+				{Name: kueue.NewPodSetReference("test"), Count: 20},
+			},
+			podSetsAssignment: []kueue.PodSetAssignment{
+				{
+					Name:  kueue.NewPodSetReference("test"),
+					Count: new(int32(10)),
+				},
+			},
+			wantGranted: PodSetsCounts{
+				"test": 10,
+			},
+		},
+		"MultiplePodSetAssignments": {
+			podSets: []kueue.PodSet{
+				{Name: kueue.NewPodSetReference("test-a"), Count: 20},
+				{Name: kueue.NewPodSetReference("test-b"), Count: 25},
+			},
+			podSetsAssignment: []kueue.PodSetAssignment{
+				{
+					Name:  kueue.NewPodSetReference("test-a"),
+					Count: new(int32(10)),
+				},
+				{
+					Name:  kueue.NewPodSetReference("test-b"),
+					Count: new(int32(11)),
+				},
+			},
+			wantGranted: PodSetsCounts{
+				"test-a": 10,
+				"test-b": 11,
+			},
+		},
+		"WorkloadAfterScaleDown": {
+			podSets: []kueue.PodSet{
+				{Name: kueue.NewPodSetReference("test-a"), Count: 10},
+				{Name: kueue.NewPodSetReference("test-b"), Count: 11},
+			},
+			podSetsAssignment: []kueue.PodSetAssignment{
+				{Name: kueue.NewPodSetReference("test-a"), Count: new(int32(20))},
+				{Name: kueue.NewPodSetReference("test-b"), Count: new(int32(25))},
+			},
+			wantGranted: PodSetsCounts{
+				"test-a": 10,
+				"test-b": 11,
+			},
+		},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			wl := &kueue.Workload{
+				Spec: kueue.WorkloadSpec{
+					PodSets: tt.podSets,
+				},
+				Status: kueue.WorkloadStatus{
+					Admission: &kueue.Admission{
+						PodSetAssignments: tt.podSetsAssignment,
+					},
+				},
+			}
+			if diff := cmp.Diff(ExtractGrantedPodSetCounts(wl), tt.wantGranted); diff != "" {
+				t.Errorf("ExtractPodSetAssignmentsCounts() got(-),want(+): %s", diff)
+			}
+		})
+	}
+}
+
+func TestExtractGrantedPodSetCountsAfterReclaim(t *testing.T) {
+	tests := map[string]struct {
+		podSets        []kueue.PodSet
+		admission      *kueue.Admission
+		reclaimable    []kueue.ReclaimablePod
+		reclaimGateOff bool
+		want           PodSetsCounts
+	}{
+		"NoAdmission": {
+			podSets: []kueue.PodSet{testPodSet("test", 3)},
+			want:    nil,
+		},
+		"FullGrantNoReclaim": {
+			podSets: []kueue.PodSet{testPodSet("test", 3)},
+			admission: &kueue.Admission{PodSetAssignments: []kueue.PodSetAssignment{
+				{Name: "test", Count: new(int32(3))},
+			}},
+			want: PodSetsCounts{"test": 3},
+		},
+		"PartialGrant": {
+			podSets: []kueue.PodSet{testPodSet("test", 5)},
+			admission: &kueue.Admission{PodSetAssignments: []kueue.PodSetAssignment{
+				{Name: "test", Count: new(int32(3))},
+			}},
+			want: PodSetsCounts{"test": 3},
+		},
+		"ReclaimedPodsReduceTheGrant": {
+			podSets: []kueue.PodSet{testPodSet("test", 3)},
+			admission: &kueue.Admission{PodSetAssignments: []kueue.PodSetAssignment{
+				{Name: "test", Count: new(int32(3))},
+			}},
+			reclaimable: []kueue.ReclaimablePod{{Name: "test", Count: 1}},
+			want:        PodSetsCounts{"test": 2},
+		},
+		"PartialGrantAlreadyBelowReclaimedCount": {
+			// granted 2 of 5, 1 reclaimed: after-reclaim count is 4, so the
+			// smaller grant wins.
+			podSets: []kueue.PodSet{testPodSet("test", 5)},
+			admission: &kueue.Admission{PodSetAssignments: []kueue.PodSetAssignment{
+				{Name: "test", Count: new(int32(2))},
+			}},
+			reclaimable: []kueue.ReclaimablePod{{Name: "test", Count: 1}},
+			want:        PodSetsCounts{"test": 2},
+		},
+		"InPlaceScaleDown": {
+			// admitted for 4, spec scaled down to 2: the stale assignment is
+			// capped by the current spec.
+			podSets: []kueue.PodSet{testPodSet("test", 2)},
+			admission: &kueue.Admission{PodSetAssignments: []kueue.PodSetAssignment{
+				{Name: "test", Count: new(int32(4))},
+			}},
+			want: PodSetsCounts{"test": 2},
+		},
+		"InPlaceScaleDownWithReclaim": {
+			podSets: []kueue.PodSet{testPodSet("test", 2)},
+			admission: &kueue.Admission{PodSetAssignments: []kueue.PodSetAssignment{
+				{Name: "test", Count: new(int32(4))},
+			}},
+			reclaimable: []kueue.ReclaimablePod{{Name: "test", Count: 1}},
+			want:        PodSetsCounts{"test": 1},
+		},
+		"ReclaimExceedingCountClampsToZero": {
+			podSets: []kueue.PodSet{testPodSet("test", 2)},
+			admission: &kueue.Admission{PodSetAssignments: []kueue.PodSetAssignment{
+				{Name: "test", Count: new(int32(2))},
+			}},
+			reclaimable: []kueue.ReclaimablePod{{Name: "test", Count: 5}},
+			want:        PodSetsCounts{"test": 0},
+		},
+		"MultiplePodSetsReclaimOnlyOne": {
+			podSets: []kueue.PodSet{testPodSet("head", 1), testPodSet("workers", 4)},
+			admission: &kueue.Admission{PodSetAssignments: []kueue.PodSetAssignment{
+				{Name: "head", Count: new(int32(1))},
+				{Name: "workers", Count: new(int32(4))},
+			}},
+			reclaimable: []kueue.ReclaimablePod{{Name: "workers", Count: 2}},
+			want:        PodSetsCounts{"head": 1, "workers": 2},
+		},
+		"ReclaimablePodsFeatureDisabledIgnoresReclaim": {
+			podSets: []kueue.PodSet{testPodSet("test", 3)},
+			admission: &kueue.Admission{PodSetAssignments: []kueue.PodSetAssignment{
+				{Name: "test", Count: new(int32(3))},
+			}},
+			reclaimable:    []kueue.ReclaimablePod{{Name: "test", Count: 1}},
+			reclaimGateOff: true,
+			want:           PodSetsCounts{"test": 3},
+		},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.ReclaimablePods, !tt.reclaimGateOff)
+			wl := &kueue.Workload{
+				Spec: kueue.WorkloadSpec{PodSets: tt.podSets},
+				Status: kueue.WorkloadStatus{
+					Admission:       tt.admission,
+					ReclaimablePods: tt.reclaimable,
+				},
+			}
+			if diff := cmp.Diff(tt.want, ExtractGrantedPodSetCountsAfterReclaim(wl)); diff != "" {
+				t.Errorf("ExtractGrantedPodSetCountsAfterReclaim() (-want,+got): %s", diff)
+			}
+		})
+	}
+}
+
+func TestExtractPodSetCountsFromWorkload(t *testing.T) {
+	type args struct {
+		workload *kueue.Workload
+	}
+	tests := map[string]struct {
+		args args
+		want PodSetsCounts
+	}{
+		"EmptyPodSets": {
+			args: args{
+				workload: &kueue.Workload{},
+			},
+			want: nil,
+		},
+		"SinglePodSet": {
+			args: args{
+				workload: &kueue.Workload{
+					Spec: kueue.WorkloadSpec{PodSets: []kueue.PodSet{testPodSet("test", 10)}},
+				},
+			},
+			want: PodSetsCounts{
+				"test": 10,
+			},
+		},
+		"MultiplePodSets": {
+			args: args{
+				workload: &kueue.Workload{
+					Spec: kueue.WorkloadSpec{PodSets: []kueue.PodSet{
+						testPodSet("test-a", 10),
+						testPodSet("test-b", 11),
+					}},
+				},
+			},
+			want: PodSetsCounts{
+				"test-a": 10,
+				"test-b": 11,
+			},
+		},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			if diff := cmp.Diff(ExtractPodSetCountsFromWorkload(tt.args.workload), tt.want); diff != "" {
+				t.Errorf("ExtractPodSetCountsFromWorkload() got(-),want(+): %s", diff)
+			}
+		})
+	}
+}
+
+func TestApplyPodSetCounts(t *testing.T) {
+	now := time.Now()
+	elasticWorkload := utiltestingapi.MakeWorkload("elastic", "test").
+		Annotation(constants.ElasticJobAnnotation, "true").
+		ReserveQuotaAt(utiltestingapi.MakeAdmission("cluster-queue").Obj(), now).
+		AdmittedAt(true, now)
+	pendingElasticWorkload := utiltestingapi.MakeWorkload("elastic", "test").
+		Annotation(constants.ElasticJobAnnotation, "true")
+
+	type args struct {
+		wl     *kueue.Workload
+		counts PodSetsCounts
+	}
+	tests := map[string]struct {
+		args           args
+		partialScaleUp bool
+		want           *kueue.Workload
+	}{
+		"EdgeCase_EmptyWorkloadPodsSets": {
+			args: args{
+				wl: &kueue.Workload{},
+				counts: PodSetsCounts{
+					"test": 10,
+				},
+			},
+			want: &kueue.Workload{},
+		},
+		"EdgeCase_EmptyPodsSetsCounts": {
+			args: args{
+				wl: &kueue.Workload{
+					Spec: kueue.WorkloadSpec{
+						PodSets: []kueue.PodSet{
+							{
+								Name:  "test-a",
+								Count: 10,
+							},
+						},
+					},
+				},
+			},
+			want: &kueue.Workload{
+				Spec: kueue.WorkloadSpec{
+					PodSets: []kueue.PodSet{
+						{
+							Name:  "test-a",
+							Count: 10,
+						},
+					},
+				},
+			},
+		},
+		"ApplyCounts": {
+			args: args{
+				wl: &kueue.Workload{
+					Spec: kueue.WorkloadSpec{
+						PodSets: []kueue.PodSet{
+							{Name: "test-a", Count: 10},
+							{Name: "test-b", Count: 11},
+						},
+					},
+				},
+				counts: PodSetsCounts{
+					"test-a": 20,
+					"test-b": 2,
+				},
+			},
+			want: &kueue.Workload{
+				Spec: kueue.WorkloadSpec{
+					PodSets: []kueue.PodSet{
+						{Name: "test-a", Count: 20},
+						{Name: "test-b", Count: 2},
+					},
+				},
+			},
+		},
+		"cap minimums only when necessary": {
+			args: args{
+				wl: elasticWorkload.Clone().PodSets(
+					kueue.PodSet{Name: "shrink-below-min", Count: 4, MinCount: new(int32(4))},
+					kueue.PodSet{Name: "shrink-above-min", Count: 4, MinCount: new(int32(2))},
+					kueue.PodSet{Name: "shrink-to-zero", Count: 4, MinCount: new(int32(4))},
+				).Obj(),
+				counts: PodSetsCounts{
+					"shrink-below-min": 1,
+					"shrink-above-min": 3,
+					"shrink-to-zero":   0,
+				},
+			},
+			partialScaleUp: true,
+			want: elasticWorkload.Clone().PodSets(
+				kueue.PodSet{Name: "shrink-below-min", Count: 1, MinCount: new(int32(1))},
+				kueue.PodSet{Name: "shrink-above-min", Count: 3, MinCount: new(int32(2))},
+				kueue.PodSet{Name: "shrink-to-zero", Count: 0, MinCount: new(int32(0))},
+			).Obj(),
+		},
+		"keep minimum with partial scale-up disabled": {
+			args: args{
+				wl: elasticWorkload.Clone().PodSets(
+					kueue.PodSet{Name: "workers", Count: 4, MinCount: new(int32(4))},
+				).Obj(),
+				counts: PodSetsCounts{"workers": 1},
+			},
+			want: elasticWorkload.Clone().PodSets(
+				kueue.PodSet{Name: "workers", Count: 1, MinCount: new(int32(4))},
+			).Obj(),
+		},
+		"cap minimum of a pending scale-up slice": {
+			args: args{
+				wl: pendingElasticWorkload.Clone().
+					Annotation(constants.WorkloadSliceReplacementForAnnotation, "test/old-slice").
+					PodSets(kueue.PodSet{Name: "workers", Count: 10, MinCount: new(int32(5))}).
+					Obj(),
+				counts: PodSetsCounts{"workers": 2},
+			},
+			partialScaleUp: true,
+			want: pendingElasticWorkload.Clone().
+				Annotation(constants.WorkloadSliceReplacementForAnnotation, "test/old-slice").
+				PodSets(kueue.PodSet{Name: "workers", Count: 2, MinCount: new(int32(2))}).
+				Obj(),
+		},
+		"cap minimum of a reserved scale-up slice waiting for admission checks": {
+			args: args{
+				wl: pendingElasticWorkload.Clone().
+					Annotation(constants.WorkloadSliceReplacementForAnnotation, "test/old-slice").
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("cluster-queue").Obj(), now).
+					PodSets(kueue.PodSet{Name: "workers", Count: 8, MinCount: new(int32(2))}).
+					Obj(),
+				counts: PodSetsCounts{"workers": 1},
+			},
+			partialScaleUp: true,
+			want: pendingElasticWorkload.Clone().
+				Annotation(constants.WorkloadSliceReplacementForAnnotation, "test/old-slice").
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cluster-queue").Obj(), now).
+				PodSets(kueue.PodSet{Name: "workers", Count: 1, MinCount: new(int32(1))}).
+				Obj(),
+		},
+		"keep minimum of a pending initial workload": {
+			args: args{
+				wl: pendingElasticWorkload.Clone().
+					PodSets(kueue.PodSet{Name: "workers", Count: 4, MinCount: new(int32(4))}).
+					Obj(),
+				counts: PodSetsCounts{"workers": 1},
+			},
+			partialScaleUp: true,
+			want: pendingElasticWorkload.Clone().
+				PodSets(kueue.PodSet{Name: "workers", Count: 1, MinCount: new(int32(4))}).
+				Obj(),
+		},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp, tt.partialScaleUp)
+			ApplyPodSetCounts(tt.args.wl, tt.args.counts)
+			if diff := cmp.Diff(tt.args.wl, tt.want); diff != "" {
+				t.Errorf("ApplyPodSetCounts() got(-),want(+): %s", diff)
+			}
+		})
+	}
+}
+
+func TestPodSetsCounts_HasFewerReplicasThan(t *testing.T) {
+	type args struct {
+		in PodSetsCounts
+	}
+	tests := map[string]struct {
+		c    PodSetsCounts
+		args args
+		want bool
+	}{
+		"HasFewer": {
+			c: PodSetsCounts{
+				"test-a": 11,
+				"test-b": 2,
+			},
+			args: args{
+				in: PodSetsCounts{
+					"test-a": 10,
+					"test-b": 20,
+				},
+			},
+			want: true,
+		},
+		"DoesNotHaveFewer": {
+			c: PodSetsCounts{
+				"test-a": 11,
+				"test-b": 2,
+			},
+			args: args{
+				in: PodSetsCounts{
+					"test-a": 10,
+					"test-b": 2,
+				},
+			},
+		},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			if got := tt.c.HasFewerReplicasThan(tt.args.in); got != tt.want {
+				t.Errorf("HasFewerReplicasThan() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}

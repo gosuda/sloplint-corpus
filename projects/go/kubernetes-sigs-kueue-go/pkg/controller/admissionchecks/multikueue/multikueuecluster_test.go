@@ -1,0 +1,2579 @@
+/*
+Copyright The Kubernetes Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package multikueue
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
+	"github.com/prometheus/client_golang/prometheus"
+	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/apimachinery/pkg/watch"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/clientcmd"
+	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
+	"k8s.io/client-go/util/flowcontrol"
+	"k8s.io/utils/clock"
+	testingclock "k8s.io/utils/clock/testing"
+	"k8s.io/utils/ptr"
+	inventoryv1alpha2 "sigs.k8s.io/cluster-inventory-api/apis/v1alpha2"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+
+	configapi "sigs.k8s.io/kueue/apis/config/v1beta2"
+	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	"sigs.k8s.io/kueue/pkg/controller/core/indexer"
+	"sigs.k8s.io/kueue/pkg/controller/jobframework"
+	"sigs.k8s.io/kueue/pkg/controller/jobs"
+	"sigs.k8s.io/kueue/pkg/features"
+	"sigs.k8s.io/kueue/pkg/metrics"
+	"sigs.k8s.io/kueue/pkg/util/slices"
+	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
+	testingmetrics "sigs.k8s.io/kueue/pkg/util/testing/metrics"
+	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
+	testingjob "sigs.k8s.io/kueue/pkg/util/testingjobs/job"
+	"sigs.k8s.io/kueue/pkg/workloadslicing"
+)
+
+var (
+	errInvalidConfig             = errors.New("invalid kubeconfig")
+	errCannotWatch               = errors.New("client cannot watch")
+	errUnsupportedAccessProvider = errors.New("unsupported access provider")
+)
+
+const (
+	TestNamespace = "ns"
+)
+
+func getClientBuilder(ctx context.Context) *fake.ClientBuilder {
+	scheme := runtime.NewScheme()
+	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
+	utilruntime.Must(kueue.AddToScheme(scheme))
+	utilruntime.Must(kueuealpha.AddToScheme(scheme))
+	utilruntime.Must(inventoryv1alpha2.AddToScheme(scheme))
+
+	utilruntime.Must(jobs.NewIntegrationManager().ForEachIntegration(func(_ string, cb jobframework.IntegrationCallbacks) error {
+		if cb.MultiKueueAdapter != nil && cb.AddToScheme != nil {
+			return cb.AddToScheme(scheme)
+		}
+		return nil
+	}))
+
+	builder := fake.NewClientBuilder().WithScheme(scheme).WithObjects(utiltesting.MakeNamespace(TestNamespace))
+	utilruntime.Must(indexer.Setup(ctx, utiltesting.AsIndexer(builder)))
+	utilruntime.Must(SetupIndexer(ctx, utiltesting.AsIndexer(builder), TestNamespace))
+	return builder
+}
+
+func fakeClientBuilder(ctx context.Context) func(context.Context, *clientConfig, client.Options) (SelectivelyCachingClient, error) {
+	return func(builderCtx context.Context, config *clientConfig, options client.Options) (SelectivelyCachingClient, error) {
+		kubeconfig := config.Kubeconfig
+		if strings.Contains(string(kubeconfig), "invalid") {
+			return nil, errInvalidConfig
+		}
+		b := getClientBuilder(ctx)
+		b = b.WithInterceptorFuncs(interceptor.Funcs{
+			Watch: func(ctx context.Context, client client.WithWatch, obj client.ObjectList, opts ...client.ListOption) (watch.Interface, error) {
+				if strings.Contains(string(kubeconfig), "nowatch") {
+					return nil, errCannotWatch
+				}
+				if _, isJobList := obj.(*batchv1.JobList); isJobList && strings.Contains(string(kubeconfig), "nojobwatch") {
+					return nil, errCannotWatch
+				}
+				return client.Watch(ctx, obj, opts...)
+			},
+		})
+		return NewNeverCachingClient(b.Build()), nil
+	}
+}
+
+func newTestClient(ctx context.Context, kubeconfig []byte, restConfig *rest.Config, watchCancel func()) *remoteClient {
+	b := getClientBuilder(ctx)
+	localClient := b.Build()
+	ret := &remoteClient{
+		config:      &clientConfig{Kubeconfig: kubeconfig, RestConfig: restConfig},
+		localClient: localClient,
+		watchCancel: watchCancel,
+		clock:       clock.RealClock{},
+
+		builderOverride: fakeClientBuilder(ctx),
+	}
+	// Match newRemoteClient's initial state: a client that has never connected still records
+	// the loss from creation, so connState never sits in the illegal disconnected/nil combination.
+	ret.connState.markDisconnected(ret.clock.Now())
+	return ret
+}
+
+func setReconnectState(rc *remoteClient, a uint) *remoteClient {
+	rc.failedConnAttempts = a
+	return rc
+}
+
+func makeTestSecret(name string, kubeconfig string) corev1.Secret {
+	return *utiltesting.MakeSecret(name, TestNamespace).Data(kueue.MultiKueueConfigSecretKey, []byte(kubeconfig)).Obj()
+}
+
+type testClusterProfileAccessProvider struct {
+	supportedProviders map[string]bool
+}
+
+func (t *testClusterProfileAccessProvider) BuildConfigFromCP(clusterprofile *inventoryv1alpha2.ClusterProfile) (*rest.Config, error) {
+	for _, provider := range clusterprofile.Status.AccessProviders {
+		if t.supportedProviders[provider.Name] {
+			if strings.Contains(clusterprofile.Name, "invalid") {
+				return testRestConfigInvalid(), nil
+			}
+			return testRestConfig(), nil
+		}
+	}
+	return nil, errUnsupportedAccessProvider
+}
+
+func testRestConfig() *rest.Config {
+	return &rest.Config{
+		Host: "https://10.10.10.10",
+		ExecProvider: &clientcmdapi.ExecConfig{
+			APIVersion: "v1",
+			Command:    "/test-command",
+		},
+	}
+}
+
+func testRestConfigInvalid() *rest.Config {
+	return &rest.Config{
+		Host:            "invalid-host",
+		BearerTokenFile: "/path/to/file",
+	}
+}
+
+func makeTestClusterProfile(name string, providerName string) inventoryv1alpha2.ClusterProfile {
+	return inventoryv1alpha2.ClusterProfile{
+		Name:      name,
+		Namespace: TestNamespace,
+		Status: inventoryv1alpha2.ClusterProfileStatus{
+			AccessProviders: []inventoryv1alpha2.AccessProvider{
+				{
+					Name: providerName,
+				},
+			},
+		},
+	}
+}
+
+func kubeconfigBase(user string) *utiltesting.TestKubeconfigWrapper {
+	return utiltesting.NewTestKubeConfigWrapper().
+		Cluster("test", "https://10.10.10.10", []byte{'-', '-', '-', '-', '-'}).
+		User(user, nil, nil).
+		Context("test-context", "test", user).
+		CurrentContext("test-context")
+}
+
+func testKubeconfig(user string) string {
+	kubeconfig, _ := kubeconfigBase(user).
+		TokenAuthInfo(user, "FAKE-TOKEN-123456").
+		Build()
+	return string(kubeconfig)
+}
+
+func testKubeconfigInsecure(user string, tokenFile *string) string {
+	kubeconfig, _ := kubeconfigBase(user).
+		TokenFileAuthInfo(user, *tokenFile).
+		Build()
+	return string(kubeconfig)
+}
+
+func TestUpdateConfig(t *testing.T) {
+	ctx, _ := utiltesting.ContextWithLog(t)
+	cancelCalledCount := 0
+	cancelCalled := func() { cancelCalledCount++ }
+	validKubeconfigLocation := filepath.Join(t.TempDir(), "worker1KubeConfig")
+
+	cases := map[string]struct {
+		reconcileFor     string
+		remoteClients    map[string]*remoteClient
+		clusters         []kueue.MultiKueueCluster
+		cachedClusters   []kueue.MultiKueueCluster
+		secrets          []corev1.Secret
+		clusterprofiles  []inventoryv1alpha2.ClusterProfile
+		cpAccessProvider clusterProfileAccessProvider
+
+		wantRemoteClients             map[string]*remoteClient
+		wantClusters                  []kueue.MultiKueueCluster
+		wantRequeueAfter              time.Duration
+		wantCancelCalled              int
+		wantErr                       error
+		wantEvents                    []utiltesting.EventRecord
+		overrideKubeConfigPrefix      bool
+		multiKueueSafePathFeatureGate bool
+		clusterProfileAPINotServed    bool
+		disableClusterProfileGate     bool
+	}{
+		"new valid client is added": {
+			reconcileFor: "worker1",
+			clusters: []kueue.MultiKueueCluster{
+				*utiltestingapi.MakeMultiKueueCluster("worker1").
+					KubeConfig(kueue.SecretLocationType, "worker1").
+					Generation(1).
+					Obj(),
+			},
+			secrets: []corev1.Secret{
+				makeTestSecret("worker1", testKubeconfig("worker1")),
+			},
+			wantClusters: []kueue.MultiKueueCluster{
+				*utiltestingapi.MakeMultiKueueCluster("worker1").
+					KubeConfig(kueue.SecretLocationType, "worker1").
+					Active(metav1.ConditionTrue, "Active", "Connected", 1).
+					Generation(1).
+					Obj(),
+			},
+			wantRemoteClients: map[string]*remoteClient{
+				"worker1": newTestClient(ctx, []byte(testKubeconfig("worker1")), nil, nil),
+			},
+		},
+		"update client with valid secret config": {
+			reconcileFor: "worker1",
+			clusters: []kueue.MultiKueueCluster{
+				*utiltestingapi.MakeMultiKueueCluster("worker1").
+					KubeConfig(kueue.SecretLocationType, "worker1").
+					Generation(1).
+					Obj(),
+			},
+			secrets: []corev1.Secret{
+				makeTestSecret("worker1", testKubeconfig("worker1")),
+			},
+			remoteClients: map[string]*remoteClient{
+				"worker1": newTestClient(ctx, []byte(testKubeconfig("worker1 old kubeconfig")), nil, cancelCalled),
+			},
+			wantClusters: []kueue.MultiKueueCluster{
+				*utiltestingapi.MakeMultiKueueCluster("worker1").
+					KubeConfig(kueue.SecretLocationType, "worker1").
+					Active(metav1.ConditionTrue, "Active", "Connected", 1).
+					Generation(1).
+					Obj(),
+			},
+			wantRemoteClients: map[string]*remoteClient{
+				"worker1": {
+					config: &clientConfig{
+						Kubeconfig: []byte(testKubeconfig("worker1")),
+					},
+				},
+			},
+			wantCancelCalled: 1,
+		},
+		"update client with valid path config": {
+			reconcileFor: "worker1",
+			clusters: []kueue.MultiKueueCluster{
+				*utiltestingapi.MakeMultiKueueCluster("worker1").
+					KubeConfig(kueue.PathLocationType, validKubeconfigLocation).
+					Generation(1).
+					Obj(),
+			},
+			remoteClients: map[string]*remoteClient{
+				"worker1": newTestClient(ctx, []byte(testKubeconfig("worker1 old kubeconfig")), nil, cancelCalled),
+			},
+			wantClusters: []kueue.MultiKueueCluster{
+				*utiltestingapi.MakeMultiKueueCluster("worker1").
+					KubeConfig(kueue.PathLocationType, validKubeconfigLocation).
+					Active(metav1.ConditionTrue, "Active", "Connected", 1).
+					Generation(1).
+					Obj(),
+			},
+			wantRemoteClients: map[string]*remoteClient{
+				"worker1": newTestClient(ctx, []byte(testKubeconfig("worker1")), nil, nil),
+			},
+			wantCancelCalled:              1,
+			overrideKubeConfigPrefix:      true,
+			multiKueueSafePathFeatureGate: true,
+		},
+		"update client with invalid secret config": {
+			reconcileFor: "worker1",
+			clusters: []kueue.MultiKueueCluster{
+				*utiltestingapi.MakeMultiKueueCluster("worker1").
+					KubeConfig(kueue.SecretLocationType, "worker1").
+					Generation(1).
+					Obj(),
+			},
+			secrets: []corev1.Secret{
+				makeTestSecret("worker1", testKubeconfig("invalid")),
+			},
+			remoteClients: map[string]*remoteClient{
+				"worker1": newTestClient(ctx, []byte("worker1 old kubeconfig"), nil, cancelCalled),
+			},
+			wantRemoteClients: map[string]*remoteClient{
+				"worker1": setReconnectState(newTestClient(ctx, []byte(testKubeconfig("invalid")), nil, nil), 1),
+			},
+			wantClusters: []kueue.MultiKueueCluster{
+				*utiltestingapi.MakeMultiKueueCluster("worker1").
+					KubeConfig(kueue.SecretLocationType, "worker1").
+					Active(metav1.ConditionFalse, "ClientConnectionFailed", "invalid kubeconfig; connection attempts: 1", 1).
+					Generation(1).
+					Obj(),
+			},
+			wantRequeueAfter: 5 * time.Second,
+			wantCancelCalled: 1,
+		},
+		"update client with invalid path config": {
+			reconcileFor:                  "worker1",
+			multiKueueSafePathFeatureGate: true,
+			clusters: []kueue.MultiKueueCluster{
+				*utiltestingapi.MakeMultiKueueCluster("worker1").
+					KubeConfig(kueue.PathLocationType, "").
+					Generation(1).
+					Obj(),
+			},
+			remoteClients: map[string]*remoteClient{
+				"worker1": newTestClient(ctx, []byte("worker1 old kubeconfig"), nil, cancelCalled),
+			},
+			wantClusters: []kueue.MultiKueueCluster{
+				*utiltestingapi.MakeMultiKueueCluster("worker1").
+					KubeConfig(kueue.PathLocationType, "").
+					Active(metav1.ConditionFalse, "BadKubeConfig", "load client config failed: kubeconfig path must not be empty", 1).
+					Generation(1).
+					Obj(),
+			},
+			wantRemoteClients: map[string]*remoteClient{
+				"worker1": newTestClient(ctx, []byte("worker1 old kubeconfig"), nil, nil),
+			},
+			wantCancelCalled: 1,
+			wantErr:          errKubeConfigPathEmpty,
+		},
+		"missing cluster is removed": {
+			reconcileFor: "worker2",
+			clusters: []kueue.MultiKueueCluster{
+				*utiltestingapi.MakeMultiKueueCluster("worker1").
+					KubeConfig(kueue.SecretLocationType, "worker1").
+					Generation(1).
+					Obj(),
+			},
+			remoteClients: map[string]*remoteClient{
+				"worker1": newTestClient(ctx, []byte("worker1 kubeconfig"), nil, cancelCalled),
+				"worker2": newTestClient(ctx, []byte("worker2 kubeconfig"), nil, cancelCalled),
+			},
+			wantClusters: []kueue.MultiKueueCluster{
+				*utiltestingapi.MakeMultiKueueCluster("worker1").
+					KubeConfig(kueue.SecretLocationType, "worker1").
+					Generation(1).
+					Obj(),
+			},
+			wantRemoteClients: map[string]*remoteClient{
+				"worker1": {
+					config: &clientConfig{
+						Kubeconfig: []byte("worker1 kubeconfig"),
+					},
+				},
+			},
+			wantCancelCalled: 1,
+		},
+		"update client config, nowatch": {
+			reconcileFor: "worker1",
+			clusters: []kueue.MultiKueueCluster{
+				*utiltestingapi.MakeMultiKueueCluster("worker1").
+					KubeConfig(kueue.SecretLocationType, "worker1").
+					Generation(1).
+					Obj(),
+			},
+			secrets: []corev1.Secret{
+				makeTestSecret("worker1", testKubeconfig("nowatch")),
+			},
+			remoteClients: map[string]*remoteClient{
+				"worker1": newTestClient(ctx, []byte("worker1 old kubeconfig"), nil, cancelCalled),
+			},
+			wantRemoteClients: map[string]*remoteClient{
+				"worker1": setReconnectState(newTestClient(ctx, []byte(testKubeconfig("nowatch")), nil, nil), 1),
+			},
+			wantClusters: []kueue.MultiKueueCluster{
+				*utiltestingapi.MakeMultiKueueCluster("worker1").
+					KubeConfig(kueue.SecretLocationType, "worker1").
+					Active(metav1.ConditionFalse, "ClientConnectionFailed", "client cannot watch; connection attempts: 1", 1).
+					Generation(1).
+					Obj(),
+			},
+			wantRequeueAfter: 5 * time.Second,
+			wantCancelCalled: 1,
+		},
+		"update client config, nowatch 3rd try": {
+			reconcileFor: "worker1",
+			clusters: []kueue.MultiKueueCluster{
+				*utiltestingapi.MakeMultiKueueCluster("worker1").
+					KubeConfig(kueue.SecretLocationType, "worker1").
+					Active(metav1.ConditionFalse, "ClientConnectionFailed", "client cannot watch", 1).
+					Generation(1).
+					Obj(),
+			},
+			secrets: []corev1.Secret{
+				makeTestSecret("worker1", testKubeconfig("nowatch")),
+			},
+			remoteClients: map[string]*remoteClient{
+				"worker1": setReconnectState(newTestClient(ctx, []byte(testKubeconfig("nowatch")), nil, cancelCalled), 2),
+			},
+			wantRemoteClients: map[string]*remoteClient{
+				"worker1": setReconnectState(newTestClient(ctx, []byte(testKubeconfig("nowatch")), nil, nil), 3),
+			},
+			wantClusters: []kueue.MultiKueueCluster{
+				*utiltestingapi.MakeMultiKueueCluster("worker1").
+					KubeConfig(kueue.SecretLocationType, "worker1").
+					Active(metav1.ConditionFalse, "ClientConnectionFailed", "client cannot watch; connection attempts: 3", 1).
+					Generation(1).
+					Obj(),
+			},
+			wantRequeueAfter: 20 * time.Second,
+			wantCancelCalled: 1,
+		},
+		"update client config, no watch for the job kind": {
+			reconcileFor: "worker1",
+			clusters: []kueue.MultiKueueCluster{
+				*utiltestingapi.MakeMultiKueueCluster("worker1").
+					KubeConfig(kueue.SecretLocationType, "worker1").
+					Generation(1).
+					Obj(),
+			},
+			secrets: []corev1.Secret{
+				makeTestSecret("worker1", testKubeconfig("nojobwatch")),
+			},
+			wantRemoteClients: map[string]*remoteClient{
+				"worker1": setReconnectState(newTestClient(ctx, []byte(testKubeconfig("nojobwatch")), nil, nil), 1),
+			},
+			wantClusters: []kueue.MultiKueueCluster{
+				*utiltestingapi.MakeMultiKueueCluster("worker1").
+					KubeConfig(kueue.SecretLocationType, "worker1").
+					Active(metav1.ConditionFalse, "ClientConnectionFailed", "establishing watcher for batch/v1, Kind=Job: client cannot watch; connection attempts: 1", 1).
+					Generation(1).
+					Obj(),
+			},
+			wantRequeueAfter: 5 * time.Second,
+		},
+		"failed attempts are set to 0 on successful connection": {
+			reconcileFor: "worker1",
+			clusters: []kueue.MultiKueueCluster{
+				*utiltestingapi.MakeMultiKueueCluster("worker1").
+					KubeConfig(kueue.SecretLocationType, "worker1").
+					Active(metav1.ConditionFalse, "ClientConnectionFailed", "client cannot watch", 1).
+					Generation(1).
+					Obj(),
+			},
+			secrets: []corev1.Secret{
+				makeTestSecret("worker1", testKubeconfig("good_user")),
+			},
+			remoteClients: map[string]*remoteClient{
+				"worker1": setReconnectState(newTestClient(ctx, []byte(testKubeconfig("nowatch")), nil, cancelCalled), 5),
+			},
+			wantRemoteClients: map[string]*remoteClient{
+				"worker1": newTestClient(ctx, []byte(testKubeconfig("good_user")), nil, nil),
+			},
+			wantClusters: []kueue.MultiKueueCluster{
+				*utiltestingapi.MakeMultiKueueCluster("worker1").
+					KubeConfig(kueue.SecretLocationType, "worker1").
+					Active(metav1.ConditionTrue, "Active", "Connected", 1).
+					Generation(1).
+					Obj(),
+			},
+			wantCancelCalled: 1,
+		},
+		"failed attempts are set to 0 on config change": {
+			reconcileFor: "worker1",
+			clusters: []kueue.MultiKueueCluster{
+				*utiltestingapi.MakeMultiKueueCluster("worker1").
+					KubeConfig(kueue.SecretLocationType, "worker1").
+					Active(metav1.ConditionFalse, "ClientConnectionFailed", "client cannot watch", 1).
+					Generation(1).
+					Obj(),
+			},
+			secrets: []corev1.Secret{
+				makeTestSecret("worker1", testKubeconfig("invalid")),
+			},
+			remoteClients: map[string]*remoteClient{
+				"worker1": setReconnectState(newTestClient(ctx, []byte("nowatch"), nil, cancelCalled), 5),
+			},
+			wantRemoteClients: map[string]*remoteClient{
+				"worker1": setReconnectState(newTestClient(ctx, []byte(testKubeconfig("invalid")), nil, nil), 1),
+			},
+			wantClusters: []kueue.MultiKueueCluster{
+				*utiltestingapi.MakeMultiKueueCluster("worker1").
+					KubeConfig(kueue.SecretLocationType, "worker1").
+					Active(metav1.ConditionFalse, "ClientConnectionFailed", "invalid kubeconfig; connection attempts: 1", 1).
+					Generation(1).
+					Obj(),
+			},
+			wantRequeueAfter: 5 * time.Second,
+			wantCancelCalled: 1,
+		},
+		"failed due to insecure kubeconfig": {
+			reconcileFor: "worker1",
+			clusters: []kueue.MultiKueueCluster{
+				*utiltestingapi.MakeMultiKueueCluster("worker1").
+					KubeConfig(kueue.SecretLocationType, "worker1").
+					Generation(1).
+					Obj(),
+			},
+			secrets: []corev1.Secret{
+				makeTestSecret("worker1", testKubeconfigInsecure("worker1", new("/path/to/tokenfile"))),
+			},
+			wantClusters: []kueue.MultiKueueCluster{
+				*utiltestingapi.MakeMultiKueueCluster("worker1").
+					KubeConfig(kueue.SecretLocationType, "worker1").
+					Active(metav1.ConditionFalse, "InsecureKubeConfig", "load client config failed: tokenFile is not allowed", 1).
+					Generation(1).
+					Obj(),
+			},
+			wantRemoteClients: map[string]*remoteClient{
+				"worker1": {},
+			},
+			wantErr: errTokenFileNotAllowed,
+		},
+		"missing kubeconfig secret": {
+			reconcileFor: "worker1",
+			clusters: []kueue.MultiKueueCluster{
+				*utiltestingapi.MakeMultiKueueCluster("worker1").
+					KubeConfig(kueue.SecretLocationType, "worker1").
+					Generation(1).
+					Obj(),
+			},
+			wantClusters: []kueue.MultiKueueCluster{
+				*utiltestingapi.MakeMultiKueueCluster("worker1").
+					KubeConfig(kueue.SecretLocationType, "worker1").
+					Active(metav1.ConditionFalse, "BadKubeConfig", `load client config failed: secrets "worker1" not found`, 1).
+					Generation(1).
+					Obj(),
+			},
+			wantRemoteClients: map[string]*remoteClient{
+				"worker1": {},
+			},
+		},
+		"remove client with invalid kubeconfig": {
+			reconcileFor: "worker1",
+			clusters: []kueue.MultiKueueCluster{
+				*utiltestingapi.MakeMultiKueueCluster("worker1").
+					KubeConfig(kueue.SecretLocationType, "worker1").
+					Generation(1).
+					Obj(),
+			},
+			secrets: []corev1.Secret{
+				makeTestSecret("worker1", testKubeconfigInsecure("worker1", new("/path/to/tokenfile"))),
+			},
+			remoteClients: map[string]*remoteClient{
+				"worker1": newTestClient(ctx, []byte("worker1 old kubeconfig"), nil, cancelCalled),
+			},
+			wantClusters: []kueue.MultiKueueCluster{
+				*utiltestingapi.MakeMultiKueueCluster("worker1").
+					KubeConfig(kueue.SecretLocationType, "worker1").
+					Active(metav1.ConditionFalse, "InsecureKubeConfig", "load client config failed: tokenFile is not allowed", 1).
+					Generation(1).
+					Obj(),
+			},
+			wantRemoteClients: map[string]*remoteClient{
+				"worker1": newTestClient(ctx, []byte("worker1 old kubeconfig"), nil, nil),
+			},
+			wantCancelCalled: 1,
+			wantErr:          errTokenFileNotAllowed,
+		},
+		"use cluster profile": {
+			reconcileFor: "worker1",
+			clusters: []kueue.MultiKueueCluster{
+				*utiltestingapi.MakeMultiKueueCluster("worker1").
+					ClusterProfile("worker1").
+					Generation(1).
+					Obj(),
+			},
+			secrets: []corev1.Secret{},
+			clusterprofiles: []inventoryv1alpha2.ClusterProfile{
+				makeTestClusterProfile("worker1", "accessProvider1"),
+			},
+			cpAccessProvider: &testClusterProfileAccessProvider{
+				supportedProviders: map[string]bool{
+					"accessProvider1": true,
+				},
+			},
+			wantClusters: []kueue.MultiKueueCluster{
+				*utiltestingapi.MakeMultiKueueCluster("worker1").
+					ClusterProfile("worker1").
+					Active(metav1.ConditionTrue, "Active", "Connected", 1).
+					Generation(1).
+					Obj(),
+			},
+			wantRemoteClients: map[string]*remoteClient{
+				"worker1": {
+					config: &clientConfig{
+						RestConfig: testRestConfig(),
+					},
+				},
+			},
+		},
+		"unsupported access provider": {
+			reconcileFor: "worker1",
+			clusters: []kueue.MultiKueueCluster{
+				*utiltestingapi.MakeMultiKueueCluster("worker1").
+					ClusterProfile("worker1").
+					Generation(1).
+					Obj(),
+			},
+			secrets: []corev1.Secret{},
+			clusterprofiles: []inventoryv1alpha2.ClusterProfile{
+				makeTestClusterProfile("worker1", "accessProvider1"),
+			},
+			cpAccessProvider: &testClusterProfileAccessProvider{
+				supportedProviders: map[string]bool{},
+			},
+			wantClusters: []kueue.MultiKueueCluster{
+				*utiltestingapi.MakeMultiKueueCluster("worker1").
+					ClusterProfile("worker1").
+					Active(metav1.ConditionFalse, "BadClusterProfile", "load client config failed: unsupported access provider", 1).
+					Generation(1).
+					Obj(),
+			},
+			wantRemoteClients: map[string]*remoteClient{
+				"worker1": {},
+			},
+			wantErr: errUnsupportedAccessProvider,
+		},
+		"cluster profile not found": {
+			reconcileFor: "worker1",
+			clusters: []kueue.MultiKueueCluster{
+				*utiltestingapi.MakeMultiKueueCluster("worker1").
+					ClusterProfile("worker1").
+					Generation(1).
+					Obj(),
+			},
+			secrets: []corev1.Secret{},
+			clusterprofiles: []inventoryv1alpha2.ClusterProfile{
+				makeTestClusterProfile("worker2", "accessProvider2"),
+			},
+			cpAccessProvider: &testClusterProfileAccessProvider{
+				supportedProviders: map[string]bool{},
+			},
+			wantClusters: []kueue.MultiKueueCluster{
+				*utiltestingapi.MakeMultiKueueCluster("worker1").
+					ClusterProfile("worker1").
+					Active(metav1.ConditionFalse, "BadClusterProfile", `load client config failed: clusterprofiles.multicluster.x-k8s.io "worker1" not found`, 1).
+					Generation(1).
+					Obj(),
+			},
+			wantRemoteClients: map[string]*remoteClient{
+				"worker1": {},
+			},
+			wantErr: nil,
+		},
+		"cluster profile feature gate disabled": {
+			reconcileFor:              "worker1",
+			disableClusterProfileGate: true,
+			clusters: []kueue.MultiKueueCluster{
+				*utiltestingapi.MakeMultiKueueCluster("worker1").
+					ClusterProfile("worker1").
+					Generation(1).
+					Obj(),
+			},
+			secrets: []corev1.Secret{},
+			cpAccessProvider: &testClusterProfileAccessProvider{
+				supportedProviders: map[string]bool{},
+			},
+			wantClusters: []kueue.MultiKueueCluster{
+				*utiltestingapi.MakeMultiKueueCluster("worker1").
+					ClusterProfile("worker1").
+					Active(metav1.ConditionFalse, "MultiKueueClusterProfileFeatureDisabled", "load client config failed: MultiKueueClusterProfile feature gate is disabled", 1).
+					Generation(1).
+					Obj(),
+			},
+			wantRemoteClients: map[string]*remoteClient{
+				"worker1": {},
+			},
+			wantErr: errClusterProfileGateDisabled,
+		},
+		"cluster profile API not served yet": {
+			reconcileFor: "worker1",
+			clusters: []kueue.MultiKueueCluster{
+				*utiltestingapi.MakeMultiKueueCluster("worker1").
+					ClusterProfile("worker1").
+					Generation(1).
+					Obj(),
+			},
+			clusterprofiles: []inventoryv1alpha2.ClusterProfile{
+				makeTestClusterProfile("worker1", "accessProvider1"),
+			},
+			cpAccessProvider: &testClusterProfileAccessProvider{
+				supportedProviders: map[string]bool{
+					"accessProvider1": true,
+				},
+			},
+			clusterProfileAPINotServed: true,
+			wantClusters: []kueue.MultiKueueCluster{
+				*utiltestingapi.MakeMultiKueueCluster("worker1").
+					ClusterProfile("worker1").
+					Active(metav1.ConditionFalse, "BadClusterProfile", "load client config failed: the ClusterProfile API is not served", 1).
+					Generation(1).
+					Obj(),
+			},
+			wantRemoteClients: map[string]*remoteClient{
+				"worker1": {},
+			},
+			wantErr: errClusterProfileAPINotServed,
+		},
+		"path with feature gate off emits deprecation warning": {
+			reconcileFor: "worker1",
+			clusters: []kueue.MultiKueueCluster{
+				*utiltestingapi.MakeMultiKueueCluster("worker1").
+					KubeConfig(kueue.PathLocationType, validKubeconfigLocation).
+					Generation(1).
+					Obj(),
+			},
+			wantClusters: []kueue.MultiKueueCluster{
+				*utiltestingapi.MakeMultiKueueCluster("worker1").
+					KubeConfig(kueue.PathLocationType, validKubeconfigLocation).
+					Active(metav1.ConditionTrue, "Active", "Connected", 1).
+					Generation(1).
+					Obj(),
+			},
+			wantRemoteClients: map[string]*remoteClient{
+				"worker1": newTestClient(ctx, []byte(testKubeconfig("worker1")), nil, nil),
+			},
+			multiKueueSafePathFeatureGate: false,
+			wantEvents: []utiltesting.EventRecord{
+				{
+					Key:       types.NamespacedName{Name: "worker1"},
+					EventType: "Warning",
+					Reason:    "DeprecatedPathUsage",
+					Message:   "Using locationType=Path without MultiKueueKubeConfigPathValidation feature gate is deprecated and will be removed in a future release. Enable the MultiKueueKubeConfigPathValidation feature gate and place kubeconfig files under /etc/multikueue/kubeconfigs/.",
+				},
+			},
+		},
+		"invalid rest config from cluster profile": {
+			reconcileFor: "invalid",
+			clusters: []kueue.MultiKueueCluster{
+				*utiltestingapi.MakeMultiKueueCluster("invalid").
+					ClusterProfile("invalid").
+					Generation(1).
+					Obj(),
+			},
+			secrets: []corev1.Secret{},
+			clusterprofiles: []inventoryv1alpha2.ClusterProfile{
+				makeTestClusterProfile("invalid", "accessProvider1"),
+			},
+			cpAccessProvider: &testClusterProfileAccessProvider{
+				supportedProviders: map[string]bool{
+					"accessProvider1": true,
+				},
+			},
+			wantClusters: []kueue.MultiKueueCluster{
+				*utiltestingapi.MakeMultiKueueCluster("invalid").
+					ClusterProfile("invalid").
+					Active(metav1.ConditionFalse, "BadRestConfig", "load client config failed: bearerTokenFile is not allowed", 1).
+					Generation(1).
+					Obj(),
+			},
+			wantRemoteClients: map[string]*remoteClient{
+				"invalid": {},
+			},
+			wantErr: errBearerTokenFileNotAllowed,
+		},
+		"stale cached status matching the new condition is not skipped": {
+			reconcileFor: "worker1",
+			clusters: []kueue.MultiKueueCluster{
+				*utiltestingapi.MakeMultiKueueCluster("worker1").
+					ClusterProfile("worker1").
+					Active(metav1.ConditionFalse, "BadClusterProfile", "load client config failed: no access provider configured", 1).
+					Generation(1).
+					Obj(),
+			},
+			cachedClusters: []kueue.MultiKueueCluster{
+				*utiltestingapi.MakeMultiKueueCluster("worker1").
+					ClusterProfile("worker1").
+					Active(metav1.ConditionFalse, "BadClusterProfile", `load client config failed: clusterprofiles.multicluster.x-k8s.io "worker1" not found`, 1).
+					Generation(1).
+					ResourceVersion("1").
+					Obj(),
+			},
+			cpAccessProvider: &testClusterProfileAccessProvider{supportedProviders: map[string]bool{}},
+			wantClusters: []kueue.MultiKueueCluster{
+				*utiltestingapi.MakeMultiKueueCluster("worker1").
+					ClusterProfile("worker1").
+					Active(metav1.ConditionFalse, "BadClusterProfile", "load client config failed: no access provider configured", 1).
+					Generation(1).
+					Obj(),
+			},
+			wantRemoteClients: map[string]*remoteClient{"worker1": {}},
+			wantErr:           errStatusUpdateFailed,
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := utiltesting.ContextWithLog(t)
+			builder := getClientBuilder(ctx)
+			builder = builder.WithLists(&kueue.MultiKueueClusterList{Items: tc.clusters})
+			builder = builder.WithLists(&corev1.SecretList{Items: tc.secrets})
+			builder = builder.WithLists(&inventoryv1alpha2.ClusterProfileList{Items: tc.clusterprofiles})
+			builder = builder.WithStatusSubresource(slices.Map(tc.clusters, func(c *kueue.MultiKueueCluster) client.Object { return c })...)
+			builder = builder.WithInterceptorFuncs(interceptor.Funcs{
+				Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if mkc, isMKC := obj.(*kueue.MultiKueueCluster); isMKC {
+						for i := range tc.cachedClusters {
+							if tc.cachedClusters[i].Name == key.Name {
+								tc.cachedClusters[i].DeepCopyInto(mkc)
+								return nil
+							}
+						}
+					}
+					return cl.Get(ctx, key, obj, opts...)
+				},
+			})
+			c := builder.Build()
+
+			adapters, _ := jobs.NewIntegrationManager().GetMultiKueueAdapters(sets.New("batch/job"))
+			recorder := &utiltesting.EventRecorder{}
+			reconciler := newClustersReconciler(c, TestNamespace,
+				withAdapters(adapters),
+				withClusterProfileAccessProvider(tc.cpAccessProvider),
+				withEventRecorder(recorder),
+				withClusterProfileCRDPresent(!tc.clusterProfileAPINotServed),
+			)
+
+			reconciler.rootContext = ctx
+
+			if len(tc.remoteClients) > 0 {
+				reconciler.remoteClients = tc.remoteClients
+			}
+			reconciler.builderOverride = fakeClientBuilder(ctx)
+
+			t.Cleanup(func() {
+				for _, rc := range reconciler.remoteClients {
+					rc.StopWatchers()
+				}
+			})
+
+			features.SetFeatureGateDuringTest(t, features.MultiKueueKubeConfigPathValidation, tc.multiKueueSafePathFeatureGate)
+
+			if tc.overrideKubeConfigPrefix {
+				// Override the hardcoded prefix for testing with temp dirs.
+				reconciler.kubeConfigPathPrefix = filepath.Dir(validKubeconfigLocation)
+			}
+
+			features.SetFeatureGateDuringTest(t, features.MultiKueueClusterProfile, !tc.disableClusterProfileGate)
+
+			// Create test kubeconfig file for path location type
+			if tc.clusters != nil && tc.clusters[0].Spec.ClusterSource.KubeConfig != nil && tc.clusters[0].Spec.ClusterSource.KubeConfig.LocationType == kueue.PathLocationType &&
+				tc.clusters[0].Spec.ClusterSource.KubeConfig.Location != "" {
+				kubeconfigBytes := testKubeconfig("worker1")
+				if err := os.WriteFile(tc.clusters[0].Spec.ClusterSource.KubeConfig.Location, []byte(kubeconfigBytes), 0666); err != nil {
+					t.Errorf("Failed to create test file (%s): %v", tc.clusters[0].Spec.ClusterSource.KubeConfig.Location, err)
+				}
+			}
+
+			cancelCalledCount = 0
+			res, gotErr := reconciler.Reconcile(ctx, reconcile.Request{Name: tc.reconcileFor})
+			if diff := cmp.Diff(tc.wantErr, gotErr, cmpopts.EquateErrors()); diff != "" {
+				t.Errorf("unexpected reconcile error (-want/+got):\n%s", diff)
+			}
+
+			if diff := cmp.Diff(tc.wantRequeueAfter, res.RequeueAfter); diff != "" {
+				t.Errorf("unexpected requeue after (-want/+got):\n%s", diff)
+			}
+
+			if tc.wantCancelCalled != cancelCalledCount {
+				t.Errorf("unexpected watch cancel call count want: %d,  got: %d", tc.wantCancelCalled, cancelCalledCount)
+			}
+
+			lst := &kueue.MultiKueueClusterList{}
+			gotErr = c.List(ctx, lst)
+			if gotErr != nil {
+				t.Errorf("unexpected list clusters error: %s", gotErr)
+			}
+
+			// The next-retry timestamp in the Active message is derived from the wall
+			// clock, so strip it before comparing; TestActiveConditionSurfacesBackoff
+			// asserts the full message (including the timestamp) deterministically.
+			for i := range lst.Items {
+				if cond := apimeta.FindStatusCondition(lst.Items[i].Status.Conditions, kueue.MultiKueueClusterActive); cond != nil {
+					if idx := strings.Index(cond.Message, ", next connection attempt: "); idx != -1 {
+						cond.Message = cond.Message[:idx]
+					}
+				}
+			}
+
+			if diff := cmp.Diff(tc.wantClusters, lst.Items, cmpopts.EquateEmpty(),
+				cmpopts.IgnoreFields(metav1.ObjectMeta{}, "ResourceVersion"),
+				cmpopts.IgnoreFields(metav1.Condition{}, "LastTransitionTime")); diff != "" {
+				t.Errorf("unexpected clusters (-want/+got):\n%s", diff)
+			}
+
+			if diff := cmp.Diff(tc.wantRemoteClients, reconciler.remoteClients, cmpopts.EquateEmpty(),
+				cmp.Comparer(func(a, b *remoteClient) bool {
+					if a.failedConnAttempts != b.failedConnAttempts {
+						return false
+					}
+					if a.config == nil || b.config == nil {
+						return a.config == b.config
+					}
+					if string(a.config.Kubeconfig) != string(b.config.Kubeconfig) {
+						return false
+					}
+					if cmp.Diff(a.config.RestConfig, b.config.RestConfig) != "" {
+						return false
+					}
+					return true
+				})); diff != "" {
+				t.Errorf("unexpected controllers (-want/+got):\n%s", diff)
+			}
+
+			if diff := cmp.Diff(tc.wantEvents, recorder.RecordedEvents); diff != "" {
+				t.Errorf("unexpected events (-want/+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestReconnectBackoff(t *testing.T) {
+	now := time.Now()
+
+	type step struct {
+		advance            time.Duration
+		wantBuildCalls     int
+		wantFailedAttempts uint
+		wantRequeueAfter   time.Duration
+	}
+
+	cases := map[string]struct {
+		kubeconfig string
+		steps      []step
+	}{
+		"double reconcile within backoff window does not advance attempts": {
+			kubeconfig: testKubeconfig("nowatch"),
+			steps: []step{
+				{advance: 0, wantBuildCalls: 1, wantFailedAttempts: 1, wantRequeueAfter: 5 * time.Second},
+				{advance: 0, wantBuildCalls: 0, wantFailedAttempts: 1, wantRequeueAfter: 5 * time.Second},
+				{advance: 2 * time.Second, wantBuildCalls: 0, wantFailedAttempts: 1, wantRequeueAfter: 3 * time.Second},
+			},
+		},
+		"backoff progresses once window elapses": {
+			kubeconfig: testKubeconfig("nowatch"),
+			steps: []step{
+				{advance: 0, wantBuildCalls: 1, wantFailedAttempts: 1, wantRequeueAfter: 5 * time.Second},
+				{advance: 5 * time.Second, wantBuildCalls: 1, wantFailedAttempts: 2, wantRequeueAfter: 10 * time.Second},
+				{advance: 10 * time.Second, wantBuildCalls: 1, wantFailedAttempts: 3, wantRequeueAfter: 20 * time.Second},
+			},
+		},
+		"deferred reconciles between failures do not consume backoff slots": {
+			kubeconfig: testKubeconfig("nowatch"),
+			steps: []step{
+				{advance: 0, wantBuildCalls: 1, wantFailedAttempts: 1, wantRequeueAfter: 5 * time.Second},
+				{advance: 0, wantBuildCalls: 0, wantFailedAttempts: 1, wantRequeueAfter: 5 * time.Second},
+				{advance: 5 * time.Second, wantBuildCalls: 1, wantFailedAttempts: 2, wantRequeueAfter: 10 * time.Second},
+				{advance: 0, wantBuildCalls: 0, wantFailedAttempts: 2, wantRequeueAfter: 10 * time.Second},
+				{advance: 10 * time.Second, wantBuildCalls: 1, wantFailedAttempts: 3, wantRequeueAfter: 20 * time.Second},
+			},
+		},
+		"backoff saturates at retryMaxSteps": {
+			kubeconfig: testKubeconfig("nowatch"),
+			steps: []step{
+				{advance: 0, wantBuildCalls: 1, wantFailedAttempts: 1, wantRequeueAfter: 5 * time.Second},
+				{advance: 5 * time.Second, wantBuildCalls: 1, wantFailedAttempts: 2, wantRequeueAfter: 10 * time.Second},
+				{advance: 10 * time.Second, wantBuildCalls: 1, wantFailedAttempts: 3, wantRequeueAfter: 20 * time.Second},
+				{advance: 20 * time.Second, wantBuildCalls: 1, wantFailedAttempts: 4, wantRequeueAfter: 40 * time.Second},
+				{advance: 40 * time.Second, wantBuildCalls: 1, wantFailedAttempts: 5, wantRequeueAfter: 80 * time.Second},
+				{advance: 80 * time.Second, wantBuildCalls: 1, wantFailedAttempts: 6, wantRequeueAfter: 160 * time.Second},
+				{advance: 160 * time.Second, wantBuildCalls: 1, wantFailedAttempts: 7, wantRequeueAfter: 320 * time.Second},
+				{advance: 320 * time.Second, wantBuildCalls: 1, wantFailedAttempts: 8, wantRequeueAfter: 320 * time.Second},
+			},
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := utiltesting.ContextWithLog(t)
+			fc := testingclock.NewFakeClock(now)
+
+			cluster := utiltestingapi.MakeMultiKueueCluster("worker1").
+				KubeConfig(kueue.SecretLocationType, "worker1").
+				Generation(1).
+				Obj()
+			secret := makeTestSecret("worker1", tc.kubeconfig)
+
+			builder := getClientBuilder(ctx)
+			builder = builder.WithObjects(cluster, &secret)
+			builder = builder.WithStatusSubresource(&kueue.MultiKueueCluster{})
+			c := builder.Build()
+
+			adapters, _ := jobs.NewIntegrationManager().GetMultiKueueAdapters(sets.New("batch/job"))
+			recorder := &utiltesting.EventRecorder{}
+			reconciler := newClustersReconciler(c, TestNamespace,
+				withAdapters(adapters),
+				withClusterProfileAccessProvider(&testClusterProfileAccessProvider{}),
+				withEventRecorder(recorder),
+			)
+			reconciler.rootContext = ctx
+
+			var buildCalls int
+			inner := fakeClientBuilder(ctx)
+			reconciler.builderOverride = func(builderCtx context.Context, cfg *clientConfig, opts client.Options) (SelectivelyCachingClient, error) {
+				buildCalls++
+				return inner(builderCtx, cfg, opts)
+			}
+
+			rc := newRemoteClient(c, reconciler.wlUpdateCh, reconciler.watchEndedCh, reconciler.cqUpdateCh, defaultOrigin, "worker1", adapters)
+			rc.clock = fc
+			rc.builderOverride = reconciler.builderOverride
+			reconciler.remoteClients["worker1"] = rc
+			t.Cleanup(rc.StopWatchers)
+
+			req := reconcile.Request{Name: "worker1"}
+
+			for i, s := range tc.steps {
+				fc.Step(s.advance)
+				before := buildCalls
+				res, err := reconciler.Reconcile(ctx, req)
+				if err != nil {
+					t.Fatalf("step %d: unexpected reconcile error: %v", i, err)
+				}
+				if got := buildCalls - before; got != s.wantBuildCalls {
+					t.Errorf("step %d: builder invocations: want %d, got %d", i, s.wantBuildCalls, got)
+				}
+				if rc.failedConnAttempts != s.wantFailedAttempts {
+					t.Errorf("step %d: failedConnAttempts: want %d, got %d", i, s.wantFailedAttempts, rc.failedConnAttempts)
+				}
+				if res.RequeueAfter != s.wantRequeueAfter {
+					t.Errorf("step %d: RequeueAfter: want %v, got %v", i, s.wantRequeueAfter, res.RequeueAfter)
+				}
+			}
+		})
+	}
+}
+
+func TestDisconnectedClientReconnectsWithSameConfig(t *testing.T) {
+	ctx, _ := utiltesting.ContextWithLog(t)
+	kubeconfig := testKubeconfig("worker1")
+
+	cluster := utiltestingapi.MakeMultiKueueCluster("worker1").
+		KubeConfig(kueue.SecretLocationType, "worker1").
+		Active(metav1.ConditionFalse, "BadKubeConfig", "load client config failed", 1).
+		Generation(1).
+		Obj()
+	secret := makeTestSecret("worker1", kubeconfig)
+
+	builder := getClientBuilder(ctx)
+	builder = builder.WithObjects(cluster, &secret)
+	builder = builder.WithStatusSubresource(&kueue.MultiKueueCluster{})
+	c := builder.Build()
+
+	adapters, _ := jobs.NewIntegrationManager().GetMultiKueueAdapters(sets.New("batch/job"))
+	recorder := &utiltesting.EventRecorder{}
+	reconciler := newClustersReconciler(c, TestNamespace,
+		withAdapters(adapters),
+		withClusterProfileAccessProvider(&testClusterProfileAccessProvider{}),
+		withEventRecorder(recorder),
+	)
+	reconciler.rootContext = ctx
+
+	var buildCalls int
+	inner := fakeClientBuilder(ctx)
+	reconciler.builderOverride = func(builderCtx context.Context, cfg *clientConfig, opts client.Options) (SelectivelyCachingClient, error) {
+		buildCalls++
+		return inner(builderCtx, cfg, opts)
+	}
+
+	rc := newTestClient(ctx, []byte(kubeconfig), nil, nil)
+	rc.builderOverride = reconciler.builderOverride
+	reconciler.remoteClients["worker1"] = rc
+	defer rc.StopWatchers()
+
+	_, err := reconciler.Reconcile(ctx, reconcile.Request{Name: "worker1"})
+	if err != nil {
+		t.Fatalf("unexpected reconcile error: %v", err)
+	}
+	if buildCalls != 1 {
+		t.Fatalf("builder invocations: want 1, got %d", buildCalls)
+	}
+	if !rc.connState.isConnected() {
+		t.Errorf("expected state to be connected")
+	}
+}
+
+func TestConnectionStateTransitions(t *testing.T) {
+	now := time.Now()
+	fakeClock := testingclock.NewFakeClock(now)
+	cs := &connectionState{}
+
+	if was := cs.markDisconnected(now); was {
+		t.Fatal("want wasConnected=false for the initial disconnect")
+	}
+	if cs.isConnected() {
+		t.Fatal("want disconnected initially")
+	}
+	if s := cs.lostSince(); s == nil || !s.Equal(now) {
+		t.Fatalf("initial disconnect must record now (%v), got %v", now, s)
+	}
+
+	// Fully connected: clears the recorded loss.
+	cs.markConnected()
+	if !cs.isConnected() || cs.lostSince() != nil {
+		t.Fatalf("after markConnected want connected with nil disconnectedSince, got connected=%v since=%v", cs.isConnected(), cs.lostSince())
+	}
+
+	// A drop from a connected client records the loss time and reports the transition.
+	if was := cs.markDisconnected(now); !was {
+		t.Fatal("want wasConnected=true when dropping from connected")
+	}
+	if s := cs.lostSince(); s == nil || !s.Equal(now) {
+		t.Fatalf("drop from connected must record now (%v), got %v", now, s)
+	}
+
+	// A repeated drop while already disconnected reports no transition and preserves the time.
+	fakeClock.Step(time.Minute)
+	if was := cs.markDisconnected(fakeClock.Now()); was {
+		t.Fatal("want wasConnected=false when already disconnected")
+	}
+	if s := cs.lostSince(); s == nil || !s.Equal(now) {
+		t.Fatalf("want preserved first-drop time (%v), got %v", now, s)
+	}
+
+	// A fully successful reconnect clears the recorded loss.
+	cs.markConnected()
+	if !cs.isConnected() || cs.lostSince() != nil {
+		t.Fatalf("after reconnect want connected with nil disconnectedSince, got connected=%v since=%v", cs.isConnected(), cs.lostSince())
+	}
+}
+
+func TestClustersReconcilerConnectedClient(t *testing.T) {
+	workerClient := NewNeverCachingClient(utiltesting.NewClientBuilder().Build())
+	cases := map[string]struct {
+		// setupRemoteClient configures the remote client of "worker1". When nil, there is no remote client.
+		setupRemoteClient func(rc *remoteClient)
+		wantClient        client.Reader
+		wantConnected     bool
+	}{
+		"no remote client": {},
+		"remote client not connected": {
+			setupRemoteClient: func(rc *remoteClient) {
+				rc.client = workerClient
+			},
+		},
+		"remote client connected, but its client is nil": {
+			setupRemoteClient: func(rc *remoteClient) {
+				rc.connState.markConnected()
+			},
+		},
+		"remote client connected": {
+			setupRemoteClient: func(rc *remoteClient) {
+				rc.client = workerClient
+				rc.connState.markConnected()
+			},
+			wantClient:    workerClient,
+			wantConnected: true,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := utiltesting.ContextWithLog(t)
+			managerClient := getClientBuilder(ctx).Build()
+			cRec := newClustersReconciler(managerClient, TestNamespace, withEventRecorder(&utiltesting.EventRecorder{}))
+			if tc.setupRemoteClient != nil {
+				rc := newRemoteClient(managerClient, nil, nil, nil, defaultOrigin, "worker1", nil)
+				tc.setupRemoteClient(rc)
+				cRec.remoteClients["worker1"] = rc
+			}
+
+			gotClient, gotConnected := cRec.ConnectedClient(ctx, "worker1")
+			if gotConnected != tc.wantConnected {
+				t.Errorf("Unexpected connected, want %v, got %v", tc.wantConnected, gotConnected)
+			}
+			if gotClient != tc.wantClient {
+				t.Errorf("Unexpected client, want %v, got %v", tc.wantClient, gotClient)
+			}
+		})
+	}
+}
+
+func TestActiveConditionSurfacesBackoff(t *testing.T) {
+	ctx, _ := utiltesting.ContextWithLog(t)
+
+	cluster := utiltestingapi.MakeMultiKueueCluster("worker1").Obj()
+	managerClient := getClientBuilder(ctx).WithObjects(cluster).WithStatusSubresource(cluster).Build()
+	adapters, _ := jobs.NewIntegrationManager().GetMultiKueueAdapters(sets.New("batch/job"))
+	recorder := &utiltesting.EventRecorder{}
+	cRec := newClustersReconciler(managerClient, TestNamespace, withAdapters(adapters), withEventRecorder(recorder))
+
+	nextRetry := time.Now().Truncate(time.Second).Add(20 * time.Second)
+	rc := newRemoteClient(managerClient, nil, nil, nil, defaultOrigin, "", adapters)
+	rc.failedConnAttempts = 3
+	rc.retryConnNextAttempt = metav1.NewTime(nextRetry)
+	cRec.remoteClients["worker1"] = rc
+
+	// Disconnected: the Active message appends the failed reconnect attempts and the
+	// next retry time.
+	if err := cRec.updateStatus(ctx, cluster, false, "ClientConnectionFailed", "client cannot watch"); err != nil {
+		t.Fatalf("updateStatus(disconnected): %v", err)
+	}
+	got := &kueue.MultiKueueCluster{}
+	if err := managerClient.Get(ctx, client.ObjectKeyFromObject(cluster), got); err != nil {
+		t.Fatalf("get cluster: %v", err)
+	}
+	act := apimeta.FindStatusCondition(got.Status.Conditions, kueue.MultiKueueClusterActive)
+	if act == nil || act.Status != metav1.ConditionFalse {
+		t.Fatalf("want Active=False, got %+v", act)
+	}
+	wantMsg := fmt.Sprintf("client cannot watch; connection attempts: 3, next connection attempt: %s", nextRetry.UTC().Format(time.RFC3339))
+	if act.Message != wantMsg {
+		t.Errorf("Active message:\n got: %q\nwant: %q", act.Message, wantMsg)
+	}
+
+	// Reconnected: the Active message is used as-is (no backoff suffix).
+	if err := cRec.updateStatus(ctx, got, true, "Active", "Connected"); err != nil {
+		t.Fatalf("updateStatus(connected): %v", err)
+	}
+	got2 := &kueue.MultiKueueCluster{}
+	if err := managerClient.Get(ctx, client.ObjectKeyFromObject(cluster), got2); err != nil {
+		t.Fatalf("get cluster: %v", err)
+	}
+	if act := apimeta.FindStatusCondition(got2.Status.Conditions, kueue.MultiKueueClusterActive); act == nil ||
+		act.Status != metav1.ConditionTrue || act.Message != "Connected" {
+		t.Fatalf("want Active=True message %q, got %+v", "Connected", act)
+	}
+
+	got2.Generation = 2
+	if err := cRec.updateStatus(ctx, got2, true, "Active", "Connected"); err != nil {
+		t.Fatalf("updateStatus with stale observed generation: %v", err)
+	}
+	got3 := &kueue.MultiKueueCluster{}
+	if err := managerClient.Get(ctx, client.ObjectKeyFromObject(got2), got3); err != nil {
+		t.Fatalf("get cluster after generation update: %v", err)
+	}
+	if act := apimeta.FindStatusCondition(got3.Status.Conditions, kueue.MultiKueueClusterActive); act == nil ||
+		act.ObservedGeneration != 2 {
+		t.Fatalf("want Active observed generation 2, got %+v", act)
+	}
+}
+
+func TestRemoteClientGC(t *testing.T) {
+	baseJobBuilder := testingjob.MakeJob("job1", TestNamespace)
+	baseWlBuilder := utiltestingapi.MakeWorkload("wl1", TestNamespace).ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "test-uuid")
+
+	cases := map[string]struct {
+		managersWorkloads []kueue.Workload
+		workersWorkloads  []kueue.Workload
+		managersJobs      []batchv1.Job
+		workersJobs       []batchv1.Job
+
+		wantWorkersWorkloads []kueue.Workload
+		wantWorkersJobs      []batchv1.Job
+		// wantQueuedCleanups lists the manager's workloads queued to have their remote
+		// objects removed from the worker.
+		wantQueuedCleanups []types.NamespacedName
+	}{
+		"existing workers and jobs are not deleted": {
+			managersWorkloads: []kueue.Workload{
+				*baseWlBuilder.Clone().ClusterName("worker1").Obj(),
+			},
+			workersWorkloads: []kueue.Workload{
+				*baseWlBuilder.Clone().
+					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
+					Obj(),
+			},
+			managersJobs: []batchv1.Job{
+				*baseJobBuilder.DeepCopy(),
+			},
+			workersJobs: []batchv1.Job{
+				*baseJobBuilder.DeepCopy(),
+			},
+			wantWorkersWorkloads: []kueue.Workload{
+				*baseWlBuilder.Clone().
+					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
+					Obj(),
+			},
+			wantWorkersJobs: []batchv1.Job{
+				*baseJobBuilder.DeepCopy(),
+			},
+		},
+		"workers and jobs on a cluster nominated by the manager's workload are not deleted": {
+			managersWorkloads: []kueue.Workload{
+				*baseWlBuilder.Clone().NominatedClusterNames("worker1", "worker2").Obj(),
+			},
+			workersWorkloads: []kueue.Workload{
+				*baseWlBuilder.Clone().
+					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
+					Obj(),
+			},
+			managersJobs: []batchv1.Job{
+				*baseJobBuilder.DeepCopy(),
+			},
+			workersJobs: []batchv1.Job{
+				*baseJobBuilder.DeepCopy(),
+			},
+			wantWorkersWorkloads: []kueue.Workload{
+				*baseWlBuilder.Clone().
+					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
+					Obj(),
+			},
+			wantWorkersJobs: []batchv1.Job{
+				*baseJobBuilder.DeepCopy(),
+			},
+		},
+		"workers and jobs are queued for cleanup when the manager's workload names another cluster": {
+			managersWorkloads: []kueue.Workload{
+				*baseWlBuilder.Clone().ClusterName("worker2").Obj(),
+			},
+			workersWorkloads: []kueue.Workload{
+				*baseWlBuilder.Clone().
+					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
+					Obj(),
+			},
+			managersJobs: []batchv1.Job{
+				*baseJobBuilder.DeepCopy(),
+			},
+			workersJobs: []batchv1.Job{
+				*baseJobBuilder.DeepCopy(),
+			},
+			wantWorkersWorkloads: []kueue.Workload{
+				*baseWlBuilder.Clone().
+					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
+					Obj(),
+			},
+			wantWorkersJobs: []batchv1.Job{
+				*baseJobBuilder.DeepCopy(),
+			},
+			wantQueuedCleanups: []types.NamespacedName{{Namespace: TestNamespace, Name: "wl1"}},
+		},
+		"workers and jobs are queued for cleanup when the manager's workload names no cluster": {
+			managersWorkloads: []kueue.Workload{
+				*baseWlBuilder.DeepCopy(),
+			},
+			workersWorkloads: []kueue.Workload{
+				*baseWlBuilder.Clone().
+					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
+					Obj(),
+			},
+			managersJobs: []batchv1.Job{
+				*baseJobBuilder.DeepCopy(),
+			},
+			workersJobs: []batchv1.Job{
+				*baseJobBuilder.DeepCopy(),
+			},
+			wantWorkersWorkloads: []kueue.Workload{
+				*baseWlBuilder.Clone().
+					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
+					Obj(),
+			},
+			wantWorkersJobs: []batchv1.Job{
+				*baseJobBuilder.DeepCopy(),
+			},
+			wantQueuedCleanups: []types.NamespacedName{{Namespace: TestNamespace, Name: "wl1"}},
+		},
+		"missing worker workloads are deleted": {
+			workersWorkloads: []kueue.Workload{
+				*baseWlBuilder.Clone().
+					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
+					Obj(),
+			},
+			managersJobs: []batchv1.Job{
+				*baseJobBuilder.DeepCopy(),
+			},
+		},
+		"missing worker workloads are deleted (no job adapter)": {
+			workersWorkloads: []kueue.Workload{
+				*baseWlBuilder.Clone().
+					ControllerReference(batchv1.SchemeGroupVersion.WithKind("NptAJob"), "job1", "test-uuid").
+					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
+					Obj(),
+			},
+		},
+		"missing worker workloads and their owner jobs are deleted": {
+			workersWorkloads: []kueue.Workload{
+				*baseWlBuilder.Clone().
+					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
+					Obj(),
+			},
+			managersJobs: []batchv1.Job{
+				*baseJobBuilder.DeepCopy(),
+			},
+			workersJobs: []batchv1.Job{
+				*baseJobBuilder.Clone().
+					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
+					Obj(),
+			},
+		},
+		"unrelated workers and jobs are not deleted": {
+			workersWorkloads: []kueue.Workload{
+				*baseWlBuilder.Clone().
+					Label(kueue.MultiKueueOriginLabel, "other-gc-key").
+					Obj(),
+			},
+			workersJobs: []batchv1.Job{
+				*baseJobBuilder.DeepCopy(),
+			},
+			wantWorkersWorkloads: []kueue.Workload{
+				*baseWlBuilder.Clone().
+					Label(kueue.MultiKueueOriginLabel, "other-gc-key").
+					Obj(),
+			},
+			wantWorkersJobs: []batchv1.Job{
+				*baseJobBuilder.DeepCopy(),
+			},
+		},
+	}
+
+	objCheckOpts := cmp.Options{
+		cmpopts.IgnoreFields(metav1.ObjectMeta{}, "ResourceVersion"),
+		cmpopts.EquateEmpty(),
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := utiltesting.ContextWithLog(t)
+			manageBuilder := getClientBuilder(ctx)
+			manageBuilder = manageBuilder.WithLists(&kueue.WorkloadList{Items: tc.managersWorkloads}, &batchv1.JobList{Items: tc.managersJobs})
+			managerClient := manageBuilder.Build()
+
+			worker1Builder := getClientBuilder(ctx)
+			worker1Builder = worker1Builder.WithLists(&kueue.WorkloadList{Items: tc.workersWorkloads}, &batchv1.JobList{Items: tc.workersJobs})
+			worker1Client := NewNeverCachingClient(worker1Builder.Build())
+
+			adapters, _ := jobs.NewIntegrationManager().GetMultiKueueAdapters(sets.New("batch/job"))
+			wlUpdateCh := make(chan event.TypedGenericEvent[workloadEvent], len(tc.workersWorkloads))
+			w1remoteClient := newRemoteClient(managerClient, wlUpdateCh, nil, nil, defaultOrigin, "worker1", adapters)
+			w1remoteClient.client = worker1Client
+			w1remoteClient.connState.markConnected()
+
+			w1remoteClient.runGC(ctx)
+			close(wlUpdateCh)
+
+			var gotQueuedCleanups []types.NamespacedName
+			for e := range wlUpdateCh {
+				key := client.ObjectKeyFromObject(e.Object.workload)
+				if e.Object.previousCluster != "worker1" {
+					t.Errorf("unexpected previous cluster of the queued workload %s: %q", key, e.Object.previousCluster)
+				}
+				gotQueuedCleanups = append(gotQueuedCleanups, key)
+			}
+			if diff := cmp.Diff(tc.wantQueuedCleanups, gotQueuedCleanups); diff != "" {
+				t.Errorf("unexpected queued cleanups (-want/+got):\n%s", diff)
+			}
+
+			gotWorker1Workloads := &kueue.WorkloadList{}
+			err := worker1Client.List(ctx, gotWorker1Workloads)
+			if err != nil {
+				t.Error("unexpected list worker's workloads error")
+			}
+
+			if diff := cmp.Diff(tc.wantWorkersWorkloads, gotWorker1Workloads.Items, objCheckOpts...); diff != "" {
+				t.Errorf("unexpected worker's workloads (-want/+got):\n%s", diff)
+			}
+
+			gotWorker1Job := &batchv1.JobList{}
+			err = worker1Client.List(ctx, gotWorker1Job)
+			if err != nil {
+				t.Error("unexpected list worker's jobs error")
+			}
+
+			if diff := cmp.Diff(tc.wantWorkersJobs, gotWorker1Job.Items, objCheckOpts...); diff != "" {
+				t.Errorf("unexpected worker's jobs (-want/+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestValidateKubeconfig(t *testing.T) {
+	kubeconfigBase := utiltesting.NewTestKubeConfigWrapper().Cluster("test", "https://10.10.10.10", []byte{0x2d, 0x2d, 0x2d, 0x2d, 0x2d}).
+		User("u", nil, nil).
+		Context("test-context", "test", "u").
+		CurrentContext("test-context")
+
+	cases := map[string]struct {
+		cfgFn   func() *clientcmdapi.Config
+		wantErr bool
+	}{
+		"tokenFile not allowed": {
+			cfgFn: func() *clientcmdapi.Config {
+				return new(kubeconfigBase.Clone().TokenFileAuthInfo("u", "/tmp/tokenfile").Obj())
+			},
+			wantErr: true,
+		},
+		"insecure skip-tls": {
+			cfgFn: func() *clientcmdapi.Config {
+				return new(kubeconfigBase.Clone().InsecureSkipTLSVerify("test", true).Obj())
+			},
+			wantErr: true,
+		},
+		"certificate-authority file disallowed": {
+			cfgFn: func() *clientcmdapi.Config {
+				return new(kubeconfigBase.Clone().CAFileCluster("test", "/tmp/ca").Obj())
+			},
+			wantErr: true,
+		},
+		"valid config": {
+			cfgFn: func() *clientcmdapi.Config {
+				return kubeconfigBase.DeepCopy()
+			},
+			wantErr: false,
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			c := tc.cfgFn()
+			raw, _ := clientcmd.Write(*c)
+			err := validateKubeconfig(raw)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("wantErr=%v, got err: %v", tc.wantErr, err)
+			}
+		})
+	}
+}
+
+func TestClustersReconcilerEventFilters(t *testing.T) {
+	baseCluster := utiltestingapi.MakeMultiKueueCluster("worker1").
+		KubeConfig(kueue.SecretLocationType, "secret1").Generation(1).Obj()
+	baseClusterWithPath := utiltestingapi.MakeMultiKueueCluster("worker1").
+		KubeConfig(kueue.PathLocationType, "/tmp/worker1.kubeconfig").Generation(1).Obj()
+
+	deletingCluster := baseCluster.DeepCopy()
+	deletingCluster.DeletionTimestamp = new(metav1.Now())
+
+	cases := map[string]struct {
+		invoke        func(p predicate.Predicate) bool
+		wantReconcile bool
+	}{
+		"create cluster with secret location triggers reconcile": {
+			invoke: func(p predicate.Predicate) bool {
+				return p.Create(event.CreateEvent{Object: baseCluster})
+			},
+			wantReconcile: true,
+		},
+		"create cluster with path location triggers reconcile": {
+			invoke: func(p predicate.Predicate) bool {
+				return p.Create(event.CreateEvent{Object: baseClusterWithPath})
+			},
+			wantReconcile: true,
+		},
+		"update cluster spec change triggers reconcile": {
+			invoke: func(p predicate.Predicate) bool {
+				return p.Update(event.UpdateEvent{
+					ObjectOld: baseCluster,
+					ObjectNew: utiltestingapi.MakeMultiKueueCluster("worker1").
+						KubeConfig(kueue.SecretLocationType, "secret2").Generation(2).Obj(),
+				})
+			},
+			wantReconcile: true,
+		},
+		"update cluster status only change skips reconcile": {
+			invoke: func(p predicate.Predicate) bool {
+				return p.Update(event.UpdateEvent{
+					ObjectOld: baseCluster,
+					ObjectNew: utiltestingapi.MakeMultiKueueCluster("worker1").
+						KubeConfig(kueue.SecretLocationType, "secret1").Generation(1).
+						Active(metav1.ConditionTrue, "Active", "Connected", 1).
+						Obj(),
+				})
+			},
+			wantReconcile: false,
+		},
+		"update cluster deletion timestamp triggers reconcile": {
+			invoke: func(p predicate.Predicate) bool {
+				return p.Update(event.UpdateEvent{
+					ObjectOld: baseCluster,
+					ObjectNew: deletingCluster,
+				})
+			},
+			wantReconcile: true,
+		},
+		"update cluster no change skips reconcile": {
+			invoke: func(p predicate.Predicate) bool {
+				return p.Update(event.UpdateEvent{
+					ObjectOld: baseCluster,
+					ObjectNew: baseCluster.DeepCopy(),
+				})
+			},
+			wantReconcile: false,
+		},
+		"update cluster path location changed to secret triggers reconcile": {
+			invoke: func(p predicate.Predicate) bool {
+				objNew := baseCluster.DeepCopy()
+				objNew.SetGeneration(2)
+				return p.Update(event.UpdateEvent{
+					ObjectOld: baseClusterWithPath,
+					ObjectNew: objNew,
+				})
+			},
+			wantReconcile: true,
+		},
+		"update non-cluster objects triggers reconcile": {
+			invoke: func(p predicate.Predicate) bool {
+				return p.Update(event.UpdateEvent{
+					ObjectOld: &corev1.Secret{},
+					ObjectNew: &corev1.Secret{},
+				})
+			},
+			wantReconcile: true,
+		},
+		"delete cluster with secret location triggers reconcile": {
+			invoke: func(p predicate.Predicate) bool {
+				return p.Delete(event.DeleteEvent{Object: baseCluster})
+			},
+			wantReconcile: true,
+		},
+		"delete cluster with path location triggers reconcile": {
+			invoke: func(p predicate.Predicate) bool {
+				return p.Delete(event.DeleteEvent{Object: baseClusterWithPath})
+			},
+			wantReconcile: true,
+		},
+		"generic event does not trigger reconcile": {
+			invoke: func(p predicate.Predicate) bool {
+				return p.Generic(event.GenericEvent{Object: baseCluster})
+			},
+			wantReconcile: false,
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := utiltesting.ContextWithLog(t)
+			c := getClientBuilder(ctx).Build()
+			recorder := &utiltesting.EventRecorder{}
+			reconciler := newClustersReconciler(c, TestNamespace, withFSWatcher(newKubeConfigFSWatcher()), withEventRecorder(recorder))
+			reconciler.rootContext = ctx
+
+			if got := tc.invoke(reconciler); got != tc.wantReconcile {
+				t.Errorf("unexpected reconcile decision: want %v, got %v", tc.wantReconcile, got)
+			}
+		})
+	}
+}
+
+func TestEstablishWatch(t *testing.T) {
+	ctx, _ := utiltesting.ContextWithLog(t)
+
+	const testTimeout = 100 * time.Millisecond
+	errBoom := errors.New("boom")
+
+	cases := map[string]struct {
+		interceptor  interceptor.Funcs
+		establishing *atomic.Bool
+		wantErr      error
+		maxElapsed   time.Duration
+	}{
+		"hung Watch times out": {
+			interceptor: interceptor.Funcs{
+				Watch: func(ctx context.Context, _ client.WithWatch, _ client.ObjectList, _ ...client.ListOption) (watch.Interface, error) {
+					<-ctx.Done()
+					return nil, ctx.Err()
+				},
+			},
+			wantErr:    errWatchEstablishTimeout,
+			maxElapsed: 10 * testTimeout,
+		},
+		"Watch error propagates": {
+			interceptor: interceptor.Funcs{
+				Watch: func(_ context.Context, _ client.WithWatch, _ client.ObjectList, _ ...client.ListOption) (watch.Interface, error) {
+					return nil, errBoom
+				},
+			},
+			wantErr: errBoom,
+		},
+		"watch establishment in progress returns error": {
+			establishing: func() *atomic.Bool {
+				b := &atomic.Bool{}
+				b.Store(true)
+				return b
+			}(),
+			wantErr: errWatchEstablishInProgress,
+		},
+		"success returns without waiting": {
+			maxElapsed: testTimeout,
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			c := getClientBuilder(ctx).WithInterceptorFuncs(tc.interceptor).Build()
+
+			establishing := tc.establishing
+			if establishing == nil {
+				establishing = &atomic.Bool{}
+			}
+
+			start := time.Now()
+			w, err := establishWatch(ctx, c, &kueue.WorkloadList{}, "test-origin", testTimeout, establishing, true)
+			elapsed := time.Since(start)
+
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("want err %v, got: %v", tc.wantErr, err)
+			}
+			if (err == nil) != (w != nil) {
+				t.Fatalf("watcher/err mismatch: err=%v, w=%v", err, w)
+			}
+			if w != nil {
+				w.Stop()
+			}
+			if tc.maxElapsed > 0 && elapsed >= tc.maxElapsed {
+				t.Fatalf("took %v, expected < %v", elapsed, tc.maxElapsed)
+			}
+		})
+	}
+
+	// Watch races with the timeout: returns a non-nil watcher just after
+	// time.After fires. Must Stop() it to avoid leaking the stream, and
+	// establishWatch must return immediately without blocking on the late Watch call.
+	t.Run("racing watcher is stopped on timeout", func(t *testing.T) {
+		fw := watch.NewFake()
+		releaseWatch := make(chan struct{})
+		c := getClientBuilder(ctx).WithInterceptorFuncs(interceptor.Funcs{
+			Watch: func(_ context.Context, _ client.WithWatch, _ client.ObjectList, _ ...client.ListOption) (watch.Interface, error) {
+				time.Sleep(2 * testTimeout)
+				<-releaseWatch
+				return fw, nil
+			},
+		}).Build()
+
+		var establishing atomic.Bool
+		start := time.Now()
+		w, err := establishWatch(ctx, c, &kueue.WorkloadList{}, "test-origin", testTimeout, &establishing, true)
+		elapsed := time.Since(start)
+		if !errors.Is(err, errWatchEstablishTimeout) {
+			t.Fatalf("want errWatchEstablishTimeout, got: %v", err)
+		}
+		if w != nil {
+			t.Fatalf("want nil watcher, got: %v", w)
+		}
+		if elapsed >= 2*testTimeout {
+			t.Fatalf("took %v, expected < %v; establishWatch blocked on the late watch call", elapsed, 2*testTimeout)
+		}
+		close(releaseWatch)
+		select {
+		case _, ok := <-fw.ResultChan():
+			if ok {
+				t.Fatal("unexpected event before watcher was stopped")
+			}
+		case <-time.After(5 * testTimeout):
+			t.Fatal("racing watcher was not Stop()ed; would leak")
+		}
+
+		if err := wait.PollUntilContextTimeout(ctx, 10*time.Millisecond, 5*testTimeout, true, func(context.Context) (bool, error) {
+			return !establishing.Load(), nil
+		}); err != nil {
+			t.Fatal("watch establishment guard was not released")
+		}
+	})
+
+	t.Run("watch establishment in progress blocks concurrent attempt until finished", func(t *testing.T) {
+		fw := watch.NewFake()
+		c := getClientBuilder(ctx).WithInterceptorFuncs(interceptor.Funcs{
+			Watch: func(_ context.Context, _ client.WithWatch, _ client.ObjectList, _ ...client.ListOption) (watch.Interface, error) {
+				time.Sleep(2 * testTimeout)
+				return fw, nil
+			},
+		}).Build()
+
+		var establishing atomic.Bool
+		w, err := establishWatch(ctx, c, &kueue.WorkloadList{}, "test-origin", testTimeout, &establishing, true)
+		if !errors.Is(err, errWatchEstablishTimeout) {
+			t.Fatalf("want errWatchEstablishTimeout, got: %v", err)
+		}
+		if w != nil {
+			t.Fatalf("want nil watcher, got: %v", w)
+		}
+		// Subsequent attempt while background watch establishment is still running must fail with errWatchEstablishInProgress.
+		w2, err2 := establishWatch(ctx, c, &kueue.WorkloadList{}, "test-origin", testTimeout, &establishing, true)
+		if !errors.Is(err2, errWatchEstablishInProgress) {
+			t.Fatalf("want errWatchEstablishInProgress, got: %v", err2)
+		}
+		if w2 != nil {
+			t.Fatalf("want nil watcher, got: %v", w2)
+		}
+
+		// Wait for the background watch to complete and clean up.
+		select {
+		case _, ok := <-fw.ResultChan():
+			if ok {
+				t.Fatal("unexpected event before watcher was stopped")
+			}
+		case <-time.After(5 * testTimeout):
+			t.Fatal("racing watcher was not Stop()ed; would leak")
+		}
+
+		// Now that the late watch is cleaned up and establishing reset to false, another attempt should succeed.
+		cFast := getClientBuilder(ctx).Build()
+		w3, err3 := establishWatch(ctx, cFast, &kueue.WorkloadList{}, "test-origin", testTimeout, &establishing, true)
+		if err3 != nil {
+			t.Fatalf("unexpected error establishing watch after background finished: %v", err3)
+		}
+		if w3 == nil {
+			t.Fatal("expected non-nil watcher")
+		}
+		w3.Stop()
+	})
+}
+
+// Pins the schedule produced by establishBackoff: 1m, 2m, 4m, 8m, 10m, 10m, ...
+// The helper itself is tested in pkg/util/wait; this is a guard against
+// accidental changes to the initial/cap/factor wiring.
+func TestEstablishBackoffSchedule(t *testing.T) {
+	cases := map[string]struct {
+		failedAttempts uint
+		want           time.Duration
+	}{
+		"first attempt is initial":  {failedAttempts: 0, want: 1 * time.Minute},
+		"one failure doubles":       {failedAttempts: 1, want: 2 * time.Minute},
+		"two failures":              {failedAttempts: 2, want: 4 * time.Minute},
+		"three failures":            {failedAttempts: 3, want: 8 * time.Minute},
+		"four failures hits cap":    {failedAttempts: 4, want: maxEstablishTimeout},
+		"many failures stay at cap": {failedAttempts: 20, want: maxEstablishTimeout},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			got := establishBackoff.WaitTime(int(tc.failedAttempts) + 1)
+			if got != tc.want {
+				t.Fatalf("WaitTime(%d) = %v, want %v", tc.failedAttempts+1, got, tc.want)
+			}
+		})
+	}
+}
+
+// Regression for #11297. A remote stuck inside Watch must not stop
+// reconciles of other clusters.
+func TestSetRemoteClientConfigDoesNotBlockOtherClusters(t *testing.T) {
+	// stuckWatchTimeout is the per-phase budget for the test: how long we
+	// wait for the slow watch to be reached, for the fast reconcile to
+	// finish, and for the slow goroutine to clean up after release. Generous
+	// enough to survive a loaded CI runner.
+	const stuckWatchTimeout = 5 * time.Second
+
+	ctx, _ := utiltesting.ContextWithLog(t)
+
+	slowReached := make(chan struct{})
+	slowRelease := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseSlow := func() { releaseOnce.Do(func() { close(slowRelease) }) }
+	t.Cleanup(releaseSlow)
+
+	gatedBuilder := func(_ context.Context, config *clientConfig, _ client.Options) (SelectivelyCachingClient, error) {
+		kubeconfig := string(config.Kubeconfig)
+		b := getClientBuilder(ctx).WithInterceptorFuncs(interceptor.Funcs{
+			Watch: func(watchCtx context.Context, c client.WithWatch, obj client.ObjectList, opts ...client.ListOption) (watch.Interface, error) {
+				if strings.Contains(kubeconfig, "slow-user") {
+					close(slowReached)
+					select {
+					case <-slowRelease:
+						return nil, errors.New("released")
+					case <-watchCtx.Done():
+						return nil, watchCtx.Err()
+					}
+				}
+				return c.Watch(watchCtx, obj, opts...)
+			},
+		})
+		return NewNeverCachingClient(b.Build()), nil
+	}
+
+	slowCluster := utiltestingapi.MakeMultiKueueCluster("cluster-slow").
+		KubeConfig(kueue.SecretLocationType, "secret-slow").Generation(1).Obj()
+	fastCluster := utiltestingapi.MakeMultiKueueCluster("cluster-fast").
+		KubeConfig(kueue.SecretLocationType, "secret-fast").Generation(1).Obj()
+	slowSecret := makeTestSecret("secret-slow", testKubeconfig("slow-user"))
+	fastSecret := makeTestSecret("secret-fast", testKubeconfig("fast-user"))
+
+	localClient := getClientBuilder(ctx).
+		WithLists(&kueue.MultiKueueClusterList{Items: []kueue.MultiKueueCluster{*slowCluster, *fastCluster}}).
+		WithLists(&corev1.SecretList{Items: []corev1.Secret{slowSecret, fastSecret}}).
+		WithStatusSubresource(slowCluster, fastCluster).
+		Build()
+
+	recorder := &utiltesting.EventRecorder{}
+	reconciler := newClustersReconciler(localClient, TestNamespace, withEventRecorder(recorder))
+	reconciler.rootContext = ctx
+	reconciler.builderOverride = gatedBuilder
+	t.Cleanup(func() {
+		for _, rc := range reconciler.remoteClients {
+			rc.StopWatchers()
+		}
+	})
+
+	slowDone := make(chan struct{})
+	go func() {
+		defer close(slowDone)
+		_, _ = reconciler.Reconcile(ctx, reconcile.Request{Name: "cluster-slow"})
+	}()
+
+	select {
+	case <-slowReached:
+	case <-time.After(stuckWatchTimeout):
+		t.Fatal("slow cluster's reconcile did not reach the Watch call in time")
+	}
+
+	fastDone := make(chan error, 1)
+	go func() {
+		_, err := reconciler.Reconcile(ctx, reconcile.Request{Name: "cluster-fast"})
+		fastDone <- err
+	}()
+
+	select {
+	case err := <-fastDone:
+		if err != nil {
+			t.Fatalf("cluster-fast reconcile returned err: %v", err)
+		}
+	case <-time.After(stuckWatchTimeout):
+		t.Fatal("cluster-fast reconcile was blocked by cluster-slow (head-of-line)")
+	}
+
+	releaseSlow()
+	select {
+	case <-slowDone:
+	case <-time.After(stuckWatchTimeout):
+		t.Fatal("slow goroutine did not exit after release")
+	}
+}
+
+func TestValidateKubeConfigPath(t *testing.T) {
+	root := t.TempDir()
+	allowedDir := filepath.Join(root, "kueue")
+	// A sibling directory whose name starts with the name of the allowed dir.
+	siblingDir := filepath.Join(root, "kueue-other")
+	for _, dir := range []string{allowedDir, siblingDir} {
+		if err := os.Mkdir(dir, 0755); err != nil {
+			t.Fatalf("setup: %v", err)
+		}
+	}
+	// Create a real file under the allowed dir to test symlink resolution.
+	validFile := filepath.Join(allowedDir, "worker.kubeconfig")
+	if err := os.WriteFile(validFile, []byte("test"), 0644); err != nil {
+		t.Fatalf("setup: %v", err)
+	}
+	siblingFile := filepath.Join(siblingDir, "worker.kubeconfig")
+	if err := os.WriteFile(siblingFile, []byte("test"), 0644); err != nil {
+		t.Fatalf("setup: %v", err)
+	}
+
+	// Create a symlink inside allowedDir that points outside.
+	externalFile := filepath.Join(root, "external-secret")
+	if err := os.WriteFile(externalFile, []byte("token"), 0644); err != nil {
+		t.Fatalf("setup: %v", err)
+	}
+	symlink := filepath.Join(allowedDir, "escape-symlink")
+	if err := os.Symlink(externalFile, symlink); err != nil {
+		t.Fatalf("setup: %v", err)
+	}
+
+	cases := map[string]struct {
+		path          string
+		allowedPrefix string
+		featureGate   bool
+		wantErr       error
+	}{
+		"safe FG disabled allows any path (legacy)": {
+			path:          "/any/arbitrary/path",
+			allowedPrefix: allowedDir,
+			featureGate:   false,
+		},
+		"valid path under prefix": {
+			path:          validFile,
+			allowedPrefix: allowedDir,
+			featureGate:   true,
+		},
+		"empty path": {
+			path:          "",
+			allowedPrefix: allowedDir,
+			wantErr:       errKubeConfigPathEmpty,
+			featureGate:   true,
+		},
+		"path with dot-dot traversal": {
+			path:          filepath.Join(allowedDir, "..", "etc", "passwd"),
+			allowedPrefix: allowedDir,
+			wantErr:       fs.ErrNotExist,
+			featureGate:   true,
+		},
+		"path outside prefix": {
+			path:          externalFile,
+			allowedPrefix: allowedDir,
+			wantErr:       errPathNotAllowed,
+			featureGate:   true,
+		},
+		"relative path rejected": {
+			path:          "relative/path/file",
+			allowedPrefix: allowedDir,
+			wantErr:       errPathNotAllowed,
+			featureGate:   true,
+		},
+		"symlink escape rejected": {
+			path:          symlink,
+			allowedPrefix: allowedDir,
+			wantErr:       errPathNotAllowed,
+			featureGate:   true,
+		},
+		"SA token path rejected": {
+			path:          "/var/run/secrets/kubernetes.io/serviceaccount/token",
+			allowedPrefix: "/etc/multikueue/kubeconfigs",
+			wantErr:       errPathNotAllowed,
+			featureGate:   true,
+		},
+		"prefix name collision": {
+			// kueue-other should not match prefix kueue
+			path:          siblingFile,
+			allowedPrefix: allowedDir,
+			wantErr:       errPathNotAllowed,
+			featureGate:   true,
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.MultiKueueKubeConfigPathValidation, tc.featureGate)
+			_, err := validateKubeConfigPath(t.Context(), tc.path, tc.allowedPrefix)
+			if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
+				t.Errorf("unexpected error (-want/+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// hammerSetConfigWithReader runs reader concurrently with updateConfigAndRefreshWatchers
+// swapping rc.client, as a regression harness for the #12557 data race. Only meaningful
+// under `go test -race`.
+func hammerSetConfigWithReader(t *testing.T, reader func(ctx context.Context, rc *remoteClient)) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	rc := newTestClient(ctx, []byte(testKubeconfig("worker1")), nil, nil)
+	rc.origin = defaultOrigin
+	rc.adapters = map[string]jobframework.MultiKueueAdapter{}
+
+	// Seed an initial client so the first read has a client to observe.
+	if _, _, err := rc.updateConfigAndRefreshWatchers(ctx, rc.config); err != nil {
+		t.Fatalf("seeding initial client: %v", err)
+	}
+
+	const iterations = 200
+	var writerDone atomic.Bool
+	var wg sync.WaitGroup
+
+	// Writer: swap rc.client each iteration; fail if the update errors (swaps would stop).
+	var writerErr error
+	wg.Go(func() {
+		defer writerDone.Store(true)
+		for i := range iterations {
+			cfg := &clientConfig{Kubeconfig: []byte(testKubeconfig(fmt.Sprintf("worker-%d", i)))}
+			if _, _, err := rc.updateConfigAndRefreshWatchers(ctx, cfg); err != nil {
+				writerErr = err
+				return
+			}
+		}
+	})
+
+	wg.Go(func() {
+		for !writerDone.Load() {
+			reader(ctx, rc)
+		}
+	})
+
+	wg.Wait()
+	if writerErr != nil {
+		t.Fatalf("writer updateConfigAndRefreshWatchers: %v", writerErr)
+	}
+}
+
+func TestRemoteClientConcurrentSetConfigAndGC(t *testing.T) {
+	hammerSetConfigWithReader(t, func(ctx context.Context, rc *remoteClient) {
+		rc.runGC(ctx)
+	})
+}
+
+func TestRemoteClientConcurrentSetConfigAndReaders(t *testing.T) {
+	wlKey := client.ObjectKey{Namespace: metav1.NamespaceDefault, Name: "wl"}
+	hammerSetConfigWithReader(t, func(ctx context.Context, rc *remoteClient) {
+		remoteCl := rc.getClient()
+		if remoteCl == nil {
+			return
+		}
+		_ = remoteCl.Get(ctx, wlKey, &kueue.Workload{}) // workload.go-style read
+		_ = remoteCl.List(ctx, &kueue.LocalQueueList{}) // capacityprovider-style read
+	})
+}
+
+func TestStopWatchersJoinsParkedWatcher(t *testing.T) {
+	ctx, _ := utiltesting.ContextWithLog(t)
+
+	fw := watch.NewFake()
+	t.Cleanup(fw.Stop)
+
+	rc := newTestClient(ctx, []byte("placeholder"), nil, nil)
+	rc.client = NewNeverCachingClient(getClientBuilder(ctx).WithInterceptorFuncs(interceptor.Funcs{
+		Watch: func(_ context.Context, _ client.WithWatch, _ client.ObjectList, _ ...client.ListOption) (watch.Interface, error) {
+			return fw, nil
+		},
+	}).Build())
+
+	watchCtx, cancel := context.WithCancel(ctx)
+	rc.setWatchCancel(cancel)
+
+	startWatcher, err := rc.establishWatcher(watchCtx, "Workload", &workloadKueueWatcher{})
+	if err != nil {
+		t.Fatalf("unexpected error establishing the watcher: %v", err)
+	}
+	startWatcher()
+
+	stopped := make(chan struct{})
+	go func() {
+		rc.StopWatchers()
+		close(stopped)
+	}()
+
+	select {
+	case <-stopped:
+	case <-time.After(30 * time.Second):
+		t.Fatal("StopWatchers did not return: the watcher goroutine was never joined")
+	}
+}
+
+func TestClientConfigToRESTConfig(t *testing.T) {
+	testKubeconfigData := []byte(testKubeconfig("worker1"))
+	existingRateLimiter := flowcontrol.NewFakeNeverRateLimiter()
+	cases := map[string]struct {
+		config                  *clientConfig
+		enableFeatureGate       bool
+		wantQPS                 float32
+		wantBurst               int
+		wantRateLimiter         bool
+		wantRateLimiterReplaced bool
+	}{
+		"feature disabled with Kubeconfig": {
+			config: &clientConfig{
+				Kubeconfig:       testKubeconfigData,
+				ClientConnection: &configapi.ClientConnection{QPS: new(float32(100)), Burst: new(int32(200))},
+			},
+			wantQPS:   0,
+			wantBurst: 0,
+		},
+		"feature disabled with RestConfig": {
+			config: &clientConfig{
+				RestConfig:       &rest.Config{QPS: 5, Burst: 10},
+				ClientConnection: &configapi.ClientConnection{QPS: new(float32(100)), Burst: new(int32(200))},
+			},
+			wantQPS:   5,
+			wantBurst: 10,
+		},
+		"feature enabled with nil ClientConnection and Kubeconfig": {
+			enableFeatureGate: true,
+			config:            &clientConfig{Kubeconfig: testKubeconfigData},
+			wantQPS:           0,
+			wantBurst:         0,
+		},
+		"feature enabled with nil ClientConnection and RestConfig": {
+			enableFeatureGate: true,
+			config:            &clientConfig{RestConfig: &rest.Config{QPS: 5, Burst: 10}},
+			wantQPS:           5,
+			wantBurst:         10,
+		},
+		"feature enabled with empty ClientConnection": {
+			enableFeatureGate: true,
+			config:            &clientConfig{Kubeconfig: testKubeconfigData, ClientConnection: &configapi.ClientConnection{}},
+			wantQPS:           0, wantBurst: 0,
+		},
+		"feature enabled with custom QPS and Burst and Kubeconfig": {
+			enableFeatureGate: true,
+			config: &clientConfig{
+				Kubeconfig:       testKubeconfigData,
+				ClientConnection: &configapi.ClientConnection{QPS: new(float32(100)), Burst: new(int32(200))},
+			},
+			wantQPS: 100, wantBurst: 200, wantRateLimiter: true,
+		},
+		"feature enabled with custom QPS and Burst and RestConfig": {
+			enableFeatureGate: true,
+			config: &clientConfig{
+				RestConfig:       &rest.Config{QPS: 5, Burst: 10},
+				ClientConnection: &configapi.ClientConnection{QPS: new(float32(100)), Burst: new(int32(200))},
+			},
+			wantQPS: 100, wantBurst: 200, wantRateLimiter: true,
+		},
+		"feature enabled with QPS-only and Kubeconfig": {
+			enableFeatureGate: true,
+			config: &clientConfig{
+				Kubeconfig:       testKubeconfigData,
+				ClientConnection: &configapi.ClientConnection{QPS: new(float32(100))},
+			},
+			wantQPS: 100, wantBurst: 0, wantRateLimiter: true,
+		},
+		"feature enabled with QPS-only and RestConfig": {
+			enableFeatureGate: true,
+			config: &clientConfig{
+				RestConfig:       &rest.Config{Burst: 10},
+				ClientConnection: &configapi.ClientConnection{QPS: new(float32(100))},
+			},
+			wantQPS: 100, wantBurst: 10, wantRateLimiter: true,
+		},
+		"feature enabled with Burst-only and Kubeconfig": {
+			enableFeatureGate: true,
+			config: &clientConfig{
+				Kubeconfig:       testKubeconfigData,
+				ClientConnection: &configapi.ClientConnection{Burst: new(int32(200))},
+			},
+			wantQPS: 0, wantBurst: 200, wantRateLimiter: true,
+		},
+		"feature enabled with Burst-only and RestConfig": {
+			enableFeatureGate: true,
+			config: &clientConfig{
+				RestConfig:       &rest.Config{QPS: 5},
+				ClientConnection: &configapi.ClientConnection{Burst: new(int32(200))},
+			},
+			wantQPS: 5, wantBurst: 200, wantRateLimiter: true,
+		},
+		"feature enabled replaces existing RateLimiter": {
+			enableFeatureGate: true,
+			config: &clientConfig{
+				RestConfig:       &rest.Config{QPS: 5, Burst: 10, RateLimiter: existingRateLimiter},
+				ClientConnection: &configapi.ClientConnection{Burst: new(int32(200))},
+			},
+			wantQPS: 5, wantBurst: 200, wantRateLimiter: true, wantRateLimiterReplaced: true,
+		},
+		"feature enabled with negative QPS disables rate limiting": {
+			enableFeatureGate: true,
+			config: &clientConfig{
+				Kubeconfig:       testKubeconfigData,
+				ClientConnection: &configapi.ClientConnection{QPS: new(float32(-1)), Burst: new(int32(200))},
+			},
+			wantQPS: -1, wantBurst: 200,
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.MultiKueueReuseClientConnectionConfigForWorkers, tc.enableFeatureGate)
+			restConfig, err := tc.config.toRESTConfig()
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if restConfig.QPS != tc.wantQPS || restConfig.Burst != tc.wantBurst {
+				t.Errorf("unexpected QPS/Burst: want %v/%v, got %v/%v", tc.wantQPS, tc.wantBurst, restConfig.QPS, restConfig.Burst)
+			}
+			if got := restConfig.RateLimiter != nil; got != tc.wantRateLimiter {
+				t.Errorf("unexpected RateLimiter presence: want %t, got %t", tc.wantRateLimiter, got)
+			}
+			if tc.wantRateLimiterReplaced && restConfig.RateLimiter == tc.config.RestConfig.RateLimiter {
+				t.Error("expected configured QPS/Burst to replace the existing RateLimiter")
+			}
+		})
+	}
+}
+
+func TestClientConfigRateLimiterSharedAcrossRESTConfigCopies(t *testing.T) {
+	config := &clientConfig{
+		Kubeconfig: []byte(testKubeconfig("worker1")),
+		ClientConnection: &configapi.ClientConnection{
+			QPS:   new(float32(0.0001)),
+			Burst: new(int32(1)),
+		},
+	}
+
+	restConfig, err := config.toRESTConfig()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	directClientConfig := rest.CopyConfig(restConfig)
+	cacheConfig := rest.CopyConfig(restConfig)
+
+	if directClientConfig.RateLimiter != cacheConfig.RateLimiter {
+		t.Fatal("expected direct client and remote cache configs to share the same RateLimiter")
+	}
+	if !directClientConfig.RateLimiter.TryAccept() {
+		t.Fatal("expected the shared RateLimiter to allow its initial request")
+	}
+	if cacheConfig.RateLimiter.TryAccept() {
+		t.Fatal("expected the remote cache to observe the token consumed by the direct client")
+	}
+}
+
+func TestClustersReconcilerWorkerClientConstruction(t *testing.T) {
+	cases := map[string]struct {
+		enableFeatureGate bool
+		clientConn        *configapi.ClientConnection
+		wantQPS           float32
+		wantBurst         int
+		wantRateLimiter   bool
+	}{
+		"feature enabled propagates configured QPS and Burst": {
+			enableFeatureGate: true,
+			clientConn:        &configapi.ClientConnection{QPS: new(float32(120)), Burst: new(int32(240))},
+			wantQPS:           120,
+			wantBurst:         240,
+			wantRateLimiter:   true,
+		},
+		"feature disabled preserves default behavior": {
+			clientConn: &configapi.ClientConnection{QPS: new(float32(120)), Burst: new(int32(240))},
+			wantQPS:    0,
+			wantBurst:  0,
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.MultiKueueReuseClientConnectionConfigForWorkers, tc.enableFeatureGate)
+			ctx, _ := utiltesting.ContextWithLog(t)
+			cluster := utiltestingapi.MakeMultiKueueCluster("worker1").
+				KubeConfig(kueue.SecretLocationType, "worker1").
+				Generation(1).
+				Obj()
+
+			c := getClientBuilder(ctx).
+				WithObjects(cluster, new(makeTestSecret("worker1", testKubeconfig("worker1")))).
+				WithStatusSubresource(&kueue.MultiKueueCluster{}).
+				Build()
+
+			adapters, _ := jobs.NewIntegrationManager().GetMultiKueueAdapters(sets.New("batch/job"))
+			reconciler := newClustersReconciler(c, TestNamespace,
+				withAdapters(adapters),
+				withEventRecorder(&utiltesting.EventRecorder{}),
+				withClientConnection(tc.clientConn),
+			)
+			reconciler.rootContext = ctx
+
+			var constructedRESTConfig *rest.Config
+			reconciler.builderOverride = func(builderCtx context.Context, cfg *clientConfig, opts client.Options) (SelectivelyCachingClient, error) {
+				var err error
+				constructedRESTConfig, err = cfg.toRESTConfig()
+				if err != nil {
+					return nil, err
+				}
+				return fakeClientBuilder(ctx)(builderCtx, cfg, opts)
+			}
+
+			if _, err := reconciler.Reconcile(ctx, reconcile.Request{Name: "worker1"}); err != nil {
+				t.Fatalf("unexpected reconcile error: %v", err)
+			}
+
+			rc, found := reconciler.remoteClients["worker1"]
+			if !found {
+				t.Fatalf("expected remote client for worker1 to be registered")
+			}
+			defer rc.StopWatchers()
+
+			if constructedRESTConfig == nil {
+				t.Fatalf("expected worker-client builder to be invoked")
+			}
+			if constructedRESTConfig.QPS != tc.wantQPS || constructedRESTConfig.Burst != tc.wantBurst {
+				t.Errorf("unexpected constructed client QPS/Burst: want %v/%v, got %v/%v", tc.wantQPS, tc.wantBurst, constructedRESTConfig.QPS, constructedRESTConfig.Burst)
+			}
+			if got := constructedRESTConfig.RateLimiter != nil; got != tc.wantRateLimiter {
+				t.Errorf("unexpected constructed client RateLimiter presence: want %t, got %t", tc.wantRateLimiter, got)
+			}
+		})
+	}
+}
+
+func TestClustersReconcilerClearsMetricsOfRemovedCluster(t *testing.T) {
+	counters := map[string]*prometheus.CounterVec{
+		"dispatched": metrics.MultiKueueWorkloadsDispatchedTotal,
+		"admitted":   metrics.MultiKueueWorkloadsAdmittedTotal,
+		"evicted":    metrics.MultiKueueWorkloadsEvictedTotal,
+	}
+	for _, vec := range counters {
+		vec.Reset()
+		t.Cleanup(vec.Reset)
+	}
+
+	ctx, _ := utiltesting.ContextWithLog(t)
+	adapters, _ := jobs.NewIntegrationManager().GetMultiKueueAdapters(sets.New("batch/job"))
+	reconciler := newClustersReconciler(getClientBuilder(ctx).Build(), TestNamespace,
+		withAdapters(adapters),
+		withEventRecorder(&utiltesting.EventRecorder{}),
+	)
+
+	// The same ClusterQueue references both workers.
+	for _, cluster := range []string{"worker1", "worker2"} {
+		metrics.ReportMultiKueueWorkloadDispatched("cq1", cluster, nil)
+		metrics.ReportMultiKueueWorkloadAdmitted("cq1", cluster, nil)
+		metrics.ReportMultiKueueWorkloadEvicted("cq1", cluster, kueue.WorkloadEvictedByPreemption, nil)
+	}
+
+	// worker1 has no MultiKueueCluster, as after its deletion.
+	if _, err := reconciler.Reconcile(ctx, reconcile.Request{Name: "worker1"}); err != nil {
+		t.Fatalf("unexpected reconcile error: %v", err)
+	}
+
+	// worker1 series are dropped, while other clusters keep their series.
+	for name, vec := range counters {
+		if got := len(testingmetrics.CollectFilteredGaugeVec(vec, map[string]string{"cluster": "worker1"})); got != 0 {
+			t.Errorf("expected worker1 %s series to be dropped, got %d series", name, got)
+		}
+		if got := len(testingmetrics.CollectFilteredGaugeVec(vec, map[string]string{"cluster": "worker2"})); got != 1 {
+			t.Errorf("expected worker2 %s series to remain, got %d series", name, got)
+		}
+	}
+}
+
+func TestShouldWatchClusterProfiles(t *testing.T) {
+	cases := map[string]struct {
+		gateEnabled bool
+		crdPresent  bool
+		want        bool
+	}{
+		"gate off, crd absent":  {gateEnabled: false, crdPresent: false, want: false},
+		"gate off, crd present": {gateEnabled: false, crdPresent: true, want: false},
+		// Regression for issue 17133: gate on without the CRD must not register
+		// the watch, otherwise cache sync fails and the manager exits.
+		"gate on, crd absent":  {gateEnabled: true, crdPresent: false, want: false},
+		"gate on, crd present": {gateEnabled: true, crdPresent: true, want: true},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.MultiKueueClusterProfile, tc.gateEnabled)
+			c := &clustersReconciler{clusterProfileCRDPresent: tc.crdPresent}
+			if got := c.shouldWatchClusterProfiles(); got != tc.want {
+				t.Errorf("shouldWatchClusterProfiles() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestReconnectResync(t *testing.T) {
+	ctx, _ := utiltesting.ContextWithLog(t)
+	now := metav1.Now()
+	finished := func(reason string) metav1.Condition {
+		return metav1.Condition{
+			Type:               kueue.WorkloadFinished,
+			Status:             metav1.ConditionTrue,
+			Reason:             reason,
+			LastTransitionTime: now,
+		}
+	}
+	workloads := []kueue.Workload{
+		*utiltestingapi.MakeWorkload("running", TestNamespace).ClusterName("worker1").Obj(),
+		*utiltestingapi.MakeWorkload("nominated", TestNamespace).NominatedClusterNames("worker1").Obj(),
+		*utiltestingapi.MakeWorkload("on-other-cluster", TestNamespace).ClusterName("worker2").Obj(),
+		*utiltestingapi.MakeWorkload("finished", TestNamespace).
+			ClusterName("worker1").
+			Condition(finished(kueue.WorkloadFinishedReasonSucceeded)).
+			Obj(),
+		*utiltestingapi.MakeWorkload("finished-deleting", TestNamespace).
+			ClusterName("worker1").
+			Condition(finished(kueue.WorkloadFinishedReasonSucceeded)).
+			Finalizers(kueue.ResourceInUseFinalizerName).
+			DeletionTimestamp(now.Time).
+			Obj(),
+		*utiltestingapi.MakeWorkload("replaced-slice", TestNamespace).
+			Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+			ClusterName("worker1").
+			Condition(finished(kueue.WorkloadSliceReplaced)).
+			Obj(),
+	}
+	kubeconfig := testKubeconfig("worker1")
+	cluster := utiltestingapi.MakeMultiKueueCluster("worker1").
+		KubeConfig(kueue.SecretLocationType, "worker1").
+		Generation(1).
+		Obj()
+	secret := makeTestSecret("worker1", kubeconfig)
+	c := getClientBuilder(ctx).
+		WithObjects(cluster, &secret).
+		WithLists(&kueue.WorkloadList{Items: workloads}).
+		WithStatusSubresource(&kueue.MultiKueueCluster{}).
+		Build()
+	adapters, _ := jobs.NewIntegrationManager().GetMultiKueueAdapters(sets.New("batch/job"))
+	reconciler := newClustersReconciler(c, TestNamespace,
+		withAdapters(adapters),
+		withClusterProfileAccessProvider(&testClusterProfileAccessProvider{}),
+	)
+	reconciler.rootContext = ctx
+	reconciler.builderOverride = fakeClientBuilder(ctx)
+
+	// A worker that was connected with the same kubeconfig and lost its connection:
+	// a non-nil client means it was connected before, the unchanged config means this
+	// is not a config change, and a new remoteClient starts disconnected.
+	rc := newRemoteClient(c, reconciler.wlUpdateCh, reconciler.watchEndedCh, reconciler.cqUpdateCh, defaultOrigin, "worker1", adapters)
+	rc.builderOverride = reconciler.builderOverride
+	rc.config = &clientConfig{Kubeconfig: []byte(kubeconfig)}
+	rc.client = NewNeverCachingClient(getClientBuilder(ctx).Build())
+	reconciler.remoteClients["worker1"] = rc
+	t.Cleanup(rc.StopWatchers)
+
+	// Reconnect: the reconcile re-establishes the watchers of the disconnected worker,
+	// which triggers the resync.
+	if _, err := reconciler.Reconcile(ctx, reconcile.Request{Name: "worker1"}); err != nil {
+		t.Fatalf("unexpected reconcile error: %v", err)
+	}
+	if !rc.connState.isConnected() {
+		t.Fatal("expected the worker to be reconnected")
+	}
+
+	type enqueued struct {
+		name     string
+		priority int
+	}
+	var gotEnqueued []enqueued
+	for len(reconciler.wlUpdateCh) > 0 {
+		e := (<-reconciler.wlUpdateCh).Object
+		gotEnqueued = append(gotEnqueued, enqueued{name: e.workload.Name, priority: ptr.Deref(e.priority, 0)})
+	}
+	// Finished workloads are skipped, and the others are requeued at low priority.
+	wantEnqueued := []enqueued{
+		{name: "finished-deleting", priority: handler.LowPriority},
+		{name: "nominated", priority: handler.LowPriority},
+		{name: "running", priority: handler.LowPriority},
+	}
+	if diff := cmp.Diff(wantEnqueued, gotEnqueued, cmp.AllowUnexported(enqueued{}),
+		cmpopts.SortSlices(func(a, b enqueued) bool { return a.name < b.name })); diff != "" {
+		t.Errorf("unexpected enqueued workloads (-want/+got):\n%s", diff)
+	}
+
+	// The re-established watch replays existing remote objects as ADDED events, which
+	// are requeued at low priority too, while changes on the worker keep the default priority.
+	nextEnqueued := func() enqueued {
+		t.Helper()
+		select {
+		case e := <-reconciler.wlUpdateCh:
+			return enqueued{name: e.Object.workload.Name, priority: ptr.Deref(e.Object.priority, 0)}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for a workload event")
+			return enqueued{}
+		}
+	}
+	// The fake client does not replay existing objects, so create the remote Workload
+	// to get an ADDED event. A Workload created on the worker is also an ADDED event,
+	// and the watch cannot tell it from a replayed one.
+	remoteWl := utiltestingapi.MakeWorkload("running", TestNamespace).Label(kueue.MultiKueueOriginLabel, defaultOrigin).Obj()
+	if err := rc.client.Create(ctx, remoteWl); err != nil {
+		t.Fatalf("unexpected error creating the remote workload: %v", err)
+	}
+	if diff := cmp.Diff(enqueued{name: "running", priority: handler.LowPriority}, nextEnqueued(), cmp.AllowUnexported(enqueued{})); diff != "" {
+		t.Errorf("unexpected event for an added remote workload (-want/+got):\n%s", diff)
+	}
+	remoteWl.Labels["changed"] = "true"
+	if err := rc.client.Update(ctx, remoteWl); err != nil {
+		t.Fatalf("unexpected error updating the remote workload: %v", err)
+	}
+	if diff := cmp.Diff(enqueued{name: "running", priority: 0}, nextEnqueued(), cmp.AllowUnexported(enqueued{})); diff != "" {
+		t.Errorf("unexpected event for a modified remote workload (-want/+got):\n%s", diff)
+	}
+}

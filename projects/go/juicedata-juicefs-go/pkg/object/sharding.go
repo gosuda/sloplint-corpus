@@ -1,0 +1,222 @@
+/*
+ * JuiceFS, Copyright 2018 Juicedata, Inc.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package object
+
+import (
+	"container/heap"
+	"context"
+	"fmt"
+	"hash/fnv"
+	"io"
+	"strings"
+)
+
+type sharded struct {
+	DefaultObjectStorage
+	stores []ObjectStorage
+}
+
+func (s *sharded) String() string {
+	return fmt.Sprintf("shard%d://%s", len(s.stores), s.stores[0])
+}
+
+func (s *sharded) Limits() Limits {
+	l := s.stores[0].Limits()
+	l.IsSupportUploadPartCopy = false
+	return l
+}
+
+func (s *sharded) Create(ctx context.Context) error {
+	for _, o := range s.stores {
+		if err := o.Create(ctx); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *sharded) pick(key string) ObjectStorage {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(key))
+	i := h.Sum32() % uint32(len(s.stores))
+	return s.stores[i]
+}
+
+func (s *sharded) Head(ctx context.Context, key string) (Object, error) {
+	return s.pick(key).Head(ctx, key)
+}
+
+func (s *sharded) Get(ctx context.Context, key string, off, limit int64, getters ...AttrGetter) (io.ReadCloser, error) {
+	return s.pick(key).Get(ctx, key, off, limit, getters...)
+}
+
+func (s *sharded) Put(ctx context.Context, key string, body io.Reader, getters ...AttrGetter) error {
+	return s.pick(key).Put(ctx, key, body, getters...)
+}
+
+func (s *sharded) Copy(ctx context.Context, dst, src string) error {
+	return notSupported
+}
+
+func (s *sharded) Delete(ctx context.Context, key string, getters ...AttrGetter) error {
+	return s.pick(key).Delete(ctx, key, getters...)
+}
+
+func (s *sharded) Shutdown() {
+	for _, st := range s.stores {
+		Shutdown(st)
+	}
+}
+
+func (s *sharded) InitTiers(init Tiers) error {
+	var err = notSupported
+	for _, o := range s.stores {
+		if t, ok := As[SupportTier](o); ok {
+			err = t.InitTiers(init)
+		}
+	}
+	return err
+}
+
+func (s *sharded) GetTier(ctx context.Context) Tier {
+	for _, o := range s.stores {
+		if t, ok := As[SupportTier](o); ok {
+			return t.GetTier(ctx)
+		}
+	}
+	return Tier{}
+}
+
+type nextKey struct {
+	o  Object
+	ch <-chan Object
+}
+
+type nextObjects struct {
+	os []nextKey
+}
+
+func (s *nextObjects) Len() int           { return len(s.os) }
+func (s *nextObjects) Less(i, j int) bool { return s.os[i].o.Key() < s.os[j].o.Key() }
+func (s *nextObjects) Swap(i, j int)      { s.os[i], s.os[j] = s.os[j], s.os[i] }
+func (s *nextObjects) Push(o interface{}) { s.os = append(s.os, o.(nextKey)) }
+func (s *nextObjects) Pop() interface{} {
+	o := s.os[len(s.os)-1]
+	s.os = s.os[:len(s.os)-1]
+	return o
+}
+
+func (s *sharded) ListAll(ctx context.Context, prefix, marker string, followLink bool) (<-chan Object, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	heads := &nextObjects{make([]nextKey, 0, len(s.stores))}
+	// abort stops the remaining shard listings and drains their channels,
+	// so their producers do not block forever on a full channel.
+	abort := func() {
+		cancel()
+		for _, h := range heads.os {
+			go func(ch <-chan Object) {
+				for range ch {
+				}
+			}(h.ch)
+		}
+	}
+	for i := range s.stores {
+		ch, err := ListAll(ctx, s.stores[i], prefix, marker, followLink)
+		if err != nil {
+			abort()
+			return nil, fmt.Errorf("list %s: %s", s.stores[i], err)
+		}
+		first, ok := <-ch
+		if !ok {
+			continue
+		}
+		if first == nil {
+			abort()
+			return nil, fmt.Errorf("list %s: incomplete listing", s.stores[i])
+		}
+		heads.Push(nextKey{first, ch})
+	}
+	heap.Init(heads)
+
+	out := make(chan Object, 1000)
+	go func() {
+		defer close(out)
+		defer cancel()
+		for heads.Len() > 0 {
+			n := heap.Pop(heads).(nextKey)
+			out <- n.o
+			o, ok := <-n.ch
+			if !ok {
+				continue
+			}
+			if o == nil {
+				abort()
+				out <- nil
+				return
+			}
+			heap.Push(heads, nextKey{o, n.ch})
+		}
+	}()
+	return out, nil
+}
+
+func (s *sharded) CreateMultipartUpload(ctx context.Context, key string) (*MultipartUpload, error) {
+	return s.pick(key).CreateMultipartUpload(ctx, key)
+}
+
+func (s *sharded) UploadPart(ctx context.Context, key string, uploadID string, num int, body []byte) (*Part, error) {
+	return s.pick(key).UploadPart(ctx, key, uploadID, num, body)
+}
+
+func (s *sharded) AbortUpload(ctx context.Context, key string, uploadID string) {
+	s.pick(key).AbortUpload(ctx, key, uploadID)
+}
+
+func (s *sharded) CompleteUpload(ctx context.Context, key string, uploadID string, parts []*Part) error {
+	return s.pick(key).CompleteUpload(ctx, key, uploadID, parts)
+}
+
+func (s *sharded) Restore(ctx context.Context, key string, days int32) error {
+	return s.pick(key).Restore(ctx, key, days)
+}
+
+func NewSharded(name, endpoint, ak, sk, token string, shards int) (ObjectStorage, error) {
+	stores := make([]ObjectStorage, shards)
+	var err error
+	// only format the part before the query, whose values may be percent-encoded
+	base, query, hasQuery := strings.Cut(endpoint, "?")
+	for i := range stores {
+		ep := fmt.Sprintf(base, i)
+		if strings.HasSuffix(ep, "%!(EXTRA int=0)") {
+			return nil, fmt.Errorf("can not generate different endpoint using %s", endpoint)
+		}
+		if hasQuery {
+			ep += "?" + query
+		}
+		stores[i], err = CreateStorage(name, ep, ak, sk, token)
+		if err != nil {
+			for _, s := range stores[:i] {
+				Shutdown(s)
+			}
+			return nil, err
+		}
+	}
+	return &sharded{stores: stores}, nil
+}
+
+var _ SupportTier = (*sharded)(nil)
+var _ ObjectStorage = (*sharded)(nil)

@@ -1,0 +1,260 @@
+/*
+Copyright 2019 The Kubernetes Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package awstasks
+
+import (
+	"context"
+	"fmt"
+	"strings"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/route53"
+	route53types "github.com/aws/aws-sdk-go-v2/service/route53/types"
+	"k8s.io/klog/v2"
+	"k8s.io/kops/upup/pkg/fi"
+	"k8s.io/kops/upup/pkg/fi/cloudup/awsup"
+	"k8s.io/kops/upup/pkg/fi/cloudup/terraform"
+	"k8s.io/kops/upup/pkg/fi/cloudup/terraformWriter"
+)
+
+// +kops:fitask
+type DNSName struct {
+	Name      *string
+	Lifecycle fi.Lifecycle
+
+	ID           *string
+	Zone         *DNSZone
+	ResourceName *string
+	ResourceType *string
+
+	TargetLoadBalancer DNSTarget
+}
+
+type DNSTarget interface {
+	fi.CloudupTask
+	getDNSName() *string
+	getHostedZoneId() *string
+	TerraformLink(...string) *terraformWriter.Literal
+}
+
+func (e *DNSName) Find(c *fi.CloudupContext) (*DNSName, error) {
+	ctx := c.Context()
+	cloud := awsup.GetCloud(c)
+
+	if e.Zone == nil || e.Zone.ZoneID == nil {
+		klog.V(4).Infof("Zone / ZoneID not found for %s, skipping Find", fi.ValueOf(e.ResourceName))
+		return nil, nil
+	}
+
+	findName := fi.ValueOf(e.ResourceName)
+	if findName == "" {
+		return nil, nil
+	}
+	findName = strings.TrimSuffix(findName, ".")
+
+	findType := fi.ValueOf(e.ResourceType)
+	if findType == "" {
+		return nil, nil
+	}
+
+	request := &route53.ListResourceRecordSetsInput{
+		HostedZoneId: e.Zone.ZoneID,
+		// TODO: Start at correct name?
+	}
+
+	var found *route53types.ResourceRecordSet
+
+	paginator := route53.NewListResourceRecordSetsPaginator(cloud.Route53(), request)
+	for paginator.HasMorePages() {
+		page, err := paginator.NextPage(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("error listing DNS ResourceRecords: %v", err)
+		}
+		for _, rr := range page.ResourceRecordSets {
+			resourceType := rr.Type
+			name := aws.ToString(rr.Name)
+
+			klog.V(4).Infof("Found DNS resource %q %q", resourceType, name)
+
+			if findType != string(resourceType) {
+				continue
+			}
+
+			name = strings.TrimSuffix(name, ".")
+
+			if name == findName {
+				found = &rr
+				break
+			}
+		}
+	}
+
+	if found == nil {
+		return nil, nil
+	}
+
+	var err error
+	actual := &DNSName{}
+	actual.Name = e.Name
+	actual.Zone = e.Zone
+	actual.ResourceName = e.ResourceName
+	actual.ResourceType = e.ResourceType
+	actual.Lifecycle = e.Lifecycle
+
+	if found.AliasTarget != nil {
+		dnsName := aws.ToString(found.AliasTarget.DNSName)
+		klog.Infof("AliasTarget for %q is %q", aws.ToString(found.Name), dnsName)
+		if dnsName != "" {
+			if actual.TargetLoadBalancer, err = findDNSTarget(cloud, found.AliasTarget, dnsName, e.ResourceName); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	return actual, nil
+}
+
+func findDNSTarget(cloud awsup.AWSCloud, aliasTarget *route53types.AliasTarget, dnsName string, targetDNSName *string) (DNSTarget, error) {
+	if NLB, err := findDNSTargetNLB(cloud, aliasTarget, dnsName, targetDNSName); err != nil {
+		return nil, err
+	} else if NLB != nil {
+		return NLB, nil
+	}
+
+	return nil, nil
+}
+
+func findDNSTargetNLB(cloud awsup.AWSCloud, aliasTarget *route53types.AliasTarget, dnsName string, targetDNSName *string) (DNSTarget, error) {
+	lb, err := findNetworkLoadBalancerByAlias(cloud, aliasTarget)
+	if err != nil {
+		return nil, fmt.Errorf("error mapping DNSName %q to LoadBalancer: %v", dnsName, err)
+	}
+	if lb != nil {
+		loadBalancerName := aws.ToString(lb.LoadBalancerName) // TODO: can we keep these on object
+		loadBalancerArn := aws.ToString(lb.LoadBalancerArn)   // TODO: can we keep these on object
+		tagMap, err := cloud.DescribeELBV2Tags([]string{loadBalancerArn})
+		if err != nil {
+			return nil, err
+		}
+		tags := tagMap[loadBalancerArn]
+		nameTag, _ := awsup.FindELBV2Tag(tags, "Name")
+		if nameTag == "" {
+			return nil, fmt.Errorf("Found NLB %q linked to DNS name %q, but it did not have a Name tag", loadBalancerName, fi.ValueOf(targetDNSName))
+		}
+		return &NetworkLoadBalancer{Name: new(nameTag)}, nil
+	}
+	return nil, nil
+}
+
+func (e *DNSName) Run(c *fi.CloudupContext) error {
+	return fi.CloudupDefaultDeltaRunMethod(e, c)
+}
+
+func (s *DNSName) CheckChanges(a, e, changes *DNSName) error {
+	if a == nil {
+		if fi.ValueOf(e.Name) == "" {
+			return fi.RequiredField("Name")
+		}
+		if fi.ValueOf(e.ResourceName) == "" {
+			return fi.RequiredField("ResourceName")
+		}
+		if fi.ValueOf(e.ResourceType) == "" {
+			return fi.RequiredField("ResourceType")
+		}
+		if e.Zone == nil {
+			return fi.RequiredField("Zone")
+		}
+	}
+	return nil
+}
+
+func (_ *DNSName) RenderAWS(t *awsup.AWSAPITarget, a, e, changes *DNSName) error {
+	rrs := &route53types.ResourceRecordSet{
+		Name: e.ResourceName,
+		Type: route53types.RRType(aws.ToString(e.ResourceType)),
+	}
+
+	if e.TargetLoadBalancer != nil {
+		rrs.AliasTarget = &route53types.AliasTarget{
+			DNSName:              e.TargetLoadBalancer.getDNSName(),
+			EvaluateTargetHealth: false,
+			HostedZoneId:         e.TargetLoadBalancer.getHostedZoneId(),
+		}
+	}
+
+	change := route53types.Change{
+		Action:            route53types.ChangeActionUpsert,
+		ResourceRecordSet: rrs,
+	}
+
+	changeBatch := &route53types.ChangeBatch{}
+	changeBatch.Changes = []route53types.Change{change}
+
+	request := &route53.ChangeResourceRecordSetsInput{}
+	request.HostedZoneId = e.Zone.ZoneID
+	request.ChangeBatch = changeBatch
+
+	klog.V(2).Infof("Updating DNS record %q", *e.ResourceName)
+
+	response, err := t.Cloud.Route53().ChangeResourceRecordSets(context.TODO(), request)
+	if err != nil {
+		return fmt.Errorf("error creating ResourceRecordSets: %v", err)
+	}
+
+	klog.V(2).Infof("Change id is %q", aws.ToString(response.ChangeInfo.Id))
+
+	return nil
+}
+
+type terraformRoute53Record struct {
+	Name    *string  `cty:"name"`
+	Type    *string  `cty:"type"`
+	TTL     *string  `cty:"ttl"`
+	Records []string `cty:"records"`
+
+	Alias  *terraformAlias          `cty:"alias"`
+	ZoneID *terraformWriter.Literal `cty:"zone_id"`
+}
+
+type terraformAlias struct {
+	Name                 *terraformWriter.Literal `cty:"name"`
+	Type                 *terraformWriter.Literal `cty:"type"`
+	ZoneID               *terraformWriter.Literal `cty:"zone_id"`
+	EvaluateTargetHealth *bool                    `cty:"evaluate_target_health"`
+}
+
+func (_ *DNSName) RenderTerraform(t *terraform.TerraformTarget, a, e, changes *DNSName) error {
+	tf := &terraformRoute53Record{
+		Name:   e.ResourceName,
+		ZoneID: e.Zone.TerraformLink(),
+		Type:   e.ResourceType,
+	}
+
+	if e.TargetLoadBalancer != nil {
+		tf.Alias = &terraformAlias{
+			Name:                 e.TargetLoadBalancer.TerraformLink("dns_name"),
+			EvaluateTargetHealth: aws.Bool(false),
+			ZoneID:               e.TargetLoadBalancer.TerraformLink("zone_id"),
+		}
+	}
+
+	return t.RenderResource("aws_route53_record", *e.Name, tf)
+}
+
+func (e *DNSName) TerraformLink() *terraformWriter.Literal {
+	return terraformWriter.LiteralSelfLink("aws_route53_record", *e.Name)
+}
