@@ -1,0 +1,39 @@
+#!/bin/sh
+
+# Ignore the rule that says we should always quote variables, because
+# in this script we *do* want globbing.
+# shellcheck disable=SC2086,SC2292
+
+set -eux
+
+IS_CONTAINER="${IS_CONTAINER:-false}"
+ARTIFACTS="${ARTIFACTS:-/tmp}"
+CONTAINER_RUNTIME="${CONTAINER_RUNTIME:-podman}"
+
+if [ "${IS_CONTAINER}" != "false" ]; then
+    export XDG_CACHE_HOME="/tmp/.cache"
+
+    mkdir /tmp/generate
+    cp -r . /tmp/generate
+    cd /tmp/generate
+
+    INPUT_FILES="$(find config -type f) $(find . -name 'zz_generated*' -type f)"
+    cksum ${INPUT_FILES} > "${ARTIFACTS}/lint.cksums.before"
+    export VERBOSE="--verbose"
+    make generate manifests
+    cksum ${INPUT_FILES} > "${ARTIFACTS}/lint.cksums.after"
+    diff "${ARTIFACTS}/lint.cksums.before" "${ARTIFACTS}/lint.cksums.after"
+
+else
+    "${CONTAINER_RUNTIME}" run --rm \
+        --pull=always \
+        --env IS_CONTAINER=TRUE \
+        --env DEPLOY_KERNEL_URL=http://172.22.0.1/images/ironic-python-agent.kernel \
+        --env DEPLOY_RAMDISK_URL=http://172.22.0.1/images/ironic-python-agent.initramfs \
+        --env IRONIC_ENDPOINT=http://localhost:6385/v1/ \
+        --volume "${PWD}:/workdir:ro,z" \
+        --entrypoint sh \
+        --workdir /workdir \
+        quay.io/metal3-io/basic-checks:golang-1.26 \
+        /workdir/hack/generate.sh "$@"
+fi

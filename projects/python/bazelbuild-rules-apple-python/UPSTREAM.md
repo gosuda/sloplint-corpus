@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/bazelbuild/rules_apple
+rev: 2f3c88f23e13b37974c80aa4a04c459c76a71036
+retrieved: 2026-12-14
+spdx: Apache-2.0
+subset: apple/internal/templates/apple_device.template.py, apple/internal/templates/apple_simulator.template.py, apple/testing/default_runner/simulator_creator.py, tools/alticonstool/alticonstool.py, tools/app_intents_nl_training_tool/app_intents_nl_training_tool.py, tools/app_intents_nl_training_tool/app_intents_nl_training_tool_test.py, tools/bitcode_strip/bitcode_strip.py, tools/bundletool/bundletool.py, tools/bundletool/bundletool_experimental.py, tools/bundletool/bundletool_experimental_test.py, tools/bundletool/bundletool_test.py, tools/clangrttool/clangrttool.py, tools/clangrttool/clangrttool_unittest.py, tools/codesigningtool/codesigningtool.py, tools/dossier_codesigningtool/dossier_codesigning_reader.py, tools/dossier_codesigningtool/dossier_codesigning_reader_test.py, tools/dossier_codesigningtool/dossier_codesigningtool.py, tools/imported_dynamic_framework_processor/imported_dynamic_framework_processor.py, tools/imported_dynamic_framework_processor/imported_dynamic_framework_processor_test.py, tools/json_tool/json_tool.py, tools/local_provisioning_profile_finder/local_provisioning_profile_finder.py, tools/plisttool/plisttool.py, tools/plisttool/plisttool_unittest.py, tools/provisioning_profile_tool/provisioning_profile_tool.py, tools/swift_stdlib_tool/swift_stdlib_tool.py, tools/versiontool/versiontool.py, tools/versiontool/versiontool_unittest.py, tools/wrapper_common/execute.py, tools/wrapper_common/execute_test.py, tools/wrapper_common/lipo.py, tools/xcarchivetool/make_xcarchive.py, tools/xcframework_processor_tool/xcframework_processor_tool.py, tools/xcframework_processor_tool/xcframework_processor_tool_test.py, tools/xctoolrunner/xctoolrunner.py, tools/xctoolrunner/xctoolrunner_test.py, tools/xctrunnertool/run.py
+added_by: sloplint-corpus
+reason: bazelbuild/rules_apple python source for syntax and diagnostic coverage
+modifications: unmodified subset copy

@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/bagisto/bagisto
+rev: b3eb7fb4264143e4d899aedf704699c3f84bf172
+retrieved: 2026-12-14
+spdx: MIT
+subset: packages/Webkul/Admin/src/Resources/assets/js/app.js, packages/Webkul/Admin/src/Resources/assets/js/chart.js, packages/Webkul/Admin/src/Resources/assets/js/directives/code.js, packages/Webkul/Admin/src/Resources/assets/js/directives/debounce.js, packages/Webkul/Admin/src/Resources/assets/js/directives/slugify-target.js, packages/Webkul/Admin/src/Resources/assets/js/directives/slugify.js, packages/Webkul/Admin/src/Resources/assets/js/echo.js, packages/Webkul/Admin/src/Resources/assets/js/plugins/admin.js, packages/Webkul/Admin/src/Resources/assets/js/plugins/axios.js, packages/Webkul/Admin/src/Resources/assets/js/plugins/createElement.js, packages/Webkul/Admin/src/Resources/assets/js/plugins/draggable.js, packages/Webkul/Admin/src/Resources/assets/js/plugins/emitter.js, packages/Webkul/Admin/src/Resources/assets/js/plugins/flatpickr.js, packages/Webkul/Admin/src/Resources/assets/js/plugins/vee-validate.js, packages/Webkul/Admin/vite.config.js, packages/Webkul/DebugBar/src/Resources/widgets/modules/widget.js, packages/Webkul/Installer/src/Resources/assets/js/app.js, packages/Webkul/Installer/src/Resources/assets/js/plugins/axios.js, packages/Webkul/Installer/src/Resources/assets/js/plugins/vee-validate.js, packages/Webkul/Installer/vite.config.js, packages/Webkul/Shop/src/Resources/assets/js/app.js, packages/Webkul/Shop/src/Resources/assets/js/directives/debounce.js, packages/Webkul/Shop/src/Resources/assets/js/plugins/emitter.js, packages/Webkul/Shop/src/Resources/assets/js/plugins/flatpickr.js, packages/Webkul/Shop/src/Resources/assets/js/plugins/shop.js, packages/Webkul/Shop/src/Resources/assets/js/plugins/vee-validate.js, packages/Webkul/Shop/vite.config.js, resources/js/app.js, vite.config.js
+added_by: sloplint-corpus
+reason: bagisto/bagisto javascript source for syntax and diagnostic coverage
+modifications: unmodified subset copy

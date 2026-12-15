@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/awslabs/polymorph
+rev: d0f6d61d3b030bb9cc7b93cee5e69fb591a246b6
+retrieved: 2026-12-14
+spdx: Apache-2.0
+subset: TestModels/Aggregate/runtimes/java/build.gradle.kts, TestModels/CallingAWSSDKFromLocalService/runtimes/java/build.gradle.kts, TestModels/CodegenPatches/runtimes/java/build.gradle.kts, TestModels/Constraints/runtimes/java/build.gradle.kts, TestModels/Constructor/runtimes/java/build.gradle.kts, TestModels/Errors/runtimes/java/build.gradle.kts, TestModels/Extendable/runtimes/java/build.gradle.kts, TestModels/LocalService/runtimes/java/build.gradle.kts, TestModels/MultipleModels/runtimes/java/build.gradle.kts, TestModels/OrphanedShapes/runtimes/java/build.gradle.kts, TestModels/Refinement/runtimes/java/build.gradle.kts, TestModels/Resource/runtimes/java/build.gradle.kts, TestModels/SQSExtended/runtimes/java/build.gradle.kts, TestModels/SimpleTypes/SimpleBlob/runtimes/java/build.gradle.kts, TestModels/SimpleTypes/SimpleDouble/runtimes/java/build.gradle.kts, TestModels/SimpleTypes/SimpleEnum/runtimes/java/build.gradle.kts, TestModels/SimpleTypes/SimpleEnumV2/runtimes/java/build.gradle.kts, TestModels/SimpleTypes/SimpleInteger/runtimes/java/build.gradle.kts, TestModels/SimpleTypes/SimpleLong/runtimes/java/build.gradle.kts, TestModels/SimpleTypes/SimpleString/runtimes/java/build.gradle.kts, TestModels/Union/runtimes/java/build.gradle.kts, TestModels/aws-sdks/ddb-lite/build.gradle.kts, TestModels/aws-sdks/ddb/runtimes/java/build.gradle.kts, TestModels/aws-sdks/ddbv2/runtimes/java/build.gradle.kts, TestModels/aws-sdks/kms-lite/build.gradle.kts, TestModels/aws-sdks/kms-lite/runtimes/java/build.gradle.kts, TestModels/aws-sdks/kms/runtimes/java/build.gradle.kts, TestModels/aws-sdks/kmsv2/runtimes/java/build.gradle.kts, TestModels/aws-sdks/lakeformation/build.gradle.kts, TestModels/aws-sdks/sqs/build.gradle.kts, TestModels/dafny-dependencies/StandardLibrary/runtimes/java/build.gradle.kts, smithy-dafny-conversion/build.gradle.kts
+added_by: sloplint-corpus
+reason: awslabs/polymorph kotlin source for syntax and diagnostic coverage
+modifications: unmodified subset copy

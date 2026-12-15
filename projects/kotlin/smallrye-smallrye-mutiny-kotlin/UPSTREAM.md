@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/smallrye/smallrye-mutiny
+rev: 66f4487c756e74fd3b67cf3de2c3f65f021e4bbd
+retrieved: 2026-12-14
+spdx: Apache-2.0
+subset: documentation/src/test/kotlin/guides/Coroutines.kt, documentation/src/test/kotlin/guides/FailureExt.kt, documentation/src/test/kotlin/guides/MultiAwait.kt, documentation/src/test/kotlin/guides/MultiExt.kt, documentation/src/test/kotlin/guides/TupleExt.kt, documentation/src/test/kotlin/guides/UniExt.kt, kotlin/src/main/kotlin/io/smallrye/mutiny/FailureExt.kt, kotlin/src/main/kotlin/io/smallrye/mutiny/MultiExt.kt, kotlin/src/main/kotlin/io/smallrye/mutiny/TupleExt.kt, kotlin/src/main/kotlin/io/smallrye/mutiny/UniExt.kt, kotlin/src/main/kotlin/io/smallrye/mutiny/coroutines/Multi.kt, kotlin/src/main/kotlin/io/smallrye/mutiny/coroutines/MultiAwait.kt, kotlin/src/main/kotlin/io/smallrye/mutiny/coroutines/MultiBuilders.kt, kotlin/src/main/kotlin/io/smallrye/mutiny/coroutines/Uni.kt, kotlin/src/main/kotlin/io/smallrye/mutiny/coroutines/Util.kt, kotlin/src/test/kotlin/io/smallrye/mutiny/FailureExtTest.kt, kotlin/src/test/kotlin/io/smallrye/mutiny/MultiBuilderTest.kt, kotlin/src/test/kotlin/io/smallrye/mutiny/TupleExtTest.kt, kotlin/src/test/kotlin/io/smallrye/mutiny/UniBuilderTest.kt, kotlin/src/test/kotlin/io/smallrye/mutiny/UniReplaceWithUnitTest.kt, kotlin/src/test/kotlin/io/smallrye/mutiny/coroutines/DeferredAsUniTest.kt, kotlin/src/test/kotlin/io/smallrye/mutiny/coroutines/FlowAsMultiTest.kt, kotlin/src/test/kotlin/io/smallrye/mutiny/coroutines/MultiAsFlowTest.kt, kotlin/src/test/kotlin/io/smallrye/mutiny/coroutines/MultiAwaitTest.kt, kotlin/src/test/kotlin/io/smallrye/mutiny/coroutines/MultiCoroutineBuilderTest.kt, kotlin/src/test/kotlin/io/smallrye/mutiny/coroutines/TestUtil.kt, kotlin/src/test/kotlin/io/smallrye/mutiny/coroutines/UniAwaitSuspendingTest.kt, kotlin/src/test/kotlin/io/smallrye/mutiny/coroutines/UniCoroutineBuilderTest.kt
+added_by: sloplint-corpus
+reason: smallrye/smallrye-mutiny kotlin source for syntax and diagnostic coverage
+modifications: unmodified subset copy

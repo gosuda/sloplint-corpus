@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/ScottPlot/ScottPlot
+rev: fb3f5aae90db568a51a0d2c90f3c570659b517a2
+retrieved: 2026-12-14
+spdx: MIT
+subset: dev/LOC/loc.ps1
+added_by: sloplint-corpus
+reason: ScottPlot/ScottPlot powershell source for syntax and diagnostic coverage
+modifications: unmodified subset copy
