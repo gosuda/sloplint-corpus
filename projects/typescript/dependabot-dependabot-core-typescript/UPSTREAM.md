@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/dependabot/dependabot-core
+rev: 8417e48ca7cb23d7ff35b362df9e8849f1ec1098
+retrieved: 2026-12-17
+spdx: MIT
+subset: npm_and_yarn/helpers/lib/npm/conflicting-dependency-parser.ts, npm_and_yarn/helpers/lib/npm/index.ts, npm_and_yarn/helpers/lib/npm/node-version.ts, npm_and_yarn/helpers/lib/npm/vulnerability-auditor.ts, npm_and_yarn/helpers/lib/npm6/helpers.ts, npm_and_yarn/helpers/lib/npm6/index.ts, npm_and_yarn/helpers/lib/npm6/peer-dependency-checker.ts, npm_and_yarn/helpers/lib/npm6/remove-dependencies-from-lockfile.ts, npm_and_yarn/helpers/lib/npm6/subdependency-updater.ts, npm_and_yarn/helpers/lib/npm6/types.ts, npm_and_yarn/helpers/lib/pnpm/index.ts, npm_and_yarn/helpers/lib/pnpm/lockfile-parser.ts, npm_and_yarn/helpers/lib/yarn/conflicting-dependency-parser.ts, npm_and_yarn/helpers/lib/yarn/fix-duplicates.ts, npm_and_yarn/helpers/lib/yarn/helpers.ts, npm_and_yarn/helpers/lib/yarn/index.ts, npm_and_yarn/helpers/lib/yarn/legacy-conflicting-dependency-parser.ts, npm_and_yarn/helpers/lib/yarn/lockfile-parser.ts, npm_and_yarn/helpers/lib/yarn/peer-dependency-checker.ts, npm_and_yarn/helpers/lib/yarn/replace-lockfile-declaration.ts, npm_and_yarn/helpers/lib/yarn/subdependency-updater.ts, npm_and_yarn/helpers/lib/yarn/updater.ts, npm_and_yarn/helpers/node-version.ts, npm_and_yarn/helpers/run.ts, npm_and_yarn/helpers/test/npm/helpers.ts, npm_and_yarn/helpers/test/npm/node-version.test.ts, npm_and_yarn/helpers/test/npm/vulnerability-auditor.test.ts, npm_and_yarn/helpers/test/npm6/conflicting-dependency-parser.test.ts, npm_and_yarn/helpers/test/npm6/helpers.ts, npm_and_yarn/helpers/test/pnpm/lockfile-parser.test.ts, npm_and_yarn/helpers/test/yarn/conflicting-dependency-parser.test.ts, npm_and_yarn/helpers/test/yarn/helpers.test.ts, npm_and_yarn/helpers/test/yarn/helpers.ts, npm_and_yarn/helpers/test/yarn/lockfile-parser.test.ts, npm_and_yarn/helpers/test/yarn/updater.test.ts
+added_by: sloplint-corpus
+reason: dependabot/dependabot-core typescript source for syntax and diagnostic coverage
+modifications: unmodified subset copy

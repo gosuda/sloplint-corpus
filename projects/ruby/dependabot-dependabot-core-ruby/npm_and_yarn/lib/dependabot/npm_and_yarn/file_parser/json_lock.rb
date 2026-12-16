@@ -1,0 +1,184 @@
+# typed: strong
+# frozen_string_literal: true
+
+require "json"
+require "dependabot/errors"
+require "dependabot/npm_and_yarn/file_parser"
+require "dependabot/npm_and_yarn/helpers"
+require "dependabot/package/npm_lockfile_details"
+require "sorbet-runtime"
+
+module Dependabot
+  module NpmAndYarn
+    class FileParser < Dependabot::FileParsers::Base
+      class JsonLock
+        extend T::Sig
+
+        require_relative "json_lock/record"
+
+        sig { params(dependency_file: DependencyFile, dealias_packages: T::Boolean).void }
+        def initialize(dependency_file, dealias_packages: false)
+          @dependency_file = dependency_file
+          @dealias_packages = dealias_packages
+        end
+
+        sig { returns(Record) }
+        def parsed
+          @parsed ||= T.let(
+            Record.new(
+              T.cast(JSON.parse(T.must(@dependency_file.content)), Object),
+              path: @dependency_file.path,
+              context: "lockfile"
+            ),
+            T.nilable(Record)
+          )
+        rescue JSON::ParserError
+          raise Dependabot::DependencyFileNotParseable, @dependency_file.path
+        end
+
+        sig { returns(Dependabot::FileParsers::Base::DependencySet) }
+        def dependencies
+          recursively_fetch_dependencies(parsed)
+        end
+
+        sig { returns(T::Hash[String, String]) }
+        def source_urls
+          urls = T.let({}, T::Hash[String, String])
+          packages = parsed.graph_entries("packages")
+
+          if packages.any?
+            packages.each do |name, details|
+              record_source_url(name, details, urls) if details
+            end
+          else
+            collect_source_urls(parsed, urls)
+          end
+
+          urls
+        end
+
+        sig { returns(T::Hash[String, Record]) }
+        def legacy_dependencies
+          parsed.legacy_entries
+        end
+
+        sig do
+          params(dependency_name: String, _requirement: T.nilable(String), manifest_name: String)
+            .returns(T.nilable(Dependabot::Package::NpmLockfileDetails))
+        end
+        def details(dependency_name, _requirement, manifest_name)
+          modern = Helpers.parse_npm8?(@dependency_file)
+          details = if modern
+                      # NOTE: npm 8 sometimes doesn't install workspace dependencies in the
+                      # workspace folder so we need to fallback to checking top-level
+                      parsed.package_entry(
+                        node_modules_path(manifest_name, dependency_name),
+                        "node_modules/#{dependency_name}"
+                      )
+                    else
+                      parsed.legacy_entry(dependency_name)
+                    end
+          return if details.nil?
+
+          Dependabot::Package::NpmLockfileDetails.new(
+            version: details.version,
+            resolved: details.resolved,
+            resolution: modern ? nil : details.resolution
+          )
+        end
+
+        private
+
+        sig do
+          params(object_with_dependencies: Record)
+            .returns(Dependabot::FileParsers::Base::DependencySet)
+        end
+        def recursively_fetch_dependencies(object_with_dependencies)
+          dependency_set = Dependabot::FileParsers::Base::DependencySet.new
+
+          object_with_dependencies.dependency_entries.each do |name, details|
+            next if name.empty? # v3 lockfiles include an empty key holding info of the current package
+
+            version = Version.semver_for(details.version)
+            next unless version
+
+            package_name = package_name_for(name, details)
+            version = version.to_s
+
+            metadata = aliased_package?(name, details) ? { alias: name.split("node_modules/").last } : nil
+            subdependency_metadata = T.let(nil, T.nilable(T::Array[T::Hash[Symbol, Object]]))
+            subdependency_metadata = [{ npm_bundled: true }] if details.bundled?
+            subdependency_metadata = [{ production: false }] if details.dev?
+
+            dependency_set << Dependency.new(
+              name: package_name,
+              version: version,
+              package_manager: "npm_and_yarn",
+              requirements: [],
+              metadata: metadata,
+              subdependency_metadata: subdependency_metadata
+            )
+            dependency_set += recursively_fetch_dependencies(details)
+          end
+
+          dependency_set
+        end
+
+        sig { params(object_with_dependencies: Record, urls: T::Hash[String, String]).void }
+        def collect_source_urls(object_with_dependencies, urls)
+          object_with_dependencies.dependency_entries.each do |name, details|
+            record_source_url(name, details, urls)
+            collect_source_urls(details, urls)
+          end
+        end
+
+        sig { params(name: String, details: Record, urls: T::Hash[String, String]).void }
+        def record_source_url(name, details, urls)
+          return if name.empty?
+
+          version = Version.semver_for(details.version)
+          resolved = details.resolved
+          return unless version && resolved && !resolved.empty?
+
+          urls["#{package_name_for(name, details)}@#{version}"] ||= resolved
+        end
+
+        sig { params(package_path: String, details: Record).returns(String) }
+        def package_name_for(package_path, details)
+          package_name = T.must(package_path.split("node_modules/").last)
+          return package_name unless dealias_packages?
+
+          real_package_name = details.name
+          return package_name if real_package_name.nil?
+          return package_name if real_package_name == package_name
+
+          real_package_name
+        end
+
+        sig { params(package_path: String, details: Record).returns(T::Boolean) }
+        def aliased_package?(package_path, details)
+          return false unless dealias_packages?
+
+          real_package_name = details.name
+          return false if real_package_name.nil?
+
+          package_name = T.must(package_path.split("node_modules/").last)
+          real_package_name != package_name
+        end
+
+        sig { params(manifest_name: String, dependency_name: String).returns(String) }
+        def node_modules_path(manifest_name, dependency_name)
+          return "node_modules/#{dependency_name}" if manifest_name == "package.json"
+
+          workspace_path = manifest_name.gsub("/package.json", "")
+          File.join(workspace_path, "node_modules", dependency_name)
+        end
+
+        sig { returns(T::Boolean) }
+        def dealias_packages?
+          @dealias_packages
+        end
+      end
+    end
+  end
+end

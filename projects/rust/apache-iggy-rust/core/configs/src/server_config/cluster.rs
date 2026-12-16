@@ -1,0 +1,2409 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+//! Cluster schema: node topology plus the VSR consensus tunables.
+
+use super::defaults::SERVER_CONFIG;
+use crate::ConfigurationError;
+use crate::http::HttpJwtConfig;
+use configs::{ConfigEnv, DisplayFromStrOrNumber};
+use iggy_common::ReplicaEndpoint;
+pub use iggy_common::{AdvertisedAddress, AdvertisedAddressError};
+use iggy_common::{IggyDuration, JoinGrantSecret, Validatable};
+use ipnet::{IpNet, Ipv4Net};
+use serde::{Deserialize, Serialize};
+use serde_with::serde_as;
+use std::cmp::Reverse;
+use std::fmt;
+use std::net::{IpAddr, SocketAddr};
+use std::str::FromStr;
+use std::time::Duration;
+
+/// Shard tick of the consensus timers, `CONSENSUS_TICK_INTERVAL` in
+/// `core/shard`. It is a copy, so that `core/configs` does not depend on
+/// `core/shard`. A static assert in `core/server` keeps the two equal.
+pub const CONSENSUS_TICK: Duration = Duration::from_millis(10);
+
+/// Floor for `commit_busy_heartbeat_timeout`, independent of the heartbeat rate.
+pub const MIN_CLUSTER_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Ceiling for both Commit heartbeat timeouts.
+///
+/// The replica handshake sends them as `u32` milliseconds, and a larger value
+/// would saturate, so two nodes with different values would accept each other.
+/// A static assert in `core/server` keeps the two equal.
+pub const MAX_CLUSTER_HEARTBEAT_TIMEOUT: Duration = Duration::from_millis(u32::MAX as u64);
+
+/// Each heartbeat timeout must span at least this many heartbeats, so one
+/// late heartbeat never starts an election.
+const HEARTBEATS_PER_TIMEOUT_MIN: u32 = 4;
+
+/// The view-change status backstop (`view_change_status_timeout`) must span at
+/// least this many retransmit intervals (`view_change_retransmit_interval`), so
+/// a few dropped `StartViewChange` / `DoViewChange` messages retransmit rather
+/// than escalating a progressing view change into a fresh cluster-wide election.
+const MIN_STATUS_TO_RETRANSMIT_RATIO: u32 = 4;
+
+/// Floor for a nonzero `superblock_wedged_fatal_timeout`: a shorter window
+/// would fail-stop the process on a transient disk hiccup instead of a wedge.
+const MIN_SUPERBLOCK_WEDGED_FATAL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Default recovering-replica probe-attempt ceiling.
+///
+/// Duplicated here rather than imported so `core/configs` keeps off a
+/// build-time edge onto `core/consensus` (mirroring [`super::partition`]);
+/// `core/server`'s bootstrap static-asserts it equal to
+/// `consensus::PROBE_ATTEMPTS_MAX`.
+pub const DEFAULT_VIEW_PROBE_ATTEMPTS_MAX: u32 = 5;
+
+/// Upper bound on `view_probe_attempts_max`. A recovering replica probes once
+/// per `request_start_view_retransmit_interval`, so hundreds of attempts would
+/// stall the election fallback for minutes on a full-cluster restart; this is a
+/// typo guard, not a sizing endorsement.
+const MAX_VIEW_PROBE_ATTEMPTS: u32 = 100;
+
+/// Default per-round repair-serving chunk.
+///
+/// Duplicated here rather than imported so `core/configs` keeps off a
+/// build-time edge onto `core/shard` (mirroring
+/// [`DEFAULT_VIEW_PROBE_ATTEMPTS_MAX`]); `core/server`'s bootstrap
+/// static-asserts it equal to `shard::REPAIR_CHUNK_MAX`.
+pub const DEFAULT_REPAIR_CHUNK_MAX: usize = 128;
+
+/// Maximum number of replicas supported by the VSR implementation.
+///
+/// Duplicated here so `core/configs` does not depend on `core/consensus`;
+/// `core/server` pins the values together at compile time.
+pub const MAX_CLUSTER_REPLICAS: usize = 32;
+
+/// Length of the state-transfer chunk header, `size_of::<StateChunkHeader>()`.
+///
+/// Duplicated here for the same reason as [`DEFAULT_REPAIR_CHUNK_MAX`];
+/// `core/server`'s bootstrap static-asserts it against the real header. Used to
+/// reject a `[message_bus] max_message_size` too small to carry a single
+/// state-transfer chunk.
+pub const STATE_CHUNK_HEADER_LEN: u64 = 256;
+
+/// Upper bound on `repair_chunk_max`. A chunk rides the per-peer bus queue, so
+/// the load-bearing rule is `repair_chunk_max < message_bus.peer_queue_capacity`
+/// (enforced at the top level); this standalone ceiling is a typo guard.
+const MAX_REPAIR_CHUNK_MAX: usize = 1024;
+
+/// Upper bound on per-node `advertised_addresses` selectors. Must mirror the
+/// `#[config_env(max_elements = 16)]` cap on the field: env overrides above
+/// the cap do not exist, so a TOML roster exceeding it could never be
+/// replicated through the env path. Also bounds the cross-node conflict scan
+/// (quadratic in pooled entries) and the per-request longest-prefix walk.
+const MAX_ADVERTISED_SELECTORS: usize = 16;
+
+/// Length floor for the replica-auth PSK, in raw bytes. The 32-byte MAC key
+/// is KDF-derived from these bytes at use-site, so any encoding clearing this
+/// length is accepted.
+const MIN_SHARED_SECRET_LEN: usize = 32;
+
+/// Length of a join secret in its text form: 32 bytes as hex.
+const JOIN_SECRET_HEX_LEN: usize = 64;
+
+#[expect(
+    clippy::unwrap_used,
+    reason = "SERVER_CONFIG embeds core/server/config.toml at build time, and every value in it parses"
+)]
+fn parse_default(value: &str) -> IggyDuration {
+    value.parse().unwrap()
+}
+
+fn default_commit_heartbeat_grid() -> IggyDuration {
+    parse_default(SERVER_CONFIG.cluster.commit_heartbeat_grid)
+}
+
+fn default_commit_busy_heartbeat_interval() -> IggyDuration {
+    parse_default(SERVER_CONFIG.cluster.commit_busy_heartbeat_interval)
+}
+
+fn default_commit_busy_heartbeat_timeout() -> IggyDuration {
+    parse_default(SERVER_CONFIG.cluster.commit_busy_heartbeat_timeout)
+}
+
+fn default_commit_idle_heartbeat_interval() -> IggyDuration {
+    parse_default(SERVER_CONFIG.cluster.commit_idle_heartbeat_interval)
+}
+
+fn default_commit_idle_heartbeat_timeout() -> IggyDuration {
+    parse_default(SERVER_CONFIG.cluster.commit_idle_heartbeat_timeout)
+}
+
+/// serde fallback for configs written before the field existed; the value
+/// itself lives in `core/server/config.toml` like every other default.
+#[expect(
+    clippy::unwrap_used,
+    reason = "SERVER_CONFIG embeds core/server/config.toml at build time, and every value in it parses"
+)]
+fn default_prepare_retransmit_interval() -> IggyDuration {
+    SERVER_CONFIG
+        .cluster
+        .prepare_retransmit_interval
+        .parse()
+        .unwrap()
+}
+
+/// serde fallback for configs written before the field existed; the value
+/// itself lives in `core/server/config.toml` like every other default.
+#[expect(
+    clippy::unwrap_used,
+    reason = "SERVER_CONFIG embeds core/server/config.toml at build time, and every value in it parses"
+)]
+fn default_view_change_retransmit_interval() -> IggyDuration {
+    SERVER_CONFIG
+        .cluster
+        .view_change_retransmit_interval
+        .parse()
+        .unwrap()
+}
+
+/// serde fallback for configs written before the field existed; the value
+/// itself lives in `core/server/config.toml` like every other default.
+#[expect(
+    clippy::unwrap_used,
+    reason = "SERVER_CONFIG embeds core/server/config.toml at build time, and every value in it parses"
+)]
+fn default_view_change_status_timeout() -> IggyDuration {
+    SERVER_CONFIG
+        .cluster
+        .view_change_status_timeout
+        .parse()
+        .unwrap()
+}
+
+/// serde fallback for configs written before the field existed; the value
+/// itself lives in `core/server/config.toml` like every other default.
+#[expect(
+    clippy::unwrap_used,
+    reason = "SERVER_CONFIG embeds core/server/config.toml at build time, and every value in it parses"
+)]
+fn default_request_start_view_retransmit_interval() -> IggyDuration {
+    SERVER_CONFIG
+        .cluster
+        .request_start_view_retransmit_interval
+        .parse()
+        .unwrap()
+}
+
+/// serde fallback for configs written before the field existed; the value
+/// itself lives in `core/server/config.toml` like every other default.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "SERVER_CONFIG embeds core/server/config.toml at build time, and its integers are small and non-negative"
+)]
+fn default_view_probe_attempts_max() -> u32 {
+    SERVER_CONFIG.cluster.view_probe_attempts_max as u32
+}
+
+/// serde fallback for configs written before the field existed; the value
+/// itself lives in `core/server/config.toml` like every other default.
+#[expect(
+    clippy::unwrap_used,
+    reason = "SERVER_CONFIG embeds core/server/config.toml at build time, and every value in it parses"
+)]
+fn default_repair_retry_interval() -> IggyDuration {
+    SERVER_CONFIG.cluster.repair_retry_interval.parse().unwrap()
+}
+
+/// serde fallback for configs written before the field existed; the value
+/// itself lives in `core/server/config.toml` like every other default.
+#[expect(
+    clippy::unwrap_used,
+    reason = "SERVER_CONFIG embeds core/server/config.toml at build time, and every value in it parses"
+)]
+fn default_replication_factor() -> ReplicationFactorDefault {
+    SERVER_CONFIG
+        .cluster
+        .default_replication_factor
+        .parse()
+        .unwrap()
+}
+
+#[expect(
+    clippy::unwrap_used,
+    reason = "SERVER_CONFIG embeds core/server/config.toml at build time, and every value in it parses"
+)]
+fn default_repair_gap_debounce_interval() -> IggyDuration {
+    SERVER_CONFIG
+        .cluster
+        .repair_gap_debounce_interval
+        .parse()
+        .unwrap()
+}
+
+/// serde fallback for configs written before the field existed; the value
+/// itself lives in `core/server/config.toml` like every other default.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "SERVER_CONFIG embeds core/server/config.toml at build time, and its integers are small and non-negative"
+)]
+fn default_repair_chunk_max() -> usize {
+    SERVER_CONFIG.cluster.repair_chunk_max as usize
+}
+
+/// serde fallback for configs written before the field existed; the value
+/// itself lives in `core/server/config.toml` like every other default.
+#[expect(
+    clippy::unwrap_used,
+    reason = "SERVER_CONFIG embeds core/server/config.toml at build time, and every value in it parses"
+)]
+fn default_superblock_wedged_fatal_timeout() -> IggyDuration {
+    SERVER_CONFIG
+        .cluster
+        .superblock_wedged_fatal_timeout
+        .parse()
+        .unwrap()
+}
+
+/// The `[cluster]` section: the replica roster, the consensus timers and the
+/// replica transport.
+#[serde_as]
+#[derive(Debug, Deserialize, Serialize, Clone, ConfigEnv)]
+#[serde(deny_unknown_fields)]
+pub struct ClusterConfig {
+    /// Run as one replica of a cluster. When false, the node runs alone and
+    /// only the checks that apply to a solo replica run.
+    pub enabled: bool,
+    /// Name of the cluster, not empty when the cluster is on.
+    pub name: String,
+    /// Interval between grid ticks, the only shard ticks on which heartbeats
+    /// join a Commit batch. Must be a whole multiple of the 10 ms shard tick.
+    #[serde(default = "default_commit_heartbeat_grid")]
+    #[serde_as(as = "DisplayFromStrOrNumber")]
+    #[config_env(leaf)]
+    pub commit_heartbeat_grid: IggyDuration,
+    /// Interval between the heartbeats of a busy group, a whole multiple of
+    /// `commit_heartbeat_grid`.
+    #[serde(default = "default_commit_busy_heartbeat_interval")]
+    #[serde_as(as = "DisplayFromStrOrNumber")]
+    #[config_env(leaf)]
+    pub commit_busy_heartbeat_interval: IggyDuration,
+    /// How long the backups of a busy group wait for a heartbeat before they
+    /// vote, and the quiet time before a group turns idle. It is also the quorum
+    /// window of a busy primary and, on Linux, the `TCP_USER_TIMEOUT` of every
+    /// replica link.
+    #[serde(default = "default_commit_busy_heartbeat_timeout")]
+    #[serde_as(as = "DisplayFromStrOrNumber")]
+    #[config_env(leaf)]
+    pub commit_busy_heartbeat_timeout: IggyDuration,
+    /// Interval between the heartbeats of an idle group, a whole multiple of
+    /// `commit_busy_heartbeat_interval`.
+    #[serde(default = "default_commit_idle_heartbeat_interval")]
+    #[serde_as(as = "DisplayFromStrOrNumber")]
+    #[config_env(leaf)]
+    pub commit_idle_heartbeat_interval: IggyDuration,
+    /// How long the backups of an idle group wait for a heartbeat. The backups
+    /// wait the larger of this value and `commit_busy_heartbeat_timeout`.
+    #[serde(default = "default_commit_idle_heartbeat_timeout")]
+    #[serde_as(as = "DisplayFromStrOrNumber")]
+    #[config_env(leaf)]
+    pub commit_idle_heartbeat_timeout: IggyDuration,
+    /// How often the primary retransmits prepares a backup has not yet acked.
+    /// Lower recovers faster from a dropped prepare at the cost of replica
+    /// traffic. Sizes the consensus `Prepare` timer. Zero (and the `0` /
+    /// `disabled` / `unlimited` sentinels, which all parse to zero) is rejected
+    /// at boot.
+    #[serde(default = "default_prepare_retransmit_interval")]
+    #[serde_as(as = "DisplayFromStrOrNumber")]
+    #[config_env(leaf)]
+    pub prepare_retransmit_interval: IggyDuration,
+    /// How often a plane retransmits its `StartViewChange` / `DoViewChange`
+    /// while a view change is running. Lower converges a healthy election
+    /// faster at the cost of replica traffic. Sizes both consensus view-change
+    /// retransmit timers, which are deliberately equal. Zero (and the `0` /
+    /// `disabled` / `unlimited` sentinels, which all parse to zero) is rejected
+    /// at boot.
+    #[serde(default = "default_view_change_retransmit_interval")]
+    #[serde_as(as = "DisplayFromStrOrNumber")]
+    #[config_env(leaf)]
+    pub view_change_retransmit_interval: IggyDuration,
+    /// Backstop for a stalled view change: one that does not conclude within
+    /// this window escalates to a fresh cluster-wide election. The window
+    /// starts once the replica wrote the new view to disk, and each view
+    /// change in a row doubles it, up to 16 times. Must span
+    /// several `view_change_retransmit_interval`s so a few dropped view-change
+    /// messages retransmit rather than escalate: boot rejects
+    /// `view_change_status_timeout < MIN_STATUS_TO_RETRANSMIT_RATIO *
+    /// view_change_retransmit_interval`. Zero (and the `0` / `disabled` /
+    /// `unlimited` sentinels, which all parse to zero) is rejected at boot.
+    #[serde(default = "default_view_change_status_timeout")]
+    #[serde_as(as = "DisplayFromStrOrNumber")]
+    #[config_env(leaf)]
+    pub view_change_status_timeout: IggyDuration,
+    /// How often a recovering or view-change backup re-requests the current
+    /// view's `StartView` from its primary (`RequestStartView`). Sizes the
+    /// consensus `RequestStartView` timer. Zero (and the `0` / `disabled` /
+    /// `unlimited` sentinels, which all parse to zero) is rejected at boot.
+    #[serde(default = "default_request_start_view_retransmit_interval")]
+    #[serde_as(as = "DisplayFromStrOrNumber")]
+    #[config_env(leaf)]
+    pub request_start_view_retransmit_interval: IggyDuration,
+    /// How many consecutive unanswered `RequestStartView` probes a recovering
+    /// replica tolerates before it falls back to an election (a full-cluster
+    /// restart leaves nobody settled to answer). Must be >= 1 and <=
+    /// `MAX_VIEW_PROBE_ATTEMPTS`.
+    #[serde(default = "default_view_probe_attempts_max")]
+    pub view_probe_attempts_max: u32,
+    /// How long a stalled journal-repair stream waits before re-requesting its
+    /// remaining window from the serving peer. Repair frames are
+    /// fire-and-forget over the lossy bus, so a session with no retry wedges
+    /// forever on a single dropped frame. Paces both the metadata and
+    /// partition repair loops. Sizes the retry threshold in consensus ticks.
+    /// Zero (and the `0` / `disabled` / `unlimited` sentinels, which all parse
+    /// to zero) is rejected at boot.
+    ///
+    /// Paces streams that are already open only. How long a hole waits before a
+    /// stream is opened for it is `repair_gap_debounce_interval`.
+    #[serde(default = "default_repair_retry_interval")]
+    #[serde_as(as = "DisplayFromStrOrNumber")]
+    #[config_env(leaf)]
+    pub repair_retry_interval: IggyDuration,
+    /// How long a backup must hold committed ops it cannot walk to before the
+    /// shard tick OPENS a repair session for it. Paces both planes' detectors:
+    /// the partition sweep in `tick_partitions` and the metadata one in
+    /// `tick_metadata`.
+    ///
+    /// Separate from `repair_retry_interval`, which paces an already-open
+    /// stream: this one decides how long a replication hole stays open, so
+    /// raising the retry interval to quiet repair chatter must not widen it.
+    /// Floored at `REPAIR_GAP_DEBOUNCE_TICKS_MIN` consensus ticks, since one
+    /// tick of lag is ordinary pipelining and repair against it would fire on
+    /// healthy traffic; the shard crate owns the floor and `config.toml` states
+    /// its value. Zero (and the `0` / `disabled` / `unlimited` sentinels, which
+    /// all parse to zero) is rejected at boot.
+    #[serde(default = "default_repair_gap_debounce_interval")]
+    #[serde_as(as = "DisplayFromStrOrNumber")]
+    #[config_env(leaf)]
+    pub repair_gap_debounce_interval: IggyDuration,
+    /// Prepares a peer serves per repair round before the requester asks for
+    /// the next chunk. Each frame rides the per-peer message-bus queue, so this
+    /// must stay below `message_bus.peer_queue_capacity` or a full round
+    /// overruns the queue and silently drops frames (enforced at the top
+    /// level). Applies to both the metadata and partition repair planes. Must
+    /// be > 0 and <= `MAX_REPAIR_CHUNK_MAX`.
+    #[serde(default = "default_repair_chunk_max")]
+    pub repair_chunk_max: usize,
+    /// How long a superblock may stay unwritable before the replica fail-stops.
+    /// Applies per plane: the metadata superblock, and each PARTITION's own. While
+    /// wedged the group is already fenced quorum-invisible and peers elect around
+    /// it; this converts the log-only limp into a distinct exit status a
+    /// supervisor can act on. It is also the deadline of each running
+    /// partition file job (`sharding.partition_io_capacity`), counted in pump
+    /// ticks. Expiry fences the partition that owns the job and stops the
+    /// node, and the timed-out job keeps its slot and allocation charge until
+    /// shutdown. Zero (and the `0` / `disabled` / `unlimited` sentinels, which
+    /// all parse to zero) disables both the fail-stop and the file-job
+    /// deadline; nonzero values below `MIN_SUPERBLOCK_WEDGED_FATAL_TIMEOUT` are
+    /// rejected at boot.
+    #[serde(default = "default_superblock_wedged_fatal_timeout")]
+    #[serde_as(as = "DisplayFromStrOrNumber")]
+    #[config_env(leaf)]
+    pub superblock_wedged_fatal_timeout: IggyDuration,
+    /// Replication factor of a topic created without one. The metadata primary
+    /// resolves it at admission and the topic stores the result, so nodes
+    /// configured differently only differ in what a create admitted through
+    /// them gets.
+    #[serde(default = "default_replication_factor")]
+    #[config_env(leaf)]
+    pub default_replication_factor: ReplicationFactorDefault,
+    /// Full roster of cluster members. Intended to be byte-identical across
+    /// every node so operators ship one config. The running node's identity
+    /// is supplied out-of-band via the `--replica-id` CLI flag, which
+    /// selects the entry in this list that describes the current node.
+    #[serde(default)]
+    pub nodes: Vec<ClusterNodeConfig>,
+    /// Replica-to-replica authentication settings (PSK + BLAKE3 handshake).
+    #[serde(default)]
+    pub auth: ClusterAuthConfig,
+    /// Replica-to-replica TLS settings for the consensus (`tcp_replica`) port.
+    #[serde(default)]
+    pub tls: ClusterTlsConfig,
+    /// Shard-0 coordinator placement tunables.
+    #[serde(default)]
+    pub coordinator: ClusterCoordinatorConfig,
+    /// Admission of this node into a running cluster whose roster does not list it.
+    #[serde(default)]
+    pub join: ClusterJoinConfig,
+}
+
+/// Placement tunables for the shard-0 coordinator, converted into the shard
+/// crate's `CoordinatorConfig` at bootstrap (the domain type lives there
+/// because `configs` and `shard` share no dependency edge).
+#[derive(Debug, Deserialize, Serialize, Clone, ConfigEnv)]
+#[serde(deny_unknown_fields)]
+pub struct ClusterCoordinatorConfig {
+    /// Keep replica links off shard 0 while the shard range of link 0 has
+    /// another shard. Shard 0 already hosts the coordinator, the metadata
+    /// writer, and both listeners; replica links are long-lived steady
+    /// flows, so offload them to peer shards by default.
+    #[serde(default = "default_skip_shard_zero_for_replicas")]
+    pub skip_shard_zero_for_replicas: bool,
+    /// TCP links to each peer replica, at most the shard count. Link `j`
+    /// carries the frames of the shards in range `j`, so more links spread
+    /// replication over more shards. Every node must use the same effective count.
+    /// If nodes with different shard counts derive different values, configure
+    /// a common count. A range with fewer shards than there are peers
+    /// puts links to two peers on one shard. With
+    /// `skip_shard_zero_for_replicas` on, range 0 keeps its links off shard
+    /// 0, so it needs one shard more than there are peers.
+    /// When omitted, startup sizes the count from the allocated shards and roster.
+    #[serde(default)]
+    pub replica_connections_per_peer: Option<u16>,
+    /// When `total_shards > 1`, exclude shard 0 from client placement.
+    #[serde(default)]
+    pub skip_shard_zero_for_clients: bool,
+    /// Place no partition on shard 0, so a stall of the metadata plane there
+    /// cannot stop the heartbeats of partition groups. Keep
+    /// `skip_shard_zero_for_replicas` on with it, or a replica link can still
+    /// sit on shard 0. With two shards every partition lands on shard 1. A
+    /// node with one shard refuses to start with this on, because no shard
+    /// would own a partition. Placement is recomputed at every boot and no
+    /// shard id is stored, so a restart may change this freely. Run the same
+    /// value on every node: a node that differs still routes correctly, but
+    /// frames between it and its peers can take an extra hop between shards,
+    /// as with differing shard counts. In both cases a peer can send
+    /// partition frames over link 0, and a node keeps that link on shard 0
+    /// when the shard range of the link holds only shard 0. Nodes with the
+    /// same shard count and the same value never do that. Older server
+    /// binaries reject a TOML config containing this key. Remove the key
+    /// before a rollback to one.
+    #[serde(default)]
+    pub skip_shard_zero_for_partitions: bool,
+}
+
+const fn default_skip_shard_zero_for_replicas() -> bool {
+    true
+}
+
+impl Default for ClusterCoordinatorConfig {
+    fn default() -> Self {
+        Self {
+            skip_shard_zero_for_replicas: default_skip_shard_zero_for_replicas(),
+            replica_connections_per_peer: None,
+            skip_shard_zero_for_clients: false,
+            skip_shard_zero_for_partitions: false,
+        }
+    }
+}
+
+/// Replica-to-replica authentication for the consensus (`tcp_replica`) port.
+#[derive(Default, Deserialize, Serialize, Clone, ConfigEnv)]
+#[serde(deny_unknown_fields)]
+pub struct ClusterAuthConfig {
+    /// When true, every replica peer must complete the authenticated handshake
+    /// or be rejected, and [`Self::shared_secret`] is mandatory. When false
+    /// (default) the replica handshake stays in legacy unauthenticated mode and
+    /// `shared_secret` is not used for authentication. A configured non-empty
+    /// `shared_secret` must still meet the 32-byte minimum whenever the cluster
+    /// is enabled (a short value fails boot even with auth off).
+    ///
+    /// Enabling auth is a coordinated-restart change, and not the only one: the
+    /// consensus `cluster_id` is derived from `ClusterConfig::name`
+    /// unconditionally, so a mixed-version roster fails to connect regardless of
+    /// this flag. Flip every node in one restart.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Cluster-wide pre-shared key for replica-to-replica authentication.
+    ///
+    /// At least 32 bytes of CSPRNG output, byte-identical across every node.
+    /// Provisioned out-of-band, normally via `IGGY_CLUSTER_AUTH_SHARED_SECRET`
+    /// rather than the on-disk config.
+    // skip_serializing keeps the PSK out of the runtime `current_config.toml`
+    // (and the `ServerConfig` diagnostic snapshot that cats it). The live
+    // secret is read from env / on-disk config at boot, never from the
+    // snapshot, so it must never be persisted there. Deserialize is retained.
+    #[serde(default, skip_serializing)]
+    #[config_env(secret)]
+    pub shared_secret: String,
+    /// Retiring pre-shared key, accepted for VERIFICATION only during a key
+    /// rotation window; every MAC this node produces uses [`Self::shared_secret`].
+    ///
+    /// Enables rolling PSK rotation without an auth outage, three rolls:
+    /// 1. every node gets `shared_secret = old, previous_shared_secret = new`;
+    /// 2. every node gets `shared_secret = new, previous_shared_secret = old`;
+    /// 3. every node gets `shared_secret = new` alone, closing the window.
+    ///
+    /// Leave empty (default) outside a rotation. Same 32-byte minimum and
+    /// provisioning rules as `shared_secret`
+    /// (`IGGY_CLUSTER_AUTH_PREVIOUS_SHARED_SECRET`).
+    #[serde(default, skip_serializing)]
+    #[config_env(secret)]
+    pub previous_shared_secret: String,
+}
+
+/// Admission of a node that no `cluster.nodes` entry lists. Once admitted,
+/// the node restarts from its join record without the secret.
+#[derive(Default, Deserialize, Serialize, Clone, ConfigEnv)]
+#[serde(deny_unknown_fields)]
+pub struct ClusterJoinConfig {
+    /// Ask a seed for admission when this node is not in the roster.
+    /// Requires `cluster.auth.enabled`.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Replica addresses (`host:port`, literal IP or DNS name) of running members, tried in order.
+    #[serde(default)]
+    pub seeds: Vec<String>,
+    /// Id of the admission operation an operator created for this node.
+    #[serde(default)]
+    pub operation_id: u64,
+    /// Admitted replica endpoint (`host:port` or `[IPv6]:port`).
+    #[serde(default)]
+    pub endpoint: String,
+    /// Admission secret, 64 hex characters, needed only until the node is
+    /// admitted. Normally provisioned via `IGGY_CLUSTER_JOIN_SECRET`.
+    // skip_serializing keeps the secret out of the runtime current_config.toml.
+    #[serde(default, skip_serializing)]
+    #[config_env(secret)]
+    pub secret: String,
+}
+
+impl ClusterJoinConfig {
+    /// The seeds as logical endpoints, in configured order.
+    ///
+    /// # Errors
+    ///
+    /// A seed that is not a valid `host:port` with a nonzero port.
+    pub fn seed_addresses(&self) -> Result<Vec<ReplicaEndpoint>, ConfigurationError> {
+        self.seeds
+            .iter()
+            .map(|seed| replica_address("cluster.join.seeds", seed))
+            .collect()
+    }
+
+    /// This node's replica endpoint.
+    ///
+    /// # Errors
+    ///
+    /// An endpoint that is not a valid `host:port` with a nonzero port.
+    pub fn endpoint_address(&self) -> Result<ReplicaEndpoint, ConfigurationError> {
+        replica_address("cluster.join.endpoint", &self.endpoint)
+    }
+
+    fn validate(
+        &self,
+        cluster: &ClusterConfig,
+        released_slots: u32,
+    ) -> Result<(), ConfigurationError> {
+        if !cluster.auth.enabled {
+            eprintln!(
+                "Invalid cluster configuration: cluster.join.enabled = true requires \
+                 cluster.auth.enabled = true (a joiner proves its admission over an \
+                 authenticated replica link)"
+            );
+            return Err(ConfigurationError::InvalidConfigurationValue);
+        }
+        if self.operation_id == 0 {
+            eprintln!(
+                "Invalid cluster configuration: cluster.join.operation_id must name the \
+                 admission operation created for this node"
+            );
+            return Err(ConfigurationError::InvalidConfigurationValue);
+        }
+        if !self.secret.is_empty() && self.secret.parse::<JoinGrantSecret>().is_err() {
+            eprintln!(
+                "Invalid cluster configuration: cluster.join.secret must be \
+                 {JOIN_SECRET_HEX_LEN} hex characters"
+            );
+            return Err(ConfigurationError::InvalidConfigurationValue);
+        }
+        let seeds = self.seed_addresses()?;
+        if seeds.is_empty() || seeds.len() > MAX_CLUSTER_REPLICAS {
+            eprintln!(
+                "Invalid cluster configuration: cluster.join.seeds must list between 1 and \
+                 {MAX_CLUSTER_REPLICAS} members, it lists {}",
+                seeds.len()
+            );
+            return Err(ConfigurationError::InvalidConfigurationValue);
+        }
+        let mut seen = std::collections::HashSet::new();
+        if let Some(duplicate) = seeds.iter().find(|seed| !seen.insert(*seed)) {
+            eprintln!("Invalid cluster configuration: cluster.join.seeds lists {duplicate} twice");
+            return Err(ConfigurationError::InvalidConfigurationValue);
+        }
+        let endpoint = self.endpoint_address()?;
+        if seeds.contains(&endpoint)
+            || cluster
+                .roster_replica_endpoints()
+                .any(|(slot, node)| released_slots & (1 << slot) == 0 && node == endpoint)
+        {
+            eprintln!(
+                "Invalid cluster configuration: cluster.join.endpoint {endpoint} is the replica \
+                 address of another member"
+            );
+            return Err(ConfigurationError::InvalidConfigurationValue);
+        }
+        Ok(())
+    }
+}
+
+fn replica_address(field: &str, text: &str) -> Result<ReplicaEndpoint, ConfigurationError> {
+    text.parse().map_err(|error| {
+        eprintln!("Invalid cluster configuration: {field} '{text}': {error}");
+        ConfigurationError::InvalidConfigurationValue
+    })
+}
+
+/// Replica-to-replica TLS for the consensus (`tcp_replica`) port.
+///
+/// Mirrors the legacy [`crate::tcp::TcpTlsConfig`] shape plus `ca_file`:
+/// the replica plane DIALS its peers (a TLS client role the
+/// client-facing server plane never has), so the dialer needs a trust
+/// anchor to verify the acceptor's certificate against.
+#[derive(Debug, Default, Deserialize, Serialize, Clone, ConfigEnv)]
+#[serde(deny_unknown_fields)]
+pub struct ClusterTlsConfig {
+    /// SHA-256 fingerprints of voter leaf certificates, indexed by replica ID,
+    /// empty for unused IDs. When set, the dialer and the acceptor both check
+    /// the peer's certificate against the announced ID. Requires CA TLS.
+    #[serde(default)]
+    pub voter_certificate_sha256: Vec<String>,
+    /// When true every replica connection is wrapped in TLS (1.3 only)
+    /// before the replica handshake runs. Requires `cluster.auth.enabled`:
+    /// the PSK handshake authenticates the peer. Without voter fingerprints
+    /// TLS authenticates the acceptor only, with them both directions.
+    /// Enabling TLS is a coordinated-restart change: a TLS dialer cannot
+    /// talk to a plaintext acceptor or vice versa. Flip every node in one restart.
+    #[serde(default)]
+    pub enabled: bool,
+    /// When true the node auto-generates a self-signed certificate at
+    /// boot and the dialer accepts ANY peer certificate. With the
+    /// default `false`, `cert_file` / `key_file` / `ca_file` are all
+    /// required.
+    #[serde(default)]
+    pub self_signed: bool,
+    /// PEM certificate chain this node presents as the acceptor, and as the
+    /// dialer when `voter_certificate_sha256` is set.
+    #[serde(default)]
+    pub cert_file: String,
+    /// PEM private key matching `cert_file`.
+    #[serde(default)]
+    pub key_file: String,
+    /// PEM trust anchor(s) the dialer verifies the acceptor's certificate
+    /// against, and the acceptor the dialer's when `voter_certificate_sha256`
+    /// is set. Unused when `self_signed` is true.
+    #[serde(default)]
+    pub ca_file: String,
+}
+
+/// One `[[cluster.nodes]]` entry: a replica of the roster.
+#[derive(Debug, Deserialize, Serialize, Clone, ConfigEnv)]
+#[serde(deny_unknown_fields)]
+pub struct ClusterNodeConfig {
+    /// Name of the node, unique in the roster and not empty.
+    pub name: String,
+    /// Literal replica address. Set exactly one of ip or hostname.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip: Option<String>,
+    /// Stable DNS name resolved on each replica connection.
+    // Single-label names such as "true" and "1e3" must retain their spelling.
+    #[config_env(raw_string)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
+    /// Optional client-facing address: a literal IP or a DNS hostname,
+    /// validated as [`AdvertisedAddress`] at boot. Replica traffic uses the roster host.
+    #[serde(default)]
+    pub advertised_address: Option<String>,
+    /// Client-network-scoped overrides of [`Self::advertised_address`],
+    /// resolved by longest-prefix match over the client's IP (see
+    /// [`AdvertisedAddressSelector`]). Empty by default, so existing configs
+    /// keep the single catch-all address. At most `MAX_ADVERTISED_SELECTORS`
+    /// per node (validated), matching the env-override cap below.
+    #[serde(default)]
+    #[config_env(max_elements = 16)]
+    pub advertised_addresses: Vec<AdvertisedAddressSelector>,
+    /// Numeric replica ID for VSR consensus (0-based).
+    ///
+    /// Must be unique across [`ClusterConfig::nodes`] and strictly less than
+    /// `nodes.len()`. Validated by [`ClusterConfig::validate`].
+    pub replica_id: u8,
+    /// Listener ports of this node, one per transport.
+    pub ports: TransportPorts,
+    /// Failure domain, such as a rack or an availability zone. Placement puts
+    /// a partition's copies in as many as it can. A node without one shares a
+    /// domain with no other node.
+    #[serde(default)]
+    pub rack: Option<String>,
+}
+
+/// One client-network-scoped advertised address: clients whose IP falls
+/// inside `client_cidr` are told `address` instead of the node's catch-all
+/// [`ClusterNodeConfig::advertised_address`].
+///
+/// Typical split-network case: the roster `ip` is VPC-private and
+/// `advertised_address` is public; a selector with the VPC CIDR keeps
+/// in-VPC clients on the private address while everyone else stays on the
+/// public one. Selection is longest-prefix match across a node's selectors.
+/// Selection sees the transport-level peer address, so clients arriving
+/// through a proxy or load balancer match the proxy's network, not their
+/// own.
+#[derive(Debug, Deserialize, Serialize, Clone, ConfigEnv)]
+#[serde(deny_unknown_fields)]
+pub struct AdvertisedAddressSelector {
+    /// Client network this selector matches, in CIDR notation
+    /// (`10.0.0.0/16`, `2001:db8::/32`). Must parse at boot; duplicate
+    /// networks within one node are rejected. A v4-mapped v6 network
+    /// (`::ffff:10.0.0.0/104`) canonicalizes to its v4 form (`10.0.0.0/8`),
+    /// matching how client IPs canonicalize before matching.
+    pub client_cidr: String,
+    /// Address advertised to matching clients: a literal IP or a DNS
+    /// hostname, validated as [`AdvertisedAddress`] at boot (no port; ports
+    /// come from [`ClusterNodeConfig::ports`]).
+    pub address: String,
+}
+
+/// A roster node with its advertised-address selectors and catch-all parsed
+/// once, built wherever a roster is assembled for serving clients
+/// (listener/shard start).
+///
+/// Per-request resolution never re-parses config strings: everything is
+/// snapshotted here, so mutating the source config after conversion has no
+/// effect on what clients are told.
+#[derive(Debug, Clone)]
+pub struct ResolvedClusterNode {
+    config: ClusterNodeConfig,
+    /// Truncated, canonicalized selector networks with their parsed
+    /// addresses, in declaration order.
+    selectors: Vec<(IpNet, AdvertisedAddress)>,
+    /// The client override or, when absent, the configured replica host.
+    catch_all: AdvertisedAddress,
+    replica_host: AdvertisedAddress,
+    http_endpoint: Option<ReplicaEndpoint>,
+}
+
+impl ClusterNodeConfig {
+    /// Validate the mutually exclusive replica host fields without resolving DNS.
+    ///
+    /// # Errors
+    /// Rejects missing, conflicting or invalid host fields.
+    pub fn replica_host(&self) -> Result<AdvertisedAddress, ConfigurationError> {
+        let invalid = |reason: std::fmt::Arguments<'_>| {
+            eprintln!(
+                "Invalid cluster configuration: node '{}': {reason}",
+                self.name
+            );
+            ConfigurationError::InvalidConfigurationValue
+        };
+        match (&self.ip, &self.hostname) {
+            (Some(value), None) => {
+                let ip = value.parse::<IpAddr>().map_err(|error| {
+                    if matches!(
+                        AdvertisedAddress::replica_host(value),
+                        Ok(AdvertisedAddress::Hostname(_))
+                    ) {
+                        invalid(format_args!("ip {value:?} is a DNS name. Use hostname"))
+                    } else {
+                        invalid(format_args!("ip {value:?}: {error}"))
+                    }
+                })?;
+                AdvertisedAddress::from_ip(ip)
+                    .map_err(|error| invalid(format_args!("ip {value:?}: {error}")))
+            }
+            (None, Some(value)) => {
+                let host = AdvertisedAddress::replica_host(value)
+                    .map_err(|error| invalid(format_args!("hostname {value:?}: {error}")))?;
+                if matches!(host, AdvertisedAddress::Ip(_)) {
+                    return Err(invalid(format_args!(
+                        "hostname {value:?} is a literal address. Use ip"
+                    )));
+                }
+                Ok(host)
+            }
+            (None, None) => Err(invalid(format_args!("set either ip or hostname"))),
+            (Some(ip), Some(name)) => Err(invalid(format_args!(
+                "ip {ip:?} and hostname {name:?} are mutually exclusive"
+            ))),
+        }
+    }
+
+    /// The logical replica endpoint when this node has a replica port.
+    #[must_use]
+    pub fn replica_target(&self) -> Option<ReplicaEndpoint> {
+        internal_endpoint(&self.replica_host().ok()?, self.ports.tcp_replica?)
+    }
+}
+
+fn internal_endpoint(host: &AdvertisedAddress, port: u16) -> Option<ReplicaEndpoint> {
+    match host {
+        AdvertisedAddress::Ip(ip) => SocketAddr::new(*ip, port).try_into().ok(),
+        AdvertisedAddress::Hostname(name) => ReplicaEndpoint::new(name, port).ok(),
+    }
+}
+
+impl TryFrom<ClusterNodeConfig> for ResolvedClusterNode {
+    type Error = ConfigurationError;
+
+    fn try_from(config: ClusterNodeConfig) -> Result<Self, Self::Error> {
+        let replica_host = config.replica_host()?;
+        let http_endpoint = config
+            .ports
+            .http
+            .and_then(|port| internal_endpoint(&replica_host, port));
+        let catch_all =
+            match config.advertised_address.as_deref() {
+                Some(advertised_address) => advertised_address
+                    .parse::<AdvertisedAddress>()
+                    .map_err(|error| {
+                        eprintln!(
+                            "Invalid cluster configuration: advertised_address \
+                         '{advertised_address}' for node '{}': {error}",
+                            config.name
+                        );
+                        ConfigurationError::InvalidConfigurationValue
+                    })?,
+                None => replica_host.clone(),
+            };
+
+        let mut selectors = Vec::with_capacity(config.advertised_addresses.len());
+        for selector in &config.advertised_addresses {
+            let network = selector.client_cidr.parse::<IpNet>().map_err(|error| {
+                eprintln!(
+                    "Invalid cluster configuration: advertised_addresses client_cidr '{}' for \
+                     node '{}': {error}",
+                    selector.client_cidr, config.name
+                );
+                ConfigurationError::InvalidConfigurationValue
+            })?;
+            let address = selector
+                .address
+                .parse::<AdvertisedAddress>()
+                .map_err(|error| {
+                    eprintln!(
+                        "Invalid cluster configuration: advertised_addresses address '{}' for \
+                         node '{}': {error}",
+                        selector.address, config.name
+                    );
+                    ConfigurationError::InvalidConfigurationValue
+                })?;
+            selectors.push((canonical_ip_net(network.trunc()), address));
+        }
+
+        Ok(Self {
+            config,
+            selectors,
+            catch_all,
+            replica_host,
+            http_endpoint,
+        })
+    }
+}
+
+impl ResolvedClusterNode {
+    /// The roster entry this node was built from. Read-only: resolution runs
+    /// on the boot-parsed snapshot, never on the config strings.
+    #[must_use]
+    pub const fn config(&self) -> &ClusterNodeConfig {
+        &self.config
+    }
+
+    /// Internal destination independent of client address overrides.
+    #[must_use]
+    pub const fn replica_host(&self) -> &AdvertisedAddress {
+        &self.replica_host
+    }
+
+    /// Internal HTTP relay target, independent of client address overrides.
+    #[must_use]
+    pub const fn http_endpoint(&self) -> Option<&ReplicaEndpoint> {
+        self.http_endpoint.as_ref()
+    }
+
+    /// The client-facing address for a client connecting from `client_ip`:
+    /// longest-prefix match over the selector networks, then the catch-all.
+    /// Always an address, since construction refused a node whose sources did
+    /// not parse.
+    #[must_use]
+    pub fn advertised_for(&self, client_ip: Option<IpAddr>) -> &AdvertisedAddress {
+        client_ip
+            .and_then(|client_ip| self.selector_address(client_ip))
+            .unwrap_or(&self.catch_all)
+    }
+
+    /// Longest-prefix match over the boot-parsed selector networks. The
+    /// client IP is canonicalized first so a v4-mapped v6 peer
+    /// (`::ffff:10.0.0.7`, the shape a dual-stack listener reports) matches
+    /// v4 networks. `min_by_key` keeps the first of equal-length matches, so
+    /// resolution stays declaration-order deterministic even though a
+    /// validated config cannot produce two matching networks of equal length
+    /// (equal-length distinct networks are disjoint, duplicates are
+    /// rejected).
+    fn selector_address(&self, client_ip: IpAddr) -> Option<&AdvertisedAddress> {
+        let client_ip = client_ip.to_canonical();
+        self.selectors
+            .iter()
+            .filter(|(network, _)| network.contains(&client_ip))
+            .min_by_key(|(network, _)| Reverse(network.prefix_len()))
+            .map(|(_, address)| address)
+    }
+}
+
+/// Network-side mirror of the `IpAddr::to_canonical` applied to client IPs
+/// before matching: a selector network written in v4-mapped v6 form
+/// (`::ffff:10.0.0.0/104`) becomes its v4 equivalent (`10.0.0.0/8`), since a
+/// canonicalized client could never match the v6 spelling. Prefixes shorter
+/// than 96 bits cannot drop the `::ffff:` mapping and stay v6 (they match
+/// native v6 clients only).
+const fn canonical_ip_net(network: IpNet) -> IpNet {
+    if let IpNet::V6(v6_network) = network
+        && v6_network.prefix_len() >= 96
+        && let IpAddr::V4(v4_address) = v6_network.addr().to_canonical()
+        && let Ok(v4_network) = Ipv4Net::new(v4_address, v6_network.prefix_len() - 96)
+    {
+        return IpNet::V4(v4_network);
+    }
+    network
+}
+
+/// Per-node listener ports advertised in the cluster roster.
+///
+/// In cluster mode the roster is the single source of ports: every enabled
+/// transport needs an explicit per-node port (validated at startup, no fallback
+/// to the transport's top-level `address` port). Client transports bind the
+/// interface from their own `address` settings. HTTP relays dial the primary's
+/// replica host on its HTTP port.
+#[derive(Debug, Deserialize, Serialize, Clone, Default, ConfigEnv)]
+pub struct TransportPorts {
+    /// Port of the TCP client listener.
+    pub tcp: Option<u16>,
+    /// Port of the QUIC client listener.
+    pub quic: Option<u16>,
+    /// Port of the HTTP listener, which followers also forward requests to.
+    pub http: Option<u16>,
+    /// Port of the WebSocket client listener.
+    pub websocket: Option<u16>,
+    /// Dedicated port for replica-to-replica consensus traffic.
+    pub tcp_replica: Option<u16>,
+}
+
+/// What a topic created without a replication factor gets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplicationFactorDefault {
+    /// Every node, the layout from before per-topic replication factors.
+    AllNodes,
+    /// This many nodes, lowered to the node count when larger.
+    Nodes(u8),
+}
+
+impl ReplicationFactorDefault {
+    /// Upper bound of [`Self::Nodes`], the most members a partition can have.
+    pub const MAX: u8 = 32;
+    const ALL_NODES: &'static str = "all";
+
+    /// The configured number of nodes, `None` for every node.
+    #[must_use]
+    pub const fn factor(self) -> Option<u8> {
+        match self {
+            Self::AllNodes => None,
+            Self::Nodes(factor) => Some(factor),
+        }
+    }
+
+    fn from_number(value: u64) -> Result<Self, ReplicationFactorDefaultError> {
+        u8::try_from(value)
+            .ok()
+            .filter(|factor| (1..=Self::MAX).contains(factor))
+            .map(Self::Nodes)
+            .ok_or_else(|| ReplicationFactorDefaultError {
+                value: value.to_string(),
+            })
+    }
+}
+
+impl FromStr for ReplicationFactorDefault {
+    type Err = ReplicationFactorDefaultError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        if value.eq_ignore_ascii_case(Self::ALL_NODES) {
+            return Ok(Self::AllNodes);
+        }
+        value
+            .parse::<u64>()
+            .map_err(|_| ReplicationFactorDefaultError {
+                value: value.to_owned(),
+            })
+            .and_then(Self::from_number)
+    }
+}
+
+impl Serialize for ReplicationFactorDefault {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+/// Accepts a TOML integer as well as a string, because the environment
+/// provider turns a numeric `IGGY_CLUSTER_DEFAULT_REPLICATION_FACTOR` into one.
+impl<'de> Deserialize<'de> for ReplicationFactorDefault {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(ReplicationFactorDefaultVisitor)
+    }
+}
+
+struct ReplicationFactorDefaultVisitor;
+
+impl serde::de::Visitor<'_> for ReplicationFactorDefaultVisitor {
+    type Value = ReplicationFactorDefault;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "\"{}\" or an integer from 1 to {}",
+            ReplicationFactorDefault::ALL_NODES,
+            ReplicationFactorDefault::MAX
+        )
+    }
+
+    fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+        value.parse().map_err(E::custom)
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
+        ReplicationFactorDefault::from_number(value).map_err(E::custom)
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Self::Value, E> {
+        u64::try_from(value)
+            .map_err(|_| E::custom(format!("invalid default_replication_factor {value}")))
+            .and_then(|value| self.visit_u64(value))
+    }
+}
+
+impl fmt::Display for ReplicationFactorDefault {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AllNodes => formatter.write_str(Self::ALL_NODES),
+            Self::Nodes(factor) => write!(formatter, "{factor}"),
+        }
+    }
+}
+
+/// A `default_replication_factor` that is neither `all` nor 1 to 32.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplicationFactorDefaultError {
+    value: String,
+}
+
+impl fmt::Display for ReplicationFactorDefaultError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "invalid default_replication_factor {:?}: expected \"{}\" or 1 to {}",
+            self.value,
+            ReplicationFactorDefault::ALL_NODES,
+            ReplicationFactorDefault::MAX
+        )
+    }
+}
+
+impl std::error::Error for ReplicationFactorDefaultError {}
+
+/// The cluster-wide JWT key material, when it exists: a configured `http.jwt`
+/// secret, else the cluster PSK the signing key derives from - the precedence
+/// the JWT manager applies.
+///
+/// With it, a bearer minted on any node verifies on every node - the invariant
+/// follower-to-primary HTTP forwarding depends on. The key that proves a relay
+/// comes from a node derives from the same material, so relay proofs verify
+/// exactly where bearers do. Callers gate `http.enabled` themselves; this
+/// covers only the key material.
+///
+/// Forwarding targets resolve from the roster (`host:ports.http`); the config
+/// validator unconditionally requires a roster port for every enabled
+/// transport, so a forward never dials a node without a declared http port.
+pub fn http_forwarding_key_material<'a>(
+    jwt: &'a HttpJwtConfig,
+    cluster: &'a ClusterConfig,
+) -> Option<&'a str> {
+    if !cluster.enabled {
+        return None;
+    }
+    let psk = (cluster.auth.enabled && !cluster.auth.shared_secret.is_empty())
+        .then_some(&cluster.auth.shared_secret);
+    [&jwt.encoding_secret, &jwt.decoding_secret]
+        .into_iter()
+        .find(|secret| !secret.is_empty())
+        .or(psk)
+        .map(String::as_str)
+}
+
+/// A broken rule of the Commit heartbeat schedule.
+///
+/// `G`, `H_B`, `T_B`, `H_I` and `T_I` are `commit_heartbeat_grid`,
+/// `commit_busy_heartbeat_interval`, `commit_busy_heartbeat_timeout`,
+/// `commit_idle_heartbeat_interval` and `commit_idle_heartbeat_timeout`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeartbeatRule {
+    /// `G` is a whole multiple of the 10 ms shard tick.
+    GridIsTickMultiple,
+    /// `H_B = m * G` with a natural `m >= 1`.
+    BusyIntervalIsGridMultiple,
+    /// `T_B >= max(2s, 4 * H_B)`.
+    BusyTimeoutSpansBusyHeartbeats,
+    /// `H_I = k * H_B` with a natural `k >= 1`.
+    IdleIntervalIsBusyMultiple,
+    /// `max(T_I, T_B) >= 4 * H_I`.
+    IdleWaitSpansIdleHeartbeats,
+    /// `T_B >= 4 * H_I`.
+    QuorumWindowSpansIdleHeartbeats,
+    /// `max(T_B, T_I) <= u32::MAX` ms. The rules above make `T_B` the largest
+    /// of `G`, `H_B`, `H_I` and `T_B`, so all five fit the handshake.
+    TimeoutsFitHandshake,
+}
+
+impl fmt::Display for HeartbeatRule {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let rule = match self {
+            Self::GridIsTickMultiple => {
+                "rule grid_is_tick_multiple: cluster.commit_heartbeat_grid must be a nonzero \
+                 whole multiple of the 10ms shard tick"
+            }
+            Self::BusyIntervalIsGridMultiple => {
+                "rule busy_interval_is_grid_multiple: cluster.commit_busy_heartbeat_interval \
+                 must be a nonzero whole multiple of cluster.commit_heartbeat_grid"
+            }
+            Self::BusyTimeoutSpansBusyHeartbeats => {
+                "rule busy_timeout_spans_busy_heartbeats: cluster.commit_busy_heartbeat_timeout \
+                 must be at least 2s and at least 4x cluster.commit_busy_heartbeat_interval"
+            }
+            Self::IdleIntervalIsBusyMultiple => {
+                "rule idle_interval_is_busy_multiple: cluster.commit_idle_heartbeat_interval \
+                 must be a nonzero whole multiple of cluster.commit_busy_heartbeat_interval"
+            }
+            Self::IdleWaitSpansIdleHeartbeats => {
+                "rule idle_wait_spans_idle_heartbeats: the larger of \
+                 cluster.commit_idle_heartbeat_timeout and cluster.commit_busy_heartbeat_timeout \
+                 must be at least 4x cluster.commit_idle_heartbeat_interval"
+            }
+            Self::QuorumWindowSpansIdleHeartbeats => {
+                "rule quorum_window_spans_idle_heartbeats: \
+                 cluster.commit_busy_heartbeat_timeout must be at least 4x \
+                 cluster.commit_idle_heartbeat_interval"
+            }
+            Self::TimeoutsFitHandshake => {
+                "rule timeouts_fit_handshake: cluster.commit_busy_heartbeat_timeout and \
+                 cluster.commit_idle_heartbeat_timeout must be at most 4294967295ms (about 49.7 \
+                 days), the largest value the replica handshake carries"
+            }
+        };
+        f.write_str(rule)
+    }
+}
+
+/// Whether `value` is a nonzero whole multiple of `unit`.
+const fn is_whole_multiple(value: Duration, unit: Duration) -> bool {
+    !value.is_zero() && !unit.is_zero() && value.as_nanos().is_multiple_of(unit.as_nanos())
+}
+
+impl ClusterConfig {
+    /// Logical replica destinations of the validated roster.
+    pub fn roster_replica_endpoints(&self) -> impl Iterator<Item = (u8, ReplicaEndpoint)> + '_ {
+        self.nodes
+            .iter()
+            .filter_map(|node| Some((node.replica_id, node.replica_target()?)))
+    }
+
+    /// The first rule of the Commit heartbeat schedule these values break.
+    #[must_use]
+    pub fn heartbeat_schedule_violation(&self) -> Option<HeartbeatRule> {
+        let grid = self.commit_heartbeat_grid.get_duration();
+        let busy_interval = self.commit_busy_heartbeat_interval.get_duration();
+        let busy_timeout = self.commit_busy_heartbeat_timeout.get_duration();
+        let idle_interval = self.commit_idle_heartbeat_interval.get_duration();
+        let idle_timeout = self.commit_idle_heartbeat_timeout.get_duration();
+        let four = |interval: Duration| interval.saturating_mul(HEARTBEATS_PER_TIMEOUT_MIN);
+        if !is_whole_multiple(grid, CONSENSUS_TICK) {
+            return Some(HeartbeatRule::GridIsTickMultiple);
+        }
+        if !is_whole_multiple(busy_interval, grid) {
+            return Some(HeartbeatRule::BusyIntervalIsGridMultiple);
+        }
+        if busy_timeout < MIN_CLUSTER_HEARTBEAT_TIMEOUT.max(four(busy_interval)) {
+            return Some(HeartbeatRule::BusyTimeoutSpansBusyHeartbeats);
+        }
+        if !is_whole_multiple(idle_interval, busy_interval) {
+            return Some(HeartbeatRule::IdleIntervalIsBusyMultiple);
+        }
+        if idle_timeout.max(busy_timeout) < four(idle_interval) {
+            return Some(HeartbeatRule::IdleWaitSpansIdleHeartbeats);
+        }
+        if busy_timeout < four(idle_interval) {
+            return Some(HeartbeatRule::QuorumWindowSpansIdleHeartbeats);
+        }
+        if busy_timeout.max(idle_timeout) > MAX_CLUSTER_HEARTBEAT_TIMEOUT {
+            return Some(HeartbeatRule::TimeoutsFitHandshake);
+        }
+        None
+    }
+}
+
+impl Validatable<ConfigurationError> for ClusterConfig {
+    fn validate(&self) -> Result<(), ConfigurationError> {
+        self.validate_formation(0)
+    }
+}
+
+impl ClusterConfig {
+    pub(super) fn validate_formation(&self, released_slots: u32) -> Result<(), ConfigurationError> {
+        self.validate_repair_and_superblock_limits()?;
+
+        if !self.enabled {
+            return Ok(());
+        }
+
+        self.validate_consensus_timers()?;
+        self.validate_probe_and_repair_timers()?;
+        let total_replicas = self.validate_roster_shape()?;
+        self.validate_roster_nodes(total_replicas)?;
+        self.validate_auth()?;
+
+        if self.join.enabled {
+            self.join.validate(self, released_slots)?;
+        }
+        self.validate_tls()
+    }
+}
+
+impl ClusterConfig {
+    /// Checks that hold with the cluster on or off.
+    fn validate_repair_and_superblock_limits(&self) -> Result<(), ConfigurationError> {
+        // Ahead of the enabled gate: the top-level rule against
+        // message_bus.peer_queue_capacity holds repair_chunk_max unconditionally,
+        // so a single-node config skipping these would be bound by the
+        // cross-section rule while its own floor and ceiling went unchecked.
+        if self.repair_chunk_max == 0 {
+            eprintln!("Invalid cluster configuration: cluster.repair_chunk_max must be > 0");
+            return Err(ConfigurationError::InvalidConfigurationValue);
+        }
+        if self.repair_chunk_max > MAX_REPAIR_CHUNK_MAX {
+            eprintln!(
+                "Invalid cluster configuration: cluster.repair_chunk_max ({}) exceeds the maximum \
+                 ({MAX_REPAIR_CHUNK_MAX})",
+                self.repair_chunk_max
+            );
+            return Err(ConfigurationError::InvalidConfigurationValue);
+        }
+
+        // Also ahead of the enabled gate: a solo replica persists the
+        // superblock too, so the fail-stop window applies regardless.
+        let superblock_fatal_window = self.superblock_wedged_fatal_timeout.get_duration();
+        if !superblock_fatal_window.is_zero()
+            && superblock_fatal_window < MIN_SUPERBLOCK_WEDGED_FATAL_TIMEOUT
+        {
+            eprintln!(
+                "Invalid cluster configuration: cluster.superblock_wedged_fatal_timeout '{}' must \
+                 be zero (disabled) or at least {}s (a shorter window fail-stops the process on a \
+                 transient disk hiccup)",
+                self.superblock_wedged_fatal_timeout,
+                MIN_SUPERBLOCK_WEDGED_FATAL_TIMEOUT.as_secs()
+            );
+            return Err(ConfigurationError::InvalidConfigurationValue);
+        }
+        Ok(())
+    }
+
+    /// The cluster name, the heartbeat schedule and the view change timers.
+    fn validate_consensus_timers(&self) -> Result<(), ConfigurationError> {
+        if self.name.trim().is_empty() {
+            eprintln!("Invalid cluster configuration: cluster name cannot be empty");
+            return Err(ConfigurationError::InvalidConfigurationValue);
+        }
+
+        if let Some(rule) = self.heartbeat_schedule_violation() {
+            eprintln!("Invalid cluster configuration: {rule}");
+            return Err(ConfigurationError::InvalidConfigurationValue);
+        }
+        // `0`, `disabled` and `unlimited` all parse to zero. A zero interval
+        // stops the prepare retransmit timer.
+        if self.prepare_retransmit_interval.get_duration().is_zero() {
+            eprintln!(
+                "Invalid cluster configuration: cluster.prepare_retransmit_interval must be \
+                 nonzero (it drives prepare retransmission)"
+            );
+            return Err(ConfigurationError::InvalidConfigurationValue);
+        }
+
+        // The three view-change timers each size a consensus timer that has to
+        // advance; `0` / `disabled` / `unlimited` all collapse to zero and
+        // would stall it - reject them.
+        if self
+            .view_change_retransmit_interval
+            .get_duration()
+            .is_zero()
+        {
+            eprintln!(
+                "Invalid cluster configuration: cluster.view_change_retransmit_interval must be \
+                 nonzero (it drives StartViewChange / DoViewChange retransmission)"
+            );
+            return Err(ConfigurationError::InvalidConfigurationValue);
+        }
+        if self.view_change_status_timeout.get_duration().is_zero() {
+            eprintln!(
+                "Invalid cluster configuration: cluster.view_change_status_timeout must be nonzero \
+                 (it backstops a stalled view change)"
+            );
+            return Err(ConfigurationError::InvalidConfigurationValue);
+        }
+        if self
+            .request_start_view_retransmit_interval
+            .get_duration()
+            .is_zero()
+        {
+            eprintln!(
+                "Invalid cluster configuration: cluster.request_start_view_retransmit_interval \
+                 must be nonzero (it drives RequestStartView retransmission)"
+            );
+            return Err(ConfigurationError::InvalidConfigurationValue);
+        }
+
+        // The status backstop must span several retransmits so a few dropped
+        // view-change messages retransmit rather than escalating a progressing
+        // view change into a fresh cluster-wide election.
+        let min_status = self
+            .view_change_retransmit_interval
+            .get_duration()
+            .saturating_mul(MIN_STATUS_TO_RETRANSMIT_RATIO);
+        if self.view_change_status_timeout.get_duration() < min_status {
+            eprintln!(
+                "Invalid cluster configuration: cluster.view_change_status_timeout '{}' must be at \
+                 least {}x cluster.view_change_retransmit_interval '{}' so a stalled view change \
+                 retransmits before it escalates to an election",
+                self.view_change_status_timeout,
+                MIN_STATUS_TO_RETRANSMIT_RATIO,
+                self.view_change_retransmit_interval
+            );
+            return Err(ConfigurationError::InvalidConfigurationValue);
+        }
+        Ok(())
+    }
+
+    /// The view probe limit and the repair timers.
+    fn validate_probe_and_repair_timers(&self) -> Result<(), ConfigurationError> {
+        // A recovering replica needs at least one probe before it may give up
+        // and elect; the ceiling is a typo guard (see MAX_VIEW_PROBE_ATTEMPTS).
+        if self.view_probe_attempts_max == 0 {
+            eprintln!(
+                "Invalid cluster configuration: cluster.view_probe_attempts_max must be >= 1"
+            );
+            return Err(ConfigurationError::InvalidConfigurationValue);
+        }
+        if self.view_probe_attempts_max > MAX_VIEW_PROBE_ATTEMPTS {
+            eprintln!(
+                "Invalid cluster configuration: cluster.view_probe_attempts_max ({}) exceeds the \
+                 maximum ({MAX_VIEW_PROBE_ATTEMPTS})",
+                self.view_probe_attempts_max
+            );
+            return Err(ConfigurationError::InvalidConfigurationValue);
+        }
+
+        // The repair retry interval sizes a tick threshold that has to advance;
+        // `0` / `disabled` / `unlimited` all collapse to zero and would wedge
+        // every stalled repair stream - reject them.
+        if self.repair_gap_debounce_interval.get_duration().is_zero() {
+            eprintln!(
+                "Invalid cluster configuration: cluster.repair_gap_debounce_interval must be \
+                 nonzero (it debounces the partition sweep's repair arm)"
+            );
+            return Err(ConfigurationError::InvalidConfigurationValue);
+        }
+        if self.repair_retry_interval.get_duration().is_zero() {
+            eprintln!(
+                "Invalid cluster configuration: cluster.repair_retry_interval must be nonzero \
+                 (it paces stalled-repair retries)"
+            );
+            return Err(ConfigurationError::InvalidConfigurationValue);
+        }
+        Ok(())
+    }
+
+    /// The size of the roster and its rack labels. Returns the replica count.
+    fn validate_roster_shape(&self) -> Result<u8, ConfigurationError> {
+        if self.nodes.is_empty() && !self.join.enabled {
+            eprintln!(
+                "Invalid cluster configuration: cluster.nodes must contain at least one entry when cluster is enabled"
+            );
+            return Err(ConfigurationError::InvalidConfigurationValue);
+        }
+
+        if self.nodes.len() > MAX_CLUSTER_REPLICAS {
+            eprintln!(
+                "Invalid cluster configuration: cluster.nodes contains {} replicas, but the VSR implementation supports at most {MAX_CLUSTER_REPLICAS}",
+                self.nodes.len()
+            );
+            return Err(ConfigurationError::InvalidConfigurationValue);
+        }
+
+        // VSR needs every replica to have a stable, unique id strictly
+        // less than the total replica count. Duplicate ids would split the
+        // cluster into two replicas claiming the same slot; out-of-range
+        // ids never win a primary election. Both are unrecoverable at
+        // runtime - fail fast at startup.
+        let total_replicas = u8::try_from(self.nodes.len()).map_err(|_| {
+            eprintln!("Invalid cluster configuration: more than 255 replicas is unsupported");
+            ConfigurationError::InvalidConfigurationValue
+        })?;
+
+        // Placement treats a node without a rack as alone in one, so a single
+        // unlabeled node would take a copy of nearly every partition. Kafka
+        // likewise refuses a rack-aware assignment when only some brokers set
+        // `broker.rack`.
+        let racked = self.nodes.iter().filter(|node| node.rack.is_some()).count();
+        if racked != 0 && racked != self.nodes.len() {
+            eprintln!(
+                "Invalid cluster configuration: {racked} of {} nodes set 'rack'; set it on every \
+                 node or on none",
+                self.nodes.len()
+            );
+            return Err(ConfigurationError::InvalidConfigurationValue);
+        }
+        if self.nodes.iter().any(|node| {
+            node.rack
+                .as_deref()
+                .is_some_and(|rack| rack.trim().is_empty())
+        }) {
+            eprintln!("Invalid cluster configuration: a node's 'rack' cannot be empty");
+            return Err(ConfigurationError::InvalidConfigurationValue);
+        }
+        Ok(total_replicas)
+    }
+
+    /// Each roster node: identity, ports and advertised endpoints. The
+    /// endpoints pool across nodes, so a conflict between two nodes shows.
+    fn validate_roster_nodes(&self, total_replicas: u8) -> Result<(), ConfigurationError> {
+        let mut seen_ids = std::collections::HashSet::new();
+        let mut seen_names = std::collections::HashSet::new();
+        let mut used_endpoints = std::collections::HashSet::new();
+        let mut advertised_endpoints: Vec<AdvertisedEndpoint> = Vec::new();
+
+        for node in &self.nodes {
+            let resolved =
+                validate_node_identity(node, total_replicas, &mut seen_names, &mut seen_ids)?;
+            validate_node_ports(node, &resolved, &mut used_endpoints)?;
+            collect_advertised_endpoints(node, &resolved, &mut advertised_endpoints)?;
+        }
+        Ok(())
+    }
+
+    /// The replica authentication keys, checked while the cluster is on.
+    fn validate_auth(&self) -> Result<(), ConfigurationError> {
+        // Replica-auth PSK (only reached when the cluster is enabled; the early
+        // return above skips these while it is disabled). When auth is enabled
+        // the key is mandatory; any configured key must clear the length floor -
+        // a typo guard that fires with auth off too, though only while the
+        // cluster itself is enabled.
+        let secret_len = self.auth.shared_secret.len();
+        if self.auth.enabled && self.auth.shared_secret.is_empty() {
+            eprintln!(
+                "Invalid cluster configuration: cluster.auth.shared_secret must be set when cluster.auth.enabled is true"
+            );
+            return Err(ConfigurationError::InvalidConfigurationValue);
+        }
+        if !self.auth.shared_secret.is_empty() && secret_len < MIN_SHARED_SECRET_LEN {
+            eprintln!(
+                "Invalid cluster configuration: cluster.auth.shared_secret must be >= {MIN_SHARED_SECRET_LEN} bytes"
+            );
+            return Err(ConfigurationError::InvalidConfigurationValue);
+        }
+        // Rotation window key: same typo guard as the primary, plus a
+        // distinctness check - a window equal to the primary means the
+        // operator rolled the config without changing the key, so the
+        // "rotation" would silently be a no-op.
+        if !self.auth.previous_shared_secret.is_empty() {
+            if self.auth.previous_shared_secret.len() < MIN_SHARED_SECRET_LEN {
+                eprintln!(
+                    "Invalid cluster configuration: cluster.auth.previous_shared_secret must be >= {MIN_SHARED_SECRET_LEN} bytes"
+                );
+                return Err(ConfigurationError::InvalidConfigurationValue);
+            }
+            if self.auth.previous_shared_secret == self.auth.shared_secret {
+                eprintln!(
+                    "Invalid cluster configuration: cluster.auth.previous_shared_secret must differ from cluster.auth.shared_secret (an identical window is a no-op rotation)"
+                );
+                return Err(ConfigurationError::InvalidConfigurationValue);
+            }
+        }
+        Ok(())
+    }
+
+    /// The replica TLS settings and the voter certificate pins.
+    fn validate_tls(&self) -> Result<(), ConfigurationError> {
+        if !self.tls.voter_certificate_sha256.is_empty() {
+            let pins = &self.tls.voter_certificate_sha256;
+            let slots = self
+                .nodes
+                .iter()
+                .map(|node| usize::from(node.replica_id) + 1)
+                .max()
+                .unwrap_or(0);
+            let mut seen = std::collections::HashSet::new();
+            if !self.tls.enabled
+                || self.tls.self_signed
+                || (slots != 0 && pins.len() != slots)
+                || pins.len() > MAX_CLUSTER_REPLICAS
+                || pins.iter().enumerate().any(|(slot, pin)| {
+                    if (slots == 0 && self.join.enabled && !pin.is_empty())
+                        || self
+                            .nodes
+                            .iter()
+                            .any(|node| usize::from(node.replica_id) == slot)
+                    {
+                        pin.len() != 64
+                            || !pin.bytes().all(|byte| byte.is_ascii_hexdigit())
+                            || !seen.insert(pin.to_ascii_lowercase())
+                    } else {
+                        !pin.is_empty()
+                    }
+                })
+            {
+                eprintln!(
+                    "cluster.tls.voter_certificate_sha256 requires CA TLS and a distinct SHA-256 fingerprint for each voter slot, with empty entries for unused slots"
+                );
+                return Err(ConfigurationError::InvalidConfigurationValue);
+            }
+        }
+        if self.tls.enabled {
+            if !self.auth.enabled {
+                eprintln!(
+                    "Invalid cluster configuration: cluster.tls.enabled = true requires cluster.auth.enabled = true for the replica handshake"
+                );
+                return Err(ConfigurationError::InvalidConfigurationValue);
+            }
+            if !self.tls.self_signed {
+                for (field, value) in [
+                    ("cert_file", &self.tls.cert_file),
+                    ("key_file", &self.tls.key_file),
+                    ("ca_file", &self.tls.ca_file),
+                ] {
+                    if value.trim().is_empty() {
+                        eprintln!(
+                            "Invalid cluster configuration: cluster.tls.{field} must be set when cluster.tls.enabled = true and self_signed = false"
+                        );
+                        return Err(ConfigurationError::InvalidConfigurationValue);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A roster node has a name and a replica id unique in the roster, and the id
+/// is below the replica count.
+fn validate_node_identity(
+    node: &ClusterNodeConfig,
+    total_replicas: u8,
+    seen_names: &mut std::collections::HashSet<String>,
+    seen_ids: &mut std::collections::HashSet<u8>,
+) -> Result<ResolvedClusterNode, ConfigurationError> {
+    if node.name.trim().is_empty() {
+        eprintln!("Invalid cluster configuration: node name cannot be empty");
+        return Err(ConfigurationError::InvalidConfigurationValue);
+    }
+
+    let resolved = ResolvedClusterNode::try_from(node.clone())?;
+
+    if !seen_names.insert(node.name.clone()) {
+        eprintln!(
+            "Invalid cluster configuration: duplicate node name '{}' found",
+            node.name
+        );
+        return Err(ConfigurationError::InvalidConfigurationValue);
+    }
+
+    if node.replica_id >= total_replicas {
+        eprintln!(
+            "Invalid cluster configuration: replica_id {} for node '{}' must be < total replica count {total_replicas}",
+            node.replica_id, node.name
+        );
+        return Err(ConfigurationError::InvalidConfigurationValue);
+    }
+
+    if !seen_ids.insert(node.replica_id) {
+        eprintln!(
+            "Invalid cluster configuration: duplicate replica_id {} (two nodes claim the same slot)",
+            node.replica_id
+        );
+        return Err(ConfigurationError::InvalidConfigurationValue);
+    }
+    Ok(resolved)
+}
+
+/// The client ports of the roster node `node`, as transport name and port.
+const fn node_client_ports(node: &ClusterNodeConfig) -> [(&'static str, Option<u16>); 4] {
+    [
+        ("TCP", node.ports.tcp),
+        ("QUIC", node.ports.quic),
+        ("HTTP", node.ports.http),
+        ("WebSocket", node.ports.websocket),
+    ]
+}
+
+/// No port of a node is 0, and no two transports of the roster bind one
+/// address and port.
+fn validate_node_ports(
+    node: &ClusterNodeConfig,
+    resolved: &ResolvedClusterNode,
+    used_endpoints: &mut std::collections::HashSet<(AdvertisedAddress, u16)>,
+) -> Result<(), ConfigurationError> {
+    let client_ports = node_client_ports(node);
+    let replica_port = ("TCP_REPLICA", node.ports.tcp_replica);
+
+    for (name, port_opt) in client_ports.into_iter().chain([replica_port]) {
+        if let Some(port) = port_opt {
+            if port == 0 {
+                eprintln!(
+                    "Invalid cluster configuration: {} port cannot be 0 for node '{}'",
+                    name, node.name
+                );
+                return Err(ConfigurationError::InvalidConfigurationValue);
+            }
+
+            let host = resolved.replica_host();
+            if !used_endpoints.insert((host.clone(), port)) {
+                eprintln!(
+                    "Invalid cluster configuration: port conflict - {} is already bound (node '{}', transport {name})",
+                    host.authority(port),
+                    node.name
+                );
+                return Err(ConfigurationError::InvalidConfigurationValue);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Add the catch-all and the selector endpoints of `node` to
+/// `advertised_endpoints`, and refuse a conflict with an endpoint of another
+/// node.
+fn collect_advertised_endpoints<'roster>(
+    node: &'roster ClusterNodeConfig,
+    resolved: &ResolvedClusterNode,
+    advertised_endpoints: &mut Vec<AdvertisedEndpoint<'roster>>,
+) -> Result<(), ConfigurationError> {
+    let client_ports = node_client_ports(node);
+    if node.advertised_addresses.len() > MAX_ADVERTISED_SELECTORS {
+        eprintln!(
+            "Invalid cluster configuration: node '{}' declares {} advertised_addresses \
+             selectors, exceeding the maximum ({MAX_ADVERTISED_SELECTORS})",
+            node.name,
+            node.advertised_addresses.len()
+        );
+        return Err(ConfigurationError::InvalidConfigurationValue);
+    }
+
+    // Networks are compared truncated (`10.0.1.0/16` ==
+    // `10.0.0.0/16`) and canonicalized (`::ffff:10.0.0.0/104` ==
+    // `10.0.0.0/8`), the form resolution matched them in, so two
+    // spellings of one network cannot both be declared.
+    let selectors = &resolved.selectors;
+    let mut seen_selector_cidrs = std::collections::HashSet::new();
+    for ((client_cidr, _), declared) in selectors.iter().zip(&node.advertised_addresses) {
+        if !seen_selector_cidrs.insert(*client_cidr) {
+            eprintln!(
+                "Invalid cluster configuration: duplicate advertised_addresses client_cidr '{}' for node '{}'",
+                declared.client_cidr, node.name
+            );
+            return Err(ConfigurationError::InvalidConfigurationValue);
+        }
+    }
+    let selector_ranges: Vec<ClientAddressRange> = selectors
+        .iter()
+        .map(|(network, _)| ClientAddressRange::from(network))
+        .collect();
+
+    // Endpoint conflicts are checked across every node's selectors
+    // and catch-all on effective client sets - the clients an entry
+    // actually wins after this node's longest-prefix match. Two
+    // nodes may reuse one host:port as long as the winning sets stay
+    // disjoint (that is the feature, and it includes a per-subnet
+    // override shadowing the same node's wider selector); a conflict
+    // means some client wins both entries and would resolve both
+    // nodes to one endpoint. The catch-all is an implicit
+    // match-everything-else selector, so it pools the same way.
+    let catch_all_clients = EffectiveClients::for_catch_all(&selector_ranges);
+    for (name, port) in &client_ports {
+        if let Some(port) = port {
+            insert_advertised_endpoint(
+                advertised_endpoints,
+                AdvertisedEndpoint {
+                    node_name: &node.name,
+                    transport: name,
+                    network: None,
+                    clients: catch_all_clients.clone(),
+                    host: resolved.catch_all.clone(),
+                    port: *port,
+                },
+            )?;
+        }
+    }
+
+    for (selector_index, (client_cidr, address)) in selectors.iter().enumerate() {
+        let sibling_ranges: Vec<ClientAddressRange> = selector_ranges
+            .iter()
+            .enumerate()
+            .filter(|(other_index, _)| *other_index != selector_index)
+            .map(|(_, range)| *range)
+            .collect();
+        let clients = EffectiveClients::for_selector(client_cidr, &sibling_ranges);
+        for (name, port) in &client_ports {
+            if let Some(port) = port {
+                insert_advertised_endpoint(
+                    advertised_endpoints,
+                    AdvertisedEndpoint {
+                        node_name: &node.name,
+                        transport: name,
+                        network: Some(*client_cidr),
+                        clients: clients.clone(),
+                        host: address.clone(),
+                        port: *port,
+                    },
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// One advertised client endpoint and the clients it wins, pooled by
+/// [`ClusterConfig::validate`] so selectors and catch-all conflict-check
+/// against each other. `network: None` is the catch-all (`advertised_address`,
+/// or the roster host as fallback); `clients` is the entry's effective set
+/// after its node's longest-prefix shadowing.
+struct AdvertisedEndpoint<'roster> {
+    node_name: &'roster str,
+    transport: &'static str,
+    network: Option<IpNet>,
+    clients: EffectiveClients,
+    host: AdvertisedAddress,
+    port: u16,
+}
+
+impl AdvertisedEndpoint<'_> {
+    /// True when some client would resolve both entries to one host:port on
+    /// two different nodes. Effective client sets already encode each node's
+    /// longest-prefix shadowing, so nested networks conflict only where the
+    /// wider entry still wins some client that the other node's entry also
+    /// wins. Entries of one node never conflict: their effective sets are
+    /// disjoint by construction.
+    fn conflicts_with(&self, other: &Self) -> bool {
+        self.node_name != other.node_name
+            && self.port == other.port
+            && self.host == other.host
+            && self.clients.overlaps(&other.clients)
+    }
+
+    fn authority(&self) -> String {
+        self.host.authority(self.port)
+    }
+
+    fn network_description(&self) -> String {
+        self.network.map_or_else(
+            || "every client network (catch-all)".to_owned(),
+            |network| format!("client_cidr {network}"),
+        )
+    }
+}
+
+/// The clients an advertised entry actually wins under its node's
+/// longest-prefix match, built by [`ClusterConfig::validate`] for the
+/// cross-node conflict scan.
+#[derive(Clone)]
+struct EffectiveClients {
+    /// Sorted disjoint ranges of winning client addresses.
+    ranges: Vec<ClientAddressRange>,
+    /// The catch-all also wins clients whose peer address the transport
+    /// could not produce ([`ResolvedClusterNode::advertised_for`] with no
+    /// client IP), so two catch-all overlap even when selectors cover both
+    /// address families.
+    serves_unknown_peers: bool,
+}
+
+impl EffectiveClients {
+    /// A selector wins its network minus the sibling networks nested inside
+    /// it (longer prefixes take the node's LPM). `sibling_ranges` must
+    /// exclude the selector's own network.
+    fn for_selector(network: &IpNet, sibling_ranges: &[ClientAddressRange]) -> Self {
+        Self {
+            ranges: ClientAddressRange::from(network).subtract_nested(sibling_ranges),
+            serves_unknown_peers: false,
+        }
+    }
+
+    /// The catch-all wins every client no selector matches, in both address
+    /// families, plus unknown-peer clients.
+    fn for_catch_all(selector_ranges: &[ClientAddressRange]) -> Self {
+        let mut ranges = ClientAddressRange::FULL_IPV4.subtract_nested(selector_ranges);
+        ranges.extend(ClientAddressRange::FULL_IPV6.subtract_nested(selector_ranges));
+        Self {
+            ranges,
+            serves_unknown_peers: true,
+        }
+    }
+
+    #[expect(
+        clippy::suspicious_operation_groupings,
+        reason = "two inclusive ranges overlap when each starts at or before the end of the other"
+    )]
+    fn overlaps(&self, other: &Self) -> bool {
+        if self.serves_unknown_peers && other.serves_unknown_peers {
+            return true;
+        }
+        self.ranges.iter().any(|range| {
+            other.ranges.iter().any(|other_range| {
+                range.is_ipv4 == other_range.is_ipv4
+                    && range.first <= other_range.last
+                    && other_range.first <= range.last
+            })
+        })
+    }
+}
+
+/// Inclusive range of client addresses within one family. Client IPs
+/// canonicalize to v4 before matching, so v4 and v6 networks match disjoint
+/// client populations and a range never spans families.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct ClientAddressRange {
+    is_ipv4: bool,
+    first: u128,
+    last: u128,
+}
+
+impl ClientAddressRange {
+    const FULL_IPV4: Self = Self {
+        is_ipv4: true,
+        first: 0,
+        last: u32::MAX as u128,
+    };
+    const FULL_IPV6: Self = Self {
+        is_ipv4: false,
+        first: 0,
+        last: u128::MAX,
+    };
+
+    /// `self` minus every range nested inside it, as sorted disjoint
+    /// leftovers. CIDR networks are nested or disjoint, never partially
+    /// overlapping, so a range outside `self` is either disjoint from it
+    /// (subtracts nothing) or contains it (a shorter prefix, which loses
+    /// LPM and also subtracts nothing).
+    fn subtract_nested(self, ranges: &[Self]) -> Vec<Self> {
+        let mut nested: Vec<Self> = ranges
+            .iter()
+            .filter(|range| {
+                range.is_ipv4 == self.is_ipv4
+                    && range.first >= self.first
+                    && range.last <= self.last
+            })
+            .copied()
+            .collect();
+        nested.sort_unstable();
+        let mut remaining = Vec::new();
+        let mut cursor = Some(self.first);
+        for nested_range in nested {
+            let Some(next_free) = cursor else { break };
+            if nested_range.first > next_free {
+                remaining.push(Self {
+                    is_ipv4: self.is_ipv4,
+                    first: next_free,
+                    last: nested_range.first - 1,
+                });
+            }
+            cursor = nested_range
+                .last
+                .checked_add(1)
+                .map(|after| after.max(next_free));
+        }
+        if let Some(next_free) = cursor
+            && next_free <= self.last
+        {
+            remaining.push(Self {
+                is_ipv4: self.is_ipv4,
+                first: next_free,
+                last: self.last,
+            });
+        }
+        remaining
+    }
+}
+
+impl From<&IpNet> for ClientAddressRange {
+    fn from(network: &IpNet) -> Self {
+        match network {
+            IpNet::V4(network) => Self {
+                is_ipv4: true,
+                first: u128::from(u32::from(network.network())),
+                last: u128::from(u32::from(network.broadcast())),
+            },
+            IpNet::V6(network) => Self {
+                is_ipv4: false,
+                first: u128::from(network.network()),
+                last: u128::from(network.broadcast()),
+            },
+        }
+    }
+}
+
+fn insert_advertised_endpoint<'roster>(
+    advertised_endpoints: &mut Vec<AdvertisedEndpoint<'roster>>,
+    endpoint: AdvertisedEndpoint<'roster>,
+) -> Result<(), ConfigurationError> {
+    if let Some(existing) = advertised_endpoints
+        .iter()
+        .find(|existing| existing.conflicts_with(&endpoint))
+    {
+        eprintln!(
+            "Invalid cluster configuration: advertised client endpoint conflict - {} is advertised for {} (node '{}', transport {}) and for {} (node '{}', transport {}); their effective client sets overlap after longest-prefix shadowing, so a client in the overlap would resolve both nodes to one endpoint",
+            endpoint.authority(),
+            endpoint.network_description(),
+            endpoint.node_name,
+            endpoint.transport,
+            existing.network_description(),
+            existing.node_name,
+            existing.transport,
+        );
+        return Err(ConfigurationError::InvalidConfigurationValue);
+    }
+    advertised_endpoints.push(endpoint);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_secret_is_never_serialized() {
+        // Regression guard: the runtime current_config.toml (and the
+        // ServerConfig diagnostic snapshot that cats it) are produced by
+        // serializing this struct, so the PSK must not survive serialize.
+        // skip_serializing is format-agnostic, so a JSON dump proves the toml
+        // path too.
+        let config = ClusterConfig {
+            enabled: true,
+            name: "iggy-cluster".to_owned(),
+            commit_heartbeat_grid: default_commit_heartbeat_grid(),
+            commit_busy_heartbeat_interval: default_commit_busy_heartbeat_interval(),
+            commit_busy_heartbeat_timeout: default_commit_busy_heartbeat_timeout(),
+            commit_idle_heartbeat_interval: default_commit_idle_heartbeat_interval(),
+            commit_idle_heartbeat_timeout: default_commit_idle_heartbeat_timeout(),
+            prepare_retransmit_interval: default_prepare_retransmit_interval(),
+            view_change_retransmit_interval: default_view_change_retransmit_interval(),
+            view_change_status_timeout: default_view_change_status_timeout(),
+            request_start_view_retransmit_interval: default_request_start_view_retransmit_interval(
+            ),
+            view_probe_attempts_max: default_view_probe_attempts_max(),
+            default_replication_factor: default_replication_factor(),
+            repair_retry_interval: default_repair_retry_interval(),
+            repair_gap_debounce_interval: default_repair_gap_debounce_interval(),
+            repair_chunk_max: default_repair_chunk_max(),
+            superblock_wedged_fatal_timeout: default_superblock_wedged_fatal_timeout(),
+            nodes: Vec::new(),
+            auth: ClusterAuthConfig {
+                enabled: true,
+                shared_secret: "current-psk-MUST-NOT-be-persisted".to_owned(),
+                previous_shared_secret: "retiring-psk-MUST-NOT-be-persisted".to_owned(),
+            },
+            tls: ClusterTlsConfig::default(),
+            coordinator: ClusterCoordinatorConfig::default(),
+            join: ClusterJoinConfig::default(),
+        };
+        let serialized = serde_json::to_string(&config).expect("serialize cluster config");
+        assert!(
+            !serialized.contains("MUST-NOT-be-persisted"),
+            "PSK leaked into serialized config: {serialized}"
+        );
+        assert!(
+            !serialized.contains("shared_secret"),
+            "shared_secret field present in serialized config: {serialized}"
+        );
+    }
+
+    #[test]
+    fn cluster_node_rejects_unknown_fields() {
+        let error = serde_json::from_str::<ClusterNodeConfig>(
+            r#"{
+                "name": "node-0",
+                "ip": "10.0.0.1",
+                "advertise_address": "203.0.113.1",
+                "replica_id": 0,
+                "ports": {}
+            }"#,
+        )
+        .expect_err("misspelled advertised_address must be rejected");
+
+        assert!(
+            error
+                .to_string()
+                .contains("unknown field `advertise_address`"),
+            "unexpected deserialization error: {error}"
+        );
+    }
+
+    #[test]
+    fn advertised_addresses_env_expansion_is_capped() {
+        // The selectors Vec nests inside the nodes Vec, so the derive's
+        // index ceilings multiply; without the field's max_elements cap the
+        // default of 256x256 adds ~131k leaked mappings to every boot.
+        let mappings = <ClusterConfig as configs::ConfigEnvMappings>::env_mappings();
+        assert!(
+            mappings
+                .iter()
+                .any(|mapping| mapping.env_name.contains("ADVERTISED_ADDRESSES_15_")),
+            "selector index 15 must stay reachable by env override"
+        );
+        assert!(
+            !mappings
+                .iter()
+                .any(|mapping| mapping.env_name.contains("ADVERTISED_ADDRESSES_16_")),
+            "selector env expansion must stop at max_elements = 16"
+        );
+    }
+
+    #[test]
+    fn advertised_addresses_env_template_keeps_each_vector_limit() {
+        let template = <ClusterConfig as configs::ConfigEnvMappings>::env_templates()
+            .iter()
+            .find(|template| template.env_name == "NODES_<N>_ADVERTISED_ADDRESSES_<N>_CLIENT_CIDR")
+            .expect("advertised address template");
+
+        assert_eq!(template.max_elements, &[256, 16]);
+
+        let mapping = <ClusterConfig as configs::ConfigEnvMappings>::env_mappings()
+            .iter()
+            .find(|mapping| mapping.env_name == "NODES_3_ADVERTISED_ADDRESSES_7_CLIENT_CIDR")
+            .expect("expanded advertised address mapping");
+        assert_eq!(
+            mapping.config_path,
+            "nodes.3.advertised_addresses.7.client_cidr"
+        );
+    }
+}
+
+#[cfg(test)]
+mod advertised_address_tests {
+    use super::*;
+
+    #[test]
+    fn parses_ip_literals_to_canonical_form() {
+        assert_eq!(
+            "203.0.113.1".parse::<AdvertisedAddress>(),
+            Ok(AdvertisedAddress::Ip("203.0.113.1".parse().unwrap()))
+        );
+        for equivalent_address in ["2001:DB8::1", "2001:db8:0:0:0:0:0:1", "[2001:db8::1]"] {
+            assert_eq!(
+                equivalent_address.parse::<AdvertisedAddress>(),
+                Ok(AdvertisedAddress::Ip("2001:db8::1".parse().unwrap())),
+                "'{equivalent_address}' must parse to canonical 2001:db8::1"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_every_spelling_of_the_unspecified_address() {
+        for wildcard in [
+            "0.0.0.0",
+            "::",
+            "::ffff:0.0.0.0",
+            "[::]",
+            "[::ffff:0.0.0.0]",
+        ] {
+            assert_eq!(
+                wildcard.parse::<AdvertisedAddress>(),
+                Err(AdvertisedAddressError::Unspecified),
+                "'{wildcard}' names interfaces, not a dial target"
+            );
+        }
+        for routable in ["203.0.113.1", "2001:db8::1", "::ffff:203.0.113.1", "broker"] {
+            assert!(
+                routable.parse::<AdvertisedAddress>().is_ok(),
+                "'{routable}' is dialable"
+            );
+        }
+    }
+
+    /// A v4-mapped IPv6 address and its v4 form are one address, so they must
+    /// be one value: the conflict pool compares advertised endpoints for
+    /// equality, and two spellings would let one host:port slip past it twice.
+    #[test]
+    fn canonicalizes_a_v4_mapped_address_to_its_v4_form() {
+        assert_eq!(
+            "::ffff:10.0.0.1".parse::<AdvertisedAddress>(),
+            "10.0.0.1".parse::<AdvertisedAddress>()
+        );
+        assert_eq!(
+            "::ffff:10.0.0.1"
+                .parse::<AdvertisedAddress>()
+                .unwrap()
+                .authority(8090),
+            "10.0.0.1:8090"
+        );
+    }
+
+    #[test]
+    fn normalizes_hostname_to_lowercase() {
+        let address = "Broker-1.Example.COM".parse::<AdvertisedAddress>();
+        assert_eq!(
+            address,
+            Ok(AdvertisedAddress::Hostname(
+                "broker-1.example.com".to_owned()
+            ))
+        );
+    }
+
+    #[test]
+    fn authority_brackets_ipv6_hosts_only() {
+        let cases = [
+            ("203.0.113.1", "203.0.113.1:8090"),
+            ("2001:db8::1", "[2001:db8::1]:8090"),
+            ("broker-1.example.com", "broker-1.example.com:8090"),
+        ];
+        for (host, expected_authority) in cases {
+            let address = host.parse::<AdvertisedAddress>().expect("valid address");
+            assert_eq!(address.authority(8090), expected_authority);
+        }
+    }
+
+    #[test]
+    fn rejects_port_suffixes() {
+        for address_with_port in ["example.com:8090", "10.0.0.1:8090", "[2001:db8::1]:8090"] {
+            assert_eq!(
+                address_with_port.parse::<AdvertisedAddress>(),
+                Err(AdvertisedAddressError::PortNotAllowed),
+                "'{address_with_port}' must be rejected as host:port"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_dotted_numeric_strings_as_malformed_ipv4() {
+        for malformed_ip in ["10.0.0.256", "192.168.1", "12345"] {
+            assert_eq!(
+                malformed_ip.parse::<AdvertisedAddress>(),
+                Err(AdvertisedAddressError::MalformedIpv4),
+                "'{malformed_ip}' must not pass as a hostname"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_broken_ipv6_literals() {
+        for broken_ipv6 in ["2001:db8:::1", "[2001:db8::zz]", "::1::2"] {
+            assert_eq!(
+                broken_ipv6.parse::<AdvertisedAddress>(),
+                Err(AdvertisedAddressError::MalformedIpv6),
+                "'{broken_ipv6}' must be rejected as malformed IPv6"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod advertised_for_tests {
+    use super::*;
+
+    fn node_with_selectors(selectors: Vec<AdvertisedAddressSelector>) -> ClusterNodeConfig {
+        ClusterNodeConfig {
+            rack: None,
+            name: "node-0".to_owned(),
+            ip: Some("10.0.1.5".to_owned()),
+            hostname: None,
+            advertised_address: Some("203.0.113.10".to_owned()),
+            advertised_addresses: selectors,
+            replica_id: 0,
+            ports: TransportPorts::default(),
+        }
+    }
+
+    fn selector(client_cidr: &str, address: &str) -> AdvertisedAddressSelector {
+        AdvertisedAddressSelector {
+            client_cidr: client_cidr.to_owned(),
+            address: address.to_owned(),
+        }
+    }
+
+    fn resolved(node: ClusterNodeConfig) -> ResolvedClusterNode {
+        ResolvedClusterNode::try_from(node).expect("a roster node the validator would accept")
+    }
+
+    fn ip(address: &str) -> IpAddr {
+        address.parse().unwrap()
+    }
+
+    #[test]
+    fn falls_back_to_advertised_address_without_selectors() {
+        let node = node_with_selectors(Vec::new());
+        assert_eq!(
+            resolved(node).advertised_for(Some(ip("10.0.0.7"))),
+            &AdvertisedAddress::Ip(ip("203.0.113.10"))
+        );
+    }
+
+    #[test]
+    fn falls_back_to_roster_ip_without_advertised_address() {
+        let mut node = node_with_selectors(Vec::new());
+        node.advertised_address = None;
+        assert_eq!(
+            resolved(node).advertised_for(Some(ip("10.0.0.7"))),
+            &AdvertisedAddress::Ip(ip("10.0.1.5"))
+        );
+    }
+
+    #[test]
+    fn refuses_a_node_whose_ip_is_not_an_address() {
+        // Nothing downstream carries a fallback for an unparsable source, so
+        // the conversion is where such a node has to stop.
+        let mut node = node_with_selectors(Vec::new());
+        node.advertised_address = None;
+        node.ip = Some("iggy_node".to_owned());
+        assert!(ResolvedClusterNode::try_from(node).is_err());
+    }
+
+    #[test]
+    fn refuses_a_node_advertising_the_unspecified_address() {
+        // The conversion is reachable without the validator, so the "every
+        // resolved node is dialable" invariant has to hold here rather than
+        // rely on validation having run first.
+        for wildcard in ["0.0.0.0", "::", "::ffff:0.0.0.0"] {
+            let mut roster_ip = node_with_selectors(Vec::new());
+            roster_ip.advertised_address = None;
+            roster_ip.ip = Some(wildcard.to_owned());
+            assert!(
+                ResolvedClusterNode::try_from(roster_ip).is_err(),
+                "roster ip '{wildcard}' is not dialable"
+            );
+
+            let mut catch_all = node_with_selectors(Vec::new());
+            catch_all.advertised_address = Some(wildcard.to_owned());
+            assert!(
+                ResolvedClusterNode::try_from(catch_all).is_err(),
+                "advertised_address '{wildcard}' is not dialable"
+            );
+
+            let selectors = node_with_selectors(vec![selector("10.0.0.0/16", wildcard)]);
+            assert!(
+                ResolvedClusterNode::try_from(selectors).is_err(),
+                "selector address '{wildcard}' is not dialable"
+            );
+        }
+    }
+
+    #[test]
+    fn matching_selector_beats_advertised_address() {
+        let node = node_with_selectors(vec![selector("10.0.0.0/16", "10.0.1.5")]);
+        assert_eq!(
+            resolved(node).advertised_for(Some(ip("10.0.200.7"))),
+            &AdvertisedAddress::Ip(ip("10.0.1.5"))
+        );
+    }
+
+    #[test]
+    fn unmatched_client_falls_back_to_advertised_address() {
+        let node = node_with_selectors(vec![selector("10.0.0.0/16", "10.0.1.5")]);
+        assert_eq!(
+            resolved(node).advertised_for(Some(ip("192.168.0.7"))),
+            &AdvertisedAddress::Ip(ip("203.0.113.10"))
+        );
+    }
+
+    #[test]
+    fn unknown_client_ip_falls_back_to_advertised_address() {
+        let node = node_with_selectors(vec![selector("10.0.0.0/16", "10.0.1.5")]);
+        assert_eq!(
+            resolved(node).advertised_for(None),
+            &AdvertisedAddress::Ip(ip("203.0.113.10"))
+        );
+    }
+
+    #[test]
+    fn longest_prefix_wins_regardless_of_declaration_order() {
+        let node = resolved(node_with_selectors(vec![
+            selector("10.0.0.0/8", "10.255.255.1"),
+            selector("10.0.0.0/16", "10.0.1.5"),
+        ]));
+        assert_eq!(
+            node.advertised_for(Some(ip("10.0.200.7"))),
+            &AdvertisedAddress::Ip(ip("10.0.1.5")),
+            "the /16 must win over the /8 even though it is declared second"
+        );
+        assert_eq!(
+            node.advertised_for(Some(ip("10.9.0.7"))),
+            &AdvertisedAddress::Ip(ip("10.255.255.1")),
+            "a client outside the /16 but inside the /8 must match the /8"
+        );
+    }
+
+    #[test]
+    fn equal_prefix_matches_resolve_deterministically_to_first_declared() {
+        // No validated config reaches this state: these networks truncate to
+        // one /16, which validation rejects as a duplicate. Pinned anyway so
+        // a future relaxation of that rule cannot make resolution
+        // order-dependent.
+        let node = node_with_selectors(vec![
+            selector("10.0.1.0/16", "10.0.1.5"),
+            selector("10.0.2.0/16", "10.0.2.5"),
+        ]);
+        assert_eq!(
+            resolved(node).advertised_for(Some(ip("10.0.200.7"))),
+            &AdvertisedAddress::Ip(ip("10.0.1.5"))
+        );
+    }
+
+    #[test]
+    fn v4_mapped_v6_client_matches_v4_cidr() {
+        // A dual-stack listener reports v4 peers as `::ffff:a.b.c.d`.
+        let node = node_with_selectors(vec![selector("10.0.0.0/16", "10.0.1.5")]);
+        assert_eq!(
+            resolved(node).advertised_for(Some(ip("::ffff:10.0.0.7"))),
+            &AdvertisedAddress::Ip(ip("10.0.1.5"))
+        );
+    }
+
+    #[test]
+    fn v4_mapped_v6_selector_cidr_matches_v4_client() {
+        // The mirror case: the CIDR side canonicalizes at build, so
+        // `::ffff:10.0.0.0/104` matches like `10.0.0.0/8` instead of being
+        // a silently dead selector.
+        let node = node_with_selectors(vec![selector("::ffff:10.0.0.0/104", "10.0.1.5")]);
+        assert_eq!(
+            resolved(node).advertised_for(Some(ip("10.0.0.7"))),
+            &AdvertisedAddress::Ip(ip("10.0.1.5"))
+        );
+    }
+
+    #[test]
+    fn v6_selector_matches_v6_client() {
+        let node = node_with_selectors(vec![selector("2001:db8::/32", "2001:db8::1")]);
+        assert_eq!(
+            resolved(node).advertised_for(Some(ip("2001:db8::7"))),
+            &AdvertisedAddress::Ip(ip("2001:db8::1"))
+        );
+    }
+
+    #[test]
+    fn selector_address_may_be_a_hostname() {
+        let node = node_with_selectors(vec![selector("10.0.0.0/16", "Broker.Internal.Example")]);
+        assert_eq!(
+            resolved(node).advertised_for(Some(ip("10.0.0.7"))),
+            &AdvertisedAddress::Hostname("broker.internal.example".to_owned())
+        );
+    }
+}
+
+#[cfg(test)]
+mod cluster_validate_tests;

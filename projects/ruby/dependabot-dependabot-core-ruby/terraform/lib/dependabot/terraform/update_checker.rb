@@ -1,0 +1,259 @@
+# typed: strict
+# frozen_string_literal: true
+
+require "sorbet-runtime"
+
+require "dependabot/update_checkers"
+require "dependabot/update_checkers/base"
+require "dependabot/git_commit_checker"
+require "dependabot/terraform/requirements_updater"
+require "dependabot/terraform/requirement"
+require "dependabot/terraform/version"
+require "dependabot/terraform/registry_client"
+
+module Dependabot
+  module Terraform
+    class UpdateChecker < Dependabot::UpdateCheckers::Base
+      extend T::Sig
+
+      require_relative "update_checker/latest_version_resolver"
+
+      ELIGIBLE_SOURCE_TYPES = %w(git provider registry).freeze
+
+      sig { override.returns(T.nilable(T.any(String, Gem::Version))) }
+      def latest_version
+        return latest_version_for_git_dependency if git_dependency?
+        return latest_version_for_registry_dependency if registry_dependency?
+
+        latest_version_for_provider_dependency if provider_dependency?
+        # Other sources (mercurial, path dependencies) just return `nil`
+      end
+
+      sig { override.returns(T.nilable(T.any(String, Gem::Version))) }
+      def latest_resolvable_version
+        # No concept of resolvability for terraform modules (that we're aware
+        # of - there may be in future).
+        latest_version
+      end
+
+      sig { override.returns(T.nilable(T.any(String, Dependabot::Version))) }
+      def latest_resolvable_version_with_no_unlock
+        # Irrelevant, since Terraform doesn't have a lockfile
+        nil
+      end
+
+      sig { override.returns(T::Array[Dependabot::DependencyRequirement]) }
+      def updated_requirements
+        RequirementsUpdater.new(
+          requirements: dependency.requirements,
+          latest_version: latest_version&.to_s,
+          tag_for_latest_version: tag_for_latest_version
+        ).updated_requirements
+      end
+
+      sig { returns(T::Boolean) }
+      def requirements_unlocked_or_can_be?
+        # If the requirement comes from a proxy URL then there's no way for
+        # us to update it
+        !proxy_requirement?
+      end
+
+      private
+
+      sig { override.returns(T::Boolean) }
+      def latest_version_resolvable_with_full_unlock?
+        # Full unlock checks aren't relevant for Terraform files
+        false
+      end
+
+      sig { override.returns(T::Array[Dependabot::Dependency]) }
+      def updated_dependencies_after_full_unlock
+        raise NotImplementedError
+      end
+
+      sig { returns(T.nilable(Dependabot::Terraform::Version)) }
+      def latest_version_for_registry_dependency
+        return unless registry_dependency?
+
+        return @latest_version_for_registry_dependency if @latest_version_for_registry_dependency
+
+        versions = all_module_versions
+        # Filter versions which are in cooldown period
+        if cooldown_enabled? # rubocop:disable Style/IfUnlessModifier
+          versions = latest_version_resolver.filter_versions_in_cooldown_period_from_module(versions)
+        end
+        versions.reject!(&:prerelease?) unless wants_prerelease?
+        versions.reject! { |v| ignore_requirements.any? { |r| r.satisfied_by?(v) } }
+        @latest_version_for_registry_dependency = T.let(
+          versions.max,
+          T.nilable(Dependabot::Terraform::Version)
+        )
+      end
+
+      sig { returns(T::Array[Dependabot::Terraform::Version]) }
+      def all_module_versions
+        identifier = T.must(dependency.source_string("module_identifier", allowed_types: ELIGIBLE_SOURCE_TYPES))
+        registry_client.all_module_versions(identifier: identifier)
+      end
+
+      sig { returns(T::Array[Dependabot::Terraform::Version]) }
+      def all_provider_versions
+        identifier = T.must(dependency.source_string("module_identifier", allowed_types: ELIGIBLE_SOURCE_TYPES))
+        registry_client.all_provider_versions(identifier: identifier)
+      end
+
+      sig { returns(Dependabot::Terraform::RegistryClient) }
+      def registry_client
+        @registry_client ||= T.let(
+          begin
+            hostname = registry_hostname
+            RegistryClient.new(hostname: hostname, credentials: credentials)
+          end,
+          T.nilable(Dependabot::Terraform::RegistryClient)
+        )
+      end
+
+      sig { returns(String) }
+      def registry_hostname
+        hostname = dependency.source_string(
+          "registry_hostname",
+          allowed_types: ELIGIBLE_SOURCE_TYPES
+        ) || RegistryClient::PUBLIC_HOSTNAME
+        return hostname unless hostname == RegistryClient::PUBLIC_HOSTNAME
+
+        base_registry = credentials.find do |cred|
+          cred.fetch("type", nil) == "terraform_registry" && cred.replaces_base?
+        end
+
+        base_registry&.[]("host") || hostname
+      end
+
+      sig { returns(T.nilable(Dependabot::Terraform::Version)) }
+      def latest_version_for_provider_dependency
+        return unless provider_dependency?
+
+        return @latest_version_for_provider_dependency if @latest_version_for_provider_dependency
+
+        versions = all_provider_versions
+        # Filter versions which are in cooldown period
+        if cooldown_enabled?
+          versions = latest_version_resolver.filter_versions_in_cooldown_period_from_provider(versions)
+        end
+        versions.reject!(&:prerelease?) unless wants_prerelease?
+        versions.reject! { |v| ignore_requirements.any? { |r| r.satisfied_by?(v) } }
+
+        @latest_version_for_provider_dependency = T.let(
+          versions.max,
+          T.nilable(Dependabot::Terraform::Version)
+        )
+      end
+
+      sig { returns(T::Boolean) }
+      def wants_prerelease?
+        current_version = dependency.version
+        if current_version &&
+           version_class.correct?(current_version) &&
+           version_class.new(current_version).prerelease?
+          return true
+        end
+
+        dependency.requirements.any? do |req|
+          req.requirement_string&.match?(/\d-[A-Za-z0-9]/)
+        end
+      end
+
+      sig { returns(T.nilable(T.any(Dependabot::Version, String))) }
+      def latest_version_for_git_dependency
+        # If the module isn't pinned then there's nothing for us to update
+        # (since there's no lockfile to update the version in). We still
+        # return the latest commit for the given branch, in order to keep
+        # this method consistent
+        return git_commit_checker.head_commit_for_current_branch unless git_commit_checker.pinned?
+
+        # If the dependency is pinned to a tag that looks like a version then
+        # we want to update that tag. Because we don't have a lockfile, the
+        # latest version is the tag itself. Tags within their cooldown window
+        # are filtered out by the shared GitCommitChecker.
+        latest_tag = git_commit_checker.local_tag_for_pinned_version_ref(update_cooldown)&.tag
+        return unless latest_tag
+
+        version_rgx = GitCommitChecker::VERSION_REGEX
+        return unless latest_tag.match(version_rgx)
+
+        version = T.must(latest_tag.match(version_rgx))
+                   .named_captures.fetch("version")
+        version_class.new(version)
+      end
+
+      sig { returns(T.nilable(String)) }
+      def tag_for_latest_version
+        return unless git_commit_checker.git_dependency?
+
+        latest_tag = git_commit_checker.local_tag_for_pinned_version_ref(update_cooldown)&.tag
+        return unless latest_tag
+
+        version_rgx = GitCommitChecker::VERSION_REGEX
+        return unless latest_tag.match(version_rgx)
+
+        latest_tag
+      end
+
+      sig { returns(T::Boolean) }
+      def proxy_requirement?
+        dependency.requirements.any? { |req| req.source_string("proxy_url") }
+      end
+
+      sig { returns(T::Boolean) }
+      def registry_dependency?
+        dependency.source_string("type", allowed_types: ELIGIBLE_SOURCE_TYPES) == "registry"
+      end
+
+      sig { returns(T::Boolean) }
+      def provider_dependency?
+        dependency.source_string("type", allowed_types: ELIGIBLE_SOURCE_TYPES) == "provider"
+      end
+
+      sig { returns(T::Boolean) }
+      def git_dependency?
+        git_commit_checker.git_dependency?
+      end
+
+      sig { returns(LatestVersionResolver) }
+      def latest_version_resolver
+        LatestVersionResolver.new(
+          dependency: dependency,
+          credentials: credentials,
+          cooldown_options: update_cooldown,
+          git_commit_checker: git_commit_checker
+        )
+      end
+
+      sig { returns(Dependabot::GitCommitChecker) }
+      def git_commit_checker
+        @git_commit_checker ||= T.let(
+          GitCommitChecker.new(
+            dependency: dependency,
+            credentials: credentials,
+            ignored_versions: ignored_versions,
+            raise_on_ignored: raise_on_ignored
+          ),
+          T.nilable(Dependabot::GitCommitChecker)
+        )
+      end
+
+      sig { returns(T::Boolean) }
+      def cooldown_enabled?
+        # This is a simple check to see if user has put cooldown days.
+        # If not set, then we aassume user does not want cooldown.
+        # Since Terraform does not support Semver versioning, So option left
+        # for the user is to set cooldown default days.
+        return false if update_cooldown.nil?
+
+        T.must(update_cooldown&.default_days).positive?
+      end
+    end
+  end
+end
+
+Dependabot::UpdateCheckers
+  .register("terraform", Dependabot::Terraform::UpdateChecker)

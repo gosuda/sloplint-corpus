@@ -1,0 +1,74 @@
+# frozen_string_literal: true
+
+return if ENV["PRISM_BUILD_MINIMAL"]
+
+require_relative "../test_helper"
+
+module Prism
+  class DumpTest < TestCase
+    Fixture.each do |fixture|
+      define_method(fixture.test_name) { assert_dump(fixture) }
+    end
+
+    def test_dump
+      filepath = __FILE__
+      source = File.read(filepath, binmode: true, external_encoding: Encoding::UTF_8)
+
+      assert_equal Prism.lex(source, filepath: filepath).value, Prism.lex_file(filepath).value
+      assert_equal Prism.dump(source, filepath: filepath), Prism.dump_file(filepath)
+
+      serialized = Prism.dump(source, filepath: filepath)
+      ast1 = Prism.load(source, serialized).value
+      ast2 = Prism.parse(source, filepath: filepath).value
+      ast3 = Prism.parse_file(filepath).value
+
+      assert_equal_nodes ast1, ast2
+      assert_equal_nodes ast2, ast3
+    end
+
+    def test_dump_file
+      assert_nothing_raised do
+        Prism.dump_file(__FILE__)
+      end
+
+      error = assert_raise Errno::ENOENT do
+        Prism.dump_file("idontexist.rb")
+      end
+
+      assert_equal "No such file or directory - idontexist.rb", error.message
+
+      assert_raise TypeError do
+        Prism.dump_file(nil)
+      end
+    end
+
+    def test_dump_long_diagnostic_with_embedded_nul_in_source
+      identifier = "é" * 128
+      source = "<<\"#{identifier}\0after\"\n"
+      result = Prism.load(source, Prism.dump(source))
+
+      assert_equal ["unterminated heredoc; can't find string \"#{identifier}\" anywhere before EOF"], result.errors.map(&:message)
+    end
+
+    # These trees are each 20,000 nodes deep, which is deeper than the stack of
+    # a thread allows a walk of the tree to recurse.
+    def test_dump_and_load_deep_trees
+      ["1" + "+1" * 20_000, "a" + ".b" * 20_000, "A" + "::B" * 20_000].each do |source|
+        Thread.new do
+          assert_kind_of ProgramNode, Prism.load(source, Prism.dump(source)).value
+        end.join
+      end
+    end
+
+    private
+
+    def assert_dump(fixture)
+      source = fixture.read
+
+      result = Prism.parse(source, filepath: fixture.path)
+      dumped = Prism.dump(source, filepath: fixture.path)
+
+      assert_equal_nodes(result.value, Prism.load(source, dumped).value)
+    end
+  end
+end

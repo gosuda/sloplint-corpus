@@ -1,0 +1,680 @@
+/*
+Licensed to the Apache Software Foundation (ASF) under one or more
+contributor license agreements.  See the NOTICE file distributed with
+this work for additional information regarding copyright ownership.
+The ASF licenses this file to You under the Apache License, Version 2.0
+(the "License"); you may not use this file except in compliance with
+the License.  You may obtain a copy of the License at
+
+   http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package cmd
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+
+	v1 "github.com/apache/camel-k/v2/pkg/apis/camel/v1"
+	"github.com/apache/camel-k/v2/pkg/apis/camel/v1/trait"
+	"github.com/apache/camel-k/v2/pkg/internal"
+	"github.com/apache/camel-k/v2/pkg/util/defaults"
+	"github.com/spf13/cobra"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/utils/ptr"
+)
+
+const cmdPromote = "promote"
+
+func initializePromoteCmdOptions(t *testing.T, initObjs ...runtime.Object) (*promoteCmdOptions, *cobra.Command, RootCmdOptions) {
+	t.Helper()
+	fakeClient, err := internal.NewFakeClient(initObjs...)
+	require.NoError(t, err)
+	options, rootCmd := kamelTestPreAddCommandInitWithClient(fakeClient)
+	options.Namespace = "default"
+	promoteCmdOptions := addTestPromoteCmd(*options, rootCmd)
+	kamelTestPostAddCommandInit(t, rootCmd, options)
+
+	return promoteCmdOptions, rootCmd, *options
+}
+
+func addTestPromoteCmd(options RootCmdOptions, rootCmd *cobra.Command) *promoteCmdOptions {
+	promoteCmd, promoteOptions := newCmdPromote(&options)
+	promoteCmd.Args = ArbitraryArgs
+	rootCmd.AddCommand(promoteCmd)
+	return promoteOptions
+}
+
+func TestIntegrationDryRun(t *testing.T) {
+	defaultIntegration, defaultKit := nominalIntegration("my-it-test")
+	srcCatalog := createTestCamelCatalog("default", v1.RuntimeProviderQuarkus, defaults.DefaultRuntimeVersion)
+	dstCatalog := createTestCamelCatalog("prod-namespace", v1.RuntimeProviderQuarkus, defaults.DefaultRuntimeVersion)
+
+	promoteCmdOptions, promoteCmd, _ := initializePromoteCmdOptions(t, &defaultIntegration, &defaultKit, &srcCatalog, &dstCatalog)
+	output, err := ExecuteCommand(promoteCmd, cmdPromote, "my-it-test", "--to", "prod-namespace", "-o", "yaml", "-n", "default")
+	assert.Equal(t, "yaml", promoteCmdOptions.OutputFormat)
+	require.NoError(t, err)
+	assert.Equal(t, `apiVersion: camel.apache.org/v1
+kind: Integration
+metadata:
+  name: my-it-test
+  namespace: prod-namespace
+spec:
+  traits:
+    camel:
+      runtimeVersion: 1.2.3
+    container:
+      image: my-special-image
+    jvm:
+      classpath: /path/to/artifact-1/*:/path/to/artifact-2/*
+status: {}
+`, output)
+}
+
+func nominalIntegration(name string) (v1.Integration, v1.IntegrationKit) {
+	it := v1.NewIntegration("default", name)
+	it.Status.Phase = v1.IntegrationPhaseRunning
+	it.Status.Image = "my-special-image"
+	ik := v1.NewIntegrationKit("default", name+"-kit")
+	ik.Status = v1.IntegrationKitStatus{
+		Artifacts: []v1.Artifact{
+			{Target: "/path/to/artifact-1/a-1.jar"},
+			{Target: "/path/to/artifact-2/a-2.jar"},
+		},
+		RuntimeVersion: "1.2.3",
+	}
+	it.Status.IntegrationKit = &corev1.ObjectReference{
+		Namespace: ik.Namespace,
+		Name:      ik.Name,
+		Kind:      ik.Kind,
+	}
+	return it, *ik
+}
+
+func TestPipeDryRun(t *testing.T) {
+	defaultKB := nominalPipe("my-pipe-test")
+	defaultIntegration, defaultKit := nominalIntegration("my-pipe-test")
+	srcCatalog := createTestCamelCatalog("default", v1.RuntimeProviderQuarkus, defaults.DefaultRuntimeVersion)
+	dstCatalog := createTestCamelCatalog("prod-namespace", v1.RuntimeProviderQuarkus, defaults.DefaultRuntimeVersion)
+
+	promoteCmdOptions, promoteCmd, _ := initializePromoteCmdOptions(t, &defaultKB, &defaultIntegration, &defaultKit, &srcCatalog, &dstCatalog)
+	output, err := ExecuteCommand(promoteCmd, cmdPromote, "my-pipe-test", "--to", "prod-namespace", "-o", "yaml", "-n", "default")
+	assert.Equal(t, "yaml", promoteCmdOptions.OutputFormat)
+	require.NoError(t, err)
+	assert.Equal(t, `apiVersion: camel.apache.org/v1
+kind: Pipe
+metadata:
+  name: my-pipe-test
+  namespace: prod-namespace
+spec:
+  sink: {}
+  source: {}
+  traits:
+    camel:
+      runtimeVersion: 1.2.3
+    container:
+      image: my-special-image
+    jvm:
+      classpath: /path/to/artifact-1/*:/path/to/artifact-2/*
+status: {}
+`, output)
+}
+
+func nominalPipe(name string) v1.Pipe {
+	kb := v1.NewPipe("default", name)
+	kb.Status.Phase = v1.PipePhaseReady
+	return kb
+}
+
+func createTestCamelCatalog(ns string, runtimeProvider v1.RuntimeProvider, version string) v1.CamelCatalog {
+	c := v1.NewCamelCatalog(ns, defaults.DefaultRuntimeVersion)
+	c.Spec = v1.CamelCatalogSpec{Runtime: v1.RuntimeSpec{Provider: runtimeProvider, Version: version}}
+	return c
+}
+
+func TestIntegrationWithMetadataDryRun(t *testing.T) {
+	defaultIntegration, defaultKit := nominalIntegration("my-it-test")
+	defaultIntegration.Annotations = map[string]string{
+		"my-annotation": "my-value",
+	}
+	defaultIntegration.Labels = map[string]string{
+		"my-label": "my-value",
+	}
+	srcCatalog := createTestCamelCatalog("default", v1.RuntimeProviderQuarkus, defaults.DefaultRuntimeVersion)
+	dstCatalog := createTestCamelCatalog("prod-namespace", v1.RuntimeProviderQuarkus, defaults.DefaultRuntimeVersion)
+
+	promoteCmdOptions, promoteCmd, _ := initializePromoteCmdOptions(t, &defaultIntegration, &defaultKit, &srcCatalog, &dstCatalog)
+	output, err := ExecuteCommand(promoteCmd, cmdPromote, "my-it-test", "--to", "prod-namespace", "-o", "yaml", "-n", "default")
+	assert.Equal(t, "yaml", promoteCmdOptions.OutputFormat)
+	require.NoError(t, err)
+	assert.Equal(t, `apiVersion: camel.apache.org/v1
+kind: Integration
+metadata:
+  annotations:
+    my-annotation: my-value
+  labels:
+    my-label: my-value
+  name: my-it-test
+  namespace: prod-namespace
+spec:
+  traits:
+    camel:
+      runtimeVersion: 1.2.3
+    container:
+      image: my-special-image
+    jvm:
+      classpath: /path/to/artifact-1/*:/path/to/artifact-2/*
+status: {}
+`, output)
+}
+
+func TestPipeWithMetadataDryRun(t *testing.T) {
+	defaultKB := nominalPipe("my-pipe-test")
+	defaultKB.Annotations = map[string]string{
+		"my-annotation": "my-value",
+	}
+	defaultKB.Labels = map[string]string{
+		"my-label": "my-value",
+	}
+	defaultIntegration, defaultKit := nominalIntegration("my-pipe-test")
+	srcCatalog := createTestCamelCatalog("default", v1.RuntimeProviderQuarkus, defaults.DefaultRuntimeVersion)
+	dstCatalog := createTestCamelCatalog("prod-namespace", v1.RuntimeProviderQuarkus, defaults.DefaultRuntimeVersion)
+
+	promoteCmdOptions, promoteCmd, _ := initializePromoteCmdOptions(t, &defaultKB, &defaultIntegration, &defaultKit, &srcCatalog, &dstCatalog)
+	output, err := ExecuteCommand(promoteCmd, cmdPromote, "my-pipe-test", "--to", "prod-namespace", "-o", "yaml", "-n", "default")
+	assert.Equal(t, "yaml", promoteCmdOptions.OutputFormat)
+	require.NoError(t, err)
+	assert.Equal(t, `apiVersion: camel.apache.org/v1
+kind: Pipe
+metadata:
+  annotations:
+    my-annotation: my-value
+  labels:
+    my-label: my-value
+  name: my-pipe-test
+  namespace: prod-namespace
+spec:
+  sink: {}
+  source: {}
+  traits:
+    camel:
+      runtimeVersion: 1.2.3
+    container:
+      image: my-special-image
+    jvm:
+      classpath: /path/to/artifact-1/*:/path/to/artifact-2/*
+status: {}
+`, output)
+}
+
+func TestItImageOnly(t *testing.T) {
+	defaultIntegration, defaultKit := nominalIntegration("my-it-test")
+	srcCatalog := createTestCamelCatalog("default", v1.RuntimeProviderQuarkus, defaults.DefaultRuntimeVersion)
+	dstCatalog := createTestCamelCatalog("prod-namespace", v1.RuntimeProviderQuarkus, defaults.DefaultRuntimeVersion)
+
+	_, promoteCmd, _ := initializePromoteCmdOptions(t, &defaultIntegration, &defaultKit, &srcCatalog, &dstCatalog)
+	output, err := ExecuteCommand(promoteCmd, cmdPromote, "my-it-test", "--to", "prod-namespace", "-i", "-n", "default")
+	require.NoError(t, err)
+	assert.Equal(t, "my-special-image\n", output)
+}
+
+func TestPipeImageOnly(t *testing.T) {
+	defaultKB := nominalPipe("my-pipe-test")
+	defaultIntegration, defaultKit := nominalIntegration("my-pipe-test")
+	srcCatalog := createTestCamelCatalog("default", v1.RuntimeProviderQuarkus, defaults.DefaultRuntimeVersion)
+	dstCatalog := createTestCamelCatalog("prod-namespace", v1.RuntimeProviderQuarkus, defaults.DefaultRuntimeVersion)
+
+	_, promoteCmd, _ := initializePromoteCmdOptions(t, &defaultKB, &defaultIntegration, &defaultKit, &srcCatalog, &dstCatalog)
+	output, err := ExecuteCommand(promoteCmd, cmdPromote, "my-pipe-test", "--to", "prod-namespace", "-i", "-n", "default")
+	require.NoError(t, err)
+	assert.Equal(t, "my-special-image\n", output)
+}
+
+func TestIntegrationToOperatorId(t *testing.T) {
+	defaultIntegration, defaultKit := nominalIntegration("my-it-test")
+	srcCatalog := createTestCamelCatalog("default", v1.RuntimeProviderQuarkus, defaults.DefaultRuntimeVersion)
+	dstCatalog := createTestCamelCatalog("prod-namespace", v1.RuntimeProviderQuarkus, defaults.DefaultRuntimeVersion)
+
+	// Verify default (missing) operator Id
+	promoteCmdOptions, promoteCmd, _ := initializePromoteCmdOptions(t, &defaultIntegration, &defaultKit, &srcCatalog, &dstCatalog)
+	output, err := ExecuteCommand(promoteCmd, cmdPromote, "my-it-test", "-x", "my-prod-operator", "-o", "yaml", "--to", "prod")
+	assert.Equal(t, "yaml", promoteCmdOptions.OutputFormat)
+	require.NoError(t, err)
+	assert.Equal(t, `apiVersion: camel.apache.org/v1
+kind: Integration
+metadata:
+  annotations:
+    camel.apache.org/operator.id: my-prod-operator
+  name: my-it-test
+  namespace: prod
+spec:
+  traits:
+    camel:
+      runtimeVersion: 1.2.3
+    container:
+      image: my-special-image
+    jvm:
+      classpath: /path/to/artifact-1/*:/path/to/artifact-2/*
+status: {}
+`, output)
+	// Verify also when the operator Id is set in the integration
+	defaultIntegration.Annotations = map[string]string{
+		"camel.apache.org/operator.id": "camel-k",
+	}
+	promoteCmdOptions, promoteCmd, _ = initializePromoteCmdOptions(t, &defaultIntegration, &defaultKit, &srcCatalog, &dstCatalog)
+	output, err = ExecuteCommand(promoteCmd, cmdPromote, "my-it-test", "-x", "my-prod-operator", "-o", "yaml", "--to", "prod")
+	assert.Equal(t, "yaml", promoteCmdOptions.OutputFormat)
+	require.NoError(t, err)
+	assert.Equal(t, `apiVersion: camel.apache.org/v1
+kind: Integration
+metadata:
+  annotations:
+    camel.apache.org/operator.id: my-prod-operator
+  name: my-it-test
+  namespace: prod
+spec:
+  traits:
+    camel:
+      runtimeVersion: 1.2.3
+    container:
+      image: my-special-image
+    jvm:
+      classpath: /path/to/artifact-1/*:/path/to/artifact-2/*
+status: {}
+`, output)
+}
+
+func TestIntegrationWithSavedTraitsDryRun(t *testing.T) {
+	defaultIntegration, defaultKit := nominalIntegration("my-it-test")
+	defaultIntegration.Status.Traits = &v1.Traits{
+		Service: &trait.ServiceTrait{
+			Trait: trait.Trait{
+				Enabled: ptr.To(true),
+			},
+		},
+	}
+	srcCatalog := createTestCamelCatalog("default", v1.RuntimeProviderQuarkus, defaults.DefaultRuntimeVersion)
+	dstCatalog := createTestCamelCatalog("prod-namespace", v1.RuntimeProviderQuarkus, defaults.DefaultRuntimeVersion)
+
+	promoteCmdOptions, promoteCmd, _ := initializePromoteCmdOptions(t, &defaultIntegration, &defaultKit, &srcCatalog, &dstCatalog)
+	output, err := ExecuteCommand(promoteCmd, cmdPromote, "my-it-test", "--to", "prod-namespace", "-o", "yaml", "-n", "default")
+	assert.Equal(t, "yaml", promoteCmdOptions.OutputFormat)
+	require.NoError(t, err)
+	assert.Equal(t, `apiVersion: camel.apache.org/v1
+kind: Integration
+metadata:
+  name: my-it-test
+  namespace: prod-namespace
+spec:
+  traits:
+    camel:
+      runtimeVersion: 1.2.3
+    container:
+      image: my-special-image
+    jvm:
+      classpath: /path/to/artifact-1/*:/path/to/artifact-2/*
+    service:
+      enabled: true
+status: {}
+`, output)
+}
+
+func TestPipeWithSavedTraitsDryRun(t *testing.T) {
+	defaultKB := nominalPipe("my-pipe-test")
+	defaultKB.Annotations = map[string]string{
+		"my-annotation": "my-value",
+	}
+	defaultKB.Labels = map[string]string{
+		"my-label": "my-value",
+	}
+	defaultIntegration, defaultKit := nominalIntegration("my-pipe-test")
+	srcCatalog := createTestCamelCatalog("default", v1.RuntimeProviderQuarkus, defaults.DefaultRuntimeVersion)
+	dstCatalog := createTestCamelCatalog("prod-namespace", v1.RuntimeProviderQuarkus, defaults.DefaultRuntimeVersion)
+
+	promoteCmdOptions, promoteCmd, _ := initializePromoteCmdOptions(t, &defaultKB, &defaultIntegration, &defaultKit, &srcCatalog, &dstCatalog)
+	output, err := ExecuteCommand(promoteCmd, cmdPromote, "my-pipe-test", "--to", "prod-namespace", "-o", "yaml", "-n", "default")
+	assert.Equal(t, "yaml", promoteCmdOptions.OutputFormat)
+	require.NoError(t, err)
+	assert.Equal(t, `apiVersion: camel.apache.org/v1
+kind: Pipe
+metadata:
+  annotations:
+    my-annotation: my-value
+  labels:
+    my-label: my-value
+  name: my-pipe-test
+  namespace: prod-namespace
+spec:
+  sink: {}
+  source: {}
+  traits:
+    camel:
+      runtimeVersion: 1.2.3
+    container:
+      image: my-special-image
+    jvm:
+      classpath: /path/to/artifact-1/*:/path/to/artifact-2/*
+status: {}
+`, output)
+}
+
+const expectedGitOpsIt = `apiVersion: camel.apache.org/v1
+kind: Integration
+metadata:
+  name: my-it-test
+spec:
+  traits:
+    affinity:
+      nodeAffinityLabels:
+      - my-node
+    camel:
+      properties:
+      - my.property=val
+      runtimeVersion: 1.2.3
+    container:
+      image: my-special-image
+      imagePullPolicy: Always
+      limitCPU: "1"
+      limitMemory: 1024Mi
+      port: 2000
+      requestCPU: "0.5"
+      requestMemory: 512Mi
+    environment:
+      vars:
+      - MY_VAR=val
+    jvm:
+      classpath: /path/to/artifact-1/*:/path/to/artifact-2/*
+      jar: my.jar
+      options:
+      - -XMX 123
+    mount:
+      configs:
+      - configmap:my-cm
+      - secret:my-sec
+    service:
+      annotations:
+        my-annotation: "123"
+      auto: false
+      enabled: true
+    toleration:
+      taints:
+      - taint1:true
+status: {}
+`
+
+const expectedGitOpsItPatch = `apiVersion: camel.apache.org/v1
+kind: Integration
+metadata:
+  name: my-it-test
+spec:
+  traits:
+    affinity:
+      nodeAffinityLabels:
+      - my-node
+    camel:
+      properties:
+      - my.property=val
+    container:
+      limitCPU: "1"
+      limitMemory: 1024Mi
+      requestCPU: "0.5"
+      requestMemory: 512Mi
+    environment:
+      vars:
+      - MY_VAR=val
+    jvm:
+      options:
+      - -XMX 123
+    mount:
+      configs:
+      - configmap:my-cm
+      - secret:my-sec
+    toleration:
+      taints:
+      - taint1:true
+status: {}
+`
+
+const allKustItContent = `apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: prod-namespace
+resources:
+- ../../../my-it-test/overlays/prod-namespace/
+`
+
+func TestIntegrationGitOps(t *testing.T) {
+	defaultIntegration, defaultKit := nominalIntegration("my-it-test")
+	defaultIntegration.Status.Traits = &v1.Traits{
+		Affinity: &trait.AffinityTrait{
+			NodeAffinityLabels: []string{"my-node"},
+		},
+		Camel: &trait.CamelTrait{
+			Properties: []string{"my.property=val"},
+		},
+		Container: &trait.ContainerTrait{
+			LimitCPU:        "1",
+			LimitMemory:     "1024Mi",
+			RequestCPU:      "0.5",
+			RequestMemory:   "512Mi",
+			Port:            2000,
+			ImagePullPolicy: corev1.PullAlways,
+		},
+		Environment: &trait.EnvironmentTrait{
+			Vars: []string{"MY_VAR=val"},
+		},
+		JVM: &trait.JVMTrait{
+			Jar:     "my.jar",
+			Options: []string{"-XMX 123"},
+		},
+		Mount: &trait.MountTrait{
+			Configs: []string{"configmap:my-cm", "secret:my-sec"},
+		},
+		Service: &trait.ServiceTrait{
+			Trait: trait.Trait{
+				Enabled: ptr.To(true),
+			},
+			Auto: ptr.To(false),
+			Annotations: map[string]string{
+				"my-annotation": "123",
+			},
+		},
+		Toleration: &trait.TolerationTrait{
+			Taints: []string{"taint1:true"},
+		},
+	}
+	srcCatalog := createTestCamelCatalog("default", v1.RuntimeProviderQuarkus, defaults.DefaultRuntimeVersion)
+	dstCatalog := createTestCamelCatalog("prod-namespace", v1.RuntimeProviderQuarkus, defaults.DefaultRuntimeVersion)
+
+	tmpDir := t.TempDir()
+
+	_, promoteCmd, _ := initializePromoteCmdOptions(t, &defaultIntegration, &defaultKit, &srcCatalog, &dstCatalog)
+	output, err := ExecuteCommand(promoteCmd, cmdPromote, "my-it-test", "--to", "prod-namespace", "--export-gitops-dir", tmpDir, "-n", "default")
+	require.NoError(t, err)
+	assert.Contains(t, output, `Exported a Kustomize based Gitops directory`)
+
+	baseIt, err := os.ReadFile(filepath.Join(tmpDir, "my-it-test", "base", "integration.yaml"))
+	require.NoError(t, err)
+	assert.Equal(t, expectedGitOpsIt, string(baseIt))
+
+	patchIt, err := os.ReadFile(filepath.Join(tmpDir, "my-it-test", "overlays", "prod-namespace", "patch-integration.yaml"))
+	require.NoError(t, err)
+	assert.Equal(t, expectedGitOpsItPatch, string(patchIt))
+
+	// Verify also the "all" profile
+	allIts, err := os.ReadFile(filepath.Join(tmpDir, "all", "overlays", "prod-namespace", "kustomization.yaml"))
+	require.NoError(t, err)
+	assert.Equal(t, allKustItContent, string(allIts))
+}
+
+const expectedGitOpsPipe = `apiVersion: camel.apache.org/v1
+kind: Pipe
+metadata:
+  annotations:
+    my-annotation: my-value
+  labels:
+    my-label: my-value
+  name: my-pipe-test
+spec:
+  sink: {}
+  source: {}
+  traits:
+    affinity:
+      nodeAffinityLabels:
+      - my-node
+    camel:
+      properties:
+      - my.property=val
+      runtimeVersion: 1.2.3
+    container:
+      image: my-special-image
+      imagePullPolicy: Always
+      limitCPU: "1"
+      limitMemory: 1024Mi
+      port: 2000
+      requestCPU: "0.5"
+      requestMemory: 512Mi
+    environment:
+      vars:
+      - MY_VAR=val
+    jvm:
+      classpath: /path/to/artifact-1/*:/path/to/artifact-2/*
+      jar: my.jar
+      options:
+      - -XMX 123
+    mount:
+      configs:
+      - configmap:my-cm
+      - secret:my-sec
+    service:
+      annotations:
+        my-annotation: "123"
+      auto: false
+      enabled: true
+    toleration:
+      taints:
+      - taint1:true
+status: {}
+`
+
+const expectedGitOpsPipePatch = `apiVersion: camel.apache.org/v1
+kind: Pipe
+metadata:
+  name: my-pipe-test
+spec:
+  sink: {}
+  source: {}
+  traits:
+    affinity:
+      nodeAffinityLabels:
+      - my-node
+    camel:
+      properties:
+      - my.property=val
+    container:
+      limitCPU: "1"
+      limitMemory: 1024Mi
+      requestCPU: "0.5"
+      requestMemory: 512Mi
+    environment:
+      vars:
+      - MY_VAR=val
+    jvm:
+      options:
+      - -XMX 123
+    mount:
+      configs:
+      - configmap:my-cm
+      - secret:my-sec
+    toleration:
+      taints:
+      - taint1:true
+status: {}
+`
+
+const allKustPipeContent = `apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: prod-namespace
+resources:
+- ../../../my-pipe-test/overlays/prod-namespace/
+`
+
+func TestPipeGitOps(t *testing.T) {
+	defaultPipe := nominalPipe("my-pipe-test")
+	defaultPipe.Annotations = map[string]string{
+		"my-annotation": "my-value",
+	}
+	defaultPipe.Labels = map[string]string{
+		"my-label": "my-value",
+	}
+	defaultIntegration, defaultKit := nominalIntegration("my-pipe-test")
+	defaultIntegration.Status.Traits = &v1.Traits{
+		Affinity: &trait.AffinityTrait{
+			NodeAffinityLabels: []string{"my-node"},
+		},
+		Camel: &trait.CamelTrait{
+			Properties: []string{"my.property=val"},
+		},
+		Container: &trait.ContainerTrait{
+			LimitCPU:        "1",
+			LimitMemory:     "1024Mi",
+			RequestCPU:      "0.5",
+			RequestMemory:   "512Mi",
+			Port:            2000,
+			ImagePullPolicy: corev1.PullAlways,
+		},
+		Environment: &trait.EnvironmentTrait{
+			Vars: []string{"MY_VAR=val"},
+		},
+		JVM: &trait.JVMTrait{
+			Jar:     "my.jar",
+			Options: []string{"-XMX 123"},
+		},
+		Mount: &trait.MountTrait{
+			Configs: []string{"configmap:my-cm", "secret:my-sec"},
+		},
+		Service: &trait.ServiceTrait{
+			Trait: trait.Trait{
+				Enabled: ptr.To(true),
+			},
+			Auto: ptr.To(false),
+			Annotations: map[string]string{
+				"my-annotation": "123",
+			},
+		},
+		Toleration: &trait.TolerationTrait{
+			Taints: []string{"taint1:true"},
+		},
+	}
+	srcCatalog := createTestCamelCatalog("default", v1.RuntimeProviderQuarkus, defaults.DefaultRuntimeVersion)
+	dstCatalog := createTestCamelCatalog("prod-namespace", v1.RuntimeProviderQuarkus, defaults.DefaultRuntimeVersion)
+
+	tmpDir := t.TempDir()
+
+	_, promoteCmd, _ := initializePromoteCmdOptions(t, &defaultPipe, &defaultIntegration, &defaultKit, &srcCatalog, &dstCatalog)
+	output, err := ExecuteCommand(promoteCmd, cmdPromote, "my-pipe-test", "--to", "prod-namespace", "--export-gitops-dir", tmpDir, "-n", "default")
+	require.NoError(t, err)
+	assert.Contains(t, output, `Exported a Kustomize based Gitops directory`)
+
+	baseIt, err := os.ReadFile(filepath.Join(tmpDir, "my-pipe-test", "base", "pipe.yaml"))
+	require.NoError(t, err)
+	assert.Equal(t, expectedGitOpsPipe, string(baseIt))
+
+	patchPipe, err := os.ReadFile(filepath.Join(tmpDir, "my-pipe-test", "overlays", "prod-namespace", "patch-pipe.yaml"))
+	require.NoError(t, err)
+	assert.Equal(t, expectedGitOpsPipePatch, string(patchPipe))
+
+	// Verify also the "all" profile
+	allPipes, err := os.ReadFile(filepath.Join(tmpDir, "all", "overlays", "prod-namespace", "kustomization.yaml"))
+	require.NoError(t, err)
+	assert.Equal(t, allKustPipeContent, string(allPipes))
+}

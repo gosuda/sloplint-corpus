@@ -1,0 +1,303 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+#![expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    clippy::let_underscore_untyped,
+    reason = "test code discards the results that it does not assert on, reuses names for each step, \
+              and drops the values that it does not check with `let _`"
+)]
+
+use super::*;
+use crate::commit_batch::{encode_commit_batch, encode_commit_reply_batch};
+use crate::shards_table::PapayaShardsTable;
+use crate::{
+    PartitionConsensusConfig, Receiver, ReplicaTopology, ShardIdentity, shard_mesh_channels,
+};
+use consensus::{
+    ConsensusClock, GroupConfiguration, Learner, LearnerSet, LocalPipeline, PlaneKind, ReplicaSet,
+    Sequencer as _, StateTransferStage, TimeoutManager,
+};
+use iggy_binary_protocol::{
+    CommitEntry, CommitReplyEntry, DoViewChangeHeader, HeartbeatState, StartViewChangeHeader,
+    StartViewHeader,
+};
+use iggy_common::{IggyByteSize, PartitionStats, StorageIncarnation, variadic};
+use journal::prepare_journal::PrepareJournal;
+use journal::superblock::{PingPongSuperblock, SuperblockContents};
+use message_bus::{BusMessage, SendError};
+use metadata::impls::metadata::{IggySnapshot, PartitionPlacementView, StreamsFrontend};
+use metadata::stm::stream::Streams;
+use metadata::stm::user::Users;
+use metadata::{IggyMetadata, MuxStateMachine};
+use partitions::{IggyPartitions, PartitionPathLayout, PartitionsConfig};
+use server_common::MESSAGE_ALIGN;
+use server_common::iobuf::Frozen;
+use server_common::sharding::{METADATA_GROUP, PartitionLocation, ShardId};
+use std::cell::{Cell, RefCell};
+use std::pin::pin;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::task::Poll;
+
+mod admission;
+mod handoffs;
+mod probes;
+mod reports;
+mod rounds;
+
+/// How long one credit of fresh evidence keeps partition admission open.
+const FRESHNESS_WINDOW: Duration =
+    HEARTBEAT_TIMEOUT.saturating_add(metadata::AppliedFrontier::PARTITION_FRESHNESS_MARGIN);
+
+const CLUSTER: u128 = 7;
+
+const REPLICAS: u8 = 3;
+const METADATA_VIEW: u32 = 3;
+const PARTITION_VIEW: u32 = 4;
+const CREATED_REVISION: u64 = 11;
+const COMMITTED: u64 = 13;
+/// The primary of `PARTITION_VIEW`.
+const SOURCE: u8 = 1;
+const TARGET: u8 = 2;
+const NONCE: u128 = 17;
+const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Default)]
+struct RecordingBus {
+    sent: RefCell<Vec<(u8, PrimaryRebalanceHeader)>>,
+    now: Cell<Option<Instant>>,
+    disconnected: Cell<bool>,
+    /// A mask of the nodes whose link is down.
+    links_down: Cell<u32>,
+}
+
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "the bus records each frame in memory, so its sends have nothing to await"
+)]
+impl MessageBus for RecordingBus {
+    fn monotonic_now(&self) -> Instant {
+        self.now.get().unwrap_or_else(Instant::now)
+    }
+
+    fn track_background(&self, _handle: message_bus::JoinHandle<()>) {}
+
+    async fn send_to_client(
+        &self,
+        _client_id: u128,
+        _data: impl Into<BusMessage>,
+    ) -> Result<(), SendError> {
+        panic!("readiness exchange must not send client traffic");
+    }
+
+    async fn send_to_replica(
+        &self,
+        replica: u8,
+        frame: Frozen<MESSAGE_ALIGN>,
+    ) -> Result<(), SendError> {
+        if self.disconnected.get() {
+            return Err(SendError::ReplicaNotConnected(replica));
+        }
+        assert_eq!(frame.len(), HEADER_SIZE);
+        let mut message = Message::<PrimaryRebalanceHeader>::new(HEADER_SIZE);
+        message.as_mut_slice().copy_from_slice(frame.as_slice());
+        message.header().validate().unwrap();
+        message.header().verify_frame().unwrap();
+        self.sent.borrow_mut().push((replica, *message.header()));
+        Ok(())
+    }
+
+    fn set_connection_lost_fn(&self, _callback: message_bus::ConnectionLostFn) {}
+    fn set_replica_forward_fn(&self, _callback: message_bus::ReplicaForwardFn) {}
+
+    fn replica_is_up(&self, replica: u8) -> bool {
+        self.links_down.get() & (1 << replica) == 0
+    }
+}
+
+type TestShard<SB = PingPongSuperblock> = IggyShard<
+    Rc<RecordingBus>,
+    PrepareJournal,
+    IggySnapshot,
+    MuxStateMachine<variadic!(Users, Streams)>,
+    PapayaShardsTable,
+    SB,
+>;
+
+fn owner() -> (TestShard, Receiver<ShardFrame>) {
+    owner_with_superblock(None)
+}
+
+fn owner_with_superblock<SB: SuperblockStore>(
+    superblock: Option<Rc<SB>>,
+) -> (TestShard<SB>, Receiver<ShardFrame>) {
+    owner_at(superblock, 0, REPLICAS, METADATA_VIEW)
+}
+
+fn owner_at<SB: SuperblockStore>(
+    superblock: Option<Rc<SB>>,
+    replica: u8,
+    replica_count: u8,
+    view: u32,
+) -> (TestShard<SB>, Receiver<ShardFrame>) {
+    let bus = Rc::new(RecordingBus::default());
+    bus.now.set(Some(Instant::now()));
+    let mut consensus = VsrConsensus::new(
+        CLUSTER,
+        replica,
+        replica_count,
+        METADATA_GROUP,
+        Rc::clone(&bus),
+        LocalPipeline::new(),
+    );
+    consensus.set_view(view);
+    consensus.init();
+    owner_of(bus, consensus, superblock)
+}
+
+/// A shard 0 around a metadata `consensus` that already holds its view.
+fn owner_of<SB: SuperblockStore>(
+    bus: Rc<RecordingBus>,
+    consensus: VsrConsensus<Rc<RecordingBus>>,
+    superblock: Option<Rc<SB>>,
+) -> (TestShard<SB>, Receiver<ShardFrame>) {
+    let replica = consensus.node_id();
+    let replica_count = consensus.replica_count();
+    let segment_size = IggyByteSize::from(1_048_576_u64);
+    let partitions = IggyPartitions::new(
+        ShardId::new(0),
+        PartitionsConfig {
+            messages_required_to_save: 100,
+            size_of_messages_required_to_save: segment_size,
+            validate_checksum: true,
+            segment_size,
+            preallocate_segments: false,
+            key_context: Arc::default(),
+            path_layout: PartitionPathLayout::default(),
+        },
+    );
+    let metadata = IggyMetadata::new(
+        Some(consensus),
+        None,
+        None,
+        superblock,
+        MuxStateMachine::<variadic!(Users, Streams)>::default(),
+        None,
+    )
+    .with_applied_frontier(Arc::new(
+        metadata::AppliedFrontier::default()
+            .with_partition_freshness(bus.monotonic_now(), HEARTBEAT_TIMEOUT),
+    ));
+    let mut shard = TestShard::<SB>::without_inbox(
+        ShardIdentity::new(0, "primary-rebalance-test".to_owned()),
+        Rc::clone(&bus),
+        metadata,
+        partitions,
+        PapayaShardsTable::new(),
+        PartitionConsensusConfig::new(CLUSTER, ReplicaTopology::new(replica, replica_count), bus),
+    );
+    let (senders, mut inboxes, _reply_inboxes) = shard_mesh_channels(1, 1, 1);
+    shard.attach_senders(senders);
+    (shard, inboxes[0].take().unwrap())
+}
+
+fn arm<SB: SuperblockStore>(shard: &TestShard<SB>, phase: MovePhase) -> PrimaryRebalanceHeader {
+    let namespace = IggyNamespace::new(1, 1, 0);
+    // The coordinator names the source and target from the committed members.
+    shard.plane.metadata().mux_stm.streams().seed_namespace(
+        namespace,
+        namespace.inner(),
+        PARTITION_VIEW,
+    );
+    let consensus = shard.plane.metadata().consensus.as_ref().unwrap();
+    let mut probe = probe_header(consensus, NONCE);
+    probe.namespace = namespace.inner();
+    probe.created_revision = CREATED_REVISION;
+    probe.partition_view = PARTITION_VIEW;
+    probe.commit = COMMITTED;
+    probe.kind = if phase == MovePhase::Capture {
+        PrimaryRebalanceKind::SourceProbe
+    } else {
+        PrimaryRebalanceKind::PartitionProbe
+    };
+    *shard.primary_rebalance.borrow_mut() = PrimaryRebalance {
+        view: Some(METADATA_VIEW),
+        peers: vec![Peer::default(); usize::from(REPLICAS)],
+        eligible: vec![true; usize::from(REPLICAS)],
+        backoffs: vec![TargetBackoff::default(); usize::from(REPLICAS)],
+        pending: BTreeMap::from([(
+            namespace,
+            PendingMove {
+                plan: PartitionPrimaryTransfer {
+                    namespace,
+                    created_revision: CREATED_REVISION,
+                    configuration_epoch: 0,
+                    view: PARTITION_VIEW,
+                    target: TARGET,
+                },
+                probe,
+                phase,
+                since: Instant::now(),
+            },
+        )]),
+        ..PrimaryRebalance::default()
+    };
+    probe.kind = if phase == MovePhase::Capture {
+        PrimaryRebalanceKind::SourceReply
+    } else {
+        PrimaryRebalanceKind::PartitionReply
+    };
+    probe.replica = if phase == MovePhase::Capture {
+        consensus.primary_index(PARTITION_VIEW)
+    } else {
+        TARGET
+    };
+    probe.ready = 1;
+    probe
+}
+
+/// Ticks the coordinator at `at` with every peer freshly ready, so only the
+/// pending move can change.
+async fn tick_with_ready_peers(shard: &TestShard, at: Instant) {
+    for peer in &mut shard.primary_rebalance.borrow_mut().peers {
+        peer.ready_at = Some(at);
+    }
+    shard.bus.now.set(Some(at));
+    shard.tick_primary_rebalance().await;
+}
+
+fn suspect_primary(group: u64, view: u32) -> MessageBag {
+    vote_of_node_1(group, 0, view)
+}
+
+fn vote_of_node_1(group: u64, partition_incarnation: u64, view: u32) -> MessageBag {
+    MessageBag::StartViewChange(
+        Message::<StartViewChangeHeader>::new(HEADER_SIZE).transmute_header(
+            |_, header: &mut StartViewChangeHeader| {
+                header.cluster = CLUSTER;
+                header.group = group;
+                header.partition_incarnation = partition_incarnation;
+                header.view = view;
+                header.replica = 1;
+                header.command = Command::StartViewChange;
+                header.size = u32::try_from(HEADER_SIZE).unwrap();
+            },
+        ),
+    )
+}

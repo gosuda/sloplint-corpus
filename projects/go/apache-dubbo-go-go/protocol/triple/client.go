@@ -1,0 +1,386 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package triple
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"strings"
+	"time"
+)
+
+import (
+	"github.com/dubbogo/gost/log/logger"
+
+	"github.com/dustin/go-humanize"
+
+	"github.com/quic-go/quic-go"
+	"github.com/quic-go/quic-go/http3"
+
+	"golang.org/x/net/http2"
+
+	grpc_health_v1 "google.golang.org/grpc/health/grpc_health_v1"
+)
+
+import (
+	"dubbo.apache.org/dubbo-go/v3/common"
+	"dubbo.apache.org/dubbo-go/v3/common/constant"
+	"dubbo.apache.org/dubbo-go/v3/global"
+	"dubbo.apache.org/dubbo-go/v3/protocol/triple/internal/http3config"
+	tri "dubbo.apache.org/dubbo-go/v3/protocol/triple/triple_protocol"
+	"dubbo.apache.org/dubbo-go/v3/serialization"
+	dubbotls "dubbo.apache.org/dubbo-go/v3/tls"
+)
+
+const (
+	httpPrefix  string = "http://"
+	httpsPrefix string = "https://"
+)
+
+// clientManager owns the service-level Triple clients used by unary, streaming,
+// and health-check calls for a Reference.
+type clientManager struct {
+	resources    *serialization.Resources
+	releaseCodec func() error
+	isIDL        bool
+	triClient    *tri.Client
+	healthClient *tri.Client
+}
+
+func (cm *clientManager) callUnary(ctx context.Context, method string, req, resp any, responseHeader, responseTrailer *http.Header) error {
+	triReq := tri.NewRequest(req)
+	triResp := tri.NewResponse(resp)
+	err := cm.triClient.CallUnary(ctx, triReq, method, triResp)
+	if responseHeader != nil {
+		*responseHeader = triResp.Header().Clone()
+	}
+	if responseTrailer != nil {
+		*responseTrailer = triResp.Trailer().Clone()
+	}
+	return err
+}
+
+func (cm *clientManager) callClientStream(ctx context.Context, method string) (any, error) {
+	stream, err := cm.triClient.CallClientStream(ctx, method)
+	if err != nil {
+		return nil, err
+	}
+	return stream, nil
+}
+
+func (cm *clientManager) callServerStream(ctx context.Context, method string, req any) (any, error) {
+	triReq := tri.NewRequest(req)
+	stream, err := cm.triClient.CallServerStream(ctx, triReq, method)
+	if err != nil {
+		return nil, err
+	}
+	return stream, nil
+}
+
+func (cm *clientManager) callBidiStream(ctx context.Context, method string) (any, error) {
+	stream, err := cm.triClient.CallBidiStream(ctx, method)
+	if err != nil {
+		return nil, err
+	}
+	return stream, nil
+}
+
+func (cm *clientManager) close() error {
+	if cm.releaseCodec != nil {
+		return cm.releaseCodec()
+	}
+	return cm.resources.Close()
+}
+
+// newClientManager resolves URL and global Triple settings, then builds the
+// service and health clients that share one HTTP transport.
+func newClientManager(url *common.URL) (*clientManager, error) {
+	initialized := false
+	codecOpts, isIDL, resources, release, codecErr := acquireClientSerialization(url)
+	if codecErr != nil {
+		return nil, codecErr
+	}
+	defer func() {
+		if !initialized {
+			_ = release()
+		}
+	}()
+	var cliOpts []tri.ClientOption
+
+	cliOpts = append(cliOpts, codecOpts...)
+
+	// Apply the call timeout configured on the reference URL.
+	timeout := url.GetParamDuration(constant.TimeoutKey, "")
+	cliOpts = append(cliOpts, tri.WithTimeout(timeout))
+
+	// Pass group and version through request headers for service selection.
+	group := url.GetParam(constant.GroupKey, "")
+	version := url.GetParam(constant.VersionKey, "")
+	cliOpts = append(cliOpts, tri.WithGroup(group), tri.WithVersion(version))
+
+	// TODO(DMwangnima): support OpenTracing
+
+	// Resolve TLS first because HTTP/2 and HTTP/3 transport setup depends on it.
+	var (
+		tlsFlag bool
+		tlsConf *global.TLSConfig
+		cfg     *tls.Config
+		err     error
+	)
+
+	tlsConfRaw, ok := url.GetAttribute(constant.TLSConfigKey)
+	if ok {
+		tlsConf, ok = tlsConfRaw.(*global.TLSConfig)
+		if !ok {
+			return nil, errors.New("TRIPLE clientManager initialized the TLSConfig configuration failed")
+		}
+	}
+	if dubbotls.IsClientTLSValid(tlsConf) {
+		cfg, err = dubbotls.GetClientTlSConfig(tlsConf)
+		if err != nil {
+			return nil, err
+		}
+		if cfg != nil {
+			logger.Info("[Triple][Client] triple clientManager initialized the TLSConfig configuration")
+			tlsFlag = true
+		}
+	}
+
+	var tripleConf *global.TripleConfig
+
+	tripleConfRaw, ok := url.GetAttribute(constant.TripleConfigKey)
+	if ok {
+		tripleConf = tripleConfRaw.(*global.TripleConfig)
+	}
+
+	if tripleConf != nil {
+		switch tripleConf.WireProtocol {
+		case "", "grpc":
+		case "triple":
+			cliOpts = append(cliOpts, tri.WithTriple())
+		default:
+			return nil, fmt.Errorf("unsupported triple wire protocol %q", tripleConf.WireProtocol)
+		}
+	}
+	// Resolve keepalive and size-limit options before choosing the transport.
+	clientKeepAliveOpts, keepAliveInterval, keepAliveTimeout, keepAliveErr := resolveClientKeepAliveOptions(url, tripleConf)
+	if keepAliveErr != nil {
+		logger.Errorf("[Triple][Client] genKeepAliveOpts failed, err=%v", keepAliveErr)
+		return nil, keepAliveErr
+	}
+	cliOpts = append(cliOpts, clientKeepAliveOpts...)
+
+	// The unary fast path is on by default, so only an explicit opt-out needs
+	// an option. It routes unary calls through unaryFastPathCall on both the
+	// gRPC and the Triple (connect) wire formats; streaming calls always use
+	// duplexHTTPCall.
+	// A nil UnaryFastPath means the field was not explicitly set, so the
+	// default (enabled) applies.
+	if tripleConf != nil && tripleConf.UnaryFastPath != nil && !*tripleConf.UnaryFastPath {
+		cliOpts = append(cliOpts, tri.WithoutUnaryFastPath())
+	}
+
+	// Write buffering is on by default. It covers every call routed through
+	// duplexHTTPCall: streaming calls on both the gRPC and the Triple (connect)
+	// wire formats, and unary calls that don't take the fast path.
+	// A nil WriteBuffering means the field was not explicitly set, so the
+	// default (enabled) applies.
+	if tripleConf != nil && tripleConf.WriteBuffering != nil && !*tripleConf.WriteBuffering {
+		cliOpts = append(cliOpts, tri.WithoutWriteBuffering())
+	}
+
+	// Build the HTTP transport used by the Triple client.
+	var transport http.RoundTripper
+
+	var callProtocol string
+	if tripleConf != nil && tripleConf.Http3 != nil && tripleConf.Http3.Enable {
+		callProtocol = constant.CallHTTP2AndHTTP3
+	} else {
+		// HTTP default type is HTTP/2.
+		callProtocol = constant.CallHTTP2
+	}
+
+	switch callProtocol {
+	case constant.CallHTTP:
+		// Backward compatibility path for callers that still request HTTP/1.1.
+		// Triple itself requires HTTP/2 or HTTP/3 trailer support, so HTTP/1.1
+		// callers use the Triple (connect) protocol, which does not rely on
+		// trailers.
+		transport = &http.Transport{
+			TLSClientConfig: cfg,
+		}
+		cliOpts = append(cliOpts, tri.WithTriple())
+	case constant.CallHTTP2:
+		// HTTP/2 transport only configures keepalive (ReadIdleTimeout/PingTimeout) and TLS;
+		// All other knobs keep the http2.Transport defaults.
+		if tlsFlag {
+			transport = &http2.Transport{
+				TLSClientConfig: cfg,
+				ReadIdleTimeout: keepAliveInterval,
+				PingTimeout:     keepAliveTimeout,
+				DialTLSContext: func(ctx context.Context, network, addr string, tlsConfig *tls.Config) (net.Conn, error) {
+					return (&tls.Dialer{Config: tlsConfig}).DialContext(ctx, network, addr)
+				},
+			}
+		} else {
+			transport = &http2.Transport{
+				DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
+					return (&net.Dialer{}).DialContext(ctx, network, addr)
+				},
+				AllowHTTP:       true,
+				ReadIdleTimeout: keepAliveInterval,
+				PingTimeout:     keepAliveTimeout,
+			}
+		}
+	case constant.CallHTTP3:
+		if !tlsFlag {
+			return nil, fmt.Errorf("TRIPLE http3 client must have TLS config, but TLS config is nil")
+		}
+
+		var http3Config *global.Http3Config
+		if tripleConf != nil {
+			http3Config = tripleConf.Http3
+		}
+		quicConfig, configErr := http3config.NewQUICConfig(http3Config, &quic.Config{
+			KeepAlivePeriod: keepAliveInterval,
+			MaxIdleTimeout:  keepAliveTimeout,
+		})
+		if configErr != nil {
+			return nil, configErr
+		}
+
+		transport = &http3.Transport{
+			TLSClientConfig: cfg,
+			QUICConfig:      quicConfig,
+		}
+		logger.Info("[Triple][Client] triple http3 client transport init successfully")
+	case constant.CallHTTP2AndHTTP3:
+		if !tlsFlag {
+			return nil, fmt.Errorf("TRIPLE HTTP/2 and HTTP/3 client must have TLS config, but TLS config is nil")
+		}
+
+		var http3Config *global.Http3Config
+		if tripleConf != nil {
+			http3Config = tripleConf.Http3
+		}
+
+		// Dual transport lets the client negotiate HTTP/2 or HTTP/3 with the
+		// same URL and keepalive settings.
+		dualTransport, configErr := newDualTransport(cfg, http3Config, keepAliveInterval, keepAliveTimeout)
+		if configErr != nil {
+			return nil, configErr
+		}
+		transport = dualTransport
+		logger.Info("[Triple][Client] triple HTTP/2 and HTTP/3 client transport init successfully")
+	default:
+		return nil, fmt.Errorf("unsupported http protocol: %s", callProtocol)
+	}
+
+	httpClient := &http.Client{
+		Transport: transport,
+	}
+
+	var baseTriURL string
+	baseTriURL = strings.TrimPrefix(url.Location, httpPrefix)
+	baseTriURL = strings.TrimPrefix(baseTriURL, httpsPrefix)
+	if tlsFlag {
+		baseTriURL = httpsPrefix + baseTriURL
+	} else {
+		baseTriURL = httpPrefix + baseTriURL
+	}
+
+	triURL, err := joinPath(baseTriURL, url.Interface())
+	if err != nil {
+		return nil, fmt.Errorf("JoinPath failed for base %s, interface %s", baseTriURL, url.Interface())
+	}
+
+	triClient := tri.NewClient(httpClient, triURL, cliOpts...)
+	healthURL, err := joinPath(baseTriURL, constant.HealthCheckServiceInterface)
+	if err != nil {
+		return nil, fmt.Errorf("JoinPath failed for base %s, health interface %s", baseTriURL, constant.HealthCheckServiceInterface)
+	}
+	healthClient := tri.NewClient(httpClient, healthURL, tri.WithTimeout(timeout))
+
+	initialized = true
+	return &clientManager{
+		resources:    resources,
+		releaseCodec: release,
+		isIDL:        isIDL,
+		triClient:    triClient,
+		healthClient: healthClient,
+	}, nil
+}
+
+func (cm *clientManager) callHealthWatch(ctx context.Context, service string) (*tri.ServerStreamForClient, error) {
+	if cm.healthClient == nil {
+		return nil, errors.New("triple health client is not initialized")
+	}
+	req := tri.NewRequest(&grpc_health_v1.HealthCheckRequest{Service: service})
+	stream, err := cm.healthClient.CallServerStream(ctx, req, "Watch")
+	if err != nil {
+		return nil, err
+	}
+	return stream, nil
+}
+
+func resolveClientKeepAliveOptions(url *common.URL, tripleConf *global.TripleConfig) ([]tri.ClientOption, time.Duration, time.Duration, error) {
+	var clientKeepAliveOpts []tri.ClientOption
+
+	// Apply client message-size limits from URL compatibility parameters.
+	maxCallRecvMsgSize := constant.DefaultMaxCallRecvMsgSize
+	if recvMsgSize, err := humanize.ParseBytes(url.GetParam(constant.MaxCallRecvMsgSize, "")); err == nil && recvMsgSize > 0 {
+		maxCallRecvMsgSize = int(recvMsgSize)
+	}
+	clientKeepAliveOpts = append(clientKeepAliveOpts, tri.WithReadMaxBytes(maxCallRecvMsgSize))
+	maxCallSendMsgSize := constant.DefaultMaxCallSendMsgSize
+	if sendMsgSize, err := humanize.ParseBytes(url.GetParam(constant.MaxCallSendMsgSize, "")); err == nil && sendMsgSize > 0 {
+		maxCallSendMsgSize = int(sendMsgSize)
+	}
+	clientKeepAliveOpts = append(clientKeepAliveOpts, tri.WithSendMaxBytes(maxCallSendMsgSize))
+
+	// Set keepalive interval and keepalive timeout
+	// Compatibility: read the legacy URL keepalive parameters.
+	// TODO: remove KeepAliveInterval and KeepAliveTimeout in version 4.0.0.
+	keepAliveInterval := url.GetParamDuration(constant.KeepAliveInterval, constant.DefaultKeepAliveInterval)
+	keepAliveTimeout := url.GetParamDuration(constant.KeepAliveTimeout, constant.DefaultKeepAliveTimeout)
+
+	if tripleConf == nil {
+		return clientKeepAliveOpts, keepAliveInterval, keepAliveTimeout, nil
+	}
+
+	var parseErr error
+
+	if tripleConf.KeepAliveInterval != "" {
+		keepAliveInterval, parseErr = time.ParseDuration(tripleConf.KeepAliveInterval)
+		if parseErr != nil {
+			return nil, 0, 0, parseErr
+		}
+	}
+	if tripleConf.KeepAliveTimeout != "" {
+		keepAliveTimeout, parseErr = time.ParseDuration(tripleConf.KeepAliveTimeout)
+		if parseErr != nil {
+			return nil, 0, 0, parseErr
+		}
+	}
+
+	return clientKeepAliveOpts, keepAliveInterval, keepAliveTimeout, nil
+}

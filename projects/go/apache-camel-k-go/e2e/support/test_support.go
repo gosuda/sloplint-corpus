@@ -1,0 +1,2281 @@
+//go:build integration
+// +build integration
+
+// To enable compilation of this file in Goland, go to "Settings -> Go -> Vendoring & Build Tags -> Custom Tags" and add "integration"
+
+/*
+Licensed to the Apache Software Foundation (ASF) under one or more
+contributor license agreements.  See the NOTICE file distributed with
+this work for additional information regarding copyright ownership.
+The ASF licenses this file to You under the Apache License, Version 2.0
+(the "License"); you may not use this file except in compliance with
+the License.  You may obtain a copy of the License at
+
+   http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package support
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"sort"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/onsi/gomega"
+	"github.com/onsi/gomega/format"
+
+	"github.com/spf13/cobra"
+	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/runtime/serializer"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/rest"
+	"k8s.io/utils/ptr"
+	gwv1 "sigs.k8s.io/gateway-api/apis/v1"
+
+	ctrl "sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/apiutil"
+	"sigs.k8s.io/controller-runtime/pkg/log/zap"
+
+	"github.com/apache/camel-k/v2/e2e/support/util"
+	v1 "github.com/apache/camel-k/v2/pkg/apis/camel/v1"
+	kedav1alpha1 "github.com/apache/camel-k/v2/pkg/apis/duck/keda/v1alpha1"
+	servingv1 "github.com/apache/camel-k/v2/pkg/apis/duck/knative/serving/v1"
+	"github.com/apache/camel-k/v2/pkg/client"
+	"github.com/apache/camel-k/v2/pkg/cmd"
+	"github.com/apache/camel-k/v2/pkg/platform"
+	v2util "github.com/apache/camel-k/v2/pkg/util"
+	"github.com/apache/camel-k/v2/pkg/util/defaults"
+	"github.com/apache/camel-k/v2/pkg/util/log"
+	"github.com/apache/camel-k/v2/pkg/util/openshift"
+	"github.com/apache/camel-k/v2/pkg/util/patch"
+	configv1 "github.com/openshift/api/config/v1"
+	projectv1 "github.com/openshift/api/project/v1"
+	routev1 "github.com/openshift/api/route/v1"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
+)
+
+const kubeConfigEnvVar = "KUBECONFIG"
+const registrySecret = "ck-dev-registry"
+
+var TestDefaultNamespace = "default"
+
+var TestTimeoutShort = 1 * time.Minute
+var TestTimeoutMedium = 3 * time.Minute
+var TestTimeoutLong = 5 * time.Minute
+
+// TestTimeoutVeryLong should be used only for testing native builds.
+var TestTimeoutVeryLong = 15 * time.Minute
+
+var testContext = context.TODO()
+var testClient client.Client
+var cmdMutex = sync.Mutex{}
+
+func init() {
+	// This line prevents controller-runtime from complaining about log.SetLogger never being called
+	logf.SetLogger(zap.New(zap.UseDevMode(true)))
+}
+
+// Only panic the test if absolutely necessary and there is
+// no test locus. In most cases, the test should fail gracefully
+// using the test locus to error out and fail now.
+func failTest(t *testing.T, err error) {
+	if t != nil {
+		t.Helper()
+		t.Error(err)
+		t.FailNow()
+	} else {
+		panic(err)
+	}
+}
+
+func TestContext() context.Context {
+	return testContext
+}
+
+func TestClient(t *testing.T) client.Client {
+	if testClient != nil {
+		return testClient
+	}
+
+	var err error
+	testClient, err = NewTestClient()
+	if err != nil {
+		failTest(t, err)
+	}
+	return testClient
+}
+
+func RefreshClient(t *testing.T) client.Client {
+
+	var err error
+	testClient, err = NewTestClient()
+	if err != nil {
+		failTest(t, err)
+	}
+	testContext = context.TODO()
+	return testClient
+}
+
+func init() {
+	// Register some resources used in e2e tests only
+	client.FastMapperAllowedAPIGroups["coordination.k8s.io"] = true
+	client.FastMapperAllowedAPIGroups["project.openshift.io"] = true
+	client.FastMapperAllowedAPIGroups["route.openshift.io"] = true
+	client.FastMapperAllowedAPIGroups["eventing.knative.dev"] = true
+	client.FastMapperAllowedAPIGroups["messaging.knative.dev"] = true
+	client.FastMapperAllowedAPIGroups["serving.knative.dev"] = true
+	client.FastMapperAllowedAPIGroups["operators.coreos.com"] = true
+	client.FastMapperAllowedAPIGroups["config.openshift.io"] = true
+	client.FastMapperAllowedAPIGroups["policy"] = true
+	client.FastMapperAllowedAPIGroups["keda.sh"] = true
+
+	var err error
+
+	// Timeouts
+	var duration time.Duration
+	if value, ok := os.LookupEnv("CAMEL_K_TEST_TIMEOUT_SHORT"); ok {
+		if duration, err = time.ParseDuration(value); err == nil {
+			TestTimeoutShort = duration
+		} else {
+			fmt.Printf("Can't parse CAMEL_K_TEST_TIMEOUT_SHORT. Using default value: %s", TestTimeoutShort)
+		}
+	}
+
+	if value, ok := os.LookupEnv("CAMEL_K_TEST_TIMEOUT_MEDIUM"); ok {
+		if duration, err = time.ParseDuration(value); err == nil {
+			TestTimeoutMedium = duration
+		} else {
+			fmt.Printf("Can't parse CAMEL_K_TEST_TIMEOUT_MEDIUM. Using default value: %s", TestTimeoutMedium)
+		}
+	}
+
+	if value, ok := os.LookupEnv("CAMEL_K_TEST_TIMEOUT_LONG"); ok {
+		if duration, err = time.ParseDuration(value); err == nil {
+			TestTimeoutLong = duration
+		} else {
+			fmt.Printf("Can't parse CAMEL_K_TEST_TIMEOUT_LONG. Using default value: %s", TestTimeoutLong)
+		}
+	}
+
+	if value, ok := os.LookupEnv("CAMEL_K_TEST_TIMEOUT_VERY_LONG"); ok {
+		if duration, err = time.ParseDuration(value); err == nil {
+			TestTimeoutVeryLong = duration
+		} else {
+			fmt.Printf("Can't parse CAMEL_K_TEST_TIMEOUT_VERY_LONG. Using default value: %s", TestTimeoutVeryLong)
+		}
+	}
+
+	// Gomega settings
+	gomega.SetDefaultEventuallyTimeout(TestTimeoutShort)
+	// Disable object truncation on test results
+	format.MaxLength = 0
+}
+
+func NewTestClient() (client.Client, error) {
+	return client.NewOutOfClusterClient(os.Getenv(kubeConfigEnvVar))
+}
+
+func Kamel(t *testing.T, ctx context.Context, args ...string) *cobra.Command {
+	return KamelWithContext(t, ctx, args...)
+}
+
+func KamelRun(t *testing.T, ctx context.Context, namespace string, args ...string) *cobra.Command {
+	return KamelRunWithID(t, ctx, platform.DefaultPlatformName, namespace, args...)
+}
+
+func KamelRunWithID(t *testing.T, ctx context.Context, operatorID string, namespace string, args ...string) *cobra.Command {
+	return kamelRunWithContext(t, ctx, operatorID, namespace, args...)
+}
+
+func kamelRunWithContext(t *testing.T, ctx context.Context, operatorID string, namespace string, args ...string) *cobra.Command {
+	if os.Getenv("E2E_TEST_REGISTRY_SECRET_COPY") == "true" {
+		args = append(args, "-t", "pull-secret.secret-name="+registrySecret)
+	}
+	return kamelCommandWithContext(t, ctx, "run", operatorID, namespace, args...)
+}
+
+func KamelBind(t *testing.T, ctx context.Context, namespace string, args ...string) *cobra.Command {
+	return KamelBindWithID(t, ctx, platform.DefaultPlatformName, namespace, args...)
+}
+
+func KamelBindWithID(t *testing.T, ctx context.Context, operatorID string, namespace string, args ...string) *cobra.Command {
+	return kamelBindWithContext(t, ctx, operatorID, namespace, args...)
+}
+
+func kamelBindWithContext(t *testing.T, ctx context.Context, operatorID string, namespace string, args ...string) *cobra.Command {
+	return kamelCommandWithContext(t, ctx, "bind", operatorID, namespace, args...)
+}
+
+func kamelCommandWithContext(t *testing.T, ctx context.Context, command string, operatorID string, namespace string, args ...string) *cobra.Command {
+	// Avoid concurrent access to the CLI
+	cmdMutex.Lock()
+	defer cmdMutex.Unlock()
+
+	cmdArgs := []string{command, "-n", namespace}
+	if operatorID != platform.DefaultPlatformName {
+		cmdArgs = append(cmdArgs, "--operator-id", operatorID)
+	}
+	cmdArgs = append(cmdArgs, args...)
+	return KamelWithContext(t, ctx, cmdArgs...)
+}
+
+func KamelWithContext(t *testing.T, ctx context.Context, args ...string) *cobra.Command {
+	var c *cobra.Command
+	var err error
+
+	c, args, err = cmd.NewKamelWithModelineCommand(ctx, append([]string{"kamel"}, args...))
+
+	if err != nil {
+		failTest(t, err)
+	}
+
+	c.SetArgs(args)
+
+	return c
+}
+
+func Make(t *testing.T, rule string, args ...string) *exec.Cmd {
+	return makeWithContext(t, rule, args...)
+}
+
+func makeWithContext(t *testing.T, rule string, args ...string) *exec.Cmd {
+	defaultDir := "."
+	makeDir := os.Getenv("CAMEL_K_TEST_MAKE_DIR")
+	if makeDir == "" {
+		makeDir = defaultDir
+	} else if makeDir != defaultDir {
+		fmt.Printf("Using alternative make directory on path: %s\n", makeDir)
+	}
+
+	if fi, e := os.Stat(makeDir); e != nil && os.IsNotExist(e) {
+		failTest(t, e)
+	} else if !fi.Mode().IsDir() {
+		failTest(t, e)
+	}
+
+	args = append([]string{"-C", makeDir, rule}, args...)
+	fmt.Println("Running make with arguments:", args)
+	return exec.Command("make", args...)
+}
+
+func Kubectl(args ...string) *exec.Cmd {
+	return kubectlWithContext(args...)
+}
+
+func kubectlWithContext(args ...string) *exec.Cmd {
+	return exec.Command("kubectl", args...)
+}
+
+func IntegrationLogs(t *testing.T, ctx context.Context, ns, name string) func() string {
+	return func() string {
+		pod := IntegrationPod(t, ctx, ns, name)()
+		if pod == nil {
+			return ""
+		}
+
+		options := corev1.PodLogOptions{
+			TailLines: ptr.To(int64(100)),
+		}
+
+		for _, container := range pod.Status.ContainerStatuses {
+			if !container.Ready || container.State.Waiting != nil {
+				// avoid logs watch fail due to container creating state
+				return ""
+			}
+		}
+
+		if len(pod.Spec.Containers) > 1 {
+			options.Container = pod.Spec.Containers[0].Name
+		}
+
+		return Logs(t, ctx, ns, pod.Name, options)()
+	}
+}
+
+func LastIntegrationCronLogs(t *testing.T, ctx context.Context, ns, name string) func() string {
+	return func() string {
+		pod := LastIntegrationCronPod(t, ctx, ns, name)()
+		if pod == nil {
+			return ""
+		}
+
+		options := corev1.PodLogOptions{
+			TailLines: ptr.To(int64(100)),
+		}
+
+		if len(pod.Spec.Containers) > 1 {
+			options.Container = pod.Spec.Containers[0].Name
+		}
+
+		return Logs(t, ctx, ns, pod.Name, options)()
+	}
+}
+
+func LastIntegrationCronPod(t *testing.T, ctx context.Context, ns string, name string) func() *corev1.Pod {
+	return func() *corev1.Pod {
+		pods := IntegrationPodsSucceeded(t, ctx, ns, name)()
+		if len(pods) == 0 {
+			return nil
+		}
+
+		sort.SliceStable(pods, func(i, j int) bool {
+			return pods[i].GetCreationTimestamp().Time.After(pods[j].GetCreationTimestamp().Time)
+		})
+		return &pods[0]
+	}
+}
+
+func OperatorLogs(t *testing.T, ctx context.Context, ns string) func() string {
+	return func() string {
+		pod := OperatorPod(t, ctx, ns)()
+		if pod == nil {
+			return ""
+		}
+
+		options := corev1.PodLogOptions{
+			TailLines: ptr.To(int64(200)),
+		}
+
+		for _, container := range pod.Status.ContainerStatuses {
+			if !container.Ready || container.State.Waiting != nil {
+				// avoid logs watch fail due to container creating state
+				return ""
+			}
+		}
+
+		if len(pod.Spec.Containers) > 1 {
+			options.Container = pod.Spec.Containers[0].Name
+		}
+
+		return Logs(t, ctx, ns, pod.Name, options)()
+	}
+}
+
+// TailedLogs Retrieve the Logs from the Pod defined by its name in the given namespace ns. The number of lines numLines from the end of the logs to show.
+func TailedLogs(t *testing.T, ctx context.Context, ns, name string, numLines int64) func() string {
+	return func() string {
+		options := corev1.PodLogOptions{
+			TailLines: ptr.To(numLines),
+		}
+
+		return Logs(t, ctx, ns, name, options)()
+	}
+}
+
+func Logs(t *testing.T, ctx context.Context, ns, podName string, options corev1.PodLogOptions) func() string {
+	return func() string {
+		byteReader, err := TestClient(t).CoreV1().Pods(ns).GetLogs(podName, &options).Stream(ctx)
+		if err != nil {
+			log.Error(err, "Error while reading container logs")
+			return ""
+		}
+		defer func() {
+			if err := byteReader.Close(); err != nil {
+				log.Error(err, "Error closing the stream")
+			}
+		}()
+
+		logBytes, err := io.ReadAll(byteReader)
+		if err != nil {
+			log.Error(err, "Error while reading container logs")
+			return ""
+		}
+		return string(logBytes)
+	}
+}
+
+func StructuredLogs(t *testing.T, ctx context.Context, ns, podName string, options *corev1.PodLogOptions, ignoreParseErrors bool) ([]util.LogEntry, error) {
+	stream, err := TestClient(t).CoreV1().Pods(ns).GetLogs(podName, options).Stream(ctx)
+	if err != nil {
+		msg := "Error while reading container logs"
+		log.Error(err, msg)
+		return nil, fmt.Errorf("%s: %w\n", msg, err)
+	}
+	defer func() {
+		if err := stream.Close(); err != nil {
+			log.Error(err, "Error closing the stream")
+		}
+	}()
+
+	entries := make([]util.LogEntry, 0)
+	scanner := bufio.NewScanner(stream)
+	for scanner.Scan() {
+		entry := util.LogEntry{}
+		t := scanner.Text()
+		err := json.Unmarshal([]byte(t), &entry)
+		if err != nil {
+			if ignoreParseErrors {
+				fmt.Printf("Warning: Ignoring parse error for logging line: %q\n", t)
+				continue
+			} else {
+				msg := fmt.Sprintf("Unable to parse structured content: %s", t)
+				log.Error(err, msg)
+				return nil, fmt.Errorf("%s %w\n", msg, err)
+			}
+		}
+
+		entries = append(entries, entry)
+	}
+
+	if err := scanner.Err(); err != nil {
+		msg := "Error while scanning container logs"
+		log.Error(err, msg)
+		return nil, fmt.Errorf("%s %w\n", msg, err)
+	}
+
+	if len(entries) == 0 {
+		msg := "Error fetched zero log entries"
+		log.Error(err, msg)
+		return nil, fmt.Errorf("%s %w\n", msg, err)
+	}
+
+	return entries, nil
+}
+
+func IntegrationPodPhase(t *testing.T, ctx context.Context, ns string, name string) func() corev1.PodPhase {
+	return func() corev1.PodPhase {
+		pod := IntegrationPod(t, ctx, ns, name)()
+		if pod == nil {
+			return ""
+		}
+		return pod.Status.Phase
+	}
+}
+
+func IntegrationPodImage(t *testing.T, ctx context.Context, ns string, name string) func() string {
+	return func() string {
+		pod := IntegrationPod(t, ctx, ns, name)()
+		if pod == nil || len(pod.Spec.Containers) == 0 {
+			return ""
+		}
+		return pod.Spec.Containers[0].Image
+	}
+}
+
+func IntegrationPod(t *testing.T, ctx context.Context, ns string, name string) func() *corev1.Pod {
+	return func() *corev1.Pod {
+		pods := IntegrationPods(t, ctx, ns, name)()
+		if len(pods) == 0 {
+			return nil
+		}
+
+		sort.SliceStable(pods, func(i, j int) bool {
+			return pods[i].GetCreationTimestamp().Time.After(pods[j].GetCreationTimestamp().Time)
+		})
+		return &pods[0]
+	}
+}
+
+func IntegrationPodHas(t *testing.T, ctx context.Context, ns string, name string, predicate func(pod *corev1.Pod) bool) func() bool {
+	return func() bool {
+		pod := IntegrationPod(t, ctx, ns, name)()
+		if pod == nil {
+			return false
+		}
+		return predicate(pod)
+	}
+}
+
+func IntegrationPods(t *testing.T, ctx context.Context, ns string, name string) func() []corev1.Pod {
+	return func() []corev1.Pod {
+		lst := corev1.PodList{
+			TypeMeta: metav1.TypeMeta{
+				Kind:       "Pod",
+				APIVersion: corev1.SchemeGroupVersion.String(),
+			},
+		}
+		err := TestClient(t).List(ctx, &lst,
+			ctrl.InNamespace(ns),
+			ctrl.MatchingLabels{
+				v1.IntegrationLabel: name,
+			})
+		if err != nil {
+			failTest(t, err)
+		}
+		return lst.Items
+	}
+}
+
+func IntegrationPodsSucceeded(t *testing.T, ctx context.Context, ns string, name string) func() []corev1.Pod {
+	return func() []corev1.Pod {
+		pods := IntegrationPods(t, ctx, ns, name)
+
+		completedPods := []corev1.Pod{}
+		for _, pod := range pods() {
+			if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
+				completedPods = append(completedPods, pod)
+			}
+		}
+
+		return completedPods
+	}
+}
+
+func IntegrationPodsNumbers(t *testing.T, ctx context.Context, ns string, name string) func() *int32 {
+	return func() *int32 {
+		i := int32(len(IntegrationPods(t, ctx, ns, name)()))
+		return &i
+	}
+}
+
+func IntegrationSpecReplicas(t *testing.T, ctx context.Context, ns string, name string) func() *int32 {
+	return func() *int32 {
+		it := Integration(t, ctx, ns, name)()
+		if it == nil {
+			return nil
+		}
+		return it.Spec.Replicas
+	}
+}
+
+func IntegrationGeneration(t *testing.T, ctx context.Context, ns string, name string) func() *int64 {
+	return func() *int64 {
+		it := Integration(t, ctx, ns, name)()
+		if it == nil {
+			return nil
+		}
+		return &it.Generation
+	}
+}
+
+func IntegrationObservedGeneration(t *testing.T, ctx context.Context, ns string, name string) func() *int64 {
+	return func() *int64 {
+		it := Integration(t, ctx, ns, name)()
+		if it == nil {
+			return nil
+		}
+		return &it.Status.ObservedGeneration
+	}
+}
+
+func IntegrationStatusReplicas(t *testing.T, ctx context.Context, ns string, name string) func() *int32 {
+	return func() *int32 {
+		it := Integration(t, ctx, ns, name)()
+		if it == nil {
+			return nil
+		}
+		return it.Status.Replicas
+	}
+}
+
+func IntegrationStatusImage(t *testing.T, ctx context.Context, ns string, name string) func() string {
+	return func() string {
+		it := Integration(t, ctx, ns, name)()
+		if it == nil {
+			return ""
+		}
+		return it.Status.Image
+	}
+}
+
+func IntegrationCondition(t *testing.T, ctx context.Context, ns string, name string, conditionType v1.IntegrationConditionType) func() *v1.IntegrationCondition {
+	return func() *v1.IntegrationCondition {
+		it := Integration(t, ctx, ns, name)()
+		if it == nil {
+			return nil
+		}
+		return it.Status.GetCondition(conditionType)
+	}
+}
+
+func IntegrationConditionReason(c *v1.IntegrationCondition) string {
+	if c == nil {
+		return ""
+	}
+	return c.Reason
+}
+
+func IntegrationConditionMessage(c *v1.IntegrationCondition) string {
+	if c == nil {
+		return ""
+	}
+	return c.Message
+}
+
+func IntegrationConditionStatus(t *testing.T, ctx context.Context, ns string, name string, conditionType v1.IntegrationConditionType) func() corev1.ConditionStatus {
+	return func() corev1.ConditionStatus {
+		c := IntegrationCondition(t, ctx, ns, name, conditionType)()
+		if c == nil {
+			return "Unknown"
+		}
+		return c.Status
+	}
+}
+
+func AssignIntegrationToOperator(t *testing.T, ctx context.Context, ns, name, operator string) error {
+	it := Integration(t, ctx, ns, name)()
+	if it == nil {
+		return fmt.Errorf("cannot assign integration %q to operator: integration not found", name)
+	}
+
+	it.SetOperatorID(operator)
+	return TestClient(t).Update(ctx, it)
+}
+
+func Annotations(object metav1.Object) map[string]string {
+	return object.GetAnnotations()
+}
+
+func IntegrationSpec(it *v1.Integration) *v1.IntegrationSpec {
+	return &it.Spec
+}
+
+func Nodes(t *testing.T, ctx context.Context) func() []corev1.Node {
+	return func() []corev1.Node {
+		nodes := &corev1.NodeList{
+			TypeMeta: metav1.TypeMeta{
+				Kind:       "NodeList",
+				APIVersion: corev1.SchemeGroupVersion.String(),
+			},
+		}
+		if err := TestClient(t).List(ctx, nodes); err != nil {
+			failTest(t, err)
+		}
+		return nodes.Items
+	}
+}
+
+func Node(t *testing.T, ctx context.Context, name string) func() *corev1.Node {
+	return func() *corev1.Node {
+		node := &corev1.Node{
+			TypeMeta: metav1.TypeMeta{
+				Kind:       "Node",
+				APIVersion: corev1.SchemeGroupVersion.String(),
+			},
+			ObjectMeta: metav1.ObjectMeta{
+				Name: name,
+			},
+		}
+		err := TestClient(t).Get(ctx, ctrl.ObjectKeyFromObject(node), node)
+		if err != nil {
+			failTest(t, err)
+		}
+		return node
+	}
+}
+
+func Service(t *testing.T, ctx context.Context, ns string, name string) func() *corev1.Service {
+	return func() *corev1.Service {
+		svc := corev1.Service{}
+		key := ctrl.ObjectKey{
+			Namespace: ns,
+			Name:      name,
+		}
+		err := TestClient(t).Get(ctx, key, &svc)
+		if err != nil && k8serrors.IsNotFound(err) {
+			return nil
+		} else if err != nil {
+			failTest(t, err)
+		}
+		return &svc
+	}
+}
+
+// ServicesByType Find the service in the given namespace with the given type
+func ServicesByType(t *testing.T, ctx context.Context, ns string, svcType corev1.ServiceType) func() []corev1.Service {
+	return func() []corev1.Service {
+		svcs := []corev1.Service{}
+
+		svcList, err := TestClient(t).CoreV1().Services(ns).List(ctx, metav1.ListOptions{})
+		if err != nil && k8serrors.IsNotFound(err) {
+			return svcs
+		} else if err != nil {
+			failTest(t, err)
+		}
+
+		if len(svcList.Items) == 0 {
+			return svcs
+		}
+
+		for _, svc := range svcList.Items {
+			if svc.Spec.Type == svcType {
+				svcs = append(svcs, svc)
+			}
+		}
+
+		return svcs
+	}
+}
+
+func Route(t *testing.T, ctx context.Context, ns string, name string) func() *routev1.Route {
+	return func() *routev1.Route {
+		route := routev1.Route{}
+		key := ctrl.ObjectKey{
+			Namespace: ns,
+			Name:      name,
+		}
+		err := TestClient(t).Get(ctx, key, &route)
+		if err != nil && k8serrors.IsNotFound(err) {
+			return nil
+		} else if err != nil {
+			failTest(t, err)
+		}
+		return &route
+	}
+}
+
+func RouteFull(t *testing.T, ctx context.Context, ns string, name string) func() *routev1.Route {
+	return func() *routev1.Route {
+		answer := routev1.Route{
+			TypeMeta: metav1.TypeMeta{
+				Kind:       "Route",
+				APIVersion: servingv1.SchemeGroupVersion.String(),
+			},
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: ns,
+				Name:      name,
+			},
+		}
+		key := ctrl.ObjectKey{
+			Namespace: ns,
+			Name:      name,
+		}
+		err := TestClient(t).Get(ctx, key, &answer)
+		if err != nil && k8serrors.IsNotFound(err) {
+			return nil
+		} else if err != nil {
+			failTest(t, err)
+		}
+		return &answer
+	}
+}
+
+func RouteStatus(t *testing.T, ctx context.Context, ns string, name string) func() string {
+	return func() string {
+		route := Route(t, ctx, ns, name)()
+		if route == nil || len(route.Status.Ingress) == 0 {
+			return ""
+		}
+		return string(route.Status.Ingress[0].Conditions[0].Status)
+	}
+}
+
+func IntegrationCronJob(t *testing.T, ctx context.Context, ns string, name string) func() *batchv1.CronJob {
+	return func() *batchv1.CronJob {
+		lst := batchv1.CronJobList{
+			TypeMeta: metav1.TypeMeta{
+				Kind:       "CronJob",
+				APIVersion: batchv1.SchemeGroupVersion.String(),
+			},
+		}
+		if err := TestClient(t).List(ctx, &lst,
+			ctrl.InNamespace(ns),
+			ctrl.MatchingLabels{
+				"camel.apache.org/integration": name,
+			}); err != nil {
+			failTest(t, err)
+		}
+		if len(lst.Items) == 0 {
+			return nil
+		}
+		return &lst.Items[0]
+	}
+}
+
+func Integrations(t *testing.T, ctx context.Context, ns string) func() *v1.IntegrationList {
+	return func() *v1.IntegrationList {
+		lst := v1.NewIntegrationList()
+		if err := TestClient(t).List(ctx, &lst, ctrl.InNamespace(ns)); err != nil {
+			failTest(t, err)
+		}
+
+		return &lst
+	}
+}
+
+func NumIntegrations(t *testing.T, ctx context.Context, ns string) func() int {
+	return func() int {
+		lst := Integrations(t, ctx, ns)()
+		return len(lst.Items)
+	}
+}
+
+func Integration(t *testing.T, ctx context.Context, ns string, name string) func() *v1.Integration {
+	return func() *v1.Integration {
+		it := v1.NewIntegration(ns, name)
+		key := ctrl.ObjectKey{
+			Namespace: ns,
+			Name:      name,
+		}
+		if err := TestClient(t).Get(ctx, key, &it); err != nil && !k8serrors.IsNotFound(err) {
+			failTest(t, err)
+		} else if err != nil && k8serrors.IsNotFound(err) {
+			return nil
+		}
+		return &it
+	}
+}
+
+func IntegrationVersion(t *testing.T, ctx context.Context, ns string, name string) func() string {
+	return func() string {
+		it := Integration(t, ctx, ns, name)()
+		if it == nil {
+			return ""
+		}
+		return it.Status.Version
+	}
+}
+
+func IntegrationTraitProfile(t *testing.T, ctx context.Context, ns string, name string) func() v1.TraitProfile {
+	return func() v1.TraitProfile {
+		it := Integration(t, ctx, ns, name)()
+		if it == nil {
+			return ""
+		}
+		return it.Status.Profile
+	}
+}
+
+func IntegrationPhase(t *testing.T, ctx context.Context, ns string, name string) func() v1.IntegrationPhase {
+	return func() v1.IntegrationPhase {
+		it := Integration(t, ctx, ns, name)()
+		if it == nil {
+			return ""
+		}
+		return it.Status.Phase
+	}
+}
+
+func IntegrationStatusCapabilities(t *testing.T, ctx context.Context, ns string, name string) func() []string {
+	return func() []string {
+		it := Integration(t, ctx, ns, name)()
+		if it == nil {
+			return nil
+		}
+		return it.Status.Capabilities
+	}
+}
+
+func IntegrationKitName(t *testing.T, ctx context.Context, ns string, name string) func() string {
+	return func() string {
+		it := Integration(t, ctx, ns, name)()
+		if it == nil {
+			return ""
+		}
+		if it.Status.IntegrationKit == nil {
+			return ""
+		}
+		return it.Status.IntegrationKit.Name
+	}
+}
+
+func IntegrationKitNamespace(t *testing.T, ctx context.Context, integrationNamespace string, name string) func() string {
+	return func() string {
+		it := Integration(t, ctx, integrationNamespace, name)()
+		if it == nil {
+			return ""
+		}
+		if it.Status.IntegrationKit == nil {
+			return ""
+		}
+		return it.Status.IntegrationKit.Namespace
+	}
+}
+
+func IntegrationKitLayout(t *testing.T, ctx context.Context, ns string, name string) func() string {
+	return func() string {
+		it := Integration(t, ctx, ns, name)()
+		if it == nil {
+			return ""
+		}
+		if it.Status.IntegrationKit == nil {
+			return ""
+		}
+		kit := Kit(t, ctx, it.Status.IntegrationKit.Namespace, it.Status.IntegrationKit.Name)()
+		return kit.Labels[v1.IntegrationKitLayoutLabel]
+	}
+}
+
+func IntegrationKitStatusPhase(t *testing.T, ctx context.Context, ns string, name string) func() v1.IntegrationKitPhase {
+	return func() v1.IntegrationKitPhase {
+		it := Integration(t, ctx, ns, name)()
+		if it == nil {
+			return v1.IntegrationKitPhaseNone
+		}
+		if it.Status.IntegrationKit == nil {
+			return v1.IntegrationKitPhaseNone
+		}
+		kit := Kit(t, ctx, it.Status.IntegrationKit.Namespace, it.Status.IntegrationKit.Name)()
+		return kit.Status.Phase
+	}
+}
+
+func Kit(t *testing.T, ctx context.Context, ns, name string) func() *v1.IntegrationKit {
+	return func() *v1.IntegrationKit {
+		kit := v1.NewIntegrationKit(ns, name)
+		if err := TestClient(t).Get(ctx, ctrl.ObjectKeyFromObject(kit), kit); err != nil && !k8serrors.IsNotFound(err) {
+			failTest(t, err)
+		} else if err != nil && k8serrors.IsNotFound(err) {
+			return nil
+		}
+		return kit
+	}
+}
+
+func KitPhase(t *testing.T, ctx context.Context, ns, name string) func() v1.IntegrationKitPhase {
+	return func() v1.IntegrationKitPhase {
+		kit := Kit(t, ctx, ns, name)()
+		if kit == nil {
+			return v1.IntegrationKitPhaseNone
+		}
+		return kit.Status.Phase
+	}
+}
+
+func KitImage(t *testing.T, ctx context.Context, ns, name string) func() string {
+	return func() string {
+		kit := Kit(t, ctx, ns, name)()
+		if kit == nil {
+			return ""
+		}
+		return kit.Status.Image
+	}
+}
+
+func KitRootImage(t *testing.T, ctx context.Context, ns, name string) func() string {
+	return func() string {
+		kit := Kit(t, ctx, ns, name)()
+		if kit == nil {
+			return ""
+		}
+		return kit.Status.RootImage
+	}
+}
+
+func PatchIntegration(t *testing.T, ctx context.Context, ns string, name string, mutate func(it *v1.Integration)) error {
+	it := Integration(t, ctx, ns, name)()
+	if it == nil {
+		return fmt.Errorf("no integration named %s found", name)
+	}
+	target := it.DeepCopy()
+	mutate(target)
+	p, err := patch.MergePatch(it, target)
+	if err != nil {
+		return err
+	} else if len(p) == 0 {
+		return nil
+	}
+	return TestClient(t).Patch(ctx, target, ctrl.RawPatch(types.MergePatchType, p))
+}
+
+func ScaleIntegration(t *testing.T, ctx context.Context, ns string, name string, replicas int32) error {
+	return PatchIntegration(t, ctx, ns, name, func(it *v1.Integration) {
+		it.Spec.Replicas = &replicas
+	})
+}
+
+func Pipe(t *testing.T, ctx context.Context, ns string, name string) func() *v1.Pipe {
+	return func() *v1.Pipe {
+		klb := v1.NewPipe(ns, name)
+		key := ctrl.ObjectKey{
+			Namespace: ns,
+			Name:      name,
+		}
+		if err := TestClient(t).Get(ctx, key, &klb); err != nil && !k8serrors.IsNotFound(err) {
+			failTest(t, err)
+		} else if err != nil && k8serrors.IsNotFound(err) {
+			return nil
+		}
+		return &klb
+	}
+}
+
+func PipePhase(t *testing.T, ctx context.Context, ns string, name string) func() v1.PipePhase {
+	return func() v1.PipePhase {
+		klb := Pipe(t, ctx, ns, name)()
+		if klb == nil {
+			return ""
+		}
+		return klb.Status.Phase
+	}
+}
+
+func PipeSpecReplicas(t *testing.T, ctx context.Context, ns string, name string) func() *int32 {
+	return func() *int32 {
+		klb := Pipe(t, ctx, ns, name)()
+		if klb == nil {
+			return nil
+		}
+		return klb.Spec.Replicas
+	}
+}
+
+func PipeStatusReplicas(t *testing.T, ctx context.Context, ns string, name string) func() *int32 {
+	return func() *int32 {
+		klb := Pipe(t, ctx, ns, name)()
+		if klb == nil {
+			return nil
+		}
+		return klb.Status.Replicas
+	}
+}
+
+func PipeCondition(t *testing.T, ctx context.Context, ns string, name string, conditionType v1.PipeConditionType) func() *v1.PipeCondition {
+	return func() *v1.PipeCondition {
+		kb := Pipe(t, ctx, ns, name)()
+		if kb == nil {
+			return nil
+		}
+		c := kb.Status.GetCondition(conditionType)
+		if c == nil {
+			return nil
+		}
+		return c
+	}
+}
+
+func PipeConditionStatusExtract(c *v1.PipeCondition) corev1.ConditionStatus {
+	if c == nil {
+		return ""
+	}
+	return c.Status
+}
+
+func PipeConditionReason(c *v1.PipeCondition) string {
+	if c == nil {
+		return ""
+	}
+	return c.Reason
+}
+
+func PipeConditionMessage(c *v1.PipeCondition) string {
+	if c == nil {
+		return ""
+	}
+	return c.Message
+}
+
+func PipeConditionStatus(t *testing.T, ctx context.Context, ns string, name string, conditionType v1.PipeConditionType) func() corev1.ConditionStatus {
+	return func() corev1.ConditionStatus {
+		klb := Pipe(t, ctx, ns, name)()
+		if klb == nil {
+			return "PipeMissing"
+		}
+		c := klb.Status.GetCondition(conditionType)
+		if c == nil {
+			return "ConditionMissing"
+		}
+		return c.Status
+	}
+}
+
+func UpdatePipe(t *testing.T, ctx context.Context, ns string, name string, upd func(it *v1.Pipe)) error {
+	klb := Pipe(t, ctx, ns, name)()
+	if klb == nil {
+		return fmt.Errorf("no Pipe named %s found", name)
+	}
+	target := klb.DeepCopy()
+	upd(target)
+	// For some reason, full patch fails on some clusters
+	p, err := patch.MergePatch(klb, target)
+	if err != nil {
+		return err
+	} else if len(p) == 0 {
+		return nil
+	}
+	return TestClient(t).Patch(ctx, target, ctrl.RawPatch(types.MergePatchType, p))
+}
+
+func ScalePipe(t *testing.T, ctx context.Context, ns string, name string, replicas int32) error {
+	return UpdatePipe(t, ctx, ns, name, func(klb *v1.Pipe) {
+		klb.Spec.Replicas = &replicas
+	})
+}
+
+func AssignPipeToOperator(t *testing.T, ctx context.Context, ns, name, operator string) error {
+	klb := Pipe(t, ctx, ns, name)()
+	if klb == nil {
+		return fmt.Errorf("cannot assign Pipe %q to operator:Pipe not found", name)
+	}
+
+	klb.SetOperatorID(operator)
+	return TestClient(t).Update(ctx, klb)
+}
+
+type KitFilter interface {
+	Match(*v1.IntegrationKit) bool
+}
+
+func KitWithPhase(phase v1.IntegrationKitPhase) KitFilter {
+	return &kitFilter{
+		filter: func(kit *v1.IntegrationKit) bool {
+			return kit.Status.Phase == phase
+		},
+	}
+}
+
+func KitWithRuntimeVersion(version string) KitFilter {
+	return &kitFilter{
+		filter: func(kit *v1.IntegrationKit) bool {
+			return kit.Status.RuntimeVersion == version
+		},
+	}
+}
+
+type kitFilter struct {
+	filter func(*v1.IntegrationKit) bool
+}
+
+func (f *kitFilter) Match(kit *v1.IntegrationKit) bool {
+	return f.filter(kit)
+}
+
+func Kits(t *testing.T, ctx context.Context, ns string, options ...interface{}) func() []v1.IntegrationKit {
+	filters := make([]KitFilter, 0)
+	listOptions := []ctrl.ListOption{ctrl.InNamespace(ns)}
+	for _, option := range options {
+		switch o := option.(type) {
+		case KitFilter:
+			filters = append(filters, o)
+		case ctrl.ListOption:
+			listOptions = append(listOptions, o)
+		default:
+			failTest(t, fmt.Errorf("unsupported kits option %q", o))
+		}
+	}
+
+	return func() []v1.IntegrationKit {
+		list := v1.NewIntegrationKitList()
+		if err := TestClient(t).List(ctx, &list, listOptions...); err != nil {
+			failTest(t, err)
+		}
+
+		var kits []v1.IntegrationKit
+	kits:
+		for _, kit := range list.Items {
+			for _, filter := range filters {
+				if !filter.Match(&kit) {
+					continue kits
+				}
+			}
+			kits = append(kits, kit)
+		}
+
+		return kits
+	}
+}
+
+func DeleteIntegrations(t *testing.T, ctx context.Context, ns string) func() (int, error) {
+	return func() (int, error) {
+		integrations := Integrations(t, ctx, ns)()
+		if len(integrations.Items) == 0 {
+			return 0, nil
+		}
+
+		if err := Kubectl("delete", "it", "--all", "-n", ns).Run(); err != nil {
+			return 0, err
+		}
+
+		return NumIntegrations(t, ctx, ns)(), nil
+	}
+}
+
+func OperatorImage(t *testing.T, ctx context.Context, ns string) func() string {
+	return func() string {
+		pod := OperatorPod(t, ctx, ns)()
+		if pod != nil {
+			if len(pod.Spec.Containers) > 0 {
+				return pod.Spec.Containers[0].Image
+			}
+		}
+		return ""
+	}
+}
+
+func OperatorPodHas(t *testing.T, ctx context.Context, ns string, predicate func(pod *corev1.Pod) bool) func() bool {
+	return func() bool {
+		pod := OperatorPod(t, ctx, ns)()
+		if pod == nil {
+			return false
+		}
+		return predicate(pod)
+	}
+}
+
+func OperatorPodPhase(t *testing.T, ctx context.Context, ns string) func() corev1.PodPhase {
+	return func() corev1.PodPhase {
+		pod := OperatorPod(t, ctx, ns)()
+		if pod == nil {
+			return ""
+		}
+		return pod.Status.Phase
+	}
+}
+
+func BuilderPod(t *testing.T, ctx context.Context, ns string, name string) func() *corev1.Pod {
+	return func() *corev1.Pod {
+		pod := corev1.Pod{
+			TypeMeta: metav1.TypeMeta{
+				Kind:       "Pod",
+				APIVersion: corev1.SchemeGroupVersion.String(),
+			},
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: ns,
+				Name:      name,
+			},
+		}
+		key := ctrl.ObjectKey{
+			Namespace: ns,
+			Name:      name,
+		}
+		if err := TestClient(t).Get(ctx, key, &pod); err != nil && k8serrors.IsNotFound(err) {
+			return nil
+		} else if err != nil {
+			log.Error(err, "Error while retrieving pod "+name)
+			return nil
+		}
+		return &pod
+	}
+}
+
+func BuilderPodPhase(t *testing.T, ctx context.Context, ns string, name string) func() corev1.PodPhase {
+	return func() corev1.PodPhase {
+		pod := BuilderPod(t, ctx, ns, name)()
+		if pod == nil {
+			return ""
+		}
+		return pod.Status.Phase
+	}
+}
+
+func BuilderPodsCount(t *testing.T, ctx context.Context, ns string) func() int {
+	return func() int {
+		lst := corev1.PodList{
+			TypeMeta: metav1.TypeMeta{
+				Kind:       "Pod",
+				APIVersion: corev1.SchemeGroupVersion.String(),
+			},
+		}
+		if err := TestClient(t).List(ctx, &lst,
+			ctrl.InNamespace(ns),
+			ctrl.MatchingLabels{
+				"camel.apache.org/component": "builder",
+			}); err != nil {
+			failTest(t, err)
+		}
+		return len(lst.Items)
+	}
+}
+
+func CreatePlainTextConfigmap(t *testing.T, ctx context.Context, ns string, name string, data map[string]string) error {
+	return CreatePlainTextConfigmapWithLabels(t, ctx, ns, name, data, map[string]string{})
+}
+
+func CreateFromFileConfigmap(t *testing.T, ctx context.Context, ns string, name string, pathToFile string) error {
+	content, _ := os.ReadFile(pathToFile)
+	filename := filepath.Base(pathToFile)
+
+	var data = make(map[string]string)
+	data[filename] = string(content)
+
+	return CreatePlainTextConfigmapWithLabels(t, ctx, ns, name, data, map[string]string{})
+}
+
+func CreatePlainTextConfigmapWithLabels(t *testing.T, ctx context.Context, ns string, name string, data map[string]string, labels map[string]string) error {
+	cm := corev1.ConfigMap{
+		TypeMeta: metav1.TypeMeta{
+			Kind:       "ConfigMap",
+			APIVersion: corev1.SchemeGroupVersion.String(),
+		},
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: ns,
+			Name:      name,
+			Labels:    labels,
+		},
+		Data: data,
+	}
+	return TestClient(t).Create(ctx, &cm)
+}
+
+func CreatePlainTextConfigmapWithOwnerRefWithLabels(t *testing.T, ctx context.Context, ns string, name string, data map[string]string, orname string, uid types.UID, labels map[string]string) error {
+	cm := corev1.ConfigMap{
+		TypeMeta: metav1.TypeMeta{
+			Kind:       "ConfigMap",
+			APIVersion: corev1.SchemeGroupVersion.String(),
+		},
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: ns,
+			Name:      name,
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion:         v1.SchemeGroupVersion.String(),
+				Kind:               "Integration",
+				Name:               orname,
+				UID:                uid,
+				Controller:         ptr.To(true),
+				BlockOwnerDeletion: ptr.To(true),
+			},
+			},
+			Labels: labels,
+		},
+		Data: data,
+	}
+	return TestClient(t).Create(ctx, &cm)
+}
+
+func UpdatePlainTextConfigmap(t *testing.T, ctx context.Context, ns string, name string, data map[string]string) error {
+	return UpdatePlainTextConfigmapWithLabels(t, ctx, ns, name, data, nil)
+}
+
+func UpdatePlainTextConfigmapWithLabels(t *testing.T, ctx context.Context, ns string, name string, data map[string]string, labels map[string]string) error {
+	cm := corev1.ConfigMap{
+		TypeMeta: metav1.TypeMeta{
+			Kind:       "ConfigMap",
+			APIVersion: corev1.SchemeGroupVersion.String(),
+		},
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: ns,
+			Name:      name,
+			Labels:    labels,
+		},
+		Data: data,
+	}
+	return TestClient(t).Update(ctx, &cm)
+}
+
+func CreateBinaryConfigmap(t *testing.T, ctx context.Context, ns string, name string, data map[string][]byte) error {
+	cm := corev1.ConfigMap{
+		TypeMeta: metav1.TypeMeta{
+			Kind:       "ConfigMap",
+			APIVersion: corev1.SchemeGroupVersion.String(),
+		},
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: ns,
+			Name:      name,
+		},
+		BinaryData: data,
+	}
+	return TestClient(t).Create(ctx, &cm)
+}
+
+func DeleteConfigmap(t *testing.T, ctx context.Context, ns string, name string) error {
+	cm := corev1.ConfigMap{
+		TypeMeta: metav1.TypeMeta{
+			Kind:       "ConfigMap",
+			APIVersion: corev1.SchemeGroupVersion.String(),
+		},
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: ns,
+			Name:      name,
+		},
+	}
+	return TestClient(t).Delete(ctx, &cm)
+}
+
+func CreatePlainTextSecret(t *testing.T, ctx context.Context, ns string, name string, data map[string]string) error {
+	return CreatePlainTextSecretWithLabels(t, ctx, ns, name, data, map[string]string{})
+}
+
+func UpdatePlainTextSecretWithLabels(t *testing.T, ctx context.Context, ns string, name string, data map[string]string, labels map[string]string) error {
+	sec := corev1.Secret{
+		TypeMeta: metav1.TypeMeta{
+			Kind:       "Secret",
+			APIVersion: corev1.SchemeGroupVersion.String(),
+		},
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: ns,
+			Name:      name,
+			Labels:    labels,
+		},
+		StringData: data,
+	}
+	return TestClient(t).Update(ctx, &sec)
+}
+
+func CreatePlainTextSecretWithLabels(t *testing.T, ctx context.Context, ns string, name string, data map[string]string, labels map[string]string) error {
+	sec := corev1.Secret{
+		TypeMeta: metav1.TypeMeta{
+			Kind:       "Secret",
+			APIVersion: corev1.SchemeGroupVersion.String(),
+		},
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: ns,
+			Name:      name,
+			Labels:    labels,
+		},
+		StringData: data,
+	}
+	return TestClient(t).Create(ctx, &sec)
+}
+
+// SecretByName Finds a secret in the given namespace by name or prefix of name
+func SecretByName(t *testing.T, ctx context.Context, ns string, prefix string) func() *corev1.Secret {
+	return func() *corev1.Secret {
+		secretList, err := TestClient(t).CoreV1().Secrets(ns).List(ctx, metav1.ListOptions{})
+		if err != nil && k8serrors.IsNotFound(err) {
+			return nil
+		} else if err != nil {
+			failTest(t, err)
+		}
+
+		if len(secretList.Items) == 0 {
+			return nil
+		}
+
+		for _, secret := range secretList.Items {
+			if strings.HasPrefix(secret.Name, prefix) {
+				return &secret
+			}
+		}
+
+		return nil
+	}
+}
+
+func DeleteSecret(t *testing.T, ctx context.Context, ns string, name string) error {
+	sec := corev1.Secret{
+		TypeMeta: metav1.TypeMeta{
+			Kind:       "Secret",
+			APIVersion: corev1.SchemeGroupVersion.String(),
+		},
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: ns,
+			Name:      name,
+		},
+	}
+	return TestClient(t).Delete(ctx, &sec)
+}
+
+func KnativeService(t *testing.T, ctx context.Context, ns string, name string) func() *servingv1.Service {
+	return func() *servingv1.Service {
+		answer := servingv1.Service{
+			TypeMeta: metav1.TypeMeta{
+				Kind:       "Service",
+				APIVersion: servingv1.SchemeGroupVersion.String(),
+			},
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: ns,
+				Name:      name,
+			},
+		}
+		key := ctrl.ObjectKey{
+			Namespace: ns,
+			Name:      name,
+		}
+		if err := TestClient(t).Get(ctx, key, &answer); err != nil && k8serrors.IsNotFound(err) {
+			return nil
+		} else if err != nil {
+			log.Errorf(err, "Error while retrieving knative service %s", name)
+			return nil
+		}
+		return &answer
+	}
+}
+
+func Deployment(t *testing.T, ctx context.Context, ns string, name string) func() *appsv1.Deployment {
+	return func() *appsv1.Deployment {
+		answer := appsv1.Deployment{
+			TypeMeta: metav1.TypeMeta{
+				Kind:       "Deployment",
+				APIVersion: appsv1.SchemeGroupVersion.String(),
+			},
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: ns,
+				Name:      name,
+			},
+		}
+		key := ctrl.ObjectKey{
+			Namespace: ns,
+			Name:      name,
+		}
+		if err := TestClient(t).Get(ctx, key, &answer); err != nil && k8serrors.IsNotFound(err) {
+			return nil
+		} else if err != nil {
+			log.Errorf(err, "Error while retrieving deployment %s", name)
+			return nil
+		}
+		return &answer
+	}
+}
+
+func DeploymentCondition(t *testing.T, ctx context.Context, ns string, name string, conditionType appsv1.DeploymentConditionType) func() appsv1.DeploymentCondition {
+	return func() appsv1.DeploymentCondition {
+		deployment := Deployment(t, ctx, ns, name)()
+
+		condition := appsv1.DeploymentCondition{
+			Status: corev1.ConditionUnknown,
+		}
+
+		for _, c := range deployment.Status.Conditions {
+			if c.Type == conditionType {
+				condition = c
+				break
+			}
+		}
+
+		return condition
+	}
+}
+
+func DeploymentUID(t *testing.T, ctx context.Context, ns string, name string) func() string {
+	return func() string {
+		return string(Deployment(t, ctx, ns, name)().GetUID())
+	}
+}
+
+func Build(t *testing.T, ctx context.Context, ns, name string) func() *v1.Build {
+	return func() *v1.Build {
+		build := v1.NewBuild(ns, name)
+		if err := TestClient(t).Get(ctx, ctrl.ObjectKeyFromObject(build), build); err != nil && k8serrors.IsNotFound(err) {
+			return nil
+		} else if err != nil && k8serrors.IsNotFound(err) && k8serrors.IsNotFound(err) {
+			return nil
+		}
+
+		return build
+	}
+}
+
+func BuildConfig(t *testing.T, ctx context.Context, ns, name string) func() v1.BuildConfiguration {
+	return func() v1.BuildConfiguration {
+		build := Build(t, ctx, ns, name)()
+		if build != nil {
+			return *build.BuilderConfiguration()
+		}
+		return v1.BuildConfiguration{}
+	}
+}
+
+func BuildPhase(t *testing.T, ctx context.Context, ns, name string) func() v1.BuildPhase {
+	return func() v1.BuildPhase {
+		build := Build(t, ctx, ns, name)()
+		if build != nil {
+			return build.Status.Phase
+		}
+		return v1.BuildPhaseNone
+	}
+}
+
+func BuildConditions(t *testing.T, ctx context.Context, ns, name string) func() []v1.BuildCondition {
+	return func() []v1.BuildCondition {
+		build := Build(t, ctx, ns, name)()
+		if build != nil && build.Status.Conditions != nil {
+			return build.Status.Conditions
+		}
+		return nil
+	}
+}
+
+func BuildCondition(t *testing.T, ctx context.Context, ns string, name string, conditionType v1.BuildConditionType) func() *v1.BuildCondition {
+	return func() *v1.BuildCondition {
+		build := Build(t, ctx, ns, name)()
+		if build != nil && build.Status.Conditions != nil {
+			return build.Status.GetCondition(conditionType)
+		}
+		return &v1.BuildCondition{}
+	}
+}
+
+func BuildFailureRecoveryAttempt(t *testing.T, ctx context.Context, ns, name string) func() int {
+	return func() int {
+		build := Build(t, ctx, ns, name)()
+		if build != nil {
+			return build.Status.Failure.Recovery.Attempt
+		}
+		return 0
+	}
+}
+
+func BuildsRunning(t *testing.T, ctx context.Context, ns string) func() int {
+	return func() int {
+		lst := v1.BuildList{}
+		if err := TestClient(t).List(ctx, &lst, ctrl.InNamespace(ns)); err != nil {
+			failTest(t, err)
+		}
+
+		running := 0
+		for _, build := range lst.Items {
+			if build.Status.Phase == v1.BuildPhaseRunning {
+				running++
+			}
+		}
+
+		return running
+	}
+}
+
+func Builds(t *testing.T, ctx context.Context, ns string) func() int {
+	return func() int {
+		lst := v1.BuildList{}
+		if err := TestClient(t).List(ctx, &lst, ctrl.InNamespace(ns)); err != nil {
+			failTest(t, err)
+		}
+
+		return len(lst.Items)
+	}
+}
+
+// newIntegrationProfileList --.
+func newIntegrationProfileList() v1.IntegrationProfileList {
+	return v1.IntegrationProfileList{
+		TypeMeta: metav1.TypeMeta{
+			APIVersion: v1.SchemeGroupVersion.String(),
+			Kind:       v1.IntegrationProfileKind,
+		},
+	}
+}
+
+func CamelCatalog(t *testing.T, ctx context.Context, ns, name string) func() *v1.CamelCatalog {
+	return func() *v1.CamelCatalog {
+		cat := v1.CamelCatalog{}
+		key := ctrl.ObjectKey{
+			Namespace: ns,
+			Name:      name,
+		}
+		if err := TestClient(t).Get(ctx, key, &cat); err != nil && !k8serrors.IsNotFound(err) {
+			failTest(t, err)
+		} else if err != nil && k8serrors.IsNotFound(err) {
+			return nil
+		}
+		return &cat
+	}
+}
+
+func IntegrationProfile(t *testing.T, ctx context.Context, ns string) func() *v1.IntegrationProfile {
+	return func() *v1.IntegrationProfile {
+		lst := newIntegrationProfileList()
+		if err := TestClient(t).List(ctx, &lst, ctrl.InNamespace(ns)); err != nil {
+			failTest(t, err)
+		}
+		if len(lst.Items) == 0 {
+			return nil
+		}
+		if len(lst.Items) > 1 {
+			failTest(t, fmt.Errorf("multiple integration profiles found in namespace %q", ns))
+		}
+		return &lst.Items[0]
+	}
+}
+
+func CreateIntegrationProfile(t *testing.T, ctx context.Context, profile *v1.IntegrationProfile) error {
+	return TestClient(t).Create(ctx, profile)
+}
+
+func UpdateIntegrationProfile(t *testing.T, ctx context.Context, ns string, upd func(ipr *v1.IntegrationProfile)) error {
+	ipr := IntegrationProfile(t, ctx, ns)()
+	if ipr == nil {
+		return fmt.Errorf("unable to locate Integration Profile in %s", ns)
+	}
+	target := ipr.DeepCopy()
+	upd(target)
+	// For some reason, full patch fails on some clusters
+	p, err := patch.MergePatch(ipr, target)
+	if err != nil {
+		return err
+	} else if len(p) == 0 {
+		return nil
+	}
+	return TestClient(t).Patch(ctx, target, ctrl.RawPatch(types.MergePatchType, p))
+}
+
+func DefaultCamelCatalogPhase(t *testing.T, ctx context.Context, ns string) func() v1.CamelCatalogPhase {
+	return func() v1.CamelCatalogPhase {
+		catalogName := fmt.Sprintf("camel-catalog-%s", strings.ToLower(defaults.CamelKRuntimeCatalogVersion))
+		c := CamelCatalog(t, ctx, ns, catalogName)()
+		if c == nil {
+			return ""
+		}
+		return c.Status.Phase
+	}
+}
+
+func CRDs(t *testing.T) func() []metav1.APIResource {
+	return func() []metav1.APIResource {
+
+		kinds := []string{
+			reflect.TypeOf(v1.Build{}).Name(),
+			reflect.TypeOf(v1.Integration{}).Name(),
+			reflect.TypeOf(v1.IntegrationKit{}).Name(),
+			reflect.TypeOf(v1.IntegrationPlatform{}).Name(),
+			reflect.TypeOf(v1.IntegrationProfile{}).Name(),
+			reflect.TypeOf(v1.Kamelet{}).Name(),
+			reflect.TypeOf(v1.Pipe{}).Name(),
+		}
+
+		versions := []string{"v1", "v1alpha1"}
+		present := []metav1.APIResource{}
+
+		for _, version := range versions {
+			lst, err := TestClient(t).Discovery().ServerResourcesForGroupVersion("camel.apache.org/" + version)
+			if err != nil && k8serrors.IsNotFound(err) {
+				return nil
+			} else if err != nil {
+				failTest(t, err)
+			}
+
+			for _, res := range lst.APIResources {
+				if strings.Contains(res.Name, "/") {
+					continue // ignore sub types like status
+				}
+
+				for _, k := range kinds {
+					if k == res.Kind {
+						present = append(present, res)
+					}
+				}
+			}
+		}
+
+		return present
+	}
+}
+
+func operatorPods(t *testing.T, ctx context.Context, ns string) []corev1.Pod {
+	lst := corev1.PodList{
+		TypeMeta: metav1.TypeMeta{
+			Kind:       "Pod",
+			APIVersion: v1.SchemeGroupVersion.String(),
+		},
+	}
+	opts := []ctrl.ListOption{
+		ctrl.MatchingLabels{
+			"camel.apache.org/component": "operator",
+		},
+	}
+	if ns != "" {
+		opts = append(opts, ctrl.InNamespace(ns))
+	}
+	if err := TestClient(t).List(ctx, &lst, opts...); err != nil {
+		failTest(t, err)
+	}
+	if len(lst.Items) == 0 {
+		return nil
+	}
+	return lst.Items
+}
+
+func OperatorPod(t *testing.T, ctx context.Context, ns string) func() *corev1.Pod {
+	return func() *corev1.Pod {
+		pods := operatorPods(t, ctx, ns)
+		if len(pods) > 0 {
+			return &pods[0]
+		}
+		return nil
+	}
+}
+
+// Return the first global operator Pod found in the cluster (if any).
+func OperatorPodGlobal(t *testing.T, ctx context.Context) func() *corev1.Pod {
+	return func() *corev1.Pod {
+		pods := operatorPods(t, ctx, "")
+		for _, pod := range pods {
+			for _, envVar := range pod.Spec.Containers[0].Env {
+				if envVar.Name == "WATCH_NAMESPACE" {
+					if envVar.Value == "" {
+						return &pod
+					}
+				}
+			}
+		}
+		return nil
+	}
+}
+
+// Pod Find one pod filtered by namespace ns and label app.kubernetes.io/name value appName.
+func Pod(t *testing.T, ctx context.Context, ns string, appName string) func() (*corev1.Pod, error) {
+	return func() (*corev1.Pod, error) {
+		lst := corev1.PodList{
+			TypeMeta: metav1.TypeMeta{
+				Kind:       "Pod",
+				APIVersion: v1.SchemeGroupVersion.String(),
+			},
+		}
+		if err := TestClient(t).List(ctx, &lst,
+			ctrl.InNamespace(ns),
+			ctrl.MatchingLabels{
+				"app.kubernetes.io/name": appName,
+			}); err != nil {
+			return nil, err
+		}
+		if len(lst.Items) == 0 {
+			return nil, nil
+		}
+		return &lst.Items[0], nil
+	}
+}
+
+func OperatorTryPodForceKill(t *testing.T, ctx context.Context, ns string, timeSeconds int) {
+	pod := OperatorPod(t, ctx, ns)()
+	if pod != nil {
+		if err := TestClient(t).Delete(ctx, pod, ctrl.GracePeriodSeconds(timeSeconds)); err != nil {
+			log.Error(err, "cannot forcefully kill the pod")
+		}
+	}
+}
+
+func ScaleOperator(t *testing.T, ctx context.Context, ns string, replicas int32) error {
+	operator, err := TestClient(t).AppsV1().Deployments(ns).Get(ctx, "camel-k-operator", metav1.GetOptions{})
+	if err != nil {
+		return err
+	}
+	operator.Spec.Replicas = &replicas
+	_, err = TestClient(t).AppsV1().Deployments(ns).Update(ctx, operator, metav1.UpdateOptions{})
+	if err != nil {
+		return err
+	}
+
+	if replicas == 0 {
+		// speedup scale down by killing the pod
+		OperatorTryPodForceKill(t, ctx, ns, 10)
+	}
+	return nil
+}
+
+func ClusterDomainName(t *testing.T, ctx context.Context) (string, error) {
+	dns := configv1.DNS{}
+	key := ctrl.ObjectKey{
+		Name: "cluster",
+	}
+	err := TestClient(t).Get(ctx, key, &dns)
+	if err != nil {
+		return "", err
+	}
+	return dns.Spec.BaseDomain, nil
+}
+
+func CreateKamelet(t *testing.T, ctx context.Context, ns string, name string, template map[string]interface{}, properties map[string]v1.JSONSchemaProp, labels map[string]string) func() error {
+	return CreateKameletWithID(t, platform.DefaultPlatformName, ctx, ns, name, template, properties, labels)
+}
+
+func CreateKameletWithID(t *testing.T, operatorID string, ctx context.Context, ns string, name string, template map[string]interface{}, properties map[string]v1.JSONSchemaProp, labels map[string]string) func() error {
+	return func() error {
+		kamelet := v1.Kamelet{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: ns,
+				Name:      name,
+				Labels:    labels,
+			},
+			Spec: v1.KameletSpec{
+				KameletSpecBase: v1.KameletSpecBase{
+					Definition: &v1.JSONSchemaProps{
+						Properties: properties,
+					},
+					Template: asTemplate(t, template),
+				},
+			},
+		}
+
+		v1.SetAnnotation(&kamelet.ObjectMeta, v1.OperatorIDAnnotation, operatorID)
+		return TestClient(t).Create(ctx, &kamelet)
+	}
+}
+
+func CreateTimerKamelet(t *testing.T, ctx context.Context, ns string, name string) func() error {
+	return CreateTimerKameletWithID(t, ctx, platform.DefaultPlatformName, ns, name)
+}
+
+func CreateTimerKameletWithID(t *testing.T, ctx context.Context, operatorID string, ns string, name string) func() error {
+	props := map[string]v1.JSONSchemaProp{
+		"message": {
+			Type: "string",
+		},
+	}
+
+	flow := map[string]interface{}{
+		"from": map[string]interface{}{
+			"uri": "timer:tick",
+			"steps": []map[string]interface{}{
+				{
+					"setBody": map[string]interface{}{
+						"constant": "{{message}}",
+					},
+				},
+				{
+					"to": "kamelet:sink",
+				},
+			},
+		},
+	}
+
+	return CreateKameletWithID(t, operatorID, ctx, ns, name, flow, props, nil)
+}
+
+func asTemplate(t *testing.T, source map[string]interface{}) *v1.Template {
+	bytes, err := json.Marshal(source)
+	if err != nil {
+		failTest(t, err)
+	}
+	return &v1.Template{
+		RawMessage: bytes,
+	}
+}
+
+func Pods(t *testing.T, ctx context.Context, ns string) func() []corev1.Pod {
+	return func() []corev1.Pod {
+		lst := corev1.PodList{
+			TypeMeta: metav1.TypeMeta{
+				Kind:       "Pod",
+				APIVersion: v1.SchemeGroupVersion.String(),
+			},
+		}
+		if err := TestClient(t).List(ctx, &lst, ctrl.InNamespace(ns)); err != nil {
+			if !k8serrors.IsUnauthorized(err) {
+				log.Error(err, "Error while listing the pods")
+			}
+			return nil
+		}
+		return lst.Items
+	}
+}
+
+func WithNewTestNamespace(t *testing.T, doRun func(context.Context, *gomega.WithT, string)) {
+	ns := NewTestNamespace(t, testContext)
+	defer deleteTestNamespace(t, testContext, ns)
+
+	invokeUserTestCode(t, testContext, ns.GetName(), doRun)
+}
+
+func WithNamedTestNamespace(t *testing.T, doRun func(context.Context, *gomega.WithT, string), namespace string) {
+	ns := NewNamedTestNamespace(t, testContext, namespace)
+	defer deleteTestNamespace(t, testContext, ns)
+
+	invokeUserTestCode(t, testContext, ns.GetName(), doRun)
+}
+
+func WithExistingNamedTestNamespace(t *testing.T, doRun func(context.Context, *gomega.WithT, string), namespace string) {
+	// Required to copy the registry secret previously set on the camel namespace
+	if os.Getenv("E2E_TEST_REGISTRY_SECRET_COPY") == "true" {
+		copySecret(t, testContext, TestClient(t), registrySecret, "camel", namespace)
+	}
+
+	invokeUserTestCode(t, testContext, namespace, doRun)
+}
+
+func invokeUserTestCode(t *testing.T, ctx context.Context, ns string, doRun func(context.Context, *gomega.WithT, string)) {
+	defer func() {
+		DumpNamespace(t, ctx, ns)
+		// Also dump the operator namespace in case it's common
+		DumpNamespace(t, ctx, "camel")
+	}()
+
+	g := gomega.NewWithT(t)
+	doRun(ctx, g, ns)
+}
+
+func deleteTestNamespace(t *testing.T, ctx context.Context, ns ctrl.Object) {
+	var oc bool
+	var err error
+	if oc, err = openshift.IsOpenShift(TestClient(t)); err != nil {
+		failTest(t, err)
+	} else if oc {
+		prj := &projectv1.Project{
+			TypeMeta: metav1.TypeMeta{
+				APIVersion: projectv1.GroupVersion.String(),
+				Kind:       "Project",
+			},
+			ObjectMeta: metav1.ObjectMeta{
+				Name: ns.GetName(),
+			},
+		}
+		if err := TestClient(t).Delete(ctx, prj); err != nil {
+			t.Logf("Warning: cannot delete test project %q", prj.Name)
+		}
+	} else {
+		if err := TestClient(t).Delete(ctx, ns); err != nil {
+			t.Logf("Warning: cannot delete test namespace %q", ns.GetName())
+		}
+	}
+
+	// Wait for all pods to be deleted
+	pods := Pods(t, ctx, ns.GetName())()
+	for i := 0; len(pods) > 0 && i < 60; i++ {
+		time.Sleep(1 * time.Second)
+		pods = Pods(t, ctx, ns.GetName())()
+	}
+	if len(pods) > 0 {
+		names := []string{}
+		for _, pod := range pods {
+			names = append(names, pod.Name)
+		}
+		t.Logf("Warning: some pods are still running in namespace %q after deletion", ns.GetName())
+		t.Logf("Warning: %d running pods: %s", len(pods), names)
+	}
+}
+
+func testNamespaceExists(t *testing.T, ctx context.Context, ns string) (bool, error) {
+	_, err := TestClient(t).CoreV1().Namespaces().Get(ctx, ns, metav1.GetOptions{})
+	if err != nil {
+		if k8serrors.IsNotFound(err) {
+			return false, nil
+		} else {
+			return false, err
+		}
+	}
+
+	return true, nil
+}
+
+func DumpNamespace(t *testing.T, ctx context.Context, ns string) {
+	if t.Failed() {
+		if err := util.Dump(ctx, TestClient(t), ns, t); err != nil {
+			t.Logf("Error while dumping namespace %s: %v\n", ns, err)
+		}
+		if err := util.DumpClusterState(ctx, TestClient(t), ns, t); err != nil {
+			t.Logf("Error while dumping cluster state: %v\n", err)
+		}
+	}
+}
+
+func NewTestNamespace(t *testing.T, ctx context.Context) ctrl.Object {
+	name := "test-" + uuid.New().String()
+
+	if exists, err := testNamespaceExists(t, ctx, name); err != nil {
+		failTest(t, err)
+	} else if exists {
+		fmt.Println("Warning: namespace ", name, " already exists so using different namespace name")
+		name = fmt.Sprintf("%s-%d", name, time.Now().Second())
+	}
+
+	return NewNamedTestNamespace(t, ctx, name)
+}
+
+func NewNamedTestNamespace(t *testing.T, ctx context.Context, name string) ctrl.Object {
+	c := TestClient(t)
+
+	var namespaceOrProject ctrl.Object
+
+	if oc, err := openshift.IsOpenShift(TestClient(t)); err != nil {
+		failTest(t, err)
+	} else if oc {
+		httpCli, err := rest.HTTPClientFor(c.GetConfig())
+		if err != nil {
+			failTest(t, err)
+		}
+		rest, err := apiutil.RESTClientForGVK(
+			schema.GroupVersionKind{Group: projectv1.GroupName, Version: projectv1.GroupVersion.Version}, false, false,
+			c.GetConfig(), serializer.NewCodecFactory(c.GetScheme()), httpCli)
+		if err != nil {
+			failTest(t, err)
+		}
+		request := &projectv1.ProjectRequest{
+			TypeMeta: metav1.TypeMeta{
+				APIVersion: projectv1.GroupVersion.String(),
+				Kind:       "ProjectRequest",
+			},
+			ObjectMeta: metav1.ObjectMeta{
+				Name: name,
+			},
+		}
+		project := &projectv1.Project{
+			TypeMeta: metav1.TypeMeta{
+				APIVersion: projectv1.GroupVersion.String(),
+				Kind:       "Project",
+			},
+		}
+		err = rest.Post().
+			Resource("projectrequests").
+			Body(request).
+			Do(ctx).
+			Into(project)
+		if err != nil {
+			failTest(t, err)
+		}
+		return project
+	} else {
+		namespace := &corev1.Namespace{
+			TypeMeta: metav1.TypeMeta{
+				APIVersion: "v1",
+				Kind:       "Namespace",
+			},
+			ObjectMeta: metav1.ObjectMeta{
+				Name: name,
+			},
+		}
+		if err := TestClient(t).Create(ctx, namespace); err != nil {
+			failTest(t, err)
+		}
+		namespaceOrProject = namespace
+	}
+
+	// Required to copy the registry secret previously set on the camel namespace
+	if os.Getenv("E2E_TEST_REGISTRY_SECRET_COPY") == "true" {
+		copySecret(t, ctx, c, registrySecret, "camel", name)
+	}
+
+	return namespaceOrProject
+}
+
+func copySecret(
+	t *testing.T,
+	ctx context.Context,
+	c client.Client,
+	secretName string,
+	sourceNamespace string,
+	targetNamespace string,
+) {
+	source := &corev1.Secret{}
+	if err := c.Get(
+		ctx,
+		types.NamespacedName{
+			Name:      secretName,
+			Namespace: sourceNamespace,
+		},
+		source,
+	); err != nil {
+		failTest(t, err)
+	}
+
+	target := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      source.Name,
+			Namespace: targetNamespace,
+		},
+		Type: source.Type,
+		Data: source.Data,
+	}
+
+	if err := c.Create(ctx, target); err != nil {
+		fmt.Println("Warning, the secret creation failed: ", err.Error())
+	}
+}
+
+func copyConfigMap(
+	t *testing.T,
+	ctx context.Context,
+	c client.Client,
+	cmName string,
+	sourceNamespace string,
+	targetNamespace string,
+) {
+	source := &corev1.ConfigMap{}
+	if err := c.Get(
+		ctx,
+		types.NamespacedName{
+			Name:      cmName,
+			Namespace: sourceNamespace,
+		},
+		source,
+	); err != nil {
+		failTest(t, err)
+	}
+
+	target := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      source.Name,
+			Namespace: targetNamespace,
+		},
+		Data: source.Data,
+	}
+
+	if err := c.Create(ctx, target); err != nil {
+		failTest(t, err)
+	}
+}
+
+func GetOutputString(command *cobra.Command) string {
+	var buf bytes.Buffer
+
+	command.SetOut(&buf)
+	command.Execute()
+
+	return buf.String()
+}
+
+func GetOutputStringAsync(cmd *cobra.Command) func() string {
+	var buffer bytes.Buffer
+	stdout := bufio.NewWriter(&buffer)
+
+	cmd.SetOut(stdout)
+	go cmd.Execute()
+
+	return func() string {
+		return buffer.String()
+	}
+}
+
+func CreateLogKamelet(t *testing.T, ctx context.Context, ns string, name string) func() error {
+	flow := map[string]interface{}{
+		"from": map[string]interface{}{
+			"uri": "kamelet:source",
+			"steps": []map[string]interface{}{
+				{
+					"to": "log:{{loggerName}}",
+				},
+			},
+		},
+	}
+
+	props := map[string]v1.JSONSchemaProp{
+		"loggerName": {
+			Type: "string",
+		},
+	}
+
+	return CreateKamelet(t, ctx, ns, name, flow, props, nil)
+}
+
+func RandomizedSuffixName(name string) string {
+	return name + strings.ToLower(v2util.RandomString(5))
+}
+
+// DefaultOperatorSecurityContext to ensure a container with low privilege and limited permissions.
+func DefaultOperatorSecurityContext() *corev1.SecurityContext {
+	sc := corev1.SecurityContext{
+		RunAsNonRoot: ptr.To(true),
+		SeccompProfile: &corev1.SeccompProfile{
+			Type: corev1.SeccompProfileTypeRuntimeDefault,
+		},
+		AllowPrivilegeEscalation: ptr.To(false),
+		Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},
+	}
+
+	return &sc
+}
+
+// ScaledObject retrieves a KEDA ScaledObject by name from a namespace.
+func ScaledObject(t *testing.T, ctx context.Context, ns, name string) func() *kedav1alpha1.ScaledObject {
+	return func() *kedav1alpha1.ScaledObject {
+		scaledObject := kedav1alpha1.ScaledObject{}
+		key := ctrl.ObjectKey{
+			Namespace: ns,
+			Name:      name,
+		}
+		if err := TestClient(t).Get(ctx, key, &scaledObject); err != nil {
+			log.Error(err, "Error while retrieving ScaledObject "+name)
+			return nil
+		}
+		return &scaledObject
+	}
+}
+
+// Gateway returns the gateway with the given name.
+func Gateway(t *testing.T, ctx context.Context, ns string, name string) func() *gwv1.Gateway {
+	return func() *gwv1.Gateway {
+		gw := gwv1.Gateway{}
+		key := ctrl.ObjectKey{
+			Namespace: ns,
+			Name:      name,
+		}
+		err := TestClient(t).Get(ctx, key, &gw)
+		if err != nil && k8serrors.IsNotFound(err) {
+			return nil
+		} else if err != nil {
+			failTest(t, err)
+		}
+
+		return &gw
+	}
+}
