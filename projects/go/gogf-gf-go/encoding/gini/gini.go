@@ -1,0 +1,118 @@
+// Copyright GoFrame Author(https://goframe.org). All Rights Reserved.
+//
+// This Source Code Form is subject to the terms of the MIT License.
+// If a copy of the MIT was not distributed with this file,
+// You can obtain one at https://github.com/gogf/gf.
+
+// Package gini provides accessing and converting for INI content.
+package gini
+
+import (
+	"bufio"
+	"bytes"
+	"fmt"
+	"math"
+	"strings"
+
+	"github.com/gogf/gf/v2/errors/gcode"
+	"github.com/gogf/gf/v2/errors/gerror"
+	"github.com/gogf/gf/v2/internal/json"
+)
+
+// Decode converts INI format to map.
+func Decode(data []byte) (res map[string]any, err error) {
+	res = make(map[string]any)
+	var (
+		scanner     = bufio.NewScanner(bytes.NewReader(data))
+		fieldMap    = make(map[string]any)
+		section     string
+		lastSection string
+		haveSection bool
+	)
+	// Scanner limits a line to 64KB by default, while ReadString had no limit.
+	scanner.Buffer(nil, math.MaxInt)
+
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if len(line) == 0 {
+			continue
+		}
+
+		if line[0] == ';' || line[0] == '#' {
+			continue
+		}
+		var (
+			sectionBeginPos = strings.Index(line, "[")
+			sectionEndPos   = strings.Index(line, "]")
+		)
+		// The end bracket must appear after the begin bracket, otherwise the
+		// section slice below panics on input like "a]b[c".
+		if sectionBeginPos >= 0 && sectionEndPos >= 2 && sectionEndPos > sectionBeginPos {
+			section = line[sectionBeginPos+1 : sectionEndPos]
+			if lastSection == "" {
+				lastSection = section
+			} else if lastSection != section {
+				lastSection = section
+				fieldMap = make(map[string]any)
+			}
+			haveSection = true
+		} else if !haveSection {
+			continue
+		}
+
+		if key, value, found := strings.Cut(line, "="); found && haveSection {
+			fieldMap[strings.TrimSpace(key)] = strings.TrimSpace(value)
+			res[section] = fieldMap
+		}
+	}
+	if err = scanner.Err(); err != nil {
+		return nil, gerror.Wrapf(err, `scanner.Scan failed`)
+	}
+
+	if !haveSection {
+		return nil, gerror.NewCode(gcode.CodeInvalidParameter, "failed to parse INI file, section not found")
+	}
+	return res, nil
+}
+
+// Encode converts map to INI format.
+func Encode(data map[string]any) (res []byte, err error) {
+	var (
+		n  int
+		w  = new(bytes.Buffer)
+		m  map[string]any
+		ok bool
+	)
+	for section, item := range data {
+		// Section key-value pairs.
+		if m, ok = item.(map[string]any); ok {
+			n, err = fmt.Fprintf(w, "[%s]\n", section)
+			if err != nil || n == 0 {
+				return nil, gerror.Wrapf(err, "w.WriteString failed")
+			}
+			for k, v := range m {
+				if n, err = fmt.Fprintf(w, "%s=%v\n", k, v); err != nil || n == 0 {
+					return nil, gerror.Wrapf(err, "w.WriteString failed")
+				}
+			}
+			continue
+		}
+		// Simple key-value pairs.
+		for k, v := range data {
+			if n, err = fmt.Fprintf(w, "%s=%v\n", k, v); err != nil || n == 0 {
+				return nil, gerror.Wrapf(err, "w.WriteString failed")
+			}
+		}
+		break
+	}
+	return w.Bytes(), nil
+}
+
+// ToJson convert INI format to JSON.
+func ToJson(data []byte) (res []byte, err error) {
+	iniMap, err := Decode(data)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(iniMap)
+}
