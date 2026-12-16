@@ -1,0 +1,40 @@
+package com.google.devtools.ksp.gradle.utils
+
+import com.android.build.api.AndroidPluginVersion
+import org.gradle.api.Project
+
+fun Project.getAgpVersion(): AndroidPluginVersion? = try {
+    this.extensions
+        .findByType(com.android.build.api.variant.AndroidComponentsExtension::class.java)
+        ?.pluginVersion
+} catch (e: NoClassDefFoundError) {
+    // AGP not applied
+    null
+} catch (e: Exception) {
+    // Perhaps a version of AGP before pluginVersion API was added.
+    null
+}
+
+fun Project.isAgpBuiltInKotlinUsed() = isKotlinBaseApiPluginApplied() && isKotlinAndroidPluginApplied().not()
+
+fun checkMinimumAgpVersion(pluginVersion: AndroidPluginVersion) {
+    if (pluginVersion < MINIMUM_SUPPORTED_AGP_VERSION) {
+        throw RuntimeException(
+            "The minimum supported AGP version is ${MINIMUM_SUPPORTED_AGP_VERSION.version}. " +
+                "Please upgrade the AGP version in your project."
+        )
+    }
+}
+
+fun Project.canUseInternalKspApis(): Boolean {
+    val agpVersion = project.getAgpVersion() ?: return false
+    return agpVersion >= AndroidPluginVersion(9, 0, 0).alpha(14)
+}
+
+/**
+ * Defines the minimum supported Android Gradle Plugin (AGP) version.
+ *
+ * KSP aims to support AGP versions released approximately within the last year
+ * from the current KSP release date.
+ */
+val MINIMUM_SUPPORTED_AGP_VERSION = AndroidPluginVersion(8, 12, 0)

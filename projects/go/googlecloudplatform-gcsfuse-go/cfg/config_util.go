@@ -1,0 +1,138 @@
+// Copyright 2024 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package cfg
+
+import (
+	"fmt"
+	"os"
+	"runtime"
+	"strings"
+	"time"
+)
+
+// Rapid bucket defaults (zonal, Rapid Cache Ultra)
+const (
+	rapidMaxBackground    = 192
+	zonalMaxReadAheadKb   = 16 * 1024 // 16 MiB
+	rcuMaxReadAheadKb     = 64 * 1024 // 64 MiB
+	rapidMaxRequestSizeKb = 1024      // 1 MiB
+)
+
+// Non-rapid bucket defaults (flat, hierarchical)
+const (
+	nonRapidMaxBackground    = 96
+	nonRapidMaxReadAheadKb   = 128 * 1024 // 128 MiB
+	nonRapidMaxRequestSizeKb = 16 * 1024  // 16 MiB
+)
+
+var kernelPageSize int = os.Getpagesize()
+
+func (bt BucketType) DefaultFuseMaxRequestSizeKb() int {
+	if bt.IsRapid() {
+		return rapidMaxRequestSizeKb
+	}
+	return nonRapidMaxRequestSizeKb
+}
+
+// MaxPagesForRequestSizeKb converts a request size in KiB to the number of kernel pages.
+func MaxPagesForRequestSizeKb(requestSizeKb int) int {
+	return ((requestSizeKb * 1024) + kernelPageSize - 1) / kernelPageSize
+}
+
+func (bt BucketType) DefaultMaxBackground() int {
+	limit := nonRapidMaxBackground
+	if bt.IsRapid() {
+		limit = rapidMaxBackground
+	}
+	return min(max(12, 2*runtime.NumCPU()), limit)
+}
+
+func DefaultCongestionThreshold(maxBackground int64) int64 {
+	return (3 * maxBackground) / 4
+}
+
+func (bt BucketType) DefaultMaxReadAheadKb() int {
+	switch bt {
+	case BucketTypeZonal:
+		return zonalMaxReadAheadKb
+	case BucketTypeRCU:
+		return rcuMaxReadAheadKb
+	default:
+		return nonRapidMaxReadAheadKb
+	}
+}
+
+func DefaultMaxParallelDownloads() int {
+	return max(16, 2*runtime.NumCPU())
+}
+
+func IsFileCacheEnabled(mountConfig *Config) bool {
+	return mountConfig.FileCache.MaxSizeMb != 0 && string(mountConfig.CacheDir) != ""
+}
+
+func IsParallelDownloadsEnabled(mountConfig *Config) bool {
+	return IsFileCacheEnabled(mountConfig) && mountConfig.FileCache.EnableParallelDownloads
+}
+
+// IsTracingEnabled returns true if tracing is enabled.
+func IsTracingEnabled(mountConfig *Config) bool {
+	return len(mountConfig.Trace.Exporters) > 0 && mountConfig.Trace.SamplingRatio > 0
+}
+
+// ListCacheTTLSecsToDuration converts TTL in seconds to time.Duration.
+func ListCacheTTLSecsToDuration(secs int64) time.Duration {
+	err := isTTLInSecsValid(secs)
+	if err != nil {
+		panic(fmt.Sprintf("invalid argument: %d, %v", secs, err))
+	}
+
+	if secs == -1 {
+		return maxSupportedTTL
+	}
+
+	return time.Duration(secs * int64(time.Second))
+}
+
+// IsMetricsEnabled returns true if metrics are enabled.
+func IsMetricsEnabled(c *MetricsConfig) bool {
+	return c.CloudMetricsExportIntervalSecs > 0 || c.PrometheusPort > 0
+}
+
+// IsGKEEnvironment returns true for /dev/fd/N mountpoints.
+func IsGKEEnvironment(mountPoint string) bool {
+	return strings.HasPrefix(mountPoint, "/dev/fd/")
+}
+
+// GetBucketType converts BucketType boolean flags to a BucketType enum.
+// The priority order is: Zonal > Rapid Cache Ultra > Hierarchical > Flat.
+// This is used to determine bucket-specific optimizations for kernel configs.
+// TODO (b/472597952): Make BucketType in bucket_handle.go as enum
+func GetBucketType(hierarchical, zonal, rcu bool) BucketType {
+	if zonal {
+		return BucketTypeZonal
+	}
+	if rcu {
+		return BucketTypeRCU
+	}
+	if hierarchical {
+		return BucketTypeHierarchical
+	}
+	return BucketTypeFlat
+}
+
+// IsRapid returns true for rapid bucket types (zonal and Rapid Cache Ultra).
+func (bt BucketType) IsRapid() bool {
+	return bt == BucketTypeZonal || bt == BucketTypeRCU
+}

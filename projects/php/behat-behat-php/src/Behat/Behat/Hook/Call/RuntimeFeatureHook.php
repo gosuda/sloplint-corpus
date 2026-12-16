@@ -1,0 +1,85 @@
+<?php
+
+/*
+ * This file is part of the Behat.
+ * (c) Konstantin Kudryashov <ever.zet@gmail.com>
+ *
+ * For the full copyright and license information, please view the LICENSE
+ * file that was distributed with this source code.
+ */
+
+namespace Behat\Behat\Hook\Call;
+
+use Behat\Behat\Hook\Scope\FeatureScope;
+use Behat\Gherkin\Filter\NameFilter;
+use Behat\Gherkin\Filter\TagFilter;
+use Behat\Gherkin\Node\FeatureNode;
+use Behat\Testwork\Call\Exception\BadCallbackException;
+use Behat\Testwork\Hook\Call\RuntimeFilterableHook;
+use Behat\Testwork\Hook\Scope\HookScope;
+
+/**
+ * Represents a feature hook.
+ *
+ * @author Konstantin Kudryashov <ever.zet@gmail.com>
+ */
+abstract class RuntimeFeatureHook extends RuntimeFilterableHook
+{
+    /**
+     * Initializes hook.
+     *
+     * @throws BadCallbackException If callback is method, but not a static one
+     */
+    public function __construct(string $scopeName, ?string $filterString, callable $callable, ?string $description = null)
+    {
+        parent::__construct($scopeName, $filterString, $callable, $description);
+
+        $this->throwIfCallableIsInstanceMethod('Feature');
+    }
+
+    public function filterMatches(HookScope $scope): bool
+    {
+        if (!$scope instanceof FeatureScope) {
+            return false;
+        }
+
+        if (null === ($filterString = $this->getFilterString())) {
+            return true;
+        }
+
+        return $this->isMatch($scope->getFeature(), $filterString);
+    }
+
+    private function isMatch(FeatureNode $feature, string $filterString): bool
+    {
+        if (str_contains($filterString, '@')) {
+            return $this->isMatchTagFilter($feature, $filterString);
+        }
+
+        if ($filterString !== '') {
+            return $this->isMatchNameFilter($feature, $filterString);
+        }
+
+        return false;
+    }
+
+    /**
+     * Checks if feature matches tag filter.
+     */
+    private function isMatchTagFilter(FeatureNode $feature, string $filterString): bool
+    {
+        $filter = new TagFilter($filterString);
+
+        return $filter->isFeatureMatch($feature);
+    }
+
+    /**
+     * Checks if feature matches name filter.
+     */
+    private function isMatchNameFilter(FeatureNode $feature, string $filterString): bool
+    {
+        $filter = new NameFilter($filterString);
+
+        return $filter->isFeatureMatch($feature);
+    }
+}

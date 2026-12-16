@@ -1,0 +1,83 @@
+<?php
+
+/*
+ * This file is part of the Behat.
+ * (c) Konstantin Kudryashov <ever.zet@gmail.com>
+ *
+ * For the full copyright and license information, please view the LICENSE
+ * file that was distributed with this source code.
+ */
+
+namespace Behat\Behat\Output\Node\Printer\Helper;
+
+use Behat\Gherkin\Node\ExampleNode;
+use Behat\Gherkin\Node\ScenarioLikeInterface as Scenario;
+use Behat\Gherkin\Node\StepNode;
+
+/**
+ * Calculates width of scenario. Width of scenario = max width of scenario title and scenario step texts.
+ *
+ * @author Konstantin Kudryashov <ever.zet@gmail.com>
+ */
+final class WidthCalculator
+{
+    /**
+     * Calculates scenario width.
+     */
+    public function calculateScenarioWidth(Scenario $scenario, int $indentation, int $subIndentation): int
+    {
+        $length = $this->calculateScenarioHeaderWidth($scenario, $indentation);
+
+        foreach ($scenario->getSteps() as $step) {
+            $stepLength = $this->calculateStepWidth($step, $indentation + $subIndentation);
+            $length = max($length, $stepLength);
+        }
+
+        return $length;
+    }
+
+    /**
+     * Calculates outline examples width.
+     */
+    public function calculateExampleWidth(ExampleNode $example, int $indentation, int $subIndentation): int
+    {
+        $length = $this->calculateScenarioHeaderWidth($example, $indentation);
+
+        foreach ($example->getSteps() as $step) {
+            $stepLength = $this->calculateStepWidth($step, $indentation + $subIndentation);
+            $length = max($length, $stepLength);
+        }
+
+        return $length;
+    }
+
+    /**
+     * Calculates scenario header width.
+     */
+    public function calculateScenarioHeaderWidth(Scenario $scenario, int $indentation): int
+    {
+        $indentText = str_repeat(' ', intval($indentation));
+
+        if ($scenario instanceof ExampleNode) {
+            $header = sprintf('%s%s', $indentText, $scenario->getTitle());
+        } else {
+            $title = $scenario->getTitle();
+            $lines = explode("\n", $title ?? '');
+            $header = sprintf('%s%s: %s', $indentText, $scenario->getKeyword(), array_shift($lines));
+        }
+
+        return mb_strlen(rtrim($header), 'utf8');
+    }
+
+    /**
+     * Calculates step width.
+     */
+    public function calculateStepWidth(StepNode $step, int $indentation): int
+    {
+        $indentText = str_repeat(' ', intval($indentation));
+
+        $text = sprintf('%s%s', $indentText, $step->getFullText());
+
+        return mb_strlen($text, 'utf8');
+    }
+}

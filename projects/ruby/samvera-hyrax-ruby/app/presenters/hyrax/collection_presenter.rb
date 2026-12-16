@@ -1,0 +1,269 @@
+# frozen_string_literal: true
+module Hyrax
+  class CollectionPresenter
+    include ModelProxy
+    include PresentsAttributes
+    include ActionView::Helpers::NumberHelper
+    include ActionView::Helpers::TagHelper
+    attr_accessor :solr_document, :current_ability, :request
+    attr_reader :subcollection_count
+    attr_accessor :parent_collections # This is expected to be a Blacklight::Solr::Response with all of the parent collections
+    attr_writer :collection_type
+
+    class_attribute :create_work_presenter_class
+    self.create_work_presenter_class = Hyrax::SelectTypeListPresenter
+
+    # @param [SolrDocument] solr_document
+    # @param [Ability] current_ability
+    # @param [ActionDispatch::Request] request the http request context
+    def initialize(solr_document, current_ability, request = nil)
+      @solr_document = solr_document
+      @current_ability = current_ability
+      @request = request
+      @subcollection_count = 0
+    end
+
+    # CurationConcern methods
+    delegate :stringify_keys, :human_readable_type, :collection?, :representative_id,
+             :to_s, :schema_version, to: :solr_document
+
+    delegate(*Hyrax::CollectionType.settings_attributes, to: :collection_type, prefix: :collection_type_is)
+    alias nestable? collection_type_is_nestable?
+
+    def collection_type
+      @collection_type ||= Hyrax::CollectionType.find_by_gid!(collection_type_gid)
+    end
+
+    # Metadata Methods
+    delegate :title, :description, :creator, :contributor, :subject, :publisher, :keyword, :language, :embargo_release_date,
+             :lease_expiration_date, :license, :date_created, :resource_type, :based_near, :related_url, :identifier, :thumbnail_path,
+             :title_or_label, :collection_type_gid, :create_date, :modified_date, :visibility, :edit_groups, :edit_people,
+             to: :solr_document
+
+    # The standard metadata terms displayed by
+    # app/views/collections/_show_descriptions.html.erb. Compound terms are
+    # appended per instance (see {#terms}); they can't be resolved at the class
+    # level because a flexible schema is per-resource (keyed by the indexed
+    # schema_version) and mutable at runtime.
+    DEFAULT_TERMS = [:total_items, :alternative_title, :size, :resource_type, :creator, :contributor,
+                     :keyword, :license, :publisher, :date_created, :subject, :language, :identifier,
+                     :based_near, :related_url].freeze
+
+    # The standard (non-compound) terms. Class-level so downstream apps can
+    # override the list (e.g. to remove a term); the instance {#terms} builds on
+    # this and appends the per-resource compound terms.
+    def self.terms
+      DEFAULT_TERMS.dup
+    end
+
+    # This collection's displayed terms: the class-level standard terms (honoring
+    # any downstream override) plus its inline compound terms, which are resolved
+    # from the backing document so they are correct in flexible mode.
+    def terms
+      self.class.terms + compound_terms
+    end
+
+    def terms_with_values
+      terms.select { |t| self[t].present? }
+    end
+
+    # Inline compound terms for this collection (card compounds render
+    # separately via `render_compound_cards`). Resolved from the backing
+    # document. See documentation/compound_fields.md.
+    def compound_terms
+      compound_schema.inline_compound_names
+    rescue StandardError
+      []
+    end
+
+    def compound_term?(term)
+      compound_terms.include?(term.to_sym)
+    end
+
+    # All compound names (inline + card) declared for this collection, used to
+    # delegate the readers to the solr document below.
+    def all_compound_names
+      compound_schema.compound_names
+    rescue StandardError
+      []
+    end
+
+    # Delegate compound readers to the solr document so the card display
+    # resolves on a collection as on a work. Via method_missing because the
+    # compound set is schema-driven, not known at class-definition time.
+    def respond_to_missing?(name, include_private = false)
+      all_compound_names.include?(name.to_sym) || super
+    end
+
+    def method_missing(name, *args, &block)
+      return solr_document.send(name, *args, &block) if all_compound_names.include?(name.to_sym)
+      super
+    end
+
+    # The compound schema for this collection, resolved from the backing Solr
+    # document (so it reflects the resource's own schema_version in flexible
+    # mode, rather than an empty or stale class-level schema). Memoized.
+    def compound_schema
+      @compound_schema ||= Hyrax::CompoundSchema.for_solr_document(solr_document)
+    end
+
+    ##
+    # @param [Symbol] key
+    # @return [Object]
+    def [](key)
+      case key
+      when :size
+        size
+      when :total_items
+        total_items
+      else
+        # A declared compound with no indexed `<name>_json_ss` blob has no reader
+        # defined on the document; treat it as empty rather than raising.
+        return compound_value(key) if compound_term?(key) && !solr_document.respond_to?(key)
+        solr_document.send key
+      end
+    end
+
+    # The rows for a declared-but-empty compound term, coerced from the absent
+    # blob exactly as the SolrDocument reader would (nil => []).
+    def compound_value(key)
+      Hyrax::SolrDocument::Metadata::Solr::CompoundEntries.coerce(solr_document["#{key}_json_ss"])
+    end
+
+    # @deprecated to be removed in 4.0.0; this feature was replaced with a
+    #   hard-coded null implementation
+    # @return [String] 'unknown'
+    def size
+      Deprecation.warn('#size has been deprecated for removal in Hyrax 4.0.0; ' \
+                       'The implementation of the indexed Collection size ' \
+                       'feature is extremely inefficient, so it has been removed. ' \
+                       'This method now returns a hard-coded `"unknown"` for ' \
+                       'compatibility.')
+      'unknown'
+    end
+
+    def total_items
+      field_pairs = { "member_of_collection_ids_ssim" => id.to_s }
+      SolrQueryService.new
+                      .with_field_pairs(field_pairs: field_pairs)
+                      .count
+    end
+
+    def total_viewable_items
+      field_pairs = { "member_of_collection_ids_ssim" => id.to_s }
+      SolrQueryService.new
+                      .with_field_pairs(field_pairs: field_pairs)
+                      .accessible_by(ability: current_ability)
+                      .count
+    end
+
+    def total_viewable_works
+      field_pairs = { "member_of_collection_ids_ssim" => id.to_s }
+      SolrQueryService.new
+                      .with_field_pairs(field_pairs: field_pairs)
+                      .with_generic_type(generic_type: "Work")
+                      .accessible_by(ability: current_ability)
+                      .count
+    end
+
+    def total_viewable_collections
+      field_pairs = { "member_of_collection_ids_ssim" => id.to_s }
+      SolrQueryService.new
+                      .with_field_pairs(field_pairs: field_pairs)
+                      .with_generic_type(generic_type: "Collection")
+                      .accessible_by(ability: current_ability)
+                      .count
+    end
+
+    def collection_type_badge
+      tag.span(collection_type.title, class: "badge", style: "background-color: " + collection_type.badge_color + ";")
+    end
+
+    # The total number of parents that this collection belongs to, visible or not.
+    def total_parent_collections
+      parent_collections.blank? ? 0 : parent_collections.response['numFound']
+    end
+
+    # The number of parent collections shown on the current page. This will differ from total_parent_collections
+    # due to pagination.
+    def parent_collection_count
+      parent_collections.blank? ? 0 : parent_collections.documents.size
+    end
+
+    def user_can_nest_collection?
+      current_ability.can?(:deposit, solr_document)
+    end
+
+    def editor?
+      current_ability.can?(:edit, self)
+    end
+
+    def user_can_create_new_nest_collection?
+      current_ability.can?(:create_collection_of_type, collection_type)
+    end
+
+    def show_path
+      Hyrax::Engine.routes.url_helpers.dashboard_collection_path(id, locale: (I18n.locale unless I18n.locale == I18n.default_locale))
+    end
+
+    ##
+    # @return [#to_s, nil] a download path for the banner file
+    def banner_file
+      banner = CollectionBrandingInfo.find_by(collection_id: id, role: "banner")
+      "/" + banner.local_path.split("/")[-4..-1].join("/") if banner
+    end
+
+    def logo_record
+      CollectionBrandingInfo.where(collection_id: id, role: "logo")
+                            .select(:local_path, :alt_text, :target_url).map do |logo|
+        { alttext: logo.alt_text,
+          file: File.split(logo.local_path).last,
+          file_location: "/#{logo.local_path.split('/')[-4..-1].join('/')}",
+          linkurl: logo.target_url }
+      end
+    end
+
+    # A presenter for selecting a work type to create
+    # this is needed here because the selector is in the header on every page
+    def create_work_presenter
+      @create_work_presenter ||= create_work_presenter_class.new(current_ability.current_user)
+    end
+
+    def create_many_work_types?
+      create_work_presenter.many?
+    end
+
+    def draw_select_work_modal?
+      create_many_work_types?
+    end
+
+    def first_work_type
+      create_work_presenter.first_model
+    end
+
+    def subcollection_count=(total)
+      @subcollection_count = total unless total.nil?
+    end
+
+    # For the Managed Collections tab, determine the label to use for the level of access the user has for this admin set.
+    # Checks from most permissive to most restrictive.
+    # @return String the access label (e.g. Manage, Deposit, View)
+    def managed_access
+      return I18n.t('hyrax.dashboard.my.collection_list.managed_access.manage') if current_ability.can?(:edit, solr_document)
+      return I18n.t('hyrax.dashboard.my.collection_list.managed_access.deposit') if current_ability.can?(:deposit, solr_document)
+      return I18n.t('hyrax.dashboard.my.collection_list.managed_access.view') if current_ability.can?(:read, solr_document)
+      ''
+    end
+
+    # Determine if the user can perform batch operations on this collection.  Currently, the only
+    # batch operation allowed is deleting, so this is equivalent to checking if the user can delete
+    # the collection determined by criteria...
+    # * user must be able to edit the collection to be able to delete it
+    # * the collection does not have to be empty
+    # @return Boolean true if the user can perform batch actions; otherwise, false
+    def allow_batch?
+      return true if current_ability.can?(:edit, solr_document)
+      false
+    end
+  end
+end

@@ -1,0 +1,358 @@
+// Copyright 2021 Google Inc. Use of this source code is governed by an
+// MIT-style license that can be found in the LICENSE file or at
+// https://opensource.org/licenses/MIT.
+
+import 'dart:js_util';
+
+import 'package:js/js.dart';
+import 'package:node_interop/js.dart';
+
+import '../../util/nullable.dart';
+import '../../value.dart';
+import '../immutable.dart';
+import '../reflection.dart';
+import '../utils.dart';
+
+/// The JavaScript `SassColor` class.
+final JSClass colorClass = () {
+  var jsClass = createJSClass('sass.SassColor', (
+    Object self,
+    _ConstructionOptions options,
+  ) {
+    var constructionSpace = _constructionSpace(options);
+    var alpha = _handleUndefinedAlpha(options.alpha);
+    SassColor color = switch (constructionSpace) {
+      .rgb => .rgb(options.red, options.green, options.blue, alpha),
+      .hsl => .hsl(options.hue, options.saturation, options.lightness, alpha),
+      .hwb => .hwb(options.hue, options.whiteness, options.blackness, alpha),
+      .lab => .lab(options.lightness, options.a, options.b, alpha),
+      .oklab => .oklab(options.lightness, options.a, options.b, alpha),
+      .lch => .lch(options.lightness, options.chroma, options.hue, alpha),
+      .oklch => .oklch(options.lightness, options.chroma, options.hue, alpha),
+      .srgb => .srgb(options.red, options.green, options.blue, alpha),
+      .srgbLinear => .srgbLinear(
+        options.red,
+        options.green,
+        options.blue,
+        alpha,
+      ),
+      .displayP3 => .displayP3(options.red, options.green, options.blue, alpha),
+      .displayP3Linear => .displayP3Linear(
+        options.red,
+        options.green,
+        options.blue,
+        alpha,
+      ),
+      .a98Rgb => .a98Rgb(options.red, options.green, options.blue, alpha),
+      .prophotoRgb => .prophotoRgb(
+        options.red,
+        options.green,
+        options.blue,
+        alpha,
+      ),
+      .rec2020 => .rec2020(options.red, options.green, options.blue, alpha),
+
+      // `xyz` name is mapped to `xyzD65` space.
+      .xyzD50 => .xyzD50(options.x, options.y, options.z, alpha),
+      .xyzD65 => .xyzD65(options.x, options.y, options.z, alpha),
+
+      _ => throw "Unreachable",
+    };
+    return color;
+  });
+
+  jsClass.defineMethods({
+    'equals': (SassColor self, Object other) => self == other,
+    'hashCode': (SassColor self) => self.hashCode,
+    'toSpace': (SassColor self, String space) => _toSpace(self, space),
+    'isInGamut': (SassColor self, [String? space]) =>
+        _toSpace(self, space).isInGamut,
+    'toGamut': (SassColor self, _ToGamutOptions options) {
+      var originalSpace = self.space;
+      return _toSpace(
+        self,
+        options.space,
+      ).toGamut(GamutMapMethod.fromName(options.method)).toSpace(originalSpace);
+    },
+    'channel': (SassColor self, String channel, [_ChannelOptions? options]) =>
+        _toSpace(self, options?.space).channel(channel),
+    'isChannelMissing': (SassColor self, String channel) =>
+        self.isChannelMissing(channel),
+    'isChannelPowerless': (
+      SassColor self,
+      String channel, [
+      _ChannelOptions? options,
+    ]) => _toSpace(self, options?.space).isChannelPowerless(channel),
+    'change': (SassColor self, _ConstructionOptions options) {
+      var space = options.space.andThen(ColorSpace.fromName) ?? self.space;
+
+      for (final key in objectKeys(options)) {
+        if (['alpha', 'space'].contains(key)) continue;
+        if (!space.channels.any((channel) => channel.name == key)) {
+          jsThrow(JsError("`$key` is not a valid channel in `$space`."));
+        }
+      }
+
+      var color = self.toSpace(space);
+
+      SassColor changedColor;
+
+      double? changedValue(String channel) {
+        return _changeComponentValue(color, channel, options);
+      }
+
+      switch (space) {
+        case .hsl:
+          changedColor = SassColor.hsl(
+            changedValue('hue'),
+            changedValue('saturation'),
+            changedValue('lightness'),
+            changedValue('alpha'),
+          );
+          break;
+
+        case .hwb:
+          changedColor = SassColor.hwb(
+            changedValue('hue'),
+            changedValue('whiteness'),
+            changedValue('blackness'),
+            changedValue('alpha'),
+          );
+          break;
+
+        case .rgb:
+          changedColor = SassColor.rgb(
+            changedValue('red'),
+            changedValue('green'),
+            changedValue('blue'),
+            changedValue('alpha'),
+          );
+          break;
+
+        case .lab:
+          changedColor = SassColor.lab(
+            changedValue('lightness'),
+            changedValue('a'),
+            changedValue('b'),
+            changedValue('alpha'),
+          );
+          break;
+
+        case .oklab:
+          changedColor = SassColor.oklab(
+            changedValue('lightness'),
+            changedValue('a'),
+            changedValue('b'),
+            changedValue('alpha'),
+          );
+          break;
+
+        case .lch:
+          changedColor = SassColor.lch(
+            changedValue('lightness'),
+            changedValue('chroma'),
+            changedValue('hue'),
+            changedValue('alpha'),
+          );
+          break;
+        case .oklch:
+          changedColor = SassColor.oklch(
+            changedValue('lightness'),
+            changedValue('chroma'),
+            changedValue('hue'),
+            changedValue('alpha'),
+          );
+          break;
+
+        case .a98Rgb:
+          changedColor = SassColor.a98Rgb(
+            changedValue('red'),
+            changedValue('green'),
+            changedValue('blue'),
+            changedValue('alpha'),
+          );
+          break;
+        case .displayP3:
+          changedColor = SassColor.displayP3(
+            changedValue('red'),
+            changedValue('green'),
+            changedValue('blue'),
+            changedValue('alpha'),
+          );
+          break;
+        case .displayP3Linear:
+          changedColor = SassColor.displayP3Linear(
+            changedValue('red'),
+            changedValue('green'),
+            changedValue('blue'),
+            changedValue('alpha'),
+          );
+          break;
+        case .prophotoRgb:
+          changedColor = SassColor.prophotoRgb(
+            changedValue('red'),
+            changedValue('green'),
+            changedValue('blue'),
+            changedValue('alpha'),
+          );
+          break;
+        case .rec2020:
+          changedColor = SassColor.rec2020(
+            changedValue('red'),
+            changedValue('green'),
+            changedValue('blue'),
+            changedValue('alpha'),
+          );
+          break;
+        case .srgb:
+          changedColor = SassColor.srgb(
+            changedValue('red'),
+            changedValue('green'),
+            changedValue('blue'),
+            changedValue('alpha'),
+          );
+          break;
+        case .srgbLinear:
+          changedColor = SassColor.srgbLinear(
+            changedValue('red'),
+            changedValue('green'),
+            changedValue('blue'),
+            changedValue('alpha'),
+          );
+          break;
+
+        case .xyzD50:
+          changedColor = SassColor.forSpaceInternal(
+            space,
+            changedValue('x'),
+            changedValue('y'),
+            changedValue('z'),
+            changedValue('alpha'),
+          );
+          break;
+        case .xyzD65:
+          changedColor = SassColor.forSpaceInternal(
+            space,
+            changedValue('x'),
+            changedValue('y'),
+            changedValue('z'),
+            changedValue('alpha'),
+          );
+          break;
+
+        default:
+          throw "No space set";
+      }
+
+      return changedColor.toSpace(self.space);
+    },
+    'interpolate':
+        (SassColor self, SassColor color2, [_InterpolationOptions? options]) {
+          InterpolationMethod interpolationMethod;
+
+          if (options?.method case var method?) {
+            var hue = HueInterpolationMethod.values.byName(method);
+            interpolationMethod = InterpolationMethod(self.space, hue);
+          } else if (!self.space.isPolar) {
+            interpolationMethod = InterpolationMethod(self.space);
+          } else {
+            interpolationMethod = InterpolationMethod(self.space, .shorter);
+          }
+
+          return self.interpolate(
+            color2,
+            interpolationMethod,
+            weight: options?.weight,
+          );
+        },
+  });
+
+  jsClass.defineGetters({
+    'alpha': (SassColor self) => self.alpha,
+    'space': (SassColor self) => self.space.name,
+    'isLegacy': (SassColor self) => self.isLegacy,
+    'channelsOrNull': (SassColor self) => ImmutableList(self.channelsOrNull),
+    'channels': (SassColor self) => ImmutableList(self.channels),
+  });
+
+  getJSClass(SassColor.rgb(0, 0, 0)).injectSuperclass(jsClass);
+  return jsClass;
+}();
+
+/// Converts an undefined [alpha] to 1.
+///
+/// This ensures that an explicitly null alpha will be treated as a missing
+/// component.
+double? _handleUndefinedAlpha(double? alpha) => isUndefined(alpha) ? 1 : alpha;
+
+/// This procedure takes a `channel` name, an object `changes` and a SassColor
+/// `initial` and returns the result of applying the change for `channel` to
+/// `initial`.
+double? _changeComponentValue(
+  SassColor initial,
+  String channel,
+  _ConstructionOptions changes,
+) =>
+    hasProperty(changes, channel) && !isUndefined(getProperty(changes, channel))
+    ? getProperty(changes, channel)
+    : initial.channel(channel);
+
+/// Determines the construction space based on the provided options.
+ColorSpace _constructionSpace(_ConstructionOptions options) {
+  if (options.space != null) return ColorSpace.fromName(options.space!);
+  if (options.red != null) return .rgb;
+  if (options.saturation != null) return .hsl;
+  if (options.whiteness != null) return .hwb;
+  throw "No color space found";
+}
+
+// Return a SassColor in a named space, or in its original space.
+SassColor _toSpace(SassColor self, String? space) {
+  return self.toSpace(ColorSpace.fromName(space ?? self.space.name));
+}
+
+@JS()
+@anonymous
+class _Channels {
+  external double? get red;
+  external double? get green;
+  external double? get blue;
+  external double? get hue;
+  external double? get saturation;
+  external double? get lightness;
+  external double? get whiteness;
+  external double? get blackness;
+  external double? get alpha;
+  external double? get a;
+  external double? get b;
+  external double? get x;
+  external double? get y;
+  external double? get z;
+  external double? get chroma;
+}
+
+@JS()
+@anonymous
+class _ConstructionOptions extends _Channels {
+  external String? get space;
+}
+
+@JS()
+@anonymous
+class _ChannelOptions {
+  external String? get space;
+}
+
+@JS()
+@anonymous
+class _ToGamutOptions {
+  external String? get space;
+  external String get method;
+}
+
+@JS()
+@anonymous
+class _InterpolationOptions {
+  external double? get weight;
+  external String? get method;
+}

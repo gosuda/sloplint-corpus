@@ -1,0 +1,61 @@
+// Copyright 2019 Google Inc. Use of this source code is governed by an
+// MIT-style license that can be found in the LICENSE file or at
+// https://opensource.org/licenses/MIT.
+
+import 'package:meta/meta.dart';
+
+import '../callable.dart';
+import '../exception.dart';
+import '../value/function.dart';
+import '../value/mixin.dart';
+import '../value/module.dart';
+import 'compilation_dispatcher.dart';
+import 'embedded_sass.pb.dart';
+import 'opaque_registry.dart';
+import 'protofier.dart';
+import 'utils.dart';
+
+/// Returns a Sass callable that invokes a function defined on the host with the
+/// given [signature].
+///
+/// If [id] is passed, the function will be called by ID (which is necessary for
+/// anonymous functions defined on the host). Otherwise, it will be called using
+/// the name defined in the [signature].
+///
+/// Throws a [SassException] if [signature] is invalid.
+@internal
+Callable hostCallable(
+  CompilationDispatcher dispatcher,
+  OpaqueRegistry<SassFunction> functions,
+  OpaqueRegistry<SassMixin> mixins,
+  OpaqueRegistry<SassModule> modules,
+  String signature, {
+  int? id,
+}) {
+  late Callable callable;
+  callable = Callable.fromSignature(signature, (arguments) {
+    var protofier = Protofier(dispatcher, functions, mixins, modules);
+    var request = OutboundMessage_FunctionCallRequest()
+      ..arguments.addAll([
+        for (var argument in arguments) protofier.protofy(argument),
+      ]);
+
+    if (id != null) {
+      request.functionId = id;
+    } else {
+      request.name = callable.name;
+    }
+
+    var response = dispatcher.sendFunctionCallRequest(request);
+    try {
+      return switch (response.whichResult()) {
+        .success => protofier.deprotofyResponse(response),
+        .error => throw response.error,
+        .notSet => throw mandatoryError('FunctionCallResponse.result'),
+      };
+    } on ProtocolError catch (error, stackTrace) {
+      dispatcher.sendError(handleError(error, stackTrace));
+    }
+  });
+  return callable;
+}

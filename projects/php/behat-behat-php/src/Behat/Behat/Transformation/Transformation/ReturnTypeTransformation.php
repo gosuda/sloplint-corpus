@@ -1,0 +1,167 @@
+<?php
+
+/*
+ * This file is part of the Behat.
+ * (c) Konstantin Kudryashov <ever.zet@gmail.com>
+ *
+ * For the full copyright and license information, please view the LICENSE
+ * file that was distributed with this source code.
+ */
+
+namespace Behat\Behat\Transformation\Transformation;
+
+use Behat\Behat\Transformation\Scope\TransformationScope;
+use Behat\Behat\Transformation\SimpleArgumentTransformation;
+use Behat\Testwork\Call\RuntimeCallee;
+use Closure;
+use ReflectionClass;
+use ReflectionException;
+use ReflectionFunctionAbstract;
+use ReflectionMethod;
+use ReflectionNamedType;
+use ReflectionParameter;
+use Stringable;
+
+/**
+ * By-type object transformation.
+ *
+ * @author Konstantin Kudryashov <ever.zet@gmail.com>
+ */
+final class ReturnTypeTransformation extends RuntimeCallee implements Stringable, SimpleArgumentTransformation
+{
+    public static function supportsPatternAndMethod(string $pattern, ReflectionMethod $method): bool
+    {
+        $returnClass = self::getReturnClass($method);
+
+        if (null === $returnClass) {
+            return false;
+        }
+
+        return '' === $pattern;
+    }
+
+    /**
+     * Initializes transformation.
+     */
+    public function __construct(string $pattern, callable $callable, ?string $description = null)
+    {
+        parent::__construct($callable, $description);
+    }
+
+    public function supportsDefinitionAndArgument(TransformationScope $scope, int|string $argumentIndex, mixed $argumentArgumentValue): bool
+    {
+        $returnClass = self::getReturnClass($this->getReflection());
+
+        if (null === $returnClass) {
+            return false;
+        }
+
+        $parameterClass = $this->getParameterClassNameByIndex($scope, $argumentIndex);
+
+        return $parameterClass === $returnClass;
+    }
+
+    public function transformArgument(TransformationScope $scope, int|string $argumentIndex, mixed $argumentValue): mixed
+    {
+        return $scope->call($this, [$argumentValue]);
+    }
+
+    public function getPriority(): int
+    {
+        return 80;
+    }
+
+    public function __toString(): string
+    {
+        return 'ReturnTypeTransform';
+    }
+
+    /**
+     * Extracts parameters from provided definition call.
+     */
+    private static function getReturnClass(ReflectionFunctionAbstract $reflection): ?string
+    {
+        $type = $reflection->getReturnType();
+
+        // Skip ReflectionUnionType as they can't be relied on for a transform
+        if (!($type instanceof ReflectionNamedType) || $type->isBuiltin()) {
+            return null;
+        }
+
+        return $type->getName();
+    }
+
+    /**
+     * Attempts to get definition parameter using its index (parameter position or name).
+     */
+    private function getParameterClassNameByIndex(TransformationScope $scope, int|string $argumentIndex): ?string
+    {
+        $parameters = array_filter(
+            array_filter(
+                $this->getCallParameters($scope),
+                $this->hasIndex($argumentIndex)
+            ),
+            $this->getClassReflection()
+        );
+
+        if (count($parameters) === 0) {
+            return null;
+        }
+
+        return ($this->getClassReflection())(current($parameters))->getName();
+    }
+
+    /**
+     * Extracts parameters from provided definition call.
+     *
+     * @return list<ReflectionParameter>
+     */
+    private function getCallParameters(TransformationScope $scope): array
+    {
+        return $scope->getDefinition()->getReflection()->getParameters();
+    }
+
+    /**
+     * Returns appropriate closure for filtering parameter by index.
+     */
+    private function hasIndex(int|string $index): Closure
+    {
+        return is_string($index) ? $this->hasName($index) : $this->hasPosition($index);
+    }
+
+    /**
+     * Returns closure to filter parameter by name.
+     */
+    private function hasName(string $index): Closure
+    {
+        return fn (ReflectionParameter $parameter): bool => $index === $parameter->getName();
+    }
+
+    /**
+     * Returns closure to filter parameter by position.
+     */
+    private function hasPosition(int $index): Closure
+    {
+        return fn (ReflectionParameter $parameter): bool => $index === $parameter->getPosition();
+    }
+
+    /**
+     * Returns closure to filter parameter by typehinted class.
+     */
+    private function getClassReflection(): Closure
+    {
+        return function (ReflectionParameter $parameter): ?ReflectionClass {
+            $t = $parameter->getType();
+
+            if ($t instanceof ReflectionNamedType) {
+                try {
+                    return new ReflectionClass($t->getName());
+                } catch (ReflectionException) {
+                    return null;
+                }
+            }
+
+            return null;
+        };
+    }
+}

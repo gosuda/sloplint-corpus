@@ -1,0 +1,377 @@
+package main
+
+import (
+	"testing"
+	"testing/synctest"
+	"time"
+)
+
+func TestQueue_BackoffOnFail(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		backoffDuration := time.Minute
+		maxBackoffDuration := 2 * backoffDuration
+
+		queue := NewQueue(backoffDuration, maxBackoffDuration, newTestLogger(t))
+		opts := IndexOptions{RepoID: 1, Name: "foo"}
+
+		queue.AddOrUpdate(opts)
+		emptyQueue(queue)
+
+		queue.SetIndexed(opts, indexStateFail)
+
+		// item is disallowed from being pushed to heap until the backoff period
+		// has passed. Allow is strict, so the end of the period still backs off.
+		time.Sleep(backoffDuration)
+		queue.Bump([]uint32{opts.RepoID})
+		if _, ok := queue.Pop(); ok {
+			t.Fatal("queue should be empty during the backoff period")
+		}
+
+		time.Sleep(time.Nanosecond)
+		queue.Bump([]uint32{opts.RepoID})
+		if _, ok := queue.Pop(); !ok {
+			t.Fatal("queue should no longer be empty after the backoff period and then bumping index options")
+		}
+	})
+}
+
+func TestQueue_ResetBackoffUntil(t *testing.T) {
+	backoffDuration := 1 * time.Hour
+	maxBackoffDuration := backoffDuration * 2
+
+	queue := NewQueue(backoffDuration, maxBackoffDuration, newTestLogger(t))
+	opts := IndexOptions{RepoID: 1, Name: "foo"}
+
+	queue.AddOrUpdate(opts)
+	emptyQueue(queue)
+
+	queue.SetIndexed(opts, indexStateFail)
+
+	if _, ok := queue.Pop(); ok {
+		t.Fatal("queue should be empty after SetIndexed")
+	}
+
+	queue.SetIndexed(opts, indexStateSuccess)
+
+	queue.Bump([]uint32{opts.RepoID})
+
+	if _, ok := queue.Pop(); !ok {
+		t.Fatal("queue should no longer be empty after resetting backoff until time to zero value")
+	}
+}
+
+func TestQueue_ResetFailuresCount(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		backoffDuration := time.Minute
+		maxBackoffDuration := 1000 * time.Minute
+
+		queue := NewQueue(backoffDuration, maxBackoffDuration, newTestLogger(t))
+		opts := IndexOptions{RepoID: 1, Name: "foo"}
+
+		queue.AddOrUpdate(opts)
+		emptyQueue(queue)
+
+		// consecutive failures will push backoff until to a further out time
+		for range 1000 {
+			queue.SetIndexed(opts, indexStateFail)
+		}
+
+		if _, ok := queue.Pop(); ok {
+			t.Fatal("queue should be empty after SetIndexed")
+		}
+
+		queue.SetIndexed(opts, indexStateSuccess)
+
+		queue.Bump([]uint32{opts.RepoID})
+
+		// backoff until is only one duration in the future after resetting consecutive failures count
+		queue.SetIndexed(opts, indexStateFail)
+
+		if _, ok := queue.Pop(); ok {
+			t.Fatal("queue should be empty after SetIndexed")
+		}
+
+		time.Sleep(backoffDuration + time.Nanosecond)
+
+		queue.Bump([]uint32{opts.RepoID})
+
+		if _, ok := queue.Pop(); !ok {
+			t.Fatal("queue should no longer be empty after waiting a backoff duration for the first failure")
+		}
+	})
+}
+
+func TestQueue_MaxBackoffDuration(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		backoffDuration := time.Hour
+		maxBackoffDuration := time.Minute
+
+		queue := NewQueue(backoffDuration, maxBackoffDuration, newTestLogger(t))
+		opts := IndexOptions{RepoID: 1, Name: "foo"}
+
+		queue.AddOrUpdate(opts)
+		emptyQueue(queue)
+
+		// consecutive failures increase duration up to a maximum
+		for range 100 {
+			queue.SetIndexed(opts, indexStateFail)
+		}
+
+		if _, ok := queue.Pop(); ok {
+			t.Fatal("queue should be empty after SetIndexed")
+		}
+
+		// sleep just past maxBackoffDuration, long before backoffDuration would pass
+		time.Sleep(maxBackoffDuration + time.Nanosecond)
+
+		queue.Bump([]uint32{opts.RepoID})
+
+		if _, ok := queue.Pop(); !ok {
+			t.Fatal("queue should no longer be empty after max backoff duration has passed")
+		}
+	})
+}
+
+func TestQueue_BackoffDisabled(t *testing.T) {
+	cases := []struct {
+		name               string
+		backoffDuration    time.Duration
+		maxBackoffDuration time.Duration
+	}{{
+		name:               "negative backoff",
+		backoffDuration:    -1 * time.Minute,
+		maxBackoffDuration: 1 * time.Minute,
+	}, {
+		name:               "negative maximum backoff",
+		backoffDuration:    1 * time.Minute,
+		maxBackoffDuration: -1 * time.Minute,
+	}, {
+		name:               "negative backoff and negative maximum backoff",
+		backoffDuration:    -1 * time.Minute,
+		maxBackoffDuration: -1 * time.Minute,
+	}}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			queue := NewQueue(tc.backoffDuration, tc.maxBackoffDuration, newTestLogger(t))
+			opts := IndexOptions{RepoID: 1, Name: "foo"}
+
+			queue.AddOrUpdate(opts)
+			emptyQueue(queue)
+			queue.SetIndexed(opts, indexStateFail)
+
+			queue.Bump([]uint32{opts.RepoID})
+
+			if _, ok := queue.Pop(); !ok {
+				t.Fatal("queue should not be empty after bump when backoff is disabled")
+			}
+		})
+	}
+}
+
+func TestBackoff_AllowByDefault(t *testing.T) {
+	backoffDuration := 1 * time.Minute
+	maxBackoffDuration := 2 * backoffDuration
+
+	backoff := backoff{
+		backoffDuration: backoffDuration,
+		maxBackoff:      maxBackoffDuration,
+	}
+
+	now := time.Now()
+	assertAllow(t, now, backoff)
+}
+
+func TestBackoff_Disallow(t *testing.T) {
+	backoffDuration := 10 * time.Minute
+	maxBackoffDuration := 2 * backoffDuration
+	opts := IndexOptions{RepoID: 1, Name: "foo"}
+
+	backoff := backoff{
+		backoffDuration: backoffDuration,
+		maxBackoff:      maxBackoffDuration,
+	}
+
+	now := time.Now()
+	backoff.Fail(now, newTestLogger(t), opts)
+	assertDisallow(t, now, backoff)
+}
+
+func TestBackoff_BackoffExpiration(t *testing.T) {
+	backoffDuration := 10 * time.Minute
+	maxBackoffDuration := 2 * backoffDuration
+	opts := IndexOptions{RepoID: 1, Name: "foo"}
+
+	backoff := backoff{
+		backoffDuration: backoffDuration,
+		maxBackoff:      maxBackoffDuration,
+	}
+
+	now := time.Now()
+	backoff.Fail(now, newTestLogger(t), opts)
+	assertDisallow(t, now, backoff)
+
+	backoffUntil := now.Add(backoffDuration)
+	assertDisallow(t, backoffUntil, backoff)
+
+	// backoff not applied for any timestamp after backoff until
+	expiredBackoff := now.Add(backoffDuration + (1 * time.Nanosecond))
+	assertAllow(t, expiredBackoff, backoff)
+}
+
+func TestBackoff_ResetBackoffUntil(t *testing.T) {
+	backoffDuration := 10 * time.Minute
+	maxBackoffDuration := 2 * backoffDuration
+	opts := IndexOptions{RepoID: 1, Name: "foo"}
+
+	backoff := backoff{
+		backoffDuration: backoffDuration,
+		maxBackoff:      maxBackoffDuration,
+	}
+
+	now := time.Now()
+	backoff.Fail(now, newTestLogger(t), opts)
+	assertDisallow(t, now, backoff)
+
+	backoff.Reset()
+	assertAllow(t, now, backoff)
+}
+
+func TestBackoff_MaximumBackoffUntil(t *testing.T) {
+	backoffDuration := 10 * time.Minute
+	maxBackoffDuration := 25 * time.Minute
+	opts := IndexOptions{RepoID: 1, Name: "foo"}
+
+	backoff := backoff{
+		backoffDuration: backoffDuration,
+		maxBackoff:      maxBackoffDuration,
+	}
+
+	firstIndex := time.Now()
+	backoff.Fail(firstIndex, newTestLogger(t), opts)
+	currentBackoffUntil := backoffDuration
+
+	// disallowed before we pass backoff until timestamp
+	assertDisallow(t, firstIndex.Add(currentBackoffUntil-1*time.Minute), backoff)
+
+	secondIndex := firstIndex.Add(currentBackoffUntil + 1*time.Minute)
+	backoff.Fail(secondIndex, newTestLogger(t), opts)
+
+	// failures applies increased backoff duration due to consecutive failures
+	currentBackoffUntil += backoffDuration
+
+	// disallowed before we pass backoff until timestamp
+	assertDisallow(t, secondIndex.Add(currentBackoffUntil-1*time.Minute), backoff)
+
+	thirdIndex := secondIndex.Add(currentBackoffUntil + 1*time.Minute)
+	backoff.Fail(thirdIndex, newTestLogger(t), opts)
+
+	// This would be the new backoff until timestamp if we were not bounded by maxBackoffDuration
+	currentBackoffUntil += backoffDuration
+	// currentBackoffUntil is not applied since it exceeds maximum
+	assertAllow(t, thirdIndex.Add(currentBackoffUntil-1*time.Minute), backoff)
+
+	// Maximum backoff duration was applied
+	assertDisallow(t, thirdIndex.Add(maxBackoffDuration-1*time.Minute), backoff)
+}
+
+func TestBackoff_IncrementConsecutiveFailures(t *testing.T) {
+	failedCount := 5
+	backoffDuration := 1 * time.Minute
+	maxBackoffDuration := time.Duration(failedCount) * backoffDuration
+	opts := IndexOptions{RepoID: 1, Name: "foo"}
+
+	backoff := backoff{
+		backoffDuration: backoffDuration,
+		maxBackoff:      maxBackoffDuration,
+	}
+
+	now := time.Now()
+	expectedFailuresCount := 0
+
+	for i := range failedCount {
+		backoff.Fail(now.Add(time.Duration(i)*backoffDuration), newTestLogger(t), opts)
+		expectedFailuresCount++
+		assertFailuresCount(t, expectedFailuresCount, backoff)
+	}
+}
+
+func TestBackoff_MaximumConsecutiveFailures(t *testing.T) {
+	maximumCount := 3
+	failedCount := 2 * maximumCount
+	backoffDuration := 1 * time.Minute
+	maxBackoffDuration := time.Duration(maximumCount) * backoffDuration
+	opts := IndexOptions{RepoID: 1, Name: "foo"}
+
+	backoff := backoff{
+		backoffDuration: backoffDuration,
+		maxBackoff:      maxBackoffDuration,
+	}
+
+	now := time.Now()
+	expectedFailuresCount := 0
+
+	// consecutive failures count increments per failure
+	for i := range maximumCount {
+		backoff.Fail(now.Add(time.Duration(i)*backoffDuration), newTestLogger(t), opts)
+		expectedFailuresCount++
+		assertFailuresCount(t, expectedFailuresCount, backoff)
+	}
+
+	// consecutive failures count does not change
+	for i := maximumCount - 1; i < failedCount; i++ {
+		backoff.Fail(now.Add(time.Duration(i)*backoffDuration), newTestLogger(t), opts)
+		assertFailuresCount(t, expectedFailuresCount, backoff)
+	}
+}
+
+func TestBackoff_ResetConsecutiveFailures(t *testing.T) {
+	failedCount := 3
+	backoffDuration := 10 * time.Minute
+	maxBackoffDuration := time.Duration(failedCount) * backoffDuration
+	opts := IndexOptions{RepoID: 1, Name: "foo"}
+
+	backoff := backoff{
+		backoffDuration: backoffDuration,
+		maxBackoff:      maxBackoffDuration,
+	}
+
+	for i := range failedCount {
+		now := time.Now()
+
+		// fail j consecutive times
+		for j := i; j <= i; j++ {
+			backoff.Fail(now.Add(time.Duration(j)*backoffDuration), newTestLogger(t), opts)
+		}
+
+		// reset behavior is independent of current consecutiveFailures count
+		backoff.Reset()
+		assertFailuresCount(t, 0, backoff)
+	}
+}
+
+func assertAllow(t *testing.T, now time.Time, b backoff) {
+	if indexingAllowed := b.Allow(now); !indexingAllowed {
+		t.Errorf("Indexing is not allowed to proceed by default at %s due to backing off until %s",
+			now, b.backoffUntil)
+	}
+}
+
+func assertDisallow(t *testing.T, now time.Time, b backoff) {
+	if indexingAllowed := b.Allow(now); indexingAllowed {
+		t.Errorf("Indexing is allowed to proceed at %s after failure despite being set to backoff until %s",
+			now, b.backoffUntil)
+	}
+}
+
+func assertFailuresCount(t *testing.T, expected int, b backoff) {
+	if failuresCount := b.consecutiveFailures; failuresCount != expected {
+		t.Errorf("Item currently tracks %d consecutive failures when expected consecutive failures count is %d",
+			failuresCount, expected)
+	}
+}
+
+func emptyQueue(q *Queue) {
+	for ok := true; ok; _, ok = q.Pop() {
+	}
+}

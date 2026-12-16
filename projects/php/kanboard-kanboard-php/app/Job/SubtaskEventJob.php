@@ -1,0 +1,45 @@
+<?php
+
+namespace Kanboard\Job;
+
+use Kanboard\EventBuilder\SubtaskEventBuilder;
+
+/**
+ * Class SubtaskEventJob
+ *
+ * @package Kanboard\Job
+ * @author  Frederic Guillot
+ */
+class SubtaskEventJob extends BaseJob
+{
+    /**
+     * Set job params
+     *
+     * @param  int   $subtaskId
+     * @return $this
+     */
+    public function withParams($subtaskId, array $eventNames, array $values = [])
+    {
+        $this->jobParams = [$subtaskId, $eventNames, $values];
+        return $this;
+    }
+
+    /**
+     * Execute job
+     *
+     * @param  int   $subtaskId
+     */
+    public function execute($subtaskId, array $eventNames, array $values = [])
+    {
+        $event = SubtaskEventBuilder::getInstance($this->container)
+            ->withSubtaskId($subtaskId)
+            ->withValues($values)
+            ->buildEvent();
+
+        if ($event !== null) {
+            foreach ($eventNames as $eventName) {
+                $this->dispatcher->dispatch($event, $eventName);
+            }
+        }
+    }
+}

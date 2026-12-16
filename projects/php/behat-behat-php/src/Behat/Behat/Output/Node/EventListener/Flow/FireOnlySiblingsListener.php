@@ -1,0 +1,55 @@
+<?php
+
+declare(strict_types=1);
+
+/*
+ * This file is part of the Behat.
+ * (c) Konstantin Kudryashov <ever.zet@gmail.com>
+ *
+ * For the full copyright and license information, please view the LICENSE
+ * file that was distributed with this source code.
+ */
+
+namespace Behat\Behat\Output\Node\EventListener\Flow;
+
+use Behat\Testwork\Event\Event;
+use Behat\Testwork\Output\Formatter;
+use Behat\Testwork\Output\Node\EventListener\EventListener;
+
+/**
+ * Behat fire only siblings listener.
+ *
+ * This listener catches all events, but proxies them to further listeners only if they
+ * live inside specific event lifecycle (between BEFORE and AFTER events).
+ *
+ * @author Konstantin Kudryashov <ever.zet@gmail.com>
+ */
+final class FireOnlySiblingsListener implements EventListener
+{
+    private bool $inContext = false;
+
+    /**
+     * Initializes listener.
+     */
+    public function __construct(
+        private readonly string $beforeEventName,
+        private readonly string $afterEventName,
+        private readonly EventListener $descendant,
+    ) {
+    }
+
+    public function listenEvent(Formatter $formatter, Event $event, string $eventName): void
+    {
+        if ($this->beforeEventName === $eventName) {
+            $this->inContext = true;
+        }
+
+        if ($this->inContext) {
+            $this->descendant->listenEvent($formatter, $event, $eventName);
+        }
+
+        if ($this->afterEventName === $eventName) {
+            $this->inContext = false;
+        }
+    }
+}

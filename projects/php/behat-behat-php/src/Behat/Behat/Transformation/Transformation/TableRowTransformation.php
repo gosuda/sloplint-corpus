@@ -1,0 +1,76 @@
+<?php
+
+/*
+ * This file is part of the Behat.
+ * (c) Konstantin Kudryashov <ever.zet@gmail.com>
+ *
+ * For the full copyright and license information, please view the LICENSE
+ * file that was distributed with this source code.
+ */
+
+namespace Behat\Behat\Transformation\Transformation;
+
+use Behat\Behat\Transformation\Scope\TransformationScope;
+use Behat\Behat\Transformation\SimpleArgumentTransformation;
+use Behat\Gherkin\Node\TableNode;
+use Behat\Testwork\Call\RuntimeCallee;
+use ReflectionMethod;
+use Stringable;
+
+/**
+ * Table row transformation.
+ *
+ * @author Konstantin Kudryashov <ever.zet@gmail.com>
+ */
+final class TableRowTransformation extends RuntimeCallee implements Stringable, SimpleArgumentTransformation
+{
+    public const PATTERN_REGEX = '/^row\:[[:print:]]+$/u';
+
+    public static function supportsPatternAndMethod(string $pattern, ReflectionMethod $method): bool
+    {
+        return 1 === preg_match(self::PATTERN_REGEX, (string) $pattern);
+    }
+
+    /**
+     * Initializes transformation.
+     */
+    public function __construct(
+        private readonly string $pattern,
+        callable $callable,
+        ?string $description = null,
+    ) {
+        parent::__construct($callable, $description);
+    }
+
+    public function supportsDefinitionAndArgument(TransformationScope $scope, int|string $argumentIndex, mixed $argumentArgumentValue): bool
+    {
+        if (!$argumentArgumentValue instanceof TableNode) {
+            return false;
+        }
+
+        return $this->pattern === 'row:' . implode(',', $argumentArgumentValue->getRow(0));
+    }
+
+    /**
+     * @return list<mixed>
+     */
+    public function transformArgument(TransformationScope $scope, int|string $argumentIndex, mixed $argumentValue): array
+    {
+        $rows = [];
+        foreach ($argumentValue as $row) {
+            $rows[] = $scope->call($this, [$row]);
+        }
+
+        return $rows;
+    }
+
+    public function getPriority(): int
+    {
+        return 50;
+    }
+
+    public function __toString(): string
+    {
+        return 'TableRowTransform ' . $this->pattern;
+    }
+}

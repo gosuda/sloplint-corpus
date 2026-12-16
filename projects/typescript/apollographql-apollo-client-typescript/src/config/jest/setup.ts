@@ -1,0 +1,58 @@
+//@ts-ignore
+globalThis.__DEV__ = true;
+
+import gql from "graphql-tag";
+
+// @ts-ignore
+import "@testing-library/jest-dom";
+// eslint-disable-next-line local-rules/import-from-inside-other-export
+import "../../testing/matchers/index.js";
+import { setLogVerbosity } from "@apollo/client";
+import {
+  loadDevMessages,
+  loadErrorMessageHandler,
+  loadErrorMessages,
+} from "@apollo/client/dev";
+
+import { areCombinedGraphQLErrorsEqual } from "./areCombinedGraphQLErrorsEqual.js";
+import { areCombinedProtocolErrorsEqual } from "./areCombinedProtocolErrorsEqual.js";
+import { areGraphQLErrorsEqual } from "./areGraphQlErrorsEqual.js";
+import { areLocalStateErrorsEqual } from "./areLocalStateErrorsEqual.js";
+import { areMissingFieldErrorsEqual } from "./areMissingFieldErrorsEqual.js";
+import { areServerErrorsEqual } from "./areServerErrorsEqual.js";
+import { areWeakRefsEqual } from "./areWeakRefsEqual.js";
+
+setLogVerbosity("log");
+
+// Turn off warnings for repeated fragment names
+gql.disableFragmentWarnings();
+
+process.on("unhandledRejection", () => {});
+
+if (process.env.TEST_ENV === "ci") {
+  // in CI, we work with the compiled code, so we need to load the error messages
+  loadDevMessages();
+  loadErrorMessages();
+} else {
+  // locally, the error messages are in the source code, so we need to load the
+  // error message handler
+  loadErrorMessageHandler();
+}
+
+function fail(reason = "fail was called in a test.") {
+  expect(reason).toBe(undefined);
+}
+
+// @ts-ignore
+globalThis.fail = fail;
+
+// @ts-ignore
+expect.addEqualityTesters([
+  areServerErrorsEqual,
+  areCombinedGraphQLErrorsEqual,
+  areCombinedProtocolErrorsEqual,
+  areGraphQLErrorsEqual,
+  areLocalStateErrorsEqual,
+  areMissingFieldErrorsEqual,
+  areWeakRefsEqual,
+]);

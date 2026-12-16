@@ -1,0 +1,413 @@
+/*
+ * Copyright 2012-2021 the original author or authors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package laika.io
+
+import cats.effect.{ Async, IO, Resource, Sync }
+import laika.api.config.{ ConfigBuilder, Origin }
+import laika.ast.DocumentType.Ignored
+import laika.ast.{
+  /,
+  Document,
+  DocumentTree,
+  DocumentTreeBuilder,
+  DocumentTreeRoot,
+  Paragraph,
+  Path,
+  RootElement,
+  TemplateDocument,
+  TemplateRoot,
+  TemplateString
+}
+import laika.ast.Path.Root
+import laika.ast.RelativePath.CurrentTree
+import laika.ast.sample.{ ParagraphCompanionShortcuts, SampleContent, SampleTrees }
+import laika.bundle.BundleProvider
+import Origin.TreeScope
+import laika.io.api.TreeParser
+import laika.io.helper.TestThemeBuilder
+import laika.io.model.{ FileFilter, FilePath, InputTree, InputTreeBuilder }
+import munit.CatsEffectSuite
+
+import java.io.ByteArrayInputStream
+
+class TreeParserFileIOSpec
+    extends CatsEffectSuite
+    with ParserSetup
+    with FileIO
+    with ParagraphCompanionShortcuts
+    with IOTreeAssertions {
+
+  test("parse a directory using the fromDirectory method") {
+    val dirname: String = getClass.getResource("/trees/a/").getFile
+
+    val expected = SampleTrees.sixDocuments.builder
+      .docContent(key => Seq(p(SampleContent.titleFor(key))))
+      .suffix("md")
+      .buildRoot
+
+    defaultParser.use(_.fromDirectory(dirname).parse).map(_.root).assertEquals(expected)
+  }
+
+  test("read a directory containing a file with non-ASCII characters") {
+    val dirname: String = getClass.getResource("/trees/c/").getFile
+
+    def doc(num: Int, path: Path = Root) =
+      Document(path / s"doc-$num.md", RootElement(p(s"Doc $num äöü")))
+
+    val treeResult = DocumentTree.builder.addDocument(doc(1)).buildRoot
+    defaultParser.use(_.fromDirectory(dirname).parse).map(_.root).assertEquals(treeResult)
+  }
+
+  test("read a directory using a custom document type matcher") {
+    val dirname: String = getClass.getResource("/trees/a/").getFile
+
+    val baseTree = SampleTrees.sixDocuments.builder
+      .docContent(key => Seq(p(SampleContent.titleFor(key))))
+      .suffix("md")
+      .buildRoot
+
+    val expected = baseTree.modifyTree(_.removeContent(_.name == "doc-1.md"))
+
+    val parser = parserWithBundle(BundleProvider.forDocTypeMatcher { case Root / "doc-1.md" =>
+      Ignored
+    })
+    parser
+      .use(_.fromDirectory(dirname).parse)
+      .map(_.root)
+      .assertEquals(expected)
+  }
+
+  test("read a directory using a custom exclude filter") {
+    val dirname: String = getClass.getResource("/trees/a/").getFile
+
+    val baseTree = SampleTrees.sixDocuments.builder
+      .docContent(key => Seq(p(SampleContent.titleFor(key))))
+      .suffix("md")
+      .buildRoot
+
+    val expected =
+      baseTree.modifyTree(_.removeContent(p => p.name == "doc-1.md" || p.name == "tree-1"))
+
+    val fileFilter = FileFilter.lift(f => f.name == "doc-1.md" || f.name == "tree-1")
+
+    defaultParser
+      .use(_.fromDirectory(dirname, fileFilter).parse)
+      .map(_.root)
+      .assertEquals(expected)
+  }
+
+  trait CustomInputSetup {
+
+    val dirname: String = getClass.getResource("/trees/a/").getFile
+
+    def resultBuilder: DocumentTreeBuilder =
+      SampleTrees.sixDocuments.builder
+        .docContent(key => Seq(p(SampleContent.titleFor(key))))
+        .suffix("md")
+        .builder
+
+    protected def runWith(
+        parser: Resource[IO, TreeParser[IO]],
+        input: InputTreeBuilder[IO],
+        expected: DocumentTreeRoot,
+        extraCheck: DocumentTreeRoot => Unit = _ => ()
+    ): IO[Unit] = {
+      parser
+        .use(_.fromInput(input).parse)
+        .map(_.root)
+        .flatTap { root =>
+          IO(extraCheck(root))
+        }
+        .assertEquals(expected)
+    }
+
+  }
+
+  object CustomInput extends CustomInputSetup {
+    lazy val parser: Resource[IO, TreeParser[IO]] = defaultBuilder.build
+
+    def run(
+        addDoc: InputTreeBuilder[IO] => InputTreeBuilder[IO],
+        expected: DocumentTreeRoot,
+        extraCheck: DocumentTreeRoot => Unit = _ => ()
+    ): IO[Unit] = {
+      val input = addDoc(InputTree[IO].addDirectory(dirname))
+      runWith(parser, input, expected, extraCheck)
+    }
+
+  }
+
+  object CustomTheme extends CustomInputSetup {
+    lazy val input: InputTreeBuilder[IO] = InputTree[IO].addDirectory(dirname)
+
+    trait Builder {
+      def addDoc[F[_]: Sync](builder: InputTreeBuilder[F]): InputTreeBuilder[F]
+    }
+
+    def run(
+        builder: Builder,
+        expected: DocumentTreeRoot,
+        themeExtension: Option[Builder] = None,
+        extraCheck: DocumentTreeRoot => Unit = _ => ()
+    ): IO[Unit] = {
+
+      val themeInputs: TestThemeBuilder.Inputs = new TestThemeBuilder.Inputs {
+        def build[G[_]: Async] = builder.addDoc(InputTree[G])
+      }
+      val baseTheme                            = TestThemeBuilder.forInputs(themeInputs)
+      val theme                                = themeExtension.fold(baseTheme) { extBuilder =>
+        val themeExtInputs: TestThemeBuilder.Inputs = new TestThemeBuilder.Inputs {
+          def build[G[_]: Async] = extBuilder.addDoc(InputTree[G])
+        }
+        baseTheme.extendWith(TestThemeBuilder.forInputs(themeExtInputs))
+      }
+      val parser                               = defaultBuilder.withTheme(theme).build
+      runWith(parser, input, expected, extraCheck)
+    }
+
+  }
+
+  object ExtraDoc extends CustomInputSetup {
+    val path: Path                      = Root / "tree-2" / "doc-7.md"
+    val extraDoc: Document              = Document(path, RootElement(p("Doc 7")))
+    lazy val expected: DocumentTreeRoot = resultBuilder.addDocument(extraDoc).buildRoot
+  }
+
+  object ExtraTemplate extends CustomInputSetup {
+    val path: Path = Root / "tree-2" / "tmpl.template.html"
+
+    val template: TemplateDocument =
+      TemplateDocument(path, TemplateRoot(TemplateString("Template")))
+
+    lazy val expected: DocumentTreeRoot = resultBuilder.addTemplate(template).buildRoot
+  }
+
+  object ExtraConfig extends CustomInputSetup {
+    val treePath: Path = Root / "tree-2"
+    val path: Path     = Root / "tree-2" / "directory.conf"
+
+    def checkConfig(root: DocumentTreeRoot): Unit = {
+      val actual = root
+        .tree
+        .selectSubtree(CurrentTree / "tree-2")
+        .flatMap(_.config.get[Int]("foo").toOption)
+      assertEquals(actual, Some(7))
+    }
+
+  }
+
+  test("read a directory from the file system plus one AST input") {
+    CustomInput.run(
+      _.addDocument(Document(ExtraDoc.path, RootElement(Paragraph("Doc 7")))),
+      ExtraDoc.expected
+    )
+  }
+
+  test("read a directory from the file system plus one AST input from a theme") {
+    object Builder extends CustomTheme.Builder {
+
+      def addDoc[F[_]: Sync](input: InputTreeBuilder[F]): InputTreeBuilder[F] =
+        input.addDocument(Document(ExtraDoc.path, RootElement(Paragraph("Doc 7"))))
+
+    }
+    CustomTheme.run(Builder, ExtraDoc.expected)
+  }
+
+  test(
+    "read a directory from the file system plus one AST input from a theme extension overriding a theme input"
+  ) {
+    object Builder extends CustomTheme.Builder {
+
+      def addDoc[F[_]: Sync](input: InputTreeBuilder[F]): InputTreeBuilder[F] =
+        input.addDocument(Document(ExtraDoc.path, RootElement(Paragraph("Doc 99"))))
+
+    }
+    object ExtBuilder extends CustomTheme.Builder {
+
+      def addDoc[F[_]: Sync](input: InputTreeBuilder[F]): InputTreeBuilder[F] =
+        input.addDocument(Document(ExtraDoc.path, RootElement(Paragraph("Doc 7"))))
+
+    }
+    CustomTheme.run(Builder, ExtraDoc.expected, themeExtension = Some(ExtBuilder))
+  }
+
+  test("read a directory from the file system plus one string input") {
+    CustomInput.run(
+      _.addString("Doc 7", ExtraDoc.path),
+      ExtraDoc.expected
+    )
+  }
+
+  test("read a directory from the file system plus one document from an input stream") {
+    CustomInput.run(
+      _.addInputStream(IO.delay(new ByteArrayInputStream("Doc 7".getBytes)), ExtraDoc.path),
+      ExtraDoc.expected
+    )
+  }
+
+  test("read a directory from the file system plus one document from an fs2 text stream") {
+    CustomInput.run(
+      _.addTextStream(fs2.Stream.emit("Doc 7"), ExtraDoc.path),
+      ExtraDoc.expected
+    )
+  }
+
+  test("read a directory from the file system plus one document from an fs2 binary stream") {
+    CustomInput.run(
+      _.addBinaryStream(fs2.Stream.emit("Doc 7").through(fs2.text.utf8.encode), ExtraDoc.path),
+      ExtraDoc.expected
+    )
+  }
+
+  test("read a directory from the file system plus one extra file") {
+    lazy val filename: String = getClass.getResource("/trees/d/doc-7.md").getFile
+
+    CustomInput.run(
+      _.addFile(filename, ExtraDoc.path),
+      ExtraDoc.expected
+    )
+  }
+
+  test("read a directory from the file system plus one extra classpath resource") {
+    CustomInput.run(
+      _.addClassResource[TreeParserFileIOSpec]("doc-7.md", ExtraDoc.path),
+      ExtraDoc.expected
+    )
+  }
+
+  test("read a directory from the file system plus one extra template from a string") {
+    CustomInput.run(
+      _.addString("Template", ExtraTemplate.path),
+      ExtraTemplate.expected
+    )
+  }
+
+  test("read a directory from the file system plus one extra template from a string in a theme") {
+    object Builder extends CustomTheme.Builder {
+
+      def addDoc[F[_]: Sync](input: InputTreeBuilder[F]): InputTreeBuilder[F] =
+        input.addString("Template", ExtraTemplate.path)
+
+    }
+    CustomTheme.run(Builder, ExtraTemplate.expected)
+  }
+
+  test("read a directory from the file system plus one extra template from an AST") {
+    CustomInput.run(
+      _.addTemplate(TemplateDocument(ExtraTemplate.path, TemplateRoot(TemplateString("Template")))),
+      ExtraTemplate.expected
+    )
+  }
+
+  test("read a directory from the file system plus one extra config document from a string") {
+    CustomInput.run(
+      _.addString("foo = 7", ExtraConfig.path),
+      ExtraConfig.resultBuilder.buildRoot,
+      ExtraConfig.checkConfig
+    )
+  }
+
+  test(
+    "read a directory from the file system plus one extra config document from a string in a theme"
+  ) {
+    object Builder extends CustomTheme.Builder {
+
+      def addDoc[F[_]: Sync](input: InputTreeBuilder[F]): InputTreeBuilder[F] =
+        input.addString("foo = 7", ExtraConfig.path)
+
+    }
+    CustomTheme.run(
+      Builder,
+      ExtraConfig.resultBuilder.buildRoot,
+      extraCheck = ExtraConfig.checkConfig(_)
+    )
+  }
+
+  test(
+    "read a directory from the file system plus one extra config document built programmatically"
+  ) {
+    val config = ConfigBuilder
+      .withOrigin(Origin(TreeScope, ExtraConfig.treePath))
+      .withValue("foo", 7).build
+
+    CustomInput.run(
+      _.addConfig(config, ExtraConfig.treePath),
+      ExtraConfig.resultBuilder.buildRoot,
+      ExtraConfig.checkConfig
+    )
+  }
+
+  trait DirectorySetup {
+    val dir1 = FilePath.parse(getClass.getResource("/trees/a/").getFile)
+    val dir2 = FilePath.parse(getClass.getResource("/trees/b/").getFile)
+
+    val baseTree: DocumentTreeRoot = SampleTrees.sixDocuments.builder
+      .docContent(key => Seq(p(SampleContent.titleFor(key))))
+      .suffix("md")
+      .buildRoot
+
+  }
+
+  object TopLevelMergeSetup extends DirectorySetup {
+    private val doc7 = Document(Root / "tree-2" / "doc-7.md", RootElement("Doc 7"))
+    private val doc8 = Document(Root / "tree-3" / "doc-8.md", RootElement("Doc 8"))
+    private val doc9 = Document(Root / "doc-9.md", RootElement("Doc 9"))
+
+    val (start, end)         = baseTree.allDocuments.splitAt(2)
+    private val expectedDocs = start ++ Seq(doc9) ++ end ++ Seq(doc7, doc8)
+
+    val expected: DocumentTreeRoot = DocumentTree.builder
+      .addDocuments(expectedDocs.toList)
+      .buildRoot
+
+  }
+
+  object MergedDirectorySetup extends DirectorySetup
+
+  test("merge two directories from the file system using the fromDirectories method") {
+    import TopLevelMergeSetup.*
+    defaultParser.use(_.fromDirectories(Seq(dir1, dir2)).parse).map(_.root).assertEquals(expected)
+  }
+
+  test("merge two directories from the file system using an InputTreeBuilder") {
+    import TopLevelMergeSetup.*
+
+    val treeInput = InputTree[IO].addDirectory(dir1).addDirectory(dir2)
+
+    defaultParser.use(_.fromInput(treeInput).parse).map(_.root).assertEquals(expected)
+  }
+
+  test("merge a directory at a specific mount-point using an InputTreeBuilder") {
+    import MergedDirectorySetup.*
+
+    val treeInput = InputTree[IO].addDirectory(dir1).addDirectory(dir2, Root / "tree-1")
+
+    val doc7 = Document(Root / "tree-1" / "tree-2" / "doc-7.md", RootElement("Doc 7"))
+    val doc8 = Document(Root / "tree-1" / "tree-3" / "doc-8.md", RootElement("Doc 8"))
+    val doc9 = Document(Root / "tree-1" / "doc-9.md", RootElement("Doc 9"))
+
+    val (start, end) = baseTree.allDocuments.splitAt(4)
+    val expectedDocs = start ++ Seq(doc9, doc7, doc8) ++ end
+
+    val expected: DocumentTreeRoot = DocumentTree.builder
+      .addDocuments(expectedDocs.toList)
+      .buildRoot
+
+    defaultParser.use(_.fromInput(treeInput).parse).map(_.root).assertEquals(expected)
+  }
+
+}

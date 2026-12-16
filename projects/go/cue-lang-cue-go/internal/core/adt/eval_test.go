@@ -1,0 +1,204 @@
+// Copyright 2020 CUE Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package adt_test
+
+import (
+	"fmt"
+	"slices"
+	"strings"
+	"testing"
+
+	"golang.org/x/tools/txtar"
+
+	"cuelang.org/go/cue/errors"
+	"cuelang.org/go/internal"
+	"cuelang.org/go/internal/core/adt"
+	"cuelang.org/go/internal/core/debug"
+	"cuelang.org/go/internal/core/runtime"
+	"cuelang.org/go/internal/cuedebug"
+	"cuelang.org/go/internal/cueexperiment"
+	"cuelang.org/go/internal/cuetdtest"
+	"cuelang.org/go/internal/cuetxtar"
+	_ "cuelang.org/go/pkg"
+)
+
+func TestEvalV3(t *testing.T) {
+	// TxTarTest.run dispatches inline archives (those with @test attributes)
+	// to the inline runner automatically; other archives use golden-file
+	// comparison.
+	//
+	// Fallback lets existing out/eval golden-file sections pass until
+	// out/evalalpha sections are generated with CUE_UPDATE=1.
+	test := cuetxtar.TxTarTest{
+		Root:        "../../../cue/testdata",
+		Name:        "evalalpha",
+		Fallback:    "eval", // Allow eval golden files to pass these tests.
+		Inline:      true,   // Dispatch @test archives to inline runner.
+		RecordStats: true,   // Ensure inline runner generates stats in eval_test
+	}
+
+	// TODO: also run with sharing disabled, as the v3-noshare entry of
+	// cuetdtest.FullMatrix does, and check that the results agree, as sharing
+	// should only affect performance. Some cycle tests do not terminate
+	// without sharing; see https://cuelang.org/issue/4527.
+
+	cuedebug.Init()
+	dbg := cuedebug.Flags
+	cueexperiment.Init()
+	exp := cueexperiment.Flags
+
+	test.Run(t, func(t *cuetxtar.Test) {
+		t.Parallel()
+		runEvalTest(t, dbg, exp)
+	})
+}
+
+func runEvalTest(t *cuetxtar.Test, dbg cuedebug.Config, exp cueexperiment.Config) {
+	a := t.Instance()
+	r := runtime.NewWithSettings(internal.EvalV3, dbg)
+	r.SetGlobalExperiments(&exp)
+
+	v, err := r.Build(nil, a)
+	if err != nil {
+		t.WriteErrors(err)
+		return
+	}
+
+	ctx := adt.NewContext(r, v)
+	v.Finalize(ctx)
+
+	// Write stats to out/eval/stats, the fallback name, when present.
+	if slices.ContainsFunc(t.Archive.Files, func(f txtar.File) bool { return f.Name == "out/eval/stats" }) {
+		fmt.Fprintln(t.WriterFallback("stats"), ctx.Stats())
+	}
+
+	// if n := stats.Leaks(); n > 0 {
+	// 	t.Skipf("%d leaks reported", n)
+	// }
+
+	var errs errors.Error
+	for _, b := range adt.ValidateAll(ctx, v, nil) {
+		errs = errors.Append(errs, b.Err)
+	}
+	if errs != nil {
+		fmt.Fprintln(t, "Errors:")
+		t.WriteErrors(errs)
+		fmt.Fprintln(t, "")
+		fmt.Fprintln(t, "Result:")
+	}
+
+	// Write all errors (including incomplete) with [code] prefixes to the
+	// documentary errors.txt section (only updated if the section exists).
+	cuetxtar.PrintErrors(t.WriterDoc("errors.txt"), v, &errors.Config{
+		Cwd:     t.Dir,
+		ToSlash: true,
+	})
+
+	if v == nil {
+		return
+	}
+
+	t.Write(debug.AppendNode(nil, r, v, &debug.Config{Cwd: t.Dir}))
+}
+
+// TestX is for debugging. Do not delete.
+func TestX(t *testing.T) {
+	// adt.OpenGraphs = true
+
+	flags := cuedebug.Config{
+		Sharing: true, // Uncomment to turn sharing off.
+		LogEval: 1,    // Uncomment to turn logging off
+	}
+	cueexperiment.Init()
+	exps := cueexperiment.Flags
+
+	version := internal.EvalV3
+
+	in := `
+-- cue.mod/module.cue --
+module: "mod.test"
+
+language: version: "v0.15.0"
+
+-- in.cue --
+	`
+
+	if strings.HasSuffix(strings.TrimSpace(in), ".cue --") {
+		t.Skip()
+	}
+
+	if adt.OpenGraphs {
+		adt.GraphDir = t.ArtifactDir()
+	}
+
+	a := txtar.Parse([]byte(in))
+	instance := cuetxtar.Load(a, t.TempDir())[0]
+	if instance.Err != nil {
+		t.Fatal(instance.Err)
+	}
+
+	r := runtime.NewWithSettings(version, flags)
+	r.SetGlobalExperiments(&exps)
+
+	v, err := r.Build(nil, instance)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := adt.NewContext(r, v)
+	ctx.Config = flags
+	v.Finalize(ctx)
+
+	out := debug.NodeString(r, v, nil)
+
+	for _, b := range adt.ValidateAll(ctx, v, nil) {
+		t.Log(errors.Details(b.Err, nil))
+	}
+
+	t.Error(out)
+
+	t.Log(ctx.Stats())
+}
+
+// TestY is for debugging inline tests. Do not delete.
+func TestY(t *testing.T) {
+	in := `
+-- cue.mod/module.cue --
+module: "mod.test"
+
+language: version: "v0.15.0"
+
+-- in.cue --
+// s1: !="b" & =~"c"     @test(eq, =~"c")
+// s2: !=null @test(eq, !=null)
+a: 1 @test(shareID=A)
+b: c: a @test(shareID=A)
+	`
+
+	if strings.HasSuffix(strings.TrimSpace(in), ".cue --") {
+		t.Skip()
+	}
+
+	m := &cuetdtest.M{
+		Flags: cuedebug.Config{
+			Sharing: true, // Comment out to test without sharing.
+			// LogEval: 1, // Uncomment to enable evaluator logging.
+		},
+	}
+
+	archive := txtar.Parse([]byte(in))
+	runner := cuetxtar.NewInlineRunner(t, m, archive, t.TempDir())
+	runner.Run()
+}

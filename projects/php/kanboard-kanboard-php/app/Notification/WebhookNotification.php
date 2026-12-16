@@ -1,0 +1,55 @@
+<?php
+
+namespace Kanboard\Notification;
+
+use Kanboard\Core\Base;
+use Kanboard\Core\Notification\NotificationInterface;
+
+/**
+ * Webhook Notification
+ *
+ * @package  Kanboard\Notification
+ * @author   Frederic Guillot
+ */
+class WebhookNotification extends Base implements NotificationInterface
+{
+    /**
+     * Send notification to a user
+     *
+     * @access public
+     * @param  string    $event_name
+     */
+    public function notifyUser(array $user, $event_name, array $event_data)
+    {
+    }
+
+    /**
+     * Send notification to a project
+     *
+     * @access public
+     * @param  string    $event_name
+     */
+    public function notifyProject(array $project, $event_name, array $event_data)
+    {
+        $url = $this->configModel->get('webhook_url');
+        $token = $this->configModel->get('webhook_token');
+
+        if (! empty($url)) {
+            $httpClient = WEBHOOK_ALLOW_PRIVATE_NETWORKS ? $this->httpClient : $this->httpClient->withPrivateNetworksBlocked();
+
+            if (str_contains($url, '?')) {
+                $url .= '&token='.$token;
+            } else {
+                $url .= '?token='.$token;
+            }
+
+            $payload = [
+                'event_name' => $event_name,
+                'event_data' => $event_data,
+                'event_author' => ($this->userSession->isLogged() ? $this->userSession->getUsername() : null),
+            ];
+
+            $httpClient->postJson($url, $payload, [], false, false);
+        }
+    }
+}

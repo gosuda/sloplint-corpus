@@ -1,0 +1,63 @@
+<?php
+
+namespace Kanboard\Event;
+
+use ArrayAccess;
+use Symfony\Contracts\EventDispatcher\Event as BaseEvent;
+
+class GenericEvent extends BaseEvent implements ArrayAccess
+{
+    protected $container = [];
+
+    public function __construct(array $values = [])
+    {
+        $this->container = $values;
+    }
+
+    public function getTaskId()
+    {
+        if (isset($this->container['task']['id'])) {
+            return $this->container['task']['id'];
+        }
+
+        return $this->container['task_id'] ?? null;
+    }
+
+    public function getProjectId()
+    {
+        return $this->container['task']['project_id'] ?? null;
+    }
+
+    public function getAll()
+    {
+        return $this->container;
+    }
+
+    #[\ReturnTypeWillChange]
+    public function offsetSet($offset, $value)
+    {
+        if (is_null($offset)) {
+            $this->container[] = $value;
+        } else {
+            $this->container[$offset] = $value;
+        }
+    }
+
+    #[\ReturnTypeWillChange]
+    public function offsetExists($offset)
+    {
+        return isset($this->container[$offset]);
+    }
+
+    #[\ReturnTypeWillChange]
+    public function offsetUnset($offset)
+    {
+        unset($this->container[$offset]);
+    }
+
+    #[\ReturnTypeWillChange]
+    public function offsetGet($offset)
+    {
+        return $this->container[$offset] ?? null;
+    }
+}

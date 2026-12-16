@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/gomidi/midi
+rev: cb68eb42bbc5adba6788ff64e924ae7b945ca021
+retrieved: 2026-12-16
+spdx: MIT
+subset: v2/cc.go, v2/channel.go, v2/channel_test.go, v2/combined.go, v2/combined_test.go, v2/doc.go, v2/drivers/driver.go, v2/drivers/drivertest/drivers.go, v2/drivers/drivertest/drivers_test.go, v2/drivers/internal/version/example_test.go, v2/drivers/internal/version/version.go, v2/drivers/internal/version/version_test.go, v2/drivers/midicat/midicat.go, v2/drivers/midicat/midicat_test.go, v2/drivers/port.go, v2/drivers/reader.go, v2/drivers/testdrv/driver.go, v2/drivers/testdrv/driver_test.go, v2/example_test.go, v2/gm/doc.go, v2/gm/drumkits.go, v2/gm/instruments.go, v2/gm/percussion_keys.go, v2/gm/reset.go, v2/helpers.go, v2/internal/runningstatus/live_test.go, v2/internal/runningstatus/runningstatus.go, v2/internal/utils/midilib_test.go, v2/internal/utils/utils.go, v2/internal/utils/vlq_test.go, v2/io.go, v2/listen.go, v2/message.go, v2/mmc/doc.go, v2/mmc/mmc.go, v2/note.go, v2/note_test.go, v2/pitchbend_test.go, v2/port.go, v2/realtime.go, v2/realtime_test.go, v2/rpn_nrpn/handler.go, v2/rpn_nrpn/handler_test.go, v2/rpn_nrpn/helper.go, v2/rpn_nrpn/nrpn.go, v2/rpn_nrpn/rpn.go, v2/smf/chunk.go, v2/smf/doc.go, v2/smf/errors.go, v2/smf/example_test.go, v2/smf/helpers.go, v2/smf/json.go, v2/smf/json_test.go, v2/smf/key.go, v2/smf/key_test.go, v2/smf/message.go, v2/smf/meta.go, v2/smf/meta_test.go, v2/smf/meter_test.go, v2/smf/player/errors.go, v2/smf/player/player.go, v2/smf/player/utils.go, v2/smf/reader.go, v2/smf/reader_test.go, v2/smf/smf.go, v2/smf/tempo_test.go, v2/smf/tempochanges.go, v2/smf/timeformat.go, v2/smf/track.go, v2/smf/writer.go, v2/smf/writer_test.go, v2/syscommon.go, v2/syscommon_test.go, v2/sysex.go, v2/sysex/doc.go, v2/sysex/manufacturer.go, v2/sysex/nonrealtime.go, v2/sysex/realtime.go, v2/sysex/sysex.go, v2/sysex_test.go, v2/type.go, v2/type_test.go
+added_by: sloplint-corpus
+reason: gomidi/midi go source for syntax and diagnostic coverage
+modifications: unmodified subset copy

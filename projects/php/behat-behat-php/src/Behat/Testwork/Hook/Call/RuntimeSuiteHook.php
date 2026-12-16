@@ -1,0 +1,66 @@
+<?php
+
+declare(strict_types=1);
+
+/*
+ * This file is part of the Behat Testwork.
+ * (c) Konstantin Kudryashov <ever.zet@gmail.com>
+ *
+ * For the full copyright and license information, please view the LICENSE
+ * file that was distributed with this source code.
+ */
+
+namespace Behat\Testwork\Hook\Call;
+
+use Behat\Testwork\Call\Exception\BadCallbackException;
+use Behat\Testwork\Hook\Scope\HookScope;
+use Behat\Testwork\Hook\Scope\SuiteScope;
+use Behat\Testwork\Suite\Suite;
+
+/**
+ * Represents suite hook executed in the runtime.
+ *
+ * @author Konstantin Kudryashov <ever.zet@gmail.com>
+ */
+abstract class RuntimeSuiteHook extends RuntimeFilterableHook
+{
+    /**
+     * Initializes hook.
+     *
+     * @throws BadCallbackException If callback is method, but not a static one
+     */
+    public function __construct(string $scopeName, ?string $filterString, callable $callable, ?string $description = null)
+    {
+        parent::__construct($scopeName, $filterString, $callable, $description);
+
+        $this->throwIfCallableIsInstanceMethod('Suite');
+    }
+
+    public function filterMatches(HookScope $scope): bool
+    {
+        if (!$scope instanceof SuiteScope) {
+            return false;
+        }
+        if (null === ($filterString = $this->getFilterString())) {
+            return true;
+        }
+
+        if ($filterString !== '') {
+            return $this->isSuiteMatch($scope->getSuite(), $filterString);
+        }
+
+        return false;
+    }
+
+    /**
+     * Checks if Feature matches specified filter.
+     */
+    private function isSuiteMatch(Suite $suite, string $filterString): bool
+    {
+        if ('/' === $filterString[0]) {
+            return 1 === preg_match($filterString, $suite->getName());
+        }
+
+        return str_contains($suite->getName(), $filterString);
+    }
+}

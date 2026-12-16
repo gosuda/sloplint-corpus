@@ -1,0 +1,26 @@
+package org.wartremover
+package test
+
+import org.scalatest.funsuite.AnyFunSuite
+import org.wartremover.warts.While
+
+class WhileTest extends AnyFunSuite with ResultAssertions {
+  test("while is disabled") {
+    val result = WartTestTraverser(While) {
+      while (true) {
+        println()
+      }
+    }
+    assertError(result)("while is disabled")
+  }
+
+  test("while wart obeys SuppressWarnings") {
+    val result = WartTestTraverser(While) {
+      @SuppressWarnings(Array("org.wartremover.warts.While"))
+      def f() = {
+        while (true) {}
+      }
+    }
+    assertEmpty(result)
+  }
+}
