@@ -1,0 +1,182 @@
+package network
+
+import (
+	"fmt"
+	"net"
+
+	configv1 "github.com/openshift/api/config/v1"
+	operv1 "github.com/openshift/api/operator/v1"
+	"github.com/openshift/cluster-network-operator/pkg/bootstrap"
+	iputil "github.com/openshift/cluster-network-operator/pkg/util/ip"
+	"github.com/openshift/library-go/pkg/operator/configobserver/featuregates"
+
+	"k8s.io/apimachinery/pkg/util/sets"
+	utilnet "k8s.io/utils/net"
+)
+
+// list of known plugins that require hostPrefix to be set
+var pluginsUsingHostPrefix = sets.NewString(string(operv1.NetworkTypeOVNKubernetes))
+
+// ValidateClusterConfig ensures the cluster config is valid.
+func ValidateClusterConfig(clusterConfig *configv1.Network, infraRes *bootstrap.InfraStatus, featureGates featuregates.FeatureGate) error {
+	// Check all networks for overlaps
+	pool := iputil.IPPool{}
+
+	var ipv4Service, ipv6Service, ipv4Cluster, ipv6Cluster bool
+
+	// Validate ServiceNetwork values
+	for _, snet := range clusterConfig.Spec.ServiceNetwork {
+		_, cidr, err := net.ParseCIDR(snet)
+		if err != nil {
+			return fmt.Errorf("could not parse spec.serviceNetwork %s: %w", snet, err)
+		}
+		if utilnet.IsIPv6CIDR(cidr) {
+			ipv6Service = true
+		} else {
+			ipv4Service = true
+		}
+		if err := pool.Add(*cidr); err != nil {
+			return err
+		}
+	}
+
+	// Validate count / dual-stack-ness
+	if len(clusterConfig.Spec.ServiceNetwork) == 0 {
+		return fmt.Errorf("spec.serviceNetwork must have at least 1 entry")
+	} else if len(clusterConfig.Spec.ServiceNetwork) == 2 && (!ipv4Service || !ipv6Service) {
+		return fmt.Errorf("spec.serviceNetwork must contain at most one IPv4 and one IPv6 network")
+	} else if len(clusterConfig.Spec.ServiceNetwork) > 2 {
+		return fmt.Errorf("spec.serviceNetwork must contain at most one IPv4 and one IPv6 network")
+	}
+
+	// validate clusternetwork
+	// - has an entry
+	// - it is a valid ip
+	// - has a reasonable cidr
+	// - they do not overlap and do not overlap with the service cidr
+	for _, cnet := range clusterConfig.Spec.ClusterNetwork {
+		_, cidr, err := net.ParseCIDR(cnet.CIDR)
+		if err != nil {
+			return fmt.Errorf("could not parse spec.clusterNetwork %s", cnet.CIDR)
+		}
+		if utilnet.IsIPv6CIDR(cidr) {
+			ipv6Cluster = true
+		} else {
+			ipv4Cluster = true
+		}
+		// ignore hostPrefix if the plugin does not use it and has it unset
+		if pluginsUsingHostPrefix.Has(clusterConfig.Spec.NetworkType) || (cnet.HostPrefix != 0) {
+			ones, bits := cidr.Mask.Size()
+			// The comparison is inverted; smaller number is larger block
+			if cnet.HostPrefix < uint32(ones) {
+				return fmt.Errorf("hostPrefix %d is larger than its cidr %s",
+					cnet.HostPrefix, cnet.CIDR)
+			}
+			if int(cnet.HostPrefix) > bits-2 {
+				return fmt.Errorf("hostPrefix %d is too small, must be a /%d or larger",
+					cnet.HostPrefix, bits-2)
+			}
+		}
+		if err := pool.Add(*cidr); err != nil {
+			return err
+		}
+	}
+
+	if len(clusterConfig.Spec.ClusterNetwork) < 1 {
+		return fmt.Errorf("spec.clusterNetwork must have at least 1 entry")
+	}
+	if ipv4Cluster != ipv4Service || ipv6Cluster != ipv6Service {
+		return fmt.Errorf("spec.clusterNetwork and spec.serviceNetwork must either both be IPv4-only, both be IPv6-only, or both be dual-stack")
+	}
+
+	if clusterConfig.Spec.NetworkType == "" {
+		return fmt.Errorf("spec.networkType is required")
+	}
+
+	if ipv4Service && ipv6Service || ipv4Cluster && ipv6Cluster {
+		if !isSupportedDualStackPlatform(infraRes.PlatformType, featureGates) {
+			return fmt.Errorf("%s is not one of the supported platforms for dual stack", infraRes.PlatformType)
+		}
+	}
+
+	return nil
+}
+
+// MergeClusterConfig merges the cluster configuration into the real
+// CRD configuration.
+func MergeClusterConfig(operConf *operv1.NetworkSpec, clusterConf configv1.NetworkSpec) {
+	operConf.ServiceNetwork = make([]string, len(clusterConf.ServiceNetwork))
+	copy(operConf.ServiceNetwork, clusterConf.ServiceNetwork)
+
+	operConf.ClusterNetwork = []operv1.ClusterNetworkEntry{}
+	for _, cnet := range clusterConf.ClusterNetwork {
+		operConf.ClusterNetwork = append(operConf.ClusterNetwork, operv1.ClusterNetworkEntry{
+			CIDR:       cnet.CIDR,
+			HostPrefix: cnet.HostPrefix,
+		})
+	}
+
+	operConf.DefaultNetwork.Type = operv1.NetworkType(clusterConf.NetworkType)
+	// This only takes effect when the current value in the API is empty
+	// (initial creation). mergeOperConfigForUpdate preserves the existing
+	// ManagementState on subsequent SSA applies, preventing this default
+	// from overwriting a user-set value (e.g. "Unmanaged").
+	if operConf.ManagementState == "" {
+		operConf.ManagementState = "Managed"
+	}
+}
+
+// StatusFromOperatorConfig generates the cluster NetworkStatus from the
+// currently applied operator configuration.
+func StatusFromOperatorConfig(operConf *operv1.NetworkSpec, oldStatus *configv1.NetworkStatus) *configv1.NetworkStatus {
+	knownNetworkType := true
+	status := configv1.NetworkStatus{}
+
+	if operConf.DefaultNetwork.Type != operv1.NetworkTypeOVNKubernetes {
+		knownNetworkType = false
+		// Preserve any status fields set by the unknown network plugin
+		status = *oldStatus
+	}
+
+	if oldStatus.NetworkType == "" || knownNetworkType {
+		status.NetworkType = string(operConf.DefaultNetwork.Type)
+	}
+
+	// TODO: when we support expanding the service cidr or cluster cidr,
+	// don't actually update the status until the changes are rolled out.
+
+	if len(oldStatus.ServiceNetwork) == 0 || knownNetworkType {
+		status.ServiceNetwork = operConf.ServiceNetwork
+	}
+	if len(oldStatus.ClusterNetwork) == 0 || knownNetworkType {
+		for _, cnet := range operConf.ClusterNetwork {
+			status.ClusterNetwork = append(status.ClusterNetwork,
+				configv1.ClusterNetworkEntry{
+					CIDR:       cnet.CIDR,
+					HostPrefix: cnet.HostPrefix,
+				})
+		}
+	}
+
+	// Determine the MTU from the provider
+	if operConf.DefaultNetwork.Type == operv1.NetworkTypeOVNKubernetes {
+		status.ClusterNetworkMTU = int(*operConf.DefaultNetwork.OVNKubernetesConfig.MTU)
+	}
+
+	// Set migration in the config status
+	if operConf.Migration != nil {
+		status.Migration = &configv1.NetworkMigration{
+			NetworkType: operConf.Migration.NetworkType,
+		}
+
+		if operConf.Migration.MTU != nil {
+			status.Migration.MTU = &configv1.MTUMigration{
+				Network: (*configv1.MTUMigrationValues)(operConf.Migration.MTU.Network),
+				Machine: (*configv1.MTUMigrationValues)(operConf.Migration.MTU.Machine),
+			}
+		}
+	} else {
+		status.Migration = nil
+	}
+	return &status
+}

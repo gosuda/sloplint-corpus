@@ -1,0 +1,797 @@
+// Copyright 2021 Datafuse Labs
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::sync::Arc;
+
+use databend_common_exception::ErrorCode;
+use databend_common_exception::Result;
+use databend_common_expression::Scalar;
+use databend_common_expression::types::ArgType;
+use databend_common_expression::types::DataType;
+use databend_common_expression::types::NumberDataType;
+use databend_common_expression::types::NumberScalar;
+use databend_common_expression::types::UInt64Type;
+
+use crate::Binder;
+use crate::ColumnBindingBuilder;
+use crate::Symbol;
+use crate::binder::Visibility;
+use crate::binder::wrap_cast;
+use crate::optimizer::Optimizer;
+use crate::optimizer::OptimizerContext;
+use crate::optimizer::ir::SExpr;
+use crate::plans::Aggregate;
+use crate::plans::AggregateFunction;
+use crate::plans::BoundColumnRef;
+use crate::plans::CastExpr;
+use crate::plans::ConstantExpr;
+use crate::plans::EvalScalar;
+use crate::plans::Filter;
+use crate::plans::FunctionCall;
+use crate::plans::Join;
+use crate::plans::JoinEquiCondition;
+use crate::plans::JoinType;
+use crate::plans::Limit;
+use crate::plans::RelOperator;
+use crate::plans::ScalarExpr;
+use crate::plans::ScalarItem;
+use crate::plans::SubqueryComparisonOp;
+use crate::plans::SubqueryExpr;
+use crate::plans::SubqueryType;
+use crate::plans::WindowFuncType;
+
+#[allow(clippy::enum_variant_names)]
+#[derive(Debug)]
+pub enum UnnestResult {
+    // Semi/Anti Join, Cross join for EXISTS
+    SimpleJoin { output_index: Option<Symbol> },
+    MarkJoin { marker_index: Symbol },
+    SingleJoin,
+}
+
+pub struct FlattenInfo {
+    pub from_count_func: bool,
+}
+
+/// Transforms SQL subqueries into join operations for more efficient execution.
+/// This optimizer handles several types of subqueries and converts them into
+/// appropriate join operations based on their characteristics.
+///
+/// ## Transformation Examples Implemented in This File
+///
+/// ### 1. Uncorrelated Scalar Subquery
+///
+/// SQL Example:
+/// ```sql
+/// SELECT o.id, o.total / (SELECT AVG(total) FROM orders) as ratio
+/// FROM orders o
+/// ```
+///
+/// Plan Tree Transformation:
+///
+/// Before:
+/// Project: o.id, o.total / (SELECT AVG(total) FROM orders)
+/// └── TableScan: orders AS o
+///
+/// After:
+/// Project: o.id, o.total / scalar_subquery_column
+/// └── LeftSingleJoin
+///     ├── TableScan: orders AS o
+///     └── Aggregate: AVG(total) AS scalar_subquery_column
+///         └── TableScan: orders
+///
+/// ### 2. Uncorrelated EXISTS Subquery
+///
+/// SQL Example:
+/// ```sql
+/// SELECT c.id, c.name
+/// FROM customers c
+/// WHERE EXISTS (SELECT 1 FROM orders)
+/// ```
+///
+/// Plan Tree Transformation:
+///
+/// Before:
+/// Filter: EXISTS (SELECT 1 FROM orders)
+/// └── TableScan: customers AS c
+///
+/// After:
+/// Filter: is_true(exists_scalar)
+/// └── CrossJoin
+///     ├── TableScan: customers AS c
+///     └── Limit: 1
+///         └── Aggregate: COUNT(*) = 1
+///             └── TableScan: orders
+///
+/// ### 3. Uncorrelated ANY/IN Subquery
+///
+/// SQL Example:
+/// ```sql
+/// SELECT e.id, e.name
+/// FROM employees e
+/// WHERE e.department_id = ANY (SELECT d.id FROM departments d)
+/// ```
+///
+/// Plan Tree Transformation:
+///
+/// Before:
+/// Filter: e.department_id = ANY (SELECT d.id FROM departments d)
+/// └── TableScan: employees AS e
+///
+/// After:
+/// Filter: is_true(marker_column)
+/// └── RightMarkJoin: (d.id = e.department_id)
+///     ├── TableScan: employees AS e
+///     └── TableScan: departments AS d
+pub struct SubqueryDecorrelatorOptimizer {
+    pub(crate) ctx: Arc<OptimizerContext>,
+    pub(crate) binder: Option<Binder>,
+}
+
+impl SubqueryDecorrelatorOptimizer {
+    pub fn new(opt_ctx: Arc<OptimizerContext>, binder: Option<Binder>) -> Self {
+        Self {
+            ctx: opt_ctx,
+            binder,
+        }
+    }
+
+    /// Decorrelate subqueries inside `s_expr`.
+    ///
+    /// We only need to process three kinds of join: Scalar Subquery, Any Subquery, and Exists Subquery.
+    /// Other kinds of subqueries have been converted to one of the above subqueries in `type_check`.
+    ///
+    /// It will rewrite `s_expr` to all kinds of join.
+    /// Correlated scalar subquery -> Single join
+    /// Any subquery -> Marker join
+    /// Correlated exists subquery -> Marker join
+    ///
+    /// More information can be found in the paper: Unnesting Arbitrary Queries
+    #[recursive::recursive]
+    pub fn optimize_sync(&mut self, s_expr: SExpr) -> Result<SExpr> {
+        if matches!(
+            s_expr.plan(),
+            RelOperator::DummyTableScan(_)
+                | RelOperator::Scan(_)
+                | RelOperator::ConstantTableScan(_)
+                | RelOperator::ExpressionScan(_)
+                | RelOperator::CacheScan(_)
+                | RelOperator::RecursiveCteScan(_)
+                | RelOperator::Mutation(_)
+                | RelOperator::MutationSource(_)
+                | RelOperator::MaterializedCTERef(_)
+                | RelOperator::CompactBlock(_)
+        ) {
+            return Ok(s_expr);
+        }
+
+        let plan = Arc::unwrap_or_clone(s_expr.plan);
+        let mut children = s_expr.children;
+        match plan {
+            RelOperator::EvalScalar(mut eval) => {
+                assert_eq!(children.len(), 1);
+                let child = Arc::unwrap_or_clone(children.pop().unwrap());
+                let mut outer = self.optimize_sync(child)?;
+                for item in eval.items.iter_mut() {
+                    outer = self.try_rewrite_subquery(&mut item.scalar, outer, false)?;
+                }
+                Ok(outer.build_unary(eval))
+            }
+            RelOperator::Filter(mut filter) => {
+                assert_eq!(children.len(), 1);
+                let child = Arc::unwrap_or_clone(children.pop().unwrap());
+                let mut outer = self.optimize_sync(child)?;
+                for predicate in filter.predicates.iter_mut() {
+                    outer = self.try_rewrite_subquery(predicate, outer, true)?;
+                }
+                Ok(outer.build_unary(filter))
+            }
+            RelOperator::ProjectSet(mut project_set) => {
+                assert_eq!(children.len(), 1);
+                let child = Arc::unwrap_or_clone(children.pop().unwrap());
+                let mut outer = self.optimize_sync(child)?;
+                for item in project_set.srfs.iter_mut() {
+                    outer = self.try_rewrite_subquery(&mut item.scalar, outer, false)?;
+                }
+                Ok(outer.build_unary(project_set))
+            }
+            RelOperator::Aggregate(mut aggregate) => {
+                assert_eq!(children.len(), 1);
+                let child = Arc::unwrap_or_clone(children.pop().unwrap());
+                let mut outer = self.optimize_sync(child)?;
+                for item in aggregate.group_items.iter_mut() {
+                    outer = self.try_rewrite_subquery(&mut item.scalar, outer, false)?;
+                }
+                for item in aggregate.aggregate_functions.iter_mut() {
+                    outer = self.try_rewrite_subquery(&mut item.scalar, outer, false)?;
+                }
+                Ok(outer.build_unary(aggregate))
+            }
+            RelOperator::Window(mut window) => {
+                assert_eq!(children.len(), 1);
+                let child = Arc::unwrap_or_clone(children.pop().unwrap());
+                let mut outer = self.optimize_sync(child)?;
+                for item in window.partition_by.iter_mut() {
+                    outer = self.try_rewrite_subquery(&mut item.scalar, outer, false)?;
+                }
+                for item in window.order_by.iter_mut() {
+                    outer =
+                        self.try_rewrite_subquery(&mut item.order_by_item.scalar, outer, false)?;
+                }
+                if let WindowFuncType::Aggregate(aggregate) = &mut window.function {
+                    for item in aggregate.exprs_mut() {
+                        outer = self.try_rewrite_subquery(item, outer, false)?;
+                    }
+                }
+                Ok(outer.build_unary(window))
+            }
+            RelOperator::WindowGroup(mut group) => {
+                assert_eq!(children.len(), 1);
+                let child = Arc::unwrap_or_clone(children.pop().unwrap());
+                let mut outer = self.optimize_sync(child)?;
+                for item in group.scalar_items.iter_mut() {
+                    outer = self.try_rewrite_subquery(&mut item.scalar, outer, false)?;
+                }
+                for window in group.windows.iter_mut() {
+                    for item in window.partition_by.iter_mut() {
+                        outer = self.try_rewrite_subquery(&mut item.scalar, outer, false)?;
+                    }
+                    for item in window.order_by.iter_mut() {
+                        outer = self.try_rewrite_subquery(
+                            &mut item.order_by_item.scalar,
+                            outer,
+                            false,
+                        )?;
+                    }
+                    if let WindowFuncType::Aggregate(aggregate) = &mut window.function {
+                        for item in aggregate.exprs_mut() {
+                            outer = self.try_rewrite_subquery(item, outer, false)?;
+                        }
+                    }
+                }
+                Ok(outer.build_unary(group))
+            }
+            RelOperator::Sort(mut sort) => {
+                assert_eq!(children.len(), 1);
+                let child = Arc::unwrap_or_clone(children.pop().unwrap());
+                let mut outer = self.optimize_sync(child)?;
+                let Some(mut window) = sort.window_partition else {
+                    return Ok(outer.build_unary(sort));
+                };
+                for item in window.partition_by.iter_mut() {
+                    outer = self.try_rewrite_subquery(&mut item.scalar, outer, false)?;
+                }
+                sort.window_partition = Some(window);
+                Ok(outer.build_unary(sort))
+            }
+            RelOperator::Join(mut join) => {
+                assert_eq!(children.len(), 2);
+                let right = Arc::unwrap_or_clone(children.pop().unwrap());
+                let left = Arc::unwrap_or_clone(children.pop().unwrap());
+                let mut left = self.optimize_sync(left)?;
+                let mut right = self.optimize_sync(right)?;
+                if !join.has_subquery() {
+                    return Ok(SExpr::create_binary(join, left, right));
+                }
+
+                for condition in join.equi_conditions.iter_mut() {
+                    left = self.try_rewrite_subquery(&mut condition.left, left, false)?;
+                    right = self.try_rewrite_subquery(&mut condition.right, right, false)?;
+                }
+
+                // todo: non_equi_conditions for other join_type
+                if !matches!(join.join_type, JoinType::Inner | JoinType::InnerAny)
+                    || join
+                        .non_equi_conditions
+                        .iter()
+                        .all(|condition| !condition.has_subquery())
+                {
+                    return Ok(SExpr::create_binary(join, left, right));
+                }
+
+                let mut predicates = std::mem::take(&mut join.non_equi_conditions);
+                let outer = SExpr::create_binary(join, left, right);
+                let mut outer = outer;
+                for predicate in predicates.iter_mut() {
+                    outer = self.try_rewrite_subquery(predicate, outer, true)?;
+                }
+                Ok(outer.build_unary(Filter { predicates }))
+            }
+            plan @ (RelOperator::UnionAll(_) | RelOperator::Sequence(_)) => {
+                assert_eq!(children.len(), 2);
+                let right = Arc::unwrap_or_clone(children.pop().unwrap());
+                let left = Arc::unwrap_or_clone(children.pop().unwrap());
+                Ok(SExpr::create_binary(
+                    plan,
+                    self.optimize_sync(left)?,
+                    self.optimize_sync(right)?,
+                ))
+            }
+
+            plan @ (RelOperator::Limit(_)
+            | RelOperator::TopN(_)
+            | RelOperator::Udf(_)
+            | RelOperator::AsyncFunction(_)
+            | RelOperator::MaterializedCTE(_)) => {
+                assert_eq!(children.len(), 1);
+                let child = Arc::unwrap_or_clone(children.pop().unwrap());
+                Ok(self.optimize_sync(child)?.build_unary(plan))
+            }
+
+            RelOperator::DummyTableScan(_)
+            | RelOperator::Scan(_)
+            | RelOperator::ConstantTableScan(_)
+            | RelOperator::ExpressionScan(_)
+            | RelOperator::CacheScan(_)
+            | RelOperator::RecursiveCteScan(_)
+            | RelOperator::Mutation(_)
+            | RelOperator::MutationSource(_)
+            | RelOperator::MaterializedCTERef(_)
+            | RelOperator::CompactBlock(_) => unreachable!(),
+        }
+    }
+
+    /// Try to extract subquery from a scalar expression. Returns replaced scalar expression
+    /// and the outer s_expr.
+    #[recursive::recursive]
+    fn try_rewrite_subquery(
+        &mut self,
+        scalar: &mut ScalarExpr,
+        outer: SExpr,
+        is_conjunctive_predicate: bool,
+    ) -> Result<SExpr> {
+        match scalar {
+            ScalarExpr::AsyncFunctionCall(_)
+            | ScalarExpr::BoundColumnRef(_)
+            | ScalarExpr::ConstantExpr(_)
+            | ScalarExpr::TypedConstantExpr(_, _)
+            | ScalarExpr::WindowFunction(_)
+            | ScalarExpr::AggregateFunction(_)
+            | ScalarExpr::LambdaFunction(_) => Ok(outer),
+
+            ScalarExpr::CastExpr(cast) => {
+                self.try_rewrite_subquery(&mut cast.argument, outer, false)
+            }
+            ScalarExpr::UDFLambdaCall(udf) => {
+                self.try_rewrite_subquery(&mut udf.scalar, outer, false)
+            }
+
+            ScalarExpr::FunctionCall(func) => {
+                let mut outer = outer;
+                for arg in func.arguments.iter_mut() {
+                    outer = self.try_rewrite_subquery(arg, outer, false)?;
+                }
+                func.refresh_return_type()?;
+                Ok(outer)
+            }
+            ScalarExpr::UDFCall(udf) => {
+                let mut outer = outer;
+                for arg in udf.arguments.iter_mut() {
+                    outer = self.try_rewrite_subquery(arg, outer, false)?;
+                }
+                Ok(outer)
+            }
+            ScalarExpr::UDAFCall(udaf) => {
+                let mut outer = outer;
+                for arg in udaf.arguments.iter_mut() {
+                    outer = self.try_rewrite_subquery(arg, outer, false)?;
+                }
+                Ok(outer)
+            }
+
+            ScalarExpr::SubqueryExpr(_) => {
+                let ScalarExpr::SubqueryExpr(mut subquery) = std::mem::replace(
+                    scalar,
+                    ScalarExpr::ConstantExpr(ConstantExpr {
+                        span: None,
+                        value: Scalar::Null,
+                    }),
+                ) else {
+                    unreachable!()
+                };
+
+                // Rewrite subquery recursively
+                subquery.subquery = Box::new(self.optimize_sync(*subquery.subquery)?);
+
+                if let Some(constant_subquery) = self.try_fold_constant_subquery(&subquery)? {
+                    *scalar = constant_subquery;
+                    return Ok(outer);
+                }
+
+                // Check if the subquery is a correlated subquery.
+                // If it is, we'll try to flatten it and rewrite to join.
+                // If it is not, we'll just rewrite it to join
+                let prop = subquery.subquery.derive_relational_prop()?;
+                let mut flatten_info = FlattenInfo {
+                    from_count_func: false,
+                };
+                let (outer, result, derived_columns) = if prop.outer_columns.is_empty() {
+                    let (outer, result) = self.try_rewrite_uncorrelated_subquery(
+                        outer,
+                        &subquery,
+                        is_conjunctive_predicate,
+                    )?;
+                    (outer, result, Default::default())
+                } else {
+                    // todo: optimize outer before decorrelate subquery
+                    self.try_decorrelate_subquery(
+                        &outer,
+                        &subquery,
+                        &mut flatten_info,
+                        is_conjunctive_predicate,
+                    )?
+                };
+
+                // If we unnest the subquery into a simple join, then we can replace the
+                // original predicate with a `TRUE` literal to eliminate the conjunction.
+                if let UnnestResult::SimpleJoin { output_index } = result {
+                    let scalar_expr = if let Some(output_index) = output_index {
+                        ScalarExpr::BoundColumnRef(BoundColumnRef {
+                            span: subquery.span,
+                            column: ColumnBindingBuilder::new(
+                                "exists_scalar".to_string(),
+                                output_index,
+                                Box::new(DataType::Boolean),
+                                Visibility::Visible,
+                            )
+                            .build(),
+                        })
+                    } else {
+                        ScalarExpr::ConstantExpr(ConstantExpr {
+                            span: subquery.span,
+                            value: Scalar::Boolean(true),
+                        })
+                    };
+                    *scalar = scalar_expr;
+                    return Ok(outer);
+                }
+
+                let data_type = if subquery.typ == SubqueryType::Scalar {
+                    Box::new(subquery.data_type.wrap_nullable())
+                } else if matches!(result, UnnestResult::MarkJoin { .. }) {
+                    Box::new(DataType::Nullable(Box::new(DataType::Boolean)))
+                } else {
+                    subquery.data_type.clone()
+                };
+
+                let (index, name) = if let UnnestResult::MarkJoin { marker_index } = result {
+                    (marker_index, marker_index.to_string())
+                } else if let UnnestResult::SingleJoin = result {
+                    let mut output_column = subquery.output_column;
+                    if let Some(index) = derived_columns.resolve(output_column.index) {
+                        output_column.index = index;
+                    }
+                    (
+                        output_column.index,
+                        format!("scalar_subquery_{:?}", output_column.index),
+                    )
+                } else {
+                    let index = subquery.output_column.index;
+                    (index, format!("subquery_{}", index))
+                };
+
+                let column_ref = ScalarExpr::BoundColumnRef(BoundColumnRef {
+                    span: subquery.span,
+                    column: ColumnBindingBuilder::new(name, index, data_type, Visibility::Visible)
+                        .build(),
+                });
+
+                *scalar = if flatten_info.from_count_func && subquery.typ == SubqueryType::Scalar {
+                    // convert count aggregate function to `if(count() is not null, count(), 0)`
+                    let is_not_null = ScalarExpr::FunctionCall(FunctionCall::new(
+                        subquery.span,
+                        "is_not_null".to_string(),
+                        vec![],
+                        vec![column_ref.clone()],
+                    )?);
+                    let cast_column_ref_to_uint64 = ScalarExpr::CastExpr(CastExpr {
+                        span: subquery.span,
+                        is_try: true,
+                        argument: Box::new(column_ref),
+                        target_type: Box::new(
+                            DataType::Number(NumberDataType::UInt64).wrap_nullable(),
+                        ),
+                    });
+                    let zero = ScalarExpr::ConstantExpr(ConstantExpr {
+                        span: subquery.span,
+                        value: Scalar::Number(NumberScalar::UInt8(0)),
+                    });
+                    ScalarExpr::CastExpr(CastExpr {
+                        span: subquery.span,
+                        is_try: true,
+                        argument: Box::new(ScalarExpr::FunctionCall(FunctionCall::new(
+                            subquery.span,
+                            "if".to_string(),
+                            vec![],
+                            vec![is_not_null, cast_column_ref_to_uint64, zero],
+                        )?)),
+                        target_type: Box::new(
+                            DataType::Number(NumberDataType::UInt64).wrap_nullable(),
+                        ),
+                    })
+                } else if subquery.typ == SubqueryType::NotExists {
+                    // Not exists subquery should be rewritten to `not(is_true(column_ref))`
+                    // not null mark value will consider as:  not [null] ---> not [false] ---> true
+                    ScalarExpr::FunctionCall(FunctionCall::new(
+                        subquery.span,
+                        "not".to_string(),
+                        vec![],
+                        vec![ScalarExpr::FunctionCall(FunctionCall::new(
+                            subquery.span,
+                            "is_true".to_string(),
+                            vec![],
+                            vec![column_ref],
+                        )?)],
+                    )?)
+                } else if subquery.typ == SubqueryType::Exists {
+                    // null value will consider as false
+                    ScalarExpr::FunctionCall(FunctionCall::new(
+                        subquery.span,
+                        "is_true".to_string(),
+                        vec![],
+                        vec![column_ref],
+                    )?)
+                } else {
+                    column_ref
+                };
+                Ok(outer)
+            }
+        }
+    }
+
+    fn try_rewrite_uncorrelated_subquery(
+        &mut self,
+        outer: SExpr,
+        subquery: &SubqueryExpr,
+        is_conjunctive_predicate: bool,
+    ) -> Result<(SExpr, UnnestResult)> {
+        match subquery.typ {
+            SubqueryType::Scalar => {
+                let join_plan = Join {
+                    join_type: JoinType::LeftSingle,
+                    ..Join::default()
+                };
+                let s_expr = SExpr::create_binary(
+                    Arc::new(join_plan.into()),
+                    Arc::new(outer),
+                    Arc::new(*subquery.subquery.clone()),
+                );
+                Ok((s_expr, UnnestResult::SingleJoin))
+            }
+            SubqueryType::Exists | SubqueryType::NotExists => {
+                let mut subquery_expr = *subquery.subquery.clone();
+                // Wrap Limit to current subquery
+                let limit = Limit {
+                    limit: Some(1),
+                    offset: 0,
+                    before_exchange: false,
+                    lazy_columns: Default::default(),
+                };
+                subquery_expr = subquery_expr.build_unary(limit);
+
+                // We will rewrite EXISTS subquery into the form `COUNT(*) = 1`.
+                // For example, `EXISTS(SELECT a FROM t WHERE a > 1)` will be rewritten into
+                // `(SELECT COUNT(*) = 1 FROM t WHERE a > 1 LIMIT 1)`.
+                let count_type = UInt64Type::data_type();
+                let metadata = self.ctx.get_metadata();
+                let count_func_index = metadata
+                    .write()
+                    .add_derived_column("count(*)".to_string(), count_type.clone());
+
+                let agg = Aggregate {
+                    aggregate_functions: vec![ScalarItem {
+                        scalar: AggregateFunction {
+                            span: subquery.span,
+                            display_name: "count(*)".to_string(),
+                            func_name: "count".to_string(),
+                            distinct: false,
+                            params: vec![],
+                            args: vec![],
+                            return_type: Box::new(count_type.clone()),
+                            sort_descs: vec![],
+                        }
+                        .into(),
+                        index: count_func_index,
+                    }],
+                    ..Default::default()
+                };
+
+                let compare = FunctionCall::new(
+                    subquery.span,
+                    if subquery.typ == SubqueryType::Exists {
+                        "eq".to_string()
+                    } else {
+                        "noteq".to_string()
+                    },
+                    vec![],
+                    vec![
+                        BoundColumnRef {
+                            span: subquery.span,
+                            column: ColumnBindingBuilder::new(
+                                "count(*)".to_string(),
+                                count_func_index,
+                                Box::new(count_type),
+                                Visibility::Visible,
+                            )
+                            .build(),
+                        }
+                        .into(),
+                        ScalarExpr::ConstantExpr(ConstantExpr {
+                            span: subquery.span,
+                            value: Scalar::Number(NumberScalar::UInt64(1)),
+                        }),
+                    ],
+                )?;
+
+                let agg_s_expr = Arc::new(subquery_expr.build_unary(agg));
+
+                let mut output_index = None;
+                let rewritten_subquery = if is_conjunctive_predicate {
+                    let filter = Filter {
+                        predicates: vec![compare.into()],
+                    };
+                    // Filter: COUNT(*) = 1 or COUNT(*) != 1
+                    // └── Aggregate: COUNT(*)
+                    agg_s_expr.ref_build_unary(filter)
+                } else {
+                    let column_index = self.ctx.get_metadata().write().add_derived_column(
+                        "_exists_scalar_subquery".to_string(),
+                        DataType::Boolean,
+                    );
+                    output_index = Some(column_index);
+                    let eval_scalar = EvalScalar {
+                        items: vec![ScalarItem {
+                            scalar: compare.into(),
+                            index: column_index,
+                        }],
+                    };
+                    agg_s_expr.ref_build_unary(eval_scalar)
+                };
+
+                let cross_join = Join {
+                    join_type: JoinType::Cross,
+                    equi_conditions: JoinEquiCondition::new_conditions(vec![], vec![], vec![]),
+                    ..Join::default()
+                };
+                Ok((
+                    SExpr::create_binary(
+                        Arc::new(cross_join.into()),
+                        Arc::new(outer),
+                        Arc::new(rewritten_subquery),
+                    ),
+                    UnnestResult::SimpleJoin { output_index },
+                ))
+            }
+            SubqueryType::Any if !subquery.row_columns.is_empty() => {
+                self.rewrite_uncorrelated_row_value(outer, subquery, is_conjunctive_predicate)
+            }
+            SubqueryType::Any => {
+                let output_column = subquery.output_column.clone();
+                let column_name = format!("subquery_{}", output_column.index);
+                let left_condition_base = ScalarExpr::BoundColumnRef(BoundColumnRef {
+                    span: subquery.span,
+                    column: ColumnBindingBuilder::new(
+                        column_name,
+                        output_column.index,
+                        output_column.data_type,
+                        Visibility::Visible,
+                    )
+                    .table_index(output_column.table_index)
+                    .build(),
+                });
+                let left_condition =
+                    if left_condition_base.data_type().as_ref() == subquery.data_type.as_ref() {
+                        left_condition_base
+                    } else {
+                        wrap_cast(&left_condition_base, &subquery.data_type)
+                    };
+                let child_expr = *subquery.child_expr.as_ref().unwrap().clone();
+                let op = subquery.compare_op.as_ref().unwrap().clone();
+                let (right_condition, is_non_equi_condition) =
+                    check_child_expr_in_subquery(&child_expr, &op)?;
+                let (left_conditions, right_conditions, non_equi_conditions) =
+                    if !is_non_equi_condition {
+                        (vec![left_condition], vec![right_condition], vec![])
+                    } else {
+                        let other_condition = ScalarExpr::FunctionCall(op.to_func_call(
+                            subquery.span,
+                            right_condition,
+                            left_condition,
+                        )?);
+                        (vec![], vec![], vec![other_condition])
+                    };
+                // Add a marker column to save comparison result.
+                // The column is Nullable(Boolean), the data value is TRUE, FALSE, or NULL.
+                // If subquery contains NULL, the comparison result is TRUE or NULL.
+                // Such as t1.a => {1, 3, 4}, select t1.a in (1, 2, NULL) from t1; The sql will return {true, null, null}.
+                // If subquery doesn't contain NULL, the comparison result is FALSE, TRUE, or NULL.
+                let marker_index = if let Some(idx) = subquery.projection_index {
+                    idx
+                } else {
+                    self.ctx.get_metadata().write().add_derived_column(
+                        "marker".to_string(),
+                        DataType::Nullable(Box::new(DataType::Boolean)),
+                    )
+                };
+
+                let is_null_equal =
+                    Self::nullable_condition_indexes(&left_conditions, &right_conditions);
+
+                // Consider the sql: select * from t1 where t1.a = any(select t2.a from t2);
+                // Will be transferred to:select t1.a, t2.a, marker_index from t1, t2 where t2.a = t1.a;
+                // Note that subquery is the right table, and it'll be the build side.
+                let mark_join = Join {
+                    equi_conditions: JoinEquiCondition::new_conditions(
+                        right_conditions,
+                        left_conditions,
+                        is_null_equal,
+                    ),
+                    non_equi_conditions,
+                    join_type: JoinType::RightMark,
+                    marker_index: Some(marker_index),
+                    ..Join::default()
+                };
+                let s_expr = SExpr::create_binary(
+                    Arc::new(mark_join.into()),
+                    Arc::new(outer),
+                    Arc::new(*subquery.subquery.clone()),
+                );
+                Ok((s_expr, UnnestResult::MarkJoin { marker_index }))
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+pub fn check_child_expr_in_subquery(
+    child_expr: &ScalarExpr,
+    op: &SubqueryComparisonOp,
+) -> Result<(ScalarExpr, bool)> {
+    match child_expr {
+        ScalarExpr::BoundColumnRef(_) => {
+            Ok((child_expr.clone(), op != &SubqueryComparisonOp::Equal))
+        }
+        ScalarExpr::FunctionCall(func) => {
+            for arg in &func.arguments {
+                let _ = check_child_expr_in_subquery(arg, op)?;
+            }
+            Ok((child_expr.clone(), op != &SubqueryComparisonOp::Equal))
+        }
+        ScalarExpr::ConstantExpr(_) | ScalarExpr::TypedConstantExpr(_, _) => {
+            Ok((child_expr.clone(), true))
+        }
+        ScalarExpr::CastExpr(cast) => {
+            let arg = &cast.argument;
+            let (_, is_non_equi_condition) = check_child_expr_in_subquery(arg, op)?;
+            Ok((child_expr.clone(), is_non_equi_condition))
+        }
+        other => Err(ErrorCode::Internal(format!(
+            "Invalid child expr in subquery: {:?}",
+            other
+        ))),
+    }
+}
+
+#[async_trait::async_trait]
+impl Optimizer for SubqueryDecorrelatorOptimizer {
+    /// Returns the name of this optimizer
+    fn name(&self) -> String {
+        "SubqueryDecorrelatorOptimizer".to_string()
+    }
+
+    /// Optimize the expression by rewriting subqueries
+    async fn optimize(&mut self, expr: SExpr) -> Result<SExpr> {
+        self.optimize_sync(expr)
+    }
+}

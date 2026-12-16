@@ -1,0 +1,279 @@
+// Copyright 2022 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package fileservice
+
+import (
+	"cmp"
+	"math"
+	"slices"
+)
+
+const (
+	minExpensiveRangeReadSpan        = int64(8 << 20)
+	maxMinimalRangeReadAmplification = int64(8)
+)
+
+// streams reports whether the entry writes its bytes to its caller.
+func (i *IOEntry) streams() bool {
+	return i.WriterForRead != nil || i.ReadCloserForRead != nil
+}
+
+// streamsOnly reports whether the entry takes its bytes only as a ReadCloserForRead.
+func (i *IOEntry) streamsOnly() bool {
+	return i.ReadCloserForRead != nil && i.WriterForRead == nil && i.ToCacheData.Decode == nil
+}
+
+// ranged reports whether the entry is not done and reads a known positive size.
+func (i *IOEntry) ranged() bool {
+	return !i.done && i.Size > 0
+}
+
+// streams reports whether an entry not done streams.
+func (i *IOVector) streams() bool {
+	for j := range i.Entries {
+		if e := &i.Entries[j]; !e.done && e.streams() {
+			return true
+		}
+	}
+	return false
+}
+
+func (i *IOVector) allDone() bool {
+	for _, entry := range i.Entries {
+		if !entry.done {
+			return false
+		}
+	}
+	return true
+}
+
+func (i *IOVector) Release() {
+	entries := i.Entries
+	for idx := range entries {
+		// Snapshot the owned resources, not the entire IOEntry. In particular,
+		// none of the read/converter inputs are needed on this hot release path.
+		entry := &entries[idx]
+		data, releaseCachedData, releaseData, lease := entry.CachedData, entry.releaseCachedData, entry.releaseData, entry.decodeLease
+		if data != nil {
+			data.Release()
+		}
+		if releaseCachedData != nil {
+			releaseCachedData()
+		}
+		if releaseData != nil {
+			releaseData()
+		}
+		lease.release()
+	}
+}
+
+func (i *IOVector) ReleaseReadResultOnError() {
+	for idx := range i.Entries {
+		entry := &i.Entries[idx]
+		if entry.CachedData != nil {
+			entry.CachedData.Release()
+			entry.CachedData = nil
+		}
+		if entry.releaseCachedData != nil {
+			entry.releaseCachedData()
+			entry.releaseCachedData = nil
+		}
+		if entry.done && entry.releaseData != nil {
+			entry.releaseData()
+			entry.releaseData = nil
+			entry.Data = nil
+			if entry.ReadCloserForRead != nil {
+				*entry.ReadCloserForRead = nil
+			}
+		}
+		entry.decodeLease.release()
+		entry.decodeLease = nil
+		entry.done = false
+		entry.fromCache = nil
+		entry.inPrefetchRange = false
+	}
+}
+
+// ReleaseReadBuffers drops raw inputs after all cache updates complete. Only
+// independently converted entries qualify: streams and unconverted data retain
+// their normal IOVector ownership. Cached results and sharing leases stay alive.
+func (i *IOVector) ReleaseReadBuffers() {
+	for idx := range i.Entries {
+		e := &i.Entries[idx]
+		if e.CachedData == nil || e.ToCacheData.Decode == nil || e.streams() {
+			continue
+		}
+		if e.releaseData != nil {
+			e.releaseData()
+			e.releaseData = nil
+		}
+		e.Data = nil
+	}
+}
+
+func (i *IOVector) readRange() (min *int64, max *int64, readFull bool) {
+	readFull = i.Policy.wholeRead() &&
+		!i.Policy.Any(SkipDiskCache)
+
+	if readFull {
+		// full range
+		min = ptrTo[int64](0)
+		max = (*int64)(nil)
+
+	} else {
+		// minimal range
+		min, max = i.readMinimalRange()
+	}
+
+	return
+}
+
+func (i *IOVector) readMinimalRange() (*int64, *int64) {
+	minOffset := int64(math.MaxInt)
+	maxOffset := int64(0)
+	readToEnd := false
+	for pos := range i.Entries {
+		entry := &i.Entries[pos]
+		if entry.done {
+			continue
+		}
+		minOffset = min(minOffset, entry.Offset)
+		if entry.Size < 0 || entry.readAtMost && entry.Offset > math.MaxInt64-entry.Size {
+			readToEnd = true
+		}
+		if !readToEnd {
+			maxOffset = max(maxOffset, entry.Offset+entry.Size)
+		}
+	}
+	if readToEnd {
+		return &minOffset, nil
+	}
+	return &minOffset, &maxOffset
+}
+
+// sparse reports whether the range from the least offset to the greatest end of the
+// entries not done holds bytes no such entry covers. An entry read to the end of the
+// object covers every byte from its offset.
+func (i *IOVector) sparse() bool {
+	var spans []PrefetchRange
+	for _, e := range i.Entries {
+		switch {
+		case e.done || e.Offset < 0:
+		case e.Size > 0:
+			spans = append(spans, PrefetchRange{Offset: e.Offset, Size: e.Size})
+		case e.Size < 0:
+			spans = append(spans, PrefetchRange{Offset: e.Offset, Size: math.MaxInt64 - e.Offset})
+		}
+	}
+	if len(spans) < 2 {
+		return false
+	}
+	slices.SortFunc(spans, func(a, b PrefetchRange) int { return cmp.Compare(a.Offset, b.Offset) })
+	end := spans[0].Offset + spans[0].Size
+	for _, r := range spans[1:] {
+		if r.Offset > end {
+			return true
+		}
+		end = max(end, r.Offset+r.Size)
+	}
+	return false
+}
+
+// expensiveMinimalRangeRead reports whether collapsing the unfinished entries
+// into one range would fetch substantially more data than the caller requested.
+// Unknown or invalid ranges keep the existing fallback behavior.
+func (i *IOVector) expensiveMinimalRangeRead() (logicalBytes, spanBytes int64, expensive bool) {
+	minOffset := int64(math.MaxInt64)
+	maxEnd := int64(0)
+	n := 0
+	for _, entry := range i.Entries {
+		if entry.done {
+			continue
+		}
+		if entry.Offset < 0 || entry.Size <= 0 || entry.Offset > math.MaxInt64-entry.Size {
+			return 0, 0, false
+		}
+		if logicalBytes > math.MaxInt64-entry.Size {
+			return 0, 0, false
+		}
+		n++
+		logicalBytes += entry.Size
+		minOffset = min(minOffset, entry.Offset)
+		maxEnd = max(maxEnd, entry.Offset+entry.Size)
+	}
+	if n < 2 || minOffset == math.MaxInt64 || maxEnd < minOffset {
+		return logicalBytes, 0, false
+	}
+	spanBytes = maxEnd - minOffset
+	if spanBytes <= minExpensiveRangeReadSpan ||
+		logicalBytes > math.MaxInt64/maxMinimalRangeReadAmplification {
+		return logicalBytes, spanBytes, false
+	}
+	return logicalBytes, spanBytes,
+		spanBytes > logicalBytes*maxMinimalRangeReadAmplification
+}
+
+// shouldSplitSparseRead uses the computed envelope to reject ordinary dense
+// reads before inspecting the unfinished entries.
+func (i *IOVector) shouldSplitSparseRead(min, max *int64) bool {
+	if len(i.Entries) < 2 || max == nil || *min < 0 || *max <= *min ||
+		*max-*min <= minExpensiveRangeReadSpan {
+		return false
+	}
+
+	var previousOffset int64
+	misses := 0
+	for pos := range i.Entries {
+		entry := &i.Entries[pos]
+		if entry.done {
+			continue
+		}
+		if misses == 4 || (misses > 0 && entry.Offset < previousOffset) {
+			return false
+		}
+		previousOffset = entry.Offset
+		misses++
+	}
+	if misses < 2 {
+		return false
+	}
+	_, _, expensive := i.expensiveMinimalRangeRead()
+	return expensive
+}
+
+func (i *IOVector) size() *int64 {
+	if len(i.Entries) == 0 {
+		return nil
+	}
+	var ret int64
+	for _, entry := range i.Entries {
+		if entry.Size < 0 {
+			return nil
+		}
+		ret = max(ret, entry.Offset+entry.Size)
+	}
+	return &ret
+}
+
+func (i *IOVector) restrictAtMostRead() func() {
+	for _, e := range i.Entries {
+		if e.readAtMost {
+			policy := i.Policy
+			i.Policy |= SkipDiskCache | SkipFullFilePreloads
+			return func() { i.Policy = policy }
+		}
+	}
+	return nil
+}

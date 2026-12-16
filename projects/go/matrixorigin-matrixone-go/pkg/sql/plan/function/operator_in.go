@@ -1,0 +1,470 @@
+// Copyright 2022 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package function
+
+import (
+	"bytes"
+
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
+	"golang.org/x/exp/constraints"
+)
+
+type TGenericOfIn interface {
+	constraints.Integer | constraints.Float | bool | types.Uuid |
+		types.Time | types.Timestamp | types.Date | types.Datetime | types.Decimal64 | types.Decimal128 | types.Decimal256 | types.MoYear |
+		types.RuneT
+}
+
+type opOperatorFixedIn[T TGenericOfIn] struct {
+	ready   bool
+	hasNull bool
+	mp      map[T]bool
+}
+
+type opOperatorStrIn struct {
+	ready    bool
+	hasNull  bool
+	padSpace bool
+	typ      types.Type
+	mp       map[string]bool
+}
+
+func newOpOperatorFixedIn[T TGenericOfIn]() *opOperatorFixedIn[T] {
+	op := new(opOperatorFixedIn[T])
+	op.ready = false
+	return op
+}
+
+func newOpOperatorStrIn() *opOperatorStrIn {
+	op := new(opOperatorStrIn)
+	op.ready = false
+	return op
+}
+
+func (op *opOperatorFixedIn[T]) init(tuple *vector.Vector) {
+	op.ready = true
+	op.hasNull = false
+
+	if tuple.IsConstNull() {
+		op.hasNull = true
+		op.mp = make(map[T]bool)
+		return
+	}
+	p := vector.GenerateFunctionFixedTypeParameter[T](tuple)
+
+	if tuple.IsConst() {
+		v, null := p.GetValue(0)
+		if null {
+			op.hasNull = true
+			op.mp = make(map[T]bool)
+			return
+		}
+		op.mp = make(map[T]bool, 1)
+		op.mp[v] = true
+		return
+	}
+
+	op.mp = make(map[T]bool, tuple.Length())
+	for i := uint64(0); i < uint64(tuple.Length()); i++ {
+		v, null := p.GetValue(i)
+		if null {
+			op.hasNull = true
+			continue
+		}
+		op.mp[v] = true
+	}
+}
+
+func (op *opOperatorStrIn) init(left, tuple *vector.Vector) {
+	op.ready = true
+	op.hasNull = false
+	op.typ = *tuple.GetType()
+	// The left operand is the resolved comparison domain for an IN
+	// expression. A prepared/literal list can arrive with the transport
+	// charset, so deriving the key type from the list alone silently drops a
+	// native Unicode collation. Keep a Unicode type from either side and prefer
+	// the left operand when both sides already agree on the domain.
+	if left != nil && (types.IsUnicodeCollation(left.GetType().Charset) ||
+		!types.IsUnicodeCollation(op.typ.Charset)) {
+		op.typ = *left.GetType()
+	}
+	op.padSpace = op.typ.Oid == types.T_char || tuple.GetType().Oid == types.T_char
+
+	if tuple.IsConstNull() {
+		op.hasNull = true
+		op.mp = make(map[string]bool)
+		return
+	}
+	p := vector.GenerateFunctionStrParameter(tuple)
+
+	if tuple.IsConst() {
+		v, null := p.GetStrValue(0)
+		if null {
+			op.hasNull = true
+			op.mp = make(map[string]bool)
+			return
+		}
+		op.mp = make(map[string]bool, 1)
+		op.mp[string(op.keyBytes(v))] = true
+		return
+	}
+
+	op.mp = make(map[string]bool)
+	for i := uint64(0); i < uint64(tuple.Length()); i++ {
+		v, null := p.GetStrValue(i)
+		if null {
+			op.hasNull = true
+			continue
+		}
+		op.mp[string(op.keyBytes(v))] = true
+	}
+}
+
+func (op *opOperatorStrIn) keyBytes(value []byte) []byte {
+	if op.padSpace {
+		value = bytes.TrimRight(value, " ")
+	}
+	if types.IsUnicodeCollation(op.typ.Charset) {
+		// IN/NOT IN must use the same tagged comparison domain as equality and
+		// grouping. In particular, an invalid/repertoire-invalid value gets a
+		// distinct marker instead of being inserted as an untagged raw key that
+		// can collide with a valid UCA weight string.
+		value = types.CollationKeyOrOriginal(op.typ.Charset, value)
+	}
+	return value
+}
+
+func (op *opOperatorStrIn) containsKey(value []byte) bool {
+	// A lookup borrows the normalized bytes only for this expression. Map
+	// insertion above retains an owned string; probes need no owned copy.
+	_, ok := op.mp[string(op.keyBytes(value))]
+	return ok
+}
+
+func (op *opOperatorFixedIn[T]) operatorIn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+	if !op.ready {
+		op.init(parameters[1])
+	}
+
+	p := vector.GenerateFunctionFixedTypeParameter[T](parameters[0])
+	rs := vector.MustFunctionResult[bool](result)
+	for i := uint64(0); i < uint64(length); i++ {
+		v, null := p.GetValue(i)
+		if null {
+			if err := rs.Append(false, true); err != nil {
+				return err
+			}
+		} else {
+			_, ok := op.mp[v]
+			if !ok && op.hasNull {
+				if err := rs.Append(false, true); err != nil {
+					return err
+				}
+				continue
+			}
+			if err := rs.Append(ok, false); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (op *opOperatorFixedIn[T]) operatorNotIn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+	if !op.ready {
+		op.init(parameters[1])
+	}
+
+	p := vector.GenerateFunctionFixedTypeParameter[T](parameters[0])
+	rs := vector.MustFunctionResult[bool](result)
+	for i := uint64(0); i < uint64(length); i++ {
+		v, null := p.GetValue(i)
+		if null {
+			if err := rs.Append(false, true); err != nil {
+				return err
+			}
+		} else {
+			_, ok := op.mp[v]
+			if !ok && op.hasNull {
+				if err := rs.Append(false, true); err != nil {
+					return err
+				}
+				continue
+			}
+			if err := rs.Append(!ok, false); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (op *opOperatorStrIn) operatorIn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+	if !op.ready {
+		op.init(parameters[0], parameters[1])
+	}
+
+	result.UseOptFunctionParamFrame(1)
+	p := vector.OptGetBytesParamFromWrapper(result, 0, parameters[0])
+	rs := vector.MustFunctionResult[bool](result)
+	for i := uint64(0); i < uint64(length); i++ {
+		v, null := p.GetStrValue(i)
+		if null {
+			if err := rs.Append(false, true); err != nil {
+				return err
+			}
+		} else {
+			ok := op.containsKey(v)
+			if !ok && op.hasNull {
+				if err := rs.Append(false, true); err != nil {
+					return err
+				}
+				continue
+			}
+			if err := rs.Append(ok, false); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (op *opOperatorStrIn) operatorNotIn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+	if !op.ready {
+		op.init(parameters[0], parameters[1])
+	}
+
+	result.UseOptFunctionParamFrame(1)
+	p := vector.OptGetBytesParamFromWrapper(result, 0, parameters[0])
+	rs := vector.MustFunctionResult[bool](result)
+	for i := uint64(0); i < uint64(length); i++ {
+		v, null := p.GetStrValue(i)
+		if null {
+			if err := rs.Append(false, true); err != nil {
+				return err
+			}
+		} else {
+			ok := op.containsKey(v)
+			if !ok && op.hasNull {
+				if err := rs.Append(false, true); err != nil {
+					return err
+				}
+				continue
+			}
+			if err := rs.Append(!ok, false); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// A sorted integer list can use a bounded exact bitmap. The embedded operator
+// remains the owner of readiness and fallback map construction.
+type opOperatorIntegerIn[T constraints.Integer] struct {
+	opOperatorFixedIn[T]
+	lower uint64
+	bits  *bitmap.Bitmap
+	// linear marks a short list kept in small; a few comparisons per row cost
+	// less than a map lookup. small may be empty (an empty or all-NULL list).
+	linear bool
+	small  []T
+}
+
+// maxLinearIntegerIn is the longest list probed by comparison. Longer lists
+// use the bitmap when it fits, otherwise the map. On arm64 (Neoverse X925)
+// eight comparisons beat a map lookup clearly; at 16 a probe that misses is
+// already slower than the map.
+const maxLinearIntegerIn = 8
+
+func newOpOperatorIntegerIn[T constraints.Integer]() *opOperatorIntegerIn[T] {
+	return new(opOperatorIntegerIn[T])
+}
+
+// free releases the bitmap; it is the overload's free hook.
+func (op *opOperatorIntegerIn[T]) free() error {
+	if op.bits != nil {
+		op.bits.Free()
+		op.bits = nil
+	}
+	return nil
+}
+
+// newIntegerInWithFree registers op's IN or NOT IN with its free hook.
+func newIntegerInWithFree[T constraints.Integer](negate bool) (
+	executeLogicOfOverload, executeResetOfOverload, executeFreeOfOverload, executeRetainedBytesOfOverload,
+) {
+	op := newOpOperatorIntegerIn[T]()
+	if negate {
+		return op.operatorNotIn, nil, op.free, nil
+	}
+	return op.operatorIn, nil, op.free, nil
+}
+
+// initBitmap builds the bitmap from mp, or reports false to use the map.
+func (op *opOperatorIntegerIn[T]) initBitmap(tuple *vector.Vector, mp *mpool.MPool) bool {
+	const maxBitmapBits = 64 * 1024 * 8
+	if tuple.IsConst() || tuple.Length() < 16 || !tuple.GetSorted() || tuple.GetNulls().Any() {
+		return false
+	}
+	values := vector.MustFixedColWithTypeCheck[T](tuple)
+	lower := uint64(values[0])
+	span := uint64(values[len(values)-1]) - lower
+	// Subtract in the unsigned domain before adding one, including signed
+	// endpoints. Reject huge spans before length arithmetic or allocation.
+	// Rounded storage must also fit one uint64 word per input value.
+	if span >= maxBitmapBits || span/64 >= uint64(len(values)) {
+		return false
+	}
+	bits := new(bitmap.Bitmap)
+	if bits.InitWithSize(int64(span)+1, mp) != nil {
+		// Without the bitmap the operator falls back to the map.
+		return false
+	}
+	op.lower = lower
+	op.bits = bits
+	for _, v := range values {
+		op.bits.Add(uint64(v) - lower)
+	}
+	op.ready = true
+	return true
+}
+
+// initLinear keeps a short list's non-NULL values, or reports false to use
+// the map. It copies them: the list vector may be reused after this call.
+func (op *opOperatorIntegerIn[T]) initLinear(tuple *vector.Vector) bool {
+	if !tuple.IsConstNull() && !tuple.IsConst() && tuple.Length() > maxLinearIntegerIn {
+		return false
+	}
+	op.ready, op.linear, op.hasNull = true, true, false
+	if tuple.IsConstNull() {
+		op.hasNull = true
+		return true
+	}
+	values := vector.MustFixedColWithTypeCheck[T](tuple)
+	if tuple.IsConst() {
+		values = values[:1]
+	}
+	nulls := tuple.GetNulls()
+	op.small = make([]T, 0, len(values))
+	for i, v := range values {
+		if !tuple.IsConst() && nulls.Contains(uint64(i)) {
+			op.hasNull = true
+			continue
+		}
+		op.small = append(op.small, v)
+	}
+	return true
+}
+
+func (op *opOperatorIntegerIn[T]) containsLinear(v T) bool {
+	for _, member := range op.small {
+		if member == v {
+			return true
+		}
+	}
+	return false
+}
+
+// contains is the per-row lookup for the paths outside the flat loops.
+func (op *opOperatorIntegerIn[T]) contains(v T) bool {
+	if op.bits != nil {
+		return op.bits.Contains(uint64(v) - op.lower)
+	}
+	if op.linear {
+		return op.containsLinear(v)
+	}
+	_, found := op.mp[v]
+	return found
+}
+
+func (op *opOperatorIntegerIn[T]) operatorIn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+	return op.eval(parameters, result, proc, length, false)
+}
+
+func (op *opOperatorIntegerIn[T]) operatorNotIn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+	return op.eval(parameters, result, proc, length, true)
+}
+
+func (op *opOperatorIntegerIn[T]) eval(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, negate bool) error {
+	if !op.ready && !op.initBitmap(parameters[1], proc.Mp()) && !op.initLinear(parameters[1]) {
+		op.init(parameters[1])
+	}
+	probe := parameters[0]
+	rs := result.GetResultVector()
+	resultNulls := rs.GetNulls()
+	if probe.IsConstNull() {
+		resultNulls.AddRange(0, uint64(length))
+		return nil
+	}
+	values := vector.MustFixedColWithTypeCheck[T](probe)
+	output := vector.MustFixedColWithTypeCheck[bool](rs)[:length]
+	if probe.IsConst() {
+		found := op.contains(values[0])
+		if !found && op.hasNull {
+			resultNulls.AddRange(0, uint64(length))
+		} else {
+			for i := range output {
+				output[i] = found != negate
+			}
+		}
+		return nil
+	}
+	// Nullable probes must skip membership work for NULL rows: a sparse map
+	// lookup can cost more than the entire NULL-result path.
+	probeNulls := probe.GetNulls()
+	if probeNulls.Any() {
+		for i, v := range values[:length] {
+			if probeNulls.Contains(uint64(i)) {
+				resultNulls.Add(uint64(i))
+				continue
+			}
+			found := op.contains(v)
+			output[i] = found != negate
+			if !found && op.hasNull {
+				resultNulls.Add(uint64(i))
+			}
+		}
+		return nil
+	}
+	// Keep representation and vector-shape decisions outside the hot loop.
+	// PreExtendAndReset owns result allocation and length, as for comparisons.
+	if op.bits != nil {
+		for i, v := range values[:length] {
+			output[i] = op.bits.Contains(uint64(v)-op.lower) != negate
+		}
+	} else if op.linear {
+		for i, v := range values[:length] {
+			found := op.containsLinear(v)
+			output[i] = found != negate
+			if !found && op.hasNull {
+				resultNulls.Add(uint64(i))
+			}
+		}
+	} else {
+		for i, v := range values[:length] {
+			_, found := op.mp[v]
+			output[i] = found != negate
+			if !found && op.hasNull {
+				resultNulls.Add(uint64(i))
+			}
+		}
+	}
+	return nil
+}

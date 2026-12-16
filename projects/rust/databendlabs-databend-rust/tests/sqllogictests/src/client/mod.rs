@@ -1,0 +1,91 @@
+// Copyright 2021 Datafuse Labs
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+mod global_cookie_store;
+mod http_client;
+mod mysql_client;
+
+use std::borrow::Cow;
+use std::fmt;
+
+pub use http_client::HttpClient;
+pub use mysql_client::MySQLClient;
+use rand::Rng;
+use regex::Regex;
+use sqllogictest::DBOutput;
+
+use crate::error::Result;
+use crate::util::ColumnType;
+
+#[derive(Debug, Clone)]
+pub enum ClientType {
+    MySQL,
+    Http,
+}
+
+impl fmt::Display for ClientType {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+#[allow(clippy::large_enum_variant)]
+pub enum Client {
+    MySQL(MySQLClient),
+    Http(HttpClient),
+}
+
+impl Client {
+    pub async fn query(&mut self, sql: &str) -> Result<DBOutput<ColumnType>> {
+        let sql = replace_rand_values(sql);
+        match self {
+            Client::MySQL(client) => client.query(&sql).await,
+            Client::Http(client) => client.query(&sql).await,
+        }
+    }
+
+    pub fn enable_debug(&mut self) {
+        match self {
+            Client::MySQL(client) => client.debug = true,
+            Client::Http(client) => client.debug = true,
+        }
+    }
+
+    // Join the runner-selected sandbox and initialize its default database.
+    // Connections in one file share a tenant, not session or transaction state.
+    pub async fn init_sandbox(&mut self, sandbox_name: &str) -> Result<()> {
+        self.query(format!("set sandbox_tenant = \'{sandbox_name}\'").as_str())
+            .await?;
+        self.query("create database if not exists default").await?;
+        Ok(())
+    }
+
+    pub fn engine_name(&self) -> &str {
+        match self {
+            Client::MySQL(_) => "mysql",
+            Client::Http(_) => "http",
+        }
+    }
+}
+
+fn replace_rand_values(input: &str) -> Cow<'_, str> {
+    let re = Regex::new(r"\$RAND_(\d+)_(\d+)").unwrap();
+    re.replace_all(input, |caps: &regex::Captures| {
+        let m: usize = caps[1].parse().unwrap();
+        let n: usize = caps[2].parse().unwrap();
+        let mut rng = rand::thread_rng();
+        let rand_value = rng.gen_range(m..n);
+        rand_value.to_string()
+    })
+}

@@ -1,0 +1,1437 @@
+// Copyright 2022 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package fileservice
+
+import (
+	"cmp"
+	"context"
+	"encoding/binary"
+	"errors"
+	"hash/crc32"
+	"io"
+	"io/fs"
+	"iter"
+	"os"
+	pathpkg "path"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/matrixorigin/matrixone/pkg/common/malloc"
+
+	"go.uber.org/zap"
+
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
+	"github.com/matrixorigin/matrixone/pkg/perfcounter"
+	metric "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
+	"github.com/matrixorigin/matrixone/pkg/util/trace"
+	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace/statistic"
+)
+
+// LocalFS is a FileService implementation backed by local file system
+type LocalFS struct {
+	name     string
+	rootPath string
+
+	memCache       *MemCache
+	diskCache      *DiskCache
+	indexFileCache *IndexFileCache
+	// closeCaches releases the caches once, however many times Close runs.
+	closeCaches sync.Once
+	remoteCache *RemoteCache
+
+	perfCounterSets []*perfcounter.CounterSet
+
+	ioMerger *IOMerger
+
+	// noChecksum, when true, stores files as raw bytes (no per-2KB-block CRC32
+	// framing), matching the S3 (disk-backed) on-disk format. Selected by the
+	// DISK-V2 backend.
+	noChecksum bool
+
+	// dropPageCacheOnRead, when true, advises the kernel (fadvise DONTNEED) to
+	// drop the page cache of every byte range served by Read/ReadCache/NewReader.
+	// The advice is best effort: it lowers the page cache charged to the process
+	// (cgroup) but does not cap it, and every scan then re-reads the disk. When
+	// LocalFS is the primary object store (DISK / DISK-V2 backends), the page
+	// cache is the only cache large enough to hold a scan working set (the memory
+	// cache stores decoded columns and is usually far smaller), so the default
+	// keeps the pages. Writes are unaffected: NewWriter and LocalFSMutator advise
+	// dropping what they wrote after syncing it, and Write gives no advice.
+	//
+	// Set by newDiskFileService/newDiskV2FileService before the LocalFS is
+	// returned, and never changed afterwards, so reads need no synchronization.
+	dropPageCacheOnRead bool
+}
+
+// readPageCacheDropper drops the page cache of a range served by a read.
+// Tests replace it to observe which reads drop pages.
+var readPageCacheDropper = fadviseDontNeed
+
+// dropReadRange drops the page cache of a range served by a read, if enabled.
+func (l *LocalFS) dropReadRange(
+	f *FileWithChecksum[*os.File], contentOffset int64, contentSize int64,
+) {
+	if !l.dropPageCacheOnRead {
+		return
+	}
+	f.dontNeedContentRange(contentOffset, contentSize)
+}
+
+var _ FileService = new(LocalFS)
+
+// RootPath returns the absolute filesystem path of this LocalFS root directory.
+func (l *LocalFS) RootPath() string {
+	return l.rootPath
+}
+
+func NewLocalFS(
+	ctx context.Context,
+	name string,
+	rootPath string,
+	cacheConfig CacheConfig,
+	perfCounterSets []*perfcounter.CounterSet,
+) (*LocalFS, error) {
+	return newLocalFS(ctx, name, rootPath, cacheConfig, perfCounterSets, false)
+}
+
+// NewLocalFS2 creates a LocalFS that stores files in the raw (checksum-free)
+// format used by the DISK-V2 backend. The on-disk layout matches the S3
+// (disk-backed) file service.
+func NewLocalFS2(
+	ctx context.Context,
+	name string,
+	rootPath string,
+	cacheConfig CacheConfig,
+	perfCounterSets []*perfcounter.CounterSet,
+) (*LocalFS, error) {
+	return newLocalFS(ctx, name, rootPath, cacheConfig, perfCounterSets, true)
+}
+
+func newLocalFS(
+	ctx context.Context,
+	name string,
+	rootPath string,
+	cacheConfig CacheConfig,
+	perfCounterSets []*perfcounter.CounterSet,
+	noChecksum bool,
+) (*LocalFS, error) {
+
+	rootPath, err := prepareLocalRoot(rootPath)
+	if err != nil {
+		return nil, err
+	}
+
+	fs := &LocalFS{
+		name:            name,
+		rootPath:        rootPath,
+		perfCounterSets: perfCounterSets,
+		ioMerger:        NewIOMerger(),
+		noChecksum:      noChecksum,
+	}
+
+	// Fail fast at startup if a raw (DISK-V2) service is pointed at a directory
+	// that already holds legacy DISK (CRC32-framed) data — reading raw over
+	// framed bytes would otherwise silently return wrong bytes. Run this BEFORE
+	// initCaches: the guard only reads a file (no cache needed), and running it
+	// first means a failed guard never leaks the cache eviction goroutines /
+	// disk-cache fd that initCaches would otherwise have started.
+	if noChecksum {
+		if err := fs.checkNotCRCFramed(); err != nil {
+			return nil, err
+		}
+	}
+
+	if err := fs.initCaches(ctx, cacheConfig); err != nil {
+		return nil, err
+	}
+
+	return fs, nil
+}
+
+// checkNotCRCFramed is a best-effort startup guard for a raw (DISK-V2) LocalFS:
+// pointing it at a directory that already contains legacy DISK (CRC32-framed)
+// data would silently return wrong bytes. It scans the first regular file under
+// rootPath and fails if that file is CRC-framed (first 4 bytes are a valid
+// crc32-Castagnoli of the rest of the block). An empty dir (a fresh deploy)
+// passes. A raw file coincidentally passing the CRC check is ~1/2^32, so this
+// never rejects valid DISK-V2 data; a false negative (e.g. an unframed cache
+// file scanned first) just falls back to the object-header magic guard on read.
+func (l *LocalFS) checkNotCRCFramed() error {
+	var first string
+	_ = filepath.WalkDir(l.rootPath, func(p string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		first = p
+		return filepath.SkipAll
+	})
+	if first == "" {
+		return nil // empty dir: fresh deploy
+	}
+
+	f, err := os.Open(first)
+	if err != nil {
+		return nil // unreadable: leave it to the read path
+	}
+	defer f.Close()
+
+	buf := make([]byte, _BlockSize)
+	rn, _ := io.ReadFull(f, buf) // partial read at EOF is fine
+	buf = buf[:rn]
+	if len(buf) <= _ChecksumSize {
+		return nil // too small to tell
+	}
+
+	sum := binary.LittleEndian.Uint32(buf[:_ChecksumSize])
+	if crc32.Checksum(buf[_ChecksumSize:], crcTable) == sum {
+		return moerr.NewInternalErrorNoCtxf(
+			"data-dir %q contains legacy DISK (CRC32-framed) data but this file "+
+				"service is DISK-V2 (raw); use the DISK backend to read it "+
+				"(e.g. the etc/v1 launch configs)", l.rootPath)
+	}
+	return nil
+}
+
+// newChecksumOSFile wraps a *os.File for read/write, honoring l.noChecksum to
+// select the raw (passthrough) or CRC32-framed format.
+func (l *LocalFS) newChecksumOSFile(
+	ctx context.Context, f *os.File,
+) (*FileWithChecksum[*os.File], PutBack[*FileWithChecksum[*os.File]]) {
+	if l.noChecksum {
+		return NewFileWithoutChecksumOSFile(ctx, f, _BlockContentSize, l.perfCounterSets)
+	}
+	return NewFileWithChecksumOSFile(ctx, f, _BlockContentSize, l.perfCounterSets)
+}
+
+// newChecksumFile is the non-pooled counterpart of newChecksumOSFile.
+func (l *LocalFS) newChecksumFile(
+	ctx context.Context, f *os.File,
+) *FileWithChecksum[*os.File] {
+	if l.noChecksum {
+		return NewFileWithoutChecksum(ctx, f, _BlockContentSize, l.perfCounterSets)
+	}
+	return NewFileWithChecksum(ctx, f, _BlockContentSize, l.perfCounterSets)
+}
+
+// contentSize converts a physical file size to the logical content size,
+// accounting for the per-block CRC32 overhead unless running checksum-free.
+func (l *LocalFS) contentSize(fileSize int64) int64 {
+	if l.noChecksum {
+		return fileSize
+	}
+	nBlock := ceilingDiv(fileSize, _BlockSize)
+	return fileSize - _ChecksumSize*nBlock
+}
+
+func (l *LocalFS) AllocateCacheData(ctx context.Context, size int) fscache.Data {
+	if l.memCache != nil {
+		return l.memCache.AllocateCacheData(ctx, size)
+	}
+	return DefaultCacheDataAllocator().AllocateCacheData(ctx, size)
+}
+
+func (l *LocalFS) AllocateCacheDataWithHint(ctx context.Context, size int, hints malloc.Hints) fscache.Data {
+	if l.memCache != nil {
+		return l.memCache.AllocateCacheDataWithHint(ctx, size, hints)
+	}
+	return DefaultCacheDataAllocator().AllocateCacheDataWithHint(ctx, size, hints)
+}
+
+func (l *LocalFS) CopyToCacheData(ctx context.Context, data []byte) fscache.Data {
+	if l.memCache != nil {
+		return l.memCache.CopyToCacheData(ctx, data)
+	}
+	return DefaultCacheDataAllocator().CopyToCacheData(ctx, data)
+}
+
+func (l *LocalFS) BackingSize(size int) int {
+	if l.memCache != nil {
+		return l.memCache.BackingSize(size)
+	}
+	return DefaultCacheDataAllocator().BackingSize(size)
+}
+
+func (l *LocalFS) initCaches(ctx context.Context, config CacheConfig) error {
+	caches, err := newFileServiceCaches(
+		ctx,
+		config,
+		l.perfCounterSets,
+		l.name,
+		config.enableDiskCacheForLocalFS,
+	)
+	if err != nil {
+		return err
+	}
+	l.remoteCache = caches.remote
+	l.memCache = caches.memory
+	l.diskCache = caches.disk
+	l.indexFileCache = caches.index
+	return nil
+}
+
+func (l *LocalFS) Name() string {
+	return l.name
+}
+
+func (l *LocalFS) Write(ctx context.Context, vector IOVector) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	var err error
+	var bytesWritten int
+	start := time.Now()
+	ctx, span := trace.Start(ctx, "LocalFS.Write", trace.WithKind(trace.SpanKindLocalFSVis))
+	defer func() {
+		// cover another func to catch the err when process Write
+		span.End(trace.WithFSReadWriteExtra(vector.FilePath, err, int64(bytesWritten)))
+		metric.FSWriteDurationWrite.Observe(time.Since(start).Seconds())
+		metric.LocalWriteIOBytesHistogram.Observe(float64(bytesWritten))
+	}()
+
+	path, err := parseFilePathAtService(vector.FilePath, l.name)
+	if err != nil {
+		return err
+	}
+	nativePath := l.toNativeFilePath(path.File)
+
+	// check existence
+	if err = checkLocalFileAbsent(nativePath, path.File); err != nil {
+		return err
+	}
+
+	bytesWritten, err = l.write(ctx, vector, false)
+	return err
+}
+
+func (l *LocalFS) write(ctx context.Context, vector IOVector, replace bool) (bytesWritten int, err error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+
+	path, err := parseFilePathAtService(vector.FilePath, l.name)
+	if err != nil {
+		return 0, err
+	}
+	nativePath := l.toNativeFilePath(path.File)
+
+	// sort
+	slices.SortFunc(vector.Entries, func(a, b IOEntry) int {
+		return cmp.Compare(a.Offset, b.Offset)
+	})
+
+	// size
+	var size int64
+	if len(vector.Entries) > 0 {
+		last := vector.Entries[len(vector.Entries)-1]
+		size = int64(last.Offset + last.Size)
+	}
+
+	// write
+	var f *os.File
+	if replace {
+		f, err = os.CreateTemp(l.rootPath, ".tmp.*")
+	} else {
+		f, err = newExclusiveStage(l.rootPath, nativePath)
+	}
+	if err != nil {
+		return 0, err
+	}
+	owned := true
+	defer func() {
+		if owned {
+			_ = f.Close()
+			_ = os.Remove(f.Name())
+		}
+	}()
+
+	fileWithChecksum, put := l.newChecksumOSFile(ctx, f)
+	defer put.Put()
+
+	r := newIOEntriesReader(ctx, vector.Entries)
+
+	var buf []byte
+	putBuf := ioBufferPool.Get(&buf)
+	defer putBuf.Put()
+	n, err := io.CopyBuffer(fileWithChecksum, r, buf)
+	if err != nil {
+		return 0, err
+	}
+	if n != size {
+		sizeUnknown := false
+		for _, entry := range vector.Entries {
+			if entry.Size < 0 {
+				sizeUnknown = true
+				break
+			}
+		}
+		if !sizeUnknown {
+			return 0, moerr.NewSizeNotMatchNoCtx(path.File)
+		}
+	}
+	bytesWritten = int(n)
+	if err := f.Sync(); err != nil {
+		return 0, err
+	}
+	if err := f.Close(); err != nil {
+		return 0, err
+	}
+
+	var release func()
+	if replace {
+		release, err = l.diskCache.prepareRetirement([]string{path.File})
+		if err != nil {
+			return 0, err
+		}
+		defer release()
+	}
+	owned = false
+	_, err = publishLocalFile(f.Name(), nativePath, path.File, replace)
+	if replace {
+		err = invalidateFileCaches(ctx, []string{path.File}, l.diskCache, l.memCache, release, err)
+	}
+	if err != nil {
+		return 0, err
+	}
+
+	return
+}
+
+func (l *LocalFS) Read(ctx context.Context, vector *IOVector) (err error) {
+	defer vector.releaseSourceRead()
+	defer func() { vector.diskSource = nil }()
+	// Cache updates are deferred below. Keep the merge generation active until
+	// those updates finish so a completed follower can reuse the leader output.
+	var finishMerge func()
+	defer func() {
+		if finishMerge != nil {
+			finishMerge()
+		}
+	}()
+
+	// Record diskIO IO and netwokIO(un memory IO) time Consumption. A read
+	// the memory cache serves whole on its first lookup, before any wait for
+	// another read's IO, is not IO: it is not timed, and not counted in the IO
+	// histograms.
+	stats := statistic.StatsInfoFromContext(ctx)
+	ioStart := time.Now()
+	memoryHit, memoryLookups := false, 0
+	defer func() {
+		if !memoryHit {
+			stats.AddIOAccessTimeConsumption(time.Since(ioStart))
+		}
+	}()
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	bytesCounter := new(atomic.Int64)
+	defer func() {
+		if memoryHit {
+			return
+		}
+		metric.LocalReadIOBytesHistogram.Observe(float64(bytesCounter.Load()))
+		metric.FSReadDurationGetContent.Observe(time.Since(ioStart).Seconds())
+	}()
+
+	if len(vector.Entries) == 0 {
+		return moerr.NewEmptyVectorNoCtx()
+	}
+	vector.resetCacheAdmission()
+	if restore := vector.restrictAtMostRead(); restore != nil {
+		defer restore()
+	}
+	path, err := parseFilePathAtService(vector.FilePath, l.name)
+	if err != nil {
+		return err
+	}
+	if l.diskCache != nil && l.diskCache.retirements.hasAny() && l.diskCache.retirements.has(l.diskCache.objectKey(path.File)) {
+		policy, caches := vector.Policy, vector.Caches
+		vector.Policy |= SkipAllCache | SkipFullFilePreloads
+		vector.Caches = nil
+		defer func() { vector.Policy, vector.Caches = policy, caches }()
+	}
+
+	for _, cache := range vector.Caches {
+
+		t0 := time.Now()
+		err := readFileCache(ctx, cache, vector)
+		metric.FSReadDurationReadVectorCache.Observe(time.Since(t0).Seconds())
+		if err != nil {
+			return err
+		}
+		if vector.allDone() {
+			return nil
+		}
+
+		defer func() {
+			if err != nil {
+				return
+			}
+			t0 := time.Now()
+			err = cache.Update(ctx, vector, false)
+			metric.FSReadDurationUpdateVectorCache.Observe(time.Since(t0).Seconds())
+		}()
+	}
+
+read_memory_cache:
+	if l.memCache != nil {
+
+		memoryLookups++
+		err := readFileCache(ctx, l.memCache, vector)
+		if err != nil {
+			return err
+		}
+		if vector.allDone() {
+			memoryHit = memoryLookups == 1
+			return nil
+		}
+
+		defer func() {
+			if err != nil {
+				return
+			}
+			t0 := time.Now()
+			err = l.memCache.Update(ctx, vector, true)
+			metric.FSReadDurationUpdateMemoryCache.Observe(time.Since(t0).Seconds())
+		}()
+	}
+read_disk_cache:
+	vector.beginSourceRead(l.memCache)
+	if l.diskCache != nil && vector.diskSource == nil && !vector.Policy.Any(SkipDiskCacheWrites) {
+		key := l.diskCache.objectKey(path.File)
+		vector.diskSource = l.diskCache.pub.fence(key)
+		defer l.diskCache.pub.unfence(key, vector.diskSource)
+	}
+	if l.diskCache != nil {
+
+		t0 := time.Now()
+		LogEvent(ctx, str_read_disk_cache_Caches_begin)
+		// Record which entries are not done before reading from disk cache
+		undoneBefore := make(map[int]bool)
+		for i, entry := range vector.Entries {
+			undoneBefore[i] = !entry.done
+		}
+		err := readFileCache(ctx, l.diskCache, vector)
+		LogEvent(ctx, str_read_disk_cache_Caches_end)
+		metric.FSReadDurationReadDiskCache.Observe(time.Since(t0).Seconds())
+		if err != nil {
+			return err
+		}
+		// Count bytes actually read from disk cache (entries that became done and from disk cache)
+		var actualDiskReadBytes int64
+		for i, entry := range vector.Entries {
+			if undoneBefore[i] && entry.done && entry.fromCache == l.diskCache {
+				actualDiskReadBytes += entry.Size
+			}
+		}
+		// Record disk read size
+		if actualDiskReadBytes > 0 {
+			perfcounter.Update(ctx, func(counter *perfcounter.CounterSet) {
+				counter.FileService.DiskReadSize.Add(actualDiskReadBytes)
+			})
+		}
+		if vector.allDone() {
+			return nil
+		}
+
+		defer func() {
+			if err != nil {
+				return
+			}
+			t0 := time.Now()
+			err = l.diskCache.Update(ctx, vector, true)
+			metric.FSReadDurationUpdateDiskCache.Observe(time.Since(t0).Seconds())
+		}()
+	}
+
+	if l.remoteCache != nil {
+		t0 := time.Now()
+		err := readFileCache(ctx, l.remoteCache, vector)
+		metric.FSReadDurationReadRemoteCache.Observe(time.Since(t0).Seconds())
+		if err != nil {
+			return err
+		}
+		if vector.allDone() {
+			return nil
+		}
+	}
+
+	mayReadMemoryCache := vector.Policy&SkipMemoryCacheReads == 0
+	mayReadDiskCache := vector.Policy&SkipDiskCacheReads == 0
+	if mayReadMemoryCache || mayReadDiskCache {
+		// may read caches, merge
+		startLock := time.Now()
+		mergeKey := vector.ioMergeKey()
+		done, generation := l.ioMerger.merge(mergeKey)
+		if done != nil {
+			finishMerge = done
+			stats.AddLocalFSReadIOMergerTimeConsumption(time.Since(startLock))
+		} else {
+			completed, waitErr := waitForIOGeneration(ctx, mergeKey, generation, maxIOWaitDuration)
+			stats.AddLocalFSReadIOMergerTimeConsumption(time.Since(startLock))
+			if waitErr != nil {
+				return waitErr
+			}
+			if completed {
+				if mayReadMemoryCache {
+					goto read_memory_cache
+				}
+				goto read_disk_cache
+			}
+			// A timed-out follower must not rejoin the same generation forever.
+			// Fall through to its own bounded local read.
+		}
+	}
+
+	// Count bytes that will be read from local disk (entries that are not done yet)
+	var localDiskReadBytes int64
+	for _, entry := range vector.Entries {
+		if !entry.done {
+			localDiskReadBytes += entry.Size
+		}
+	}
+	err = l.read(ctx, vector, bytesCounter)
+	if err != nil {
+		return err
+	}
+	// Record disk read size (all bytes read from local disk)
+	if localDiskReadBytes > 0 {
+		perfcounter.Update(ctx, func(counter *perfcounter.CounterSet) {
+			counter.FileService.DiskReadSize.Add(localDiskReadBytes)
+		})
+	}
+
+	return nil
+}
+
+func (l *LocalFS) ReadCache(ctx context.Context, vector *IOVector) (err error) {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	ctx, span := trace.Start(ctx, "LocalFS.ReadCache")
+	defer span.End()
+
+	if len(vector.Entries) == 0 {
+		return moerr.NewEmptyVectorNoCtx()
+	}
+	path, err := parseFilePathAtService(vector.FilePath, l.name)
+	if err != nil {
+		return err
+	}
+	if l.diskCache != nil && l.diskCache.retirements.hasAny() && l.diskCache.retirements.has(l.diskCache.objectKey(path.File)) {
+		return nil
+	}
+
+	for _, cache := range vector.Caches {
+		if err := readCache(ctx, cache, vector); err != nil {
+			return err
+		}
+		if vector.allDone() {
+			return nil
+		}
+
+		defer func() {
+			if err != nil {
+				return
+			}
+			err = cache.Update(ctx, vector, false)
+		}()
+	}
+
+	if l.memCache != nil {
+		if err := readCache(ctx, l.memCache, vector); err != nil {
+			return err
+		}
+		if vector.allDone() {
+			return nil
+		}
+	}
+
+	return nil
+}
+
+func (l *LocalFS) read(ctx context.Context, vector *IOVector, bytesCounter *atomic.Int64) (err error) {
+	if vector.allDone() {
+		// all cache hit
+		return nil
+	}
+
+	path, err := parseFilePathAtService(vector.FilePath, l.name)
+	if err != nil {
+		return err
+	}
+	nativePath := l.toNativeFilePath(path.File)
+
+	wait := ReadWaitTrackerFromContext(ctx)
+	start := wait.Start()
+	file, err := os.Open(nativePath)
+	wait.Stop(start)
+	if os.IsNotExist(err) {
+		return moerr.NewFileNotFoundNoCtx(path.File)
+	}
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+
+	numNotDoneEntries := 0
+	defer func() {
+		metric.FSReadLocalCounter.Add(float64(numNotDoneEntries))
+	}()
+
+	for i, entry := range vector.Entries {
+		if entry.Size == 0 {
+			return moerr.NewEmptyRangeNoCtx(path.File)
+		}
+
+		if entry.done {
+			continue
+		}
+		numNotDoneEntries++
+
+		if entry.WriterForRead != nil {
+			fileWithChecksum, put := l.newChecksumOSFile(ctx, file)
+			defer put.Put()
+			fileWithChecksum.readWait = wait
+
+			if entry.Offset > 0 {
+				_, err = fileWithChecksum.Seek(int64(entry.Offset), io.SeekStart)
+				if err != nil {
+					return err
+				}
+			}
+			r := (io.Reader)(fileWithChecksum)
+			if entry.Size > 0 {
+				r = io.LimitReader(r, int64(entry.Size))
+			}
+			r = &countingReader{
+				R: r,
+				C: bytesCounter,
+			}
+
+			if err := entry.readToWriter(ctx, r, l, path.File); err != nil {
+				return err
+			}
+			l.dropReadRange(fileWithChecksum, entry.Offset, entry.Size)
+			vector.Entries[i] = entry
+
+		} else if entry.ReadCloserForRead != nil {
+			if err := l.handleReadCloserForRead(
+				ctx,
+				vector,
+				i,
+				path,
+				nativePath,
+				bytesCounter,
+			); err != nil {
+				return err
+			}
+
+		} else {
+			fileWithChecksum, put := l.newChecksumOSFile(ctx, file)
+			defer put.Put()
+			fileWithChecksum.readWait = wait
+
+			if entry.Offset > 0 {
+				_, err = fileWithChecksum.Seek(int64(entry.Offset), io.SeekStart)
+				if err != nil {
+					return err
+				}
+			}
+			r := (io.Reader)(fileWithChecksum)
+			if entry.Size > 0 {
+				r = io.LimitReader(r, int64(entry.Size))
+			}
+			r = &countingReader{
+				R: r,
+				C: bytesCounter,
+			}
+
+			dataEntry := &entry
+			if entry.Size < 0 {
+				var data []byte
+				data, err = io.ReadAll(r)
+				if err != nil {
+					return err
+				}
+				entry.Data = data
+				entry.Size = int64(len(data))
+
+			} else {
+				if cap(entry.Data) < int(entry.Size) {
+					// Rollback must clear the vector entry that owns the allocated data.
+					dataEntry = &vector.Entries[i]
+				}
+				finally, prepareErr := dataEntry.prepareData(ctx)
+				if prepareErr != nil {
+					return prepareErr
+				}
+				defer finally(&err)
+				var n int
+				n, err = io.ReadFull(r, dataEntry.Data)
+				if err != nil {
+					return err
+				}
+				if int64(n) != dataEntry.Size {
+					return moerr.NewUnexpectedEOFNoCtx(path.File)
+				}
+			}
+
+			if err = dataEntry.setCachedData(ctx, l); err != nil {
+				return err
+			}
+			l.dropReadRange(fileWithChecksum, dataEntry.Offset, dataEntry.Size)
+
+			if dataEntry == &entry {
+				vector.Entries[i] = entry
+			}
+
+		}
+
+	}
+
+	return nil
+
+}
+
+func (l *LocalFS) handleReadCloserForRead(
+	ctx context.Context,
+	vector *IOVector,
+	i int,
+	path Path,
+	nativePath string,
+	bytesCounter *atomic.Int64,
+) (err error) {
+
+	var file *os.File
+	defer func() {
+		if err != nil && file != nil {
+			_ = file.Close()
+		}
+	}()
+
+	wait := ReadWaitTrackerFromContext(ctx)
+	start := wait.Start()
+	file, err = os.Open(nativePath)
+	wait.Stop(start)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return moerr.NewFileNotFoundNoCtx(path.File)
+		}
+		return err
+	}
+
+	fileWithChecksum := l.newChecksumFile(ctx, file)
+	fileWithChecksum.readWait = wait
+
+	entry := &vector.Entries[i]
+	if entry.Offset > 0 {
+		offset := entry.Offset
+		if entry.readAtMost {
+			if info, statErr := file.Stat(); statErr == nil && info.Mode().IsRegular() {
+				offset = min(offset, l.contentSize(info.Size()))
+			}
+		}
+		_, err = fileWithChecksum.Seek(offset, io.SeekStart)
+		if err != nil {
+			return err
+		}
+	}
+	r := (io.Reader)(fileWithChecksum)
+	if entry.Size > 0 {
+		r = io.LimitReader(r, int64(entry.Size))
+	}
+	r = &countingReader{
+		R: r,
+		C: bytesCounter,
+	}
+
+	entry.setReadCloser(ctx, &readCloser{r: r, closeFunc: func() error {
+		l.dropReadRange(fileWithChecksum, entry.Offset, entry.Size)
+		return file.Close()
+	}}, l)
+	return nil
+}
+
+func (l *LocalFS) List(ctx context.Context, dirPath string) iter.Seq2[*DirEntry, error] {
+	return func(yield func(*DirEntry, error) bool) {
+		if err := ctx.Err(); err != nil {
+			yield(nil, err)
+			return
+		}
+
+		ctx, span := trace.Start(ctx, "LocalFS.List", trace.WithKind(trace.SpanKindLocalFSVis))
+		defer func() {
+			span.AddExtraFields([]zap.Field{zap.String("list", dirPath)}...)
+			span.End()
+		}()
+
+		_ = ctx
+
+		path, err := ParsePathAtService(dirPath, l.name)
+		if err != nil {
+			yield(nil, err)
+			return
+		}
+		nativePath := l.toNativeFilePath(path.File)
+
+		f, err := os.Open(nativePath)
+		if os.IsNotExist(err) {
+			return
+		}
+		if err != nil {
+			yield(nil, err)
+			return
+		}
+		defer f.Close()
+
+		entries, err := f.ReadDir(-1)
+		for _, entry := range entries {
+			name := entry.Name()
+			if strings.HasPrefix(name, ".") {
+				continue
+			}
+			info, ok, err := localDirEntryInfo(entry)
+			if err != nil {
+				yield(nil, err)
+				return
+			}
+			if !ok {
+				continue
+			}
+			fileSize := info.Size()
+			contentSize := l.contentSize(fileSize)
+
+			isDir, err := entryIsDir(nativePath, name, info)
+			if err != nil {
+				yield(nil, err)
+				return
+			}
+			if !yield(&DirEntry{
+				Name:  name,
+				IsDir: isDir,
+				Size:  contentSize,
+			}, nil) {
+				return
+			}
+		}
+
+		if err != nil {
+			yield(nil, err)
+			return
+		}
+
+	}
+}
+
+func (l *LocalFS) StatFile(ctx context.Context, filePath string) (*DirEntry, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	ctx, span := trace.Start(ctx, "LocalFS.StatFile", trace.WithKind(trace.SpanKindLocalFSVis))
+	defer func() {
+		span.AddExtraFields([]zap.Field{zap.String("stat", filePath)}...)
+		span.End()
+	}()
+
+	path, err := parseFilePathAtService(filePath, l.name)
+	if err != nil {
+		return nil, err
+	}
+	nativePath := l.toNativeFilePath(path.File)
+
+	stat, err := os.Stat(nativePath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, moerr.NewFileNotFound(ctx, filePath)
+		}
+		return nil, err
+	}
+
+	if stat.IsDir() {
+		return nil, moerr.NewFileNotFound(ctx, filePath)
+	}
+
+	fileSize := stat.Size()
+	contentSize := l.contentSize(fileSize)
+
+	return &DirEntry{
+		Name:  pathpkg.Base(filePath),
+		IsDir: false,
+		Size:  contentSize,
+	}, nil
+}
+
+func (l *LocalFS) PrefetchFile(ctx context.Context, filePath string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	_, err := parseFilePathAtService(filePath, l.name)
+	return err
+}
+
+func (l *LocalFS) Delete(ctx context.Context, filePaths ...string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	ctx, span := trace.Start(ctx, "LocalFS.Delete", trace.WithKind(trace.SpanKindLocalFSVis))
+	defer func() {
+		span.AddExtraFields([]zap.Field{zap.String("delete", strings.Join(filePaths, "|"))}...)
+		span.End()
+	}()
+
+	nativePaths := make([]string, 0, len(filePaths))
+	for _, filePath := range filePaths {
+		path, err := parseFilePathAtService(filePath, l.name)
+		if err != nil {
+			return err
+		}
+		nativePaths = append(nativePaths, l.toNativeFilePath(path.File))
+	}
+	canonical, err := canonicalFilePaths(filePaths)
+	if err != nil {
+		return err
+	}
+	release, err := l.diskCache.prepareRetirement(canonical)
+	if err != nil {
+		return err
+	}
+	defer release()
+	errs := make([]error, 0, len(nativePaths))
+	for _, nativePath := range nativePaths {
+		errs = append(errs, removeLocalFile(nativePath))
+	}
+
+	err = invalidateFileCaches(ctx, filePaths, l.diskCache, l.memCache, release, errors.Join(errs...))
+	if l.remoteCache != nil {
+		err = errors.Join(err, l.remoteCache.DeletePaths(ctx, filePaths))
+	}
+	return err
+}
+
+var _ ReaderWriterFileService = new(LocalFS)
+
+func (l *LocalFS) NewReader(ctx context.Context, filePath string) (io.ReadCloser, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	path, err := parseFilePathAtService(filePath, l.name)
+	if err != nil {
+		return nil, err
+	}
+	nativePath := l.toNativeFilePath(path.File)
+
+	file, err := os.Open(nativePath)
+	if os.IsNotExist(err) {
+		return nil, moerr.NewFileNotFoundNoCtx(path.File)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if err != nil && file != nil {
+			_ = file.Close()
+		}
+	}()
+
+	fileWithChecksum := l.newChecksumFile(ctx, file)
+
+	return &readCloser{
+		r: fileWithChecksum,
+		closeFunc: func() error {
+			if l.dropPageCacheOnRead {
+				readPageCacheDropper(file, 0, 0)
+			}
+			return file.Close()
+		},
+	}, nil
+}
+
+func (l *LocalFS) NewWriter(ctx context.Context, filePath string) (io.WriteCloser, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	path, err := parseFilePathAtService(filePath, l.name)
+	if err != nil {
+		return nil, err
+	}
+	nativePath := l.toNativeFilePath(path.File)
+
+	// check existence
+	if err = checkLocalFileAbsent(nativePath, path.File); err != nil {
+		return nil, err
+	}
+
+	f, err := newExclusiveStage(l.rootPath, nativePath)
+	if err != nil {
+		return nil, err
+	}
+
+	fileWithChecksum := l.newChecksumFile(ctx, f)
+
+	return &writeCloser{
+		w: fileWithChecksum,
+		closeFunc: sync.OnceValue(func() error {
+			owned := true
+			defer func() {
+				if owned {
+					_ = f.Close()
+					_ = os.Remove(f.Name())
+				}
+			}()
+			// sync
+			if err := f.Sync(); err != nil {
+				return err
+			}
+			fadviseDontNeed(f, 0, 0)
+			// close
+			err := f.Close()
+			if err != nil {
+				return err
+			}
+			owned = false
+			_, err = publishLocalFile(f.Name(), nativePath, path.File, false)
+			return err
+		}),
+	}, nil
+}
+
+func (l *LocalFS) ensureDir(nativePath string) error {
+	return ensureLocalDir(nativePath)
+}
+
+// prepareLocalRoot keeps temporary writes on the same filesystem as their
+// destination.
+func prepareLocalRoot(rootPath string) (string, error) {
+	if rootPath == "" {
+		rootPath = "."
+	}
+	rootPath, err := filepath.Abs(rootPath)
+	if err != nil {
+		return "", err
+	}
+	f, err := os.Open(rootPath)
+	if os.IsNotExist(err) {
+		return rootPath, os.MkdirAll(rootPath, 0755)
+	}
+	if err != nil {
+		return "", err
+	}
+	_ = f.Close()
+	return rootPath, nil
+}
+
+func (l *LocalFS) toNativeFilePath(filePath string) string {
+	return filepath.Join(l.rootPath, toOSPath(filePath))
+}
+
+// openLocalMutatorFile validates the service path and returns an opened file
+// only when the OS open succeeds. The caller owns the returned file.
+func openLocalMutatorFile(ctx context.Context, serviceName, filePath string, toNativePath func(string) string) (*os.File, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	path, err := parseFilePathAtService(filePath, serviceName)
+	if err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(toNativePath(path.File), os.O_RDWR, 0644)
+	if os.IsNotExist(err) {
+		return nil, moerr.NewFileNotFoundNoCtx(path.File)
+	}
+	return f, err
+}
+
+func ensureMutableLocalDir(ctx context.Context, name, filePath string, native func(string) string, ensure func(string) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	path, err := ParsePathAtService(filePath, name)
+	if err != nil {
+		return err
+	}
+	return ensure(native(path.File))
+}
+
+func mutableLocalPath(ctx context.Context, name, filePath string, native func(string) string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	path, err := parseFilePathAtService(filePath, name)
+	if err != nil {
+		return "", err
+	}
+	return native(path.File), nil
+}
+
+func openMutableLocalFile(ctx context.Context, name, filePath string, native func(string) string) (*os.File, error) {
+	path, err := mutableLocalPath(ctx, name, filePath, native)
+	if err != nil {
+		return nil, err
+	}
+	return os.OpenFile(path, os.O_RDWR, 0644)
+}
+
+func createMutableLocalFile(ctx context.Context, name, filePath string, native func(string) string) (*os.File, error) {
+	path, err := mutableLocalPath(ctx, name, filePath, native)
+	if err != nil {
+		return nil, err
+	}
+	return os.Create(path)
+}
+
+func removeMutableLocalFile(ctx context.Context, name, filePath string, native func(string) string) error {
+	path, err := mutableLocalPath(ctx, name, filePath, native)
+	if err != nil {
+		return err
+	}
+	return os.Remove(path)
+}
+
+// createAndRemoveMutableLocalFile owns the descriptor until unlink succeeds.
+func createAndRemoveMutableLocalFile(ctx context.Context, name, filePath string, native func(string) string, unlink func(*os.File) error) (*os.File, error) {
+	f, err := createMutableLocalFile(ctx, name, filePath, native)
+	if err != nil {
+		return nil, err
+	}
+	if err = unlink(f); err != nil {
+		closeOnError(&err, f)
+		return nil, err
+	}
+	return f, nil
+}
+
+func unlinkLocalFile(f *os.File) error {
+	return os.Remove(f.Name())
+}
+
+var _ MutableFileService = new(LocalFS)
+
+func (l *LocalFS) NewMutator(ctx context.Context, filePath string) (Mutator, error) {
+	f, err := openLocalMutatorFile(ctx, l.name, filePath, l.toNativeFilePath)
+	if err != nil {
+		return nil, err
+	}
+	return &LocalFSMutator{
+		fs:               l,
+		filePath:         filePath,
+		osFile:           f,
+		fileWithChecksum: l.newChecksumFile(ctx, f),
+	}, nil
+}
+
+type LocalFSMutator struct {
+	fs               *LocalFS
+	filePath         string
+	osFile           *os.File
+	fileWithChecksum *FileWithChecksum[*os.File]
+}
+
+func (l *LocalFSMutator) Mutate(ctx context.Context, entries ...IOEntry) error {
+
+	ctx, span := trace.Start(ctx, "LocalFS.Mutate")
+	defer span.End()
+
+	return l.mutate(ctx, 0, entries...)
+}
+
+func (l *LocalFSMutator) Append(ctx context.Context, entries ...IOEntry) error {
+	ctx, span := trace.Start(ctx, "LocalFS.Append")
+	defer span.End()
+
+	offset, err := l.fileWithChecksum.Seek(0, io.SeekEnd)
+	if err != nil {
+		return err
+	}
+	return l.mutate(ctx, offset, entries...)
+}
+
+func (l *LocalFSMutator) mutate(ctx context.Context, baseOffset int64, entries ...IOEntry) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	if l.fs != nil && len(entries) > 0 {
+		release, err := l.fs.diskCache.prepareRetirement([]string{l.filePath})
+		if err != nil {
+			return err
+		}
+		defer release()
+		err = writeLocalMutatorEntries(l.fileWithChecksum, baseOffset, entries)
+		return invalidateFileCaches(ctx, []string{l.filePath}, l.fs.diskCache, l.fs.memCache, release, err)
+	}
+	return writeLocalMutatorEntries(l.fileWithChecksum, baseOffset, entries)
+}
+
+type localMutatorFile interface {
+	io.Writer
+	io.WriterAt
+	io.Seeker
+}
+
+func writeLocalMutatorEntries(file localMutatorFile, baseOffset int64, entries []IOEntry) error {
+	// write
+	for _, entry := range entries {
+
+		if entry.ReaderForWrite != nil {
+			// seek and copy
+			_, err := file.Seek(entry.Offset+baseOffset, 0)
+			if err != nil {
+				return err
+			}
+			var buf []byte
+			put := ioBufferPool.Get(&buf)
+			defer put.Put()
+			n, err := io.CopyBuffer(file, entry.ReaderForWrite, buf)
+			if err != nil {
+				return err
+			}
+			if n != entry.Size {
+				return moerr.NewSizeNotMatchNoCtx("")
+			}
+
+		} else {
+			// WriteAt
+			n, err := file.WriteAt(entry.Data, int64(entry.Offset+baseOffset))
+			if err != nil {
+				return err
+			}
+			if int64(n) != entry.Size {
+				return moerr.NewSizeNotMatchNoCtx("")
+			}
+		}
+	}
+
+	return nil
+}
+
+func (l *LocalFSMutator) Close() error {
+	// sync
+	if err := l.osFile.Sync(); err != nil {
+		return err
+	}
+	fadviseDontNeed(l.osFile, 0, 0)
+
+	// close
+	if err := l.osFile.Close(); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+var _ ReplaceableFileService = new(LocalFS)
+
+func (l *LocalFS) Replace(ctx context.Context, vector IOVector) error {
+	ctx, span := trace.Start(ctx, "LocalFS.Replace")
+	defer span.End()
+	_, err := l.write(ctx, vector, true)
+	if err != nil {
+		return err
+	}
+	return nil
+}
+
+var _ CachingFileService = new(LocalFS)
+
+// IndexFileCache returns the index-file cache, or nil.
+func (l *LocalFS) IndexFileCache() *IndexFileCache {
+	return l.indexFileCache
+}
+
+func (l *LocalFS) Close(ctx context.Context) {
+	l.closeCaches.Do(func() {
+		caches := fileServiceCaches{memory: l.memCache, disk: l.diskCache, index: l.indexFileCache}
+		caches.close(ctx)
+	})
+}
+
+func (l *LocalFS) FlushCache(ctx context.Context) {
+	if l.memCache != nil {
+		l.memCache.Flush(ctx)
+	}
+	if l.diskCache != nil {
+		l.diskCache.Flush(ctx)
+	}
+}
+
+func (l *LocalFS) Cost() *CostAttr {
+	return &CostAttr{
+		List: CostLow,
+	}
+}
+
+func localDirEntryInfo(entry os.DirEntry) (fs.FileInfo, bool, error) {
+	info, err := entry.Info()
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	return info, true, nil
+}
+
+func entryIsDir(path string, name string, entry fs.FileInfo) (bool, error) {
+	if entry.IsDir() {
+		return true, nil
+	}
+	if entry.Mode().Type()&fs.ModeSymlink > 0 {
+		// Follow the symlink to check if the target is a directory
+		targetPath := filepath.Join(path, name)
+		stat, err := os.Stat(targetPath)
+		if err != nil {
+			// Treat broken or problematic symlinks as non-directories
+			// This includes non-existent targets and permission errors
+			return false, nil
+		}
+		// os.Stat follows symlinks, so stat.IsDir() tells us if the final target is a directory
+		return stat.IsDir(), nil
+	}
+	return false, nil
+}
+
+// EnsureDir creates a directory for a local file service.
+func (l *LocalFS) EnsureDir(ctx context.Context, filePath string) error {
+	return ensureMutableLocalDir(ctx, l.name, filePath, l.toNativeFilePath, l.ensureDir)
+}
+
+func (l *LocalFS) OpenFile(ctx context.Context, filePath string) (*os.File, error) {
+	return openMutableLocalFile(ctx, l.name, filePath, l.toNativeFilePath)
+}
+
+func (l *LocalFS) CreateFile(ctx context.Context, filePath string) (*os.File, error) {
+	return createMutableLocalFile(ctx, l.name, filePath, l.toNativeFilePath)
+}
+
+func (l *LocalFS) RemoveFile(ctx context.Context, filePath string) error {
+	return removeMutableLocalFile(ctx, l.name, filePath, l.toNativeFilePath)
+}
+
+func (l *LocalFS) CreateAndRemoveFile(ctx context.Context, filePath string) (*os.File, error) {
+	return createAndRemoveMutableLocalFile(ctx, l.name, filePath, l.toNativeFilePath, unlinkLocalFile)
+}

@@ -1,0 +1,422 @@
+// Copyright 2021 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package util
+
+import (
+	"context"
+	"strings"
+
+	"github.com/cespare/xxhash/v2"
+	"github.com/google/uuid"
+
+	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/nulls"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
+)
+
+const (
+	DefaultPackerSize = 4096
+)
+
+var SerialWithCompacted = serialWithCompacted
+var SerialWithoutCompacted = serialWithoutCompacted
+var CompactSingleIndexCol = compactSingleIndexCol
+var CompactPrimaryCol = compactPrimaryCol
+
+type PackerList struct {
+	ps []*types.Packer
+}
+
+func (list *PackerList) Free() {
+	for _, p := range list.ps {
+		if p != nil {
+			p.Close()
+		}
+	}
+	list.ps = nil
+}
+
+func (list *PackerList) Reset() {
+	for _, p := range list.ps {
+		p.Reset()
+	}
+}
+
+func (list *PackerList) ResetN(n int) {
+	for i := 0; i < n; i++ {
+		list.ps[i].Reset()
+	}
+}
+
+func (list *PackerList) PackerCount() int {
+	return len(list.ps)
+}
+
+func BuildIndexTableName(ctx context.Context, unique bool) (string, error) {
+	var name string
+	if unique {
+		name = catalog.UniqueIndexTableNamePrefix
+	} else {
+		name = catalog.SecondaryIndexTableNamePrefix
+	}
+	id, err := uuid.NewV7()
+	if err != nil {
+		return "", moerr.NewInternalError(ctx, "newuuid failed")
+	}
+	name += id.String()
+	return name, nil
+}
+
+// IsIndexTableName checks if the given table name is an index table name with a valid UUID.
+func IsIndexTableName(tableName string) bool {
+	if catalog.IsUniqueIndexTable(tableName) {
+		// Strip the prefix and check if the remaining part is a valid UUID
+		uuidPart := strings.TrimPrefix(tableName, catalog.UniqueIndexTableNamePrefix)
+		_, err := uuid.Parse(uuidPart)
+		return err == nil
+	} else if catalog.IsSecondaryIndexTable(tableName) {
+		// Strip the prefix and check if the remaining part is a valid UUID
+		uuidPart := strings.TrimPrefix(tableName, catalog.SecondaryIndexTableNamePrefix)
+		_, err := uuid.Parse(uuidPart)
+		return err == nil
+	}
+	return false // Not an index table name
+}
+
+// BuildUniqueKeyBatch used in test to validate
+// serialWithCompacted(), compactSingleIndexCol() and compactPrimaryCol()
+func BuildUniqueKeyBatch(
+	vecs []*vector.Vector,
+	attrs []string,
+	parts []string,
+	originTablePrimaryKey string,
+	proc *process.Process,
+	packers *PackerList,
+) (*batch.Batch, int, error) {
+	var (
+		b               *batch.Batch
+		err             error
+		isCompoundIndex bool
+		bitMap          *nulls.Nulls
+	)
+
+	if originTablePrimaryKey == "" {
+		// [IndexTableIndexColName]
+		b = batch.NewWithSize(1)
+	} else {
+		// [IndexTableIndexColName, IndexTablePrimaryColName]
+		b = batch.NewWithSize(2)
+	}
+	if len(parts) > 1 {
+		isCompoundIndex = true
+	}
+	if isCompoundIndex {
+		cIndexVecMap := make(map[string]*vector.Vector)
+		for num, attrName := range attrs {
+			for _, name := range parts {
+				if attrName == name {
+					cIndexVecMap[name] = vecs[num]
+				}
+			}
+		}
+		vs := make([]*vector.Vector, 0, len(parts))
+		for _, part := range parts {
+			v := cIndexVecMap[part]
+			vs = append(vs, v)
+		}
+		b.Vecs[0] = vector.NewVec(types.T_varchar.ToType(), proc.Mp())
+		bitMap, err = serialWithCompacted(vs, b.Vecs[0], proc, packers, DefaultPackerSize)
+		// serialWithCompacted's bitmap is owned here; compactSingleIndexCol
+		// below returns the input vector's own.
+		defer bitMap.Free()
+	} else {
+		var vec *vector.Vector
+		for i, name := range attrs {
+			if parts[0] == name {
+				vec = vecs[i]
+				break
+			}
+		}
+		b.Vecs[0] = vector.NewVec(*vec.GetType(), proc.Mp())
+		bitMap, err = compactSingleIndexCol(vec, b.Vecs[0], proc)
+	}
+
+	if originTablePrimaryKey != "" {
+		var vec *vector.Vector
+		for i, name := range attrs {
+			if originTablePrimaryKey == name {
+				vec = vecs[i]
+			}
+		}
+		b.Vecs[1] = vector.NewVec(*vec.GetType(), proc.Mp())
+		err = compactPrimaryCol(vec, nil, bitMap, proc)
+	}
+
+	if err != nil {
+		b.Clean(proc.Mp())
+		return nil, -1, err
+	}
+	b.SetRowCount(b.Vecs[0].Length())
+	return b, b.RowCount(), nil
+}
+
+// SerialWithCompacted have a similar function named Serial
+// SerialWithCompacted function is used by BuildUniqueKeyBatch
+// when vs have null value, the function will ignore the row in
+// the vs
+// for example:
+// input vec is [[1, 1, 1], [2, 2, null], [3, 3, 3]]
+// result vec is [serial(1, 2, 3), serial(1, 2, 3)]
+// result bitmap is [2]
+func serialWithCompacted(
+	vs []*vector.Vector,
+	vec *vector.Vector,
+	proc *process.Process,
+	packers *PackerList,
+	packerSize uint64,
+) (*nulls.Nulls, error) {
+	// resolve vs
+	length := vs[0].Length()
+	// Composite unique keys must reject malformed native-UCA values before
+	// packing any row.  CollationKeyOrOriginal intentionally has a tagged raw
+	// fallback for comparison-only callers; using that fallback here would let
+	// the same logical value enter the unique index once as a canonical key and
+	// once as a raw-byte key.  Validate the complete input batch first so a
+	// partial packer state can never escape on error.
+	for _, v := range vs {
+		if v == nil || !types.IsUnicodeCollation(v.GetType().Charset) || !v.GetType().Oid.IsMySQLString() {
+			continue
+		}
+		values, area := vector.MustVarlenaRawData(v)
+		for i := range values {
+			if v.GetNulls().Contains(uint64(i)) {
+				continue
+			}
+			if err := types.ValidateCollationValue(*v.GetType(), values[i].GetByteSlice(area)); err != nil {
+				return nil, err
+			}
+		}
+	}
+	val := make([][]byte, 0, length)
+	if length > cap(packers.ps) {
+		packers.Free()
+		packers.ps = types.NewPackerArrayWithSize(length, packerSize)
+	}
+	defer func() {
+		for i := 0; i < length; i++ {
+			packers.ps[i].Reset()
+		}
+	}()
+	// bitMap is allocated from proc's pool; the caller frees it.
+	bitMap := new(nulls.Nulls)
+	bitMap.Init(proc.Mp())
+
+	// The input was validated above: pack with the unchecked serializer.
+	// A row with a NULL part has no key and is recorded in bitMap.
+	ps := packers.ps
+	for _, v := range vs {
+		function.PhysicalSerialHelper(v, bitMap, ps, false)
+	}
+
+	for i := 0; i < length; i++ {
+		if !bitMap.Contains(uint64(i)) {
+			val = append(val, ps[i].GetBuf())
+		}
+	}
+
+	if err := vector.AppendBytesList(vec, val, nil, proc.Mp()); err != nil {
+		bitMap.Free()
+		return nil, err
+	}
+	return bitMap, nil
+}
+
+// serialWithoutCompacted is similar to serialWithCompacted and builtInSerial
+// serialWithoutCompacted function is used by Secondary Index to support rows containing null entries
+// for example:
+// input vec is [[1, 1, 1], [2, 2, null], [3, 3, 3]]
+// result vec is [serial(1, 2, 3), serial(1, 2, null), serial(1, 2, 3)]
+// result bitmap is [] (empty)
+// Here we are keeping the same function signature of serialWithCompacted so that we can duplicate the same code of
+// `preinsertunique` in `preinsertsecondaryindex`
+func serialWithoutCompacted(
+	vs []*vector.Vector,
+	vec *vector.Vector,
+	proc *process.Process,
+	packers *PackerList,
+	packerSize uint64,
+) (*nulls.Nulls, error) {
+	if len(vs) == 0 {
+		// A nil Nulls has no rows.
+		return nil, nil
+	}
+
+	rowCount := vs[0].Length()
+	if rowCount > cap(packers.ps) {
+		packers.Free()
+		packers.ps = types.NewPackerArrayWithSize(rowCount, packerSize)
+	}
+	defer func() {
+		packers.ResetN(rowCount)
+	}()
+
+	ps := packers.ps
+	for _, v := range vs {
+		if v.IsConstNull() {
+			for i := 0; i < v.Length(); i++ {
+				ps[i].EncodeNull()
+			}
+			continue
+		}
+		if err := function.PhysicalSerialHelperChecked(v, nil, ps, true); err != nil {
+			return nil, err
+		}
+	}
+
+	for i := 0; i < rowCount; i++ {
+		if err := vector.AppendBytes(vec, ps[i].GetBuf(), false, proc.Mp()); err != nil {
+			return nil, err
+		}
+	}
+
+	return nil, nil
+}
+
+func compactSingleIndexCol(
+	v *vector.Vector,
+	vec *vector.Vector,
+	proc *process.Process,
+) (*nulls.Nulls, error) {
+	var err error
+	if types.IsUnicodeCollation(v.GetType().Charset) && v.GetType().Oid.IsMySQLString() {
+		// A one-part UNIQUE/secondary index has no serial_full expression to
+		// pass through. Materialize its persisted key in the same tagged UCA
+		// domain as the composite serializer instead of copying original bytes.
+		// Physical key construction is strict: a malformed value must abort the
+		// index batch instead of becoming a second, raw-byte identity.
+		values, area := vector.MustVarlenaRawData(v)
+		compact := make([][]byte, 0, len(values))
+		for i := range values {
+			if v.GetNulls().Contains(uint64(i)) {
+				continue
+			}
+			key, keyErr := types.PhysicalCollationKey(*v.GetType(), values[i].GetByteSlice(area))
+			if keyErr != nil {
+				return nil, keyErr
+			}
+			compact = append(compact, key)
+		}
+		err = vector.AppendBytesList(vec, compact, nil, proc.Mp())
+		return v.GetNulls(), err
+	}
+
+	hasNull := v.HasNull()
+	if !hasNull {
+		err = vector.GetUnionAllFunction(*v.GetType(), proc.GetMPool())(vec, v)
+		return v.GetNulls(), err
+	}
+	err = vec.Union(v, selectRowsNotIn(v.Length(), v.GetNulls()), proc.Mp())
+	return v.GetNulls(), err
+}
+
+func compactPrimaryCol(
+	v *vector.Vector,
+	vec *vector.Vector,
+	bitMap *nulls.Nulls,
+	proc *process.Process,
+) error {
+	var err error
+
+	if bitMap.IsEmpty() {
+		err = vector.GetUnionAllFunction(*v.GetType(), proc.GetMPool())(vec, v)
+		return err
+	}
+	err = vec.Union(v, selectRowsNotIn(v.Length(), bitMap), proc.Mp())
+	return err
+}
+
+// CompactRowIdCol copies the Rowids whose input positions are not present in
+// bitMap. Callers keep the empty-bitmap path on UnionBatch so the common case
+// remains a bulk copy.
+func CompactRowIdCol(
+	v *vector.Vector,
+	vec *vector.Vector,
+	bitMap *nulls.Nulls,
+	proc *process.Process,
+) error {
+	return vec.Union(v, selectRowsNotIn(v.Length(), bitMap), proc.Mp())
+}
+
+// selectRowsNotIn returns the rows [0, length) that are not in skip.
+func selectRowsNotIn(length int, skip *nulls.Nulls) []int64 {
+	sels := make([]int64, 0, length)
+	for i := 0; i < length; i++ {
+		if !skip.Contains(uint64(i)) {
+			sels = append(sels, int64(i))
+		}
+	}
+	return sels
+}
+
+func XXHashVectors(vs []*vector.Vector,
+	proc *process.Process,
+	packers *PackerList,
+	hashCode []uint64) ([]uint64, int, error) {
+	if len(vs) == 0 {
+		return nil, 0, nil
+	}
+
+	// extend the hashCode slice if necessary
+	rowCount := vs[0].Length()
+	if rowCount > len(hashCode) {
+		hashCode = make([]uint64, rowCount)
+	} else {
+		hashCode = hashCode[:rowCount]
+	}
+
+	// extend the packers slice if necessary
+	if rowCount > cap(packers.ps) {
+		packers.Free()
+		// few hash values is longer than 512 bytes
+		packers.ps = types.NewPackerArrayWithSize(rowCount, 512)
+	}
+	defer func() {
+		packers.ResetN(rowCount)
+	}()
+
+	// pack them all.
+	for _, v := range vs {
+		if v.IsConstNull() {
+			for i := 0; i < v.Length(); i++ {
+				packers.ps[i].EncodeNull()
+			}
+			continue
+		}
+		if err := function.PhysicalSerialHelperChecked(v, nil, packers.ps, true); err != nil {
+			return nil, 0, err
+		}
+	}
+
+	for i := 0; i < rowCount; i++ {
+		hashCode[i] = xxhash.Sum64(packers.ps[i].GetBuf())
+	}
+
+	return hashCode, rowCount, nil
+}

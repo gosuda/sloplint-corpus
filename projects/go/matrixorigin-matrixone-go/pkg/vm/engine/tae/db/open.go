@@ -1,0 +1,195 @@
+// Copyright 2021 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package db
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"sync/atomic"
+	"time"
+
+	"go.uber.org/zap"
+
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/logutil"
+	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/dbutils"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logstore/wal"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables"
+)
+
+const (
+	WALDir = "wal"
+
+	Phase_Open = "open-tae"
+)
+
+func fillRuntimeOptions(opts *options.Options) {
+	checkpoint.RuntimeOverallFlushMemCap.Store(opts.CheckpointCfg.OverallFlushMemControl)
+}
+
+func Open(
+	ctx context.Context,
+	dirname string,
+	opts *options.Options,
+	dbOpts ...DBOption,
+) (db *DB, err error) {
+	opts = opts.FillDefaults(dirname)
+	fillRuntimeOptions(opts)
+
+	var (
+		dbLocker      io.Closer
+		startTime     = time.Now()
+		rollbackSteps stepFuncs
+		logger        = logutil.Info
+	)
+
+	logutil.Info(Phase_Open+"-start", zap.String("dirname", dirname))
+
+	defer func() {
+		if err == nil && dbLocker != nil {
+			db.DBLocker, dbLocker = dbLocker, nil
+		}
+		if dbLocker != nil {
+			dbLocker.Close()
+		}
+		if err != nil {
+			if err2 := rollbackSteps.Apply("open-tae", true, 1); err2 != nil {
+				panic(fmt.Sprintf("open-tae: rollback failed, %s", err2))
+			}
+			logger = logutil.Error
+		}
+		logger(
+			Phase_Open+"-end",
+			zap.Duration("cost", time.Since(startTime)),
+			zap.String("dirname", dirname),
+			zap.Error(err),
+		)
+	}()
+
+	db = &DB{
+		Dir:       dirname,
+		Opts:      opts,
+		Closed:    new(atomic.Value),
+		usageMemo: logtail.NewTNUsageMemo(),
+	}
+	for _, opt := range dbOpts {
+		opt(db)
+	}
+
+	if db.IsWriteMode() {
+		if dbLocker, err = createDBLock(dirname); err != nil {
+			return
+		}
+	}
+
+	transferTable, err := model.NewTransferTable[*model.TransferHashPage](ctx, opts.LocalFs)
+	if err != nil {
+		return
+	}
+
+	logutil.Info(Phase_Open + "-open-wal-start")
+	if opts.WalClientFactory != nil {
+		db.Wal = wal.NewLogserviceHandleWithContext(
+			opts.WalClientFactory, opts.WalContextClientFactory, opts.MaxWALRecordSize)
+	} else {
+		db.Wal = wal.NewLocalHandle(dirname, WALDir, nil)
+	}
+	rollbackSteps.Add("rollback open wal", func() error {
+		return db.Wal.Close()
+	})
+	logutil.Info(Phase_Open + "-open-wal-end")
+
+	scheduler := newTaskScheduler(
+		db, db.Opts.SchedulerCfg.AsyncWorkers, db.Opts.SchedulerCfg.IOWorkers,
+	)
+	rollbackSteps.Add("rollback open scheduler", func() error {
+		scheduler.Stop()
+		if db.Runtime != nil {
+			db.Runtime.VectorPool.Small.Close()
+			db.Runtime.VectorPool.Transient.Close()
+		}
+		return nil
+	})
+
+	db.Runtime = dbutils.NewRuntime(
+		dbutils.WithRuntimeTransferTable(transferTable),
+		dbutils.WithRuntimeObjectFS(opts.Fs),
+		dbutils.WithRuntimeLocalFS(opts.LocalFs),
+		dbutils.WithRuntimeTmpFS(opts.TmpFs),
+		dbutils.WithRuntimeSmallPool(dbutils.MakeDefaultSmallPool("small-vector-pool")),
+		dbutils.WithRuntimeTransientPool(dbutils.MakeDefaultTransientPool("trasient-vector-pool")),
+		dbutils.WithRuntimeScheduler(scheduler),
+		dbutils.WithRuntimeOptions(db.Opts),
+	)
+	logutil.Info(Phase_Open + "-open-catalog-start")
+	dataFactory := tables.NewDataFactory(
+		db.Runtime, db.Dir,
+	)
+	if db.Catalog, err = catalog.OpenCatalog(db.usageMemo, dataFactory); err != nil {
+		logutil.Error(Phase_Open+"-open-catalog-error", zap.Error(err))
+		return
+	}
+	rollbackSteps.Add("rollback open catalog", func() error {
+		db.Catalog.Close()
+		return nil
+	})
+	logutil.Info(Phase_Open + "-open-catalog-end")
+
+	db.Controller = NewController(db)
+	if err = db.Controller.AssembleDB(ctx); err != nil {
+		return
+	}
+	db.Controller.Start()
+
+	return
+}
+
+func mpoolAllocatorSubTask() {
+	v2.MemTAEDefaultAllocatorGauge.Set(float64(engine.DefaultAllocator.CurrNB()))
+	v2.MemTAEDefaultHighWaterMarkGauge.Set(float64(engine.DefaultAllocator.Stats().HighWaterMark.Load()))
+
+	v2.MemTAEMutableAllocatorGauge.Set(float64(engine.MutMemAllocator.CurrNB()))
+	v2.MemTAEMutableHighWaterMarkGauge.Set(float64(engine.MutMemAllocator.Stats().HighWaterMark.Load()))
+
+	v2.MemTAESmallAllocatorGauge.Set(float64(engine.SmallAllocator.CurrNB()))
+	v2.MemTAESmallHighWaterMarkGauge.Set(float64(engine.SmallAllocator.Stats().HighWaterMark.Load()))
+
+	v2.MemTAEVectorPoolDefaultAllocatorGauge.Set(float64(vector.GetDefaultVectorPoolALLocator().CurrNB()))
+	v2.MemTAEVectorPoolDefaultHighWaterMarkGauge.Set(float64(vector.GetDefaultVectorPoolALLocator().Stats().HighWaterMark.Load()))
+
+	v2.MemTAELogtailAllocatorGauge.Set(float64(engine.LogtailAllocator.CurrNB()))
+	v2.MemTAELogtailHighWaterMarkGauge.Set(float64(engine.LogtailAllocator.Stats().HighWaterMark.Load()))
+
+	v2.MemTAECheckpointAllocatorGauge.Set(float64(engine.CheckpointAllocator.CurrNB()))
+	v2.MemTAECheckpointHighWaterMarkGauge.Set(float64(engine.CheckpointAllocator.Stats().HighWaterMark.Load()))
+
+	v2.MemTAEMergeAllocatorGauge.Set(float64(engine.MergeAllocator.CurrNB()))
+	v2.MemTAEMergeHighWaterMarkGauge.Set(float64(engine.MergeAllocator.Stats().HighWaterMark.Load()))
+
+	v2.MemTAEWorkSpaceAllocatorGauge.Set(float64(engine.WorkspaceAllocator.CurrNB()))
+	v2.MemTAEWorkSpaceHighWaterMarkGauge.Set(float64(engine.WorkspaceAllocator.Stats().HighWaterMark.Load()))
+
+	v2.MemTAEDebugAllocatorGauge.Set(float64(engine.DebugAllocator.CurrNB()))
+	v2.MemTAEDebugHighWaterMarkGauge.Set(float64(engine.DebugAllocator.Stats().HighWaterMark.Load()))
+
+}

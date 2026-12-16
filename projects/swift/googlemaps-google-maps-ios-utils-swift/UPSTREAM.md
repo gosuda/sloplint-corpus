@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/googlemaps/google-maps-ios-utils
+rev: 444bd37a35599c9070011c6d71feee47e4ee2b9e
+retrieved: 2026-12-16
+spdx: Apache-2.0
+subset: Package.swift, Sources/GoogleMapsUtils/Exports.swift, Sources/GoogleMapsUtils/GeometryUtils/CLLocationCoordinate2D+GeometryUtils.swift, Sources/GoogleMapsUtils/GeometryUtils/GMSPath+GeometryUtils.swift, Sources/GoogleMapsUtils/GeometryUtils/GMSPolygon+GeometryUtils.swift, Sources/GoogleMapsUtils/GeometryUtils/GMSPolyline+GeometryUtils.swift, Sources/GoogleMapsUtils/GeometryUtils/Internal/CartesianPoint.swift, Sources/GoogleMapsUtils/GeometryUtils/Internal/LatLngRadians.swift, Sources/GoogleMapsUtils/GeometryUtils/MapPoint.swift, Sources/GoogleMapsUtils/GeometryUtils/Math.swift, Sources/GoogleMapsUtils/Heatmap/HeatmapInterpolationPoints.swift, Sources/GoogleMapsUtils/Helper/MockMapView.swift, Tests/GoogleMapsUtilsSwiftTests/Exports.swift, Tests/GoogleMapsUtilsSwiftTests/unit/Geometry/GMUFeatureTest.swift, Tests/GoogleMapsUtilsSwiftTests/unit/Geometry/GMUGeoJSONParserTest.swift, Tests/GoogleMapsUtilsSwiftTests/unit/Geometry/GMUGeometryCollectionTest.swift, Tests/GoogleMapsUtilsSwiftTests/unit/Geometry/GMUKMLParserTest.swift, Tests/GoogleMapsUtilsSwiftTests/unit/Geometry/GMUPlacemarkTest.swift, Tests/GoogleMapsUtilsSwiftTests/unit/Geometry/MockTest.swift, Tests/GoogleMapsUtilsSwiftTests/unit/GeometryUtils/CLLocationCoordinate2D+GeometryUtilsTest.swift, Tests/GoogleMapsUtilsSwiftTests/unit/GeometryUtils/GMSPath+GeometryUtilsTest.swift, Tests/GoogleMapsUtilsSwiftTests/unit/GeometryUtils/Internal/LatLngRadiansTest.swift, Tests/GoogleMapsUtilsSwiftTests/unit/GeometryUtils/MapPointTest.swift, Tests/GoogleMapsUtilsSwiftTests/unit/Heatmap/GMUGradientTest.swift, Tests/GoogleMapsUtilsSwiftTests/unit/Heatmap/GMUHeatmapTileLayerTest.swift, Tests/GoogleMapsUtilsSwiftTests/unit/Heatmap/GMUWeightedLatLngTest.swift, Tests/GoogleMapsUtilsSwiftTests/unit/Heatmap/HeatmapInterpolationTest.swift
+added_by: sloplint-corpus
+reason: googlemaps/google-maps-ios-utils swift source for syntax and diagnostic coverage
+modifications: unmodified subset copy

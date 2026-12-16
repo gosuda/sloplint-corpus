@@ -1,0 +1,143 @@
+// Copyright 2021 Datafuse Labs
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use databend_common_ast::Span;
+use databend_common_ast::ast::FunctionCall as ASTFunctionCall;
+use databend_common_exception::ErrorCode;
+use databend_common_exception::Result;
+use databend_common_expression::FunctionKind;
+use databend_common_expression::Scalar;
+use databend_common_expression::types::DataType;
+use databend_common_expression::types::NumberScalar;
+use databend_common_functions::BUILTIN_FUNCTIONS;
+
+use super::CoreExpr;
+use super::CoreExprArena;
+use super::CoreExprId;
+use super::TypeChecker;
+use crate::binder::ExprContext;
+use crate::plans::FunctionCall;
+use crate::plans::ScalarExpr;
+
+impl<'a> CoreExprArena<'a> {
+    pub(super) fn try_lower_set_returning_function(
+        &mut self,
+        span: Span,
+        func_name: &str,
+        func: &'a ASTFunctionCall,
+    ) -> Result<Option<CoreExprId>> {
+        if !BUILTIN_FUNCTIONS
+            .get_property(func_name)
+            .map(|property| property.kind == FunctionKind::SRF)
+            .unwrap_or(false)
+        {
+            return Ok(None);
+        }
+
+        let functions: &'static databend_common_expression::FunctionRegistry = &BUILTIN_FUNCTIONS;
+        let func_name = if let Some((name, _)) = functions.funcs.get_key_value(func_name) {
+            Some(name.as_str())
+        } else if let Some((name, _)) = functions.factories.get_key_value(func_name) {
+            Some(name.as_str())
+        } else if let Some((alias, _)) = functions.aliases.get_key_value(func_name) {
+            Some(alias.as_str())
+        } else {
+            None
+        };
+        let Some(func_name) = func_name else {
+            return Ok(None);
+        };
+
+        let args = self.lower_expr_args(&func.args)?;
+        Ok(Some(self.alloc(CoreExpr::SetReturningFunction {
+            span,
+            func_name,
+            args,
+        })))
+    }
+}
+
+impl<'a, A> TypeChecker<'a, A>
+where A: super::TypeCheckAdapter
+{
+    pub(super) fn check_set_returning_function(&self, span: Span) -> Result<()> {
+        match self.bind_context.expr_context {
+            ExprContext::InSetReturningFunction { .. } => {
+                return Err(ErrorCode::SemanticError(
+                    "set-returning functions cannot be nested".to_string(),
+                )
+                .set_span(span));
+            }
+            ExprContext::WhereClause => {
+                return Err(ErrorCode::SemanticError(
+                    "set-returning functions are not allowed in WHERE clause".to_string(),
+                )
+                .set_span(span));
+            }
+            ExprContext::HavingClause => {
+                return Err(ErrorCode::SemanticError(
+                    "set-returning functions cannot be used in HAVING clause".to_string(),
+                )
+                .set_span(span));
+            }
+            ExprContext::QualifyClause => {
+                return Err(ErrorCode::SemanticError(
+                    "set-returning functions cannot be used in QUALIFY clause".to_string(),
+                )
+                .set_span(span));
+            }
+            _ => {}
+        }
+
+        if self.in_window_function {
+            return Err(ErrorCode::SemanticError(
+                "set-returning functions cannot be used in window spec",
+            )
+            .set_span(span));
+        }
+
+        Ok(())
+    }
+
+    pub(super) fn resolve_set_returning_function(
+        &self,
+        span: Span,
+        func_name: &str,
+        arguments: Vec<ScalarExpr>,
+    ) -> Result<Box<(ScalarExpr, DataType)>> {
+        let srf_call = FunctionCall::new(span, func_name, vec![], arguments)?;
+        let srf_return_type = (*srf_call.return_type).clone();
+        let srf_tuple_types = srf_return_type.as_tuple().ok_or_else(|| {
+            ErrorCode::Internal(format!(
+                "The return type of srf should be tuple, but got {}",
+                srf_return_type
+            ))
+        })?;
+        let srf_scalar = ScalarExpr::FunctionCall(srf_call);
+
+        let (return_scalar, return_type) = if srf_tuple_types.len() > 1 {
+            (srf_scalar, srf_return_type)
+        } else {
+            let child_scalar = ScalarExpr::FunctionCall(FunctionCall::new(
+                span,
+                "get".to_string(),
+                vec![Scalar::Number(NumberScalar::Int64(1))],
+                vec![srf_scalar],
+            )?);
+            (child_scalar, srf_tuple_types[0].clone())
+        };
+
+        Ok(Box::new((return_scalar, return_type)))
+    }
+}

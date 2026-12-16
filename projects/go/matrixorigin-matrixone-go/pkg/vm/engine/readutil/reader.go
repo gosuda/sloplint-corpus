@@ -1,0 +1,1053 @@
+// Copyright 2022 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package readutil
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/fileservice"
+	"github.com/matrixorigin/matrixone/pkg/logutil"
+	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/perfcounter"
+	sqlutil "github.com/matrixorigin/matrixone/pkg/sql/util"
+
+	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/blockio"
+	"go.uber.org/zap"
+)
+
+// -----------------------------------------------------------------
+// ------------------------ withFilterMixin ------------------------
+// -----------------------------------------------------------------
+
+func (mixin *withFilterMixin) reset() {
+	// Cleanup reusableTempVec and other resources before resetting filter
+	if mixin.filterState.filter.Cleanup != nil {
+		mixin.filterState.filter.Cleanup()
+	}
+	if mixin.filterHint.BF != nil {
+		mixin.filterHint.BF.Free()
+		mixin.filterHint.BF = nil
+	}
+	mixin.filterState.filter = objectio.BlockReadFilter{}
+	mixin.filterState.memFilter = MemPKFilter{}
+	mixin.columns.indexOfFirstSortedColumn = -1
+	mixin.columns.seqnums = nil
+	mixin.columns.colTypes = nil
+}
+
+func (mixin *withFilterMixin) tryUpdateTombstoneColumns(cols []string) {
+	pkColIdx := mixin.tableDef.Name2ColIndex[mixin.tableDef.Pkey.PkeyColName]
+	pkCol := mixin.tableDef.Cols[pkColIdx]
+
+	mixin.columns.seqnums = []uint16{0, 1}
+	mixin.columns.colTypes = []types.Type{
+		types.T_Rowid.ToType(),
+		types.MustTypeFromPlan(pkCol.Typ),
+	}
+
+	if len(cols) == len(objectio.TombstoneAttrs_TN_Created) {
+		mixin.columns.seqnums = append(mixin.columns.seqnums, 2)
+		mixin.columns.colTypes = append(mixin.columns.colTypes, types.T_TS.ToType())
+	}
+
+	mixin.filterState.seqnums = mixin.columns.seqnums[:]
+	mixin.filterState.colTypes = mixin.columns.colTypes[:]
+}
+
+// when the reader.Read is called for a new block, it will always
+// call tryUpdate to update the seqnums
+// NOTE: here we assume the tryUpdate is always called with the same cols
+// for all blocks and it will only be updated once
+func (mixin *withFilterMixin) tryUpdateColumns(cols []string) {
+	if len(cols) == len(mixin.columns.seqnums) {
+		return
+	}
+
+	if len(mixin.columns.seqnums) != 0 {
+		panic(moerr.NewInternalErrorNoCtx("withFilterMixin tryUpdate called with different cols"))
+	}
+
+	// record the column selectivity
+	chit, ctotal := len(cols), len(mixin.tableDef.Cols)
+	// record per-read column counts for histogram metrics
+	if ctotal >= chit {
+		v2.TxnColumnReadCountHistogram.Observe(float64(chit))
+		v2.TxnColumnTotalCountHistogram.Observe(float64(ctotal))
+	}
+
+	mixin.columns.seqnums = make([]uint16, len(cols))
+	mixin.columns.colTypes = make([]types.Type, len(cols))
+	// mixin.columns.colNulls = make([]bool, len(cols))
+	mixin.columns.indexOfFirstSortedColumn = -1
+	mixin.filterState.pkSeqNum = -1
+
+	pkPos := -1
+
+	if slices.Equal(cols, objectio.TombstoneAttrs_CN_Created) ||
+		slices.Equal(cols, objectio.TombstoneAttrs_TN_Created) {
+		mixin.tryUpdateTombstoneColumns(cols)
+		return
+	}
+
+	for i, column := range cols {
+		column = strings.ToLower(column)
+		if objectio.IsPhysicalAddr(column) {
+			mixin.columns.seqnums[i] = objectio.SEQNUM_ROWID
+			mixin.columns.colTypes[i] = objectio.RowidType
+			mixin.columns.phyAddrPos = i
+		} else if strings.EqualFold(column, objectio.DefaultCommitTS_Attr) {
+			mixin.columns.seqnums[i] = objectio.SEQNUM_COMMITTS
+			mixin.columns.colTypes[i] = types.T_TS.ToType()
+		} else {
+			if sqlutil.GetSortOrderByName(mixin.tableDef, column) == 0 {
+				mixin.columns.indexOfFirstSortedColumn = i
+			}
+			colIdx := mixin.tableDef.Name2ColIndex[column]
+			colDef := mixin.tableDef.Cols[colIdx]
+			mixin.columns.seqnums[i] = uint16(colDef.Seqnum)
+
+			if mixin.tableDef.Pkey != nil && mixin.tableDef.Pkey.PkeyColName == column {
+				// primary key is in the cols
+				pkPos = i
+			}
+			mixin.columns.colTypes[i] = types.MustTypeFromPlan(colDef.Typ)
+		}
+	}
+
+	if pkPos != -1 {
+		// Ordinary PK pruning always uses the physical primary key.
+		mixin.filterState.seqnums = []uint16{mixin.columns.seqnums[pkPos]}
+		mixin.filterState.colTypes = mixin.columns.colTypes[pkPos : pkPos+1]
+
+		// IVF membership is built from the source origin PK. Bind it explicitly
+		// rather than relying on Pkey.Names, which physical copies may replace
+		// with the hidden composite key alone. Keep the common PK initialization
+		// below for workspace reads as well as persisted objects.
+		if mixin.tableDef.TableType == catalog.SystemSI_IVFFLAT_TblType_Entries && mixin.filterState.hasBF {
+			for i, col := range cols {
+				if i != pkPos && strings.EqualFold(col, catalog.IndexTablePrimaryColName) {
+					mixin.filterState.seqnums = append(mixin.filterState.seqnums, mixin.columns.seqnums[i])
+					mixin.filterState.colTypes = []types.Type{mixin.columns.colTypes[pkPos], mixin.columns.colTypes[i]}
+					break
+				}
+			}
+		}
+	}
+
+	// For fulltext index table with BloomFilter, use doc_id column for BF filtering.
+	// The fulltext index table's PK is __mo_fake_pk_col (auto-increment), but the BF
+	// contains source table PK values which correspond to the doc_id column.
+	// Internal SQL queries only select doc_id/pos/word columns (not __mo_fake_pk_col),
+	// so this must be handled independently of pkPos.
+	if mixin.filterState.hasBF &&
+		catalog.IsFullTextIndexTableType(mixin.tableDef.TableType, mixin.tableDef.Name) {
+		docIdColName := strings.ToLower(catalog.FullTextIndex_TabCol_Id)
+		docIdPos := -1
+		for i, col := range cols {
+			if strings.ToLower(col) == docIdColName {
+				docIdPos = i
+				break
+			}
+		}
+		if docIdPos != -1 {
+			// Use doc_id as the only filter column for BF search.
+			mixin.filterState.seqnums = []uint16{mixin.columns.seqnums[docIdPos]}
+			mixin.filterState.colTypes = []types.Type{mixin.columns.colTypes[docIdPos]}
+		}
+	}
+
+	if mixin.tableDef.Pkey != nil {
+		colIdx := mixin.tableDef.Name2ColIndex[mixin.tableDef.Pkey.PkeyColName]
+		colDef := mixin.tableDef.Cols[colIdx]
+		mixin.filterState.pkSeqNum = int32(colDef.Seqnum)
+	}
+}
+
+// -----------------------------------------------------------------
+// ------------------------ emptyReader ----------------------------
+// -----------------------------------------------------------------
+
+func (r *EmptyReader) SetFilterZM(objectio.ZoneMap) {
+}
+
+func (r *EmptyReader) GetOrderBy() []*plan.OrderBySpec {
+	return nil
+}
+
+func (r *EmptyReader) SetOrderBy([]*plan.OrderBySpec) {
+}
+
+func (r *EmptyReader) SetIndexParam(param *plan.IndexReaderParam) {
+}
+
+func (r *EmptyReader) Close() error {
+	return nil
+}
+
+func (r *EmptyReader) Read(
+	_ context.Context,
+	_ []string,
+	_ *plan.Expr,
+	_ *mpool.MPool,
+	_ *batch.Batch,
+) (bool, error) {
+	return true, nil
+}
+
+func cacheReads(c *perfcounter.CounterSet) int64 { return c.FileService.Cache.Read.Load() }
+
+func cacheHits(c *perfcounter.CounterSet) int64 { return c.FileService.Cache.Hit.Load() }
+
+// blockCacheCounts returns running cache read and hit counts, whose change
+// across one block read is that read's. While the reader's batch is bound
+// they are its own pending counts, which are not flushed between Bind and
+// the next Bind. Otherwise they are the shared block-read set's, which other
+// readers advance too.
+func (r *reader) blockCacheCounts() (int64, int64) {
+	if r.counters.Bound() {
+		return r.counters.Pending(cacheReads), r.counters.Pending(cacheHits)
+	}
+	return cacheReads(objectio.BlkReadStats.CounterSet), cacheHits(objectio.BlkReadStats.CounterSet)
+}
+
+func gatherStats(curNumRead, curNumHit int64) {
+
+	if curNumRead > curNumHit {
+		objectio.BlkReadStats.BlkCacheHitStats.Record(0, 1)
+	} else {
+		objectio.BlkReadStats.BlkCacheHitStats.Record(1, 1)
+	}
+
+	objectio.BlkReadStats.EntryCacheHitStats.Record(int(curNumHit), int(curNumRead))
+}
+
+// -----------------------------------------------------------------
+// ------------------------ mergeReader ----------------------------
+// -----------------------------------------------------------------
+
+type withFilterMixin struct {
+	fs       fileservice.FileService
+	ts       timestamp.Timestamp
+	tableDef *plan.TableDef
+	name     string
+
+	// columns used for reading
+	columns struct {
+		seqnums    []uint16
+		colTypes   []types.Type
+		phyAddrPos int
+
+		indexOfFirstSortedColumn int
+	}
+
+	filterState struct {
+		//point select for primary key
+		expr      *plan.Expr
+		filter    objectio.BlockReadFilter
+		memFilter MemPKFilter
+		seqnums   []uint16 // seqnums of the columns in the filter
+		pkSeqNum  int32
+		colTypes  []types.Type
+		hasBF     bool // whether bloom filter is available
+	}
+
+	orderByLimit *objectio.IndexReaderTopOp
+	filterHint   engine.FilterHint
+}
+
+type reader struct {
+	withFilterMixin
+
+	source   engine.DataSource
+	readSpec *objectio.ColumnReadSpec
+
+	// cacheVecs are the vectors of the scratch batch block reads load columns
+	// into, kept for reuse; nil until a read loads one. They hold no memory
+	// between reads.
+	cacheVecs []*vector.Vector
+
+	explainVectorTopStats *objectio.IndexReaderTopStats
+
+	// counters defers the shared counter updates of block reads, which
+	// every core would otherwise contend on for each read; see
+	// perfcounter.Batch. Close flushes it.
+	counters perfcounter.Batch
+}
+
+type mergeReader struct {
+	rds []engine.Reader
+}
+
+type EmptyReader struct {
+}
+
+// SupportsScanCutoff admits a single ordered reader. A merge reader reports
+// the order of any one child and therefore cannot prove all its children have
+// the ordered-scan contract needed to apply a shared cutoff.
+func SupportsScanCutoff(r engine.Reader) bool {
+	single, ok := r.(*reader)
+	return ok && single != nil && len(single.GetOrderBy()) == 1
+}
+
+func NewMergeReader(readers []engine.Reader) *mergeReader {
+	return &mergeReader{
+		rds: readers,
+	}
+}
+
+func (r *mergeReader) SetFilterZM(zm objectio.ZoneMap) {
+	for i := range r.rds {
+		r.rds[i].SetFilterZM(zm)
+	}
+}
+
+func (r *mergeReader) GetOrderBy() []*plan.OrderBySpec {
+	for i := range r.rds {
+		if r.rds[i].GetOrderBy() != nil {
+			return r.rds[i].GetOrderBy()
+		}
+	}
+	return nil
+}
+
+func (r *mergeReader) SetOrderBy(orderby []*plan.OrderBySpec) {
+	for i := range r.rds {
+		r.rds[i].SetOrderBy(orderby)
+	}
+}
+
+func (r *mergeReader) SetIndexParam(param *plan.IndexReaderParam) {
+	for i := range r.rds {
+		r.rds[i].SetIndexParam(param)
+	}
+}
+
+func (r *mergeReader) Close() error {
+	readers := r.rds
+	r.rds = nil
+	var firstErr error
+	for _, rd := range readers {
+		if err := rd.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+func (r *mergeReader) Read(
+	ctx context.Context,
+	cols []string,
+	expr *plan.Expr,
+	mp *mpool.MPool,
+	outBatch *batch.Batch,
+) (bool, error) {
+	start := time.Now()
+	defer func() {
+		v2.TxnMergeReaderDurationHistogram.Observe(time.Since(start).Seconds())
+	}()
+
+	if len(r.rds) == 0 {
+		return true, nil
+	}
+	for len(r.rds) > 0 {
+		isEnd, err := r.rds[0].Read(ctx, cols, expr, mp, outBatch)
+		if err != nil {
+			return false, errors.Join(err, r.Close())
+		}
+		if isEnd {
+			child := r.rds[0]
+			r.rds = r.rds[1:]
+			if closeErr := child.Close(); closeErr != nil {
+				return false, errors.Join(closeErr, r.Close())
+			}
+		} else {
+			if logutil.GetSkip1Logger().Core().Enabled(zap.DebugLevel) {
+				logutil.Debug("merge reader catch batch")
+			}
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+func (r *mergeReader) ReadWithFilter(
+	ctx context.Context,
+	cols []string,
+	earlyColumns []int,
+	filter *engine.ReaderFilterRequest,
+	mp *mpool.MPool,
+	outBatch *batch.Batch,
+) (bool, error) {
+	start := time.Now()
+	defer func() {
+		v2.TxnMergeReaderDurationHistogram.Observe(time.Since(start).Seconds())
+	}()
+	if filter == nil || filter.Apply == nil {
+		return false, moerr.NewInvalidInputNoCtx("nil reader filter")
+	}
+
+	if len(r.rds) == 0 {
+		return true, nil
+	}
+	for len(r.rds) > 0 {
+		var (
+			isEnd bool
+			err   error
+		)
+		if lateReader, ok := r.rds[0].(engine.LateMaterializationReader); ok {
+			isEnd, err = lateReader.ReadWithFilter(
+				ctx, cols, earlyColumns, filter, mp, outBatch,
+			)
+		} else {
+			isEnd, err = r.rds[0].Read(ctx, cols, nil, mp, outBatch)
+			if err == nil && !isEnd && !outBatch.IsEmpty() {
+				_, err = filter.Apply(outBatch, nil)
+			}
+		}
+		if err != nil {
+			return false, errors.Join(err, r.Close())
+		}
+		if isEnd {
+			child := r.rds[0]
+			r.rds = r.rds[1:]
+			if closeErr := child.Close(); closeErr != nil {
+				return false, errors.Join(closeErr, r.Close())
+			}
+		} else {
+			if logutil.GetSkip1Logger().Core().Enabled(zap.DebugLevel) {
+				logutil.Debug("merge reader catch filtered batch")
+			}
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+func (r *mergeReader) ReadWithFilterAndTopK(
+	ctx context.Context,
+	cols []string,
+	earlyColumns []int,
+	filter *engine.ReaderFilterRequest,
+	indexParam *plan.IndexReaderParam,
+	mp *mpool.MPool,
+	outBatch *batch.Batch,
+) (bool, bool, error) {
+	start := time.Now()
+	defer func() {
+		v2.TxnMergeReaderDurationHistogram.Observe(time.Since(start).Seconds())
+	}()
+	if filter == nil || filter.Apply == nil {
+		return false, false, moerr.NewInvalidInputNoCtx("nil reader filter")
+	}
+
+	for len(r.rds) > 0 {
+		var (
+			isEnd       bool
+			topKApplied bool
+			err         error
+		)
+		if topReader, ok := r.rds[0].(engine.FilteredTopKReader); ok {
+			isEnd, topKApplied, err = topReader.ReadWithFilterAndTopK(
+				ctx, cols, earlyColumns, filter, indexParam, mp, outBatch,
+			)
+		} else if lateReader, ok := r.rds[0].(engine.LateMaterializationReader); ok {
+			isEnd, err = lateReader.ReadWithFilter(ctx, cols, earlyColumns, filter, mp, outBatch)
+		} else {
+			isEnd, err = r.rds[0].Read(ctx, cols, nil, mp, outBatch)
+			if err == nil && !isEnd && !outBatch.IsEmpty() {
+				_, err = filter.Apply(outBatch, nil)
+			}
+		}
+		if err != nil {
+			return false, false, errors.Join(err, r.Close())
+		}
+		if !isEnd {
+			return false, topKApplied, nil
+		}
+		child := r.rds[0]
+		r.rds = r.rds[1:]
+		if closeErr := child.Close(); closeErr != nil {
+			return false, false, errors.Join(closeErr, r.Close())
+		}
+	}
+	return true, false, nil
+}
+
+// -----------------------------------------------------------------
+// NewReader consumes source and filterHint.BF on entry. On success the reader
+// releases them from Close; on construction failure NewReader releases them.
+func NewReader(
+	ctx context.Context,
+	mp *mpool.MPool,
+	packerPool *fileservice.Pool[*types.Packer],
+	fs fileservice.FileService,
+	tableDef *plan.TableDef,
+	ts timestamp.Timestamp,
+	expr *plan.Expr,
+	//orderedScan bool, // it should be included in filter or expr.
+	source engine.DataSource,
+	filterHint engine.FilterHint,
+) (r *reader, err error) {
+	return NewReaderWithSharedFilter(
+		ctx, mp, packerPool, fs, tableDef, ts, expr, source, filterHint, nil)
+}
+
+// NewReaderWithSharedFilter is NewReader for one of several readers of a scan:
+// they pass the same shared filter, and must have the same tableDef, ts and expr.
+func NewReaderWithSharedFilter(
+	ctx context.Context,
+	mp *mpool.MPool,
+	packerPool *fileservice.Pool[*types.Packer],
+	fs fileservice.FileService,
+	tableDef *plan.TableDef,
+	ts timestamp.Timestamp,
+	expr *plan.Expr,
+	source engine.DataSource,
+	filterHint engine.FilterHint,
+	shared *SharedMemPKFilter,
+) (r *reader, err error) {
+	defer func() {
+		if r != nil {
+			return
+		}
+		if source != nil {
+			source.Close()
+		}
+		if filterHint.BF != nil {
+			filterHint.BF.Free()
+		}
+	}()
+
+	baseFilter, err := ConstructBasePKFilter(
+		expr,
+		tableDef,
+		mp,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	memFilter, err := shared.reader(
+		tableDef,
+		ts,
+		packerPool,
+		baseFilter,
+		filterHint,
+	)
+	if err != nil {
+		baseFilter.Cleanup()
+		return nil, err
+	}
+
+	// Composite cluster-by tables keep their sort key in a hidden serialized
+	// column instead of the primary key, so the same expression can also prune
+	// the committed replay iteration through a nonunique cluster iterator.
+	clusterFilter, err := NewMemClusterKeyFilter(
+		tableDef,
+		expr,
+		ts,
+		mp,
+		packerPool,
+	)
+	if err != nil {
+		baseFilter.Cleanup()
+		return nil, err
+	}
+	if clusterFilter.Valid() {
+		memFilter.SetClusterKeyFilter(&clusterFilter)
+	}
+
+	blockFilter, err := ConstructBlockPKFilter(
+		catalog.IsFakePkName(tableDef.Pkey.PkeyColName),
+		baseFilter,
+		filterHint.BF,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	if filterHint.AllowReplayFilter && !memFilter.Valid() && !clusterFilter.Valid() && filterHint.BF == nil {
+		if dst, ok := source.(replayFilterSource); ok && dst.HasReplayRows() && ctx.Value(defines.ReaderSummaryKey{}) == nil {
+			if pred, ok := bindReplayInt32(expr, tableDef); ok {
+				dst.SetReplayPredicate(pred)
+			}
+		}
+	}
+
+	r = &reader{
+		withFilterMixin: withFilterMixin{
+			fs:         fs,
+			ts:         ts,
+			tableDef:   tableDef,
+			name:       tableDef.Name,
+			filterHint: filterHint,
+		},
+		source:   source,
+		readSpec: objectio.NewColumnReadSpecFromTableDef(tableDef),
+	}
+	if remote, ok := source.(*RemoteDataSource); ok {
+		remote.readSpec = r.readSpec
+	}
+	r.columns.phyAddrPos = -1
+	r.filterState.expr = expr
+	r.filterState.filter = blockFilter
+	r.filterState.memFilter = memFilter
+	r.filterState.hasBF = filterHint.BF != nil && filterHint.BF.Valid()
+	return r, nil
+}
+
+func (r *reader) Close() error {
+	r.counters.Close()
+	r.source.Close()
+	r.withFilterMixin.reset()
+	r.explainVectorTopStats = nil
+	if cacheBat := (batch.Batch{Vecs: r.cacheVecs}); cacheBat.Allocated() > 0 {
+		logutil.Fatal("cache vector is not empty")
+	}
+	r.cacheVecs = nil
+	return nil
+}
+
+func (r *reader) SetOrderBy(orderby []*plan.OrderBySpec) {
+	r.source.SetOrderBy(orderby)
+}
+
+func (r *reader) SetIndexParam(param *plan.IndexReaderParam) {
+	r.orderByLimit = nil
+	limit, ok := objectio.IndexParamLimit(param)
+	if !ok {
+		return
+	}
+
+	if col := param.OrderBy[0].Expr.GetCol(); col != nil {
+		// Optional PK pushdown may decline the expression. Only truncate
+		// qualifying positions; an upper-layer residual must see the full block.
+		if r.filterState.hasBF || r.filterState.expr != nil && r.filterState.filter.DecideSearchFunc(true) == nil {
+			return
+		}
+		r.orderByLimit = &objectio.IndexReaderTopOp{
+			Typ:          types.T(param.OrderBy[0].Expr.Typ.Id),
+			ColPos:       col.ColPos,
+			Limit:        limit,
+			OrderedLimit: true,
+			Desc:         param.OrderBy[0].Flag&plan.OrderBySpec_DESC != 0,
+			Stats:        r.explainVectorTopStats,
+		}
+		return
+	}
+	r.orderByLimit = objectio.NewVectorIndexTopOp(param, r.explainVectorTopStats)
+}
+
+// SetExplainVectorTopStats installs a query-local collector. The reader owns no
+// reference to it beyond Close and performs all updates synchronously.
+func (r *reader) SetExplainVectorTopStats(stats *objectio.IndexReaderTopStats) {
+	r.explainVectorTopStats = stats
+	if r.orderByLimit != nil {
+		r.orderByLimit.Stats = stats
+	}
+}
+
+func (r *reader) GetOrderBy() []*plan.OrderBySpec {
+	return r.source.GetOrderBy()
+}
+
+func (r *reader) SetFilterZM(zm objectio.ZoneMap) {
+	r.source.SetFilterZM(zm)
+}
+
+func (r *reader) Read(
+	ctx context.Context,
+	cols []string,
+	expr *plan.Expr,
+	mp *mpool.MPool,
+	outBatch *batch.Batch,
+) (isEnd bool, err error) {
+	isEnd, _, err = r.read(ctx, cols, expr, mp, outBatch, nil, nil, false)
+	return isEnd, err
+}
+
+func (r *reader) ReadWithFilter(
+	ctx context.Context,
+	cols []string,
+	earlyColumns []int,
+	filter *engine.ReaderFilterRequest,
+	mp *mpool.MPool,
+	outBatch *batch.Batch,
+) (isEnd bool, err error) {
+	if filter == nil || filter.Apply == nil {
+		return false, moerr.NewInvalidInputNoCtx("nil reader filter")
+	}
+	isEnd, _, err = r.read(ctx, cols, nil, mp, outBatch, earlyColumns, filter, false)
+	return isEnd, err
+}
+
+func (r *reader) ReadWithFilterAndTopK(
+	ctx context.Context,
+	cols []string,
+	earlyColumns []int,
+	filter *engine.ReaderFilterRequest,
+	indexParam *plan.IndexReaderParam,
+	mp *mpool.MPool,
+	outBatch *batch.Batch,
+) (isEnd bool, topKApplied bool, err error) {
+	if filter == nil || filter.Apply == nil {
+		return false, false, moerr.NewInvalidInputNoCtx("nil reader filter")
+	}
+	// Keep the distance heap across blocks read by this reader. Re-parsing the
+	// parameter on every Read call would reset the heap and turn K into K per
+	// block.
+	if r.orderByLimit == nil {
+		r.SetIndexParam(indexParam)
+	}
+	if r.orderByLimit == nil {
+		isEnd, _, err = r.read(ctx, cols, nil, mp, outBatch, earlyColumns, filter, false)
+		return isEnd, false, err
+	}
+	if r.orderByLimit.OrderedLimit || r.orderByLimit.Desc {
+		// objectio vector TopN is ascending-only. Clear the parsed parameter so
+		// the safe fallback cannot rank rows before applying the exact filter.
+		r.orderByLimit = nil
+		isEnd, _, err = r.read(ctx, cols, nil, mp, outBatch, earlyColumns, filter, false)
+		return isEnd, false, err
+	}
+	isEnd, _, err = r.read(ctx, cols, nil, mp, outBatch, earlyColumns, filter, true)
+	return isEnd, true, err
+}
+
+var (
+	readerFailure = logutil.Event{
+		Name:    "storage.reader.failure",
+		Message: "LOGREADER-ERROR",
+	}
+	readerCancellation = logutil.Event{
+		Name:    "storage.reader.cancellation",
+		Message: "LOGREADER-CANCELED",
+	}
+)
+
+func (r *reader) read(
+	ctx context.Context,
+	cols []string,
+	expr *plan.Expr,
+	mp *mpool.MPool,
+	outBatch *batch.Batch,
+	earlyColumns []int,
+	readerFilter *engine.ReaderFilterRequest,
+	filterBeforeTopK bool,
+) (isEnd bool, lateMaterialized bool, err error) {
+	// Reusing the output batch for the next block drops the cache pins its
+	// borrowed columns aliased.
+	outBatch.CleanOnlyData()
+	readerFilter.ReleasePins()
+
+	var dataState engine.DataState
+	var blkInfo *objectio.BlockInfo
+
+	start := time.Now()
+	defer func() {
+		v2.TxnBlockReaderDurationHistogram.Observe(time.Since(start).Seconds())
+		var readerContextErr error
+		if err != nil {
+			readerContextErr = ctx.Err()
+		}
+		if err != nil || dataState == engine.End {
+			r.Close()
+		}
+		if injected, logLevel := objectio.LogReaderInjected("", r.name); injected || err != nil {
+			if err != nil {
+				fields := func() []zap.Field {
+					return []zap.Field{
+						zap.String("name", r.name),
+						zap.Error(err),
+						zap.String("error_type", fmt.Sprintf("%T", err)),
+						zap.NamedError("reader_context_error", readerContextErr),
+					}
+				}
+				if (err == context.Canceled || err == context.DeadlineExceeded) && err == readerContextErr {
+					// The scope decides whether a stopped reader failed the query.
+					readerCancellation.DebugLazy(fields)
+				} else {
+					readerFailure.ErrorLazy(fields)
+				}
+				return
+			}
+			if isEnd {
+				return
+			}
+			blkStr := "nil"
+			if blkInfo != nil {
+				blkStr = blkInfo.String()
+			}
+			if logLevel == 0 {
+				logutil.Info(
+					"DEBUG-SLOW-TXN-READER",
+					zap.String("name", r.name),
+					zap.String("ts", r.ts.DebugString()),
+					zap.Int("data-len", outBatch.RowCount()),
+					zap.Duration("duration", time.Since(start)),
+					zap.String("blk", blkStr),
+					zap.Error(err),
+				)
+			} else {
+				maxLogCnt := 10
+				if logLevel > 1 {
+					maxLogCnt = outBatch.RowCount()
+				}
+				logutil.Info(
+					"LOGREADER-INJECTED-1",
+					zap.String("name", r.name),
+					zap.String("ts", r.ts.DebugString()),
+					zap.Duration("duration", time.Since(start)),
+					zap.Error(err),
+					zap.String("data", batch.MoBatchToString(outBatch, maxLogCnt)),
+					zap.String("blk", blkStr),
+				)
+			}
+		}
+
+		if v := ctx.Value(defines.ReaderSummaryKey{}); v != nil {
+			buf := v.(*bytes.Buffer)
+			switch dataState {
+			case engine.InMem:
+				buf.WriteString(fmt.Sprintf("[InMem] Source %v || Data %v",
+					r.source.String(),
+					batch.MoBatchToString(outBatch, 5),
+				),
+				)
+			case engine.Persisted:
+				if outBatch.RowCount() > 0 {
+					buf.WriteString(fmt.Sprintf("[Blk] Info %v || Data %v",
+						blkInfo.String(), batch.MoBatchToString(outBatch, 5)),
+					)
+				}
+			}
+		}
+
+	}()
+
+	r.tryUpdateColumns(cols)
+
+	// source.Next() expects outBatch.Vecs to be aligned with cols/seqnums.
+	// For vector TopN pushdown we may have an extra distVec appended in the previous
+	// Read(), so detach it before source.Next() to avoid seqNums out-of-range panic in
+	// InMem paths. We keep one float64 distVec for reuse to avoid repeated allocations.
+	var detachedDistVec *vector.Vector
+	if r.orderByLimit != nil && !r.orderByLimit.OrderedLimit && len(outBatch.Vecs) > len(cols) {
+		if candidate := outBatch.Vecs[len(cols)]; candidate != nil &&
+			candidate.GetType().Oid == types.T_float64 {
+			candidate.CleanOnlyData()
+			detachedDistVec = candidate
+		}
+		for i := len(cols); i < len(outBatch.Vecs); i++ {
+			vec := outBatch.Vecs[i]
+			if vec != nil && vec != detachedDistVec {
+				vec.Free(mp)
+			}
+			// Clear references in the backing array so detached vectors can be reused/freed
+			// explicitly instead of being retained implicitly by slice capacity.
+			outBatch.Vecs[i] = nil
+		}
+		outBatch.Vecs = outBatch.Vecs[:len(cols)]
+	}
+	// If Read() exits early (error/end) before re-attaching the detached distVec, release it.
+	defer func() {
+		if detachedDistVec != nil {
+			detachedDistVec.Free(mp)
+		}
+	}()
+
+	blkInfo, state, err := r.source.Next(
+		ctx,
+		cols,
+		r.columns.colTypes,
+		r.columns.seqnums,
+		r.filterState.pkSeqNum,
+		&r.filterState.memFilter,
+		mp,
+		outBatch)
+
+	dataState = state
+
+	if err != nil {
+		return false, false, err
+	}
+	if state == engine.End {
+		return true, false, nil
+	}
+	if state == engine.InMem {
+		if readerFilter != nil && filterBeforeTopK && !outBatch.IsEmpty() {
+			if _, err = readerFilter.Apply(outBatch, nil); err != nil {
+				return false, false, err
+			}
+		}
+		if r.orderByLimit != nil && !r.orderByLimit.OrderedLimit {
+			sels, dists, err := blockio.HandleOrderByLimitOnIVFFlatIndex(ctx, nil, outBatch.Vecs[r.orderByLimit.ColPos], r.orderByLimit)
+			if err != nil {
+				return false, false, err
+			}
+
+			// Keep batch cardinality consistent with pushed-down vector TopN result.
+			// When sels is empty, batch.Shuffle is a no-op, so we must clear outBatch
+			// explicitly; otherwise rowCount can stay > 0 while distVec is empty.
+			if len(sels) == 0 {
+				outBatch.CleanOnlyData()
+			} else if err := outBatch.Permute(sels, mp); err != nil {
+				return false, false, err
+			}
+
+			// Reuse the detached distVec when possible to avoid per-batch allocation.
+			distVec := detachedDistVec
+			if distVec == nil {
+				distVec = vector.NewVec(types.T_float64.ToType(), mp)
+			}
+			detachedDistVec = nil
+			if err := vector.AppendFixedList(distVec, dists, nil, mp); err != nil {
+				return false, false, err
+			}
+			outBatch.Vecs = append(outBatch.Vecs, distVec)
+		}
+
+		if readerFilter != nil && !filterBeforeTopK && !outBatch.IsEmpty() {
+			if _, err = readerFilter.Apply(outBatch, nil); err != nil {
+				return false, false, err
+			}
+		}
+		return false, false, nil
+	}
+	if r.explainVectorTopStats != nil {
+		r.explainVectorTopStats.BlocksRead++
+	}
+	//read block
+	filter := r.withFilterMixin.filterState.filter
+
+	statsCtx, numRead, numHit := ctx, int64(0), int64(0)
+	if filter.Valid {
+		// try to store the blkReadStats CounterSet into ctx, so that
+		// it can record the mem cache hit stats when call MemCache.Read() later soon.
+		statsCtx = perfcounter.WithCounterSet(ctx, objectio.BlkReadStats.CounterSet)
+	}
+	statsCtx = r.counters.Bind(objectio.WithColumnReadSpec(statsCtx, r.readSpec))
+	if filter.Valid {
+		numRead, numHit = r.blockCacheCounts()
+	}
+
+	policy := fileservice.GetFileServicePolicy(ctx)
+
+	cacheBat := batch.Batch{Vecs: r.cacheVecs}
+	if r.orderByLimit != nil && !r.orderByLimit.OrderedLimit && detachedDistVec != nil {
+		// Re-attach the detached distVec so BlockDataRead can take its fast reuse branch.
+		outBatch.Vecs = append(outBatch.Vecs, detachedDistVec)
+		detachedDistVec = nil
+	}
+
+	if readerFilter != nil && (r.orderByLimit == nil || filterBeforeTopK) {
+		lateMaterialized = true
+		var preFilterRows int
+		var filteredTopK *objectio.IndexReaderTopOp
+		if filterBeforeTopK {
+			filteredTopK = r.orderByLimit
+		}
+		preFilterRows, err = blockio.BlockDataReadWithFilter(
+			statsCtx,
+			blkInfo,
+			r.source,
+			r.columns.seqnums,
+			r.columns.colTypes,
+			r.columns.phyAddrPos,
+			r.ts,
+			r.filterState.seqnums,
+			r.filterState.colTypes,
+			filter,
+			filteredTopK,
+			policy,
+			r.name,
+			outBatch,
+			&cacheBat,
+			mp,
+			r.fs,
+			earlyColumns,
+			readerFilter,
+		)
+		if err == nil && preFilterRows == 1 {
+			// Preserve the exact-PK hit feedback that eager BlockDataRead records
+			// before TableScan applies its residual predicate.
+			r.withFilterMixin.filterState.memFilter.RecordExactHit()
+		}
+	} else {
+		err = blockio.BlockDataRead(
+			statsCtx,
+			blkInfo,
+			r.source,
+			r.columns.seqnums,
+			r.columns.colTypes,
+			r.columns.phyAddrPos,
+			r.ts,
+			r.filterState.seqnums,
+			r.filterState.colTypes,
+			filter,
+			r.orderByLimit,
+			policy,
+			r.name,
+			outBatch,
+			&cacheBat,
+			mp,
+			r.fs,
+		)
+	}
+	r.cacheVecs = cacheBat.Vecs
+	if err != nil {
+		return false, lateMaterialized, err
+	}
+
+	if !lateMaterialized && outBatch.RowCount() == 1 {
+		// found one row in this blk for the pk equal, record it
+		r.withFilterMixin.filterState.memFilter.RecordExactHit()
+	}
+
+	if filter.Valid {
+		// we collect mem cache hit related statistics info for blk read here
+		read, hit := r.blockCacheCounts()
+		gatherStats(read-numRead, hit-numHit)
+	}
+
+	if blkInfo.IsSorted() && r.columns.indexOfFirstSortedColumn != -1 {
+		outBatch.GetVector(int32(r.columns.indexOfFirstSortedColumn)).SetSorted(true)
+	}
+
+	if readerFilter != nil && !lateMaterialized && !outBatch.IsEmpty() {
+		if _, err = readerFilter.Apply(outBatch, nil); err != nil {
+			return false, false, err
+		}
+	}
+
+	return false, lateMaterialized, nil
+}

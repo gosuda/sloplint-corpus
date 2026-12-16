@@ -1,0 +1,104 @@
+// Copyright 2021 Datafuse Labs
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use crate::tenant::ToTenant;
+use crate::tenant_key::ident::TIdent;
+
+/// A user identity belonging to a tenant.
+pub type TenantUserIdent = TIdent<Resource, UserIdentity>;
+pub type TenantUserIdentRaw = TIdentRaw<Resource, UserIdentity>;
+
+pub use kvapi_impl::Resource;
+
+use crate::principal::UserIdentity;
+use crate::tenant_key::raw::TIdentRaw;
+
+impl TenantUserIdent {
+    pub fn new(tenant: impl ToTenant, user: UserIdentity) -> Self {
+        Self::new_generic(tenant, user)
+    }
+
+    pub fn new_user_host(tenant: impl ToTenant, user: impl ToString, host: impl ToString) -> Self {
+        Self::new(tenant, UserIdentity::new(user, host))
+    }
+}
+
+mod kvapi_impl {
+    use databend_common_exception::ErrorCode;
+
+    use crate::principal::UserIdentity;
+    use crate::principal::UserInfo;
+    use crate::tenant_key::errors::ExistError;
+    use crate::tenant_key::errors::UnknownError;
+    use crate::tenant_key::resource::TenantResource;
+
+    pub struct Resource;
+    impl TenantResource for Resource {
+        const PREFIX: &'static str = "__fd_users";
+        const TYPE: &'static str = "TenantUserIdent";
+        const HAS_TENANT: bool = true;
+        type ValueType = UserInfo;
+    }
+
+    impl From<ExistError<Resource, UserIdentity>> for ErrorCode {
+        fn from(err: ExistError<Resource, UserIdentity>) -> Self {
+            ErrorCode::UserAlreadyExists(format!("User {} already exists.", err.name().display()))
+        }
+    }
+
+    impl From<UnknownError<Resource, UserIdentity>> for ErrorCode {
+        fn from(err: UnknownError<Resource, UserIdentity>) -> Self {
+            ErrorCode::UnknownUser(format!("User {} does not exist.", err.name().display()))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+
+    use databend_meta_client::kvapi::testing::assert_round_trip;
+
+    use crate::principal::TenantUserIdent;
+    use crate::principal::UserIdentity;
+    use crate::tenant::Tenant;
+
+    fn test_format_parse(user: &str, host: &str, expect: &str) {
+        let tenant = Tenant::new_literal("test_tenant");
+        let ident = TenantUserIdent::new(tenant, UserIdentity::new(user, host));
+        assert_round_trip(ident, expect);
+    }
+
+    #[test]
+    fn test_tenant_user_ident_as_kvapi_key() {
+        test_format_parse("user", "%", "__fd_users/test_tenant/%27user%27%40%27%25%27");
+        test_format_parse(
+            "user'",
+            "%",
+            "__fd_users/test_tenant/%27user%2527%27%40%27%25%27",
+        );
+
+        // With correct encoding the following two pair should not be encoded into the same string.
+
+        test_format_parse(
+            "u'@'h",
+            "h",
+            "__fd_users/test_tenant/%27u%2527%2540%2527h%27%40%27h%27",
+        );
+        test_format_parse(
+            "u",
+            "h'@'h",
+            "__fd_users/test_tenant/%27u%27%40%27h%2527%2540%2527h%27",
+        );
+    }
+}

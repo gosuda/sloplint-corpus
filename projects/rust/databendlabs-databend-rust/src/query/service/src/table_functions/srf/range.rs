@@ -1,0 +1,327 @@
+// Copyright 2021 Datafuse Labs
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::any::Any;
+use std::mem::discriminant;
+use std::sync::Arc;
+
+use chrono::DateTime;
+use databend_common_catalog::cache_policy::CachePolicy;
+use databend_common_catalog::plan::DataSourcePlan;
+use databend_common_catalog::plan::PartStatistics;
+use databend_common_catalog::plan::Partitions;
+use databend_common_catalog::plan::PushDownInfo;
+use databend_common_catalog::table_args::TableArgs;
+use databend_common_catalog::table_function::TableFunction;
+use databend_common_exception::ErrorCode;
+use databend_common_exception::Result;
+use databend_common_expression::DataBlock;
+use databend_common_expression::Expr;
+use databend_common_expression::FromData;
+use databend_common_expression::FunctionContext;
+use databend_common_expression::Scalar;
+use databend_common_expression::TableField;
+use databend_common_expression::TableSchema;
+use databend_common_expression::infer_schema_type;
+use databend_common_expression::type_check::check_number;
+use databend_common_expression::types::*;
+use databend_common_functions::BUILTIN_FUNCTIONS;
+use databend_common_functions::srfs::normalize_series_params;
+use databend_common_functions::srfs::series_type_from_data_type;
+use databend_common_meta_app::schema::TableIdent;
+use databend_common_meta_app::schema::TableInfo;
+use databend_common_meta_app::schema::TableMeta;
+use databend_common_pipeline::core::OutputPort;
+use databend_common_pipeline::core::Pipeline;
+use databend_common_pipeline::core::ProcessorPtr;
+use databend_common_pipeline::sources::SyncSource;
+use databend_common_pipeline::sources::SyncSourcer;
+use databend_common_sql::validate_function_arg;
+use databend_common_storages_factory::Table;
+
+use crate::sessions::TableContext;
+
+pub struct RangeTable {
+    table_info: TableInfo,
+    start: Scalar,
+    end: Scalar,
+    step: Scalar,
+    data_type: DataType,
+}
+
+impl RangeTable {
+    pub fn create(
+        database_name: &str,
+        table_func_name: &str,
+        table_id: u64,
+        table_args: TableArgs,
+    ) -> Result<Arc<dyn TableFunction>> {
+        validate_args(&table_args.positioned, table_func_name)?;
+
+        let data_type = match &table_args.positioned[0] {
+            Scalar::Number(_) => DataType::Number(NumberDataType::Int64),
+            Scalar::Timestamp(_) => DataType::Timestamp,
+            Scalar::Date(_) => DataType::Date,
+            other => {
+                return Err(ErrorCode::BadArguments(format!(
+                    "Unsupported data type for generate_series: {:?}",
+                    other
+                )));
+            }
+        };
+
+        let table_type = infer_schema_type(&data_type)?;
+
+        // The data types of start and end have been checked for consistency, and the input types are returned
+        let schema = TableSchema::new(vec![TableField::new(table_func_name, table_type)]);
+
+        let start = table_args.positioned[0].clone();
+        let end = table_args.positioned[1].clone();
+
+        let step = if table_args.positioned.len() == 3 {
+            table_args.positioned[2].clone()
+        } else {
+            Scalar::Number(NumberScalar::Int64(1))
+        };
+        let table_info = TableInfo {
+            ident: TableIdent::new(table_id, 0),
+            desc: format!("'{}'.'{}'", database_name, table_func_name),
+            name: String::from(table_func_name),
+            meta: TableMeta {
+                schema: Arc::new(schema),
+                engine: String::from(table_func_name),
+                // Assuming that created_on is unnecessary for function table,
+                // we could make created_on fixed to pass test_shuffle_action_try_into.
+                created_on: DateTime::from_timestamp(0, 0).unwrap(),
+                updated_on: DateTime::from_timestamp(0, 0).unwrap(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        Ok(Arc::new(RangeTable {
+            table_info,
+            start,
+            end,
+            step,
+            data_type,
+        }))
+    }
+}
+
+impl TableFunction for RangeTable {
+    fn function_name(&self) -> &str {
+        self.name()
+    }
+
+    fn as_table<'a>(self: Arc<Self>) -> Arc<dyn Table + 'a>
+    where Self: 'a {
+        self
+    }
+}
+
+#[async_trait::async_trait]
+impl Table for RangeTable {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn get_table_info(&self) -> &TableInfo {
+        &self.table_info
+    }
+
+    #[async_backtrace::framed]
+    async fn read_partitions(
+        &self,
+        _ctx: Arc<dyn TableContext>,
+        _push_downs: Option<PushDownInfo>,
+        _dry_run: bool,
+    ) -> Result<(PartStatistics, Partitions)> {
+        // dummy statistics
+        Ok((PartStatistics::default_exact(), Partitions::default()))
+    }
+
+    fn table_args(&self) -> Option<TableArgs> {
+        Some(TableArgs::new_positioned(vec![
+            self.start.clone(),
+            self.end.clone(),
+            self.step.clone(),
+        ]))
+    }
+
+    fn read_data(
+        &self,
+        ctx: Arc<dyn TableContext>,
+        _plan: &DataSourcePlan,
+        pipeline: &mut Pipeline,
+        _cache_policy: CachePolicy,
+    ) -> Result<()> {
+        match self.name() {
+            "generate_series" => {
+                pipeline.add_source(
+                    |output| {
+                        RangeSource::<true>::create(
+                            ctx.clone(),
+                            output,
+                            self.data_type.clone(),
+                            self.start.clone(),
+                            self.end.clone(),
+                            self.step.clone(),
+                        )
+                    },
+                    1,
+                )?;
+            }
+
+            "range" => {
+                pipeline.add_source(
+                    |output| {
+                        RangeSource::<false>::create(
+                            ctx.clone(),
+                            output,
+                            self.data_type.clone(),
+                            self.start.clone(),
+                            self.end.clone(),
+                            self.step.clone(),
+                        )
+                    },
+                    1,
+                )?;
+            }
+            _ => {
+                return Err(ErrorCode::BadDataValueType(format!(
+                    "Unknown function: {}",
+                    self.name(),
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+struct RangeSource<const INCLUSIVE: bool> {
+    finished: bool,
+
+    data_type: DataType,
+
+    current: i64,
+    end: i64,
+    step: i64,
+}
+
+fn get_i64_number(scalar: Scalar) -> Result<i64> {
+    check_number::<i64, usize>(
+        None,
+        &FunctionContext::default(),
+        Expr::constant(scalar, None),
+        &BUILTIN_FUNCTIONS,
+    )
+}
+
+impl<const INCLUSIVE: bool> RangeSource<INCLUSIVE> {
+    pub fn create(
+        ctx: Arc<dyn TableContext>,
+        output: Arc<OutputPort>,
+        data_type: DataType,
+        start: Scalar,
+        end: Scalar,
+        step: Scalar,
+    ) -> Result<ProcessorPtr> {
+        let start = get_i64_number(start)?;
+        let end = get_i64_number(end)?;
+        let step = get_i64_number(step)?;
+        let series_type = series_type_from_data_type(&data_type).ok_or_else(|| {
+            ErrorCode::BadArguments(format!(
+                "Unsupported data type for generate_series: {:?}",
+                data_type
+            ))
+        })?;
+        let normalized = normalize_series_params(&series_type, start, end, step, INCLUSIVE)?;
+        SyncSourcer::create(ctx.get_scan_progress(), output, Self {
+            current: normalized.start,
+            data_type,
+            end: normalized.end,
+            step: normalized.step,
+            finished: false,
+        })
+    }
+}
+
+impl<const INCLUSIVE: bool> SyncSource for RangeSource<INCLUSIVE> {
+    const NAME: &'static str = "RangeSourceTransform";
+
+    fn generate(&mut self) -> Result<Option<DataBlock>> {
+        if self.finished {
+            return Ok(None);
+        }
+
+        const MAX_BLOCK_SIZE: usize = 1024 * 1024;
+
+        let mut values = Vec::new();
+        while values.len() < MAX_BLOCK_SIZE && !self.finished {
+            if (self.step > 0 && self.current > self.end)
+                || (self.step < 0 && self.current < self.end)
+                || (!INCLUSIVE && self.current == self.end)
+            {
+                self.finished = true;
+                break;
+            }
+
+            values.push(self.current);
+            match self.current.checked_add(self.step) {
+                Some(next) => self.current = next,
+                None => self.finished = true,
+            }
+        }
+
+        if values.is_empty() {
+            return Ok(None);
+        }
+
+        let column = match self.data_type {
+            DataType::Number(_) => Int64Type::from_data(values),
+            DataType::Timestamp => TimestampType::from_data(values),
+            DataType::Date => DateType::from_data(values.into_iter().map(|val| val as i32)),
+            _ => unreachable!(),
+        };
+
+        Ok(Some(DataBlock::new_from_columns(vec![column])))
+    }
+}
+
+fn validate_args(args: &Vec<Scalar>, table_func_name: &str) -> Result<()> {
+    // Check args len.
+    validate_function_arg(table_func_name, args.len(), Some((2, 3)), 2)?;
+
+    // Check whether the data types of start and end are consistent.
+    if discriminant(&args[0]) != discriminant(&args[1]) {
+        return Err(ErrorCode::BadDataValueType(format!(
+            "Expected same scalar type, but got start is {:?} and end is {:?}",
+            args[0], args[1]
+        )));
+    }
+
+    if args.iter().all(|arg| {
+        matches!(
+            arg,
+            Scalar::Number(_) | Scalar::Date(_) | Scalar::Timestamp(_)
+        )
+    }) {
+        Ok(())
+    } else {
+        Err(ErrorCode::BadDataValueType(format!(
+            "Expected Number, Date or Timestamp type, but got {:?}",
+            args
+        )))
+    }
+}

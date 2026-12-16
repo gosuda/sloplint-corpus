@@ -1,0 +1,3172 @@
+// Copyright 2024 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package aggexec
+
+import (
+	"bytes"
+	"encoding/binary"
+	"fmt"
+	io "io"
+	"math"
+
+	"github.com/matrixorigin/matrixone/pkg/common/arenaskl"
+	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
+	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/nulls"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
+)
+
+const (
+	AggBatchSize             = 8192
+	aggBatchSizeShift        = 13 // log2(AggBatchSize)
+	aggBatchSizeMask         = AggBatchSize - 1
+	kAggArgArenaSize         = 512 * 1024
+	kAggArgPrefixSz          = 2
+	kAggArgOrdinalSz         = 4
+	magicNumber              = uint64(0xdeadbeefbeefdead)
+	spillMagicNumber         = uint64(0x4752505350494c4c) // "GRPSPILL"
+	canonicalDistinctWireTag = int32(-1)
+	spillDistinctWireTag     = int32(-2)
+)
+
+var _ [0]struct{} = [AggBatchSize & aggBatchSizeMask]struct{}{}       // mask == size-1
+var _ [1]struct{} = [1 << aggBatchSizeShift / AggBatchSize]struct{}{} // shift matches size
+
+// writeObject writes the size of an object's encoding, then the encoding.
+func writeObject(
+	state AggObject,
+	writer io.Writer,
+	aggregateID int64,
+) error {
+	size := state.MarshaledSize()
+	if size < 0 || uint64(size) > math.MaxInt32 {
+		return moerr.NewInvalidInputNoCtxf(
+			"aggregate %d opaque state size %d is invalid", aggregateID, size)
+	}
+	if err := types.WriteInt32(writer, int32(size)); err != nil {
+		return err
+	}
+	return state.MarshalTo(writer)
+}
+
+type aggInfo struct {
+	aggId      int64
+	isDistinct bool
+	argTypes   []types.Type
+	retType    types.Type
+	stateTypes []types.Type
+	// narrowState makes new chunks store their first state vector as int64
+	// (narrowStateType) instead of stateTypes[0]; see narrow_state.go.
+	narrowState bool
+	emptyNull   bool
+	saveArg     bool
+	// denseArgs: a single-group executor of one fixed-width saved argument
+	// keeps its group's arguments in a denseArgs, not the skiplist.
+	denseArgs bool
+	opaqueArg bool
+	// preserveDistinctInputOrder: a DISTINCT saved-argument node keeps, as
+	// its value, the ordinal of its first row and that row's tag
+	// (EncodeDistinct).
+	preserveDistinctInputOrder bool
+	// makeObject makes the object of a group of an Object state column
+	// (AggregateDef); nil when the aggregate has none.
+	makeObject func(mp *mpool.MPool, allocation *AllocationAccount) (AggObject, error)
+}
+
+func (a *aggInfo) String() string {
+	return fmt.Sprintf("aggId: %d, isDistinct: %t, argTypes: %v, retType: %v, emptyNull: %t", a.aggId, a.isDistinct, a.argTypes, a.retType, a.emptyNull)
+}
+
+func (a *aggInfo) AggID() int64 {
+	return a.aggId
+}
+
+func (a *aggInfo) IsDistinct() bool {
+	return a.isDistinct
+}
+
+func (a *aggInfo) TypesInfo() ([]types.Type, types.Type) {
+	return a.argTypes, a.retType
+}
+
+func (a *aggInfo) usesOpaqueArgEncoding() bool {
+	return a.opaqueArg || len(a.argTypes) != 1 || !a.argTypes[0].IsFixedLen()
+}
+
+const distinctInputOrderSourceRowSize = 8
+
+func (a *aggInfo) distinctInputOrderValueSize() int {
+	return kAggArgOrdinalSz + distinctInputOrderSourceRowSize
+}
+
+func makeDistinctInputOrderValue(ordinal uint32, sourceRow uint64) []byte {
+	var value [kAggArgOrdinalSz + distinctInputOrderSourceRowSize]byte
+	binary.BigEndian.PutUint32(value[:kAggArgOrdinalSz], ordinal)
+	if sourceRow == 0 {
+		return value[:kAggArgOrdinalSz]
+	}
+	binary.BigEndian.PutUint64(value[kAggArgOrdinalSz:], sourceRow)
+	return value[:]
+}
+
+func distinctInputOrderSourceRow(value []byte) uint64 {
+	if len(value) < kAggArgOrdinalSz+distinctInputOrderSourceRowSize {
+		return 0
+	}
+	return binary.BigEndian.Uint64(value[kAggArgOrdinalSz:])
+}
+
+type aggState struct {
+	length     int32
+	capacity   int32
+	allocation *AllocationAccount
+	// distinctKeyWidth enables the exact fixed-width deferred DISTINCT state.
+	// When enabled, the index is the membership/iteration source and the
+	// skiplist remains available for legacy/fallback states. A small hard-account
+	// merge destination may disable the empty optional index before publication.
+	distinctKeyWidth      int
+	distinctFixedDeferred bool
+	distinctIndex         distinctFixedIndex
+	// vecs are for agg state.
+	vecs []*vector.Vector
+	// objects are the groups' objects of an Object state column
+	// (AggregateDef); nil for a group without one.
+	objects []AggObject
+
+	// argbuf is buffer to the arena for skiplist
+	argCnt []uint32
+	argbuf []byte
+	argSkl *arenaskl.Skiplist
+	// argScratch is reusable physical storage for key construction and spill
+	// decode. It avoids data-scaled Go byte slices on row-frequency paths.
+	argScratch []byte
+	// legacyValueScratch holds one temporary raw DISTINCT tuple while its
+	// canonical key is inserted into the skiplist. It is reused per work unit
+	// and is separately preflighted because the value must coexist with key
+	// scratch until insertion completes.
+	legacyValueScratch []byte
+	// boundedArgumentGrowth is enabled after exact DISTINCT ownership moves to
+	// Group's partition spool. Subsequent resident state is only a work set, so
+	// arena growth follows bounded 64 KiB steps instead of retaining speculative
+	// 512 KiB/global-NDV capacity.
+	boundedArgumentGrowth bool
+	// dense: the chunk's saved arguments are in denseVals, of denseType
+	// (aggInfo.denseArgs); only its first group may have any.
+	dense     bool
+	denseType types.Type
+	denseVals denseArgs
+}
+
+func (ag *aggState) init(
+	mp *mpool.MPool,
+	l, c int32,
+	info *aggInfo,
+	setNulls bool,
+) error {
+	return ag.initWithAllocation(mp, l, c, info, setNulls, nil)
+}
+
+func (ag *aggState) initWithAllocation(
+	mp *mpool.MPool,
+	l, c int32,
+	info *aggInfo,
+	setNulls bool,
+	allocation *AllocationAccount,
+) error {
+	if c <= 0 || c > AggBatchSize {
+		return moerr.NewInternalErrorNoCtxf("invalid length or capacity: %d, %d", l, c)
+	}
+	if l != 0 && l != c {
+		return moerr.NewInternalErrorNoCtxf("invalid length or capacity: %d, %d", l, c)
+	}
+	ag.length = l
+	ag.capacity = c
+	ag.allocation = allocation
+	ag.distinctKeyWidth = distinctFixedIndexWidth(info, int(c))
+	ag.distinctFixedDeferred = ag.distinctKeyWidth > 0
+	ag.distinctIndex.groupLimit = int(c)
+
+	var err error
+	if !info.saveArg {
+		ag.vecs = make([]*vector.Vector, len(info.stateTypes))
+		for i, typ := range info.stateTypes {
+			if i == 0 && info.narrowState {
+				typ = narrowStateType
+			}
+			ag.vecs[i], err = allocation.newVector(typ, mp)
+			if err != nil {
+				for j := 0; j < i; j++ {
+					ag.vecs[j].Free(mp)
+				}
+				ag.vecs = nil
+				return err
+			}
+			if err = ag.vecs[i].PreExtend(int(c), mp); err != nil {
+				for j := 0; j <= i; j++ {
+					ag.vecs[j].Free(mp)
+				}
+				ag.vecs = nil
+				return err
+			}
+			if info.emptyNull && setNulls {
+				if err = ag.vecs[i].PreExtendNulls(int(c), mp); err != nil {
+					for j := 0; j <= i; j++ {
+						ag.vecs[j].Free(mp)
+					}
+					ag.vecs = nil
+					return err
+				}
+				ag.vecs[i].SetAllNulls(int(c))
+			}
+		}
+		if info.makeObject != nil {
+			ag.objects = make([]AggObject, int(c))
+		}
+	} else {
+		if ag.argCnt, err = allocation.makeArgumentCounts(mp, int(c)); err != nil {
+			return err
+		}
+		if info.denseArgs {
+			ag.dense, ag.denseType = true, info.argTypes[0]
+			return nil
+		}
+
+		bufsz := kAggArgArenaSize
+		// A hard-account exact COUNT(DISTINCT) can spill its canonical keys.
+		// Avoid speculatively retaining a 512 KiB arena per chunk before the
+		// first drain. Normal pre-activation growth remains 512 KiB at a time;
+		// the spill transition separately switches replacement work sets to
+		// bounded 64 KiB growth.
+		if allocation != nil && info.aggId == AggIdOfCountColumn &&
+			info.isDistinct {
+			bufsz = 64 * 1024
+		}
+		if c < 1024 {
+			bufsz = 16 * 1024
+		}
+
+		if ag.argbuf, err = allocation.allocArgumentArena(mp, bufsz); err != nil {
+			mpool.FreeSlice(mp, ag.argCnt)
+			ag.argCnt = nil
+			return err
+		}
+		arena := arenaskl.NewArena(ag.argbuf)
+		ag.argSkl = arenaskl.NewSkiplist(arena, bytes.Compare)
+	}
+	return nil
+}
+
+func (ag *aggState) grow(mp *mpool.MPool, more int32, expandLen bool) (int32, int32, error) {
+	canAdd := int32(ag.capacity - ag.length)
+	var toAdd int32
+
+	if more <= canAdd {
+		canAdd = more
+	} else {
+		toAdd = more - canAdd
+	}
+
+	if !expandLen || canAdd == 0 {
+		return canAdd, toAdd, nil
+	}
+
+	// Reserve every row-parallel allocation before publishing the group count.
+	// Successful capacity growth is reusable if a later vector fails, while all
+	// logical lengths remain unchanged and the caller receives the OOM.
+	for _, vec := range ag.vecs {
+		if err := vec.PreExtend(int(canAdd), mp); err != nil {
+			return 0, more, err
+		}
+	}
+	ag.length += canAdd
+	for _, vec := range ag.vecs {
+		vec.SetLength(int(ag.length))
+	}
+
+	return canAdd, toAdd, nil
+}
+
+func (ag *aggState) writeStateArg(
+	mp *mpool.MPool,
+	i int32,
+	writer io.Writer,
+	info *aggInfo,
+	spillWire bool,
+) error {
+	if err := types.WriteUint32(writer, ag.argCnt[i]); err != nil {
+		return err
+	}
+	if ag.dense && ag.argCnt[i] != 0 {
+		return ag.denseVals.write(writer)
+	}
+	if ag.argCnt[i] != 0 {
+		// open iterator and write to buf
+		xcnt := 0
+		var lkb, ukb [kAggArgPrefixSz]byte
+		lk := lkb[:]
+		uk := ukb[:]
+		binary.BigEndian.PutUint16(lk, uint16(i))
+		binary.BigEndian.PutUint16(uk, uint16(i+1))
+		if info.preserveDistinctInputOrder {
+			// Each entry, after the tag of its first row.
+			err := ag.iterInputOrderWithValue(mp, uint16(i), func(k, value []byte) error {
+				entry := k[kAggArgPrefixSz:]
+				if err := types.WriteInt32(writer, int32(distinctInputOrderSourceRowSize+len(entry))); err != nil {
+					return err
+				}
+				var tag [distinctInputOrderSourceRowSize]byte
+				binary.BigEndian.PutUint64(tag[:], distinctInputOrderSourceRow(value))
+				if n, err := writer.Write(tag[:]); err != nil || n != len(tag) {
+					if err == nil {
+						err = io.ErrShortWrite
+					}
+					return err
+				}
+				if n, err := writer.Write(entry); err != nil || n != len(entry) {
+					if err == nil {
+						err = io.ErrShortWrite
+					}
+					return err
+				}
+				xcnt++
+				return nil
+			})
+			if err != nil {
+				return err
+			}
+		} else if ag.distinctFixedDeferred {
+			err := ag.iter(uint16(i), func(k []byte) error {
+				value := k[kAggArgPrefixSz:]
+				n, err := writer.Write(value)
+				if err != nil {
+					return err
+				}
+				if n != len(value) {
+					return io.ErrShortWrite
+				}
+				xcnt++
+				return nil
+			})
+			if err != nil {
+				return err
+			}
+		} else {
+			it := ag.argSkl.NewIter(lk, uk)
+			defer it.Close()
+			if !info.usesOpaqueArgEncoding() {
+				for ok, k, stored := it.SeekGE(lk); ok; ok, k, stored = it.Next() {
+					payload := k[kAggArgPrefixSz:]
+					if info.isDistinct && len(stored) != 0 {
+						// Keep the physical representative for value-producing
+						// DISTINCT aggregates such as scaled FLOAT32 SUM. The one
+						// exception is negative zero: an old fixed-width reader
+						// compares wire bytes directly, so emit canonical +0 to
+						// keep -0 and +0 as one key across the rollout.
+						payload = stored
+						if fixedDistinctRepresentativeIsNegativeZero(info, stored) {
+							payload = k[kAggArgPrefixSz:]
+						}
+					}
+					n, err := writer.Write(payload)
+					if err != nil {
+						return err
+					}
+					if n != len(payload) {
+						return io.ErrShortWrite
+					}
+					xcnt++
+				}
+			} else {
+				for ok, k, stored := it.SeekGE(lk); ok; ok, k, stored = it.Next() {
+					payload := k[kAggArgPrefixSz:]
+					if spillWire && info.isDistinct &&
+						!info.preserveDistinctInputOrder {
+						canonical := payload
+						legacy := canonical
+						if len(stored) != 0 {
+							legacy = stored
+						}
+						if err := writeSpillDistinctWirePayload(
+							writer, canonical, legacy); err != nil {
+							return err
+						}
+						xcnt++
+						continue
+					}
+					if usesCanonicalDistinctWire(info) {
+						if err := writeCanonicalDistinctWirePayload(writer, payload); err != nil {
+							return err
+						}
+					} else if err := types.WriteSizeBytes(payload, writer); err != nil {
+						return err
+					}
+					xcnt++
+				}
+			}
+		}
+
+		if int(ag.argCnt[i]) != xcnt {
+			return moerr.NewInternalErrorNoCtxf(
+				"writeStateArg: mismatch count: %d != %d", xcnt, ag.argCnt[i])
+		}
+	}
+	return nil
+}
+
+func (ag *aggState) readStateArg(
+	mp *mpool.MPool,
+	i int32,
+	r io.Reader,
+	info *aggInfo,
+	spillWire bool,
+) error {
+	var err error
+	wireCount, err := types.ReadUint32(r)
+	if err != nil {
+		return err
+	}
+	ag.argCnt[i] = wireCount
+	if wireCount == 0 {
+		return nil
+	}
+	if info.isDistinct {
+		// A legacy wire state may contain multiple physical spellings that
+		// collapse to one SQL DISTINCT key after the receiver learns the
+		// canonical encoding. Rebuild the logical count from successful
+		// insertions instead of trusting the legacy physical count.
+		ag.argCnt[i] = 0
+	}
+	inserted := func(insertErr error) error {
+		if !info.isDistinct {
+			return insertErr
+		}
+		if insertErr == arenaskl.ErrRecordExists {
+			return nil
+		}
+		if insertErr != nil {
+			return insertErr
+		}
+		if ag.argCnt[i] == math.MaxUint32 {
+			return moerr.NewInternalErrorNoCtx(
+				"agg readStateArg: too many distinct arguments")
+		}
+		ag.argCnt[i]++
+		return nil
+	}
+	// Read directly into reusable, allocation-accounted key scratch. The
+	// skiplist copies each key into its own arena before the next iteration.
+	opaqueArg := info.usesOpaqueArgEncoding()
+	var fixedKey []byte
+	if !opaqueArg {
+		fixedLen := int(info.argTypes[0].GetSize())
+		keySize := kAggArgPrefixSz + fixedLen
+		if !info.isDistinct {
+			keySize += kAggArgOrdinalSz
+		}
+		fixedKey, err = ag.resizeArgScratch(mp, keySize)
+		if err != nil {
+			return err
+		}
+		binary.BigEndian.PutUint16(fixedKey[:kAggArgPrefixSz], uint16(i))
+	}
+	// writeStateArg emits non-order-preserving arguments in skiplist key order.
+	// Keep the insertion cursor across that ordered stream so rebuilding a large
+	// partial DISTINCT state does not search the skiplist from the root for every
+	// argument. Inserter revalidates its cached splice if it sees an older or
+	// non-canonical wire stream.
+	var inserter arenaskl.Inserter
+	for ui := uint32(0); ui < wireCount; ui++ {
+		if !opaqueArg {
+			if _, err = io.ReadFull(r, fixedKey[kAggArgPrefixSz:]); err != nil {
+				return err
+			}
+			var retainedRaw []byte
+			if info.isDistinct && len(info.argTypes) == 1 &&
+				!info.preserveDistinctInputOrder {
+				switch info.argTypes[0].Oid {
+				case types.T_float32:
+					rawBits := binary.LittleEndian.Uint32(
+						fixedKey[kAggArgPrefixSz : kAggArgPrefixSz+4])
+					keyBits := distinctFloat32KeyBits(
+						math.Float32frombits(rawBits),
+						info.argTypes[0].Scale,
+					)
+					if rawBits != keyBits {
+						var raw [4]byte
+						binary.LittleEndian.PutUint32(raw[:], rawBits)
+						retainedRaw = raw[:]
+						binary.LittleEndian.PutUint32(
+							fixedKey[kAggArgPrefixSz:kAggArgPrefixSz+4], keyBits)
+					}
+				case types.T_float64:
+					rawBits := binary.LittleEndian.Uint64(
+						fixedKey[kAggArgPrefixSz : kAggArgPrefixSz+8])
+					keyBits := distinctFloat64KeyBits(
+						math.Float64frombits(rawBits),
+					)
+					if rawBits != keyBits {
+						var raw [8]byte
+						binary.LittleEndian.PutUint64(raw[:], rawBits)
+						retainedRaw = raw[:]
+						binary.LittleEndian.PutUint64(
+							fixedKey[kAggArgPrefixSz:kAggArgPrefixSz+8], keyBits)
+					}
+				}
+			}
+			if info.preserveDistinctInputOrder {
+				err = ag.insertArgValue(
+					mp, fixedKey, makeDistinctInputOrderValue(ui, 0))
+			} else {
+				err = ag.insertArgValueWithInserter(
+					mp, fixedKey, retainedRaw, &inserter)
+			}
+			if err = inserted(err); err != nil {
+				return err
+			}
+		} else {
+			wireSize, err := types.ReadInt32AsInt(r)
+			if err != nil {
+				return err
+			}
+			if spillWire && info.isDistinct &&
+				!info.preserveDistinctInputOrder &&
+				wireSize == int(spillDistinctWireTag) {
+				canonicalSize, err := types.ReadInt32AsInt(r)
+				if err != nil {
+					return err
+				}
+				if canonicalSize < 0 || canonicalSize > math.MaxInt-kAggArgPrefixSz {
+					return moerr.NewInvalidInputNoCtx(
+						"invalid spilled aggregate canonical argument size")
+				}
+				kbuf, err := ag.resizeArgScratch(
+					mp, kAggArgPrefixSz+canonicalSize)
+				if err != nil {
+					return err
+				}
+				binary.BigEndian.PutUint16(kbuf[:kAggArgPrefixSz], uint16(i))
+				if _, err = io.ReadFull(r, kbuf[kAggArgPrefixSz:]); err != nil {
+					return err
+				}
+				rawSize, err := types.ReadInt32AsInt(r)
+				if err != nil {
+					return err
+				}
+				if rawSize < 0 {
+					return moerr.NewInvalidInputNoCtx(
+						"invalid spilled aggregate legacy argument size")
+				}
+				var rawValue []byte
+				if rawSize > 0 {
+					rawValue, err = ag.allocation.allocArgumentArena(mp, rawSize)
+					if err != nil {
+						return err
+					}
+					if _, err = io.ReadFull(r, rawValue); err != nil {
+						mp.Free(rawValue)
+						return err
+					}
+				}
+				// The spill record carries the membership key this process
+				// built and one raw representative. Never canonicalize the raw
+				// representative as a whole payload: that changes opaque members
+				// such as JSON a second time (canonical JSON "1" becomes a
+				// different key after restore).
+				legacyValue := rawValue
+				if len(rawValue) != 0 {
+					needsRaw, needsErr := distinctPayloadNeedsRepresentative(
+						info, kbuf[kAggArgPrefixSz:], rawValue)
+					if needsErr != nil {
+						mp.Free(rawValue)
+						return needsErr
+					}
+					if !needsRaw {
+						legacyValue = nil
+					}
+				}
+				err = ag.insertArgValueWithInserter(mp, kbuf, legacyValue, &inserter)
+				if rawValue != nil {
+					mp.Free(rawValue)
+				}
+				if err = inserted(err); err != nil {
+					return err
+				}
+				continue
+			}
+			canonicalWire := wireSize == int(canonicalDistinctWireTag)
+			if canonicalWire {
+				wireSize, err = types.ReadInt32AsInt(r)
+				if err != nil {
+					return err
+				}
+			}
+			if wireSize < 0 || wireSize > math.MaxInt-kAggArgPrefixSz {
+				return moerr.NewInvalidInputNoCtx("invalid aggregate argument size")
+			}
+			kbuf, err := ag.resizeArgScratch(mp, kAggArgPrefixSz+wireSize)
+			if err != nil {
+				return err
+			}
+			binary.BigEndian.PutUint16(kbuf[:kAggArgPrefixSz], uint16(i))
+			if _, err = io.ReadFull(r, kbuf[kAggArgPrefixSz:]); err != nil {
+				return err
+			}
+			if canonicalDistinctMembershipEnabled(info) && !canonicalWire {
+				// writeStateArg tags every such payload with its canonical key.
+				return moerr.NewInvalidInputNoCtx(
+					"aggregate DISTINCT argument without its canonical key")
+			}
+			if info.preserveDistinctInputOrder {
+				// The entry follows the tag of its first row.
+				if wireSize < distinctInputOrderSourceRowSize {
+					return moerr.NewInvalidInputNoCtx("invalid aggregate argument size")
+				}
+				tag := binary.BigEndian.Uint64(kbuf[kAggArgPrefixSz:])
+				copy(kbuf[kAggArgPrefixSz:], kbuf[kAggArgPrefixSz+distinctInputOrderSourceRowSize:])
+				kbuf = kbuf[:len(kbuf)-distinctInputOrderSourceRowSize]
+				err = ag.insertArgValue(mp, kbuf, makeDistinctInputOrderValue(ui, tag))
+			} else {
+				err = ag.insertArgValueWithInserter(mp, kbuf, nil, &inserter)
+			}
+			if err = inserted(err); err != nil {
+				return err
+			}
+		}
+	}
+
+	return nil
+}
+
+func writeCanonicalDistinctWirePayload(writer io.Writer, payload []byte) error {
+	if len(payload) > math.MaxInt32 {
+		return moerr.NewInvalidInputNoCtx("aggregate argument exceeds wire format")
+	}
+	if err := types.WriteInt32(writer, canonicalDistinctWireTag); err != nil {
+		return err
+	}
+	if err := types.WriteInt32(writer, int32(len(payload))); err != nil {
+		return err
+	}
+	n, err := writer.Write(payload)
+	if err == nil && n != len(payload) {
+		return io.ErrShortWrite
+	}
+	return err
+}
+
+// writeSpillDistinctWirePayload is private to the spill codec. It always
+// carries the canonical membership key and one raw representative, independent
+// of the remote MORPC rollout flag, so a restored state can later be emitted
+// to either protocol generation.
+func writeSpillDistinctWirePayload(
+	writer io.Writer,
+	canonical []byte,
+	legacy []byte,
+) error {
+	if len(canonical) > math.MaxInt32 || len(legacy) > math.MaxInt32 {
+		return moerr.NewInvalidInputNoCtx("aggregate argument exceeds spill format")
+	}
+	if err := types.WriteInt32(writer, spillDistinctWireTag); err != nil {
+		return err
+	}
+	if err := types.WriteInt32(writer, int32(len(canonical))); err != nil {
+		return err
+	}
+	if n, err := writer.Write(canonical); err != nil {
+		return err
+	} else if n != len(canonical) {
+		return io.ErrShortWrite
+	}
+	if err := types.WriteInt32(writer, int32(len(legacy))); err != nil {
+		return err
+	}
+	if n, err := writer.Write(legacy); err != nil {
+		return err
+	} else if n != len(legacy) {
+		return io.ErrShortWrite
+	}
+	return nil
+}
+
+func usesCanonicalDistinctWire(info *aggInfo) bool {
+	return canonicalDistinctMembershipEnabled(info)
+}
+
+// canonicalDistinctMembershipEnabled controls the in-memory equivalence key,
+// independently of whether the peer can read the v79 marker-bearing wire
+// format. A current receiver must normalize legacy raw payloads before they
+// can be appended to or merged with current canonical keys.
+func canonicalDistinctMembershipEnabled(info *aggInfo) bool {
+	return info != nil && info.isDistinct && info.saveArg &&
+		info.usesOpaqueArgEncoding() && !info.preserveDistinctInputOrder
+}
+
+func fixedDistinctRepresentativeIsNegativeZero(
+	info *aggInfo,
+	representative []byte,
+) bool {
+	if info == nil || len(info.argTypes) != 1 {
+		return false
+	}
+	switch info.argTypes[0].Oid {
+	case types.T_float32:
+		return len(representative) == 4 &&
+			math.Float32bits(types.DecodeFixed[float32](representative)) == 1<<31
+	case types.T_float64:
+		return len(representative) == 8 &&
+			math.Float64bits(types.DecodeFixed[float64](representative)) == 1<<63
+	default:
+		return false
+	}
+}
+
+// distinctRepresentativeNeedsRaw reports whether a DISTINCT member's
+// canonical key differs from its physical input, so value-producing DISTINCT
+// aggregates must keep the raw representative.
+func distinctRepresentativeNeedsRaw(canonical, raw []byte) bool {
+	return !bytes.Equal(canonical, raw)
+}
+
+func distinctPayloadNeedsRepresentative(
+	info *aggInfo,
+	canonical, raw []byte,
+) (bool, error) {
+	if info == nil || len(info.argTypes) == 0 {
+		return false, mpool.ErrAllocationAccountInvariant
+	}
+	if len(info.argTypes) == 1 {
+		return distinctRepresentativeNeedsRaw(canonical, raw), nil
+	}
+	canonicalOffset, rawOffset := 0, 0
+	needsRaw := false
+	for range info.argTypes {
+		if len(canonical)-canonicalOffset < 4 || len(raw)-rawOffset < 4 {
+			return false, moerr.NewInvalidInputNoCtx(
+				"invalid DISTINCT tuple representative")
+		}
+		canonicalSize := int(binary.BigEndian.Uint32(
+			canonical[canonicalOffset:]))
+		canonicalOffset += 4
+		rawSize := int(binary.BigEndian.Uint32(raw[rawOffset:]))
+		rawOffset += 4
+		if canonicalSize < 0 || canonicalSize > len(canonical)-canonicalOffset ||
+			rawSize < 0 || rawSize > len(raw)-rawOffset {
+			return false, moerr.NewInvalidInputNoCtx(
+				"invalid DISTINCT tuple representative")
+		}
+		if distinctRepresentativeNeedsRaw(
+			canonical[canonicalOffset:canonicalOffset+canonicalSize],
+			raw[rawOffset:rawOffset+rawSize],
+		) {
+			needsRaw = true
+		}
+		canonicalOffset += canonicalSize
+		rawOffset += rawSize
+	}
+	if canonicalOffset != len(canonical) || rawOffset != len(raw) {
+		return false, moerr.NewInvalidInputNoCtx(
+			"invalid DISTINCT tuple representative")
+	}
+	return needsRaw, nil
+}
+
+func (ag *aggState) writeStateToBuf(mp *mpool.MPool, info *aggInfo, flags []uint8, writer io.Writer) error {
+	if len(flags) > int(ag.length) {
+		return moerr.NewInvalidInputNoCtxf(
+			"aggregate selection length %d exceeds state row count %d",
+			len(flags), ag.length)
+	}
+	var cnt int32
+	for i := range flags {
+		if flags[i] != 0 {
+			cnt += 1
+		}
+	}
+
+	if err := types.WriteInt32(writer, cnt); err != nil {
+		return err
+	}
+	if cnt == 0 {
+		return nil
+	}
+
+	if !info.saveArg {
+		for _, vec := range ag.vecs {
+			err := func() error {
+				bufVec, err := ag.allocation.newVector(*vec.GetType(), mp)
+				if err != nil {
+					return err
+				}
+				defer bufVec.Free(mp)
+				if err := bufVec.UnionBatch(vec, 0, int(cnt), flags, mp); err != nil {
+					return err
+				}
+				if err := bufVec.MarshalBinaryTo(writer); err != nil {
+					return err
+				}
+				return nil
+			}()
+			if err != nil {
+				return err
+			}
+		}
+
+		if info.makeObject != nil {
+			for i := range flags {
+				if flags[i] != 0 {
+					if ag.objects[i] == nil {
+						// A group without an object: a zero-size encoding.
+						if err := types.WriteInt32(writer, 0); err != nil {
+							return err
+						}
+					} else if err := writeObject(ag.objects[i], writer, info.aggId); err != nil {
+						return err
+					}
+				}
+			}
+		}
+	} else {
+		if ag.argSkl == nil && !ag.dense {
+			return moerr.NewInternalErrorNoCtx("argSkl is not initialized")
+		}
+		for i := range flags {
+			if flags[i] != 0 {
+				if err := ag.writeStateArg(
+					mp, int32(i), writer, info, false); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (ag *aggState) writeSpillStateRows(
+	mp *mpool.MPool,
+	info *aggInfo,
+	rows []int64,
+	writer io.Writer,
+) (int32, error) {
+	if len(rows) > AggBatchSize {
+		return 0, moerr.NewInvalidInputNoCtxf(
+			"aggregate spill selection length %d exceeds work unit %d",
+			len(rows), AggBatchSize)
+	}
+	for _, row := range rows {
+		if row < 0 || row >= int64(ag.length) {
+			return 0, moerr.NewInvalidInputNoCtxf(
+				"aggregate spill row %d exceeds state row count %d",
+				row, ag.length)
+		}
+	}
+	cnt := int32(len(rows))
+	if err := types.WriteInt32(writer, cnt); err != nil {
+		return 0, err
+	}
+	if cnt == 0 {
+		return 0, nil
+	}
+	if !info.saveArg {
+		for _, vec := range ag.vecs {
+			if err := vec.MarshalSelectedRowsTo(writer, rows); err != nil {
+				return 0, err
+			}
+		}
+		if info.makeObject != nil {
+			for _, row := range rows {
+				if ag.objects[row] == nil {
+					if err := types.WriteInt32(writer, 0); err != nil {
+						return 0, err
+					}
+					continue
+				}
+				if err := writeObject(
+					ag.objects[row], writer, info.aggId); err != nil {
+					return 0, err
+				}
+			}
+		}
+		return cnt, nil
+	}
+	if ag.argSkl == nil && !ag.dense {
+		return 0, moerr.NewInternalErrorNoCtx("argSkl is not initialized")
+	}
+	for _, row := range rows {
+		if err := ag.writeStateArg(mp, int32(row), writer, info, true); err != nil {
+			return 0, err
+		}
+	}
+	return cnt, nil
+}
+
+func (ag *aggState) readSpillState(
+	mp *mpool.MPool,
+	reader io.Reader,
+	info *aggInfo,
+	allocation *AllocationAccount,
+) (int32, error) {
+	cnt, err := types.ReadInt32(reader)
+	if err != nil {
+		return 0, err
+	}
+	if cnt < 0 || cnt > AggBatchSize {
+		return 0, moerr.NewInvalidInputNoCtxf(
+			"invalid aggregate spill count %d", cnt)
+	}
+	if cnt == 0 {
+		ag.free(mp)
+		return 0, nil
+	}
+
+	// A spill record contains at most one bounded group work unit. Reuse its
+	// physical vectors when possible; otherwise initialize one exact-capacity
+	// state under the incoming aggregate's recovery allocation selection.
+	reuse := !info.saveArg && len(ag.vecs) == len(info.stateTypes) &&
+		ag.capacity >= cnt && ag.storesStateTypes(info)
+	if !reuse {
+		ag.free(mp)
+		if err := ag.initWithAllocation(mp, 0, cnt, info, false, allocation); err != nil {
+			return 0, err
+		}
+	} else if info.makeObject != nil {
+		// Spill records reuse the vector backing when the incoming record fits.
+		// Opaque states are independent account-backed allocations, so release
+		// every state from the previous record before replacing or omitting it.
+		ag.freeObjects()
+	}
+	if !info.saveArg {
+		for _, vec := range ag.vecs {
+			if err := vec.UnmarshalSelectedRowsFrom(reader, int(cnt), mp); err != nil {
+				return 0, err
+			}
+		}
+		if info.makeObject != nil {
+			for row := range cnt {
+				sz, err := types.ReadInt32(reader)
+				if err != nil {
+					return 0, err
+				}
+				if sz < 0 {
+					return 0, moerr.NewInvalidInputNoCtxf(
+						"invalid aggregate opaque spill state size %d", sz)
+				}
+				if sz == 0 {
+					continue
+				}
+				if ag.objects[row], err = info.makeObject(mp, allocation); err != nil {
+					return 0, err
+				}
+				limited := &io.LimitedReader{R: reader, N: int64(sz)}
+				if err := ag.objects[row].UnmarshalFromReader(limited); err != nil {
+					return 0, err
+				}
+				if limited.N != 0 {
+					return 0, io.ErrUnexpectedEOF
+				}
+			}
+		}
+		ag.length = cnt
+		return cnt, nil
+	}
+	for row := range cnt {
+		if err := ag.readStateArg(mp, row, reader, info, true); err != nil {
+			return 0, err
+		}
+	}
+	ag.length = cnt
+	return cnt, nil
+}
+
+func (ag *aggState) writeAllStatesToBuf(
+	mp *mpool.MPool,
+	writer io.Writer,
+	info *aggInfo,
+) error {
+	if err := types.WriteInt32(writer, ag.length); err != nil {
+		return err
+	}
+	if ag.length == 0 {
+		return nil
+	}
+
+	if !info.saveArg {
+		for _, vec := range ag.vecs {
+			if err := marshalStateRows(vec, writer); err != nil {
+				return err
+			}
+		}
+		if info.makeObject != nil {
+			for _, entry := range ag.objects[:ag.length] {
+				/*
+					for gap between groups like:
+					group 0 , group 1(gap), group 2.
+
+					group 0 and group 2 have data.
+					group 1 does not have data. there is no marshal for group 1.
+				*/
+				if entry == nil {
+					if err := types.WriteInt32(writer, 0); err != nil {
+						return err
+					}
+				} else if err := writeObject(entry, writer, info.aggId); err != nil {
+					return err
+				}
+			}
+		}
+	} else {
+		if ag.argSkl == nil && !ag.dense {
+			return moerr.NewInternalErrorNoCtx("argSkl is not initialized")
+		}
+		for i := range ag.length {
+			if err := ag.writeStateArg(
+				mp, int32(i), writer, info, false); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// resultRows readies a state vector that an aggregate hands out as its result.
+// A state whose groups start NULL also marks the rows it has not grown into, up
+// to the chunk's capacity; those marks are cleared, so the result reports NULLs
+// on its own rows only.
+func resultRows(vec *vector.Vector) *vector.Vector {
+	if vec == nil {
+		return nil
+	}
+	if empty := vec.GetNulls(); empty.Len() > int64(vec.Length()) {
+		nulls.RemoveRange(empty, uint64(vec.Length()), uint64(empty.Len()))
+	}
+	return vec
+}
+
+// marshalStateRows writes the rows of a state vector. A state whose groups
+// start NULL also marks the rows it has not grown into yet, up to the chunk's
+// capacity; those marks stay behind, so the bytes sent cover the rows only.
+func marshalStateRows(vec *vector.Vector, writer io.Writer) error {
+	if vec.GetNulls().Len() <= int64(vec.Length()) {
+		return vec.MarshalBinaryTo(writer)
+	}
+	var rows vector.Vector
+	if err := vec.WindowInto(&rows, 0, vec.Length()); err != nil {
+		return err
+	}
+	return rows.MarshalBinaryTo(writer)
+}
+
+func (ag *aggState) readState(
+	mp *mpool.MPool,
+	reader io.Reader,
+	info *aggInfo,
+) (int32, error) {
+	return ag.readStateWithAllocation(mp, reader, info, nil)
+}
+
+func (ag *aggState) readStateWithAllocation(
+	mp *mpool.MPool,
+	reader io.Reader,
+	info *aggInfo,
+	allocation *AllocationAccount,
+) (int32, error) {
+	cnt, err := types.ReadInt32(reader)
+	if err != nil {
+		return 0, err
+	}
+	if cnt == 0 {
+		if !info.saveArg && info.makeObject == nil {
+			ag.length = 0
+			for _, vec := range ag.vecs {
+				if vec != nil {
+					vec.CleanOnlyData()
+				}
+			}
+		} else {
+			ag.free(mp)
+			ag.length = 0
+			ag.capacity = 0
+		}
+		return 0, nil
+	}
+
+	if cnt < 0 || cnt > AggBatchSize {
+		return 0, moerr.NewInternalErrorNoCtxf("invalid count: %d", cnt)
+	}
+	reuseVectors := !info.saveArg && info.makeObject == nil &&
+		len(ag.vecs) == len(info.stateTypes) && ag.capacity >= cnt &&
+		ag.storesStateTypes(info)
+	if reuseVectors {
+		ag.length = cnt
+		for _, vec := range ag.vecs {
+			if vec != nil {
+				vec.CleanOnlyData()
+			}
+		}
+	} else {
+		ag.free(mp)
+		if err := ag.initWithAllocation(mp, cnt, cnt, info, false, allocation); err != nil {
+			return 0, err
+		}
+	}
+
+	if !info.saveArg {
+		for _, vec := range ag.vecs {
+			if err := unmarshalAggregateVector(vec, reader, mp); err != nil {
+				return 0, err
+			}
+			if vec.Length() != int(cnt) {
+				return 0, moerr.NewInvalidInputNoCtxf(
+					"aggregate state vector row count %d does not match %d",
+					vec.Length(), cnt)
+			}
+		}
+		if info.makeObject != nil {
+			for i := range cnt {
+				sz, err := types.ReadInt32(reader)
+				if err != nil {
+					return 0, err
+				}
+				if sz < 0 {
+					return 0, moerr.NewInvalidInputNoCtxf(
+						"invalid aggregate opaque state size %d", sz)
+				}
+				if sz > 0 {
+					//only need marshal for size > 0.
+					if ag.objects[i], err = info.makeObject(mp, allocation); err != nil {
+						return 0, err
+					}
+					lr := &io.LimitedReader{R: reader, N: int64(sz)}
+					if err := ag.objects[i].UnmarshalFromReader(lr); err != nil {
+						return 0, err
+					}
+					remaining := lr.N
+					n, copyErr := io.Copy(io.Discard, lr)
+					if copyErr != nil {
+						return 0, copyErr
+					}
+					if n != remaining {
+						return 0, io.ErrUnexpectedEOF
+					}
+					if n > 0 {
+						return 0, moerr.NewInternalErrorNoCtxf("mob unmarshal did not consume all bytes: %d remaining", n)
+					}
+				}
+			}
+		}
+	} else {
+		for i := range cnt {
+			if err := ag.readStateArg(mp, int32(i), reader, info, false); err != nil {
+				return 0, err
+			}
+		}
+	}
+
+	return cnt, nil
+}
+
+// appendFromStateArg appends the state from other aggState (starting from offset)
+func (ag *aggState) appendFromStateArg(mp *mpool.MPool, otherOffset int32, other *aggState, info *aggInfo) (int32, error) {
+	if ag == nil || other == nil {
+		return 0, mpool.ErrAllocationAccountInvariant
+	}
+	// first decide how many we can append
+	space := int32(ag.capacity - ag.length)
+	if space == 0 {
+		// no space to append, return the original offset and caller will append to the next group.
+		return otherOffset, nil
+	}
+
+	start := otherOffset
+	end := start + space
+	if end > other.length {
+		end = other.length
+	}
+
+	if !info.saveArg {
+		for i := range ag.vecs {
+			if err := ag.vecs[i].UnionBatch(other.vecs[i], int64(otherOffset), int(end-start), nil, mp); err != nil {
+				return 0, err
+			}
+		}
+		if info.makeObject != nil {
+			for i := int32(0); i < end-start; i++ {
+				ag.objects[ag.length+i] = other.objects[otherOffset+i]
+				other.objects[otherOffset+i] = nil
+			}
+		}
+		ag.length += end - start
+	} else {
+		if info.isDistinct && ag.distinctFixedDeferred {
+			for i := start; i < end; i++ {
+				targetY := uint16(ag.length)
+				ag.argCnt[targetY] = 0
+				var err error
+				if other.distinctFixedDeferred {
+					if ag.distinctKeyWidth != other.distinctKeyWidth {
+						return 0, mpool.ErrAllocationAccountInvariant
+					}
+					err = ag.mergeFixedDistinctArgs(
+						mp, targetY, other, uint16(i), info)
+				} else {
+					err = ag.mergeLegacyDistinctArgsIntoFixed(
+						mp, targetY, other, uint16(i), info)
+				}
+				if err != nil {
+					return 0, err
+				}
+				ag.length++
+			}
+		} else {
+			for i := start; i < end; i++ {
+				targetY := uint16(ag.length)
+				var inserter arenaskl.Inserter
+				var added uint32
+				err := other.iterWithValue(uint16(i), func(k, value []byte) error {
+					kcpy, err := ag.resizeArgScratch(mp, len(k))
+					if err != nil {
+						return err
+					}
+					copy(kcpy, k)
+					binary.BigEndian.PutUint16(kcpy[:kAggArgPrefixSz], targetY)
+					err = ag.insertArgValueWithInserter(
+						mp, kcpy, value, &inserter)
+					if err == arenaskl.ErrRecordExists && info.isDistinct {
+						return nil
+					}
+					if err != nil {
+						return err
+					}
+					added++
+					return nil
+				})
+				if err != nil {
+					return 0, err
+				}
+				if info.isDistinct {
+					ag.argCnt[targetY] = added
+				} else {
+					ag.argCnt[targetY] = other.argCnt[i]
+				}
+				ag.length++
+			}
+		}
+	}
+	return end, nil
+}
+
+func (ag *aggState) resizeArgScratch(
+	mp *mpool.MPool,
+	length int,
+) ([]byte, error) {
+	if ag == nil || mp == nil || length < 0 {
+		return nil, mpool.ErrAllocationAccountInvalid
+	}
+	if _, err := aggregateArgumentNodeSize(uint64(length), 0); err != nil {
+		return nil, err
+	}
+	if cap(ag.argScratch) >= length {
+		ag.argScratch = ag.argScratch[:length]
+		return ag.argScratch, nil
+	}
+	next, err := ag.allocation.allocArgumentArena(mp, length)
+	if err != nil {
+		return nil, err
+	}
+	if cap(ag.argScratch) > 0 {
+		mp.Free(ag.argScratch)
+	}
+	ag.argScratch = next
+	return ag.argScratch, nil
+}
+
+func (ag *aggState) resizeLegacyValueScratch(
+	mp *mpool.MPool,
+	length int,
+) ([]byte, error) {
+	if ag == nil || mp == nil || length < 0 {
+		return nil, mpool.ErrAllocationAccountInvalid
+	}
+	if _, err := aggregateArgumentNodeSize(uint64(length), 0); err != nil {
+		return nil, err
+	}
+	if cap(ag.legacyValueScratch) >= length {
+		ag.legacyValueScratch = ag.legacyValueScratch[:length]
+		return ag.legacyValueScratch, nil
+	}
+	next, err := ag.allocation.allocArgumentArena(mp, length)
+	if err != nil {
+		return nil, err
+	}
+	if cap(ag.legacyValueScratch) > 0 {
+		mp.Free(ag.legacyValueScratch)
+	}
+	ag.legacyValueScratch = next
+	return ag.legacyValueScratch, nil
+}
+
+func aggregateArgumentNodeSize(keySize, valueSize uint64) (uint64, error) {
+	if keySize > math.MaxUint32 || valueSize > math.MaxUint32 {
+		return 0, mpool.ErrAllocationAllocatorLimit
+	}
+	need := arenaskl.MaxNodeSize(uint32(keySize), uint32(valueSize))
+	// Arena offsets and a complete node are both uint32-sized. NewArena and
+	// newNode panic when those limits are exceeded, so reject the row as a
+	// controlled allocation error before either is called.
+	if need > math.MaxUint32 {
+		return 0, mpool.ErrAllocationAllocatorLimit
+	}
+	return need, nil
+}
+
+func (ag *aggState) insertArgValue(mp *mpool.MPool, kbuf, value []byte) error {
+	return ag.insertArgValueWithInserter(mp, kbuf, value, nil)
+}
+
+func (ag *aggState) insertArgValueWithInserter(
+	mp *mpool.MPool,
+	kbuf, value []byte,
+	inserter *arenaskl.Inserter,
+) error {
+	if ag.dense {
+		val, err := denseKeyValue(kbuf)
+		if err != nil {
+			return err
+		}
+		return ag.denseVals.add(ag.denseType, val, ag.allocation, mp)
+	}
+	if ag.argSkl == nil {
+		return moerr.NewInternalErrorNoCtx("argSkl is not initialized")
+	}
+	var (
+		distinctIndexKey  uint64
+		distinctIndexGrp  uint16
+		distinctIndexUsed bool
+	)
+	if ag.distinctKeyWidth > 0 {
+		var ok bool
+		distinctIndexGrp, distinctIndexKey, ok = decodeDistinctFixedKey(kbuf, ag.distinctKeyWidth)
+		if !ok && ag.distinctFixedDeferred {
+			// A deferred fixed-width state has no skiplist source of truth:
+			// iterators, merge, and spill read the index directly.  Falling back
+			// to the empty compatibility skiplist for a malformed/retyped payload
+			// would publish argCnt without publishing an index key and silently
+			// lose the value at the next boundary.
+			return mpool.ErrAllocationAccountInvariant
+		}
+		if ok {
+			distinctIndexUsed = true
+			duplicate, err := ag.distinctIndex.prepare(
+				mp, ag.allocation, distinctIndexGrp, distinctIndexKey)
+			if err != nil {
+				return err
+			}
+			if duplicate {
+				return arenaskl.ErrRecordExists
+			}
+			if ag.distinctFixedDeferred {
+				return ag.distinctIndex.insert(distinctIndexGrp, distinctIndexKey)
+			}
+		}
+	}
+	publish := func(err error) error {
+		if err == nil && distinctIndexUsed && !ag.distinctFixedDeferred {
+			return ag.distinctIndex.insert(distinctIndexGrp, distinctIndexKey)
+		}
+		return err
+	}
+	if ag.allocation != nil {
+		if uint64(len(kbuf)) > math.MaxUint32 ||
+			uint64(len(value)) > math.MaxUint32 {
+			return mpool.ErrAllocationAllocatorLimit
+		}
+		plan := arenaskl.MakeAddPlan(kbuf)
+		consumed, trailing, ok := plan.ArenaFootprint(
+			uint32(len(kbuf)), uint32(len(value)))
+		if !ok || consumed > math.MaxUint64-trailing {
+			return mpool.ErrAllocationAllocatorLimit
+		}
+		required := consumed + trailing
+		used := uint64(ag.argSkl.Arena().Size())
+		if used <= math.MaxUint64-required &&
+			used+required <= uint64(ag.argSkl.Arena().Capacity()) {
+			if inserter != nil {
+				return publish(inserter.AddWithPlan(ag.argSkl, kbuf, value, plan))
+			}
+			return publish(ag.argSkl.AddWithPlan(kbuf, value, plan))
+		}
+		// Admission deliberately reserves no capacity for a DISTINCT key that is
+		// already present. Confirm that case before growing; doing this only at a
+		// capacity boundary keeps the common new-key path to one skiplist search.
+		if ag.argSkl.Contains(kbuf) {
+			return arenaskl.ErrRecordExists
+		}
+		// Relocate the offset-based nodes as one buffer under the state's selected
+		// growth policy. Ordinary recovery grows geometrically; bounded DISTINCT
+		// work sets retain their smaller increments without rebuilding every node.
+		if err := ag.preflightArgumentCapacity(mp, required, 0, 0); err != nil {
+			return err
+		}
+		if inserter != nil {
+			// GrowArena relocates the backing buffer, so cached node pointers no
+			// longer refer to the current arena.
+			*inserter = arenaskl.Inserter{}
+			return publish(inserter.AddWithPlan(ag.argSkl, kbuf, value, plan))
+		}
+		return publish(ag.argSkl.AddWithPlan(kbuf, value, plan))
+	}
+
+	nodeSize, err := aggregateArgumentNodeSize(
+		uint64(len(kbuf)), uint64(len(value)))
+	if err != nil {
+		return err
+	}
+	add := func(list *arenaskl.Skiplist) error {
+		if inserter != nil {
+			return inserter.Add(list, kbuf, value)
+		}
+		return list.Add(kbuf, value)
+	}
+	if err := add(ag.argSkl); err != arenaskl.ErrArenaFull {
+		return publish(err)
+	}
+
+	// arena is full, we need to grow the arena. Grow by at least kAggArgArenaSize,
+	// but if a single key (plus its skiplist node overhead) needs more than that —
+	// e.g. a multi-column distinct key concatenating several large string args —
+	// grow by enough to fit it, otherwise the retry below would still ErrArenaFull.
+	grow := uint64(kAggArgArenaSize)
+	if ag.boundedArgumentGrowth {
+		grow = 64 * 1024
+	}
+	if nodeSize > grow {
+		grow = nodeSize
+	}
+	current := uint64(len(ag.argbuf))
+	if current > math.MaxUint32 || grow > math.MaxUint32-current ||
+		current+grow > uint64(math.MaxInt) {
+		return mpool.ErrAllocationAllocatorLimit
+	}
+	argBuf, err := ag.allocation.allocArgumentArena(
+		mp,
+		int(current+grow),
+	)
+	if err != nil {
+		return err
+	}
+	newArena := arenaskl.NewArena(argBuf)
+	newArgSkl := arenaskl.NewSkiplist(newArena, bytes.Compare)
+	// move entries to new arena
+	// I am pretty sure a realloc then fix a few pointers in skl should work, but
+	// let's not do that for now, until the profiling shows this is a bottleneck.
+	it := ag.argSkl.NewIter(nil, nil)
+	for ok, k, oldValue := it.First(); ok; ok, k, oldValue = it.Next() {
+		if err := newArgSkl.Add(k, oldValue); err != nil {
+			it.Close()
+			mp.Free(argBuf)
+			return err
+		}
+	}
+	it.Close()
+	if inserter != nil {
+		*inserter = arenaskl.Inserter{}
+	}
+	if err = add(newArgSkl); err != nil {
+		mp.Free(argBuf)
+		return err
+	}
+
+	oldArgBuf := ag.argbuf
+	ag.argbuf = argBuf
+	ag.argSkl = newArgSkl
+	mp.Free(oldArgBuf)
+	return publish(nil)
+}
+
+func (ag *aggState) fillArg(mp *mpool.MPool, y uint16, val []byte, distinct bool) error {
+	return ag.fillArgPayload(mp, y, val, distinct)
+}
+
+func (ag *aggState) fillArgPayload(mp *mpool.MPool, y uint16, val []byte, distinct bool) error {
+	header := kAggArgPrefixSz
+	if !distinct {
+		header += kAggArgOrdinalSz
+	}
+	if len(val) > math.MaxInt-header {
+		return mpool.ErrAllocationAllocatorLimit
+	}
+	k, err := ag.resizeArgScratch(mp, header+len(val))
+	if err != nil {
+		return err
+	}
+	binary.BigEndian.PutUint16(k[:kAggArgPrefixSz], y)
+	if distinct {
+		copy(k[kAggArgPrefixSz:], val)
+	} else {
+		binary.BigEndian.PutUint32(k[kAggArgPrefixSz:kAggArgPrefixSz+kAggArgOrdinalSz], ag.argCnt[y])
+		copy(k[kAggArgPrefixSz+kAggArgOrdinalSz:], val)
+	}
+	return ag.insertPreparedArg(mp, y, k, distinct)
+}
+
+func (ag *aggState) fillDistinctArgWithValue(
+	mp *mpool.MPool,
+	y uint16,
+	val []byte,
+	representative []byte,
+) error {
+	if len(val) > math.MaxInt-kAggArgPrefixSz {
+		return mpool.ErrAllocationAllocatorLimit
+	}
+	k, err := ag.resizeArgScratch(mp, kAggArgPrefixSz+len(val))
+	if err != nil {
+		return err
+	}
+	binary.BigEndian.PutUint16(k[:kAggArgPrefixSz], y)
+	copy(k[kAggArgPrefixSz:], val)
+	return ag.insertPreparedArgWithValue(mp, y, k, true, representative)
+}
+
+func (ag *aggState) fillDistinctArgInInputOrder(
+	mp *mpool.MPool,
+	y uint16,
+	key []byte,
+	sourceRow uint64,
+) error {
+	err := ag.insertArgValue(
+		mp, key, makeDistinctInputOrderValue(ag.argCnt[y], sourceRow))
+	if err == arenaskl.ErrRecordExists {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	ag.argCnt[y]++
+	if ag.argCnt[y] == 0 {
+		return moerr.NewInternalErrorNoCtx(
+			"agg fillArg: too many distinct arguments")
+	}
+	return nil
+}
+
+func (ag *aggState) insertPreparedArg(
+	mp *mpool.MPool,
+	y uint16,
+	key []byte,
+	distinct bool,
+) error {
+	return ag.insertPreparedArgWithValue(mp, y, key, distinct, nil)
+}
+
+func (ag *aggState) insertPreparedArgWithValue(
+	mp *mpool.MPool,
+	y uint16,
+	key []byte,
+	distinct bool,
+	value []byte,
+) error {
+	err := ag.insertArgValue(mp, key, value)
+	if err == arenaskl.ErrRecordExists && distinct {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	ag.argCnt[y]++
+	if ag.argCnt[y] == 0 {
+		if distinct {
+			return moerr.NewInternalErrorNoCtx(
+				"agg fillArg: too many distinct arguments")
+		}
+		return moerr.NewInternalErrorNoCtx("agg fillArg: too many arguments")
+	}
+	return nil
+}
+
+func (ag *aggState) mergeArgs(mp *mpool.MPool, y uint16, other *aggState, otherY uint16, info *aggInfo) error {
+	if other == nil {
+		return mpool.ErrAllocationAccountInvariant
+	}
+	if info.isDistinct && ag.distinctFixedDeferred && ag.distinctKeyWidth > 0 {
+		if other.distinctFixedDeferred &&
+			ag.distinctKeyWidth == other.distinctKeyWidth {
+			return ag.mergeFixedDistinctArgs(mp, y, other, otherY, info)
+		}
+		// A fixed target can receive a legacy source when the source was
+		// created under a smaller account or restored from the compatibility
+		// skiplist representation.  Keep the target's representation stable and
+		// import the source's fixed-width payloads directly into its index.
+		return ag.mergeLegacyDistinctArgsIntoFixed(mp, y, other, otherY, info)
+	}
+	var inserter arenaskl.Inserter
+	merge := func(k, value []byte) error {
+		kcpy, err := ag.resizeArgScratch(mp, len(k))
+		if err != nil {
+			return err
+		}
+		copy(kcpy, k)
+		binary.BigEndian.PutUint16(kcpy[:kAggArgPrefixSz], y)
+		if !info.isDistinct {
+			binary.BigEndian.PutUint32(kcpy[kAggArgPrefixSz:kAggArgPrefixSz+kAggArgOrdinalSz], ag.argCnt[y])
+		}
+		if info.preserveDistinctInputOrder {
+			return ag.fillDistinctArgInInputOrder(
+				mp, y, kcpy, distinctInputOrderSourceRow(value))
+		}
+		if !info.isDistinct {
+			value = nil
+		}
+		fnerr := ag.insertArgValueWithInserter(mp, kcpy, value, &inserter)
+		if fnerr == nil {
+			ag.argCnt[y] += 1
+			if ag.argCnt[y] == 0 {
+				return moerr.NewInternalErrorNoCtx("agg mergeArgs: too many arguments")
+			}
+			return nil
+		} else if fnerr == arenaskl.ErrRecordExists {
+			if info.isDistinct {
+				return nil
+			}
+			return moerr.NewInternalErrorNoCtx(
+				"agg mergeArgs: duplicate arguments")
+		} else {
+			return fnerr
+		}
+	}
+	if info.preserveDistinctInputOrder {
+		return other.iterInputOrderWithValue(mp, otherY, merge)
+	}
+	return other.iterWithValue(otherY, func(k, value []byte) error {
+		return merge(k, value)
+	})
+}
+
+// mergeFixedDistinctArgs imports a source fixed index without rebuilding the
+// compatibility key or re-entering the skiplist wrapper for every value.
+func (ag *aggState) mergeFixedDistinctArgs(
+	mp *mpool.MPool,
+	y uint16,
+	other *aggState,
+	otherY uint16,
+	info *aggInfo,
+) error {
+	if y >= uint16(len(ag.argCnt)) || otherY >= uint16(len(other.argCnt)) ||
+		other.argCnt[otherY] > math.MaxUint32-ag.argCnt[y] {
+		return moerr.NewInternalErrorNoCtx(
+			"agg mergeArgs: too many distinct arguments")
+	}
+	added, err := ag.distinctIndex.mergeInto(
+		mp, ag.allocation, y, &other.distinctIndex, otherY)
+	if added > math.MaxUint32-ag.argCnt[y] {
+		return moerr.NewInternalErrorNoCtx(
+			"agg mergeArgs: too many distinct arguments")
+	}
+	ag.argCnt[y] += added
+	if err != nil {
+		return err
+	}
+	return nil
+}
+
+// mergeLegacyDistinctArgsIntoFixed converts the source's compatibility
+// skiplist keys back to their fixed-width payload and publishes them directly
+// into the target index.  Preflight reserves an upper bound based on the source
+// argument count, so valid inputs do not allocate at publication time.
+func (ag *aggState) mergeLegacyDistinctArgsIntoFixed(
+	mp *mpool.MPool,
+	y uint16,
+	other *aggState,
+	otherY uint16,
+	info *aggInfo,
+) error {
+	if ag == nil || other == nil || ag.distinctKeyWidth <= 0 ||
+		y >= uint16(len(ag.argCnt)) || otherY >= uint16(len(other.argCnt)) ||
+		other.argCnt[otherY] > math.MaxUint32-ag.argCnt[y] {
+		return moerr.NewInternalErrorNoCtx(
+			"agg mergeArgs: too many distinct arguments")
+	}
+	if other.distinctFixedDeferred {
+		if other.distinctKeyWidth != ag.distinctKeyWidth {
+			return mpool.ErrAllocationAccountInvariant
+		}
+		return ag.mergeFixedDistinctArgs(mp, y, other, otherY, info)
+	}
+	if other.argSkl == nil {
+		return mpool.ErrAllocationAccountInvariant
+	}
+	var added uint32
+	err := other.iter(otherY, func(key []byte) error {
+		_, value, ok := decodeDistinctFixedKey(key, ag.distinctKeyWidth)
+		if !ok {
+			return mpool.ErrAllocationAccountInvariant
+		}
+		duplicate, err := ag.distinctIndex.prepare(
+			mp, ag.allocation, y, value)
+		if err != nil {
+			return err
+		}
+		if duplicate {
+			return nil
+		}
+		if err := ag.distinctIndex.insert(y, value); err != nil {
+			return err
+		}
+		added++
+		return nil
+	})
+	if added > math.MaxUint32-ag.argCnt[y] {
+		return moerr.NewInternalErrorNoCtx(
+			"agg mergeArgs: too many distinct arguments")
+	}
+	ag.argCnt[y] += added
+	return err
+}
+
+func (ag *aggState) iter(idx uint16, fn func(k []byte) error) error {
+	return ag.iterWithValue(idx, func(k, _ []byte) error {
+		return fn(k)
+	})
+}
+
+// iterWithValue visits the canonical membership key and its optional retained
+// representative payload. Value-producing DISTINCT aggregates use the
+// representative when canonicalization changed the physical input.
+func (ag *aggState) iterWithValue(
+	idx uint16,
+	fn func(k, value []byte) error,
+) error {
+	if ag.dense {
+		if int(idx) >= len(ag.argCnt) {
+			return mpool.ErrAllocationAccountInvariant
+		}
+		if ag.argCnt[idx] == 0 {
+			return nil
+		}
+		// The skiplist's key: the group, the ordinal, the value.
+		var key [kAggArgPrefixSz + kAggArgOrdinalSz + denseMaxValue]byte
+		var ordinal uint32
+		return ag.denseVals.each(func(val []byte) error {
+			binary.BigEndian.PutUint32(key[kAggArgPrefixSz:], ordinal)
+			ordinal++
+			n := copy(key[kAggArgPrefixSz+kAggArgOrdinalSz:], val)
+			return fn(key[:kAggArgPrefixSz+kAggArgOrdinalSz+n], nil)
+		})
+	}
+	if ag.distinctFixedDeferred {
+		if int(idx) >= len(ag.argCnt) {
+			return mpool.ErrAllocationAccountInvariant
+		}
+		// Empty fixed-index rows are valid before the first key is admitted.
+		// Their optional index columns are intentionally unallocated; callers
+		// such as spill drains and generic merge fallback still iterate every
+		// physical group row and must observe an empty stream, not an error.
+		if ag.argCnt[idx] == 0 {
+			return nil
+		}
+		if len(ag.distinctIndex.groupHead) == 0 {
+			return mpool.ErrAllocationAccountInvariant
+		}
+		width := ag.distinctKeyWidth
+		var encoded [kAggArgPrefixSz + 8]byte
+		binary.BigEndian.PutUint16(encoded[:kAggArgPrefixSz], idx)
+		return ag.distinctIndex.forEach(idx, func(value uint64) error {
+			binary.LittleEndian.PutUint64(encoded[kAggArgPrefixSz:], value)
+			return fn(encoded[:kAggArgPrefixSz+width], nil)
+		})
+	}
+	var lkb, ukb [kAggArgPrefixSz]byte
+	lk := lkb[:]
+	uk := ukb[:]
+	binary.BigEndian.PutUint16(lk, idx)
+	binary.BigEndian.PutUint16(uk, idx+1)
+	it := ag.argSkl.NewIter(lk, uk)
+	defer it.Close()
+	for ok, k, value := it.SeekGE(lk); ok; ok, k, value = it.Next() {
+		if err := fn(k, value); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type orderedDistinctArgument struct {
+	key   []byte
+	value []byte
+}
+
+func (ag *aggState) iterInputOrderWithValue(
+	mp *mpool.MPool,
+	idx uint16,
+	fn func(k, value []byte) error,
+) error {
+	count := int(ag.argCnt[idx])
+	entries, err := makeAccountedScratch[orderedDistinctArgument](
+		ag.allocation, mp, count)
+	if err != nil {
+		return err
+	}
+	defer mpool.FreeSlice(mp, entries)
+
+	var lkb, ukb [kAggArgPrefixSz]byte
+	lk, uk := lkb[:], ukb[:]
+	binary.BigEndian.PutUint16(lk, idx)
+	binary.BigEndian.PutUint16(uk, idx+1)
+	it := ag.argSkl.NewIter(lk, uk)
+	defer it.Close()
+	seen := 0
+	for ok, key, value := it.SeekGE(lk); ok; ok, key, value = it.Next() {
+		if len(value) < kAggArgOrdinalSz {
+			return mpool.ErrAllocationAccountInvariant
+		}
+		ordinal := int(binary.BigEndian.Uint32(value))
+		if ordinal < 0 || ordinal >= count || entries[ordinal].key != nil {
+			return mpool.ErrAllocationAccountInvariant
+		}
+		entries[ordinal].key = key
+		entries[ordinal].value = value
+		seen++
+	}
+	if seen != count {
+		return mpool.ErrAllocationAccountInvariant
+	}
+	for i := range entries {
+		if entries[i].key == nil || entries[i].value == nil {
+			return mpool.ErrAllocationAccountInvariant
+		}
+		if err := fn(entries[i].key, entries[i].value); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func aggPayloadOffset(info *aggInfo) int {
+	if info.isDistinct {
+		return kAggArgPrefixSz
+	}
+	return kAggArgPrefixSz + kAggArgOrdinalSz
+}
+
+func aggPayloadFromKey(info *aggInfo, k []byte) []byte {
+	return k[aggPayloadOffset(info):]
+}
+
+func aggPayloadFromKeyValue(info *aggInfo, k, value []byte) []byte {
+	if info != nil && info.isDistinct && len(value) != 0 {
+		return value
+	}
+	return aggPayloadFromKey(info, k)
+}
+
+func (ag *aggState) free(mp *mpool.MPool) {
+	ag.denseVals.free(mp)
+	ag.dense = false
+	ag.distinctIndex.free(mp)
+	ag.distinctKeyWidth = 0
+	ag.distinctFixedDeferred = false
+	if cap(ag.argCnt) > 0 {
+		mpool.FreeSlice(mp, ag.argCnt)
+	}
+	ag.argCnt = nil
+	if cap(ag.argbuf) > 0 {
+		mp.Free(ag.argbuf)
+	}
+	ag.argbuf = nil
+	ag.argSkl = nil
+	if cap(ag.argScratch) > 0 {
+		mp.Free(ag.argScratch)
+	}
+	ag.argScratch = nil
+	if cap(ag.legacyValueScratch) > 0 {
+		mp.Free(ag.legacyValueScratch)
+	}
+	ag.legacyValueScratch = nil
+	ag.boundedArgumentGrowth = false
+	for _, vec := range ag.vecs {
+		vec.Free(mp)
+	}
+	ag.vecs = nil
+	ag.freeObjects()
+	ag.objects = nil
+	ag.length = 0
+	ag.capacity = 0
+	ag.allocation = nil
+}
+
+// freeObjects releases bounded aggregate states before a spill record is
+// replaced in a reusable aggState. Spill decoding reuses the physical vectors,
+// but opaque states own independent account-backed memory and cannot be
+// overwritten without first releasing the old owner.
+func (ag *aggState) freeObjects() {
+	for i, obj := range ag.objects {
+		if obj != nil {
+			obj.Free()
+			ag.objects[i] = nil
+		}
+	}
+}
+
+type aggExec struct {
+	// mp allocates the executor's state. While an allocation account is
+	// bound it is an accounted view of baseMP, so every state vector growth
+	// is charged to that account.
+	mp     *mpool.MPool
+	baseMP *mpool.MPool
+	aggInfo
+	chunkSize  int
+	state      []aggState
+	standby    []aggState
+	allocation *AllocationAccount
+	// distinctFixedAdmission is the fixed-width DISTINCT preflight's plan for
+	// the following BatchFill, about 4.4 KiB. Only a DISTINCT executor makes
+	// one, at its first preflight.
+	distinctFixedAdmission *distinctFixedAdmissionPlan
+	// wireScratch holds a narrow chunk's first state vector in its wire type
+	// while a writer reads it (wireChunk). It is created on the first such
+	// write, reused, and freed with the executor.
+	wireScratch *vector.Vector
+	wireView    aggState
+	// mayHoldNarrow is set while a chunk may store narrow sums.
+	mayHoldNarrow bool
+	// objectScratch is the scratch buffer of an Object column's kernels
+	// (States.Scratch).
+	objectScratch []byte
+	// pendingObjects are the objects a preflight made for groups without
+	// one, by objectKey. A group takes its object when Step or Combine
+	// reaches it, so until then the group's value is unchanged: Group may
+	// spill after a preflight and retry the unit.
+	pendingObjects map[uint64]AggObject
+}
+
+func objectKey(chunk int, row uint16) uint64 {
+	return uint64(chunk)<<16 | uint64(row)
+}
+
+// freePendingObjects frees the objects no group took.
+func (ae *aggExec) freePendingObjects() {
+	for _, obj := range ae.pendingObjects {
+		obj.Free()
+	}
+	clear(ae.pendingObjects)
+}
+
+func (ae *aggExec) resizeObjectScratch(n int) ([]byte, error) {
+	if n < 0 {
+		return nil, mpool.ErrAllocationAccountInvalid
+	}
+	if cap(ae.objectScratch) >= n {
+		return ae.objectScratch[:n], nil
+	}
+	next, err := ae.allocation.allocArgumentArena(ae.mp, n)
+	if err != nil {
+		return nil, err
+	}
+	ae.freeObjectScratch()
+	ae.objectScratch = next
+	return next[:n], nil
+}
+
+func (ae *aggExec) freeObjectScratch() {
+	if cap(ae.objectScratch) > 0 {
+		ae.mp.Free(ae.objectScratch[:cap(ae.objectScratch)])
+	}
+	ae.objectScratch = nil
+}
+
+func (ae *aggExec) SetAllocationAccount(allocation *AllocationAccount) error {
+	if ae == nil || allocation == nil || allocation.account == nil {
+		return mpool.ErrAllocationAccountInvalid
+	}
+	if ae.allocation != nil {
+		if ae.allocation.sameGeneration(allocation) {
+			return nil
+		}
+		return mpool.ErrAllocationAccountMismatch
+	}
+	if len(ae.state) != 0 || len(ae.standby) != 0 {
+		return mpool.ErrAllocationAccountInvariant
+	}
+	if ae.mp != nil {
+		// The descriptor caches one view per pool, so every state vector of
+		// this executor uses the same view pointer end to end.
+		view, err := allocation.VectorMP(ae.mp)
+		if err != nil {
+			return err
+		}
+		ae.baseMP, ae.mp = ae.mp, view
+	}
+	ae.allocation = allocation
+	return nil
+}
+
+// accountedMP returns the pool decoded state must allocate from: the
+// executor's accounted view while an account is bound, otherwise mp.
+func (ae *aggExec) accountedMP(mp *mpool.MPool) *mpool.MPool {
+	if ae != nil && ae.allocation != nil && ae.mp != nil {
+		return ae.mp
+	}
+	return mp
+}
+
+func (ae *aggExec) ClearAllocationAccount(allocation *AllocationAccount) error {
+	if ae == nil || ae.allocation == nil {
+		return nil
+	}
+	if !ae.allocation.sameGeneration(allocation) {
+		return mpool.ErrAllocationAccountMismatch
+	}
+	if len(ae.state) != 0 || len(ae.standby) != 0 {
+		return mpool.ErrAllocationAccountInvariant
+	}
+	// The scratch came from the accounted pool; release it there.
+	ae.freeWireScratch()
+	ae.freeObjectScratch()
+	ae.freePendingObjects()
+	ae.mp, ae.baseMP = ae.baseMP, nil
+	ae.allocation = nil
+	return nil
+}
+
+func (ae *aggExec) ResultVectorForChunk(chunk int) *vector.Vector {
+	if ae == nil || chunk < 0 || chunk >= len(ae.state) ||
+		len(ae.state[chunk].vecs) == 0 {
+		return nil
+	}
+	return ae.state[chunk].vecs[0]
+}
+
+func (ae *aggExec) getChunkSize() int {
+	return ae.chunkSize
+}
+
+func (ae *aggExec) modifyChunkSize(n int) {
+	if n != 1 && n != AggBatchSize {
+		panic(moerr.NewInternalErrorNoCtxf("invalid chunk size: %d", n))
+	}
+	ae.chunkSize = n
+}
+
+func (ae *aggExec) GetOptResult() SplitResult {
+	return ae
+}
+
+func (ae *aggExec) getXY(u uint64) (int, uint16) {
+	return int(u >> aggBatchSizeShift), uint16(u & aggBatchSizeMask)
+}
+
+// State rows need not have a full physical chunk: small window outputs reserve
+// only their known group count. Never fabricate a fixed-capacity array view.
+func chunkArr[T any](v *vector.Vector) []T {
+	return vector.MustFixedColAsSlice[T](v, v.Length())
+}
+
+// chunkRows reads logical rows from immutable merge sources, including
+// exact-capacity decoded spill chunks.
+func chunkRows[T any](v *vector.Vector) []T {
+	return vector.MustFixedColNoTypeCheck[T](v)
+}
+
+func (ae *aggExec) GetNumChunks() int {
+	return len(ae.state)
+}
+
+func (ae *aggExec) GetNumGroups() int {
+	num := 0
+	for _, state := range ae.state {
+		num += int(state.length)
+	}
+	return num
+}
+
+func (*aggExec) AdditionalMemorySize() int64 { return 0 }
+
+func (ae *aggExec) GroupGrow(more int) error {
+	if ae.chunkSize == 1 {
+		ae.state = make([]aggState, 1)
+		if err := ae.state[0].initWithAllocation(ae.mp, 0, 1, &ae.aggInfo, true, ae.allocation); err != nil {
+			ae.state = nil
+			return err
+		}
+		// Keep normal Group's existing chunk-sized physical reservation.
+		for _, vec := range ae.state[0].vecs {
+			if vec != nil && vec.Capacity() < AggBatchSize {
+				if err := vec.PreExtend(AggBatchSize, ae.mp); err != nil {
+					ae.state[0].free(ae.mp)
+					ae.state = nil
+					return err
+				}
+			}
+		}
+		if _, _, err := ae.state[0].grow(ae.mp, 1, true); err != nil {
+			ae.state[0].free(ae.mp)
+			ae.state = nil
+			return err
+		}
+		return nil
+	}
+
+	// grow the state until the more groups are added
+	for remain := int32(more); remain > 0; {
+		if len(ae.state) != 0 {
+			var err error
+			_, remain, err = ae.state[len(ae.state)-1].grow(ae.mp, remain, true)
+			if err != nil {
+				return err
+			}
+		}
+
+		if remain == 0 {
+			return nil
+		}
+		if len(ae.state) == 0 && len(ae.standby) != 0 {
+			// The first preallocated chunk can become the active zero-length
+			// chunk without allocating a second slice. Cap the view so later
+			// active appends cannot overwrite the remaining standby chunks.
+			ae.state = ae.standby[:1:1]
+			ae.standby = ae.standby[1:]
+			continue
+		}
+		var next aggState
+		if len(ae.standby) != 0 {
+			next = ae.standby[0]
+			ae.standby[0] = aggState{}
+			ae.standby = ae.standby[1:]
+		} else if err := next.initWithAllocation(
+			ae.mp, 0, AggBatchSize, &ae.aggInfo, true, ae.allocation,
+		); err != nil {
+			return err
+		}
+		ae.state = append(ae.state, next)
+	}
+	return nil
+}
+
+// growExact gives an executor without groups one chunk of exactly rows
+// groups, at most AggBatchSize. GroupGrow reserves a full chunk; a DISTINCT
+// finalization replays each chunk into a scratch executor and sizes it to the
+// chunk's groups.
+func (ae *aggExec) growExact(rows int) error {
+	if len(ae.state) != 0 || rows > AggBatchSize {
+		return mpool.ErrAllocationAccountInvariant
+	}
+	if rows == 0 {
+		return nil
+	}
+	ae.state = make([]aggState, 1)
+	if err := ae.state[0].initWithAllocation(
+		ae.mp, 0, int32(rows), &ae.aggInfo, true, ae.allocation,
+	); err != nil {
+		ae.state = nil
+		return err
+	}
+	if _, _, err := ae.state[0].grow(ae.mp, int32(rows), true); err != nil {
+		ae.state[0].free(ae.mp)
+		ae.state = nil
+		return err
+	}
+	return nil
+}
+
+func (ae *aggExec) preAllocateGroupsWithNulls(more int, setNulls bool) error {
+	if more < 0 {
+		return moerr.NewInternalErrorNoCtxf("invalid more: %d", more)
+	}
+
+	// grow the state until the more groups are added
+	for remain := int32(more); remain > 0; {
+		if len(ae.state) != 0 {
+			_, remain, _ = ae.state[len(ae.state)-1].grow(ae.mp, remain, false)
+		}
+
+		if remain == 0 {
+			return nil
+		}
+		ae.state = append(ae.state, aggState{})
+		if err := ae.state[len(ae.state)-1].initWithAllocation(ae.mp, 0, AggBatchSize, &ae.aggInfo, setNulls, ae.allocation); err != nil {
+			ae.state = ae.state[:len(ae.state)-1]
+			return err
+		}
+	}
+	return nil
+}
+
+func (ae *aggExec) PreAllocateGroups(more int) error {
+	if more < 0 {
+		return moerr.NewInternalErrorNoCtxf("invalid more: %d", more)
+	}
+	if more == 0 || ae.chunkSize == 1 {
+		return nil
+	}
+
+	available := 0
+	if len(ae.state) != 0 {
+		last := &ae.state[len(ae.state)-1]
+		available = int(last.capacity - last.length)
+	}
+	for i := range ae.standby {
+		available += int(ae.standby[i].capacity)
+	}
+	for available < more {
+		var next aggState
+		if err := next.initWithAllocation(
+			ae.mp, 0, AggBatchSize, &ae.aggInfo, true, ae.allocation,
+		); err != nil {
+			return err
+		}
+		ae.standby = append(ae.standby, next)
+		available += int(next.capacity)
+	}
+	return nil
+}
+
+// Fill, BulkFill, BatchFill, and Flush are implemented by each agg function.
+
+// Configure rejects a configuration: an aggregate that takes one has its own.
+func (ae *aggExec) Configure(config []byte) error {
+	if len(config) != 0 {
+		return moerr.NewInternalErrorNoCtxf("aggregate %d takes no configuration", ae.aggInfo.aggId)
+	}
+	return nil
+}
+
+// SeedStatistics ignores a statistics partial result: only a registered
+// definition with a StatsSeed takes one.
+func (ae *aggExec) SeedStatistics(any) error { return nil }
+
+func (ae *aggExec) SaveIntermediateResult(cnt int64, flags [][]uint8, writer io.Writer) error {
+	return ae.saveIntermediateResult(flags, writer)
+}
+
+func (ae *aggExec) saveIntermediateResult(
+	flags [][]uint8,
+	writer io.Writer,
+) error {
+	magic := magicNumber
+	if err := types.WriteUint64(writer, magic); err != nil {
+		return err
+	}
+
+	// Empty chunks carry no positional meaning in the intermediate format: the
+	// reader packs every selected state contiguously. Group spill commonly
+	// selects one 8K state chunk out of hundreds, so emitting all of the empty
+	// chunk headers bloats millions of small records and adds needless decode work.
+	// A nil/empty flag slice is the caller's compact representation of an empty
+	// chunk; non-empty all-zero flags remain encoded for compatibility.
+	var chunks int32
+	for i := range flags {
+		if len(flags[i]) > 0 {
+			chunks++
+		}
+	}
+	if err := types.WriteInt32(writer, chunks); err != nil {
+		return err
+	}
+	for i := range flags {
+		if len(flags[i]) == 0 {
+			continue
+		}
+		if i >= len(ae.state) {
+			return moerr.NewInternalErrorNoCtxf("aggregate state chunk out of range: %d >= %d", i, len(ae.state))
+		}
+		chunk, err := ae.wireChunk(i)
+		if err != nil {
+			return err
+		}
+		if err := chunk.writeStateToBuf(
+			ae.mp, &ae.aggInfo, flags[i], writer); err != nil {
+			return err
+		}
+	}
+	if err := types.WriteUint64(writer, magic); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (ae *aggExec) SaveSpillIntermediateRows(
+	chunk int,
+	rows []int64,
+	writer io.Writer,
+) error {
+	if ae == nil || writer == nil {
+		return moerr.NewInvalidInputNoCtx("invalid aggregate spill state")
+	}
+	if chunk < 0 || chunk >= len(ae.state) || len(rows) == 0 {
+		return moerr.NewInternalErrorNoCtx("aggregate spill state chunk is invalid")
+	}
+	if err := types.WriteUint64(writer, spillMagicNumber); err != nil {
+		return err
+	}
+	state, err := ae.wireChunk(chunk)
+	if err != nil {
+		return err
+	}
+	written, err := state.writeSpillStateRows(
+		ae.mp, &ae.aggInfo, rows, writer)
+	if err != nil {
+		return err
+	}
+	if int(written) != len(rows) {
+		return moerr.NewInternalErrorNoCtxf(
+			"aggregate spill count %d does not match %d", written, len(rows))
+	}
+	return types.WriteUint64(writer, spillMagicNumber)
+}
+
+func (ae *aggExec) UnmarshalSpillFromReader(
+	reader io.Reader,
+	mp *mpool.MPool,
+) (retErr error) {
+	if ae == nil || reader == nil || mp == nil {
+		return moerr.NewInvalidInputNoCtx("invalid aggregate spill decoder")
+	}
+	mp = ae.accountedMP(mp)
+	ae.narrowState = false
+	magic, err := types.ReadUint64(reader)
+	if err != nil {
+		return err
+	}
+	if magic != spillMagicNumber {
+		return moerr.NewInvalidInputNoCtx("invalid aggregate spill header")
+	}
+	defer func() {
+		if retErr != nil {
+			ae.Free()
+		}
+	}()
+	ae.freeStandby()
+	if len(ae.state) == 0 {
+		ae.state = make([]aggState, 1)
+	} else if len(ae.state) != 1 {
+		ae.Free()
+		ae.state = make([]aggState, 1)
+	}
+	if _, err = ae.state[0].readSpillState(
+		mp, reader, &ae.aggInfo, ae.allocation); err != nil {
+		return err
+	}
+	magic, err = types.ReadUint64(reader)
+	if err != nil {
+		return err
+	}
+	if magic != spillMagicNumber {
+		return moerr.NewInvalidInputNoCtx("invalid aggregate spill trailer")
+	}
+	return nil
+}
+
+func (ae *aggExec) SaveIntermediateResultOfChunk(chunk int, writer io.Writer) error {
+	if chunk < 0 || chunk >= len(ae.state) {
+		return moerr.NewInternalErrorNoCtx("chunk index out of range")
+	}
+
+	magic := magicNumber
+	if err := types.WriteUint64(writer, magic); err != nil {
+		return err
+	}
+
+	if err := types.WriteInt32(writer, int32(1)); err != nil {
+		return err
+	}
+	state, err := ae.wireChunk(chunk)
+	if err != nil {
+		return err
+	}
+	if err := state.writeAllStatesToBuf(
+		ae.mp, writer, &ae.aggInfo); err != nil {
+		return err
+	}
+	if err := types.WriteUint64(writer, magic); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+func checkAggStateMagic(reader io.Reader) error {
+	magic, err := types.ReadUint64(reader)
+	if err != nil {
+		return err
+	}
+	if magic != magicNumber {
+		return moerr.NewInvalidInputNoCtxf(
+			"invalid aggregate state magic number %d", magic)
+	}
+	return nil
+}
+
+func (ae *aggExec) UnmarshalFromReader(reader io.Reader, mp *mpool.MPool) (retErr error) {
+	if ae == nil || reader == nil || mp == nil {
+		return moerr.NewInvalidInputNoCtx("invalid aggregate state decoder")
+	}
+	mp = ae.accountedMP(mp)
+	ae.narrowState = false
+	defer func() {
+		if retErr != nil {
+			ae.Free()
+			ae.state = nil
+		}
+	}()
+	if err := checkAggStateMagic(reader); err != nil {
+		return err
+	}
+	ae.freeStandby()
+
+	// read number of chunks
+	cnt, err := types.ReadInt32(reader)
+	if err != nil {
+		return err
+	}
+	if cnt < 0 {
+		return moerr.NewInvalidInputNoCtxf(
+			"invalid aggregate state chunk count %d", cnt)
+	}
+
+	// nothing to read
+	if cnt == 0 {
+		ae.Free()
+		ae.state = nil
+		return ae.readTrailerAndMagic(reader, mp)
+	} else if cnt == 1 {
+		// The compact spill format makes this the common path. Retain one simple
+		// fixed-state chunk across records so UnmarshalWithReader can reuse its
+		// off-heap vector capacity instead of mmap/munmap for every small record.
+		if len(ae.state) != 1 {
+			ae.Free()
+			ae.state = make([]aggState, 1)
+		}
+		if _, err := ae.state[0].readStateWithAllocation(mp, reader, &ae.aggInfo, ae.allocation); err != nil {
+			return err
+		}
+		// Keep normal Group's existing chunk-sized physical reservation.
+		for _, vec := range ae.state[0].vecs {
+			if vec != nil && vec.Capacity() < AggBatchSize {
+				if err := vec.PreExtend(AggBatchSize-vec.Length(), mp); err != nil {
+					return err
+				}
+			}
+		}
+		if !ae.aggInfo.saveArg && ae.aggInfo.makeObject == nil {
+			ae.state[0].capacity = AggBatchSize
+		}
+		return ae.readTrailerAndMagic(reader, mp)
+	}
+
+	// Multi-chunk inputs may need to repack several independently allocated
+	// states. Keep their historical cleanup path; only the one-chunk path above
+	// has a complete bounded reuse invariant.
+	ae.Free()
+	ae.state = nil
+
+	// multi chunks to read, in this case, we will read each chunk and merge them
+	// into fully packed chunks.
+	for range cnt {
+		err = func() error {
+			var st aggState
+			defer st.free(mp)
+			if _, err := st.readStateWithAllocation(mp, reader, &ae.aggInfo, ae.allocation); err != nil {
+				return err
+			}
+			if st.length == 0 {
+				return nil
+			}
+
+			oldX := max(0, len(ae.state)-1)
+			if err := ae.preAllocateGroupsWithNulls(int(st.length), false); err != nil {
+				return err
+			}
+			offset, err := ae.state[oldX].appendFromStateArg(mp, 0, &st, &ae.aggInfo)
+			if err != nil {
+				return err
+			}
+			if offset < st.length {
+				oldX += 1
+				offset, err = ae.state[oldX].appendFromStateArg(mp, offset, &st, &ae.aggInfo)
+				// we should not have any remaining
+				if err != nil || offset != st.length {
+					return moerr.NewInternalErrorNoCtxf("invalid read count: %d", offset)
+				}
+			}
+			return nil
+		}()
+
+		if err != nil {
+			return err
+		}
+	}
+	return ae.readTrailerAndMagic(reader, mp)
+}
+
+func (ae *aggExec) readTrailerAndMagic(reader io.Reader, mp *mpool.MPool) error {
+	marker, err := types.ReadUint64(reader)
+	if err != nil {
+		return err
+	}
+	if marker != magicNumber {
+		return moerr.NewInvalidInputNoCtxf(
+			"invalid aggregate state magic number %d", marker)
+	}
+	return nil
+}
+
+// Size reports the bytes retained by the state chunks (live and standby):
+// state vectors, the argument arena that backs the skiplist, the argument
+// counts and scratch buffers, and the fixed-width DISTINCT index, plus the wire
+// scratch vector. Opaque per-group states are included when they can report
+// their own size; every opaque state type does.
+func (ae *aggExec) Size() int64 {
+	var size int64
+	for i := range ae.state {
+		size += ae.state[i].size()
+	}
+	for i := range ae.standby {
+		size += ae.standby[i].size()
+	}
+	if ae.wireScratch != nil {
+		size += int64(ae.wireScratch.Allocated())
+	}
+	for _, obj := range ae.pendingObjects {
+		size += obj.Size()
+	}
+	return size + int64(cap(ae.objectScratch))
+}
+
+func (ag *aggState) size() int64 {
+	var size int64
+	for _, vec := range ag.vecs {
+		if vec != nil {
+			size += int64(vec.Allocated())
+		}
+	}
+	// Each slot owns its state: merges move a state out of the source slot or
+	// union into the target's, so no state is counted twice.
+	for _, mob := range ag.objects {
+		if sized, ok := mob.(interface{ Size() int64 }); ok {
+			size += sized.Size()
+		}
+	}
+	size += ag.denseVals.size() +
+		int64(cap(ag.argCnt))*4 +
+		int64(cap(ag.argbuf)) +
+		int64(cap(ag.argScratch)) +
+		int64(cap(ag.legacyValueScratch)) +
+		int64(ag.distinctIndex.retainedBytes())
+	return size
+}
+
+func (ae *aggExec) Free() {
+	ae.distinctFixedAdmission = nil
+	for _, st := range ae.state {
+		st.free(ae.mp)
+	}
+	ae.state = nil
+	ae.freeStandby()
+	ae.freeWireScratch()
+	ae.freeObjectScratch()
+	ae.freePendingObjects()
+}
+
+func (ae *aggExec) freeStandby() {
+	for _, st := range ae.standby {
+		st.free(ae.mp)
+	}
+	ae.standby = nil
+}
+
+func distinctFloat32KeyBits(value float32, scale int32) uint32 {
+	return keycodec.NewFloat32Codec(scale).CanonicalBits(value)
+}
+
+func distinctFloat64KeyBits(value float64) uint64 {
+	return keycodec.CanonicalFloat64Bits(value)
+}
+
+// copyCanonicalDistinctArgument copies one DISTINCT equivalence key into dst.
+func copyCanonicalDistinctArgument(
+	dst []byte,
+	vec *vector.Vector,
+	row int,
+) int {
+	switch vec.GetType().Oid {
+	case types.T_float32:
+		bits := distinctFloat32KeyBits(
+			vector.MustFixedColNoTypeCheck[float32](vec)[row],
+			vec.GetType().Scale)
+		binary.LittleEndian.PutUint32(dst[:4], bits)
+		return 4
+	case types.T_float64:
+		bits := distinctFloat64KeyBits(
+			vector.MustFixedColNoTypeCheck[float64](vec)[row])
+		binary.LittleEndian.PutUint64(dst[:8], bits)
+		return 8
+	default:
+		canonical := keycodec.AppendCanonicalValue(
+			dst[:0], *vec.GetType(), vec.GetRawBytesAt(row))
+		return len(canonical)
+	}
+}
+
+func canonicalDistinctArgumentKeySize(vec *vector.Vector, row int) int {
+	return keycodec.CanonicalValueSize(*vec.GetType(), vec.GetRawBytesAt(row))
+}
+
+func distinctFixedValue(
+	vec *vector.Vector,
+	row, width int,
+) (uint64, error) {
+	if vec == nil || row < 0 || width <= 0 || width > 8 {
+		return 0, mpool.ErrAllocationAccountInvariant
+	}
+	switch vec.GetType().Oid {
+	case types.T_float32:
+		if width != 4 {
+			return 0, mpool.ErrAllocationAccountInvariant
+		}
+		return uint64(distinctFloat32KeyBits(
+			vector.MustFixedColNoTypeCheck[float32](vec)[row],
+			vec.GetType().Scale)), nil
+	case types.T_float64:
+		if width != 8 {
+			return 0, mpool.ErrAllocationAccountInvariant
+		}
+		return distinctFloat64KeyBits(
+			vector.MustFixedColNoTypeCheck[float64](vec)[row]), nil
+	}
+	raw := vec.GetRawBytesAt(row)
+	if len(raw) != width {
+		return 0, mpool.ErrAllocationAccountInvariant
+	}
+	var padded [8]byte
+	copy(padded[:], raw)
+	return binary.LittleEndian.Uint64(padded[:]), nil
+}
+
+func distinctArgumentRowsEqual(
+	vec *vector.Vector,
+	left, right int,
+) bool {
+	typ := *vec.GetType()
+	switch typ.Oid {
+	case types.T_char:
+		return bytes.Equal(
+			keycodec.CanonicalCharValue(vec.GetRawBytesAt(left)),
+			keycodec.CanonicalCharValue(vec.GetRawBytesAt(right)),
+		)
+	case types.T_float32:
+		values := vector.MustFixedColNoTypeCheck[float32](vec)
+		return distinctFloat32KeyBits(values[left], typ.Scale) ==
+			distinctFloat32KeyBits(values[right], typ.Scale)
+	case types.T_float64:
+		values := vector.MustFixedColNoTypeCheck[float64](vec)
+		return distinctFloat64KeyBits(values[left]) ==
+			distinctFloat64KeyBits(values[right])
+	case types.T_json, types.T_array_float32, types.T_array_float64,
+		types.T_array_bf16, types.T_array_float16, types.T_array_float8, types.T_array_float4:
+		return keycodec.CanonicalValuesEqual(
+			typ, vec.GetRawBytesAt(left), vec.GetRawBytesAt(right))
+	default:
+		return bytes.Equal(vec.GetRawBytesAt(left), vec.GetRawBytesAt(right))
+	}
+}
+
+func (ag *aggState) fillDistinctVectorArg(
+	mp *mpool.MPool,
+	y uint16,
+	vec *vector.Vector,
+	row int,
+) error {
+	payload := canonicalDistinctArgumentKeySize(vec, row)
+	k, err := ag.resizeArgScratch(mp, kAggArgPrefixSz+payload)
+	if err != nil {
+		return err
+	}
+	binary.BigEndian.PutUint16(k[:kAggArgPrefixSz], y)
+	if copied := copyCanonicalDistinctArgument(
+		k[kAggArgPrefixSz:], vec, row); copied != payload {
+		return mpool.ErrAllocationAccountInvariant
+	}
+	var value []byte
+	raw := vec.GetRawBytesAt(row)
+	if distinctRepresentativeNeedsRaw(
+		k[kAggArgPrefixSz:], raw) {
+		value = raw
+	}
+	return ag.insertPreparedArgWithValue(mp, y, k, true, value)
+}
+
+func (ae *aggExec) fixedDistinctBatchWidth(groups []uint64, vec *vector.Vector) int {
+	if ae == nil || vec == nil || !ae.isDistinct || !ae.saveArg {
+		return 0
+	}
+	width := distinctFixedKeyWidth(&ae.aggInfo)
+	if width == 0 {
+		return 0
+	}
+	for _, group := range groups {
+		if group == GroupNotMatched {
+			continue
+		}
+		x, y := ae.getXY(group - 1)
+		if x < 0 || x >= len(ae.state) {
+			return 0
+		}
+		state := &ae.state[x]
+		if int(y) >= int(state.capacity) || !state.distinctFixedDeferred ||
+			state.distinctKeyWidth != width {
+			return 0
+		}
+	}
+	return width
+}
+
+func (ae *aggExec) batchFillFixedDistinctArgs(
+	offset int,
+	groups []uint64,
+	vec *vector.Vector,
+	width int,
+) error {
+	if ae.distinctFixedAdmission.matches(offset, groups, vec) {
+		plan := ae.distinctFixedAdmission
+		plan.valid = false
+		for i, group := range groups {
+			if !plan.publish[i] {
+				continue
+			}
+			x, y := ae.getXY(group - 1)
+			if x < 0 || x >= len(ae.state) {
+				return mpool.ErrAllocationAccountInvariant
+			}
+			state := &ae.state[x]
+			if state.distinctKeyWidth != width ||
+				int(y) >= int(state.capacity) {
+				return mpool.ErrAllocationAccountInvariant
+			}
+			if state.argCnt[y] == math.MaxUint32 {
+				return moerr.NewInternalErrorNoCtx(
+					"agg fillArg: too many distinct arguments")
+			}
+			if err := state.distinctIndex.insert(y, plan.values[i]); err != nil {
+				return err
+			}
+			state.argCnt[y]++
+		}
+		return nil
+	}
+	ae.distinctFixedAdmission.reset()
+	var batch distinctFixedBatch
+	batch.reset()
+	for i, group := range groups {
+		if group == GroupNotMatched {
+			continue
+		}
+		x, y := ae.getXY(group - 1)
+		if x < 0 || x >= len(ae.state) {
+			return mpool.ErrAllocationAccountInvariant
+		}
+		state := &ae.state[x]
+		row, err := preflightPhysicalRow(vec, offset+i)
+		if err != nil {
+			return err
+		}
+		if vec.IsNull(uint64(row)) {
+			continue
+		}
+		value, err := distinctFixedValue(
+			vec, row, width)
+
+		if err != nil {
+			return err
+		}
+		duplicate, err := batch.seenOrInsert(group, value)
+		if err != nil {
+			return err
+		}
+		if duplicate {
+			continue
+		}
+		duplicate, err = state.distinctIndex.prepare(
+			ae.mp, state.allocation, y, value)
+		if err != nil {
+			return err
+		}
+		if duplicate {
+			continue
+		}
+		if state.argCnt[y] == math.MaxUint32 {
+			return moerr.NewInternalErrorNoCtx(
+				"agg fillArg: too many distinct arguments")
+		}
+		if err := state.distinctIndex.insert(y, value); err != nil {
+			return err
+		}
+		state.argCnt[y]++
+	}
+	return nil
+}
+
+func (ae *aggExec) batchFillArgs(offset int, groups []uint64, vectors []*vector.Vector, distinct bool) error {
+	// DISTINCT admission tables are bounded to one hashmap work unit.  BatchFill
+	// is also used directly by BulkFill and a few aggregate tests with a full
+	// vector, so preserve that API by processing large inputs as independent
+	// work units.  The resident index still supplies cross-unit deduplication.
+	if distinct && len(groups) > hashmap.UnitLimit {
+		for start := 0; start < len(groups); start += hashmap.UnitLimit {
+			end := start + hashmap.UnitLimit
+			if end > len(groups) {
+				end = len(groups)
+			}
+			if err := ae.batchFillArgs(
+				offset+start, groups[start:end], vectors, distinct); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if ae.denseArgs && !distinct && len(vectors) == 1 {
+		if done, err := ae.fillDenseRun(offset, groups, vectors[0]); done || err != nil {
+			return err
+		}
+	}
+	if distinct && len(vectors) == 1 {
+		if width := ae.fixedDistinctBatchWidth(groups, vectors[0]); width > 0 {
+			return ae.batchFillFixedDistinctArgs(
+				offset, groups, vectors[0], width)
+		}
+	}
+	// BatchFill is fed UnitLimit-sized immutable work units. DISTINCT values
+	// that repeat inside one unit are guaranteed to be duplicates for the same
+	// aggregate group, so avoid probing the resident skiplist for every copy.
+	// Keep the tiny linear path for duplicate-heavy units and promote to the
+	// bounded open-addressing table only when the unit has more representatives.
+	var linear distinctArgumentLinearBatch
+	var hashed distinctArgumentBatch
+	hashedReady := false
+	seenDistinct := func(row int) (bool, error) {
+		if !distinct {
+			return false, nil
+		}
+		if hashedReady {
+			scratch, err := ae.distinctArgumentHashScratch(
+				groups[row], vectors, offset+row)
+			if err != nil {
+				return false, err
+			}
+			return hashed.seenOrInsert(
+				groups, vectors, offset, row, scratch)
+
+		}
+		duplicate, err := linear.seen(
+			groups, vectors, offset, row)
+
+		if err != nil || duplicate {
+			return duplicate, err
+		}
+		if linear.insertUnique(row) {
+			return false, nil
+		}
+		for i := uint16(0); i < linear.count; i++ {
+			linearRow := int(linear.rows[i])
+			scratch, err := ae.distinctArgumentHashScratch(
+				groups[linearRow], vectors, offset+linearRow)
+			if err != nil {
+				return false, err
+			}
+			duplicate, err = hashed.seenOrInsert(
+				groups, vectors, offset, linearRow,
+				scratch)
+
+			if err != nil {
+				return false, err
+			}
+			if duplicate {
+				return false, mpool.ErrAllocationAccountInvariant
+			}
+		}
+		hashedReady = true
+		scratch, err := ae.distinctArgumentHashScratch(
+			groups[row], vectors, offset+row)
+		if err != nil {
+			return false, err
+		}
+		return hashed.seenOrInsert(
+			groups, vectors, offset, row, scratch)
+
+	}
+
+	for i, group := range groups {
+		if group == GroupNotMatched {
+			continue
+		}
+
+		logicalRow := offset + i
+
+		// For single-vector, use the fast path.
+		if len(vectors) == 1 {
+			row, err := preflightPhysicalRow(vectors[0], logicalRow)
+			if err != nil {
+				return err
+			}
+			if vectors[0].IsNull(uint64(row)) {
+				continue
+			}
+			duplicate, err := seenDistinct(i)
+			if err != nil {
+				return err
+			}
+			if duplicate {
+				continue
+			}
+			x, y := ae.getXY(group - 1)
+			if distinct {
+				if err := ae.state[x].fillDistinctVectorArg(ae.mp, y, vectors[0], row); err != nil {
+					return err
+				}
+				continue
+			}
+			if err := ae.state[x].fillArg(ae.mp, y, vectors[0].GetRawBytesAt(row), distinct); err != nil {
+				return err
+			}
+			continue
+		}
+
+		// For multi-vector (e.g. COUNT(DISTINCT col1, col2)):
+		// - Skip row if ANY column is NULL (MySQL semantics).
+		// - Encode all column values into a combined key:
+		//   [len1:4 bytes][raw1][len2:4 bytes][raw2]...
+		hasNull := false
+		for _, vec := range vectors {
+			row, err := preflightPhysicalRow(vec, logicalRow)
+			if err != nil {
+				return err
+			}
+			if vec.IsNull(uint64(row)) {
+				hasNull = true
+				break
+			}
+		}
+		if hasNull {
+			continue
+		}
+		duplicate, err := seenDistinct(i)
+		if err != nil {
+			return err
+		}
+		if duplicate {
+			continue
+		}
+
+		// Calculate both the canonical key size and the legacy raw tuple size
+		// without retaining a row-frequency Go slice of column payloads.
+		totalSize := 0
+		rawTotalSize := 0
+		for _, vec := range vectors {
+			row, err := preflightPhysicalRow(vec, logicalRow)
+			if err != nil {
+				return err
+			}
+			raw := vec.GetRawBytesAt(row)
+			if uint64(len(raw)) > math.MaxUint32 ||
+				len(raw) > math.MaxInt-rawTotalSize-4 {
+				return mpool.ErrAllocationAllocatorLimit
+			}
+			rawTotalSize += 4 + len(raw)
+			valueSize := len(raw)
+			if distinct {
+				valueSize = canonicalDistinctArgumentKeySize(vec, row)
+			}
+			if uint64(valueSize) > math.MaxUint32 ||
+				valueSize > math.MaxInt-totalSize-4 {
+				return mpool.ErrAllocationAllocatorLimit
+			}
+			totalSize += 4 + valueSize
+		}
+
+		x, y := ae.getXY(group - 1)
+		state := &ae.state[x]
+		header := kAggArgPrefixSz
+		if !distinct {
+			header += kAggArgOrdinalSz
+		}
+		if totalSize > math.MaxInt-header {
+			return mpool.ErrAllocationAllocatorLimit
+		}
+		key, err := state.resizeArgScratch(ae.mp, header+totalSize)
+		if err != nil {
+			return err
+		}
+		binary.BigEndian.PutUint16(key[:kAggArgPrefixSz], y)
+		if !distinct {
+			binary.BigEndian.PutUint32(
+				key[kAggArgPrefixSz:header], state.argCnt[y])
+		}
+		off := header
+		for _, vec := range vectors {
+			row, err := preflightPhysicalRow(vec, logicalRow)
+			if err != nil {
+				return err
+			}
+			raw := vec.GetRawBytesAt(row)
+			valueSize := len(raw)
+			if distinct {
+				valueSize = canonicalDistinctArgumentKeySize(vec, row)
+			}
+			binary.BigEndian.PutUint32(key[off:], uint32(valueSize))
+			off += 4
+			if distinct {
+				if copied := copyCanonicalDistinctArgument(
+					key[off:], vec, row); copied != valueSize {
+					return mpool.ErrAllocationAccountInvariant
+				}
+			} else {
+				copy(key[off:], raw)
+			}
+			off += valueSize
+		}
+		// Preflight intentionally skips resident keys. Check the same
+		// membership before constructing the retained raw tuple so a duplicate
+		// that canonicalizes differently cannot allocate after publication.
+		if distinct && state.argSkl.Contains(key) {
+			continue
+		}
+
+		// A multi-column canonical key may not be sent to a pre-v79 peer.
+		// Retain one raw, length-delimited tuple only when it differs from the
+		// canonical key; insertPreparedArgWithValue copies it into the skiplist
+		// while the reusable accounted scratch remains valid.
+		var legacyValue []byte
+		if distinct {
+			needsLegacyValue := false
+			off = header
+			for _, vec := range vectors {
+				row, err := preflightPhysicalRow(vec, logicalRow)
+				if err != nil {
+					return err
+				}
+				valueSize := canonicalDistinctArgumentKeySize(vec, row)
+				off += 4
+				if distinctRepresentativeNeedsRaw(
+
+					key[off:off+valueSize],
+					vec.GetRawBytesAt(row)) {
+					needsLegacyValue = true
+				}
+				off += valueSize
+			}
+			if needsLegacyValue {
+				legacyValue, err = state.resizeLegacyValueScratch(
+					ae.mp, rawTotalSize)
+				if err != nil {
+					return err
+				}
+				off = 0
+				for _, vec := range vectors {
+					row, err := preflightPhysicalRow(vec, logicalRow)
+					if err != nil {
+						return err
+					}
+					raw := vec.GetRawBytesAt(row)
+					binary.BigEndian.PutUint32(legacyValue[off:], uint32(len(raw)))
+					off += 4
+					copy(legacyValue[off:], raw)
+					off += len(raw)
+				}
+			}
+		}
+		err = state.insertPreparedArgWithValue(
+			ae.mp, y, key, distinct, legacyValue)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// bulkFillDistinctArgs keeps the direct aggregate API safe for full vectors.
+// The batch-local DISTINCT admission tables intentionally use one bounded
+// hashmap.UnitLimit work unit; callers of BulkFill are not required to split
+// their vectors before entering this layer.
+// fillDenseRun appends to a dense state a run of rows all of its group, none
+// NULL, in one copy, and says whether it did. A failed copy may leave some
+// rows appended: the state is then not to be used.
+func (ae *aggExec) fillDenseRun(offset int, groups []uint64, vec *vector.Vector) (bool, error) {
+	if len(groups) == 0 || vec.IsConst() || vec.HasNull() || len(ae.state) != 1 ||
+		offset < 0 || offset > vec.Length()-len(groups) {
+		return false, nil
+	}
+	for _, group := range groups {
+		if group != 1 {
+			return false, nil
+		}
+	}
+	state := &ae.state[0]
+	if !state.dense || state.length == 0 {
+		return false, nil
+	}
+	if uint64(state.argCnt[0])+uint64(len(groups)) > math.MaxUint32 {
+		return true, moerr.NewInternalErrorNoCtx("agg fillArg: too many arguments")
+	}
+	if err := state.denseVals.addRows(state.denseType, vec, offset, len(groups), state.allocation, ae.mp); err != nil {
+		return true, err
+	}
+	state.argCnt[0] += uint32(len(groups))
+	return true, nil
+}
+
+func (ae *aggExec) bulkFillDistinctArgs(
+	groupIndex int,
+	vectors []*vector.Vector,
+) error {
+	if ae == nil || len(vectors) == 0 || vectors[0] == nil {
+		return mpool.ErrAllocationAccountInvalid
+	}
+	length := vectors[0].Length()
+	var groups [hashmap.UnitLimit]uint64
+	for i := range groups {
+		groups[i] = uint64(groupIndex + 1)
+	}
+	for offset := 0; offset < length; offset += hashmap.UnitLimit {
+		n := min(hashmap.UnitLimit, length-offset)
+		if err := ae.batchFillArgs(offset, groups[:n], vectors, true); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (ae *aggExec) batchMergeArgs(next *aggExec, offset int, groups []uint64, distinct bool) error {
+	if offset < 0 || offset > next.GetNumGroups()-len(groups) {
+		return mpool.ErrAllocationAccountInvalid
+	}
+	numGroups := uint64(ae.GetNumGroups())
+	for i, group := range groups {
+		if group == GroupNotMatched {
+			continue
+		}
+		if group > numGroups {
+			return mpool.ErrAllocationAccountInvariant
+		}
+
+		x, y := ae.getXY(group - 1)
+		otherX, otherY := next.getXY(uint64(offset + i))
+
+		err := ae.state[x].mergeArgs(ae.mp, y, &next.state[otherX], otherY, &ae.aggInfo)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}

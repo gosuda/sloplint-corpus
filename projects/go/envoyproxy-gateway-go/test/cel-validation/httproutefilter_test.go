@@ -1,0 +1,592 @@
+// Copyright Envoy Gateway Authors
+// SPDX-License-Identifier: Apache-2.0
+// The full text of the Apache license is available in the LICENSE file at
+// the root of the repo.
+
+//go:build celvalidation
+
+package celvalidation
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	gwapiv1 "sigs.k8s.io/gateway-api/apis/v1"
+
+	egv1a1 "github.com/envoyproxy/gateway/api/v1alpha1"
+)
+
+func TestHTTPRouteFilter(t *testing.T) {
+	ctx := context.Background()
+	baseHTTPRouteFilter := egv1a1.HTTPRouteFilter{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "hrf",
+			Namespace: metav1.NamespaceDefault,
+		},
+		Spec: egv1a1.HTTPRouteFilterSpec{},
+	}
+
+	cases := []struct {
+		desc         string
+		mutate       func(httproutefilter *egv1a1.HTTPRouteFilter)
+		mutateStatus func(httproutefilter *egv1a1.HTTPRouteFilter)
+		wantErrors   []string
+	}{
+		{
+			desc: "Valid RegexHTTPPathModifier",
+			mutate: func(httproutefilter *egv1a1.HTTPRouteFilter) {
+				httproutefilter.Spec = egv1a1.HTTPRouteFilterSpec{
+					URLRewrite: &egv1a1.HTTPURLRewriteFilter{
+						Path: &egv1a1.HTTPPathModifier{
+							Type: egv1a1.RegexHTTPPathModifier,
+							ReplaceRegexMatch: &egv1a1.ReplaceRegexMatch{
+								Pattern:      "foo",
+								Substitution: "bar",
+							},
+						},
+					},
+				}
+			},
+			wantErrors: []string{},
+		},
+		{
+			desc: "invalid RegexHTTPPathModifier missing settings",
+			mutate: func(httproutefilter *egv1a1.HTTPRouteFilter) {
+				httproutefilter.Spec = egv1a1.HTTPRouteFilterSpec{
+					URLRewrite: &egv1a1.HTTPURLRewriteFilter{
+						Path: &egv1a1.HTTPPathModifier{
+							Type: egv1a1.RegexHTTPPathModifier,
+						},
+					},
+				}
+			},
+			wantErrors: []string{
+				"spec.urlRewrite.path: Invalid value:",
+				": If HTTPPathModifier type is ReplaceRegexMatch, replaceRegexMatch field needs to be set.",
+			},
+		},
+		{
+			desc: "invalid RegexHTTPPathModifier missing pattern and substitution",
+			mutate: func(httproutefilter *egv1a1.HTTPRouteFilter) {
+				httproutefilter.Spec = egv1a1.HTTPRouteFilterSpec{
+					URLRewrite: &egv1a1.HTTPURLRewriteFilter{
+						Path: &egv1a1.HTTPPathModifier{
+							Type: egv1a1.RegexHTTPPathModifier,
+							ReplaceRegexMatch: &egv1a1.ReplaceRegexMatch{
+								Pattern:      "",
+								Substitution: "",
+							},
+						},
+					},
+				}
+			},
+			wantErrors: []string{
+				"spec.urlRewrite.path.replaceRegexMatch.pattern: Invalid value: \"\": spec.urlRewrite.path.replaceRegexMatch.pattern in body should be at least 1 chars long",
+			},
+		},
+		{
+			desc: "Valid Header",
+			mutate: func(httproutefilter *egv1a1.HTTPRouteFilter) {
+				httproutefilter.Spec = egv1a1.HTTPRouteFilterSpec{
+					URLRewrite: &egv1a1.HTTPURLRewriteFilter{
+						Hostname: &egv1a1.HTTPHostnameModifier{
+							Type:   egv1a1.HeaderHTTPHostnameModifier,
+							Header: new("foo"),
+						},
+					},
+				}
+			},
+			wantErrors: []string{},
+		},
+		{
+			desc: "Valid SetFromBackend",
+			mutate: func(httproutefilter *egv1a1.HTTPRouteFilter) {
+				httproutefilter.Spec = egv1a1.HTTPRouteFilterSpec{
+					URLRewrite: &egv1a1.HTTPURLRewriteFilter{
+						Hostname: &egv1a1.HTTPHostnameModifier{
+							Type: egv1a1.BackendHTTPHostnameModifier,
+						},
+					},
+				}
+			},
+			wantErrors: []string{},
+		},
+		{
+			desc: "Valid PathRegex",
+			mutate: func(httproutefilter *egv1a1.HTTPRouteFilter) {
+				httproutefilter.Spec = egv1a1.HTTPRouteFilterSpec{
+					URLRewrite: &egv1a1.HTTPURLRewriteFilter{
+						Hostname: &egv1a1.HTTPHostnameModifier{
+							Type: egv1a1.PathRegexHTTPHostnameModifier,
+							PathRegex: &egv1a1.HostnamePathRegexRewrite{
+								Pattern:      "^/node/([0-9]+)/api.*",
+								Substitution: "backend-\\1.service.namespace.svc.cluster.local",
+							},
+						},
+					},
+				}
+			},
+			wantErrors: []string{},
+		},
+		{
+			desc: "invalid PathRegex substitution with control characters",
+			mutate: func(httproutefilter *egv1a1.HTTPRouteFilter) {
+				httproutefilter.Spec = egv1a1.HTTPRouteFilterSpec{
+					URLRewrite: &egv1a1.HTTPURLRewriteFilter{
+						Hostname: &egv1a1.HTTPHostnameModifier{
+							Type: egv1a1.PathRegexHTTPHostnameModifier,
+							PathRegex: &egv1a1.HostnamePathRegexRewrite{
+								Pattern:      "^/node/([0-9]+)/api.*",
+								Substitution: "backend-\\1.service\r\n.local",
+							},
+						},
+					},
+				}
+			},
+			wantErrors: []string{
+				"spec.urlRewrite.hostname.pathRegex.substitution in body should match '^[^\\r\\n\\x00]*$'",
+			},
+		},
+		{
+			desc: "Valid appendXForwardedHost false",
+			mutate: func(httproutefilter *egv1a1.HTTPRouteFilter) {
+				httproutefilter.Spec = egv1a1.HTTPRouteFilterSpec{
+					URLRewrite: &egv1a1.HTTPURLRewriteFilter{
+						Hostname: &egv1a1.HTTPHostnameModifier{
+							Type:   egv1a1.HeaderHTTPHostnameModifier,
+							Header: new("foo"),
+						},
+						AppendXForwardedHost: new(false),
+					},
+				}
+			},
+			wantErrors: []string{},
+		},
+		{
+			desc: "Valid appendXForwardedHost true",
+			mutate: func(httproutefilter *egv1a1.HTTPRouteFilter) {
+				httproutefilter.Spec = egv1a1.HTTPRouteFilterSpec{
+					URLRewrite: &egv1a1.HTTPURLRewriteFilter{
+						Hostname: &egv1a1.HTTPHostnameModifier{
+							Type:   egv1a1.HeaderHTTPHostnameModifier,
+							Header: new("foo"),
+						},
+						AppendXForwardedHost: new(true),
+					},
+				}
+			},
+			wantErrors: []string{},
+		},
+		{
+			desc: "invalid Header missing settings",
+			mutate: func(httproutefilter *egv1a1.HTTPRouteFilter) {
+				httproutefilter.Spec = egv1a1.HTTPRouteFilterSpec{
+					URLRewrite: &egv1a1.HTTPURLRewriteFilter{
+						Hostname: &egv1a1.HTTPHostnameModifier{
+							Type: egv1a1.HeaderHTTPHostnameModifier,
+						},
+					},
+				}
+			},
+			wantErrors: []string{
+				"spec.urlRewrite.hostname: Invalid value:",
+				": header must be specified for Header type",
+			},
+		},
+		{
+			desc: "invalid SetFromBackend type",
+			mutate: func(httproutefilter *egv1a1.HTTPRouteFilter) {
+				httproutefilter.Spec = egv1a1.HTTPRouteFilterSpec{
+					URLRewrite: &egv1a1.HTTPURLRewriteFilter{
+						Hostname: &egv1a1.HTTPHostnameModifier{
+							Type:   egv1a1.BackendHTTPHostnameModifier,
+							Header: new("foo"),
+						},
+					},
+				}
+			},
+			wantErrors: []string{
+				"spec.urlRewrite.hostname: Invalid value:",
+				": header must be nil if the type is not Header",
+			},
+		},
+		{
+			desc: "invalid PathRegex missing settings",
+			mutate: func(httproutefilter *egv1a1.HTTPRouteFilter) {
+				httproutefilter.Spec = egv1a1.HTTPRouteFilterSpec{
+					URLRewrite: &egv1a1.HTTPURLRewriteFilter{
+						Hostname: &egv1a1.HTTPHostnameModifier{
+							Type: egv1a1.PathRegexHTTPHostnameModifier,
+						},
+					},
+				}
+			},
+			wantErrors: []string{
+				"spec.urlRewrite.hostname: Invalid value:",
+				": pathRegex must be specified for PathRegex type",
+			},
+		},
+		{
+			desc: "invalid PathRegex with header",
+			mutate: func(httproutefilter *egv1a1.HTTPRouteFilter) {
+				httproutefilter.Spec = egv1a1.HTTPRouteFilterSpec{
+					URLRewrite: &egv1a1.HTTPURLRewriteFilter{
+						Hostname: &egv1a1.HTTPHostnameModifier{
+							Type:   egv1a1.PathRegexHTTPHostnameModifier,
+							Header: new("foo"),
+							PathRegex: &egv1a1.HostnamePathRegexRewrite{
+								Pattern:      "^/node/([0-9]+)/api.*",
+								Substitution: "backend-\\1.service.namespace.svc.cluster.local",
+							},
+						},
+					},
+				}
+			},
+			wantErrors: []string{
+				"spec.urlRewrite.hostname: Invalid value:",
+				": header must be nil if the type is not Header",
+			},
+		},
+		{
+			desc: "invalid Header with pathRegex",
+			mutate: func(httproutefilter *egv1a1.HTTPRouteFilter) {
+				httproutefilter.Spec = egv1a1.HTTPRouteFilterSpec{
+					URLRewrite: &egv1a1.HTTPURLRewriteFilter{
+						Hostname: &egv1a1.HTTPHostnameModifier{
+							Type:   egv1a1.HeaderHTTPHostnameModifier,
+							Header: new("foo"),
+							PathRegex: &egv1a1.HostnamePathRegexRewrite{
+								Pattern:      "^/node/([0-9]+)/api.*",
+								Substitution: "backend-\\1.service.namespace.svc.cluster.local",
+							},
+						},
+					},
+				}
+			},
+			wantErrors: []string{
+				"spec.urlRewrite.hostname: Invalid value:",
+				": pathRegex must be nil if the type is not PathRegex",
+			},
+		},
+		{
+			desc: "invalid Backend with pathRegex",
+			mutate: func(httproutefilter *egv1a1.HTTPRouteFilter) {
+				httproutefilter.Spec = egv1a1.HTTPRouteFilterSpec{
+					URLRewrite: &egv1a1.HTTPURLRewriteFilter{
+						Hostname: &egv1a1.HTTPHostnameModifier{
+							Type: egv1a1.BackendHTTPHostnameModifier,
+							PathRegex: &egv1a1.HostnamePathRegexRewrite{
+								Pattern:      "^/node/([0-9]+)/api.*",
+								Substitution: "backend-\\1.service.namespace.svc.cluster.local",
+							},
+						},
+					},
+				}
+			},
+			wantErrors: []string{
+				"spec.urlRewrite.hostname: Invalid value:",
+				": pathRegex must be nil if the type is not PathRegex",
+			},
+		},
+		{
+			desc: "invalid PathRegex missing pattern and substitution",
+			mutate: func(httproutefilter *egv1a1.HTTPRouteFilter) {
+				httproutefilter.Spec = egv1a1.HTTPRouteFilterSpec{
+					URLRewrite: &egv1a1.HTTPURLRewriteFilter{
+						Hostname: &egv1a1.HTTPHostnameModifier{
+							Type: egv1a1.PathRegexHTTPHostnameModifier,
+							PathRegex: &egv1a1.HostnamePathRegexRewrite{
+								Pattern:      "",
+								Substitution: "",
+							},
+						},
+					},
+				}
+			},
+			wantErrors: []string{
+				"spec.urlRewrite.hostname.pathRegex.pattern: Invalid value: \"\": spec.urlRewrite.hostname.pathRegex.pattern in body should be at least 1 chars long",
+			},
+		},
+		{
+			desc: "Valid DirectResponse with header add",
+			mutate: func(httproutefilter *egv1a1.HTTPRouteFilter) {
+				httproutefilter.Spec = egv1a1.HTTPRouteFilterSpec{
+					DirectResponse: &egv1a1.HTTPDirectResponseFilter{
+						StatusCode: new(200),
+						Header: &gwapiv1.HTTPHeaderFilter{
+							Add: []gwapiv1.HTTPHeader{
+								{Name: "X-Custom-Header", Value: "value"},
+							},
+						},
+					},
+				}
+			},
+			wantErrors: []string{},
+		},
+		{
+			desc: "Valid DirectResponse with header set",
+			mutate: func(httproutefilter *egv1a1.HTTPRouteFilter) {
+				httproutefilter.Spec = egv1a1.HTTPRouteFilterSpec{
+					DirectResponse: &egv1a1.HTTPDirectResponseFilter{
+						StatusCode: new(200),
+						Header: &gwapiv1.HTTPHeaderFilter{
+							Set: []gwapiv1.HTTPHeader{
+								{Name: "X-Custom-Header", Value: "value"},
+							},
+						},
+					},
+				}
+			},
+			wantErrors: []string{},
+		},
+		{
+			desc: "Invalid DirectResponse with header remove",
+			mutate: func(httproutefilter *egv1a1.HTTPRouteFilter) {
+				httproutefilter.Spec = egv1a1.HTTPRouteFilterSpec{
+					DirectResponse: &egv1a1.HTTPDirectResponseFilter{
+						StatusCode: new(200),
+						Header: &gwapiv1.HTTPHeaderFilter{
+							Remove: []string{"X-Header-To-Remove"},
+						},
+					},
+				}
+			},
+			wantErrors: []string{
+				"spec.directResponse.header: Invalid value:",
+				": header.remove is not supported for DirectResponse",
+			},
+		},
+		{
+			desc: "Valid BackendPriority with highest priority",
+			mutate: func(httproutefilter *egv1a1.HTTPRouteFilter) {
+				httproutefilter.Spec = egv1a1.HTTPRouteFilterSpec{
+					BackendPriority: new(int32(0)),
+				}
+			},
+			wantErrors: []string{},
+		},
+		{
+			desc: "Valid BackendPriority with max value",
+			mutate: func(httproutefilter *egv1a1.HTTPRouteFilter) {
+				httproutefilter.Spec = egv1a1.HTTPRouteFilterSpec{
+					BackendPriority: new(int32(128)),
+				}
+			},
+			wantErrors: []string{},
+		},
+		{
+			desc: "Invalid BackendPriority exceeding max value",
+			mutate: func(httproutefilter *egv1a1.HTTPRouteFilter) {
+				httproutefilter.Spec = egv1a1.HTTPRouteFilterSpec{
+					BackendPriority: new(int32(129)),
+				}
+			},
+			wantErrors: []string{
+				"spec.backendPriority: Invalid value: 129:",
+				"should be less than or equal to 128",
+			},
+		},
+		{
+			desc: "valid RequestMirror with Literal",
+			mutate: func(httproutefilter *egv1a1.HTTPRouteFilter) {
+				httproutefilter.Spec = egv1a1.HTTPRouteFilterSpec{
+					RequestMirror: &egv1a1.HTTPRequestMirrorFilter{
+						Hostname: &egv1a1.RequestMirrorHostnameModifier{
+							Type:    egv1a1.RequestMirrorHostnameModifierLiteral,
+							Literal: new(gwapiv1.PreciseHostname("mirror.example.internal")),
+						},
+					},
+				}
+			},
+			wantErrors: []string{},
+		},
+		{
+			desc: "valid RequestMirror with Backend",
+			mutate: func(httproutefilter *egv1a1.HTTPRouteFilter) {
+				httproutefilter.Spec = egv1a1.HTTPRouteFilterSpec{
+					RequestMirror: &egv1a1.HTTPRequestMirrorFilter{
+						Hostname: &egv1a1.RequestMirrorHostnameModifier{
+							Type: egv1a1.RequestMirrorHostnameModifierBackend,
+						},
+					},
+				}
+			},
+			wantErrors: []string{},
+		},
+		{
+			desc: "invalid RequestMirror Literal missing literal field",
+			mutate: func(httproutefilter *egv1a1.HTTPRouteFilter) {
+				httproutefilter.Spec = egv1a1.HTTPRouteFilterSpec{
+					RequestMirror: &egv1a1.HTTPRequestMirrorFilter{
+						Hostname: &egv1a1.RequestMirrorHostnameModifier{
+							Type: egv1a1.RequestMirrorHostnameModifierLiteral,
+						},
+					},
+				}
+			},
+			wantErrors: []string{
+				"spec.requestMirror.hostname: Invalid value:",
+				": literal must be specified for Literal type",
+			},
+		},
+		{
+			desc: "invalid RequestMirror Backend with literal set",
+			mutate: func(httproutefilter *egv1a1.HTTPRouteFilter) {
+				httproutefilter.Spec = egv1a1.HTTPRouteFilterSpec{
+					RequestMirror: &egv1a1.HTTPRequestMirrorFilter{
+						Hostname: &egv1a1.RequestMirrorHostnameModifier{
+							Type:    egv1a1.RequestMirrorHostnameModifierBackend,
+							Literal: new(gwapiv1.PreciseHostname("mirror.example.internal")),
+						},
+					},
+				}
+			},
+			wantErrors: []string{
+				"spec.requestMirror.hostname: Invalid value:",
+				": literal must be nil if the type is not Literal",
+			},
+		},
+		{
+			desc: "invalid RequestMirror Literal with spaces",
+			mutate: func(httproutefilter *egv1a1.HTTPRouteFilter) {
+				httproutefilter.Spec = egv1a1.HTTPRouteFilterSpec{
+					RequestMirror: &egv1a1.HTTPRequestMirrorFilter{
+						Hostname: &egv1a1.RequestMirrorHostnameModifier{
+							Type:    egv1a1.RequestMirrorHostnameModifierLiteral,
+							Literal: new(gwapiv1.PreciseHostname("invalid hostname")),
+						},
+					},
+				}
+			},
+			wantErrors: []string{
+				"spec.requestMirror.hostname.literal: Invalid value:",
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.desc, func(t *testing.T) {
+			httpRouteFilter := baseHTTPRouteFilter.DeepCopy()
+			httpRouteFilter.Name = fmt.Sprintf("hrf-%v", time.Now().UnixNano())
+
+			if tc.mutate != nil {
+				tc.mutate(httpRouteFilter)
+			}
+			err := c.Create(ctx, httpRouteFilter)
+
+			if tc.mutateStatus != nil {
+				tc.mutateStatus(httpRouteFilter)
+				err = c.Status().Update(ctx, httpRouteFilter)
+			}
+
+			if (len(tc.wantErrors) != 0) != (err != nil) {
+				t.Fatalf("Unexpected response while creating HTTPRouteFilter; got err=\n%v\n;want error=%v", err, tc.wantErrors)
+			}
+
+			var missingErrorStrings []string
+			for _, wantError := range tc.wantErrors {
+				if !strings.Contains(strings.ToLower(err.Error()), strings.ToLower(wantError)) {
+					missingErrorStrings = append(missingErrorStrings, wantError)
+				}
+			}
+			if len(missingErrorStrings) != 0 {
+				t.Errorf("Unexpected response while creating HTTPRouteFilter; got err=\n%v\n;missing strings within error=%q", err, missingErrorStrings)
+			}
+		})
+	}
+}
+
+func TestHTTPRouteFilterGRPCJSONTranscoder(t *testing.T) {
+	ctx := context.Background()
+	baseHTTPRouteFilter := egv1a1.HTTPRouteFilter{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "hrf",
+			Namespace: metav1.NamespaceDefault,
+		},
+		Spec: egv1a1.HTTPRouteFilterSpec{},
+	}
+
+	transcoder := func(ref gwapiv1.LocalObjectReference) *egv1a1.GRPCJSONTranscoder {
+		return &egv1a1.GRPCJSONTranscoder{
+			ProtoDescriptor: egv1a1.ProtoDescriptor{ValueRef: ref},
+			Services:        []string{"grpcecho.GrpcEcho"},
+		}
+	}
+
+	cases := []struct {
+		desc       string
+		mutate     func(hrf *egv1a1.HTTPRouteFilter)
+		wantErrors []string
+	}{
+		{
+			desc: "core ConfigMap is accepted",
+			mutate: func(hrf *egv1a1.HTTPRouteFilter) {
+				hrf.Spec.GRPCJSONTranscoder = transcoder(gwapiv1.LocalObjectReference{
+					Kind: "ConfigMap",
+					Name: "descriptor",
+				})
+			},
+			wantErrors: []string{},
+		},
+		{
+			desc: "explicit empty group is accepted",
+			mutate: func(hrf *egv1a1.HTTPRouteFilter) {
+				hrf.Spec.GRPCJSONTranscoder = transcoder(gwapiv1.LocalObjectReference{
+					Group: "",
+					Kind:  "ConfigMap",
+					Name:  "descriptor",
+				})
+			},
+			wantErrors: []string{},
+		},
+		{
+			desc: "non-core group is rejected",
+			mutate: func(hrf *egv1a1.HTTPRouteFilter) {
+				hrf.Spec.GRPCJSONTranscoder = transcoder(gwapiv1.LocalObjectReference{
+					Group: "apps",
+					Kind:  "ConfigMap",
+					Name:  "descriptor",
+				})
+			},
+			wantErrors: []string{"valueRef must refer to a core ConfigMap"},
+		},
+		{
+			desc: "non-ConfigMap kind is rejected",
+			mutate: func(hrf *egv1a1.HTTPRouteFilter) {
+				hrf.Spec.GRPCJSONTranscoder = transcoder(gwapiv1.LocalObjectReference{
+					Kind: "Secret",
+					Name: "descriptor",
+				})
+			},
+			wantErrors: []string{"valueRef must refer to a core ConfigMap"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.desc, func(t *testing.T) {
+			hrf := baseHTTPRouteFilter.DeepCopy()
+			hrf.Name = fmt.Sprintf("hrf-%v", time.Now().UnixNano())
+
+			tc.mutate(hrf)
+			err := c.Create(ctx, hrf)
+
+			if (len(tc.wantErrors) != 0) != (err != nil) {
+				t.Fatalf("Unexpected response while creating HTTPRouteFilter; got err=\n%v\n;want error=%v", err, tc.wantErrors)
+			}
+
+			var missingErrorStrings []string
+			for _, wantError := range tc.wantErrors {
+				if !strings.Contains(strings.ToLower(err.Error()), strings.ToLower(wantError)) {
+					missingErrorStrings = append(missingErrorStrings, wantError)
+				}
+			}
+			if len(missingErrorStrings) != 0 {
+				t.Errorf("Unexpected response while creating HTTPRouteFilter; got err=\n%v\n;missing strings within error=%q", err, missingErrorStrings)
+			}
+		})
+	}
+}

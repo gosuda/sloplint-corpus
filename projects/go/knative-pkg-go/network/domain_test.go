@@ -1,0 +1,131 @@
+/*
+Copyright 2019 The Knative Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package network
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestGetDomainName(t *testing.T) {
+	tests := []struct {
+		name       string
+		env        string
+		resolvConf string
+		want       string
+	}{{
+		name: "all good",
+		resolvConf: `
+nameserver 1.1.1.1
+search default.svc.abc.com svc.abc.com abc.com
+options ndots:5
+`,
+		want: "abc.com",
+	}, {
+		name: "env variable takes precedence over resolv.conf",
+		resolvConf: `
+nameserver 1.1.1.1
+search default.svc.abc.com svc.abc.com abc.com
+options ndots:5
+`,
+		env:  "mesh.net",
+		want: "mesh.net",
+	}, {
+		name:       "env variable used when resolv.conf is empty",
+		resolvConf: ``,
+		env:        "abc.com",
+		want:       "abc.com",
+	}, {
+		name: "all good with trailing dot",
+		resolvConf: `
+nameserver 1.1.1.1
+search default.svc.abc.com. svc.abc.com. abc.com.
+options ndots:5
+`,
+		want: "abc.com",
+	}, {
+		name: "missing search line",
+		resolvConf: `
+nameserver 1.1.1.1
+options ndots:5
+`,
+		want: defaultDomainName,
+	}, {
+		name: "non k8s resolv.conf format",
+		resolvConf: `
+nameserver 1.1.1.1
+search  abc.com xyz.com
+options ndots:5
+`,
+		want: defaultDomainName,
+	}}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv(clusterDomainEnvKey, tt.env)
+			got := getClusterDomainName(strings.NewReader(tt.resolvConf))
+			if got != tt.want {
+				t.Errorf("Test %s failed expected: %s but got: %s", tt.name, tt.want, got)
+			}
+		})
+	}
+}
+
+func TestGetDomainNameFromFile(t *testing.T) {
+	dir := t.TempDir()
+	resolvConf := filepath.Join(dir, "resolv.conf")
+	if err := os.WriteFile(resolvConf, []byte("search default.svc.abc.com svc.abc.com abc.com\n"), 0o600); err != nil {
+		t.Fatal("WriteFile() =", err)
+	}
+	missing := filepath.Join(dir, "missing")
+
+	tests := []struct {
+		name string
+		env  string
+		path string
+		want string
+	}{{
+		name: "resolv.conf",
+		path: resolvConf,
+		want: "abc.com",
+	}, {
+		name: "env variable takes precedence over resolv.conf",
+		env:  "mesh.net",
+		path: resolvConf,
+		want: "mesh.net",
+	}, {
+		name: "env variable used when resolv.conf is missing",
+		env:  "mesh.net",
+		path: missing,
+		want: "mesh.net",
+	}, {
+		name: "default when resolv.conf is missing",
+		path: missing,
+		want: defaultDomainName,
+	}}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv(clusterDomainEnvKey, tt.env)
+			if got := getClusterDomainNameFromFile(tt.path); got != tt.want {
+				t.Errorf("getClusterDomainNameFromFile() = %s, want: %s", got, tt.want)
+			}
+		})
+	}
+}

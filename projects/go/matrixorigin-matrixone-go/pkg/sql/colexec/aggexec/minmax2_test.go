@@ -1,0 +1,773 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package aggexec
+
+import (
+	"bytes"
+	"fmt"
+	"testing"
+
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/stretchr/testify/require"
+)
+
+func minMaxJSONBytes(t *testing.T, value any) []byte {
+	t.Helper()
+	bj, err := bytejson.CreateByteJSONWithCheck(value)
+	require.NoError(t, err)
+	encoded, err := bj.Marshal()
+	require.NoError(t, err)
+	return encoded
+}
+
+func TestMinMaxJSONUsesTypedComparisonAcrossBatchesAndNulls(t *testing.T) {
+	tests := []struct {
+		name   string
+		values []any
+		min    any
+		max    any
+	}{
+		{name: "numeric little endian", values: []any{int64(256), int64(1)}, min: int64(1), max: int64(256)},
+		{name: "numeric encodings", values: []any{float64(1), int64(256)}, min: float64(1), max: int64(256)},
+		{name: "zero before boolean", values: []any{false, int64(0)}, min: int64(0), max: false},
+		{name: "array element then length", values: []any{[]any{int64(0), int64(0)}, []any{int64(0)}}, min: []any{int64(0)}, max: []any{int64(0), int64(0)}},
+		{name: "json null before number", values: []any{int64(0), nil}, min: nil, max: int64(0)},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, aggID := range []int64{AggIdOfMin, AggIdOfMax} {
+				mp := mpool.MustNewZero()
+				input := vector.NewVec(types.T_json.ToType(), mp)
+				first := minMaxJSONBytes(t, tc.values[0])
+				second := minMaxJSONBytes(t, tc.values[1])
+				require.NoError(t, vector.AppendBytes(input, first, false, mp))
+				// A SQL NULL is not a JSON value and must not participate in the
+				// comparison. It is deliberately placed between two batches.
+				require.NoError(t, vector.AppendBytes(input, nil, true, mp))
+				agg := makeMinMaxExec(mp, aggID, aggID == AggIdOfMin, types.T_json.ToType())
+				require.NoError(t, agg.GroupGrow(1))
+				require.NoError(t, agg.BatchFill(0, []uint64{1, 1}, []*vector.Vector{input}))
+
+				secondInput := vector.NewVec(types.T_json.ToType(), mp)
+				require.NoError(t, vector.AppendBytes(secondInput, second, false, mp))
+				require.NoError(t, vector.AppendBytes(secondInput, minMaxJSONBytes(t, tc.values[0]), false, mp))
+				require.NoError(t, agg.BatchFill(0, []uint64{1, GroupNotMatched}, []*vector.Vector{secondInput}))
+
+				results, err := agg.Flush()
+				require.NoError(t, err)
+				require.Len(t, results, 1)
+				wantValue := tc.min
+				if aggID == AggIdOfMax {
+					wantValue = tc.max
+				}
+				want := minMaxJSONBytes(t, wantValue)
+				require.Equal(t, want, results[0].GetBytesAt(0))
+				results[0].Free(results[0].MPool())
+				agg.Free()
+				input.Free(mp)
+				secondInput.Free(mp)
+				require.Zero(t, mp.CurrNB())
+			}
+		})
+	}
+}
+
+func TestMinMaxJSONMergeAndExtraAdmission(t *testing.T) {
+	for _, aggID := range []int64{AggIdOfMin, AggIdOfMax} {
+		t.Run(fmt.Sprint(aggID), func(t *testing.T) {
+			mp := mpool.MustNewZero()
+			typ := types.T_json.ToType()
+			leftInput := vector.NewVec(typ, mp)
+			rightInput := vector.NewVec(typ, mp)
+			require.NoError(t, vector.AppendBytes(leftInput, minMaxJSONBytes(t, int64(256)), false, mp))
+			require.NoError(t, vector.AppendBytes(rightInput, minMaxJSONBytes(t, int64(1)), false, mp))
+			left := makeMinMaxExec(mp, aggID, aggID == AggIdOfMin, typ)
+			right := makeMinMaxExec(mp, aggID, aggID == AggIdOfMin, typ)
+			require.NoError(t, left.GroupGrow(1))
+			require.NoError(t, right.GroupGrow(1))
+			require.NoError(t, left.BulkFill(0, []*vector.Vector{leftInput}))
+			require.NoError(t, right.BulkFill(0, []*vector.Vector{rightInput}))
+			require.NoError(t, left.BatchMerge(right, 0, []uint64{1}))
+
+			leftResults, err := left.Flush()
+			require.NoError(t, err)
+			rightResults, err := right.Flush()
+			require.NoError(t, err)
+			wantLeft := minMaxJSONBytes(t, int64(1))
+			wantRight := minMaxJSONBytes(t, int64(1))
+			if aggID == AggIdOfMax {
+				wantLeft = minMaxJSONBytes(t, int64(256))
+				wantRight = minMaxJSONBytes(t, int64(1))
+			}
+			require.Equal(t, wantLeft, leftResults[0].GetBytesAt(0))
+			require.Equal(t, wantRight, rightResults[0].GetBytesAt(0))
+			leftResults[0].Free(mp)
+			rightResults[0].Free(mp)
+			left.Free()
+			right.Free()
+			leftInput.Free(mp)
+			rightInput.Free(mp)
+
+			for _, invalid := range [][]byte{nil, {}, {0xff}, {byte(bytejson.TpCodeArray), 1}} {
+				extraExec := makeMinMaxExec(mp, aggID, aggID == AggIdOfMin, typ)
+				require.Error(t, extraExec.SeedStatistics(invalid))
+				extraExec.Free()
+			}
+			for _, tc := range []struct {
+				name   string
+				mutate func([]byte)
+			}{
+				{name: "valid different payload", mutate: func(raw []byte) {
+					copy(raw, minMaxJSONBytes(t, int64(256)))
+				}},
+				{name: "invalid payload", mutate: func(raw []byte) {
+					raw[0] = 0xff
+				}},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					extra := minMaxJSONBytes(t, int64(1))
+					before := bytes.Clone(extra)
+					extraExec := makeMinMaxExec(mp, aggID, aggID == AggIdOfMin, typ)
+					require.NoError(t, extraExec.SeedStatistics(extra))
+					tc.mutate(extra)
+					require.NotEqual(t, before, extra,
+						"the caller mutation must change the submitted payload")
+					require.NoError(t, extraExec.GroupGrow(1))
+					results, err := extraExec.Flush()
+					require.NoError(t, err)
+					require.Equal(t, minMaxJSONBytes(t, int64(1)), results[0].GetBytesAt(0),
+						"the executor must retain its own validated copy")
+					results[0].Free(results[0].MPool())
+					extraExec.Free()
+				})
+			}
+			require.Zero(t, mp.CurrNB())
+		})
+	}
+}
+
+// This tests aggregate spill codec persistence, not operator disk spill/reload.
+func TestMinMaxJSONStableAndSpillCodecRoundTrip(t *testing.T) {
+	for _, aggID := range []int64{AggIdOfMin, AggIdOfMax} {
+		t.Run(fmt.Sprint(aggID), func(t *testing.T) {
+			mp := mpool.MustNewZero()
+			typ := types.T_json.ToType()
+			input := vector.NewVec(typ, mp)
+			initial := map[bool]any{true: int64(256), false: int64(1)}[aggID == AggIdOfMin]
+			values := []any{initial, false, nil}
+			for _, value := range values {
+				require.NoError(t, vector.AppendBytes(input, minMaxJSONBytes(t, value), false, mp))
+			}
+			// Keep a JSON null and a SQL NULL in the restored state. The latter
+			// must remain absent from the typed JSON comparison.
+			require.NoError(t, vector.AppendBytes(input, nil, true, mp))
+			source := makeMinMaxExec(mp, aggID, aggID == AggIdOfMin, typ)
+			require.NoError(t, source.GroupGrow(2))
+			require.NoError(t, source.BatchFill(0, []uint64{1, 2, 2, 2}, []*vector.Vector{input}))
+
+			var stable bytes.Buffer
+			require.NoError(t, source.SaveIntermediateResult(2, [][]uint8{{1, 1}}, &stable))
+			restored := makeMinMaxExec(mp, aggID, aggID == AggIdOfMin, typ)
+			require.NoError(t, restored.UnmarshalFromReader(bytes.NewReader(stable.Bytes()), mp))
+			stableFollowup := vector.NewVec(typ, mp)
+			followup := map[bool]any{true: int64(1), false: int64(256)}[aggID == AggIdOfMin]
+			require.NoError(t, vector.AppendBytes(stableFollowup, minMaxJSONBytes(t, followup), false, mp))
+			require.NoError(t, restored.BatchFill(0, []uint64{1}, []*vector.Vector{stableFollowup}))
+			stableResults, err := restored.Flush()
+			require.NoError(t, err)
+			require.Len(t, stableResults, 1)
+			require.Equal(t, minMaxJSONBytes(t, followup), stableResults[0].GetBytesAt(0))
+			require.Equal(t, minMaxJSONBytes(t, map[bool]any{true: nil, false: false}[aggID == AggIdOfMin]), stableResults[0].GetBytesAt(1))
+			stableResults[0].Free(mp)
+			restored.Free()
+			stableFollowup.Free(mp)
+
+			var spill bytes.Buffer
+			require.NoError(t, source.(SpillStateCodec).SaveSpillIntermediateRows(0, []int64{0, 1}, &spill))
+			spillTarget := makeMinMaxExec(mp, aggID, aggID == AggIdOfMin, typ)
+			require.NoError(t, spillTarget.(SpillStateCodec).UnmarshalSpillFromReader(bytes.NewReader(spill.Bytes()), mp))
+			spillFollowup := vector.NewVec(typ, mp)
+			require.NoError(t, vector.AppendBytes(spillFollowup, minMaxJSONBytes(t, followup), false, mp))
+			require.NoError(t, spillTarget.BatchFill(0, []uint64{1}, []*vector.Vector{spillFollowup}))
+			spillResults, err := spillTarget.Flush()
+			require.NoError(t, err)
+			require.Len(t, spillResults, 1)
+			require.Equal(t, minMaxJSONBytes(t, followup), spillResults[0].GetBytesAt(0))
+			require.Equal(t, minMaxJSONBytes(t, map[bool]any{true: nil, false: false}[aggID == AggIdOfMin]), spillResults[0].GetBytesAt(1))
+			spillResults[0].Free(mp)
+			spillTarget.Free()
+			spillFollowup.Free(mp)
+
+			source.Free()
+			input.Free(mp)
+			require.Zero(t, mp.CurrNB())
+		})
+	}
+}
+
+// The statistics seed is one group, built when the value arrives and freed at
+// Flush or Free; it is not charged to the account, which ends empty.
+func TestMinMaxJSONSeedWithAllocationAccount(t *testing.T) {
+	mp := mpool.MustNewZero()
+	registry, account, allocation := newTestAggregateAllocation(t)
+	extra := minMaxJSONBytes(t, int64(1))
+	exec, err := MakeGroupAgg(mp, AggIdOfMin, false, allocation, nil, types.T_json.ToType())
+	require.NoError(t, err)
+	require.NoError(t, exec.SeedStatistics(extra))
+	require.NoError(t, exec.GroupGrow(2))
+	results, err := exec.Flush()
+	require.NoError(t, err)
+	require.Equal(t, extra, results[0].GetBytesAt(0))
+	require.Equal(t, extra, results[0].GetBytesAt(1))
+	results[0].Free(results[0].MPool())
+	exec.Free()
+	require.NoError(t, exec.ClearAllocationAccount(allocation))
+	finishTestAggregateAllocation(t, registry, account)
+	require.Zero(t, mp.CurrNB())
+
+	// Free without Flush releases the seed too.
+	exec, err = MakeGroupAgg(mp, AggIdOfMax, false, nil, nil, types.T_json.ToType())
+	require.NoError(t, err)
+	require.NoError(t, exec.SeedStatistics(extra))
+	exec.Free()
+	require.Zero(t, mp.CurrNB())
+}
+
+func TestMinMaxJSONFixtureOrder(t *testing.T) {
+	inputs := []string{
+		`{"key10":"value1","key2":"value2"}`,
+		`{"key1":"@#$_%^&*()!@","key123456":223}`,
+		`{"芝士面包":"12abc","key_56":78.90}`,
+		`{"":"","12_key":"中文mo"}`,
+		`{"a 1":"b 1","13key4":"中文mo"}`,
+		`{"d1":"2020-10-09","d2":"2019-08-20 12:30:00"}`,
+		`{"d1":[true,false]}`,
+		`{}`,
+		`{"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee":"1234567890000000000000000000000000000000000000000000000","uuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuu":["aaaaaaaaaaaaaaaaaaaaaaa11111111111111111111111111111111111111"]}`,
+	}
+	var min, max bytejson.ByteJson
+	for i, text := range inputs {
+		value, err := bytejson.ParseFromString(text)
+		require.NoError(t, err)
+		if i == 0 || bytejson.CompareByteJson(value, min) < 0 {
+			min = value
+		}
+		if i == 0 || bytejson.CompareByteJson(value, max) > 0 {
+			max = value
+		}
+	}
+	minText, err := min.MarshalJSON()
+	require.NoError(t, err)
+	maxText, err := max.MarshalJSON()
+	require.NoError(t, err)
+	require.JSONEq(t, `{}`, string(minText))
+	require.JSONEq(t, `{"key_56":78.9,"芝士面包":"12abc"}`, string(maxText))
+}
+
+func TestTextMinMaxUsesGeneralCICollation(t *testing.T) {
+	values := []string{"a", "b", "c", "E", "C", "D"}
+	testCases := []struct {
+		name    string
+		oid     types.T
+		charset uint8
+		legacy  bool
+		aggID   int64
+		expect  string
+	}{
+		{name: "char min", oid: types.T_char, aggID: AggIdOfMin, expect: "a"},
+		{name: "char max", oid: types.T_char, aggID: AggIdOfMax, expect: "E"},
+		{name: "varchar min", oid: types.T_varchar, aggID: AggIdOfMin, expect: "a"},
+		{name: "varchar max", oid: types.T_varchar, aggID: AggIdOfMax, expect: "E"},
+		{name: "text min", oid: types.T_text, aggID: AggIdOfMin, expect: "a"},
+		{name: "text max", oid: types.T_text, aggID: AggIdOfMax, expect: "E"},
+		{name: "varchar binary collation min", oid: types.T_varchar, charset: types.CharsetUTF8MB4Bin, aggID: AggIdOfMin, expect: "C"},
+		{name: "varchar binary collation max", oid: types.T_varchar, charset: types.CharsetUTF8MB4Bin, aggID: AggIdOfMax, expect: "c"},
+		{name: "legacy varchar min", oid: types.T_varchar, legacy: true, aggID: AggIdOfMin, expect: "C"},
+		{name: "legacy varchar max", oid: types.T_varchar, legacy: true, aggID: AggIdOfMax, expect: "c"},
+		{name: "binary min", oid: types.T_binary, aggID: AggIdOfMin, expect: "C"},
+		{name: "binary max", oid: types.T_binary, aggID: AggIdOfMax, expect: "c"},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			mp := mpool.MustNewZero()
+			typ := types.New(tc.oid, 10, 0)
+			if tc.charset != types.CharsetLegacy || tc.legacy {
+				typ = types.NewWithCharset(tc.oid, 10, 0, tc.charset)
+			}
+			vec := vector.NewVec(typ, mp)
+			for _, value := range values {
+				require.NoError(t, vector.AppendBytes(vec, []byte(value), false, mp))
+			}
+			defer vec.Free(mp)
+
+			agg := makeMinMaxExec(mp, tc.aggID, tc.aggID == AggIdOfMin, typ)
+			require.NoError(t, agg.GroupGrow(1))
+			require.NoError(t, agg.BulkFill(0, []*vector.Vector{vec}))
+
+			results, err := agg.Flush()
+			require.NoError(t, err)
+			require.Len(t, results, 1)
+			require.Equal(t, tc.expect, string(results[0].GetBytesAt(0)))
+
+			agg.Free()
+			for _, result := range results {
+				result.Free(result.MPool())
+			}
+		})
+	}
+}
+
+func TestTextMinMaxGeneralCIWeights(t *testing.T) {
+	mp := mpool.MustNewZero()
+	comp := textOrderCompare(textOrderGeneralCI, types.New(types.T_varchar, 10, 0))
+	require.Zero(t, mp.CurrNB())
+
+	require.Zero(t, comp([]byte("A"), []byte("a")))
+	require.Zero(t, comp([]byte("å"), []byte("a")))
+	require.Positive(t, comp([]byte("ａ"), []byte("a")))
+	require.Zero(t, comp([]byte("a "), []byte("a")))
+	require.Zero(t, comp([]byte("ß"), []byte("s")))
+	require.Negative(t, comp([]byte("ß"), []byte("ss")))
+	require.Negative(t, comp([]byte("中"), []byte("文")))
+	require.Zero(t, comp([]byte("😜"), []byte("😃")))
+	require.Positive(t, comp([]byte{0xff}, []byte{0xfe}))
+}
+
+func TestTextMinMaxUTF8mb4BinUsesPadSpace(t *testing.T) {
+	space := []byte("a ")
+	nul := []byte{'a', 0}
+
+	// Raw byte order places the trailing space after NUL. PAD SPACE removes
+	// that space first, so the ordering reverses rather than merely selecting a
+	// different representative from an equal pair.
+	require.Positive(t, bytes.Compare(space, nul))
+	require.Negative(t, compareUTF8mb4Bin(space, nul))
+	require.Zero(t, compareUTF8mb4Bin([]byte("a  "), []byte("a")))
+
+	testCases := []struct {
+		name    string
+		charset uint8
+		aggID   int64
+		expect  []byte
+	}{
+		{name: "utf8mb4_bin min", charset: types.CharsetUTF8MB4Bin, aggID: AggIdOfMin, expect: space},
+		{name: "utf8mb4_bin max", charset: types.CharsetUTF8MB4Bin, aggID: AggIdOfMax, expect: nul},
+		{name: "binary text remains raw", charset: types.CharsetBinary, aggID: AggIdOfMin, expect: nul},
+		{name: "legacy text remains raw", charset: types.CharsetLegacy, aggID: AggIdOfMin, expect: nul},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			mp := mpool.MustNewZero()
+			typ := types.NewWithCharset(types.T_varchar, 10, 0, tc.charset)
+			vec := vector.NewVec(typ, mp)
+			require.NoError(t, vector.AppendBytes(vec, space, false, mp))
+			require.NoError(t, vector.AppendBytes(vec, nul, false, mp))
+			defer vec.Free(mp)
+
+			agg := makeMinMaxExec(mp, tc.aggID, tc.aggID == AggIdOfMin, typ)
+			defer agg.Free()
+			require.NoError(t, agg.GroupGrow(1))
+			require.NoError(t, agg.BulkFill(0, []*vector.Vector{vec}))
+
+			results, err := agg.Flush()
+			require.NoError(t, err)
+			require.Len(t, results, 1)
+			defer results[0].Free(results[0].MPool())
+			require.Equal(t, tc.expect, results[0].GetBytesAt(0))
+		})
+	}
+}
+
+// The malformed-UTF-8 transitivity oracle for the shared comparator lives in
+// pkg/common/collation (TestCompareGeneralCIMalformedUTF8IsTransitive); the
+// min/max-specific weight contract stays in TestTextMinMaxGeneralCIWeights.
+func TestTextMaxGeneralCIDoesNotExpandSharpS(t *testing.T) {
+	mp := mpool.MustNewZero()
+	typ := types.New(types.T_varchar, 10, 0)
+	vec := vector.NewVec(typ, mp)
+	defer vec.Free(mp)
+	for _, value := range []string{"ß", "ss"} {
+		require.NoError(t, vector.AppendBytes(vec, []byte(value), false, mp))
+	}
+
+	agg := makeMinMaxExec(mp, AggIdOfMax, false, typ)
+	defer agg.Free()
+	require.NoError(t, agg.GroupGrow(1))
+	require.NoError(t, agg.BulkFill(0, []*vector.Vector{vec}))
+
+	results, err := agg.Flush()
+	require.NoError(t, err)
+	require.Len(t, results, 1)
+	defer results[0].Free(results[0].MPool())
+	require.Equal(t, "ss", string(results[0].GetBytesAt(0)))
+}
+
+func TestTextMinMaxGeneralCIMerge(t *testing.T) {
+	testCases := []struct {
+		name   string
+		aggID  int64
+		expect string
+	}{
+		{name: "min", aggID: AggIdOfMin, expect: "a"},
+		{name: "max", aggID: AggIdOfMax, expect: "E"},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			mp := mpool.MustNewZero()
+			typ := types.New(types.T_varchar, 10, 0)
+			newInput := func(values ...string) *vector.Vector {
+				vec := vector.NewVec(typ, mp)
+				for _, value := range values {
+					require.NoError(t, vector.AppendBytes(vec, []byte(value), false, mp))
+				}
+				return vec
+			}
+
+			leftVec := newInput("C", "E")
+			rightVec := newInput("a", "c")
+			defer leftVec.Free(mp)
+			defer rightVec.Free(mp)
+
+			left := makeMinMaxExec(mp, tc.aggID, tc.aggID == AggIdOfMin, typ)
+			right := makeMinMaxExec(mp, tc.aggID, tc.aggID == AggIdOfMin, typ)
+			defer left.Free()
+			defer right.Free()
+
+			require.NoError(t, left.GroupGrow(1))
+			require.NoError(t, right.GroupGrow(1))
+			require.NoError(t, left.BulkFill(0, []*vector.Vector{leftVec}))
+			require.NoError(t, right.BulkFill(0, []*vector.Vector{rightVec}))
+			require.NoError(t, left.BatchMerge(right, 0, []uint64{1}))
+
+			results, err := left.Flush()
+			require.NoError(t, err)
+			require.Len(t, results, 1)
+			defer results[0].Free(results[0].MPool())
+			require.Equal(t, tc.expect, string(results[0].GetBytesAt(0)))
+		})
+	}
+}
+
+func TestMinMaxMergePreservesSourceContract(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		typ  types.Type
+		want any
+		fill func(*testing.T, *vector.Vector, *mpool.MPool, int)
+		read func(*vector.Vector) any
+	}{
+		{
+			name: "fixed",
+			typ:  types.T_int64.ToType(),
+			want: int64(7),
+			fill: func(t *testing.T, vec *vector.Vector, mp *mpool.MPool, value int) {
+				require.NoError(t, vector.AppendFixed(vec, int64(value), false, mp))
+			},
+			read: func(vec *vector.Vector) any {
+				return vector.MustFixedColWithTypeCheck[int64](vec)[0]
+			},
+		},
+		{
+			name: "bytes",
+			typ:  types.T_varchar.ToType(),
+			want: "7",
+			fill: func(t *testing.T, vec *vector.Vector, mp *mpool.MPool, value int) {
+				require.NoError(t, vector.AppendBytes(vec, []byte(fmt.Sprint(value)), false, mp))
+			},
+			read: func(vec *vector.Vector) any {
+				return string(vec.GetBytesAt(0))
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			mp := mpool.MustNewZero()
+			makeState := func(value int) AggFuncExec {
+				input := vector.NewVec(test.typ, mp)
+				test.fill(t, input, mp, value)
+				agg := makeMinMaxExec(mp, AggIdOfMax, false, test.typ)
+				require.NoError(t, agg.GroupGrow(1))
+				require.NoError(t, agg.Fill(0, 0, []*vector.Vector{input}))
+				input.Free(mp)
+				return agg
+			}
+
+			destination, source := makeState(3), makeState(7)
+			require.True(t, MergePreservesSource(source))
+			require.NoError(t, destination.BatchMerge(source, 0, []uint64{1}))
+			require.NoError(t, destination.BatchMerge(source, 0, []uint64{1}))
+
+			sourceResult, err := source.Flush()
+			require.NoError(t, err)
+			require.Equal(t, test.want, test.read(sourceResult[0]))
+			destinationResult, err := destination.Flush()
+			require.NoError(t, err)
+			require.Equal(t, test.want, test.read(destinationResult[0]))
+
+			sourceResult[0].Free(mp)
+			destinationResult[0].Free(mp)
+			source.Free()
+			destination.Free()
+			require.Zero(t, mp.CurrNB())
+		})
+	}
+}
+
+func mustParseAggDecimal256(t *testing.T, value string, scale int32) types.Decimal256 {
+	t.Helper()
+	dec, err := types.ParseDecimal256(value, 65, scale)
+	require.NoError(t, err)
+	return dec
+}
+
+func TestDecimal256MinMax(t *testing.T) {
+	mp := mpool.MustNewZero()
+	typ := types.New(types.T_decimal256, 65, 4)
+	values := []types.Decimal256{
+		mustParseAggDecimal256(t, "12.3412", 4),
+		mustParseAggDecimal256(t, "-9.8765", 4),
+		mustParseAggDecimal256(t, "7.7777", 4),
+	}
+
+	vec := vector.NewVec(typ, mp)
+	for _, value := range values {
+		require.NoError(t, vector.AppendFixed(vec, value, false, mp))
+	}
+	defer vec.Free(mp)
+
+	testCases := []struct {
+		name   string
+		aggID  int64
+		expect types.Decimal256
+	}{
+		{
+			name:   "min",
+			aggID:  AggIdOfMin,
+			expect: mustParseAggDecimal256(t, "-9.8765", 4),
+		},
+		{
+			name:   "max",
+			aggID:  AggIdOfMax,
+			expect: mustParseAggDecimal256(t, "12.3412", 4),
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			agg := makeMinMaxExec(mp, tc.aggID, tc.aggID == AggIdOfMin, typ)
+			require.NoError(t, agg.GroupGrow(1))
+			require.NoError(t, agg.BulkFill(0, []*vector.Vector{vec}))
+
+			results, err := agg.Flush()
+			require.NoError(t, err)
+			require.Len(t, results, 1)
+			require.Equal(t, tc.expect, vector.MustFixedColNoTypeCheck[types.Decimal256](results[0])[0])
+
+			agg.Free()
+			for _, result := range results {
+				result.Free(result.MPool())
+			}
+		})
+	}
+}
+
+func TestMinMaxFixedBatchSkipsNullAndBroadcastsConst(t *testing.T) {
+	mp := mpool.MustNewZero()
+	agg := makeMinMaxExec(mp, AggIdOfMin, true, types.T_int64.ToType())
+	require.NoError(t, agg.GroupGrow(2))
+
+	seed := vector.NewVec(types.T_int64.ToType(), mp)
+	require.NoError(t, vector.AppendFixed(seed, int64(10), false, mp))
+	require.NoError(t, agg.BatchFill(0, []uint64{1}, []*vector.Vector{seed}))
+
+	input := vector.NewVec(types.T_int64.ToType(), mp)
+	require.NoError(t, vector.AppendFixed(input, int64(5), false, mp))
+	require.NoError(t, vector.AppendFixed(input, int64(0), true, mp))
+	require.NoError(t, agg.BatchFill(0, []uint64{1, 2}, []*vector.Vector{input}))
+
+	constant, err := vector.NewConstFixed(types.T_int64.ToType(), int64(3), 2, mp)
+	require.NoError(t, err)
+	require.NoError(t, agg.BatchFill(0, []uint64{1, 2}, []*vector.Vector{constant}))
+
+	results, err := agg.Flush()
+	require.NoError(t, err)
+	for row := range 2 {
+		require.Equal(t, int64(3), vector.GetFixedAtNoTypeCheck[int64](results[0], row))
+	}
+	results[0].Free(results[0].MPool())
+	agg.Free()
+	seed.Free(mp)
+	input.Free(mp)
+	constant.Free(mp)
+	require.Zero(t, mp.CurrNB())
+}
+
+func TestMinMaxFixedBatchOverflowSlots(t *testing.T) {
+	mp := mpool.MustNewZero()
+	const groupsCount = 256
+	input := vector.NewVec(types.T_int64.ToType(), mp)
+	groups := make([]uint64, groupsCount)
+	for row := range groupsCount {
+		require.NoError(t, vector.AppendFixed(input, int64(10), false, mp))
+		groups[row] = uint64(row + 1)
+	}
+	agg := makeMinMaxExec(mp, AggIdOfMin, true, types.T_int64.ToType())
+	require.NoError(t, agg.GroupGrow(groupsCount))
+	require.NoError(t, agg.BatchFill(0, groups, []*vector.Vector{input}))
+
+	for row := range groupsCount {
+		vector.MustFixedColNoTypeCheck[int64](input)[row] = 5
+	}
+	require.NoError(t, agg.BatchFill(0, groups, []*vector.Vector{input}))
+	require.NoError(t, agg.BatchFill(0, groups, []*vector.Vector{input}))
+
+	results, err := agg.Flush()
+	require.NoError(t, err)
+	for row := range groupsCount {
+		require.Equal(t, int64(5), vector.GetFixedAtNoTypeCheck[int64](results[0], row))
+	}
+	results[0].Free(results[0].MPool())
+	agg.Free()
+	input.Free(mp)
+	require.Zero(t, mp.CurrNB())
+}
+
+func TestMinMaxExtraWinsAndLosses(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		typ       types.Type
+		input     any
+		extra     any
+		want      any
+		appendVal func(*vector.Vector, any, *mpool.MPool) error
+	}{
+		{name: "fixed wins", typ: types.T_int64.ToType(), input: int64(5), extra: int64(3), want: int64(3),
+			appendVal: func(vec *vector.Vector, value any, mp *mpool.MPool) error {
+				return vector.AppendFixed(vec, value.(int64), false, mp)
+			}},
+		{name: "fixed loses", typ: types.T_int64.ToType(), input: int64(5), extra: int64(7), want: int64(5),
+			appendVal: func(vec *vector.Vector, value any, mp *mpool.MPool) error {
+				return vector.AppendFixed(vec, value.(int64), false, mp)
+			}},
+		{name: "bytes wins", typ: types.T_text.ToType(), input: []byte("5"), extra: []byte("3"), want: []byte("3"),
+			appendVal: func(vec *vector.Vector, value any, mp *mpool.MPool) error {
+				return vector.AppendBytes(vec, value.([]byte), false, mp)
+			}},
+		{name: "bytes loses", typ: types.T_text.ToType(), input: []byte("5"), extra: []byte("7"), want: []byte("5"),
+			appendVal: func(vec *vector.Vector, value any, mp *mpool.MPool) error {
+				return vector.AppendBytes(vec, value.([]byte), false, mp)
+			}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			mp := mpool.MustNewZero()
+			input := vector.NewVec(test.typ, mp)
+			require.NoError(t, test.appendVal(input, test.input, mp))
+			agg := makeMinMaxExec(mp, AggIdOfMin, true, test.typ)
+			require.NoError(t, agg.GroupGrow(1))
+			require.NoError(t, agg.BulkFill(0, []*vector.Vector{input}))
+			require.NoError(t, agg.SeedStatistics(test.extra))
+			results, err := agg.Flush()
+			require.NoError(t, err)
+			if test.typ.IsVarlen() {
+				require.Equal(t, test.want, results[0].GetBytesAt(0))
+			} else {
+				require.Equal(t, test.want, vector.GetFixedAtNoTypeCheck[int64](results[0], 0))
+			}
+			results[0].Free(results[0].MPool())
+			agg.Free()
+			input.Free(mp)
+			require.Zero(t, mp.CurrNB())
+		})
+	}
+}
+
+func TestMinMaxExtraPopulatesEmptyGroups(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		typ   types.Type
+		extra any
+		want  any
+	}{
+		{name: "fixed", typ: types.T_int64.ToType(), extra: int64(7), want: int64(7)},
+		{name: "bytes", typ: types.T_text.ToType(), extra: []byte("seven"), want: []byte("seven")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mp := mpool.MustNewZero()
+			agg := makeMinMaxExec(mp, AggIdOfMin, true, tc.typ)
+			require.NoError(t, agg.GroupGrow(2))
+			require.NoError(t, agg.SeedStatistics(tc.extra))
+			results, err := agg.Flush()
+			require.NoError(t, err)
+			require.Equal(t, 2, results[0].Length())
+			for row := range 2 {
+				require.False(t, results[0].IsNull(uint64(row)))
+				if tc.typ.IsVarlen() {
+					require.Equal(t, tc.want, results[0].GetBytesAt(row))
+				} else {
+					require.Equal(t, tc.want,
+						vector.GetFixedAtNoTypeCheck[int64](results[0], row))
+				}
+			}
+			results[0].Free(results[0].MPool())
+			agg.Free()
+			require.Zero(t, mp.CurrNB())
+		})
+	}
+}
+
+func TestMinMaxJSONLegacyByteExecutorCounterexample(t *testing.T) {
+	for _, id := range []int64{AggIdOfMin, AggIdOfMax} {
+		mp := mpool.MustNewZero()
+		input := vector.NewVec(types.T_json.ToType(), mp)
+		for _, value := range []int64{1, 256} {
+			require.NoError(t, vector.AppendBytes(input, minMaxJSONBytes(t, value), false, mp))
+		}
+		legacy, err := newGroupAggExec(mp, id,
+			bytesMinMaxDef(types.T_json.ToType(), id == AggIdOfMin, bytes.Compare), false)
+		require.NoError(t, err)
+		require.NoError(t, legacy.GroupGrow(1))
+		require.NoError(t, legacy.BulkFill(0, []*vector.Vector{input}))
+		result, err := legacy.Flush()
+		require.NoError(t, err)
+		want := int64(256)
+		if id == AggIdOfMax {
+			want = 1
+		}
+		require.Equal(t, minMaxJSONBytes(t, want), result[0].GetBytesAt(0))
+		result[0].Free(result[0].MPool())
+		legacy.Free()
+		input.Free(mp)
+		require.Zero(t, mp.CurrNB())
+	}
+}
+
+// makeMinMaxExec builds a MIN or MAX executor under any aggregate id.
+func makeMinMaxExec(mp *mpool.MPool, id int64, isMin bool, param types.Type) AggFuncExec {
+	def, err := minMaxDef([]types.Type{param}, isMin)
+	if err != nil {
+		panic(err)
+	}
+	exec, err := newGroupAggExec(mp, id, def, false)
+	if err != nil {
+		panic(err)
+	}
+	return exec
+}

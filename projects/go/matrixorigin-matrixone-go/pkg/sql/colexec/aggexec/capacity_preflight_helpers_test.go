@@ -1,0 +1,103 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package aggexec
+
+import (
+	"math"
+	"testing"
+
+	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/stretchr/testify/require"
+)
+
+func TestCapacityPreflightMetadataHelperBoundaries(t *testing.T) {
+	var areaNeeds [hashmap.UnitLimit]vectorAreaChunkCapacity
+	areaCount := 0
+	require.NoError(t, addVectorAreaCapacity(
+		&areaNeeds, &areaCount, 0, -1, []byte("ignored")))
+	require.NoError(t, addVectorAreaCapacity(
+		&areaNeeds, &areaCount, 0, 0, []byte("inline")))
+	long := make([]byte, types.VarlenaInlineSize+1)
+	require.NoError(t, addVectorAreaCapacity(
+		&areaNeeds, &areaCount, 0, 0, long))
+	require.NoError(t, addVectorAreaCapacity(
+		&areaNeeds, &areaCount, 0, 0, long))
+	require.Equal(t, 1, areaCount)
+	areaNeeds[0].bytes[0] = math.MaxInt
+	require.ErrorIs(t, addVectorAreaCapacity(
+		&areaNeeds, &areaCount, 0, 0, long), mpool.ErrAllocationAllocatorLimit)
+	areaCount = len(areaNeeds)
+	require.ErrorIs(t, addVectorAreaCapacity(
+		&areaNeeds, &areaCount, 1, 0, long), mpool.ErrAllocationAccountInvalid)
+
+	require.True(t, typesEqual(nil, nil))
+	require.False(t, typesEqual([]types.Type{types.T_int64.ToType()}, nil))
+	require.False(t, typesEqual(
+		[]types.Type{types.T_int64.ToType()},
+		[]types.Type{types.T_uint64.ToType()}))
+
+}
+
+func TestCapacityPreflightHelperApplicationAndJSONPaths(t *testing.T) {
+	mp := mpool.MustNewZero()
+	registry, account, allocation := newTestAggregateAllocation(t)
+	makeExec := func(id int64, params ...types.Type) GroupAggFuncExec {
+		exec, err := MakeGroupAgg(mp, id, false, allocation, nil, params...)
+		require.NoError(t, err)
+		SyncAggregatorsToChunkSize([]AggFuncExec{exec}, AggBatchSize)
+		return exec
+	}
+
+	anyAggregate := makeExec(AggIdOfAny, types.T_varchar.ToType())
+	require.NoError(t, anyAggregate.GroupGrow(1))
+	base := anyAggregate.(aggregateBaseCarrier).aggregateBase()
+	var areaNeeds [hashmap.UnitLimit]vectorAreaChunkCapacity
+	areaNeeds[0] = vectorAreaChunkCapacity{chunk: 0}
+	areaNeeds[0].bytes[0] = types.VarlenaInlineSize + 1
+	require.NoError(t, base.applyVectorAreaCapacity(&areaNeeds, 1))
+	areaNeeds[0].chunk = 9
+	require.ErrorIs(t, base.applyVectorAreaCapacity(&areaNeeds, 1),
+		mpool.ErrAllocationAccountInvariant)
+	areaNeeds[0].chunk = 0
+	areaNeeds[0].bytes[1] = 1
+	require.ErrorIs(t, base.applyVectorAreaCapacity(&areaNeeds, 1),
+		mpool.ErrAllocationAccountInvariant)
+
+	jsonExec := makeExec(AggIdOfJsonArrayAgg, types.T_json.ToType())
+	require.NoError(t, jsonExec.GroupGrow(1))
+	jsonValue, err := bytejson.CreateByteJSONWithCheck(map[string]any{"k": "v"})
+	require.NoError(t, err)
+	encoded, err := jsonValue.Marshal()
+	require.NoError(t, err)
+	jsonVec := vector.NewVec(types.T_json.ToType(), mp)
+	require.NoError(t, vector.AppendBytes(jsonVec, encoded, false, mp))
+	size, err := jsonAggregateValueEncoder(jsonVec, nil, false).Size(0)
+	require.NoError(t, err)
+	require.Positive(t, size)
+	err = validatePreflightVectors([]*vector.Vector{nil}, 0, 1)
+	require.ErrorIs(t, err, mpool.ErrAllocationAccountInvalid)
+
+	jsonVec.Free(mp)
+	for _, exec := range []GroupAggFuncExec{anyAggregate, jsonExec} {
+		exec.Free()
+		require.NoError(t, exec.ClearAllocationAccount(allocation))
+	}
+	finishTestAggregateAllocation(t, registry, account)
+	require.Zero(t, mp.CurrNB())
+}

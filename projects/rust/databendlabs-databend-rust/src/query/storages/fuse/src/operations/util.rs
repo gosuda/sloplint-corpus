@@ -1,0 +1,138 @@
+// Copyright 2021 Datafuse Labs
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use backoff::ExponentialBackoff;
+use backoff::ExponentialBackoffBuilder;
+use databend_common_catalog::table_context::TableContext;
+use databend_common_exception::ErrorCode;
+use databend_common_exception::Result;
+use databend_common_expression::ColumnId;
+use databend_common_expression::TableSchemaRef;
+use databend_common_license::license::Feature;
+use databend_common_license::license_manager::LicenseManagerSwitch;
+use databend_storages_common_table_meta::meta::BlockMeta;
+use databend_storages_common_table_meta::meta::ColumnMeta;
+use databend_storages_common_table_meta::meta::SingleColumnMeta;
+use tokio::sync::OwnedSemaphorePermit;
+use tokio::sync::Semaphore;
+
+const OCC_DEFAULT_BACKOFF_INIT_DELAY_MS: Duration = Duration::from_millis(5);
+const OCC_DEFAULT_BACKOFF_MAX_DELAY_MS: Duration = Duration::from_millis(20 * 1000);
+const OCC_DEFAULT_BACKOFF_MAX_ELAPSED_MS: Duration = Duration::from_millis(120 * 1000);
+
+#[inline]
+pub fn set_backoff(
+    init_retry_delay: Option<Duration>,
+    max_retry_delay: Option<Duration>,
+    max_retry_elapsed: Option<Duration>,
+) -> ExponentialBackoff {
+    // The initial retry delay in millisecond. By default,  it is 5 ms.
+    let init_delay = init_retry_delay.unwrap_or(OCC_DEFAULT_BACKOFF_INIT_DELAY_MS);
+
+    // The maximum back off delay in millisecond, once the retry interval reaches this value, it stops increasing.
+    // By default, it is 20 seconds.
+    let max_delay = max_retry_delay.unwrap_or(OCC_DEFAULT_BACKOFF_MAX_DELAY_MS);
+
+    // The maximum elapsed time after the occ starts, beyond which there will be no more retries.
+    // By default, it is 2 minutes
+    let max_elapsed = max_retry_elapsed.unwrap_or(OCC_DEFAULT_BACKOFF_MAX_ELAPSED_MS);
+
+    // TODO(xuanwo): move to backon instead.
+    //
+    // To simplify the settings, using fixed common values for randomization_factor and multiplier
+    ExponentialBackoffBuilder::new()
+        .with_initial_interval(init_delay)
+        .with_max_interval(max_delay)
+        .with_randomization_factor(0.5)
+        .with_multiplier(2.0)
+        .with_max_elapsed_time(Some(max_elapsed))
+        .build()
+}
+
+pub fn column_parquet_metas(
+    file_meta: &parquet::file::metadata::ParquetMetaData,
+    schema: &TableSchemaRef,
+) -> Result<HashMap<ColumnId, ColumnMeta>> {
+    // currently we use one group only
+    let num_row_groups = file_meta.row_groups().len();
+    if num_row_groups != 1 {
+        return Err(ErrorCode::ParquetFileInvalid(format!(
+            "invalid parquet file, expects only one row group, but got {}",
+            num_row_groups
+        )));
+    }
+    // use `to_leaf_column_ids` instead of `to_column_ids` to handle nested type column ids.
+    let column_ids = schema.to_leaf_column_ids();
+    let row_group = &file_meta.row_groups()[0];
+    // Make sure that schema and row_group has the same number column, or else it is a panic error.
+    assert_eq!(column_ids.len(), row_group.columns().len());
+    let mut col_metas = HashMap::with_capacity(row_group.columns().len());
+    for (idx, chunk_meta) in row_group.columns().iter().enumerate() {
+        let (offset, len) = chunk_meta.byte_range();
+        let res = SingleColumnMeta {
+            offset,
+            len,
+            num_values: chunk_meta.num_values() as u64,
+        };
+        // use column id as key instead of index
+        let column_id = column_ids[idx];
+        col_metas.insert(column_id, ColumnMeta::Parquet(res));
+    }
+    Ok(col_metas)
+}
+
+#[async_backtrace::framed]
+pub async fn acquire_task_permit(
+    io_request_semaphore: Arc<Semaphore>,
+) -> Result<OwnedSemaphorePermit> {
+    let permit = io_request_semaphore.acquire_owned().await.map_err(|e| {
+        ErrorCode::Internal("unexpected, io request semaphore is closed. {}")
+            .add_message_back(e.to_string())
+    })?;
+    Ok(permit)
+}
+
+/// Rejects a split block in an operation that does not support it yet, instead of letting it
+/// read the block as a legacy block, which would fill every column with its default value.
+pub fn ensure_legacy_block(block_meta: &BlockMeta, operation: &str) -> Result<()> {
+    if block_meta.is_split() {
+        return Err(ErrorCode::Unimplemented(format!(
+            "{operation} does not support block {}, which stores its columns in column groups",
+            block_meta.location.0
+        )));
+    }
+    Ok(())
+}
+
+/// Check the shared access gate for table-ref operations.
+pub fn check_table_ref_access(ctx: &dyn TableContext) -> Result<()> {
+    if !ctx
+        .get_settings()
+        .get_enable_experimental_table_ref()
+        .unwrap_or_default()
+    {
+        return Err(ErrorCode::Unimplemented(
+            "Table ref is an experimental feature, `set enable_experimental_table_ref=1` to use this feature",
+        ));
+    }
+
+    LicenseManagerSwitch::instance()
+        .check_enterprise_enabled(ctx.get_license_key(), Feature::TableRef)?;
+
+    Ok(())
+}

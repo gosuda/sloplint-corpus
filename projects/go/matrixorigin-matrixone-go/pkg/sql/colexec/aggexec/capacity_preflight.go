@@ -1,0 +1,1855 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package aggexec
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"math"
+	"slices"
+
+	"github.com/cespare/xxhash/v2"
+	"github.com/matrixorigin/matrixone/pkg/common/arenaskl"
+	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
+	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
+)
+
+type aggregateBaseCarrier interface {
+	aggregateBase() *aggExec
+}
+
+func (ae *aggExec) aggregateBase() *aggExec { return ae }
+
+// The default preflight covers fixed-vector aggregates and the generic saved
+// argument arena used by ordinary DISTINCT aggregates. Concrete varlen-state
+// aggregates override it because only they know which candidates actually
+// publish a new value.
+func (ae *aggExec) PreflightBatchFill(
+	offset int,
+	groups []uint64,
+	vectors []*vector.Vector,
+) error {
+	if ae == nil || ae.allocation == nil {
+		return nil
+	}
+	if len(groups) > hashmap.UnitLimit {
+		return mpool.ErrAllocationAccountInvalid
+	}
+	if ae.saveArg {
+		return ae.preflightBatchFillArgs(offset, groups, vectors, ae.isDistinct)
+	}
+	for _, typ := range ae.stateTypes {
+		if typ.IsVarlen() {
+			return mpool.ErrAllocationAccountInvariant
+		}
+	}
+	return nil
+}
+
+func (ae *aggExec) PreflightBatchMerge(
+	next AggFuncExec,
+	offset int,
+	groups []uint64,
+) error {
+	if ae == nil || ae.allocation == nil {
+		return nil
+	}
+	if len(groups) > hashmap.UnitLimit {
+		return mpool.ErrAllocationAccountInvalid
+	}
+	otherCarrier, ok := next.(aggregateBaseCarrier)
+	if !ok || otherCarrier.aggregateBase() == nil {
+		return moerr.NewInternalErrorNoCtx("aggregate merge source has no base state")
+	}
+	if ae.saveArg {
+		return ae.preflightBatchMergeArgs(
+			otherCarrier.aggregateBase(), offset, groups)
+	}
+	for _, typ := range ae.stateTypes {
+		if typ.IsVarlen() {
+			return mpool.ErrAllocationAccountInvariant
+		}
+	}
+	return nil
+}
+
+type argumentChunkCapacity struct {
+	chunk         int
+	arenaConsumed uint64
+	arenaRequired uint64
+	scratch       int
+	legacyScratch int
+}
+
+func addArgumentChunkCapacity(
+	needs *[hashmap.UnitLimit]argumentChunkCapacity,
+	count *int,
+	chunk int,
+	key []byte,
+) error {
+	return addArgumentChunkCapacityWithValue(
+		needs, count, chunk, key, 0)
+}
+
+func addArgumentChunkCapacityWithValue(
+	needs *[hashmap.UnitLimit]argumentChunkCapacity,
+	count *int,
+	chunk int,
+	key []byte,
+	valueSize int,
+) error {
+	if len(key) > math.MaxUint32 || valueSize < 0 || valueSize > math.MaxUint32 {
+		return mpool.ErrAllocationAccountInvalid
+	}
+	plan := arenaskl.MakeAddPlan(key)
+	consumed, _, ok := plan.ArenaFootprint(
+		uint32(len(key)), uint32(valueSize))
+	if !ok {
+		return mpool.ErrAllocationAllocatorLimit
+	}
+	for i := 0; i < *count; i++ {
+		if needs[i].chunk != chunk {
+			continue
+		}
+		if needs[i].arenaConsumed > math.MaxUint64-consumed {
+			return mpool.ErrAllocationAllocatorLimit
+		}
+		needs[i].arenaConsumed += consumed
+		trailing := arenaskl.MaxNodeTrailingSize()
+		if needs[i].arenaConsumed > math.MaxUint64-trailing {
+			return mpool.ErrAllocationAllocatorLimit
+		}
+		needs[i].arenaRequired = max(
+			needs[i].arenaRequired,
+			needs[i].arenaConsumed+trailing,
+		)
+		needs[i].scratch = max(needs[i].scratch, len(key))
+		return nil
+	}
+	if *count >= len(needs) {
+		return mpool.ErrAllocationAccountInvalid
+	}
+	needs[*count] = argumentChunkCapacity{
+		chunk:         chunk,
+		arenaConsumed: consumed,
+		arenaRequired: consumed + arenaskl.MaxNodeTrailingSize(),
+		scratch:       len(key),
+	}
+	*count = *count + 1
+	return nil
+}
+
+func addLegacyScratchCapacity(
+	needs *[hashmap.UnitLimit]argumentChunkCapacity,
+	count int,
+	chunk int,
+	size int,
+) error {
+	if size < 0 || size > math.MaxUint32 {
+		return mpool.ErrAllocationAccountInvalid
+	}
+	for i := 0; i < count; i++ {
+		if needs[i].chunk == chunk {
+			needs[i].legacyScratch = max(needs[i].legacyScratch, size)
+			return nil
+		}
+	}
+	return mpool.ErrAllocationAccountInvariant
+}
+
+func (ae *aggExec) applyArgumentChunkCapacity(
+	needs *[hashmap.UnitLimit]argumentChunkCapacity,
+	count int,
+) error {
+	for i := 0; i < count; i++ {
+		need := needs[i]
+		state := ae.preflightStateAt(need.chunk)
+		if state == nil {
+			return mpool.ErrAllocationAccountInvariant
+		}
+		if err := state.preflightArgumentCapacity(
+			ae.mp, need.arenaRequired, need.scratch, need.legacyScratch); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (ag *aggState) preflightArgumentCapacity(
+	mp *mpool.MPool,
+	additionalArenaRequired uint64,
+	scratch int,
+	legacyScratch int,
+) error {
+	if ag == nil || ag.allocation == nil || ag.argSkl == nil {
+		return mpool.ErrAllocationAccountInvariant
+	}
+	if scratch > 0 {
+		if _, err := ag.resizeArgScratch(mp, scratch); err != nil {
+			return err
+		}
+	}
+	if legacyScratch > 0 {
+		if _, err := ag.resizeLegacyValueScratch(mp, legacyScratch); err != nil {
+			return err
+		}
+	}
+	arena := ag.argSkl.Arena()
+	used := uint64(arena.Size())
+	if used > math.MaxUint32 || additionalArenaRequired > math.MaxUint32-used {
+		return mpool.ErrAllocationAllocatorLimit
+	}
+	required := used + additionalArenaRequired
+	if required <= uint64(arena.Capacity()) {
+		return nil
+	}
+
+	capacity, err := nextArgumentArenaCapacity(
+		uint64(len(ag.argbuf)), required)
+	if err != nil {
+		return err
+	}
+	fallbackCapacity, err := nextLinearArgumentArenaCapacity(
+		uint64(len(ag.argbuf)), required)
+	if err != nil {
+		return err
+	}
+	if ag.boundedArgumentGrowth {
+		capacity, err = nextBoundedArgumentArenaCapacity(
+			uint64(len(ag.argbuf)), required)
+		if err != nil {
+			return err
+		}
+		fallbackCapacity = capacity
+	}
+	// Geometric growth is speculative spare capacity. Clamp both candidates to
+	// the physical single-allocation limit before admission so crossing that
+	// boundary neither logs a failed oversized allocation nor rejects a smaller
+	// arena that still satisfies required.
+	maxAllocation := mpool.MaxAllocationSize()
+	if maxAllocation <= 0 || required > uint64(maxAllocation) {
+		return mpool.ErrAllocationAllocatorLimit
+	}
+	capacity = min(capacity, uint64(maxAllocation))
+	fallbackCapacity = min(fallbackCapacity, uint64(maxAllocation))
+	next, err := ag.allocation.allocArgumentArena(mp, int(capacity))
+	if err != nil && capacity != fallbackCapacity &&
+		mpool.IsRetryableAllocationCapacity(err) {
+		// Geometric growth keeps repeated relocation linear in the final state
+		// size, but the old arena remains charged until relocation publishes.
+		// Under memory pressure, retain the former chunked-growth availability
+		// envelope instead of failing a query solely because of speculative
+		// spare capacity.
+		next, err = ag.allocation.allocArgumentArena(mp, int(fallbackCapacity))
+	}
+	if err != nil {
+		return err
+	}
+	if err = ag.argSkl.GrowArena(next); err != nil {
+		mp.Free(next)
+		return err
+	}
+	old := ag.argbuf
+	ag.argbuf = next
+	mp.Free(old)
+	return nil
+}
+
+func nextBoundedArgumentArenaCapacity(current, required uint64) (uint64, error) {
+	if required <= current {
+		return current, nil
+	}
+	if current > math.MaxUint32 || required > math.MaxUint32 {
+		return 0, mpool.ErrAllocationAllocatorLimit
+	}
+	const quantum = uint64(64 * 1024)
+	missing := required - current
+	steps := (missing + quantum - 1) / quantum
+	if steps > (math.MaxUint32-current)/quantum {
+		return 0, mpool.ErrAllocationAllocatorLimit
+	}
+	capacity := current + steps*quantum
+	if capacity < required || capacity > uint64(math.MaxInt) {
+		return 0, mpool.ErrAllocationAllocatorLimit
+	}
+	return capacity, nil
+}
+
+func nextArgumentArenaCapacity(current, required uint64) (uint64, error) {
+	if required <= current {
+		return current, nil
+	}
+	if current > math.MaxUint32 || required > math.MaxUint32 {
+		return 0, mpool.ErrAllocationAllocatorLimit
+	}
+	capacity := current
+	for capacity < required {
+		grow := max(capacity, uint64(kAggArgArenaSize))
+		if grow > math.MaxUint32-capacity {
+			capacity = math.MaxUint32
+		} else {
+			capacity += grow
+		}
+		if capacity == math.MaxUint32 && capacity < required {
+			return 0, mpool.ErrAllocationAllocatorLimit
+		}
+	}
+	if capacity > uint64(math.MaxInt) {
+		return 0, mpool.ErrAllocationAllocatorLimit
+	}
+	return capacity, nil
+}
+
+func nextLinearArgumentArenaCapacity(current, required uint64) (uint64, error) {
+	if required <= current {
+		return current, nil
+	}
+	if current > math.MaxUint32 || required > math.MaxUint32 {
+		return 0, mpool.ErrAllocationAllocatorLimit
+	}
+	missing := required - current
+	chunk := uint64(kAggArgArenaSize)
+	steps := (missing + chunk - 1) / chunk
+	grow := steps * chunk
+	capacity := uint64(math.MaxUint32)
+	if grow <= math.MaxUint32-current {
+		capacity = current + grow
+	}
+	if capacity < required || capacity > uint64(math.MaxInt) {
+		return 0, mpool.ErrAllocationAllocatorLimit
+	}
+	return capacity, nil
+}
+
+func validatePreflightVectors(
+	vectors []*vector.Vector,
+	offset int,
+	rows int,
+) error {
+	if offset < 0 || rows < 0 || rows > hashmap.UnitLimit {
+		return mpool.ErrAllocationAccountInvalid
+	}
+	for _, vec := range vectors {
+		if !vec.CoversLogicalRows(offset, rows) {
+			return mpool.ErrAllocationAccountInvalid
+		}
+	}
+	return nil
+}
+
+func preflightPhysicalRow(vec *vector.Vector, logicalRow int) (int, error) {
+	if vec == nil || logicalRow < 0 ||
+		!vec.CoversLogicalRows(logicalRow, 1) {
+		return 0, mpool.ErrAllocationAccountInvalid
+	}
+	if vec.IsConst() {
+		return 0, nil
+	}
+	return logicalRow, nil
+}
+
+func (ae *aggExec) preflightStateAt(chunk int) *aggState {
+	if ae == nil || chunk < 0 {
+		return nil
+	}
+	if chunk < len(ae.state) {
+		return &ae.state[chunk]
+	}
+	standby := chunk - len(ae.state)
+	if standby < 0 || standby >= len(ae.standby) {
+		return nil
+	}
+	return &ae.standby[standby]
+}
+
+func (ae *aggExec) validatePreflightTarget(
+	group uint64,
+) (int, uint16, *aggState, error) {
+	if group == GroupNotMatched {
+		return 0, 0, nil, nil
+	}
+	index := group - 1
+	x, y := ae.getXY(index)
+	state := ae.preflightStateAt(x)
+	if state == nil || int(y) >= int(state.capacity) {
+		return 0, 0, nil, mpool.ErrAllocationAccountInvariant
+	}
+	return x, y, state, nil
+}
+
+func preflightArgumentRowsEqual(
+	vectors []*vector.Vector,
+	left int,
+	right int,
+) (bool, error) {
+	for _, vec := range vectors {
+		leftRow, err := preflightPhysicalRow(vec, left)
+		if err != nil {
+			return false, err
+		}
+		rightRow, err := preflightPhysicalRow(vec, right)
+		if err != nil {
+			return false, err
+		}
+		leftNull := vec.IsNull(uint64(leftRow))
+		rightNull := vec.IsNull(uint64(rightRow))
+		if leftNull || rightNull {
+			return leftNull && rightNull, nil
+		}
+		if !distinctArgumentRowsEqual(vec, leftRow, rightRow) {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+const distinctArgumentBatchSlots = hashmap.UnitLimit * 2
+const distinctArgumentLinearLimit = 8
+
+// distinctFixedPreflightPlan accumulates the exact number of new fixed-width
+// DISTINCT keys for each state touched by one immutable work unit. The index
+// cannot publish reservations while preflight is running: preflight may be
+// retried, and a reservation would either leak into a failed BatchFill or make
+// the result depend on how many times the caller asked for admission. Keeping
+// the plan local lets us admit the table and its per-group log once, for the
+// complete candidate set, before publication starts.
+type distinctFixedPreflightPlan struct {
+	chunks [distinctArgumentBatchSlots]int
+	counts [distinctArgumentBatchSlots]uint64
+	count  int
+}
+
+// distinctFixedAdmissionPlan carries the exact publication decision from
+// PreflightBatchFill to the immediately following BatchFill.  The group
+// operator invokes those methods back-to-back for one immutable work unit; by
+// retaining the already-decoded values here, BatchFill need not probe the
+// resident index a second time.  The plan is deliberately bounded by
+// hashmap.UnitLimit and is invalidated on every new preflight or consumption.
+type distinctFixedAdmissionPlan struct {
+	offset  int
+	length  int
+	vec     *vector.Vector
+	groups  [hashmap.UnitLimit]uint64
+	values  [hashmap.UnitLimit]uint64
+	publish [hashmap.UnitLimit]bool
+	valid   bool
+}
+
+func (plan *distinctFixedAdmissionPlan) reset() {
+	if plan == nil {
+		return
+	}
+	plan.offset = 0
+	plan.length = 0
+	plan.vec = nil
+	plan.valid = false
+	clear(plan.groups[:])
+	clear(plan.values[:])
+	clear(plan.publish[:])
+}
+
+func (plan *distinctFixedAdmissionPlan) matches(
+	offset int,
+	groups []uint64,
+	vec *vector.Vector,
+) bool {
+	if plan == nil || !plan.valid || plan.offset != offset ||
+		plan.length != len(groups) || plan.vec != vec ||
+		len(groups) > len(plan.groups) {
+		return false
+	}
+	return slices.Equal(plan.groups[:len(groups)], groups)
+}
+
+func (plan *distinctFixedPreflightPlan) add(chunk int) error {
+	return plan.addN(chunk, 1)
+}
+
+func (plan *distinctFixedPreflightPlan) addN(chunk int, n uint64) error {
+	if plan == nil || chunk < 0 {
+		return mpool.ErrAllocationAccountInvalid
+	}
+	if n == 0 {
+		return nil
+	}
+	for i := 0; i < plan.count; i++ {
+		if plan.chunks[i] != chunk {
+			continue
+		}
+		if plan.counts[i] > math.MaxUint64-n {
+			return mpool.ErrAllocationAllocatorLimit
+		}
+		plan.counts[i] += n
+		return nil
+	}
+	if plan.count >= len(plan.chunks) {
+		return mpool.ErrAllocationAccountInvalid
+	}
+	plan.chunks[plan.count] = chunk
+	plan.counts[plan.count] = n
+	plan.count++
+	return nil
+}
+
+func (plan *distinctFixedPreflightPlan) apply(ae *aggExec) error {
+	if plan == nil || plan.count == 0 {
+		return nil
+	}
+	if ae == nil {
+		return mpool.ErrAllocationAccountInvariant
+	}
+	for i := 0; i < plan.count; i++ {
+		state := ae.preflightStateAt(plan.chunks[i])
+		if state == nil || !state.distinctFixedDeferred {
+			return mpool.ErrAllocationAccountInvariant
+		}
+		if err := state.distinctIndex.ensureCapacityFor(
+			ae.mp, ae.allocation, plan.counts[i]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// disableEmptyDistinctFixedStates releases an unpublished optional index when
+// its account cannot admit the next work unit. A state with published fixed
+// keys cannot be switched in place: its deferred representation has no
+// skiplist entries to migrate. Such a state must be spilled/replaced by the
+// caller instead of silently losing its membership set. Empty states are safe
+// to fall back to the original skiplist implementation and let the normal
+// preflight retry decide whether that path fits.
+func (ae *aggExec) disableEmptyDistinctFixedStates() bool {
+	if ae == nil {
+		return false
+	}
+	disabled := false
+	disable := func(state *aggState) {
+		if state == nil || !state.distinctFixedDeferred ||
+			state.distinctIndex.count != 0 {
+			return
+		}
+		state.distinctIndex.free(ae.mp)
+		state.distinctKeyWidth = 0
+		state.distinctFixedDeferred = false
+		disabled = true
+	}
+	for i := range ae.state {
+		disable(&ae.state[i])
+	}
+	for i := range ae.standby {
+		disable(&ae.standby[i])
+	}
+	return disabled
+}
+
+// distinctArgumentLinearBatch keeps the low-cardinality path hash-free. Most
+// duplicate-heavy batches find a representative after one or two exact
+// comparisons, avoiding both hashing large payloads and clearing the larger
+// open-addressing table below.
+type distinctArgumentLinearBatch struct {
+	rows  [distinctArgumentLinearLimit]uint16
+	count uint16
+}
+
+func (batch *distinctArgumentLinearBatch) seen(
+	groups []uint64,
+	vectors []*vector.Vector,
+	offset int,
+	row int,
+) (bool, error) {
+	// Cardinality one is the common duplicate-heavy case. Keep its control
+	// flow as short as the former scan over earlier rows: one group check and
+	// one exact comparison, without entering the representative loop.
+	if batch.count > 0 {
+		earlier := int(batch.rows[0])
+		if groups[earlier] == groups[row] {
+			equal, err := preflightArgumentRowsEqual(
+				vectors, offset+earlier, offset+row)
+			if err != nil {
+				return false, err
+			}
+			if equal {
+				return true, nil
+			}
+		}
+	}
+	for i := uint16(1); i < batch.count; i++ {
+		earlier := int(batch.rows[i])
+		if groups[earlier] != groups[row] {
+			continue
+		}
+		equal, err := preflightArgumentRowsEqual(
+			vectors, offset+earlier, offset+row)
+		if err != nil {
+			return false, err
+		}
+		if equal {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (batch *distinctArgumentLinearBatch) insertUnique(row int) bool {
+	if batch.count == distinctArgumentLinearLimit {
+		return false
+	}
+	batch.rows[batch.count] = uint16(row)
+	batch.count++
+	return true
+}
+
+// distinctArgumentBatch suppresses duplicate candidates inside one immutable
+// preflight work unit. The table is deliberately fixed-size: UnitLimit bounds
+// the input at 256 rows, so twice as many open-addressing slots keep the load
+// factor at or below 50% without row-frequency allocation.
+type distinctArgumentBatch struct {
+	rows   [distinctArgumentBatchSlots]uint16
+	hashes [distinctArgumentBatchSlots]uint64
+}
+
+func distinctArgumentRowHash(
+	group uint64,
+	vectors []*vector.Vector,
+	logicalRow int,
+	scratch []byte,
+) (uint64, error) {
+	// Start from the target group because DISTINCT is scoped to one aggregate
+	// group. Hash combination preserves column boundaries for multi-argument
+	// DISTINCT; full row comparison below remains the collision oracle.
+	hash := group * 0x9e3779b97f4a7c15
+	for _, vec := range vectors {
+		row, err := preflightPhysicalRow(vec, logicalRow)
+		if err != nil {
+			return 0, err
+		}
+		typ := *vec.GetType()
+		var value []byte
+		switch typ.Oid {
+		case types.T_float32:
+			values := vector.MustFixedColNoTypeCheck[float32](vec)
+			bits := distinctFloat32KeyBits(values[row], typ.Scale)
+			var encoded [4]byte
+			binary.LittleEndian.PutUint32(encoded[:], bits)
+			value = encoded[:]
+		case types.T_float64:
+			values := vector.MustFixedColNoTypeCheck[float64](vec)
+			bits := distinctFloat64KeyBits(values[row])
+			var encoded [8]byte
+			binary.LittleEndian.PutUint64(encoded[:], bits)
+			value = encoded[:]
+		case types.T_char:
+			value = keycodec.CanonicalCharValue(vec.GetRawBytesAt(row))
+		case types.T_json, types.T_array_float32, types.T_array_float64,
+			types.T_array_bf16, types.T_array_float16, types.T_array_float8, types.T_array_float4:
+			scratch = keycodec.AppendCanonicalValue(
+				scratch[:0], typ, vec.GetRawBytesAt(row))
+			value = scratch
+		default:
+			value = vec.GetRawBytesAt(row)
+		}
+		hash = keycodec.HashCombine(hash, xxhash.Sum64(value))
+	}
+	return hash, nil
+}
+
+func (batch *distinctArgumentBatch) seenOrInsert(
+	groups []uint64,
+	vectors []*vector.Vector,
+	offset int,
+	row int,
+	scratchArgs ...[]byte,
+) (bool, error) {
+	if batch == nil || row < 0 || row >= len(groups) || len(groups) > hashmap.UnitLimit {
+		return false, mpool.ErrAllocationAccountInvalid
+	}
+	var scratch []byte
+	if len(scratchArgs) > 0 {
+		scratch = scratchArgs[0]
+	}
+	hash, err := distinctArgumentRowHash(
+		groups[row], vectors, offset+row, scratch)
+	if err != nil {
+		return false, err
+	}
+	const mask = distinctArgumentBatchSlots - 1
+	for slot := int(hash & uint64(mask)); ; slot = (slot + 1) & mask {
+		encodedRow := batch.rows[slot]
+		if encodedRow == 0 {
+			batch.rows[slot] = uint16(row + 1)
+			batch.hashes[slot] = hash
+			return false, nil
+		}
+		earlier := int(encodedRow - 1)
+		if batch.hashes[slot] != hash || groups[earlier] != groups[row] {
+			continue
+		}
+		equal, err := preflightArgumentRowsEqual(
+			vectors, offset+earlier, offset+row)
+		if err != nil {
+			return false, err
+		}
+		if equal {
+			return true, nil
+		}
+	}
+}
+
+// seenOrInsertHashed is seenOrInsert for a caller that hashes its rows
+// itself: equal(earlier) compares row with an earlier row of the same group
+// and the same hash.
+func (batch *distinctArgumentBatch) seenOrInsertHashed(
+	groups []uint64,
+	row int,
+	hash uint64,
+	equal func(earlier int) (bool, error),
+) (bool, error) {
+	if row < 0 || row >= len(groups) || len(groups) > hashmap.UnitLimit {
+		return false, mpool.ErrAllocationAccountInvalid
+	}
+	const mask = distinctArgumentBatchSlots - 1
+	for slot := int(hash & uint64(mask)); ; slot = (slot + 1) & mask {
+		encodedRow := batch.rows[slot]
+		if encodedRow == 0 {
+			batch.rows[slot] = uint16(row + 1)
+			batch.hashes[slot] = hash
+			return false, nil
+		}
+		earlier := int(encodedRow - 1)
+		if batch.hashes[slot] != hash || groups[earlier] != groups[row] {
+			continue
+		}
+		same, err := equal(earlier)
+		if err != nil {
+			return false, err
+		}
+		if same {
+			return true, nil
+		}
+	}
+}
+
+func (ae *aggExec) distinctArgumentHashScratch(
+	group uint64,
+	vectors []*vector.Vector,
+	logicalRow int,
+) ([]byte, error) {
+	_, _, state, err := ae.validatePreflightTarget(group)
+	if err != nil {
+		return nil, err
+	}
+	if state == nil {
+		return nil, mpool.ErrAllocationAccountInvariant
+	}
+	maxSize := 0
+	for _, vec := range vectors {
+		row, err := preflightPhysicalRow(vec, logicalRow)
+		if err != nil {
+			return nil, err
+		}
+		if vec.IsNull(uint64(row)) || !canonicalValueNeedsScratch(*vec.GetType()) {
+			continue
+		}
+		size := keycodec.CanonicalValueSize(
+			*vec.GetType(), vec.GetRawBytesAt(row))
+		if size > maxSize {
+			maxSize = size
+		}
+	}
+	if maxSize == 0 {
+		return nil, nil
+	}
+	return state.resizeArgScratch(ae.mp, maxSize)
+}
+
+func (ag *aggState) preparePreflightArgumentKey(
+	mp *mpool.MPool,
+	y uint16,
+	vectors []*vector.Vector,
+	logicalRow int,
+	payload int,
+	distinct bool,
+	ordinal uint32,
+) ([]byte, error) {
+	header := kAggArgPrefixSz
+	if !distinct {
+		header += kAggArgOrdinalSz
+	}
+	if ag == nil || ag.argSkl == nil || payload < 0 ||
+		payload > math.MaxInt-header {
+		return nil, mpool.ErrAllocationAccountInvalid
+	}
+	key, err := ag.resizeArgScratch(mp, header+payload)
+	if err != nil {
+		return nil, err
+	}
+	binary.BigEndian.PutUint16(key[:kAggArgPrefixSz], y)
+	if !distinct {
+		binary.BigEndian.PutUint32(key[kAggArgPrefixSz:header], ordinal)
+	}
+	off := header
+	if len(vectors) == 1 {
+		row, err := preflightPhysicalRow(vectors[0], logicalRow)
+		if err != nil {
+			return nil, err
+		}
+		raw := vectors[0].GetRawBytesAt(row)
+		if distinct {
+			if copied := copyCanonicalDistinctArgument(
+				key[off:], vectors[0], row); copied != payload {
+				return nil, mpool.ErrAllocationAccountInvariant
+			}
+		} else {
+			copy(key[off:], raw)
+		}
+	} else {
+		for _, vec := range vectors {
+			row, err := preflightPhysicalRow(vec, logicalRow)
+			if err != nil {
+				return nil, err
+			}
+			raw := vec.GetRawBytesAt(row)
+			valueSize := len(raw)
+			if distinct {
+				valueSize = canonicalDistinctArgumentKeySize(vec, row)
+			}
+			binary.BigEndian.PutUint32(key[off:], uint32(valueSize))
+			off += 4
+			if distinct {
+				if copied := copyCanonicalDistinctArgument(
+					key[off:], vec, row); copied != valueSize {
+					return nil, mpool.ErrAllocationAccountInvariant
+				}
+			} else {
+				copy(key[off:], raw)
+			}
+			off += valueSize
+		}
+	}
+	return key, nil
+}
+
+type argumentTargetProgress struct {
+	chunk int
+	row   uint16
+	added uint32
+}
+
+func nextArgumentOrdinal(
+	progress *[hashmap.UnitLimit]argumentTargetProgress,
+	count *int,
+	chunk int,
+	row uint16,
+	base uint32,
+) (uint32, error) {
+	for i := 0; i < *count; i++ {
+		if progress[i].chunk != chunk || progress[i].row != row {
+			continue
+		}
+		if progress[i].added == math.MaxUint32-base {
+			return 0, mpool.ErrAllocationAllocatorLimit
+		}
+		ordinal := base + progress[i].added
+		progress[i].added++
+		return ordinal, nil
+	}
+	if *count >= len(progress) {
+		return 0, mpool.ErrAllocationAccountInvalid
+	}
+	progress[*count] = argumentTargetProgress{
+		chunk: chunk,
+		row:   row,
+		added: 1,
+	}
+	*count++
+	return base, nil
+}
+
+func (ae *aggExec) preflightBatchFillArgs(
+	offset int,
+	groups []uint64,
+	vectors []*vector.Vector,
+	distinct bool,
+) error {
+	if len(vectors) == 0 || len(vectors) != len(ae.argTypes) {
+		return mpool.ErrAllocationAccountInvalid
+	}
+	if err := validatePreflightVectors(vectors, offset, len(groups)); err != nil {
+		return err
+	}
+	if distinct {
+		return ae.preflightDistinctBatchFillArgs(offset, groups, vectors)
+	}
+	if ae.denseArgs {
+		return ae.preflightDenseFill(offset, groups, vectors[0])
+	}
+	if len(vectors) == 1 {
+		return ae.preflightNonDistinctSingleBatchFillArg(
+			offset, groups, vectors)
+	}
+	return ae.preflightNonDistinctBatchFillArgs(offset, groups, vectors)
+}
+
+func (ae *aggExec) preflightNonDistinctSingleBatchFillArg(
+	offset int,
+	groups []uint64,
+	vectors []*vector.Vector,
+) error {
+	vec := vectors[0]
+	var needs [hashmap.UnitLimit]argumentChunkCapacity
+	needCount := 0
+	var progress [hashmap.UnitLimit]argumentTargetProgress
+	progressCount := 0
+	const header = kAggArgPrefixSz + kAggArgOrdinalSz
+	for i, group := range groups {
+		if group == GroupNotMatched {
+			continue
+		}
+		x, y, state, err := ae.validatePreflightTarget(group)
+		if err != nil {
+			return err
+		}
+		logicalRow := offset + i
+		row, err := preflightPhysicalRow(vec, logicalRow)
+		if err != nil {
+			return err
+		}
+		if vec.IsNull(uint64(row)) {
+			continue
+		}
+		payload := len(vec.GetRawBytesAt(row))
+		if payload > math.MaxInt-header {
+			return mpool.ErrAllocationAllocatorLimit
+		}
+		ordinal, err := nextArgumentOrdinal(
+			&progress, &progressCount, x, y, state.argCnt[y])
+		if err != nil {
+			return err
+		}
+		key, err := state.preparePreflightArgumentKey(
+			ae.mp, y, vectors, logicalRow, payload, false, ordinal)
+		if err != nil {
+			return err
+		}
+		if err = addArgumentChunkCapacity(
+			&needs, &needCount, x, key); err != nil {
+			return err
+		}
+	}
+	return ae.applyArgumentChunkCapacity(&needs, needCount)
+}
+
+func (ae *aggExec) preflightNonDistinctBatchFillArgs(
+	offset int,
+	groups []uint64,
+	vectors []*vector.Vector,
+) error {
+	var needs [hashmap.UnitLimit]argumentChunkCapacity
+	needCount := 0
+	var progress [hashmap.UnitLimit]argumentTargetProgress
+	progressCount := 0
+	const header = kAggArgPrefixSz + kAggArgOrdinalSz
+	for i, group := range groups {
+		if group == GroupNotMatched {
+			continue
+		}
+		x, y, state, err := ae.validatePreflightTarget(group)
+		if err != nil {
+			return err
+		}
+		logicalRow := offset + i
+		payload := 0
+		for _, vec := range vectors {
+			row, err := preflightPhysicalRow(vec, logicalRow)
+			if err != nil {
+				return err
+			}
+			if vec.IsNull(uint64(row)) {
+				payload = -1
+				break
+			}
+			raw := vec.GetRawBytesAt(row)
+			if len(raw) > math.MaxInt-payload-4 {
+				return mpool.ErrAllocationAllocatorLimit
+			}
+			payload += 4 + len(raw)
+		}
+		if payload < 0 {
+			continue
+		}
+		if payload > math.MaxInt-header {
+			return mpool.ErrAllocationAllocatorLimit
+		}
+		ordinal, err := nextArgumentOrdinal(
+			&progress, &progressCount, x, y, state.argCnt[y])
+		if err != nil {
+			return err
+		}
+		key, err := state.preparePreflightArgumentKey(
+			ae.mp, y, vectors, logicalRow, payload, false, ordinal)
+		if err != nil {
+			return err
+		}
+		if err := addArgumentChunkCapacity(
+			&needs, &needCount, x, key); err != nil {
+			return err
+		}
+	}
+	return ae.applyArgumentChunkCapacity(&needs, needCount)
+}
+
+func (ae *aggExec) addDistinctArgumentCapacity(
+	x int,
+	y uint16,
+	state *aggState,
+	logicalRow int,
+	payload int,
+	vectors []*vector.Vector,
+	needs *[hashmap.UnitLimit]argumentChunkCapacity,
+	needCount *int,
+	fixedPlan *distinctFixedPreflightPlan,
+) error {
+	key, err := state.preparePreflightArgumentKey(
+		ae.mp, y, vectors, logicalRow, payload, true, 0)
+	if err != nil {
+		return err
+	}
+	if state.distinctFixedDeferred {
+		group, value, ok := decodeDistinctFixedKey(key, state.distinctKeyWidth)
+		if !ok {
+			return mpool.ErrAllocationAccountInvariant
+		}
+		if state.distinctIndex.lookup(group, value) {
+			return nil
+		}
+		if fixedPlan != nil {
+			return fixedPlan.add(x)
+		}
+		// Production admission supplies a batch plan. Keep a safe fallback for
+		// any future single-row caller that does not carry one.
+		return state.distinctIndex.ensureCapacityFor(ae.mp, ae.allocation, 1)
+	}
+	if state.distinctFixedIndexContains(key) {
+		return nil
+	}
+	if state.argSkl.Contains(key) {
+		return nil
+	}
+	valueSize, err := distinctLegacyRepresentativeSize(
+		vectors, logicalRow, key)
+
+	if err != nil {
+		return err
+	}
+	if err := addArgumentChunkCapacityWithValue(
+		needs, needCount, x, key, valueSize); err != nil {
+		return err
+	}
+	if len(vectors) > 1 && valueSize > 0 {
+		return addLegacyScratchCapacity(needs, *needCount, x, valueSize)
+	}
+	return nil
+}
+
+func distinctLegacyRepresentativeSize(
+	vectors []*vector.Vector,
+	logicalRow int,
+	key []byte,
+) (int, error) {
+	if len(vectors) == 0 || len(key) < kAggArgPrefixSz {
+		return 0, mpool.ErrAllocationAccountInvariant
+	}
+	if len(vectors) == 1 {
+		row, err := preflightPhysicalRow(vectors[0], logicalRow)
+		if err != nil {
+			return 0, err
+		}
+		raw := vectors[0].GetRawBytesAt(row)
+		if distinctRepresentativeNeedsRaw(
+			key[kAggArgPrefixSz:], raw) {
+			return len(raw), nil
+		}
+		return 0, nil
+	}
+	off := kAggArgPrefixSz
+	rawSize := 0
+	needsRaw := false
+	for _, vec := range vectors {
+		row, err := preflightPhysicalRow(vec, logicalRow)
+		if err != nil {
+			return 0, err
+		}
+		if len(key)-off < 4 {
+			return 0, mpool.ErrAllocationAccountInvariant
+		}
+		canonicalSize := int(binary.BigEndian.Uint32(key[off:]))
+		off += 4
+		if canonicalSize > len(key)-off {
+			return 0, mpool.ErrAllocationAccountInvariant
+		}
+		raw := vec.GetRawBytesAt(row)
+		if len(raw) > math.MaxInt-rawSize-4 {
+			return 0, mpool.ErrAllocationAllocatorLimit
+		}
+		rawSize += 4 + len(raw)
+		if distinctRepresentativeNeedsRaw(
+			key[off:off+canonicalSize], raw) {
+			needsRaw = true
+		}
+		off += canonicalSize
+	}
+	if off != len(key) {
+		return 0, mpool.ErrAllocationAccountInvariant
+	}
+	if needsRaw {
+		return rawSize, nil
+	}
+	return 0, nil
+}
+
+func (ae *aggExec) preflightDistinctBatchFillArgs(
+	offset int,
+	groups []uint64,
+	vectors []*vector.Vector,
+) error {
+	err := ae.preflightDistinctBatchFillArgsOnce(offset, groups, vectors)
+	if errors.Is(err, mpool.ErrAllocationAccountCapacity) &&
+		ae.disableEmptyDistinctFixedStates() {
+		return ae.preflightDistinctBatchFillArgsOnce(offset, groups, vectors)
+	}
+	return err
+}
+
+func (ae *aggExec) preflightDistinctBatchFillArgsOnce(
+	offset int,
+	groups []uint64,
+	vectors []*vector.Vector,
+) error {
+	ae.distinctFixedAdmission.reset()
+	if width, err := ae.fixedDistinctPreflightWidth(groups, vectors); err != nil {
+		return err
+	} else if width > 0 {
+		return ae.preflightFixedDistinctBatchFillArgs(
+			offset, groups, vectors[0])
+	}
+	var needs [hashmap.UnitLimit]argumentChunkCapacity
+	needCount := 0
+	var fixedPlan distinctFixedPreflightPlan
+	var linear distinctArgumentLinearBatch
+	for i, group := range groups {
+		if group == GroupNotMatched {
+			continue
+		}
+		x, y, state, err := ae.validatePreflightTarget(group)
+		if err != nil {
+			return err
+		}
+		logicalRow := offset + i
+		payload := 0
+		physicalRow := 0
+		if len(vectors) == 1 {
+			physicalRow, err = preflightPhysicalRow(vectors[0], logicalRow)
+			if err != nil {
+				return err
+			}
+			if vectors[0].IsNull(uint64(physicalRow)) {
+				continue
+			}
+		} else {
+			for _, vec := range vectors {
+				row, err := preflightPhysicalRow(vec, logicalRow)
+				if err != nil {
+					return err
+				}
+				if vec.IsNull(uint64(row)) {
+					payload = -1
+					break
+				}
+				raw := vec.GetRawBytesAt(row)
+				valueSize := len(raw)
+				if len(vectors) > 1 {
+					valueSize = canonicalDistinctArgumentKeySize(vec, row)
+				}
+				if valueSize > math.MaxInt-payload-4 {
+					return mpool.ErrAllocationAllocatorLimit
+				}
+				payload += 4 + valueSize
+			}
+			if payload < 0 {
+				continue
+			}
+		}
+		duplicate, err := linear.seen(
+			groups, vectors, offset, i)
+
+		if err != nil {
+			return err
+		}
+		if duplicate {
+			continue
+		}
+		if !linear.insertUnique(i) {
+			return ae.preflightDistinctBatchFillArgsHashed(
+				offset, groups, vectors, i, &linear, &needs, &needCount,
+				&fixedPlan)
+		}
+		if len(vectors) == 1 {
+			// Duplicate rows need neither a retained key nor its payload size.
+			// Delay the raw-value access until exact admission accepts this row.
+			payload = canonicalDistinctArgumentKeySize(vectors[0], physicalRow)
+		}
+		if payload > math.MaxInt-kAggArgPrefixSz {
+			return mpool.ErrAllocationAllocatorLimit
+		}
+		if err = ae.addDistinctArgumentCapacity(
+			x, y, state, logicalRow, payload, vectors, &needs, &needCount,
+			&fixedPlan); err != nil {
+			return err
+		}
+	}
+	if err := fixedPlan.apply(ae); err != nil {
+		return err
+	}
+	return ae.applyArgumentChunkCapacity(&needs, needCount)
+}
+
+func (ae *aggExec) fixedDistinctPreflightWidth(
+	groups []uint64,
+	vectors []*vector.Vector,
+) (int, error) {
+	if ae == nil || len(vectors) != 1 {
+		return 0, nil
+	}
+	width := distinctFixedKeyWidth(&ae.aggInfo)
+	if width == 0 {
+		return 0, nil
+	}
+	for _, group := range groups {
+		if group == GroupNotMatched {
+			continue
+		}
+		_, _, state, err := ae.validatePreflightTarget(group)
+		if err != nil {
+			return 0, err
+		}
+		if state == nil || !state.distinctFixedDeferred ||
+			state.distinctKeyWidth != width {
+			return 0, nil
+		}
+	}
+	return width, nil
+}
+
+func (ae *aggExec) preflightFixedDistinctBatchFillArgs(
+	offset int,
+	groups []uint64,
+	vec *vector.Vector,
+) error {
+	var plan distinctFixedPreflightPlan
+	var batch distinctFixedBatch
+	batch.reset()
+	if ae.distinctFixedAdmission == nil {
+		ae.distinctFixedAdmission = new(distinctFixedAdmissionPlan)
+	}
+	admission := ae.distinctFixedAdmission
+	for i, group := range groups {
+		// Preserve the complete input mapping, including duplicates, NULL rows,
+		// and GroupNotMatched.  `publish` is the separate publication bitmap;
+		// leaving non-publishing entries at zero makes a valid admission plan
+		// fail its exact-input check and needlessly repeats all decode/probe work.
+		admission.groups[i] = group
+		if group == GroupNotMatched {
+			continue
+		}
+		x, y, state, err := ae.validatePreflightTarget(group)
+		if err != nil {
+			return err
+		}
+		row, err := preflightPhysicalRow(vec, offset+i)
+		if err != nil {
+			return err
+		}
+		if vec.IsNull(uint64(row)) {
+			continue
+		}
+		value, err := distinctFixedValue(
+			vec, row, state.distinctKeyWidth)
+
+		if err != nil {
+			return err
+		}
+		duplicate, err := batch.seenOrInsert(group, value)
+		if err != nil {
+			return err
+		}
+		if duplicate || state.distinctIndex.lookup(y, value) {
+			continue
+		}
+		if err := plan.add(x); err != nil {
+			return err
+		}
+		admission.groups[i] = group
+		admission.values[i] = value
+		admission.publish[i] = true
+	}
+	if err := plan.apply(ae); err != nil {
+		admission.reset()
+		return err
+	}
+	admission.offset = offset
+	admission.length = len(groups)
+	admission.vec = vec
+	admission.valid = true
+	return nil
+}
+
+// preflightDistinctBatchFillArgsHashed owns the large table in a separate
+// frame and is called only after the exact representative set overflows. This
+// mirrors radix aggregation admission: hash work is paid only for a batch with
+// enough distinct tuples to amortize it.
+func (ae *aggExec) preflightDistinctBatchFillArgsHashed(
+	offset int,
+	groups []uint64,
+	vectors []*vector.Vector,
+	start int,
+	linear *distinctArgumentLinearBatch,
+	needs *[hashmap.UnitLimit]argumentChunkCapacity,
+	needCount *int,
+	fixedPlan *distinctFixedPreflightPlan,
+) error {
+	if start < 0 || start >= len(groups) || linear == nil {
+		return mpool.ErrAllocationAccountInvalid
+	}
+	var hashed distinctArgumentBatch
+	for i := uint16(0); i < linear.count; i++ {
+		row := int(linear.rows[i])
+		scratch, err := ae.distinctArgumentHashScratch(
+			groups[row], vectors, offset+row)
+		if err != nil {
+			return err
+		}
+		duplicate, err := hashed.seenOrInsert(
+			groups, vectors, offset, row, scratch)
+
+		if err != nil {
+			return err
+		}
+		if duplicate {
+			return mpool.ErrAllocationAccountInvariant
+		}
+	}
+	for i := start; i < len(groups); i++ {
+		group := groups[i]
+		if group == GroupNotMatched {
+			continue
+		}
+		x, y, state, err := ae.validatePreflightTarget(group)
+		if err != nil {
+			return err
+		}
+		logicalRow := offset + i
+		payload := 0
+		physicalRow := 0
+		if len(vectors) == 1 {
+			physicalRow, err = preflightPhysicalRow(vectors[0], logicalRow)
+			if err != nil {
+				return err
+			}
+			if vectors[0].IsNull(uint64(physicalRow)) {
+				continue
+			}
+		} else {
+			for _, vec := range vectors {
+				row, err := preflightPhysicalRow(vec, logicalRow)
+				if err != nil {
+					return err
+				}
+				if vec.IsNull(uint64(row)) {
+					payload = -1
+					break
+				}
+				valueSize := canonicalDistinctArgumentKeySize(vec, row)
+				if valueSize > math.MaxInt-payload-4 {
+					return mpool.ErrAllocationAllocatorLimit
+				}
+				payload += 4 + valueSize
+			}
+			if payload < 0 {
+				continue
+			}
+		}
+		scratch, err := ae.distinctArgumentHashScratch(
+			group, vectors, logicalRow)
+		if err != nil {
+			return err
+		}
+		duplicate, err := hashed.seenOrInsert(
+			groups, vectors, offset, i, scratch)
+
+		if err != nil {
+			return err
+		}
+		if duplicate {
+			continue
+		}
+		if len(vectors) == 1 {
+			payload = canonicalDistinctArgumentKeySize(vectors[0], physicalRow)
+		}
+		if payload > math.MaxInt-kAggArgPrefixSz {
+			return mpool.ErrAllocationAllocatorLimit
+		}
+		if err = ae.addDistinctArgumentCapacity(
+			x, y, state, logicalRow, payload, vectors, needs, needCount,
+			fixedPlan); err != nil {
+			return err
+		}
+	}
+	if err := fixedPlan.apply(ae); err != nil {
+		return err
+	}
+	return ae.applyArgumentChunkCapacity(needs, *needCount)
+}
+
+func (ae *aggExec) preflightBatchMergeArgs(
+	other *aggExec,
+	offset int,
+	groups []uint64,
+) error {
+	if other == nil || offset < 0 || offset > other.GetNumGroups()-len(groups) {
+		return mpool.ErrAllocationAccountInvalid
+	}
+	if ae.denseArgs {
+		return ae.preflightDenseMerge(other, offset, groups)
+	}
+	// A merge destination may already contain published fixed-index keys when
+	// a later work unit is admitted. Converting that representation to a
+	// skiplist would require a second copy, so only empty fixed states may be
+	// disabled when a small hard account cannot admit the index. Published
+	// states retain their representation and use the fixed merge plan below.
+	mergeFixedAllowed := ae.allocation == nil || ae.allocation.account == nil ||
+		ae.allocation.account.Snapshot().Limit >= distinctFixedIndexMinAccountLimit
+	if !mergeFixedAllowed {
+		ae.disableEmptyDistinctFixedStates()
+	}
+	if width := distinctFixedKeyWidth(&ae.aggInfo); width > 0 &&
+		distinctFixedKeyWidth(&other.aggInfo) == width {
+		// Keep the fast aggregate plan when every mapped target is fixed.  A
+		// source may still be a legacy skiplist state (for example after a
+		// small-account fallback or an older spill restore); the merge path below
+		// imports those fixed-width payloads into the target index directly.
+		fixedReady := true
+		for i, group := range groups {
+			if group == GroupNotMatched {
+				continue
+			}
+			x, _, target, err := ae.validatePreflightTarget(group)
+			if err != nil {
+				return err
+			}
+			otherX, otherY := other.getXY(uint64(offset + i))
+			if otherX < 0 || otherX >= len(other.state) ||
+				int(otherY) >= int(other.state[otherX].length) {
+				return mpool.ErrAllocationAccountInvariant
+			}
+			if target == nil || !target.distinctFixedDeferred {
+				fixedReady = false
+				break
+			}
+			xState := ae.preflightStateAt(x)
+			if xState == nil || xState.distinctKeyWidth != width {
+				fixedReady = false
+				break
+			}
+			source := &other.state[otherX]
+			if source.distinctFixedDeferred && source.distinctKeyWidth != width {
+				fixedReady = false
+				break
+			}
+		}
+		if fixedReady {
+			err := ae.preflightFixedDistinctBatchMergeArgs(other, offset, groups)
+			if errors.Is(err, mpool.ErrAllocationAccountCapacity) &&
+				ae.disableEmptyDistinctFixedStates() {
+				return ae.preflightBatchMergeArgs(other, offset, groups)
+			}
+			return err
+		}
+	}
+	var needs [hashmap.UnitLimit]argumentChunkCapacity
+	needCount := 0
+	var progress [hashmap.UnitLimit]argumentTargetProgress
+	progressCount := 0
+	var fixedPlan distinctFixedPreflightPlan
+	for i, group := range groups {
+		if group == GroupNotMatched {
+			continue
+		}
+		x, y, state, err := ae.validatePreflightTarget(group)
+		if err != nil {
+			return err
+		}
+		otherX, otherY := other.getXY(uint64(offset + i))
+		if otherX < 0 || otherX >= len(other.state) ||
+			int(otherY) >= int(other.state[otherX].length) {
+			return mpool.ErrAllocationAccountInvariant
+		}
+		if ae.isDistinct && state.distinctFixedDeferred {
+			source := &other.state[otherX]
+			if distinctFixedKeyWidth(&other.aggInfo) != state.distinctKeyWidth {
+				return mpool.ErrAllocationAccountInvariant
+			}
+			if source.distinctFixedDeferred &&
+				source.distinctKeyWidth != state.distinctKeyWidth {
+				return mpool.ErrAllocationAccountInvariant
+			}
+			// BatchMerge will use the target fixed index for both fixed and
+			// legacy source states. Reserve that representation here rather than
+			// reserving the target's compatibility skiplist arena.
+			if err := fixedPlan.addN(
+				x, uint64(source.argCnt[otherY])); err != nil {
+				return err
+			}
+			continue
+		}
+		sourceState := &other.state[otherX]
+		var targetIter *arenaskl.Iterator
+		var targetKey []byte
+		var targetOK bool
+		targetStarted := false
+		if ae.isDistinct {
+			if state == nil || state.argSkl == nil {
+				return mpool.ErrAllocationAccountInvariant
+			}
+			// Fixed-index iteration is newest-first, so it cannot share the
+			// ordered target cursor used by skiplists. Membership checks for
+			// that path stay exact below.
+			if !sourceState.distinctFixedDeferred {
+				if sourceState.argSkl == nil {
+					return mpool.ErrAllocationAccountInvariant
+				}
+				var upper [kAggArgPrefixSz]byte
+				binary.BigEndian.PutUint16(upper[:], y+1)
+				targetIter = state.argSkl.NewIter(nil, upper[:])
+			}
+		}
+		err = sourceState.iterWithValue(otherY, func(key, stored []byte) error {
+			if len(key) < kAggArgPrefixSz {
+				return mpool.ErrAllocationAccountInvariant
+			}
+			candidate, err := state.resizeArgScratch(ae.mp, len(key))
+			if err != nil {
+				return err
+			}
+			copy(candidate, key)
+			binary.BigEndian.PutUint16(candidate[:kAggArgPrefixSz], y)
+			if ae.isDistinct {
+				if sourceState.distinctFixedDeferred {
+					// Fixed-index iteration is reverse insertion order, so use
+					// exact target membership rather than an ordered cursor.
+					if state.argSkl.Contains(candidate) {
+						return nil
+					}
+				} else {
+					if !targetStarted {
+						targetOK, targetKey, _ = targetIter.SeekGE(candidate)
+						targetStarted = true
+					} else if targetOK {
+						for targetOK && bytes.Compare(targetKey, candidate) < 0 {
+							targetOK, targetKey, _ = targetIter.Next()
+						}
+					}
+					if targetOK && bytes.Equal(targetKey, candidate) {
+						return nil
+					}
+				}
+				// A merge work unit can map several source groups into the same
+				// target group. The target skiplist is immutable until admission,
+				// so also suppress a value already supplied by an earlier source
+				// group in this unit. Rewriting only the two-byte group prefix lets
+				// each source skiplist answer that lookup without a temporary set.
+				for earlier := 0; earlier < i; earlier++ {
+					if groups[earlier] != group {
+						continue
+					}
+					earlierX, earlierY := other.getXY(uint64(offset + earlier))
+					if earlierX < 0 || earlierX >= len(other.state) ||
+						int(earlierY) >= int(other.state[earlierX].length) {
+						return mpool.ErrAllocationAccountInvariant
+					}
+					earlierState := &other.state[earlierX]
+					if earlierState.distinctFixedDeferred {
+						_, value, ok := decodeDistinctFixedKey(
+							key, earlierState.distinctKeyWidth)
+						if !ok {
+							return mpool.ErrAllocationAccountInvariant
+						}
+						if earlierState.distinctIndex.lookup(earlierY, value) {
+							return nil
+						}
+						continue
+					}
+					if earlierState.argSkl == nil {
+						return mpool.ErrAllocationAccountInvariant
+					}
+					binary.BigEndian.PutUint16(
+						candidate[:kAggArgPrefixSz], earlierY)
+					if earlierState.argSkl.Contains(candidate) {
+						return nil
+					}
+				}
+				binary.BigEndian.PutUint16(candidate[:kAggArgPrefixSz], y)
+			} else {
+				if len(candidate) < kAggArgPrefixSz+kAggArgOrdinalSz {
+					return mpool.ErrAllocationAccountInvariant
+				}
+				ordinal, err := nextArgumentOrdinal(
+					&progress, &progressCount, x, y, state.argCnt[y])
+				if err != nil {
+					return err
+				}
+				binary.BigEndian.PutUint32(
+					candidate[kAggArgPrefixSz:kAggArgPrefixSz+kAggArgOrdinalSz],
+					ordinal,
+				)
+			}
+			valueSize := 0
+			if ae.isDistinct {
+				valueSize = len(stored)
+			}
+			if ae.preserveDistinctInputOrder {
+				valueSize = ae.distinctInputOrderValueSize()
+			}
+			return addArgumentChunkCapacityWithValue(
+				&needs, &needCount, x, candidate, valueSize)
+		})
+		if targetIter != nil {
+			targetIter.Close()
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if err := fixedPlan.apply(ae); err != nil {
+		return err
+	}
+	return ae.applyArgumentChunkCapacity(&needs, needCount)
+}
+
+func (ae *aggExec) preflightFixedDistinctBatchMergeArgs(
+	other *aggExec,
+	offset int,
+	groups []uint64,
+) error {
+	// A merge work unit can map several source groups into one target group. The
+	// source-side fixed index gives an exact per-group count without rebuilding a
+	// temporary skiplist. Sum those counts per target chunk: this is an upper
+	// bound on new keys (source groups can overlap), so all index/log capacity is
+	// admitted before BatchMerge starts publishing keys. The merge itself does
+	// the single exact membership probe needed for each source key.
+	var targetChunks [distinctArgumentBatchSlots]int
+	var targetCounts [distinctArgumentBatchSlots]uint64
+	targetCount := 0
+	reserve := func(chunk int, extra uint64) error {
+		if extra == 0 {
+			return nil
+		}
+		for i := 0; i < targetCount; i++ {
+			if targetChunks[i] != chunk {
+				continue
+			}
+			if targetCounts[i] > math.MaxUint64-extra {
+				return mpool.ErrAllocationAllocatorLimit
+			}
+			targetCounts[i] += extra
+			state := ae.preflightStateAt(chunk)
+			if state == nil {
+				return mpool.ErrAllocationAccountInvariant
+			}
+			return state.distinctIndex.ensureCapacityFor(
+				ae.mp, ae.allocation, targetCounts[i])
+		}
+		if targetCount >= len(targetChunks) {
+			return mpool.ErrAllocationAccountInvalid
+		}
+		targetChunks[targetCount] = chunk
+		targetCounts[targetCount] = extra
+		targetCount++
+		state := ae.preflightStateAt(chunk)
+		if state == nil {
+			return mpool.ErrAllocationAccountInvariant
+		}
+		return state.distinctIndex.ensureCapacityFor(
+			ae.mp, ae.allocation, extra)
+	}
+	for i, group := range groups {
+		if group == GroupNotMatched {
+			continue
+		}
+		x, y, state, err := ae.validatePreflightTarget(group)
+		if err != nil {
+			return err
+		}
+		otherX, otherY := other.getXY(uint64(offset + i))
+		if otherX < 0 || otherX >= len(other.state) ||
+			int(otherY) >= int(other.state[otherX].length) {
+			return mpool.ErrAllocationAccountInvariant
+		}
+		if y >= uint16(len(state.argCnt)) ||
+			int(otherY) >= len(other.state[otherX].argCnt) {
+			return mpool.ErrAllocationAccountInvariant
+		}
+		if other.state[otherX].argCnt[otherY] >
+			math.MaxUint32-state.argCnt[y] {
+			return moerr.NewInternalErrorNoCtx(
+				"agg mergeArgs: too many distinct arguments")
+		}
+		if err := reserve(x, uint64(other.state[otherX].argCnt[otherY])); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type vectorAreaChunkCapacity struct {
+	chunk int
+	bytes [3]int
+}
+
+func addVectorAreaCapacity(
+	needs *[hashmap.UnitLimit]vectorAreaChunkCapacity,
+	count *int,
+	chunk int,
+	column int,
+	value []byte,
+) error {
+	if column < 0 || column >= len(needs[0].bytes) ||
+		len(value) <= types.VarlenaInlineSize {
+		return nil
+	}
+	for i := 0; i < *count; i++ {
+		if needs[i].chunk != chunk {
+			continue
+		}
+		if len(value) > math.MaxInt-needs[i].bytes[column] {
+			return mpool.ErrAllocationAllocatorLimit
+		}
+		needs[i].bytes[column] += len(value)
+		return nil
+	}
+	if *count >= len(needs) {
+		return mpool.ErrAllocationAccountInvalid
+	}
+	needs[*count].chunk = chunk
+	needs[*count].bytes[column] = len(value)
+	*count = *count + 1
+	return nil
+}
+
+func (ae *aggExec) applyVectorAreaCapacity(
+	needs *[hashmap.UnitLimit]vectorAreaChunkCapacity,
+	count int,
+) error {
+	for i := 0; i < count; i++ {
+		need := needs[i]
+		state := ae.preflightStateAt(need.chunk)
+		if state == nil {
+			return mpool.ErrAllocationAccountInvariant
+		}
+		for column, area := range need.bytes {
+			if area == 0 {
+				continue
+			}
+			if column >= len(state.vecs) {
+				return mpool.ErrAllocationAccountInvariant
+			}
+			if err := state.vecs[column].PreExtendWithArea(
+				0, area, ae.mp); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func typesEqual(left, right []types.Type) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	for i := range left {
+		if left[i] != right[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// preflightDenseFill reserves room in a dense state for the non-NULL rows
+// routed to its group.
+func (ae *aggExec) preflightDenseFill(offset int, groups []uint64, vec *vector.Vector) error {
+	rows := 0
+	for i, group := range groups {
+		if group == GroupNotMatched {
+			continue
+		}
+		row, err := preflightPhysicalRow(vec, offset+i)
+		if err != nil {
+			return err
+		}
+		if !vec.IsNull(uint64(row)) {
+			rows++
+		}
+	}
+	return ae.reserveDense(groups, rows)
+}
+
+// preflightDenseMerge reserves room in a dense state for the arguments of
+// the groups merged into it.
+func (ae *aggExec) preflightDenseMerge(other *aggExec, offset int, groups []uint64) error {
+	rows := 0
+	for i, group := range groups {
+		if group == GroupNotMatched {
+			continue
+		}
+		x, y := other.getXY(uint64(offset + i))
+		if x >= len(other.state) || int(y) >= int(other.state[x].length) {
+			return mpool.ErrAllocationAccountInvariant
+		}
+		rows += int(other.state[x].argCnt[y])
+	}
+	return ae.reserveDense(groups, rows)
+}
+
+// reserveDense reserves rows more values in the state of groups, which must
+// all be the executor's one group.
+func (ae *aggExec) reserveDense(groups []uint64, rows int) error {
+	for _, group := range groups {
+		if group != GroupNotMatched && group != 1 {
+			return mpool.ErrAllocationAccountInvariant
+		}
+	}
+	if rows == 0 {
+		return nil
+	}
+	state := ae.preflightStateAt(0)
+	if state == nil || !state.dense {
+		return mpool.ErrAllocationAccountInvariant
+	}
+	return state.denseVals.reserve(state.denseType, rows, state.allocation, ae.mp)
+}

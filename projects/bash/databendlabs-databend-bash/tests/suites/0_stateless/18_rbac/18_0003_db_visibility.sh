@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+
+CURDIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+. "$CURDIR"/../../../shell_env.sh
+
+export TEST_USER_NAME="owner"
+export TEST_USER_PASSWORD="password"
+export TEST_USER_CONNECT="bendsql_connect_user owner password -A"
+
+
+run_root_sql "
+drop role if exists role1;
+drop role if exists role2;
+drop user if exists u1;
+drop user if exists u2;
+drop user if exists u3;
+drop database if exists db1;
+drop database if exists db2;
+drop database if exists db_u3;
+drop database if exists db_root;
+create database db_root;
+create table db_root.t1(id int);
+insert into db_root.t1 values(4);
+create role role1;
+create role role2;
+grant create database on *.* to role role1;
+grant create database on *.* to role role2;
+create user u1 identified by '123' with DEFAULT_ROLE='role1';
+create user u2 identified by '123' with DEFAULT_ROLE='role1';
+create user u3 identified by '123' with DEFAULT_ROLE='role2';
+"
+
+echo "=== test u1 with role1 ==="
+echo "grant role role1 to u1;" | bendsql_connect_root
+export TEST_U1_CONNECT="bendsql_connect_user u1 123 -A"
+echo "show databases" | $TEST_U1_CONNECT
+echo "create database db1;" | $TEST_U1_CONNECT
+echo "grant delete on db1.* to u1" | bendsql_connect_root
+echo "drop database db1;" | $TEST_U1_CONNECT
+echo "select count(name)>0, count(dropped_on is not null)>0 from system.databases_with_history where name='db1'" | bendsql_connect_root
+echo "select name, dropped_on is not null from system.databases_with_history where name='db1'" | $TEST_U1_CONNECT
+echo "select name from system.databases_with_history where name!='db1'" | $TEST_U1_CONNECT
+echo "create database db1;" | $TEST_U1_CONNECT
+echo "create table db1.t1(id int);" | $TEST_U1_CONNECT
+echo "insert into db1.t1 values(1);" | $TEST_U1_CONNECT
+echo "select * from db1.t1;" | $TEST_U1_CONNECT
+echo "select * from db_root.t1;" | $TEST_U1_CONNECT
+echo "show databases" | $TEST_U1_CONNECT
+
+echo "=== test u2 with role1 ==="
+echo "grant role role1 to u2;" | bendsql_connect_root
+export TEST_U2_CONNECT="bendsql_connect_user u2 123 -A"
+echo "show databases" | $TEST_U2_CONNECT
+echo "create database db2" | $TEST_U2_CONNECT
+echo "create table db2.t2(id int);" | $TEST_U2_CONNECT
+echo "insert into db2.t2 values(2);" | $TEST_U2_CONNECT
+echo "show databases" | $TEST_U2_CONNECT
+echo "select * from db2.t2;" | $TEST_U2_CONNECT
+echo "select * from db1.t1;" | $TEST_U2_CONNECT
+echo "select * from db2.t2;" | $TEST_U1_CONNECT
+
+echo "=== test u3 with role2 ==="
+echo "grant role role2 to u3;" | bendsql_connect_root
+export TEST_U3_CONNECT="bendsql_connect_user u3 123 -A"
+
+echo "show databases" | $TEST_U3_CONNECT
+echo "create database db_u3" | $TEST_U3_CONNECT
+echo "create table db_u3.t3(id int)" | $TEST_U3_CONNECT
+echo "insert into db_u3.t3 values(3)" | $TEST_U3_CONNECT
+echo "show databases" | $TEST_U3_CONNECT
+echo "select * from db1.t1" | $TEST_U3_CONNECT
+echo "select * from db2.t2" | $TEST_U3_CONNECT
+echo "select * from db_root.t1" | $TEST_U3_CONNECT
+echo "select * from db_u3.t3" | $TEST_U3_CONNECT
+
+echo "=== test u3 with role2 and role1 secondary roles all ==="
+echo "grant role role1 to u3" | bendsql_connect_root
+echo "SET SECONDARY ROLES ALL; show databases" | $TEST_U3_CONNECT
+echo "SET SECONDARY ROLES ALL; select * from db1.t1" | $TEST_U3_CONNECT
+echo "SET SECONDARY ROLES ALL; select * from db2.t2" | $TEST_U3_CONNECT
+echo "SET SECONDARY ROLES ALL; select * from db_root.t1" | $TEST_U3_CONNECT
+echo "SET SECONDARY ROLES ALL; select * from db_u3.t3" | $TEST_U3_CONNECT
+
+echo "=== test u3(set role1) with role2 and role1 secondary roles none ==="
+echo "set role role1; SET SECONDARY ROLES NONE; show databases;" | $TEST_U3_CONNECT
+echo "set role role1; SET SECONDARY ROLES NONE; select * from db1.t1" | $TEST_U3_CONNECT
+echo "set role role1; SET SECONDARY ROLES NONE; select * from db2.t2" | $TEST_U3_CONNECT
+echo "set role role1; SET SECONDARY ROLES NONE; select * from db_root.t1" | $TEST_U3_CONNECT
+echo "set role role1; SET SECONDARY ROLES NONE; select * from db_u3.t3" | $TEST_U3_CONNECT
+
+echo "=== test root user ==="
+echo "show databases" | bendsql_connect_root
+echo "select * from db1.t1" | bendsql_connect_root
+echo "select * from db2.t2" | bendsql_connect_root
+echo "select * from db_u3.t3" | bendsql_connect_root
+echo "select * from db_root.t1" | bendsql_connect_root
+
+echo "=== test system.tables ==="
+run_root_sql "
+drop user if exists a;
+drop user if exists b;
+drop role if exists b;
+drop role if exists a;
+drop database if exists a;
+create role a;
+create user a identified by '123' with default_role='a';
+create database a;
+grant ownership on a.* to role a;
+grant role a to a;
+create table a.b(id int);
+create role b;
+grant ownership on a.b to role b;
+"
+export TEST_A_CONNECT="bendsql_connect_user a 123 -A"
+echo "select name, owner from system.tables where database = 'a'and name = 'b'" | $TEST_A_CONNECT
+run_root_sql "
+drop user if exists a;
+drop user if exists b;
+drop role if exists b;
+drop role if exists a;
+drop database if exists a;
+"

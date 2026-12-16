@@ -1,0 +1,111 @@
+// Copyright 2021 Datafuse Labs
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use databend_common_exception::Result;
+use databend_common_meta_api::kv_pb_api::KVPbApi;
+use databend_common_meta_api::kv_pb_api::UpsertPB;
+use databend_common_meta_app::principal::client_session::ClientSession;
+use databend_common_meta_app::principal::client_session_ident::ClientSessionIdent;
+use databend_common_meta_app::principal::client_session_ident::UserSessionId;
+use databend_common_meta_app::tenant::Tenant;
+use databend_meta_client::kvapi;
+use databend_meta_client::types::MatchSeq;
+use databend_meta_client::types::MetaError;
+use databend_meta_client::types::With;
+
+use crate::errors::meta_service_error;
+
+pub struct ClientSessionMgr {
+    kv_api: Arc<dyn kvapi::KVApi<Error = MetaError>>,
+    tenant: Tenant,
+}
+
+impl ClientSessionMgr {
+    pub fn create(kv_api: Arc<dyn kvapi::KVApi<Error = MetaError>>, tenant: &Tenant) -> Self {
+        ClientSessionMgr {
+            kv_api,
+            tenant: tenant.clone(),
+        }
+    }
+
+    fn session_ident(&self, user_name: &str, session_id: &str) -> ClientSessionIdent {
+        let id = UserSessionId {
+            user_name: user_name.to_string(),
+            session_id: session_id.to_string(),
+        };
+        ClientSessionIdent::new_generic(self.tenant.clone(), id)
+    }
+}
+
+impl ClientSessionMgr {
+    #[async_backtrace::framed]
+    #[fastrace::trace]
+    pub async fn upsert_client_session_id(
+        &self,
+        user_name: &str,
+        client_session_id: &str,
+        ttl: Duration,
+    ) -> Result<bool> {
+        let ident = self.session_ident(user_name, client_session_id);
+        let seq = MatchSeq::GE(0);
+        let upsert = UpsertPB::update(ident, ClientSession {})
+            .with(seq)
+            .with_ttl(ttl);
+
+        let res = self
+            .kv_api
+            .upsert_pb(&upsert)
+            .await
+            .map_err(meta_service_error)?;
+
+        Ok(res.prev.is_none())
+    }
+
+    #[async_backtrace::framed]
+    #[fastrace::trace]
+    pub async fn get_client_session(
+        &self,
+        user_name: &str,
+        client_session_id: &str,
+    ) -> Result<Option<ClientSession>> {
+        let ident = self.session_ident(user_name, client_session_id);
+        let res = self
+            .kv_api
+            .get_pb(&ident)
+            .await
+            .map_err(meta_service_error)?;
+
+        Ok(res.map(|r| r.data))
+    }
+
+    #[async_backtrace::framed]
+    #[fastrace::trace]
+    pub async fn drop_client_session_id(
+        &self,
+        user_name: &str,
+        client_session_id: &str,
+    ) -> Result<()> {
+        let ident = self.session_ident(user_name, client_session_id);
+        // simply ignore the result
+        self.kv_api
+            .upsert_pb(&UpsertPB::delete(ident))
+            .await
+            .map_err(meta_service_error)?;
+
+        Ok(())
+    }
+}

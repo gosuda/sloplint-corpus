@@ -1,0 +1,1200 @@
+// Copyright 2021 Datafuse Labs
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::marker::PhantomData;
+
+use databend_common_base::base::OrderedFloat;
+use databend_common_exception::ErrorCode;
+use databend_common_exception::Result as DatabendResult;
+use databend_common_expression::ColumnId;
+use databend_common_expression::Scalar;
+use databend_common_expression::TableDataType;
+use databend_common_expression::TableField;
+use databend_common_expression::converts::datavalues::from_scalar;
+use databend_common_expression::converts::meta::IndexScalar;
+use databend_common_expression::types::DataType;
+use databend_common_expression::types::DecimalScalar;
+use databend_common_expression::types::DecimalSize;
+use databend_common_expression::types::F32;
+use databend_common_frozen_api::FrozenAPI;
+use databend_common_vector::angular_distance;
+use databend_common_vector::l1_distance;
+use databend_common_vector::l2_distance;
+use half::f16;
+use log::info;
+use serde::de::Error;
+
+use crate::meta::Location;
+use crate::meta::PackedStatisticsOfVectorColumns;
+use crate::meta::RawBlockHLL;
+use crate::meta::StatisticsOfVectorColumns;
+use crate::meta::supported_stat_type;
+use crate::meta::v0;
+
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, FrozenAPI)]
+pub struct ColumnStatistics {
+    #[serde(
+        serialize_with = "serialize_index_scalar",
+        deserialize_with = "deserialize_index_scalar"
+    )]
+    pub min: Scalar,
+    #[serde(
+        serialize_with = "serialize_index_scalar",
+        deserialize_with = "deserialize_index_scalar"
+    )]
+    pub max: Scalar,
+
+    pub null_count: u64,
+    pub in_memory_size: u64,
+    pub distinct_of_values: Option<u64>,
+
+    /// The exact sum of the non-NULL values of a top-level integer or Decimal
+    /// column, typed as [`crate::meta::sum_statistics_type`]. `None` if the sum
+    /// is unknown, e.g. it overflows, or the metadata was written without it.
+    #[serde(
+        default,
+        serialize_with = "serialize_index_scalar_option",
+        deserialize_with = "deserialize_index_scalar_option"
+    )]
+    pub sum: Option<Scalar>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, FrozenAPI)]
+pub struct ClusterStatistics {
+    pub cluster_key_id: u32,
+    #[serde(
+        serialize_with = "serialize_index_scalar_vec",
+        deserialize_with = "deserialize_index_scalar_vec"
+    )]
+    pub min: Vec<Scalar>,
+    #[serde(
+        serialize_with = "serialize_index_scalar_vec",
+        deserialize_with = "deserialize_index_scalar_vec"
+    )]
+    pub max: Vec<Scalar>,
+    pub level: i32,
+
+    // Page pruning has been removed, but this field must remain in the persisted wire format so
+    // binaries released before its removal can still deserialize newly written metadata.
+    #[serde(
+        default,
+        serialize_with = "serialize_index_scalar_option_vec",
+        deserialize_with = "deserialize_index_scalar_option_vec"
+    )]
+    pub pages: Option<Vec<Scalar>>,
+}
+
+/// Exact values of the PARTITION BY expressions for a block or segment.
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, FrozenAPI)]
+pub struct PartitionStatistics {
+    #[serde(
+        serialize_with = "serialize_index_scalar_vec",
+        deserialize_with = "deserialize_index_scalar_vec"
+    )]
+    pub values: Vec<Scalar>,
+    /// Identity of the definition that produced these values. Missing in legacy
+    /// metadata; such statistics must not be used with a current partition key.
+    #[serde(default)]
+    pub partition_key_id: Option<u32>,
+}
+
+impl PartitionStatistics {
+    pub fn new(partition_key_id: u32, values: Vec<Scalar>) -> Self {
+        Self {
+            values,
+            partition_key_id: Some(partition_key_id),
+        }
+    }
+}
+
+pub fn validate_segment_partition_statistics<'a>(
+    stats: impl IntoIterator<Item = Option<&'a PartitionStatistics>>,
+) -> databend_common_exception::Result<Option<PartitionStatistics>> {
+    let mut partition = None;
+    let mut has_unknown = false;
+    for stats in stats {
+        match (partition, stats) {
+            (Some(expected), Some(actual)) if expected != actual => {
+                // DROP/ADD and metadata-only compaction may combine historical
+                // blocks. Mixed values or identities have no exact segment value.
+                return Ok(None);
+            }
+            (None, Some(actual)) => partition = Some(actual),
+            (_, None) => has_unknown = true,
+            _ => {}
+        }
+    }
+    if has_unknown {
+        Ok(None)
+    } else {
+        Ok(partition.cloned())
+    }
+}
+
+/// Spatial statistics for geometry columns.
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, Default, FrozenAPI)]
+pub struct SpatialStatistics {
+    pub min_x: OrderedFloat<f64>,
+    pub min_y: OrderedFloat<f64>,
+    pub max_x: OrderedFloat<f64>,
+    pub max_y: OrderedFloat<f64>,
+    pub srid: i32,
+    pub has_null: bool,
+    #[serde(default)]
+    pub has_empty_rect: bool,
+    // Srid mixed or all rects are empty.
+    #[serde(default)]
+    pub is_valid: bool,
+}
+
+#[derive(
+    serde::Serialize,
+    serde::Deserialize,
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    FrozenAPI,
+)]
+pub enum VectorDistanceType {
+    L1,
+    L2,
+    Dot,
+}
+
+impl VectorDistanceType {
+    pub fn from_index_option(distance_type: &str) -> Option<Self> {
+        match distance_type.trim() {
+            "cosine" | "dot" => Some(Self::Dot),
+            "l1" => Some(Self::L1),
+            "l2" => Some(Self::L2),
+            _ => None,
+        }
+    }
+
+    pub fn from_index_options<'a>(
+        column_name: &str,
+        distances: impl IntoIterator<Item = Option<&'a str>>,
+    ) -> databend_common_exception::Result<Self> {
+        let mut distance_types = Vec::new();
+        for distance in distances {
+            let Some(distance) = distance else {
+                return Err(databend_common_exception::ErrorCode::InvalidClusterKeys(
+                    format!(
+                        "Vector cluster key `{column_name}` requires a vector index with distance option"
+                    ),
+                ));
+            };
+
+            for distance in distance.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                let Some(distance_type) = Self::from_index_option(distance) else {
+                    return Err(databend_common_exception::ErrorCode::InvalidClusterKeys(
+                        format!(
+                            "Vector cluster key `{column_name}` has unsupported vector index distance type `{distance}`"
+                        ),
+                    ));
+                };
+                if !distance_types.contains(&distance_type) {
+                    distance_types.push(distance_type);
+                }
+            }
+        }
+
+        match distance_types.as_slice() {
+            [distance_type] => Ok(*distance_type),
+            [] => Err(databend_common_exception::ErrorCode::InvalidClusterKeys(
+                format!(
+                    "Vector cluster key `{column_name}` requires a vector index with distance option"
+                ),
+            )),
+            _ => Err(databend_common_exception::ErrorCode::InvalidClusterKeys(
+                format!(
+                    "Vector cluster key `{column_name}` has multiple vector index distance types; use exactly one distance type for vector clustering"
+                ),
+            )),
+        }
+    }
+
+    pub fn as_string(&self) -> String {
+        match self {
+            Self::L1 => "l1".to_string(),
+            Self::L2 => "l2".to_string(),
+            Self::Dot => "dot".to_string(),
+        }
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, FrozenAPI)]
+pub struct VectorColumnStatistics {
+    pub centroid: Vec<F32>,
+    pub radius: F32,
+    pub row_count: u64,
+}
+
+impl VectorColumnStatistics {
+    pub fn centroid_values(&self) -> Vec<f32> {
+        self.centroid.iter().map(|value| value.0).collect()
+    }
+
+    pub fn spheres_overlap(
+        &self,
+        other: &VectorColumnStatistics,
+        distance_type: VectorDistanceType,
+    ) -> databend_common_exception::Result<bool> {
+        let left_centroid = self.centroid_values();
+        let right_centroid = other.centroid_values();
+        let distance = match distance_type {
+            VectorDistanceType::L1 => l1_distance(&left_centroid, &right_centroid)?,
+            VectorDistanceType::L2 => l2_distance(&left_centroid, &right_centroid)?,
+            VectorDistanceType::Dot => angular_distance(&left_centroid, &right_centroid)?,
+        };
+
+        Ok(distance <= self.radius.0 + other.radius.0)
+    }
+
+    /// The distance from `query` to the centroid: angular for `Dot`.
+    pub fn centroid_distance(
+        &self,
+        query: &[f32],
+        distance_type: VectorDistanceType,
+    ) -> databend_common_exception::Result<f32> {
+        let centroid = self.centroid_values();
+        match distance_type {
+            VectorDistanceType::L1 => l1_distance(query, &centroid),
+            VectorDistanceType::L2 => l2_distance(query, &centroid),
+            VectorDistanceType::Dot => angular_distance(query, &centroid),
+        }
+    }
+
+    pub fn distance_domain(
+        &self,
+        query: &[f32],
+        distance_type: VectorDistanceType,
+    ) -> databend_common_exception::Result<(f32, f32)> {
+        let distance = self.centroid_distance(query, distance_type)?;
+        let lower_bound = (distance - self.radius.0).max(0.0);
+        if matches!(distance_type, VectorDistanceType::Dot) {
+            let upper_bound = (distance + self.radius.0).min(std::f32::consts::PI);
+            return Ok((1.0 - lower_bound.cos(), 1.0 - upper_bound.cos()));
+        }
+
+        Ok((lower_bound, distance + self.radius.0))
+    }
+}
+
+/// [`VectorColumnStatistics`] with a little-endian FP16 centroid: 2 bytes a value in
+/// MessagePack instead of 5, decoded with one copy. Its own block meta field, so
+/// older binaries see no statistics rather than a centroid they cannot score.
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, FrozenAPI)]
+pub struct PackedVectorColumnStatistics {
+    #[serde(with = "serde_bytes")]
+    pub centroid: Vec<u8>,
+    pub radius: F32,
+    pub row_count: u64,
+}
+
+impl PackedVectorColumnStatistics {
+    /// `stats` packed, or `None` when the centroid is not exact in FP16.
+    pub fn pack(stats: &VectorColumnStatistics) -> Option<Self> {
+        let mut centroid = Vec::with_capacity(stats.centroid.len() * 2);
+        for value in &stats.centroid {
+            let fp16 = f16::from_f32(value.0);
+            if fp16.to_f32().to_bits() != value.0.to_bits() {
+                return None;
+            }
+            centroid.extend_from_slice(&fp16.to_le_bytes());
+        }
+        Some(Self {
+            centroid,
+            radius: stats.radius,
+            row_count: stats.row_count,
+        })
+    }
+
+    pub fn unpack(&self) -> VectorColumnStatistics {
+        VectorColumnStatistics {
+            centroid: self
+                .centroid
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|bytes| F32::from(f16::from_le_bytes(*bytes).to_f32()))
+                .collect(),
+            radius: self.radius,
+            row_count: self.row_count,
+        }
+    }
+}
+
+/// `centroid` rounded to FP16, clamped to the finite range; `None` if a value is not
+/// finite. Any centroid works, as the radius is computed around it.
+pub fn fp16_centroid(centroid: &[f32]) -> Option<Vec<f32>> {
+    let max = f16::MAX.to_f32();
+    centroid
+        .iter()
+        .map(|value| {
+            value
+                .is_finite()
+                .then(|| f16::from_f32(value.clamp(-max, max)).to_f32())
+        })
+        .collect()
+}
+
+/// `stats` split into packed and other ones, for `packed_vector_stats` and `vector_stats`.
+pub fn pack_vector_statistics(
+    stats: Option<StatisticsOfVectorColumns>,
+) -> (
+    Option<PackedStatisticsOfVectorColumns>,
+    Option<StatisticsOfVectorColumns>,
+) {
+    let mut packed = PackedStatisticsOfVectorColumns::new();
+    let mut others = StatisticsOfVectorColumns::new();
+    for (key, stats) in stats.into_iter().flatten() {
+        match PackedVectorColumnStatistics::pack(&stats) {
+            Some(stats) => {
+                packed.insert(key, stats);
+            }
+            None => {
+                others.insert(key, stats);
+            }
+        }
+    }
+    (
+        (!packed.is_empty()).then_some(packed),
+        (!others.is_empty()).then_some(others),
+    )
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize, FrozenAPI)]
+pub struct VirtualSegmentPath {
+    /// Canonical JSON path, e.g. `user.name`, `users[0].id`, `user.'a.b'`.
+    pub path: String,
+    /// Segment-local identity assigned to every retained path, regardless of
+    /// whether a particular block stores it directly, in shared data, or only
+    /// contributes path statistics.
+    pub column_id: ColumnId,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize, FrozenAPI)]
+pub struct VirtualSegmentColumnPath {
+    pub source_column_id: ColumnId,
+    pub paths: Vec<VirtualSegmentPath>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize, FrozenAPI)]
+pub struct VirtualSegmentSchema {
+    /// Grouped by `source_column_id` and sorted by canonical path.
+    pub column_paths: Vec<VirtualSegmentColumnPath>,
+}
+
+impl VirtualSegmentSchema {
+    pub fn is_empty(&self) -> bool {
+        self.column_paths
+            .iter()
+            .all(|column| column.paths.is_empty())
+    }
+
+    pub fn path_count(&self) -> usize {
+        self.column_paths
+            .iter()
+            .map(|column| column.paths.len())
+            .sum()
+    }
+
+    pub fn find_path_ref(
+        &self,
+        source_column_id: ColumnId,
+        path: &str,
+    ) -> Option<&VirtualSegmentPath> {
+        let paths = &self
+            .column_paths
+            .iter()
+            .find(|column| column.source_column_id == source_column_id)?
+            .paths;
+        let index = paths
+            .binary_search_by(|item| item.path.as_str().cmp(path))
+            .ok()?;
+        paths.get(index)
+    }
+
+    pub fn field_of_column_id(
+        &self,
+        column_id: ColumnId,
+    ) -> Option<(ColumnId, &VirtualSegmentPath)> {
+        for column in &self.column_paths {
+            let (Some(first), Some(last)) = (column.paths.first(), column.paths.last()) else {
+                continue;
+            };
+            // Schema builders assign ids while iterating canonical-path-sorted
+            // sources and paths, so each source owns one contiguous id range.
+            if column_id < first.column_id || column_id > last.column_id {
+                continue;
+            }
+            let index = column
+                .paths
+                .binary_search_by_key(&column_id, |path| path.column_id)
+                .ok()?;
+            return Some((column.source_column_id, &column.paths[index]));
+        }
+        None
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq, Default, FrozenAPI)]
+pub struct AdditionalStatsMeta {
+    /// The size of the stats data in bytes.
+    pub size: u64,
+    /// The file location of the stats data.
+    #[serde(default = "default_location")]
+    pub location: Location,
+    /// An optional HyperLogLog data structure.
+    pub hll: Option<RawBlockHLL>,
+    /// The count of the stats rows.
+    #[serde(default)]
+    pub row_count: u64,
+    /// The count of the rows without statistics.
+    #[serde(default)]
+    pub unstats_rows: u64,
+}
+
+fn default_location() -> Location {
+    ("".to_string(), 0)
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, Default, FrozenAPI)]
+pub struct Statistics {
+    pub row_count: u64,
+    pub block_count: u64,
+    pub perfect_block_count: u64,
+
+    pub uncompressed_byte_size: u64,
+    pub compressed_byte_size: u64,
+    pub index_size: u64,
+    pub bloom_index_size: Option<u64>,
+    pub ngram_index_size: Option<u64>,
+    pub inverted_index_size: Option<u64>,
+    pub vector_index_size: Option<u64>,
+    pub spatial_index_size: Option<u64>,
+    pub virtual_column_size: Option<u64>,
+
+    #[serde(deserialize_with = "crate::meta::v2::statistics::deserialize_col_stats")]
+    pub col_stats: HashMap<ColumnId, ColumnStatistics>,
+    pub virtual_col_stats: Option<HashMap<ColumnId, ColumnStatistics>>,
+    pub spatial_stats: Option<HashMap<ColumnId, SpatialStatistics>>,
+    pub cluster_stats: Option<ClusterStatistics>,
+    #[serde(default)]
+    pub partition_stats: Option<PartitionStatistics>,
+    pub virtual_block_count: Option<u64>,
+
+    /// Segment-local virtual column schema. This field must be cleared when
+    /// segment statistics are merged into a snapshot summary.
+    #[serde(default)]
+    pub virtual_segment_schema: Option<VirtualSegmentSchema>,
+
+    pub additional_stats_meta: Option<AdditionalStatsMeta>,
+}
+
+// conversions from old meta data
+// ----------------------------------------------------------------
+// ----------------------------------------------------------------
+impl ColumnStatistics {
+    pub fn new(
+        min: Scalar,
+        max: Scalar,
+        null_count: u64,
+        in_memory_size: u64,
+        distinct_of_values: Option<u64>,
+    ) -> Self {
+        assert!(
+            min.as_ref().infer_common_type(&max.as_ref()).is_some(),
+            "must have same type, min: {min}, max: {max}",
+        );
+
+        Self {
+            min,
+            max,
+            null_count,
+            in_memory_size,
+            distinct_of_values,
+            sum: None,
+        }
+    }
+
+    pub fn with_sum(mut self, sum: Option<Scalar>) -> Self {
+        self.sum = sum;
+        self
+    }
+
+    pub fn min(&self) -> &Scalar {
+        &self.min
+    }
+
+    pub fn max(&self) -> &Scalar {
+        &self.max
+    }
+
+    /// Whether the `row_count` rows these statistics cover are all NULL.
+    ///
+    /// Null bounds alone are not enough. They only say that the rows hold no
+    /// non-null value of a leaf column, which is also true of the elements of
+    /// empty arrays and of a field of NULL tuples. The null count decides, and
+    /// only where it counts rows; the statistics of Array and Map elements
+    /// count elements instead.
+    pub fn is_all_null(&self, row_count: u64) -> bool {
+        self.null_count == row_count && self.min.is_null() && self.max.is_null()
+    }
+
+    /// Retag Decimal bounds after a metadata-only precision widening.
+    pub fn widen_decimal_size(&mut self, size: DecimalSize) -> DatabendResult<()> {
+        widen_decimal_scalar(&mut self.min, size)?;
+        widen_decimal_scalar(&mut self.max, size)
+    }
+
+    pub fn from_v0(
+        v0: &crate::meta::v0::statistics::ColumnStatistics,
+        data_type: &TableDataType,
+    ) -> Option<Self> {
+        let data_type: DataType = data_type.into();
+
+        if !matches!(
+            data_type.remove_nullable(),
+            DataType::Number(_)
+                | DataType::Date
+                | DataType::Timestamp
+                | DataType::String
+                | DataType::Decimal(_)
+        ) {
+            return None;
+        }
+
+        let min = from_scalar(&v0.min, &data_type);
+        let max = from_scalar(&v0.max, &data_type);
+
+        Some(Self {
+            min,
+            max,
+            null_count: v0.null_count,
+            in_memory_size: v0.in_memory_size,
+            distinct_of_values: None,
+            sum: None,
+        })
+    }
+}
+
+impl ClusterStatistics {
+    pub fn new(cluster_key_id: u32, min: Vec<Scalar>, max: Vec<Scalar>, level: i32) -> Self {
+        Self {
+            cluster_key_id,
+            min,
+            max,
+            level,
+            pages: None,
+        }
+    }
+
+    pub fn min(&self) -> &Vec<Scalar> {
+        &self.min
+    }
+
+    pub fn max(&self) -> &Vec<Scalar> {
+        &self.max
+    }
+
+    pub fn is_const(&self) -> bool {
+        self.min.eq(&self.max)
+    }
+
+    /// Retag one Decimal cluster-key dimension after a metadata-only precision widening.
+    pub fn widen_decimal_dimension(
+        &mut self,
+        index: usize,
+        size: DecimalSize,
+    ) -> DatabendResult<()> {
+        let min = self.min.get_mut(index).ok_or_else(|| {
+            ErrorCode::Internal(format!("cluster statistics dimension {index} is missing"))
+        })?;
+        let max = self.max.get_mut(index).ok_or_else(|| {
+            ErrorCode::Internal(format!("cluster statistics dimension {index} is missing"))
+        })?;
+        widen_decimal_scalar(min, size)?;
+        widen_decimal_scalar(max, size)?;
+        // `pages` is a legacy per-page index whose entries are tuples containing every
+        // cluster-key dimension, not a vector indexed by cluster-key dimension. Page pruning
+        // has been removed, and the field is retained only for rollback decoding, so keep it
+        // byte-for-byte unchanged.
+        Ok(())
+    }
+
+    pub fn from_v0(
+        v0: crate::meta::v0::statistics::ClusterStatistics,
+        data_type: &TableDataType,
+    ) -> Option<Self> {
+        let data_type: DataType = data_type.into();
+
+        if !matches!(
+            data_type.remove_nullable(),
+            DataType::Number(_)
+                | DataType::Date
+                | DataType::Timestamp
+                | DataType::String
+                | DataType::Decimal(_)
+        ) {
+            return None;
+        }
+
+        let min = v0
+            .min
+            .into_iter()
+            .map(|s| from_scalar(&s, &data_type))
+            .collect();
+
+        let max = v0
+            .max
+            .into_iter()
+            .map(|s| from_scalar(&s, &data_type))
+            .collect();
+
+        Some(Self {
+            cluster_key_id: v0.cluster_key_id,
+            min,
+            max,
+            level: v0.level,
+            pages: None,
+        })
+    }
+}
+
+/// Change only the logical Decimal precision carried by a persisted scalar.
+/// The raw integer, physical Decimal kind, and scale remain unchanged.
+pub fn widen_decimal_scalar(scalar: &mut Scalar, target: DecimalSize) -> DatabendResult<()> {
+    if scalar.is_null() {
+        return Ok(());
+    }
+    let Scalar::Decimal(decimal) = scalar else {
+        return Err(ErrorCode::Internal(format!(
+            "expected Decimal statistics, got {}",
+            scalar.as_ref().infer_data_type()
+        )));
+    };
+    let source = decimal.size();
+    if source.scale() != target.scale()
+        || source.data_kind() != target.data_kind()
+        || source.precision() > target.precision()
+    {
+        return Err(ErrorCode::Internal(format!(
+            "cannot widen Decimal statistics from {source} to {target}"
+        )));
+    }
+    *decimal = match decimal {
+        DecimalScalar::Decimal64(value, _) => DecimalScalar::Decimal64(*value, target),
+        DecimalScalar::Decimal128(value, _) => DecimalScalar::Decimal128(*value, target),
+        DecimalScalar::Decimal256(value, _) => DecimalScalar::Decimal256(*value, target),
+    };
+    Ok(())
+}
+
+impl Statistics {
+    /// Retag the persisted bounds for one Decimal column after a precision widening.
+    pub fn widen_decimal_column(
+        &mut self,
+        column_id: ColumnId,
+        size: DecimalSize,
+    ) -> DatabendResult<()> {
+        if let Some(stats) = self.col_stats.get_mut(&column_id) {
+            stats.widen_decimal_size(size)?;
+        }
+        if let Some(stats) = self
+            .virtual_col_stats
+            .as_mut()
+            .and_then(|stats| stats.get_mut(&column_id))
+        {
+            stats.widen_decimal_size(size)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn convert_column_stats(
+        v0: &HashMap<ColumnId, v0::statistics::ColumnStatistics>,
+        fields: &[TableField],
+    ) -> HashMap<ColumnId, ColumnStatistics> {
+        fields
+            .iter()
+            .filter_map(|f| {
+                v0.get(&f.column_id).and_then(|v| {
+                    ColumnStatistics::from_v0(v, f.data_type()).map(|v2| (f.column_id, v2))
+                })
+            })
+            .collect()
+    }
+
+    pub fn from_v0(v0: crate::meta::v0::statistics::Statistics, fields: &[TableField]) -> Self {
+        let col_stats = Self::convert_column_stats(&v0.col_stats, fields);
+        Self {
+            row_count: v0.row_count,
+            block_count: v0.block_count,
+            perfect_block_count: v0.perfect_block_count,
+            uncompressed_byte_size: v0.uncompressed_byte_size,
+            compressed_byte_size: v0.compressed_byte_size,
+            index_size: v0.index_size,
+            bloom_index_size: None,
+            ngram_index_size: None,
+            inverted_index_size: None,
+            vector_index_size: None,
+            spatial_index_size: None,
+            virtual_column_size: None,
+            col_stats,
+            virtual_col_stats: None,
+            spatial_stats: None,
+            cluster_stats: None,
+            partition_stats: None,
+            virtual_block_count: None,
+            virtual_segment_schema: None,
+            additional_stats_meta: None,
+        }
+    }
+
+    pub fn additional_stats_loc(&self) -> Option<Location> {
+        match &self.additional_stats_meta {
+            Some(meta) if !meta.location.0.is_empty() => Some(meta.location.clone()),
+            _ => None,
+        }
+    }
+}
+
+/// Serializes a `Scalar` value by first converting it to `IndexScalar`.
+///
+/// This function indirectly uses `IndexScalar` for serialization because `IndexScalar`
+/// ensures safe persistence to disk without being affected by version iterations.
+/// Since `IndexScalar` is a subset of `Scalar`, serialization will fail if it attempts
+/// to serialize a `Scalar` that is not supported by `IndexScalar`.
+/// Callers should ensure that all `Scalar` values used for serialization are within
+/// the supported subset of `IndexScalar`.
+fn serialize_index_scalar<S>(scalar: &Scalar, serializer: S) -> Result<S::Ok, S::Error>
+where S: serde::Serializer {
+    match IndexScalar::try_from(scalar.clone()) {
+        Ok(index_scalar) => serde::Serialize::serialize(&index_scalar, serializer),
+        Err(e) => Err(serde::ser::Error::custom(format!(
+            "Failed to convert scalar to IndexScalar: {:?}",
+            e
+        ))),
+    }
+}
+
+/// Deserializes a value into a `Scalar` by first interpreting it as `IndexScalar`.
+///
+/// This function first deserializes the value into `IndexScalar` and then converts it
+/// to `Scalar`.
+fn deserialize_index_scalar<'de, D>(deserializer: D) -> Result<Scalar, D::Error>
+where D: serde::Deserializer<'de> {
+    let index_scalar = <IndexScalar as serde::Deserialize>::deserialize(deserializer)?;
+    Scalar::try_from(index_scalar)
+        .map_err(|e| D::Error::custom(format!("Failed to convert IndexScalar to Scalar: {:?}", e)))
+}
+
+/// Serializes a vector of `Scalar` values by first converting each to `IndexScalar`.
+///
+/// This function processes each `Scalar` in the vector, converting them to `IndexScalar`
+/// for serialization. The use of `IndexScalar` is crucial for ensuring that the serialized
+/// data is safe for persistence and unaffected by version iterations. Serialization will
+/// fail if any `Scalar` in the vector is not a supported subset of `IndexScalar`.
+/// Callers should verify that all `Scalar` values in the vector can be represented as
+/// `IndexScalar`.
+fn serialize_index_scalar_vec<S>(scalars: &[Scalar], serializer: S) -> Result<S::Ok, S::Error>
+where S: serde::Serializer {
+    let index_scalars = scalars
+        .iter()
+        .map(|scalar| {
+            IndexScalar::try_from(scalar.clone()).map_err(|e| {
+                serde::ser::Error::custom(format!(
+                    "Failed to convert Scalar to IndexScalar: {:?}",
+                    e
+                ))
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    serde::Serialize::serialize(&index_scalars, serializer)
+}
+
+/// Deserializes a value into a vector of `Scalar` by interpreting each element as `IndexScalar`.
+///
+/// This function deserializes a vector of `IndexScalar` values and then attempts to convert
+/// each `IndexScalar` back into `Scalar`.
+fn deserialize_index_scalar_vec<'de, D>(deserializer: D) -> Result<Vec<Scalar>, D::Error>
+where D: serde::Deserializer<'de> {
+    let index_scalars: Vec<IndexScalar> =
+        <Vec<IndexScalar> as serde::Deserialize>::deserialize(deserializer)?;
+    index_scalars
+        .into_iter()
+        .map(|index_scalar| {
+            Scalar::try_from(index_scalar).map_err(|e| {
+                D::Error::custom(format!("Failed to convert IndexScalar to Scalar: {:?}", e))
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()
+}
+
+fn serialize_index_scalar_option<S>(
+    scalar: &Option<Scalar>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    match scalar {
+        Some(scalar) => {
+            serializer.serialize_some(&IndexScalar::try_from(scalar.clone()).map_err(|e| {
+                serde::ser::Error::custom(format!(
+                    "Failed to convert scalar to IndexScalar: {:?}",
+                    e
+                ))
+            })?)
+        }
+        None => serializer.serialize_none(),
+    }
+}
+
+fn deserialize_index_scalar_option<'de, D>(deserializer: D) -> Result<Option<Scalar>, D::Error>
+where D: serde::Deserializer<'de> {
+    <Option<IndexScalar> as serde::Deserialize>::deserialize(deserializer)?
+        .map(|index_scalar| {
+            Scalar::try_from(index_scalar).map_err(|e| {
+                D::Error::custom(format!("Failed to convert IndexScalar to Scalar: {:?}", e))
+            })
+        })
+        .transpose()
+}
+
+fn serialize_index_scalar_option_vec<S>(
+    scalars: &Option<Vec<Scalar>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    match scalars {
+        Some(scalars) => serialize_index_scalar_vec(scalars, serializer),
+        None => serializer.serialize_none(),
+    }
+}
+
+fn deserialize_index_scalar_option_vec<'de, D>(
+    deserializer: D,
+) -> Result<Option<Vec<Scalar>>, D::Error>
+where D: serde::Deserializer<'de> {
+    <Option<Vec<IndexScalar>> as serde::Deserialize>::deserialize(deserializer)?
+        .map(|index_scalars| {
+            index_scalars
+                .into_iter()
+                .map(|index_scalar| {
+                    Scalar::try_from(index_scalar).map_err(|e| {
+                        D::Error::custom(format!(
+                            "Failed to convert IndexScalar to Scalar: {:?}",
+                            e
+                        ))
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .transpose()
+}
+
+/// Deserializes the `col_stats` field of the `BlockMeta` and `Statistics` struct.
+///
+/// This function is designed to handle legacy `ColumnStatistics` items that incorrectly
+/// include unsupported `min` and `max` index types. In the new `IndexScalar` type, these
+/// unsupported index types cannot be deserialized correctly.
+///
+/// To maintain forward compatibility and robustness, this function will skip any `col_stats`
+/// item that fails to deserialize due to containing these unsupported index types.
+/// This allows the rest of the outer struct, including `col_stats` items that do not
+/// contain unsupported index types, to be deserialized successfully.
+///
+/// Note: This function is a workaround for a specific historical issue. If the data being
+/// deserialized is known not to contain any unsupported index types in `ColumnStatistics`,
+/// the standard deserialization process can be used instead.
+pub fn deserialize_col_stats<'de, D>(
+    deserializer: D,
+) -> Result<HashMap<ColumnId, ColumnStatistics>, D::Error>
+where D: serde::Deserializer<'de> {
+    deserializer.deserialize_map(ColStatsVisitor::new())
+}
+struct ColStatsVisitor {
+    marker: PhantomData<fn() -> HashMap<ColumnId, ColumnStatistics>>,
+}
+
+impl ColStatsVisitor {
+    fn new() -> Self {
+        ColStatsVisitor {
+            marker: PhantomData,
+        }
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for ColStatsVisitor {
+    type Value = HashMap<ColumnId, ColumnStatistics>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("a map")
+    }
+
+    fn visit_map<M>(self, mut access: M) -> Result<Self::Value, M::Error>
+    where M: serde::de::MapAccess<'de> {
+        let mut map = HashMap::with_capacity(access.size_hint().unwrap_or(0));
+
+        while let Some(key) = access.next_key::<ColumnId>()? {
+            if let Ok(value) = access.next_value::<ColumnStatistics>() {
+                // A bound may be null on its own when it is unknown, as the upper bound of
+                // a string column can be. The other bound still tells the type.
+                let bound = if value.max.is_null() {
+                    &value.min
+                } else {
+                    &value.max
+                };
+                if bound.is_null() {
+                    // If scalar values of min and max are all NULL, they should be retained.
+                    //
+                    // This ensures that columns with only NULL values have their column statistics
+                    // recorded, which is essential for pruning on these columns, and without this,
+                    // column statistics like NDV (Number of Distinct Values) and null_count
+                    // would be missing as well.
+                    map.insert(key, value);
+                } else {
+                    let data_type = bound.as_ref().infer_data_type();
+                    if supported_stat_type(&data_type) {
+                        map.insert(key, value);
+                    } else {
+                        info!(
+                            "column of id {} is excluded from column statistics, unsupported data type {}",
+                            key, data_type
+                        );
+                    }
+                }
+            }
+        }
+
+        Ok(map)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use databend_common_expression::types::i256;
+
+    use super::*;
+
+    #[derive(serde::Serialize)]
+    struct ClusterStatisticsWithoutPages {
+        cluster_key_id: u32,
+        #[serde(serialize_with = "serialize_index_scalar_vec")]
+        min: Vec<Scalar>,
+        #[serde(serialize_with = "serialize_index_scalar_vec")]
+        max: Vec<Scalar>,
+        level: i32,
+    }
+
+    #[test]
+    fn writes_pages_for_legacy_readers() {
+        let stats = ClusterStatistics::new(
+            7,
+            vec![Scalar::Number(1_i64.into())],
+            vec![Scalar::Number(9_i64.into())],
+            2,
+        );
+        let bytes = rmp_serde::to_vec_named(&stats).unwrap();
+        let value: serde_json::Value = rmp_serde::from_slice(&bytes).unwrap();
+
+        assert_eq!(value.get("pages"), Some(&serde_json::Value::Null));
+    }
+
+    #[test]
+    fn reads_cluster_statistics_written_without_pages() {
+        let stats = ClusterStatisticsWithoutPages {
+            cluster_key_id: 7,
+            min: vec![Scalar::Number(1_i64.into())],
+            max: vec![Scalar::Number(9_i64.into())],
+            level: 2,
+        };
+        let bytes = rmp_serde::to_vec_named(&stats).unwrap();
+        let decoded: ClusterStatistics = rmp_serde::from_slice(&bytes).unwrap();
+
+        assert_eq!(decoded, ClusterStatistics::new(7, stats.min, stats.max, 2));
+    }
+
+    #[test]
+    fn reads_column_statistics_with_an_unknown_bound() {
+        let string = |value: &str| Scalar::String(value.to_string());
+        let col_stats = HashMap::from([
+            // The upper bound of a string column may be unknown on its own.
+            (
+                0,
+                ColumnStatistics::new(string("a"), Scalar::Null, 1, 8, Some(2)),
+            ),
+            (
+                1,
+                ColumnStatistics::new(Scalar::Null, Scalar::Null, 3, 0, Some(0)),
+            ),
+            (
+                2,
+                ColumnStatistics::new(string("a"), string("b"), 0, 8, Some(2)),
+            ),
+        ]);
+        let summary = Statistics {
+            row_count: 3,
+            col_stats: col_stats.clone(),
+            ..Default::default()
+        };
+
+        let bytes = rmp_serde::to_vec_named(&summary).unwrap();
+        let decoded: Statistics = rmp_serde::from_slice(&bytes).unwrap();
+
+        assert_eq!(decoded.col_stats, col_stats);
+    }
+
+    #[test]
+    fn widens_decimal_statistics_without_changing_values() {
+        let old = DecimalSize::new_unchecked(1, 0);
+        let new = DecimalSize::new_unchecked(18, 0);
+        let mut column = ColumnStatistics::new(
+            Scalar::Decimal(DecimalScalar::Decimal64(-1, old)),
+            Scalar::Decimal(DecimalScalar::Decimal64(7, old)),
+            0,
+            16,
+            Some(2),
+        );
+
+        column.widen_decimal_size(new).unwrap();
+
+        assert_eq!(
+            column.min(),
+            &Scalar::Decimal(DecimalScalar::Decimal64(-1, new))
+        );
+        assert_eq!(
+            column.max(),
+            &Scalar::Decimal(DecimalScalar::Decimal64(7, new))
+        );
+
+        let old = DecimalSize::new_unchecked(19, 2);
+        let new = DecimalSize::new_unchecked(38, 2);
+        let mut cluster = ClusterStatistics::new(
+            3,
+            vec![Scalar::Decimal(DecimalScalar::Decimal128(100, old))],
+            vec![Scalar::Decimal(DecimalScalar::Decimal128(900, old))],
+            0,
+        );
+        cluster.pages = Some(vec![Scalar::Tuple(vec![Scalar::Decimal(
+            DecimalScalar::Decimal128(500, old),
+        )])]);
+        let legacy_pages = cluster.pages.clone();
+
+        cluster.widen_decimal_dimension(0, new).unwrap();
+
+        assert_eq!(cluster.min(), &vec![Scalar::Decimal(
+            DecimalScalar::Decimal128(100, new)
+        )]);
+        assert_eq!(cluster.max(), &vec![Scalar::Decimal(
+            DecimalScalar::Decimal128(900, new)
+        )]);
+        assert_eq!(cluster.pages, legacy_pages);
+
+        let old = DecimalSize::new_unchecked(39, 3);
+        let new = DecimalSize::new_unchecked(76, 3);
+        let mut scalar = Scalar::Decimal(DecimalScalar::Decimal256(i256::from(42), old));
+        widen_decimal_scalar(&mut scalar, new).unwrap();
+        assert_eq!(
+            scalar,
+            Scalar::Decimal(DecimalScalar::Decimal256(i256::from(42), new))
+        );
+    }
+
+    #[test]
+    fn rejects_incompatible_decimal_statistics_retag() {
+        let scalar = || {
+            Scalar::Decimal(DecimalScalar::Decimal64(
+                1,
+                DecimalSize::new_unchecked(10, 2),
+            ))
+        };
+
+        assert!(widen_decimal_scalar(&mut scalar(), DecimalSize::new_unchecked(9, 2)).is_err());
+        assert!(widen_decimal_scalar(&mut scalar(), DecimalSize::new_unchecked(15, 3)).is_err());
+        assert!(widen_decimal_scalar(&mut scalar(), DecimalSize::new_unchecked(19, 2)).is_err());
+        assert!(
+            widen_decimal_scalar(
+                &mut Scalar::Number(1_i64.into()),
+                DecimalSize::new_unchecked(15, 2),
+            )
+            .is_err()
+        );
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct PartitionStatisticsWithoutId {
+        #[serde(
+            serialize_with = "serialize_index_scalar_vec",
+            deserialize_with = "deserialize_index_scalar_vec"
+        )]
+        values: Vec<Scalar>,
+    }
+
+    #[test]
+    fn partition_statistics_identity_is_backward_compatible() {
+        let legacy = PartitionStatisticsWithoutId {
+            values: vec![Scalar::Number(1_i64.into())],
+        };
+        let bytes = rmp_serde::to_vec_named(&legacy).unwrap();
+        let decoded: PartitionStatistics = rmp_serde::from_slice(&bytes).unwrap();
+        assert_eq!(decoded.values, legacy.values);
+        assert_eq!(decoded.partition_key_id, None);
+
+        let current = PartitionStatistics::new(7, legacy.values);
+        let bytes = rmp_serde::to_vec_named(&current).unwrap();
+        assert_eq!(
+            rmp_serde::from_slice::<PartitionStatistics>(&bytes).unwrap(),
+            current
+        );
+        // Readers predating identity can still decode the named representation.
+        let old_reader: PartitionStatisticsWithoutId = rmp_serde::from_slice(&bytes).unwrap();
+        assert_eq!(old_reader.values, current.values);
+    }
+
+    #[test]
+    fn segment_partition_statistics_discards_mixed_partitions() {
+        let left = PartitionStatistics::new(0, vec![Scalar::Number(1_i64.into())]);
+        let right = PartitionStatistics::new(0, vec![Scalar::Number(2_i64.into())]);
+
+        assert_eq!(
+            validate_segment_partition_statistics([Some(&left), Some(&left)]).unwrap(),
+            Some(left.clone())
+        );
+        assert_eq!(
+            validate_segment_partition_statistics([Some(&left), Some(&right)]).unwrap(),
+            None
+        );
+        let next_key = PartitionStatistics::new(1, left.values.clone());
+        assert_eq!(
+            validate_segment_partition_statistics([Some(&left), Some(&next_key)]).unwrap(),
+            None
+        );
+        assert_eq!(
+            validate_segment_partition_statistics([None, Some(&left)]).unwrap(),
+            None
+        );
+    }
+}

@@ -1,0 +1,874 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package aggexec
+
+import (
+	"bytes"
+	"context"
+	"math"
+	"math/big"
+	"os"
+	"testing"
+
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/stretchr/testify/require"
+)
+
+func TestPercentileDiscRejectsUnaccountedSortScratch(t *testing.T) {
+	for _, typ := range []types.T{
+		types.T_json,
+		types.T_array_float32,
+		types.T_array_float64,
+		types.T_array_bf16,
+		types.T_array_float16,
+		types.T_array_int8,
+		types.T_array_uint8,
+		types.T_array_float8,
+		types.T_array_float4,
+	} {
+		require.False(t, PercentileDiscSupportedType(typ), "type=%s", typ)
+	}
+}
+
+func TestOrderedPercentileExecNumericAndDirection(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer func() { require.Equal(t, int64(0), mp.CurrNB()) }()
+
+	valueVec := buildFixedVec(t, mp, types.T_int64.ToType(), []int64{1, 2, 3, 4, 5})
+	defer valueVec.Free(mp)
+
+	cont, err := makeOrderedPercentileExec(mp, AggIdOfPercentileCont, false,
+		types.T_int64.ToType(), orderedPercentileContinuous)
+	require.NoError(t, err)
+	require.NoError(t, cont.GroupGrow(1))
+	require.NoError(t, cont.Configure(EncodeOrderedPercentileConfig([]byte("0.25"), false)))
+	require.NoError(t, cont.BulkFill(0, []*vector.Vector{valueVec}))
+	result, err := cont.Flush()
+	require.NoError(t, err)
+	require.Equal(t, 2.0, vector.GetFixedAtNoTypeCheck[float64](result[0], 0))
+	result[0].Free(result[0].MPool())
+	cont.Free()
+
+	disc, err := makeOrderedPercentileExec(mp, AggIdOfPercentileDisc, false,
+		types.T_int64.ToType(), orderedPercentileDiscrete)
+	require.NoError(t, err)
+	require.NoError(t, disc.GroupGrow(1))
+	require.NoError(t, disc.Configure(EncodeOrderedPercentileConfig([]byte("0.5"), true)))
+	require.NoError(t, disc.BulkFill(0, []*vector.Vector{valueVec}))
+	result, err = disc.Flush()
+	require.NoError(t, err)
+	// DESC makes p=0.5 select the third value from the high end.
+	require.Equal(t, int64(3), vector.GetFixedAtNoTypeCheck[int64](result[0], 0))
+	result[0].Free(result[0].MPool())
+	disc.Free()
+}
+
+func TestOrderedPercentileUsesNativeUint64Order(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer func() { require.Equal(t, int64(0), mp.CurrNB()) }()
+
+	valueVec := buildFixedVec(t, mp, types.T_uint64.ToType(), []uint64{
+		9007199254740993,
+		9007199254740992,
+	})
+	defer valueVec.Free(mp)
+
+	for _, tc := range []struct {
+		name string
+		desc bool
+		want uint64
+	}{
+		{name: "ascending", want: 9007199254740992},
+		{name: "descending", desc: true, want: 9007199254740993},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			disc, err := makeOrderedPercentileExec(mp, AggIdOfPercentileDisc, false,
+				types.T_uint64.ToType(), orderedPercentileDiscrete)
+			require.NoError(t, err)
+			require.NoError(t, disc.GroupGrow(1))
+			require.NoError(t, disc.Configure(EncodeOrderedPercentileConfig([]byte("0"), tc.desc)))
+			require.NoError(t, disc.BulkFill(0, []*vector.Vector{valueVec}))
+			result, err := disc.Flush()
+			require.NoError(t, err)
+			require.Equal(t, tc.want, vector.GetFixedAtNoTypeCheck[uint64](result[0], 0))
+			result[0].Free(result[0].MPool())
+			disc.Free()
+		})
+	}
+}
+
+func TestOrderedPercentileExecGroupsNullsAndMerge(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer func() { require.Equal(t, int64(0), mp.CurrNB()) }()
+
+	left, err := makeOrderedPercentileExec(mp, AggIdOfPercentileCont, false,
+		types.T_int64.ToType(), orderedPercentileContinuous)
+	require.NoError(t, err)
+	right, err := makeOrderedPercentileExec(mp, AggIdOfPercentileCont, false,
+		types.T_int64.ToType(), orderedPercentileContinuous)
+	require.NoError(t, err)
+	require.NoError(t, left.GroupGrow(2))
+	require.NoError(t, right.GroupGrow(2))
+	config := EncodeOrderedPercentileConfig([]byte("0.5"), false)
+	require.NoError(t, left.Configure(config))
+	require.NoError(t, right.Configure(config))
+
+	leftVec := buildFixedVec(t, mp, types.T_int64.ToType(), []int64{1, 0, 10, 0})
+	leftVec.SetNull(1)
+	leftVec.SetNull(3)
+	rightVec := buildFixedVec(t, mp, types.T_int64.ToType(), []int64{3, 5, 30})
+	defer leftVec.Free(mp)
+	defer rightVec.Free(mp)
+	require.NoError(t, left.BatchFill(0, []uint64{1, 1, 2, GroupNotMatched}, []*vector.Vector{leftVec}))
+	require.NoError(t, right.BatchFill(0, []uint64{1, 2, 2}, []*vector.Vector{rightVec}))
+	require.NoError(t, left.BatchMerge(right, 0, []uint64{1, 2}))
+
+	result, err := left.Flush()
+	require.NoError(t, err)
+	// Group 1 has [1,3], group 2 has [5,10,30] after NULLs are ignored.
+	require.Equal(t, 2.0, vector.GetFixedAtNoTypeCheck[float64](result[0], 0))
+	require.Equal(t, 10.0, vector.GetFixedAtNoTypeCheck[float64](result[0], 1))
+	result[0].Free(result[0].MPool())
+	left.Free()
+	right.Free()
+}
+
+func TestOrderedPercentileExecSpillsRuns(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer func() { require.Equal(t, int64(0), mp.CurrNB()) }()
+
+	const rows = 20001
+	values := make([]int64, rows)
+	for i := range values {
+		values[i] = int64(rows - i - 1)
+	}
+	valueVec := buildFixedVec(t, mp, types.T_int64.ToType(), values)
+	defer valueVec.Free(mp)
+
+	exec, err := makeOrderedPercentileExec(mp, AggIdOfPercentileCont, false,
+		types.T_int64.ToType(), orderedPercentileContinuous)
+	require.NoError(t, err)
+	require.NoError(t, exec.GroupGrow(1))
+	require.NoError(t, exec.Configure(EncodeOrderedPercentileConfig([]byte("0.5"), false)))
+
+	var spillRows int64
+	ConfigureOrderedPercentileSpill(
+		exec,
+		1,
+		context.Background(),
+		func() (*os.File, error) { return os.CreateTemp(t.TempDir(), "ordered-percentile-*") },
+		func(_, rows, _ int64) { spillRows += rows },
+	)
+	for i := range values {
+		require.NoError(t, exec.Fill(0, i, []*vector.Vector{valueVec}))
+	}
+	require.True(t, percentileRuns[int64](exec).Spilled())
+	require.Positive(t, spillRows)
+
+	result, err := exec.Flush()
+	require.NoError(t, err)
+	require.Equal(t, 10000.0, vector.GetFixedAtNoTypeCheck[float64](result[0], 0))
+	result[0].Free(result[0].MPool())
+	exec.Free()
+}
+
+func TestOrderedPercentileUnmarshalReplacesSpilledState(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer func() { require.Equal(t, int64(0), mp.CurrNB()) }()
+	config := EncodeOrderedPercentileConfig([]byte("0.5"), false)
+
+	source, err := makeOrderedPercentileExec(mp, AggIdOfPercentileCont, false,
+		types.T_int64.ToType(), orderedPercentileContinuous)
+	require.NoError(t, err)
+	require.NoError(t, source.GroupGrow(1))
+	require.NoError(t, source.Configure(config))
+	sourceValues := buildFixedVec(t, mp, types.T_int64.ToType(), []int64{100, 200})
+	require.NoError(t, source.BulkFill(0, []*vector.Vector{sourceValues}))
+	var encoded bytes.Buffer
+	require.NoError(t, source.SaveIntermediateResult(1, [][]uint8{{1}}, &encoded))
+
+	target, err := makeOrderedPercentileExec(mp, AggIdOfPercentileCont, false,
+		types.T_int64.ToType(), orderedPercentileContinuous)
+	require.NoError(t, err)
+	require.NoError(t, target.GroupGrow(1))
+	require.NoError(t, target.Configure(config))
+	targetValues := buildFixedVec(t, mp, types.T_int64.ToType(), []int64{1, 2, 3})
+	require.NoError(t, target.BulkFill(0, []*vector.Vector{targetValues}))
+	runs := percentileRuns[int64](target)
+	ConfigureOrderedPercentileSpill(target, 1, context.Background(), func() (*os.File, error) {
+		return os.CreateTemp(t.TempDir(), "ordered-percentile-replace-*")
+	}, nil)
+	require.NoError(t, runs.drain(&target.(*groupAggExec).states))
+	require.True(t, runs.Spilled())
+	oldSpillData := runs.data
+	require.NotNil(t, oldSpillData)
+
+	require.NoError(t, target.UnmarshalFromReader(bytes.NewReader(encoded.Bytes()), mp))
+	require.False(t, runs.Spilled())
+	require.Nil(t, runs.data)
+	_, err = oldSpillData.Stat()
+	require.Error(t, err)
+	result, err := target.Flush()
+	require.NoError(t, err)
+	require.Equal(t, 150.0, vector.GetFixedAtNoTypeCheck[float64](result[0], 0))
+
+	result[0].Free(result[0].MPool())
+	targetValues.Free(mp)
+	sourceValues.Free(mp)
+	target.Free()
+	source.Free()
+}
+
+func TestOrderedPercentileFloatNaNSpillMatchesInMemory(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer func() { require.Equal(t, int64(0), mp.CurrNB()) }()
+
+	t.Run("float32", func(t *testing.T) {
+		runOrderedPercentileFloatNaNSpillMatchesInMemory[float32](t, mp, types.T_float32.ToType())
+	})
+	t.Run("float64", func(t *testing.T) {
+		runOrderedPercentileFloatNaNSpillMatchesInMemory[float64](t, mp, types.T_float64.ToType())
+	})
+}
+
+func runOrderedPercentileFloatNaNSpillMatchesInMemory[T float32 | float64](
+	t *testing.T, mp *mpool.MPool, typ types.Type,
+) {
+	t.Helper()
+	const rows = 20001
+	values := make([]T, rows)
+	for i := range values {
+		values[i] = T(i)
+	}
+	values[10000] = T(math.NaN())
+
+	for _, modeCase := range []struct {
+		name  string
+		aggID int64
+		mode  orderedPercentileMode
+	}{
+		{name: "continuous", aggID: AggIdOfPercentileCont, mode: orderedPercentileContinuous},
+		{name: "discrete", aggID: AggIdOfPercentileDisc, mode: orderedPercentileDiscrete},
+	} {
+		for _, descending := range []bool{false, true} {
+			direction := "asc"
+			if descending {
+				direction = "desc"
+			}
+			t.Run(modeCase.name+"_"+direction, func(t *testing.T) {
+				for _, accounted := range []bool{false, true} {
+					inMemory := runOrderedPercentileFloatNaNCase(t, mp, typ, values, modeCase.aggID, modeCase.mode, descending, false, accounted)
+					spilled := runOrderedPercentileFloatNaNCase(t, mp, typ, values, modeCase.aggID, modeCase.mode, descending, true, accounted)
+					requireSameFloatResult(t, inMemory, spilled)
+				}
+			})
+		}
+	}
+}
+
+func runOrderedPercentileFloatNaNCase[T float32 | float64](
+	t *testing.T,
+	mp *mpool.MPool,
+	typ types.Type,
+	values []T,
+	aggID int64,
+	mode orderedPercentileMode,
+	descending bool,
+	spill bool,
+	accounted bool,
+) float64 {
+	t.Helper()
+	valueVec := buildFixedVec(t, mp, typ, values)
+	defer valueVec.Free(mp)
+
+	exec, err := makeOrderedPercentileExec(mp, aggID, false, typ, mode)
+	require.NoError(t, err)
+	if accounted {
+		registry, account, allocation := newTestAggregateAllocation(t)
+		require.NoError(t, exec.(AllocationAccountOwner).SetAllocationAccount(allocation))
+		defer finishTestAggregateAllocation(t, registry, account)
+	}
+	require.NoError(t, exec.GroupGrow(1))
+	require.NoError(t, exec.Configure(EncodeOrderedPercentileConfig([]byte("0"), descending)))
+
+	if spill {
+		var spillRows int64
+		ConfigureOrderedPercentileSpill(
+			exec,
+			1,
+			context.Background(),
+			func() (*os.File, error) { return os.CreateTemp(t.TempDir(), "ordered-percentile-float-*") },
+			func(_, rows, _ int64) { spillRows += rows },
+		)
+		for i := range values {
+			require.NoError(t, exec.Fill(0, i, []*vector.Vector{valueVec}))
+		}
+		require.Positive(t, spillRows)
+	} else {
+		require.NoError(t, exec.BulkFill(0, []*vector.Vector{valueVec}))
+	}
+
+	result, err := exec.Flush()
+	require.NoError(t, err)
+	got := orderedPercentileFloatResult(t, result[0], typ, mode)
+	result[0].Free(result[0].MPool())
+	exec.Free()
+	return got
+}
+
+func orderedPercentileFloatResult(t *testing.T, result *vector.Vector, typ types.Type, mode orderedPercentileMode) float64 {
+	t.Helper()
+	if mode == orderedPercentileContinuous || typ.Oid == types.T_float64 {
+		return vector.GetFixedAtNoTypeCheck[float64](result, 0)
+	}
+	return float64(vector.GetFixedAtNoTypeCheck[float32](result, 0))
+}
+
+func requireSameFloatResult(t *testing.T, expected, actual float64) {
+	t.Helper()
+	if math.IsNaN(expected) || math.IsNaN(actual) {
+		require.True(t, math.IsNaN(expected) && math.IsNaN(actual), "expected %v, got %v", expected, actual)
+		return
+	}
+	require.Equal(t, expected, actual)
+}
+
+func TestOrderedPercentileCompactsSpillRuns(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer func() { require.Equal(t, int64(0), mp.CurrNB()) }()
+
+	exec, err := makeOrderedPercentileExec(mp, AggIdOfPercentileCont, false,
+		types.T_int64.ToType(), orderedPercentileContinuous)
+	require.NoError(t, err)
+	require.NoError(t, exec.GroupGrow(1))
+	require.NoError(t, exec.Configure(EncodeOrderedPercentileConfig([]byte("0.5"), false)))
+
+	runs := percentileRuns[int64](exec)
+	ConfigureOrderedPercentileSpill(exec, 1, context.Background(), func() (*os.File, error) {
+		return os.CreateTemp(t.TempDir(), "ordered-percentile-compact-*")
+	}, nil)
+	for i := 0; i < orderedPercentileRunFanIn+1; i++ {
+		require.NoError(t, runs.write(&exec.(*groupAggExec).states, 0, []int64{int64(i)}))
+	}
+	require.LessOrEqual(t, len(runs.groups[0]), orderedPercentileRunFanIn)
+
+	result, err := exec.Flush()
+	require.NoError(t, err)
+	require.Equal(t, float64(orderedPercentileRunFanIn)/2, vector.GetFixedAtNoTypeCheck[float64](result[0], 0))
+	result[0].Free(result[0].MPool())
+	exec.Free()
+}
+
+func TestOrderedPercentileConfigValidationAndMerge(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer func() { require.Equal(t, int64(0), mp.CurrNB()) }()
+
+	newExec := func() AggFuncExec {
+		exec, err := makeOrderedPercentileExec(mp, AggIdOfPercentileCont, false,
+			types.T_int64.ToType(), orderedPercentileContinuous)
+		require.NoError(t, err)
+		return exec
+	}
+
+	t.Run("legacy and versioned configs", func(t *testing.T) {
+		legacy := newExec()
+		require.NoError(t, legacy.Configure([]byte("0.25")))
+		p := percentileRuns[int64](legacy).p
+		require.Equal(t, 0, p.compare(1, 1))
+		require.Negative(t, p.compare(1, 2))
+		require.Equal(t, "1/4", p.percentile.RatString())
+		legacy.Free()
+
+		versioned := newExec()
+		require.NoError(t, versioned.Configure(EncodeOrderedPercentileConfig([]byte("0.75"), true)))
+		p = percentileRuns[int64](versioned).p
+		require.Positive(t, p.compare(1, 2))
+		require.Equal(t, "3/4", p.percentile.RatString())
+		versioned.Free()
+	})
+
+	for _, tc := range []struct {
+		name   string
+		config []byte
+	}{
+		{name: "empty", config: EncodeOrderedPercentileConfig(nil, false)},
+		{name: "invalid direction", config: []byte{orderedPercentileConfigVersion, 2, '0'}},
+		{name: "below range", config: EncodeOrderedPercentileConfig([]byte("-0.1"), false)},
+		{name: "above range", config: EncodeOrderedPercentileConfig([]byte("1.1"), false)},
+		{name: "not a float", config: EncodeOrderedPercentileConfig([]byte("1/2"), false)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			exec := newExec()
+			require.Error(t, exec.Configure(tc.config))
+			exec.Free()
+		})
+	}
+
+	t.Run("flush requires config", func(t *testing.T) {
+		exec := newExec()
+		require.NoError(t, exec.GroupGrow(1))
+		_, err := exec.Flush()
+		require.Error(t, err)
+		exec.Free()
+	})
+
+	t.Run("merge rejects different settings", func(t *testing.T) {
+		left, right := newExec(), newExec()
+		require.NoError(t, left.Configure(EncodeOrderedPercentileConfig([]byte("0.5"), false)))
+		require.NoError(t, right.Configure(EncodeOrderedPercentileConfig([]byte("0.75"), false)))
+		require.Error(t, left.BatchMerge(right, 0, []uint64{1}))
+		require.Error(t, left.BatchMerge(right, 0, nil))
+		left.Free()
+		right.Free()
+
+		left, right = newExec(), newExec()
+		require.NoError(t, left.Configure(EncodeOrderedPercentileConfig([]byte("0.5"), false)))
+		require.NoError(t, right.Configure(EncodeOrderedPercentileConfig([]byte("0.5"), true)))
+		require.Error(t, left.BatchMerge(right, 0, []uint64{1}))
+		require.Error(t, left.BatchMerge(right, 0, nil))
+		left.Free()
+		right.Free()
+	})
+}
+
+func TestOrderedPercentileTypeDispatchAndMath(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer func() { require.Equal(t, int64(0), mp.CurrNB()) }()
+
+	for _, oid := range []types.T{
+		types.T_bit, types.T_int8, types.T_int16, types.T_int32, types.T_int64,
+		types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64,
+		types.T_float32, types.T_float64, types.T_decimal64,
+	} {
+		for _, mode := range []orderedPercentileMode{orderedPercentileContinuous, orderedPercentileDiscrete} {
+			exec, err := makeOrderedPercentileExec(mp, AggIdOfPercentileCont, false,
+				oid.ToType(), mode)
+			require.NoError(t, err, "oid=%s mode=%d", oid, mode)
+			exec.Free()
+		}
+	}
+	for _, mode := range []orderedPercentileMode{orderedPercentileContinuous, orderedPercentileDiscrete} {
+		exec, err := makeOrderedPercentileExec(mp, AggIdOfPercentileCont, false,
+			types.New(types.T_decimal128, 37, 2), mode)
+		require.NoError(t, err, "mode=%d", mode)
+		exec.Free()
+	}
+	_, err := makeOrderedPercentileExec(mp, AggIdOfPercentileCont, true,
+		types.T_int64.ToType(), orderedPercentileContinuous)
+	require.Error(t, err)
+	_, err = makeOrderedPercentileExec(mp, AggIdOfPercentileCont, false,
+		types.T_varchar.ToType(), orderedPercentileContinuous)
+	require.Error(t, err)
+
+	require.Equal(t, types.T_float64, PercentileContReturnType(nil).Oid)
+	require.Equal(t, types.T_decimal128,
+		PercentileContReturnType([]types.Type{types.New(types.T_decimal64, 10, 2)}).Oid)
+	require.Equal(t, int32(3), PercentileContReturnType(
+		[]types.Type{types.New(types.T_decimal64, 10, 2)}).Scale)
+	require.Equal(t, int32(38), PercentileContReturnType(
+		[]types.Type{types.New(types.T_decimal128, 38, 38)}).Scale)
+	require.Equal(t, int32(1), PercentileContReturnType(
+		[]types.Type{types.New(types.T_decimal128, 37, 0)}).Scale)
+	require.Equal(t, types.T_int64,
+		PercentileDiscReturnType([]types.Type{types.T_int64.ToType()}).Oid)
+
+	var scratch percentileArithmeticScratch
+	lo, hi, gotFrac := orderedPercentileRanksWithScratch(&scratch, 5, big.NewRat(1, 4), orderedPercentileContinuous)
+	require.Equal(t, uint64(1), lo)
+	require.Equal(t, lo, hi)
+	require.Zero(t, gotFrac.numerator.Sign())
+	lo, hi, gotFrac = orderedPercentileRanksWithScratch(&scratch, 5, big.NewRat(1, 2), orderedPercentileDiscrete)
+	require.Equal(t, uint64(2), lo)
+	require.Equal(t, lo, hi)
+	require.Zero(t, gotFrac.numerator.Sign())
+	lo, hi, _ = orderedPercentileRanksWithScratch(&scratch, 5, new(big.Rat), orderedPercentileDiscrete)
+	require.Equal(t, uint64(0), lo)
+	require.Equal(t, lo, hi)
+	lo, hi, gotFrac = orderedPercentileRanksWithScratch(&scratch, 1, big.NewRat(1, 2), orderedPercentileContinuous)
+	require.Equal(t, uint64(0), lo)
+	require.Equal(t, lo, hi)
+	require.Zero(t, gotFrac.numerator.Sign())
+
+}
+
+func TestOrderedPercentileDecimalExecution(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer func() { require.Equal(t, int64(0), mp.CurrNB()) }()
+
+	t.Run("decimal64 continuous", func(t *testing.T) {
+		typ := types.New(types.T_decimal64, 10, 2)
+		one, err := types.ParseDecimal64("1.00", typ.Width, typ.Scale)
+		require.NoError(t, err)
+		three, err := types.ParseDecimal64("3.00", typ.Width, typ.Scale)
+		require.NoError(t, err)
+		vec := buildFixedVec(t, mp, typ, []types.Decimal64{one, three})
+		defer vec.Free(mp)
+		exec, err := makeOrderedPercentileExec(mp, AggIdOfPercentileCont, false, typ, orderedPercentileContinuous)
+		require.NoError(t, err)
+		require.NoError(t, exec.GroupGrow(1))
+		require.NoError(t, exec.Configure(EncodeOrderedPercentileConfig([]byte("0.5"), false)))
+		require.NoError(t, exec.BulkFill(0, []*vector.Vector{vec}))
+		result, err := exec.Flush()
+		require.NoError(t, err)
+		require.Equal(t, "2.000", vector.GetFixedAtNoTypeCheck[types.Decimal128](result[0], 0).Format(3))
+		result[0].Free(result[0].MPool())
+		exec.Free()
+	})
+
+	t.Run("decimal128 discrete", func(t *testing.T) {
+		typ := types.New(types.T_decimal128, 38, 2)
+		one, err := types.ParseDecimal128("1.00", typ.Width, typ.Scale)
+		require.NoError(t, err)
+		three, err := types.ParseDecimal128("3.00", typ.Width, typ.Scale)
+		require.NoError(t, err)
+		vec := buildFixedVec(t, mp, typ, []types.Decimal128{one, three})
+		defer vec.Free(mp)
+		exec, err := makeOrderedPercentileExec(mp, AggIdOfPercentileDisc, false, typ, orderedPercentileDiscrete)
+		require.NoError(t, err)
+		require.NoError(t, exec.GroupGrow(1))
+		require.NoError(t, exec.Configure(EncodeOrderedPercentileConfig([]byte("0.5"), false)))
+		require.NoError(t, exec.BulkFill(0, []*vector.Vector{vec}))
+		result, err := exec.Flush()
+		require.NoError(t, err)
+		require.Equal(t, "1.00", vector.GetFixedAtNoTypeCheck[types.Decimal128](result[0], 0).Format(2))
+		result[0].Free(result[0].MPool())
+		exec.Free()
+	})
+
+	t.Run("decimal128 continuous", func(t *testing.T) {
+		typ := types.New(types.T_decimal128, 37, 2)
+		one, err := types.ParseDecimal128("1.00", typ.Width, typ.Scale)
+		require.NoError(t, err)
+		three, err := types.ParseDecimal128("3.00", typ.Width, typ.Scale)
+		require.NoError(t, err)
+		vec := buildFixedVec(t, mp, typ, []types.Decimal128{one, three})
+		defer vec.Free(mp)
+		exec, err := makeOrderedPercentileExec(mp, AggIdOfPercentileCont, false, typ, orderedPercentileContinuous)
+		require.NoError(t, err)
+		require.NoError(t, exec.GroupGrow(1))
+		require.NoError(t, exec.Configure(EncodeOrderedPercentileConfig([]byte("0.5"), false)))
+		require.NoError(t, exec.BulkFill(0, []*vector.Vector{vec}))
+		result, err := exec.Flush()
+		require.NoError(t, err)
+		require.Equal(t, "2.000", vector.GetFixedAtNoTypeCheck[types.Decimal128](result[0], 0).Format(result[0].GetType().Scale))
+		result[0].Free(result[0].MPool())
+		exec.Free()
+	})
+
+	t.Run("decimal128 max width continuous rejected", func(t *testing.T) {
+		typ := types.New(types.T_decimal128, 38, 0)
+		_, err := makeOrderedPercentileExec(mp, AggIdOfPercentileCont, false, typ, orderedPercentileContinuous)
+		require.ErrorContains(t, err, "maximum-width decimal")
+	})
+
+	t.Run("decimal128 max width discrete remains supported", func(t *testing.T) {
+		typ := types.New(types.T_decimal128, 38, 0)
+		zero, err := types.ParseDecimal128("0", typ.Width, typ.Scale)
+		require.NoError(t, err)
+		one, err := types.ParseDecimal128("1", typ.Width, typ.Scale)
+		require.NoError(t, err)
+		vec := buildFixedVec(t, mp, typ, []types.Decimal128{zero, one})
+		defer vec.Free(mp)
+		exec, err := makeOrderedPercentileExec(mp, AggIdOfPercentileDisc, false, typ, orderedPercentileDiscrete)
+		require.NoError(t, err)
+		require.NoError(t, exec.GroupGrow(1))
+		require.NoError(t, exec.Configure(EncodeOrderedPercentileConfig([]byte("0.5"), false)))
+		require.NoError(t, exec.BulkFill(0, []*vector.Vector{vec}))
+		result, err := exec.Flush()
+		require.NoError(t, err)
+		require.Equal(t, "0", vector.GetFixedAtNoTypeCheck[types.Decimal128](result[0], 0).Format(result[0].GetType().Scale))
+		result[0].Free(result[0].MPool())
+		exec.Free()
+	})
+
+	t.Run("decimal128 width37 continuous interpolates fractional", func(t *testing.T) {
+		typ := types.New(types.T_decimal128, 37, 0)
+		zero, err := types.ParseDecimal128("0", typ.Width, typ.Scale)
+		require.NoError(t, err)
+		one, err := types.ParseDecimal128("1", typ.Width, typ.Scale)
+		require.NoError(t, err)
+		vec := buildFixedVec(t, mp, typ, []types.Decimal128{zero, one})
+		defer vec.Free(mp)
+		exec, err := makeOrderedPercentileExec(mp, AggIdOfPercentileCont, false, typ, orderedPercentileContinuous)
+		require.NoError(t, err)
+		require.NoError(t, exec.GroupGrow(1))
+		require.NoError(t, exec.Configure(EncodeOrderedPercentileConfig([]byte("0.5"), false)))
+		require.NoError(t, exec.BulkFill(0, []*vector.Vector{vec}))
+		result, err := exec.Flush()
+		require.NoError(t, err)
+		require.Equal(t, "0.5", vector.GetFixedAtNoTypeCheck[types.Decimal128](result[0], 0).Format(result[0].GetType().Scale))
+		result[0].Free(result[0].MPool())
+		exec.Free()
+	})
+
+	t.Run("decimal128 max supported scale", func(t *testing.T) {
+		typ := types.New(types.T_decimal128, 37, 37)
+		one, err := types.ParseDecimal128("0.1000000000000000000000000000000000000", typ.Width, typ.Scale)
+		require.NoError(t, err)
+		two, err := types.ParseDecimal128("0.2000000000000000000000000000000000000", typ.Width, typ.Scale)
+		require.NoError(t, err)
+		vec := buildFixedVec(t, mp, typ, []types.Decimal128{one, two})
+		defer vec.Free(mp)
+		exec, err := makeOrderedPercentileExec(mp, AggIdOfPercentileCont, false, typ, orderedPercentileContinuous)
+		require.NoError(t, err)
+		require.NoError(t, exec.GroupGrow(1))
+		require.NoError(t, exec.Configure(EncodeOrderedPercentileConfig([]byte("0.5"), false)))
+		require.NoError(t, exec.BulkFill(0, []*vector.Vector{vec}))
+		result, err := exec.Flush()
+		require.NoError(t, err)
+		require.Equal(t, "0.15000000000000000000000000000000000000",
+			vector.GetFixedAtNoTypeCheck[types.Decimal128](result[0], 0).Format(result[0].GetType().Scale))
+		result[0].Free(result[0].MPool())
+		exec.Free()
+	})
+}
+
+func TestOrderedPercentileDiscreteSortableTypes(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer func() { require.Equal(t, int64(0), mp.CurrNB()) }()
+
+	run := func(t *testing.T, typ types.Type, vec *vector.Vector) *vector.Vector {
+		t.Helper()
+		exec, err := makeOrderedPercentileExec(
+			mp, AggIdOfPercentileDisc, false, typ, orderedPercentileDiscrete)
+		require.NoError(t, err)
+		require.NoError(t, exec.GroupGrow(1))
+		require.NoError(t, exec.Configure(EncodeOrderedPercentileConfig([]byte("0.5"), false)))
+		require.NoError(t, exec.BulkFill(0, []*vector.Vector{vec}))
+		require.Positive(t, exec.Size())
+		results, err := exec.Flush()
+		require.NoError(t, err)
+		require.Len(t, results, 1)
+		require.Equal(t, 1, results[0].Length())
+		exec.Free()
+		return results[0]
+	}
+
+	t.Run("varchar", func(t *testing.T) {
+		typ := types.New(types.T_varchar, 20, 0)
+		vec := vector.NewVec(typ, mp)
+		defer vec.Free(mp)
+		for _, value := range []string{"gamma", "alpha", "beta"} {
+			require.NoError(t, vector.AppendBytes(vec, []byte(value), false, mp))
+		}
+		result := run(t, typ, vec)
+		defer result.Free(result.MPool())
+		require.Equal(t, "beta", result.GetStringAt(0))
+	})
+
+	t.Run("date", func(t *testing.T) {
+		typ := types.T_date.ToType()
+		vec := buildFixedVec(t, mp, typ, []types.Date{30, 10, 20})
+		defer vec.Free(mp)
+		result := run(t, typ, vec)
+		defer result.Free(result.MPool())
+		require.Equal(t, types.Date(20),
+			vector.GetFixedAtNoTypeCheck[types.Date](result, 0))
+	})
+
+	t.Run("decimal256", func(t *testing.T) {
+		typ := types.New(types.T_decimal256, 65, 2)
+		values := make([]types.Decimal256, 0, 3)
+		for _, text := range []string{"3.00", "1.00", "2.00"} {
+			value, err := types.ParseDecimal256(text, typ.Width, typ.Scale)
+			require.NoError(t, err)
+			values = append(values, value)
+		}
+		vec := buildFixedVec(t, mp, typ, values)
+		defer vec.Free(mp)
+		result := run(t, typ, vec)
+		defer result.Free(result.MPool())
+		require.Equal(t, "2.00",
+			vector.GetFixedAtNoTypeCheck[types.Decimal256](result, 0).Format(typ.Scale))
+	})
+}
+
+func TestOrderedPercentileDiscreteVarcharMergeAndWireRoundTrip(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer func() { require.Equal(t, int64(0), mp.CurrNB()) }()
+	typ := types.New(types.T_varchar, 20, 0)
+	config := EncodeOrderedPercentileConfig([]byte("0.5"), false)
+	newExec := func() AggFuncExec {
+		exec, err := makeOrderedPercentileExec(
+			mp, AggIdOfPercentileDisc, false, typ, orderedPercentileDiscrete)
+		require.NoError(t, err)
+		require.NoError(t, exec.GroupGrow(1))
+		require.NoError(t, exec.Configure(config))
+		return exec
+	}
+	newValues := func(values ...string) *vector.Vector {
+		vec := vector.NewVec(typ, mp)
+		for _, value := range values {
+			require.NoError(t, vector.AppendBytes(vec, []byte(value), false, mp))
+		}
+		return vec
+	}
+
+	left := newExec()
+	right := newExec()
+	leftValues := newValues("delta", "alpha")
+	rightValues := newValues("gamma", "beta")
+	require.NoError(t, left.BulkFill(0, []*vector.Vector{leftValues}))
+	require.NoError(t, right.BulkFill(0, []*vector.Vector{rightValues}))
+
+	var encoded bytes.Buffer
+	require.NoError(t, right.SaveIntermediateResult(1, [][]uint8{{1}}, &encoded))
+	restored := newExec()
+	require.NoError(t, restored.UnmarshalFromReader(bytes.NewReader(encoded.Bytes()), mp))
+	require.NoError(t, left.BatchMerge(restored, 0, []uint64{1}))
+	results, err := left.Flush()
+	require.NoError(t, err)
+	require.Equal(t, "beta", results[0].GetStringAt(0))
+
+	results[0].Free(results[0].MPool())
+	leftValues.Free(mp)
+	rightValues.Free(mp)
+	left.Free()
+	right.Free()
+	restored.Free()
+}
+
+func TestOrderedPercentileDiscreteRawMagicPrefixRoundTrip(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer func() { require.Equal(t, int64(0), mp.CurrNB()) }()
+	typ := types.New(types.T_varbinary, 20, 0)
+	config := EncodeOrderedPercentileConfig([]byte("0.5"), false)
+	newExec := func() AggFuncExec {
+		exec, err := makeOrderedPercentileExec(
+			mp, AggIdOfPercentileDisc, false, typ, orderedPercentileDiscrete)
+		require.NoError(t, err)
+		require.NoError(t, exec.GroupGrow(1))
+		require.NoError(t, exec.Configure(config))
+		return exec
+	}
+	newValue := func(value []byte) *vector.Vector {
+		vec := vector.NewVec(typ, mp)
+		require.NoError(t, vector.AppendBytes(vec, value, false, mp))
+		return vec
+	}
+	assertResult := func(result *vector.Vector, want []byte) {
+		require.Equal(t, want, result.GetBytesAt(0))
+	}
+
+	for _, tc := range []struct {
+		name  string
+		value []byte
+	}{
+		{
+			name: "valid metadata header lookalike",
+			value: []byte{
+				0xf1, 'S', 'M', 1,
+				byte(types.RuntimeStringInherit),
+				0,
+				'x',
+			},
+		},
+		{
+			name: "invalid metadata header lookalike",
+			value: []byte{
+				0xf1, 'S', 'M',
+				0xff,
+				0xff,
+				0xff,
+				'y',
+			},
+		},
+	} {
+		t.Run(tc.name+"/local", func(t *testing.T) {
+			exec := newExec()
+			value := newValue(tc.value)
+			require.NoError(t, exec.BulkFill(0, []*vector.Vector{value}))
+			results, err := exec.Flush()
+			require.NoError(t, err)
+			assertResult(results[0], tc.value)
+
+			results[0].Free(results[0].MPool())
+			value.Free(mp)
+			exec.Free()
+		})
+
+		t.Run(tc.name+"/wire merge", func(t *testing.T) {
+			source := newExec()
+			value := newValue(tc.value)
+			require.NoError(t, source.BulkFill(0, []*vector.Vector{value}))
+
+			var encoded bytes.Buffer
+			require.NoError(t, source.SaveIntermediateResult(
+				1, [][]uint8{{1}}, &encoded))
+			restored := newExec()
+			require.NoError(t, restored.UnmarshalFromReader(
+				bytes.NewReader(encoded.Bytes()), mp))
+			destination := newExec()
+			require.NoError(t, destination.BatchMerge(restored, 0, []uint64{1}))
+			results, err := destination.Flush()
+			require.NoError(t, err)
+			assertResult(results[0], tc.value)
+
+			results[0].Free(results[0].MPool())
+			value.Free(mp)
+			source.Free()
+			restored.Free()
+			destination.Free()
+		})
+	}
+}
+
+func TestMakeSpecialOrderedPercentileExec(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer func() { require.Equal(t, int64(0), mp.CurrNB()) }()
+
+	for _, id := range []int64{AggIdOfPercentileCont, AggIdOfPercentileDisc} {
+		exec, ok, err := makeSpecialAggExec(mp, id, false, types.T_int64.ToType())
+		require.True(t, ok)
+		require.NoError(t, err)
+		require.NotNil(t, exec)
+		exec.Free()
+
+		_, ok, err = makeSpecialAggExec(mp, id, false)
+		require.True(t, ok)
+		require.Error(t, err)
+		_, ok, err = makeSpecialAggExec(mp, id, false, types.T_int64.ToType(), types.T_int64.ToType())
+		require.True(t, ok)
+		require.Error(t, err)
+	}
+}
+
+// percentileRuns is the spill runs of an ordered percentile of T.
+func percentileRuns[T types.FixedSizeTExceptStrType](agg AggFuncExec) *orderedRuns[T] {
+	return agg.(*groupAggExec).def.Runtime.(*orderedRuns[T])
+}
+
+// TestOrderedPercentileDiscreteVarcharFlushStopsOnCancel: a cancelled
+// Flush of a non-numeric PERCENTILE_DISC returns the cancellation.
+func TestOrderedPercentileDiscreteVarcharFlushStopsOnCancel(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer func() { require.Equal(t, int64(0), mp.CurrNB()) }()
+	typ := types.New(types.T_varchar, 20, 0)
+	exec, err := makeOrderedPercentileExec(mp, AggIdOfPercentileDisc, false, typ, orderedPercentileDiscrete)
+	require.NoError(t, err)
+	defer exec.Free()
+	require.NoError(t, exec.GroupGrow(1))
+	require.NoError(t, exec.Configure(EncodeOrderedPercentileConfig([]byte("0.5"), false)))
+	vec := vector.NewVec(typ, mp)
+	defer vec.Free(mp)
+	require.NoError(t, vector.AppendBytes(vec, []byte("v"), false, mp))
+	require.NoError(t, exec.BulkFill(0, []*vector.Vector{vec}))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err = FlushWithContext(ctx, exec)
+	require.ErrorIs(t, err, context.Canceled)
+}

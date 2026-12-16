@@ -1,0 +1,53 @@
+package validation
+
+import (
+	"crypto/x509"
+	"fmt"
+
+	"github.com/openshift/cluster-network-operator/pkg/names"
+	"github.com/openshift/library-go/pkg/crypto"
+
+	corev1 "k8s.io/api/core/v1"
+)
+
+// TrustBundleConfigMap validates that ConfigMap contains a
+// trust bundle named <caDataKey> and it
+// contains one or more valid PEM encoded certificates, returning
+// a byte slice of <caDataKey> contents upon success.
+func TrustBundleConfigMap(cfgMap *corev1.ConfigMap, caDataKey string) ([]*x509.Certificate, []byte, error) {
+	if _, ok := cfgMap.Data[caDataKey]; !ok {
+		return nil, nil, fmt.Errorf("ConfigMap %q is missing %q", cfgMap.Name, names.TrustedCABundleConfigMapKey)
+	}
+	trustBundleData := []byte(cfgMap.Data[caDataKey])
+	if len(trustBundleData) == 0 {
+		return nil, nil, fmt.Errorf("data key %q is empty from ConfigMap %q", names.TrustedCABundleConfigMapKey, cfgMap.Name)
+	}
+	certBundle, err := crypto.CertsFromPEM(trustBundleData)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed parsing certificate data from ConfigMap %q: %w", cfgMap.Name, err)
+	}
+
+	return certBundle, trustBundleData, nil
+}
+
+// MergeCertificateData merges certificates, if any, from adlData and systemData,
+// returning the merged certificates as a slice of *x509.Certificate.
+func MergeCertificateData(addlData, systemData []byte) ([]*x509.Certificate, error) {
+	var mergedCerts []*x509.Certificate
+	if len(addlData) > 0 {
+		addlCerts, err := crypto.CertsFromPEM(addlData)
+		if err != nil {
+			return nil, fmt.Errorf("failed to parse certificate data: %w", err)
+		}
+		mergedCerts = append(mergedCerts, addlCerts...)
+	}
+	if len(systemData) > 0 {
+		systemCerts, err := crypto.CertsFromPEM(systemData)
+		if err != nil {
+			return nil, fmt.Errorf("failed to parse certificate data: %w", err)
+		}
+		mergedCerts = append(mergedCerts, systemCerts...)
+	}
+
+	return mergedCerts, nil
+}
