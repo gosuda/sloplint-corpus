@@ -1,0 +1,272 @@
+package job
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/buildkite/agent/v4/internal/shell"
+	"github.com/buildkite/roko"
+)
+
+// ErrCommitVerificationFailed indicates that the requested revision cannot be
+// resolved to a commit, or that git has definitively determined the commit is
+// not on the specified branch. This is the security-relevant case.
+var ErrCommitVerificationFailed = errors.New("commit verification failed")
+
+// ErrCommitVerificationUnavailable indicates that git was unable to perform
+// the ancestry check (e.g. due to repo corruption, misconfigured remotes, etc).
+// It also covers checkout paths that bypass the check.
+var ErrCommitVerificationUnavailable = errors.New("commit verification unavailable")
+
+const (
+	// GitCommitVerificationStrict checks branch ancestry and blocks a definitive mismatch.
+	GitCommitVerificationStrict = "strict"
+	// GitCommitVerificationFailClosed requires branch ancestry verification to succeed.
+	GitCommitVerificationFailClosed = "fail-closed"
+	// GitCommitVerificationOff skips branch ancestry verification entirely.
+	GitCommitVerificationOff = "off"
+)
+
+// checkCommitOnBranch performs the actual git ancestry check, handling shallow
+// clones by deepening or unshallowing as needed. It returns the pinned object
+// ID, if any, even if a later check fails. The error is:
+//   - nil if the commit is verified on the branch
+//   - ErrCommitVerificationFailed if the revision cannot be resolved or the
+//     commit is definitively not on the branch
+//   - ErrCommitVerificationUnavailable if the check cannot be performed
+func (a *gitCheckoutAttempt) checkCommitOnBranch(ctx context.Context) (string, error) {
+	commit := a.Commit
+	a.shell.Commentf("Verifying commit %q is on branch %q", commit, a.Branch)
+
+	// Resolve the requested revision (a short hash, tag, branch or other name)
+	// to a commit ID once, before the temporary branch-tip ref below exists, and
+	// use that ID from here on. Otherwise a name that git also resolves to the
+	// temporary ref would be verified against the branch tip, then resolve to
+	// something else at checkout once the ref is deleted.
+	// HEAD is pinned to the fetched branch tip below, not the local HEAD.
+	var pinnedCommit string
+	if commit != "HEAD" {
+		resolved, resolveErr := gitResolveCommit(ctx, a.shell, "", commit)
+		if resolveErr != nil {
+			// git checkout falls back to origin's remote-tracking branch for a
+			// branch name with no local branch, so resolve the name the same way.
+			// The source fetch has usually just written that ref.
+			if fromOrigin, err := gitResolveCommit(ctx, a.shell, "", "refs/remotes/origin/"+commit); err == nil {
+				resolved, resolveErr = fromOrigin, nil
+			}
+		}
+		if resolveErr == nil {
+			pinnedCommit = resolved
+			commit = resolved
+		} else if !looksLikeObjectID(commit) {
+			// A shallow clone may lack the commit a hash identifies, but the
+			// deepening loop can fetch and verify it below. An unresolved name
+			// could resolve to the temporary ref, so reject it now.
+			return "", fmt.Errorf("%w: unable to resolve commit %q: %w", ErrCommitVerificationFailed, commit, resolveErr)
+		}
+	}
+
+	// The build's branch usually isn't a local ref at this point: the checkout
+	// fetches the commit directly (detached HEAD) and only the repository's
+	// default branch gets a local ref from the clone. Fetch the branch tip into a
+	// dedicated local ref so there's a resolvable ref to check the commit's
+	// ancestry against. Without this, merge-base against the bare branch name fails
+	// to resolve for any non-default branch and the check silently degrades to
+	// "unavailable".
+	//
+	// Resolve the tip through that dedicated ref rather than FETCH_HEAD: with the
+	// operator's fetch flags preserved (below), a configured --append or
+	// --no-write-fetch-head leaves FETCH_HEAD pointing at an earlier fetch (e.g.
+	// the build commit recorded by fetchSource), so rev-parse FETCH_HEAD could
+	// resolve to the build commit itself. merge-base <commit> <commit> then
+	// trivially succeeds and strict verification would accept an off-branch
+	// commit. A refspec with an explicit destination writes the ref regardless of
+	// those flags; the ref is deleted again on return.
+	//
+	// Qualify the source as refs/heads/<branch>: git resolves a bare name against
+	// refs/tags/ before refs/heads/, so a tag sharing the branch's name would pin
+	// the ref to the tag tip and verify the commit against the tag instead of the
+	// branch, letting a commit reachable only from the tag pass.
+	//
+	// Pass the refspec literally: shellwords.Split would mangle branch names
+	// containing quotes, which are legal in git refs.
+	//
+	// Preserve the operator's configured git-fetch flags: they are the supported
+	// way to configure every fetch (e.g. --upload-pack for a server on a custom
+	// path), and the checkout's own clone and source fetch already honour them. A
+	// fetch here that dropped them could fail where those succeed, again degrading
+	// to "unavailable" and letting strict pass. Split the flags (they are meant to
+	// be word-split) but keep the refspec a single unsplit argument.
+	//
+	// Strip the fetch modes that would leave that ref unwritten, though: --dry-run
+	// fetches nothing, --prefetch redirects refs under refs/prefetch/, and
+	// --negotiate-only fetches no packfile. Any of them would make rev-parse of the
+	// ref fail and degrade the check to "unavailable" (a pass under strict), so
+	// drop them from every verification fetch.
+	//
+	// For HEAD this is the source fetch, so honour the requested depth. For
+	// other revisions fetchSource already applied it. Repeating --unshallow
+	// on a complete clone or combining --depth with --deepen would fail.
+	const branchTipRef = "refs/buildkite-agent/commit-verification-branch-tip"
+	branchRefspec := "+refs/heads/" + a.Branch + ":" + branchTipRef
+	fetchFlags := stripRefSuppressingFetchFlags(a.flags.fetch)
+	fetchBranch := func(extraFlags ...string) error {
+		args := append([]string{"fetch"}, stripShallowFetchFlags(fetchFlags)...)
+		args = append(args, extraFlags...)
+		args = append(args, "--", "origin", branchRefspec)
+		return a.shell.Command("git", args...).Run(ctx)
+	}
+	// The ref is internal to verification; don't leave it behind in the repo.
+	defer func() { _ = a.shell.Command("git", "update-ref", "-d", branchTipRef).Run(ctx) }()
+
+	var fetchErr error
+	if commit == "HEAD" {
+		// Keep source fetch error reporting and clean-checkout retries.
+		fetchErr = gitFetch(ctx, gitFetchArgs{
+			Shell:           a.shell,
+			GitFetchFlags:   fetchFlags,
+			Repository:      "origin",
+			LiteralRefSpecs: []string{branchRefspec},
+		})
+	} else {
+		// Strict mode only warns on unavailable verification, so the outer
+		// checkout loop won't retry a transient branch-tip fetch failure.
+		fetchErr = newGitOperationRetrier(3).DoWithContext(ctx, func(*roko.Retrier) error {
+			return fetchBranch()
+		})
+	}
+	if fetchErr != nil {
+		return pinnedCommit, fmt.Errorf("%w: unable to fetch branch %q: %w", ErrCommitVerificationUnavailable, a.Branch, fetchErr)
+	}
+	branchTip, err := a.shell.Command("git", "rev-parse", branchTipRef).RunAndCaptureStdout(ctx)
+	if err != nil {
+		return pinnedCommit, fmt.Errorf("%w: unable to resolve branch %q: %w", ErrCommitVerificationUnavailable, a.Branch, err)
+	}
+	branchTip = strings.TrimSpace(branchTip)
+
+	if commit == "HEAD" {
+		return branchTip, nil
+	}
+
+	// merge-base --is-ancestor walks back from the branch tip: exit 0 means the
+	// commit is reachable from it (definitive, even on a shallow clone), exit 1
+	// means it is not. On a shallow clone a "not an ancestor" result can be a
+	// false negative when the connecting history lies beyond the shallow boundary,
+	// so a negative (or otherwise inconclusive) result is only trusted once the
+	// repository is no longer shallow; until then we deepen the branch and re-check.
+	for _, fetchFlag := range []string{"", "--deepen=50", "--unshallow"} {
+		if fetchFlag != "" {
+			a.shell.Commentf("Deepening checkout to verify commit (%s)...", fetchFlag)
+			if fetchErr := fetchBranch(fetchFlag); fetchErr != nil {
+				return pinnedCommit, fmt.Errorf("%w: unable to verify commit %q on branch %q: %w", ErrCommitVerificationUnavailable, commit, a.Branch, fetchErr)
+			}
+		}
+
+		mergeBaseErr := a.shell.Command("git", "merge-base", "--is-ancestor", commit, branchTip).Run(ctx)
+		if mergeBaseErr == nil {
+			if pinnedCommit == "" {
+				resolved, err := gitResolveCommit(ctx, a.shell, "", commit)
+				if err != nil {
+					return "", fmt.Errorf("%w: unable to resolve verified commit %q: %w", ErrCommitVerificationUnavailable, commit, err)
+				}
+				pinnedCommit = resolved
+			}
+			return pinnedCommit, nil // commit is reachable from the branch tip: verified
+		}
+		// A non-exit error (e.g. git failed to spawn) tells us nothing about
+		// ancestry, so treat it as unavailable rather than a definitive failure.
+		if !shell.IsExitError(mergeBaseErr) {
+			return pinnedCommit, fmt.Errorf("%w: unable to verify commit %q on branch %q: %w", ErrCommitVerificationUnavailable, commit, a.Branch, mergeBaseErr)
+		}
+		exitCode := shell.ExitCode(mergeBaseErr)
+
+		shallow, shallowErr := a.shell.Command("git", "rev-parse", "--is-shallow-repository").RunAndCaptureStdout(ctx)
+		if shallowErr != nil {
+			return pinnedCommit, fmt.Errorf("%w: unable to verify commit %q on branch %q: %w", ErrCommitVerificationUnavailable, commit, a.Branch, shallowErr)
+		}
+		if strings.TrimSpace(shallow) != "true" {
+			// Full history, so the result is now definitive.
+			if exitCode == 1 {
+				return pinnedCommit, fmt.Errorf("%w: commit %q is not on branch %q", ErrCommitVerificationFailed, commit, a.Branch)
+			}
+			return pinnedCommit, fmt.Errorf("%w: unable to verify commit %q on branch %q", ErrCommitVerificationUnavailable, commit, a.Branch)
+		}
+		// Still shallow, so deepen on the next iteration and re-check.
+	}
+
+	// All attempts exhausted, so verification is unavailable.
+	return pinnedCommit, fmt.Errorf("%w: unable to verify commit %q on branch %q after exhausting fetch strategies", ErrCommitVerificationUnavailable, commit, a.Branch)
+}
+
+// looksLikeObjectID reports whether rev could be a full or abbreviated git
+// object ID (SHA-1 or SHA-256), which git accepts with at least 4 hex digits.
+func looksLikeObjectID(rev string) bool {
+	return len(rev) >= 4 && len(rev) <= 64 && strings.Trim(rev, "0123456789abcdefABCDEF") == ""
+}
+
+// verifyCommit returns the pinned commit ID independently of whether its
+// ancestry was verified. A skipped check returns an empty pin and false.
+func (a *gitCheckoutAttempt) verifyCommit(ctx context.Context) (pinnedCommit string, verified bool, err error) {
+	switch a.GitCommitVerification {
+	case GitCommitVerificationOff:
+		a.shell.Commentf("Skipping commit verification: mode is off")
+		return "", false, nil
+	case GitCommitVerificationStrict, GitCommitVerificationFailClosed, "":
+		// The zero value is treated as strict for programmatic ExecutorConfig
+		// consumers. The CLI rejects empty values, and only explicit off skips.
+		// Continue below.
+	default:
+		return "", false, fmt.Errorf(
+			"invalid git commit verification mode %q (must be %q, %q or %q)",
+			a.GitCommitVerification,
+			GitCommitVerificationStrict,
+			GitCommitVerificationFailClosed,
+			GitCommitVerificationOff,
+		)
+	}
+
+	if reason := a.commitVerificationSkipReason(); reason != "" {
+		if a.GitCommitVerification == GitCommitVerificationFailClosed {
+			return "", false, fmt.Errorf("%w: %s (fail-closed mode)", ErrCommitVerificationUnavailable, reason)
+		}
+		a.shell.Commentf("Skipping commit verification: %s", reason)
+		return "", false, nil
+	}
+
+	pinnedCommit, err = a.checkCommitOnBranch(ctx)
+	if err == nil {
+		return pinnedCommit, true, nil
+	}
+
+	if errors.Is(err, ErrCommitVerificationFailed) || a.GitCommitVerification == GitCommitVerificationFailClosed {
+		return pinnedCommit, false, err
+	}
+
+	// Strict preserves the availability-first behavior for inconclusive checks.
+	a.shell.Warningf("%s", err)
+	return pinnedCommit, false, nil
+}
+
+func (c *ExecutorConfig) usesFetchHead() bool {
+	return c.Commit == "HEAD" && c.GitCommitVerification != GitCommitVerificationFailClosed
+}
+
+// commitVerificationSkipReason returns why verification can't run, or "" if it can.
+func (c *ExecutorConfig) commitVerificationSkipReason() string {
+	switch {
+	case c.usesFetchHead():
+		return "commit is HEAD"
+	case c.Branch == "":
+		return "no branch specified"
+	case c.Tag != "":
+		return fmt.Sprintf("tag build (%s)", c.Tag)
+	case c.PullRequest != "" && c.PullRequest != "false":
+		return fmt.Sprintf("pull request build (#%s)", c.PullRequest)
+	case c.RefSpec != "":
+		return fmt.Sprintf("custom refspec is set (%s)", c.RefSpec)
+	default:
+		return ""
+	}
+}

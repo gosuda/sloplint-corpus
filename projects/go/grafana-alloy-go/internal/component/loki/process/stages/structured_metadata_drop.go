@@ -1,0 +1,57 @@
+package stages
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"slices"
+
+	"github.com/grafana/loki/pkg/push"
+)
+
+// errEmptyStructuredMetadataDropStageConfig error returned if the config is empty.
+var errEmptyStructuredMetadataDropStageConfig = errors.New("structured_metadata_drop stage config cannot be empty")
+
+// StructuredMetadataDropConfig contains the slice of structured metadata to be dropped.
+type StructuredMetadataDropConfig struct {
+	Values []string `alloy:"values,attr"`
+}
+
+func (s *StructuredMetadataDropConfig) Validate() error {
+	if len(s.Values) < 1 {
+		return errEmptyStructuredMetadataDropStageConfig
+	}
+	return nil
+}
+
+var _ entryProcessor = (*structuredMetadataDropStage)(nil)
+
+func newStructuredMetadataDropStage(config StructuredMetadataDropConfig, opts stageOpts) *structuredMetadataDropStage {
+	return &structuredMetadataDropStage{
+		next:   opts.next,
+		config: &config,
+		logger: opts.slogger.With("stage", "structured_metadata_drop"),
+	}
+}
+
+type structuredMetadataDropStage struct {
+	next   nextFn
+	config *StructuredMetadataDropConfig
+	logger *slog.Logger
+}
+
+func (s *structuredMetadataDropStage) process(ctx context.Context, entries []Entry) error {
+	for i := range entries {
+		entries[i] = s.processEntry(entries[i])
+	}
+	return s.next(ctx, entries)
+}
+
+func (s *structuredMetadataDropStage) processEntry(e Entry) Entry {
+	for _, value := range s.config.Values {
+		e.StructuredMetadata = slices.DeleteFunc(e.StructuredMetadata, func(l push.LabelAdapter) bool {
+			return l.Name == value
+		})
+	}
+	return e
+}

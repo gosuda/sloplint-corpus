@@ -1,0 +1,296 @@
+use std::{cell::Cell, rc::Rc};
+
+use floem::{
+    View, ViewId,
+    peniko::{
+        Color,
+        kurbo::{Point, Rect},
+    },
+    prop_extractor,
+    reactive::create_effect,
+    style::{
+        FontFamily, FontSize, LineHeight, PropExtractorExt, TextCenterEdgeProp,
+        TextColor,
+    },
+    taffy,
+    text::{Attrs, AttrsList, FamilyOwned, FontWeight, TextLayout},
+};
+
+use crate::measure::set_measure;
+
+prop_extractor! {
+    Extractor {
+        color: TextColor,
+        font_size: FontSize,
+        font_family: FontFamily,
+        line_height: LineHeight,
+        text_center_edge: TextCenterEdgeProp,
+    }
+}
+
+enum FocusTextState {
+    Text(String),
+    FocusColor(Color),
+    FocusIndices(Vec<usize>),
+}
+
+pub fn focus_text(
+    text: impl Fn() -> String + 'static,
+    focus_indices: impl Fn() -> Vec<usize> + 'static,
+    focus_color: impl Fn() -> Color + 'static,
+) -> FocusText {
+    let id = ViewId::new();
+
+    create_effect(move |_| {
+        let new_text = text();
+        id.update_state(FocusTextState::Text(new_text));
+    });
+
+    create_effect(move |_| {
+        let focus_color = focus_color();
+        id.update_state(FocusTextState::FocusColor(focus_color));
+    });
+
+    create_effect(move |_| {
+        let focus_indices = focus_indices();
+        id.update_state(FocusTextState::FocusIndices(focus_indices));
+    });
+
+    let text_size = Rc::new(Cell::new(taffy::Size::ZERO));
+    let content = Rc::new(Cell::new(Rect::ZERO));
+    {
+        let text_size = text_size.clone();
+        let content = content.clone();
+        set_measure(
+            id,
+            move |known, _| {
+                let size = text_size.get();
+                taffy::Size {
+                    width: known.width.unwrap_or(size.width),
+                    height: known.height.unwrap_or(size.height),
+                }
+            },
+            move |_, rect| content.set(rect),
+        );
+    }
+
+    FocusText {
+        id,
+        text: "".to_string(),
+        text_layout: None,
+        focus_color: Color::BLACK,
+        focus_indices: Vec::new(),
+        text_size,
+        content,
+        available_text: None,
+        available_width: None,
+        available_text_layout: None,
+        style: Default::default(),
+    }
+}
+
+pub struct FocusText {
+    id: ViewId,
+    text: String,
+    text_layout: Option<TextLayout>,
+    focus_color: Color,
+    focus_indices: Vec<usize>,
+    /// The text's size, read by the measure.
+    text_size: Rc<Cell<taffy::Size<f32>>>,
+    /// The content box from the last layout.
+    content: Rc<Cell<Rect>>,
+    available_text: Option<String>,
+    available_width: Option<f32>,
+    available_text_layout: Option<TextLayout>,
+    style: Extractor,
+}
+
+impl FocusText {
+    fn set_text_layout(&mut self) {
+        let mut attrs = Attrs::new()
+            .color(self.style.color().unwrap_or(Color::BLACK))
+            .font_size(self.style.font_size() as f32)
+            .line_height(self.style.line_height());
+        let font_family = self.style.font_family().as_ref().map(|font_family| {
+            let family: Vec<FamilyOwned> =
+                FamilyOwned::parse_list(font_family).collect();
+            family
+        });
+        if let Some(font_family) = font_family.as_ref() {
+            attrs = attrs.family(font_family);
+        }
+
+        let mut attrs_list = AttrsList::new(attrs.clone());
+
+        for &i_start in &self.focus_indices {
+            let i_end = self
+                .text
+                .char_indices()
+                .find(|(i, _)| *i == i_start)
+                .map(|(_, c)| c.len_utf8() + i_start);
+            let i_end = if let Some(i_end) = i_end {
+                i_end
+            } else {
+                continue;
+            };
+            attrs_list.add_span(
+                i_start..i_end,
+                attrs
+                    .clone()
+                    .color(self.focus_color)
+                    .weight(FontWeight::BOLD),
+            );
+        }
+        let mut text_layout = TextLayout::new();
+        text_layout.set_text_center_edge(self.style.text_center_edge());
+        text_layout.set_text(&self.text, attrs_list, None);
+        let size = text_layout.size();
+        self.text_size.set(taffy::Size {
+            width: size.width.ceil() as f32,
+            height: size.height as f32,
+        });
+        self.text_layout = Some(text_layout);
+
+        if let Some(new_text) = self.available_text.as_ref() {
+            let new_text_len = new_text.len();
+
+            let mut attrs = Attrs::new()
+                .color(self.style.color().unwrap_or(Color::BLACK))
+                .font_size(self.style.font_size() as f32);
+            let font_family = self.style.font_family().as_ref().map(|font_family| {
+                let family: Vec<FamilyOwned> =
+                    FamilyOwned::parse_list(font_family).collect();
+                family
+            });
+            if let Some(font_family) = font_family.as_ref() {
+                attrs = attrs.family(font_family);
+            }
+
+            let mut attrs_list = AttrsList::new(attrs.clone());
+
+            for &i_start in &self.focus_indices {
+                if i_start + 3 > new_text_len {
+                    break;
+                }
+                let i_end = self
+                    .text
+                    .char_indices()
+                    .find(|(i, _)| *i == i_start)
+                    .map(|(_, c)| c.len_utf8() + i_start);
+                let i_end = if let Some(i_end) = i_end {
+                    i_end
+                } else {
+                    continue;
+                };
+                attrs_list.add_span(
+                    i_start..i_end,
+                    attrs
+                        .clone()
+                        .color(self.focus_color)
+                        .weight(FontWeight::BOLD),
+                );
+            }
+            let mut text_layout = TextLayout::new();
+            text_layout.set_text_center_edge(self.style.text_center_edge());
+            text_layout.set_text(new_text, attrs_list, None);
+            self.available_text_layout = Some(text_layout);
+        }
+    }
+    /// Shortens the text with "..." when it is wider than `width`.
+    fn fit_text(&mut self, width: f32) {
+        let Some(text_layout) = self.text_layout.as_ref() else {
+            return;
+        };
+        if text_layout.size().width as f32 > width {
+            if self.available_width != Some(width) {
+                let mut dots_text = TextLayout::new();
+                let mut attrs = Attrs::new()
+                    .color(
+                        self.style
+                            .color()
+                            .unwrap_or_else(|| Color::from_rgb8(0xf0, 0xf0, 0xea)),
+                    )
+                    .font_size(self.style.font_size() as f32);
+                let font_family =
+                    self.style.font_family().as_ref().map(|font_family| {
+                        let family: Vec<FamilyOwned> =
+                            FamilyOwned::parse_list(font_family).collect();
+                        family
+                    });
+                if let Some(font_family) = font_family.as_ref() {
+                    attrs = attrs.family(font_family);
+                }
+                dots_text.set_text("...", AttrsList::new(attrs), None);
+
+                let dots_width = dots_text.size().width;
+                let width_left = width as f64 - dots_width;
+                let index = text_layout
+                    .hit_test(Point::new(width_left, 0.0))
+                    .map(|cursor| text_layout.cursor_to_byte_index(&cursor))
+                    .unwrap_or(0);
+
+                let new_text = if index > 0 {
+                    format!("{}...", &self.text[..index])
+                } else {
+                    "".to_string()
+                };
+                self.available_text = Some(new_text);
+                self.available_width = Some(width);
+                self.set_text_layout();
+            }
+        } else {
+            self.available_text = None;
+            self.available_width = None;
+            self.available_text_layout = None;
+        }
+    }
+}
+
+impl View for FocusText {
+    fn id(&self) -> ViewId {
+        self.id
+    }
+
+    fn update(
+        &mut self,
+        _cx: &mut floem::context::UpdateCx,
+        state: Box<dyn std::any::Any>,
+    ) {
+        if let Ok(state) = state.downcast() {
+            match *state {
+                FocusTextState::Text(text) => {
+                    self.text = text;
+                }
+                FocusTextState::FocusColor(color) => {
+                    self.focus_color = color;
+                }
+                FocusTextState::FocusIndices(indices) => {
+                    self.focus_indices = indices;
+                }
+            }
+            self.set_text_layout();
+            self.id.request_layout();
+        }
+    }
+
+    fn style_pass(&mut self, cx: &mut floem::context::StyleCx<'_>) {
+        if self.style.read(cx) {
+            self.set_text_layout();
+            self.id.request_layout();
+        }
+    }
+
+    fn paint(&mut self, cx: &mut floem::context::PaintCx) {
+        if self.text_layout.is_none() {
+            self.set_text_layout();
+        }
+        let content = self.content.get();
+        self.fit_text(content.width() as f32);
+        let point = content.origin();
+        if let Some(text_layout) = self.available_text_layout.as_ref() {
+            text_layout.draw(cx, point);
+        } else if let Some(text_layout) = self.text_layout.as_ref() {
+            text_layout.draw(cx, point);
+        }
+    }
+}

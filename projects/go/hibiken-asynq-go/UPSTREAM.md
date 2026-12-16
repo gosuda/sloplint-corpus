@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/hibiken/asynq
+rev: b40eda466caf5df82a2a1f89a35fdb4541c92e90
+retrieved: 2026-12-16
+spdx: MIT
+subset: aggregator.go, aggregator_test.go, asynq.go, asynq_test.go, benchmark_test.go, client.go, client_test.go, context.go, doc.go, example_test.go, forwarder.go, forwarder_test.go, healthcheck.go, healthcheck_test.go, heartbeat.go, heartbeat_test.go, inspector.go, inspector_test.go, internal/base/base.go, internal/base/base_test.go, internal/context/context.go, internal/context/context_test.go, internal/errors/errors.go, internal/errors/errors_test.go, internal/log/log.go, internal/log/log_test.go, internal/rdb/benchmark_test.go, internal/rdb/inspect.go, internal/rdb/inspect_test.go, internal/rdb/rdb.go, internal/rdb/rdb_test.go, internal/testbroker/testbroker.go, internal/testutil/builder.go, internal/testutil/builder_test.go, internal/testutil/testutil.go, internal/timeutil/timeutil.go, internal/timeutil/timeutil_test.go, janitor.go, janitor_test.go, periodic_task_manager.go, periodic_task_manager_test.go, processor.go, processor_test.go, recoverer.go, recoverer_test.go, scheduler.go, scheduler_test.go, servemux.go, servemux_test.go, server.go, server_test.go, signals_unix.go, signals_windows.go, subscriber.go, subscriber_test.go, syncer.go, syncer_test.go, tools/asynq/cmd/cron.go, tools/asynq/cmd/dash.go, tools/asynq/cmd/dash/dash.go, tools/asynq/cmd/dash/draw.go, tools/asynq/cmd/dash/draw_test.go, tools/asynq/cmd/dash/fetch.go, tools/asynq/cmd/dash/key_event.go, tools/asynq/cmd/dash/key_event_test.go, tools/asynq/cmd/dash/screen_drawer.go, tools/asynq/cmd/dash/table.go, tools/asynq/cmd/group.go, tools/asynq/cmd/queue.go, tools/asynq/cmd/root.go, tools/asynq/cmd/server.go, tools/asynq/cmd/stats.go, tools/asynq/cmd/task.go, tools/asynq/main.go, tools/metrics_exporter/main.go, x/metrics/metrics.go, x/rate/example_test.go, x/rate/semaphore.go, x/rate/semaphore_test.go
+added_by: sloplint-corpus
+reason: hibiken/asynq go source for syntax and diagnostic coverage
+modifications: unmodified subset copy

@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/tdewolff/canvas
+rev: 891200a8cf2be9ef1245cdd063fbfe17d68e8aec
+retrieved: 2026-12-16
+spdx: MIT
+subset: canvas.go, canvas_test.go, cmd/pdftext/data.go, cmd/pdftext/encoding.go, cmd/pdftext/encrypt.go, cmd/pdftext/main.go, cmd/pdftext/reader.go, cmd/pdftext/reader_test.go, cmd/pdftext/types.go, cmd/pdftext/util.go, cmd/pdftext/writer.go, color/color.go, colors.go, colors_defs.go, colors_test.go, font.go, font_test.go, helpers_test.go, image/image.go, latex.go, latex_bin.go, latex_bin_test.go, latex_dvi.go, layout/labels.go, markdown.go, palettes.go, palettes_defs.go, path.go, path_intersection.go, path_intersection_test.go, path_intersection_util.go, path_scanner.go, path_scanner_test.go, path_simplify.go, path_simplify_test.go, path_stroke.go, path_stroke_test.go, path_test.go, path_tiling.go, path_util.go, path_util_test.go, patterns.go, polyline.go, polyline_test.go, preview.go, renderers/fyne/fyne.go, renderers/gio/gio.go, renderers/gochart.go, renderers/gonumplot.go, renderers/htmlcanvas/htmlcanvas.go, renderers/opengl/opengl.go, renderers/pdf/pdf.go, renderers/pdf/pdf_test.go, renderers/pdf/util.go, renderers/pdf/writer.go, renderers/ps/ps.go, renderers/ps/ps_test.go, renderers/ps/util.go, renderers/rasterizer/rasterizer.go, renderers/rasterizer/util.go, renderers/renderers.go, renderers/renderers_formats.go, renderers/renderers_noformats.go, renderers/svg/svg.go, renderers/svg/svg_test.go, renderers/svg/util.go, renderers/tex/tex.go, renderers/tex/util.go, shapes.go, shapes_test.go, svg.go, svg/svg.go, svg_parse_test.go, tests/latex/main.go, tests/startex/startex_test.go, tests/svg/main.go, text.go, text/fribidi.go, text/fribidi_cgo.go, text/harfbuzz.go, text/harfbuzz_cgo.go, text/harfbuzz_test.go, text/linebreak.go, text/linebreak_test.go, text/text.go, text/text_test.go, text_test.go, util.go, util_test.go
+added_by: sloplint-corpus
+reason: tdewolff/canvas go source for syntax and diagnostic coverage
+modifications: unmodified subset copy

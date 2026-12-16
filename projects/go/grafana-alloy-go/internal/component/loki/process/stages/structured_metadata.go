@@ -1,0 +1,179 @@
+package stages
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"reflect"
+	"slices"
+
+	"github.com/grafana/alloy/internal/component/common/regexp"
+	"github.com/grafana/alloy/syntax"
+	"github.com/grafana/loki/pkg/push"
+	"github.com/prometheus/common/model"
+)
+
+type StructuredMetadataConfig struct {
+	Values map[string]*string `alloy:"values,attr,optional"`
+	Regex  regexp.Regexp      `alloy:"regex,attr,optional"`
+}
+
+var _ syntax.Validator = (*StructuredMetadataConfig)(nil)
+
+func (c *StructuredMetadataConfig) Validate() error {
+	for labelName := range c.Values {
+		// TODO: add support for different validation schemes.
+		//nolint:staticcheck
+		if !model.LabelName(labelName).IsValid() {
+			return fmt.Errorf(errInvalidLabelName, labelName)
+		}
+	}
+	return nil
+}
+
+var _ entryProcessor = (*structuredMetadataStage)(nil)
+
+func newStructuredMetadataStage(configs StructuredMetadataConfig, opts stageOpts) *structuredMetadataStage {
+	return &structuredMetadataStage{
+		next:         opts.next,
+		labelsConfig: resolveLabelSources(configs.Values),
+		regex:        configs.Regex,
+		logger:       opts.slogger.With("stage", "structured_metadata"),
+	}
+}
+
+type structuredMetadataStage struct {
+	next         nextFn
+	labelsConfig map[string]string
+	regex        regexp.Regexp
+	logger       *slog.Logger
+}
+
+func (s *structuredMetadataStage) process(ctx context.Context, entries []Entry) error {
+	for i := range entries {
+		entries[i] = s.processEntry(entries[i])
+	}
+	return s.next(ctx, entries)
+}
+
+func (s *structuredMetadataStage) processEntry(e Entry) Entry {
+	appendStructureMetadata := func(labelName model.LabelName, labelValue model.LabelValue) {
+		metadata := push.LabelAdapter{Name: string(labelName), Value: string(labelValue)}
+
+		i := slices.IndexFunc(e.StructuredMetadata, func(label push.LabelAdapter) bool {
+			return label.Name == metadata.Name
+		})
+		if i != -1 {
+			e.StructuredMetadata[i] = metadata
+			return
+		}
+
+		e.StructuredMetadata = append(e.StructuredMetadata, metadata)
+	}
+
+	// Try to add structured metadata from extracted map using labelsConfig.
+	processExtractedLabelsByConfig(s.logger, e.Extracted, s.labelsConfig, appendStructureMetadata)
+
+	// Try to add structured metadata from extracted map using regex.
+	processExtractedLabelsByRegex(s.logger, e.Extracted, s.regex, appendStructureMetadata)
+
+	// Try to add structured metadata from labels using labelsConfig.
+	processEntryLabelsByConfig(e.Labels, s.labelsConfig, appendStructureMetadata)
+
+	// Try to add structured metadata from labels using regex.
+	processEntryLabelsByRegex(e.Labels, s.regex, appendStructureMetadata)
+
+	return e
+}
+
+type labelsConsumer func(labelName model.LabelName, labelValue model.LabelValue)
+
+// processExtractedLabelsByConfig adds structured metadata from extracted values selected by labelsConfig.
+func processExtractedLabelsByConfig(logger *slog.Logger, extracted map[string]any, labelsConfig map[string]string, consumer labelsConsumer) {
+	for lName, lSrc := range labelsConfig {
+		if lValue, ok := extracted[lSrc]; ok {
+			s, err := getString(lValue)
+			if err != nil {
+				if debugEnabled(logger) {
+					logger.Debug("failed to convert extracted label value to string", "err", err, "type", reflect.TypeOf(lValue))
+				}
+				continue
+			}
+			labelValue := model.LabelValue(s)
+			if !labelValue.IsValid() {
+				if debugEnabled(logger) {
+					logger.Debug("invalid label value parsed", "value", labelValue)
+				}
+				continue
+			}
+			consumer(model.LabelName(lName), labelValue)
+		}
+	}
+}
+
+// processExtractedLabelsByRegex adds structured metadata from extracted values whose keys match the configured regex.
+func processExtractedLabelsByRegex(logger *slog.Logger, extracted map[string]any, regex regexp.Regexp, consumer labelsConsumer) {
+	if regex.IsEmpty() {
+		return
+	}
+
+	for lName, lValue := range extracted {
+		if !regex.MatchString(lName) {
+			continue
+		}
+
+		str, err := getString(lValue)
+		if err != nil {
+			if debugEnabled(logger) {
+				logger.Debug("failed to convert extracted label value to string", "err", err, "type", reflect.TypeOf(lValue))
+			}
+			continue
+		}
+
+		labelValue := model.LabelValue(str)
+		if !labelValue.IsValid() {
+			if debugEnabled(logger) {
+				logger.Debug("invalid label value parsed", "value", labelValue)
+			}
+			continue
+		}
+
+		consumer(model.LabelName(lName), labelValue)
+	}
+}
+
+// processEntryLabelsByConfig adds structured metadata from entry labels selected by explicit config mappings and removes those labels.
+func processEntryLabelsByConfig(labels model.LabelSet, labelsConfig map[string]string, consumer labelsConsumer) {
+	foundLabels := make([]model.LabelName, 0, len(labelsConfig))
+
+	for lName, lSrc := range labelsConfig {
+		labelKey := model.LabelName(lSrc)
+		if lValue, ok := labels[labelKey]; ok {
+			consumer(model.LabelName(lName), lValue)
+			foundLabels = append(foundLabels, labelKey)
+		}
+	}
+
+	for _, fl := range foundLabels {
+		delete(labels, fl)
+	}
+}
+
+// processEntryLabelsByRegex adds structured metadata from entry labels whose keys match the configured regex and removes those labels.
+func processEntryLabelsByRegex(labels model.LabelSet, regex regexp.Regexp, consumer labelsConsumer) {
+	if regex.IsEmpty() {
+		return
+	}
+
+	foundLabels := make([]model.LabelName, 0)
+	for lName, lValue := range labels {
+		if regex.MatchString(string(lName)) {
+			consumer(lName, lValue)
+			foundLabels = append(foundLabels, lName)
+		}
+	}
+
+	for _, fl := range foundLabels {
+		delete(labels, fl)
+	}
+}
