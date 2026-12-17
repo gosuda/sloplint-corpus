@@ -1,0 +1,135 @@
+//go:build non_account_level_tests
+
+package testint
+
+import (
+	"testing"
+
+	"github.com/Snowflake-Labs/terraform-provider-snowflake/pkg/internal/collections"
+	"github.com/Snowflake-Labs/terraform-provider-snowflake/pkg/sdk"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestInt_ShowReplicationFunctions(t *testing.T) {
+	client := testClient(t)
+	ctx := testContext(t)
+	accounts, err := client.ReplicationFunctions.ShowReplicationAccounts(ctx, sdk.NewShowReplicationAccountsRequest())
+	if err != nil {
+		t.Skip("replication not enabled in this account")
+	}
+	assert.NotEmpty(t, accounts)
+}
+
+func TestInt_ShowReplicationDatabases(t *testing.T) {
+	client := testClient(t)
+	ctx := testContext(t)
+
+	db, primaryDatabaseId := createPrimaryDatabase(t)
+	db2, _ := createPrimaryDatabase(t)
+
+	id3 := testClientHelper().Ids.RandomAccountObjectIdentifier()
+	db3, dbCleanup3 := testClientHelper().Database.CreateSecondaryDatabaseWithOptions(t, id3, primaryDatabaseId, sdk.NewCreateSecondaryDatabaseRequest(id3, primaryDatabaseId))
+	t.Cleanup(dbCleanup3)
+
+	getByName := func(replicationDatabases []sdk.ReplicationDatabase, name sdk.AccountObjectIdentifier) *sdk.ReplicationDatabase {
+		for _, rdb := range replicationDatabases {
+			rdb := rdb
+			if rdb.Name == name.Name() {
+				return &rdb
+			}
+		}
+		return nil
+	}
+
+	assertReplicationDatabase := func(rdb *sdk.ReplicationDatabase, expectedName string, expectedIsPrimary bool) {
+		require.NotNil(t, rdb)
+		require.Equal(t, expectedName, rdb.Name)
+		require.Equal(t, expectedIsPrimary, rdb.IsPrimary)
+		require.NotEmpty(t, rdb.SnowflakeRegion)
+		require.NotEmpty(t, rdb.CreatedOn)
+		require.NotEmpty(t, rdb.AccountName)
+		require.NotNil(t, rdb.PrimaryDatabase)
+		require.NotEmpty(t, rdb.PrimaryDatabase.FullyQualifiedName())
+		if expectedIsPrimary {
+			require.NotEmpty(t, rdb.ReplicationAllowedToAccounts)
+			require.NotEmpty(t, rdb.FailoverAllowedToAccounts)
+		}
+		require.NotEmpty(t, rdb.OrganizationName)
+		require.NotEmpty(t, rdb.AccountName)
+	}
+
+	t.Run("no options", func(t *testing.T) {
+		replicationDatabases, err := client.ReplicationFunctions.ShowReplicationDatabases(ctx, sdk.NewShowReplicationDatabasesRequest())
+		require.NoError(t, err)
+
+		rdb := getByName(replicationDatabases, db.ID())
+		assertReplicationDatabase(rdb, db.Name, true)
+
+		rdb2 := getByName(replicationDatabases, db2.ID())
+		assertReplicationDatabase(rdb2, db2.Name, true)
+
+		rdb3 := getByName(replicationDatabases, db3.ID())
+		assertReplicationDatabase(rdb3, db3.Name, false)
+	})
+
+	t.Run("with like", func(t *testing.T) {
+		replicationDatabases, err := client.ReplicationFunctions.ShowReplicationDatabases(ctx, sdk.NewShowReplicationDatabasesRequest().WithLike(sdk.Like{Pattern: &db.Name}))
+		require.NoError(t, err)
+
+		require.Len(t, replicationDatabases, 1)
+		require.Equal(t, db.Name, replicationDatabases[0].Name)
+
+		replicationDatabases, err = client.ReplicationFunctions.ShowReplicationDatabases(ctx, sdk.NewShowReplicationDatabasesRequest().WithLike(sdk.Like{Pattern: &db2.Name}))
+		require.NoError(t, err)
+
+		require.Len(t, replicationDatabases, 1)
+		require.Equal(t, db2.Name, replicationDatabases[0].Name)
+	})
+
+	t.Run("with primary", func(t *testing.T) {
+		replicationDatabases, err := client.ReplicationFunctions.ShowReplicationDatabases(ctx, sdk.NewShowReplicationDatabasesRequest().WithWithPrimary(primaryDatabaseId))
+		require.NoError(t, err)
+
+		require.Len(t, replicationDatabases, 2)
+
+		primary := getByName(replicationDatabases, db.ID())
+		require.Equal(t, db.Name, primary.Name)
+		secondary := getByName(replicationDatabases, db3.ID())
+		require.Equal(t, db3.Name, secondary.Name)
+	})
+}
+
+func TestInt_ShowRegions(t *testing.T) {
+	client := testClient(t)
+	ctx := testContext(t)
+	t.Run("no options", func(t *testing.T) {
+		regions, err := client.ReplicationFunctions.ShowRegions(ctx, sdk.NewShowRegionsRequest())
+		require.NoError(t, err)
+		assert.NotEmpty(t, regions)
+	})
+
+	t.Run("with options", func(t *testing.T) {
+		regions, err := client.ReplicationFunctions.ShowRegions(ctx, sdk.NewShowRegionsRequest().WithLike(sdk.Like{
+			Pattern: sdk.String("AWS_US_WEST_2"),
+		}))
+		require.NoError(t, err)
+		var region sdk.Region
+		// If there are more than one region, we need to find the PUBLIC region.
+		// Otherwise, we just take the first region because RegionGroup is not returned from Snowflake.
+		if len(regions) > 1 {
+			regionPtr, err := collections.FindFirst(regions, func(region sdk.Region) bool {
+				return region.RegionGroup == "PUBLIC"
+			})
+			require.NoError(t, err)
+			require.NotNil(t, regionPtr)
+			region = *regionPtr
+		} else {
+			region = regions[0]
+		}
+		assert.Equal(t, "AWS_US_WEST_2", region.SnowflakeRegion)
+		assert.Equal(t, sdk.CloudTypeAws, region.CloudType)
+		assert.Equal(t, "us-west-2", region.Region)
+		assert.Equal(t, "US West (Oregon)", region.DisplayName)
+	})
+}

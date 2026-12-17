@@ -1,0 +1,165 @@
+// Licensed to Elasticsearch B.V. under one or more contributor
+// license agreements. See the NOTICE file distributed with
+// this work for additional information regarding copyright
+// ownership. Elasticsearch B.V. licenses this file to you under
+// the Apache License, Version 2.0 (the "License"); you may
+// not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package securitydetectionrule
+
+import (
+	"context"
+
+	"github.com/elastic/terraform-provider-elasticstack/generated/kbapi"
+	"github.com/elastic/terraform-provider-elasticstack/internal/utils/typeutils"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+)
+
+type NewTermsRuleProcessor struct {
+	baseRuleProcessor[kbapi.SecurityDetectionsAPINewTermsRule]
+}
+
+func newNewTermsRuleProcessor() NewTermsRuleProcessor {
+	return NewTermsRuleProcessor{
+		updateFn: func(ctx context.Context, v *kbapi.SecurityDetectionsAPINewTermsRule, d *Data) diag.Diagnostics {
+			return d.updateFromNewTermsRule(ctx, v)
+		},
+		idFn: func(v kbapi.SecurityDetectionsAPINewTermsRule) string {
+			return v.Id.String()
+		},
+	}
+}
+
+func (n NewTermsRuleProcessor) HandlesRuleType(t string) bool {
+	return t == ruleTypeNewTerms
+}
+
+func (n NewTermsRuleProcessor) ToCreateProps(ctx context.Context, d Data) (kbapi.SecurityDetectionsAPIRuleCreateProps, diag.Diagnostics) {
+	return d.toNewTermsRuleCreateProps(ctx)
+}
+
+func (n NewTermsRuleProcessor) ToUpdateProps(ctx context.Context, d Data) (kbapi.SecurityDetectionsAPIRuleUpdateProps, diag.Diagnostics) {
+	return d.toNewTermsRuleUpdateProps(ctx)
+}
+
+func (d Data) toNewTermsRuleCreateProps(ctx context.Context) (kbapi.SecurityDetectionsAPIRuleCreateProps, diag.Diagnostics) {
+	var diags diag.Diagnostics
+	var createProps kbapi.SecurityDetectionsAPIRuleCreateProps
+
+	newTermsRule := kbapi.SecurityDetectionsAPINewTermsRuleCreateProps{
+		Name:               d.Name.ValueString(),
+		Description:        d.Description.ValueString(),
+		Type:               kbapi.SecurityDetectionsAPINewTermsRuleCreatePropsType(ruleTypeNewTerms),
+		Query:              d.Query.ValueString(),
+		HistoryWindowStart: d.HistoryWindowStart.ValueString(),
+		RiskScore:          kbapi.SecurityDetectionsAPIRiskScore(d.RiskScore.ValueInt64()),
+		Severity:           kbapi.SecurityDetectionsAPISeverity(d.Severity.ValueString()),
+	}
+
+	// Set new terms fields
+	if typeutils.IsKnown(d.NewTermsFields) {
+		newTermsFields := typeutils.ListTypeAs[string](ctx, d.NewTermsFields, path.Root("new_terms_fields"), &diags)
+		if !diags.HasError() {
+			newTermsRule.NewTermsFields = newTermsFields
+		}
+	}
+
+	d.setCommonCreateProps(ctx, buildCommonRuleProps(&newTermsRule), &diags)
+
+	// Set query language
+	newTermsRule.Language = d.getKQLQueryLanguage()
+
+	// Convert to union type
+	err := createProps.FromSecurityDetectionsAPINewTermsRuleCreateProps(newTermsRule)
+	if err != nil {
+		diags.AddError(
+			"Error building create properties",
+			"Could not convert new terms rule properties: "+err.Error(),
+		)
+	}
+
+	return createProps, diags
+}
+func (d Data) toNewTermsRuleUpdateProps(ctx context.Context) (kbapi.SecurityDetectionsAPIRuleUpdateProps, diag.Diagnostics) {
+	var diags diag.Diagnostics
+	var updateProps kbapi.SecurityDetectionsAPIRuleUpdateProps
+
+	uid, ok := d.parseResourceUUID(&diags)
+	if !ok {
+		return updateProps, diags
+	}
+
+	newTermsRule := kbapi.SecurityDetectionsAPINewTermsRuleUpdateProps{
+		Id:                 &uid,
+		Name:               d.Name.ValueString(),
+		Description:        d.Description.ValueString(),
+		Type:               kbapi.SecurityDetectionsAPINewTermsRuleUpdatePropsType(ruleTypeNewTerms),
+		Query:              d.Query.ValueString(),
+		HistoryWindowStart: d.HistoryWindowStart.ValueString(),
+		RiskScore:          kbapi.SecurityDetectionsAPIRiskScore(d.RiskScore.ValueInt64()),
+		Severity:           kbapi.SecurityDetectionsAPISeverity(d.Severity.ValueString()),
+	}
+
+	// For updates, we need to include the rule_id if it's set
+	if typeutils.IsKnown(d.RuleID) {
+		ruleID := d.RuleID.ValueString()
+		newTermsRule.RuleId = &ruleID
+		newTermsRule.Id = nil // if rule_id is set, we cant send id
+	}
+
+	// Set new terms fields
+	if typeutils.IsKnown(d.NewTermsFields) {
+		newTermsFields := typeutils.ListTypeAs[string](ctx, d.NewTermsFields, path.Root("new_terms_fields"), &diags)
+		if !diags.HasError() {
+			newTermsRule.NewTermsFields = newTermsFields
+		}
+	}
+
+	d.setCommonUpdateProps(ctx, buildCommonRuleProps(&newTermsRule), &diags)
+
+	// Set query language
+	newTermsRule.Language = d.getKQLQueryLanguage()
+
+	// Convert to union type
+	err := updateProps.FromSecurityDetectionsAPINewTermsRuleUpdateProps(newTermsRule)
+	if err != nil {
+		diags.AddError(
+			"Error building update properties",
+			"Could not convert new terms rule properties: "+err.Error(),
+		)
+	}
+
+	return updateProps, diags
+}
+func (d *Data) updateFromNewTermsRule(ctx context.Context, rule *kbapi.SecurityDetectionsAPINewTermsRule) diag.Diagnostics {
+	var diags diag.Diagnostics
+
+	diags.Append(d.updateCommonRuleFieldsFromAPI(ctx, buildCommonAPIRuleFields(rule.Id.String(), rule))...)
+
+	d.Query = types.StringValue(rule.Query)
+	d.Language = types.StringValue(string(rule.Language))
+
+	diags.Append(d.updateFiltersFromAPI(ctx, rule.Filters)...)
+
+	// New Terms-specific fields
+	d.HistoryWindowStart = types.StringValue(rule.HistoryWindowStart)
+	if len(rule.NewTermsFields) > 0 {
+		d.NewTermsFields = typeutils.ListValueFrom(ctx, rule.NewTermsFields, types.StringType, path.Root("new_terms_fields"), &diags)
+	} else {
+		d.NewTermsFields = typeutils.StringsToListMust(nil)
+	}
+
+	return diags
+}

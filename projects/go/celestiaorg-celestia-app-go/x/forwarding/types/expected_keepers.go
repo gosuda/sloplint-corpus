@@ -1,0 +1,62 @@
+package types
+
+import (
+	"context"
+
+	"cosmossdk.io/math"
+	"github.com/bcp-innovations/hyperlane-cosmos/util"
+	warptypes "github.com/bcp-innovations/hyperlane-cosmos/x/warp/types"
+	sdk "github.com/cosmos/cosmos-sdk/types"
+)
+
+// BankKeeper defines the expected bank keeper interface
+type BankKeeper interface {
+	GetBalance(ctx context.Context, addr sdk.AccAddress, denom string) sdk.Coin
+	SpendableCoin(ctx context.Context, addr sdk.AccAddress, denom string) sdk.Coin
+	SendCoins(ctx context.Context, fromAddr, toAddr sdk.AccAddress, amt sdk.Coins) error
+}
+
+// WarpKeeper defines the expected warp keeper interface.
+// This interface wraps the hyperlane-cosmos warp keeper, providing method-based
+// access to state that the underlying keeper exposes via collections.Map fields.
+type WarpKeeper interface {
+	// QuoteRemoteTransfer quotes the hooks used by a remote transfer.
+	QuoteRemoteTransfer(ctx context.Context, request *warptypes.QueryQuoteRemoteTransferRequest) (*warptypes.QueryQuoteRemoteTransferResponse, error)
+
+	// RemoteTransferSynthetic initiates a cross-chain transfer for synthetic tokens
+	RemoteTransferSynthetic(
+		ctx sdk.Context,
+		token warptypes.HypToken,
+		cosmosSender string,
+		destinationDomain uint32,
+		recipient util.HexAddress,
+		amount math.Int,
+		customHookId *util.HexAddress,
+		gasLimit math.Int,
+		maxFee sdk.Coin,
+		customHookMetadata []byte,
+	) (util.HexAddress, error)
+
+	// RemoteTransferCollateral initiates a cross-chain transfer for collateral tokens
+	RemoteTransferCollateral(
+		ctx sdk.Context,
+		token warptypes.HypToken,
+		cosmosSender string,
+		destinationDomain uint32,
+		recipient util.HexAddress,
+		amount math.Int,
+		customHookId *util.HexAddress,
+		gasLimit math.Int,
+		maxFee sdk.Coin,
+		customHookMetadata []byte,
+	) (util.HexAddress, error)
+
+	// GetHypToken retrieves a HypToken by its internal ID
+	GetHypToken(ctx context.Context, id uint64) (warptypes.HypToken, error)
+
+	// HasEnrolledRouter checks if a token has an enrolled router for a destination domain
+	HasEnrolledRouter(ctx context.Context, tokenId uint64, domain uint32) (bool, error)
+
+	// GetEnrolledRouter retrieves the enrolled router for a token and destination domain
+	GetEnrolledRouter(ctx context.Context, tokenId uint64, domain uint32) (warptypes.RemoteRouter, error)
+}

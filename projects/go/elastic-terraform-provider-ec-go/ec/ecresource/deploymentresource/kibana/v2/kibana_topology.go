@@ -1,0 +1,102 @@
+// Licensed to Elasticsearch B.V. under one or more contributor
+// license agreements. See the NOTICE file distributed with
+// this work for additional information regarding copyright
+// ownership. Elasticsearch B.V. licenses this file to you under
+// the Apache License, Version 2.0 (the "License"); you may
+// not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package v2
+
+import (
+	"context"
+
+	"github.com/elastic/cloud-sdk-go/pkg/models"
+	topologyv1 "github.com/elastic/terraform-provider-ec/ec/ecresource/deploymentresource/topology/v1"
+	"github.com/elastic/terraform-provider-ec/ec/internal/converters"
+	"github.com/elastic/terraform-provider-ec/ec/internal/util"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
+)
+
+func readKibanaTopology(in *models.KibanaClusterTopologyElement) (*topologyv1.Topology, error) {
+	var top topologyv1.Topology
+
+	if in.InstanceConfigurationID != "" {
+		top.InstanceConfigurationId = &in.InstanceConfigurationID
+	}
+
+	if in.InstanceConfigurationVersion != nil {
+		top.InstanceConfigurationVersion = new(int(*in.InstanceConfigurationVersion))
+	}
+
+	if in.Size != nil {
+		top.Size = new(util.MemoryToState(*in.Size.Value))
+		top.SizeResource = new(*in.Size.Resource)
+	}
+
+	top.ZoneCount = int(in.ZoneCount)
+
+	return &top, nil
+}
+
+type KibanaTopologiesTF []*topologyv1.TopologyTF
+
+func readKibanaTopologies(in []*models.KibanaClusterTopologyElement) (topologyv1.Topologies, error) {
+	if len(in) == 0 {
+		return nil, nil
+	}
+
+	tops := make(topologyv1.Topologies, 0, len(in))
+	for _, model := range in {
+		if model.Size == nil || model.Size.Value == nil || *model.Size.Value == 0 {
+			continue
+		}
+
+		top, err := readKibanaTopology(model)
+		if err != nil {
+			return nil, err
+		}
+
+		tops = append(tops, *top)
+	}
+
+	return tops, nil
+}
+
+func kibanaTopologyPayload(ctx context.Context, topology topologyv1.TopologyTF, model *models.KibanaClusterTopologyElement) (*models.KibanaClusterTopologyElement, diag.Diagnostics) {
+
+	if topology.InstanceConfigurationId.ValueString() != "" {
+		model.InstanceConfigurationID = topology.InstanceConfigurationId.ValueString()
+	}
+
+	if !topology.InstanceConfigurationVersion.IsUnknown() && !topology.InstanceConfigurationVersion.IsNull() {
+		model.InstanceConfigurationVersion = new(int32(topology.InstanceConfigurationVersion.ValueInt64()))
+	}
+
+	size, err := converters.ParseTopologySizeTypes(topology.Size, topology.SizeResource)
+
+	var diags diag.Diagnostics
+	if err != nil {
+		diags.AddError("size parsing error", err.Error())
+		return nil, diags
+	}
+
+	if size != nil {
+		model.Size = size
+	}
+
+	if topology.ZoneCount.ValueInt64() > 0 {
+		model.ZoneCount = int32(topology.ZoneCount.ValueInt64())
+	}
+
+	return model, nil
+}

@@ -1,0 +1,16 @@
+module refinement_1proc {
+  // 1-proc refinement smoke check.
+  import refinement(
+    procSet = Set("p1"),
+    keyDomain = Set("k1"),
+    valDomain = Set("v1", "v2"),
+    maxGen = 0,
+    slotsPerBin = 3,
+    hashRaw = Map("k1" -> 0),
+    refineBound = 2,
+  ) as refine from "../refinement"
+
+  action init = refine::refineInit
+  action step = refine::refineNext
+  def inv = refine::refinementStepOK
+}

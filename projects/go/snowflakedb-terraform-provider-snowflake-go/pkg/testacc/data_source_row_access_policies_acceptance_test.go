@@ -1,0 +1,257 @@
+//go:build non_account_level_tests
+
+package testacc
+
+import (
+	"regexp"
+	"testing"
+
+	"github.com/Snowflake-Labs/terraform-provider-snowflake/pkg/acceptance/bettertestspoc/assert"
+	"github.com/Snowflake-Labs/terraform-provider-snowflake/pkg/acceptance/bettertestspoc/assert/resourceshowoutputassert"
+	"github.com/Snowflake-Labs/terraform-provider-snowflake/pkg/acceptance/bettertestspoc/config"
+	"github.com/Snowflake-Labs/terraform-provider-snowflake/pkg/acceptance/bettertestspoc/config/datasourcemodel"
+	"github.com/Snowflake-Labs/terraform-provider-snowflake/pkg/acceptance/bettertestspoc/config/model"
+	"github.com/Snowflake-Labs/terraform-provider-snowflake/pkg/acceptance/helpers/random"
+	"github.com/Snowflake-Labs/terraform-provider-snowflake/pkg/acceptance/testdatatypes"
+	"github.com/Snowflake-Labs/terraform-provider-snowflake/pkg/internal/snowflakeroles"
+	"github.com/Snowflake-Labs/terraform-provider-snowflake/pkg/provider/resources"
+	"github.com/Snowflake-Labs/terraform-provider-snowflake/pkg/sdk"
+	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/tfversion"
+)
+
+func TestAcc_RowAccessPolicies_BasicUseCase_DifferentFiltering(t *testing.T) {
+	prefix := random.AlphaN(4)
+	rowAccessPolicyId1 := testClient().Ids.RandomSchemaObjectIdentifierWithPrefix(prefix + "1")
+	rowAccessPolicyId2 := testClient().Ids.RandomSchemaObjectIdentifierWithPrefix(prefix + "2")
+	rowAccessPolicyId3 := testClient().Ids.RandomSchemaObjectIdentifier()
+
+	body := "case when current_role() in ('ANALYST') then true else false end"
+
+	columnSignature := func(colName string) []sdk.TableColumnSignature {
+		return []sdk.TableColumnSignature{
+			{
+				Name: colName,
+				Type: testdatatypes.DataTypeVarchar,
+			},
+		}
+	}
+	rowAccessPolicyModel1 := model.RowAccessPolicy("test", rowAccessPolicyId1.DatabaseName(), rowAccessPolicyId1.SchemaName(), rowAccessPolicyId1.Name(), columnSignature("a"), body)
+	rowAccessPolicyModel2 := model.RowAccessPolicy("test1", rowAccessPolicyId2.DatabaseName(), rowAccessPolicyId2.SchemaName(), rowAccessPolicyId2.Name(), columnSignature("b"), body)
+	rowAccessPolicyModel3 := model.RowAccessPolicy("test2", rowAccessPolicyId3.DatabaseName(), rowAccessPolicyId3.SchemaName(), rowAccessPolicyId3.Name(), columnSignature("c"), body)
+
+	datasourceModelLikeExact := datasourcemodel.RowAccessPolicies("test").
+		WithLike(rowAccessPolicyId1.Name()).
+		WithInAccount().
+		WithDependsOn(rowAccessPolicyModel1.ResourceReference(), rowAccessPolicyModel2.ResourceReference(), rowAccessPolicyModel3.ResourceReference())
+
+	datasourceModelLikePrefix := datasourcemodel.RowAccessPolicies("test").
+		WithLike(prefix+"%").
+		WithInAccount().
+		WithDependsOn(rowAccessPolicyModel1.ResourceReference(), rowAccessPolicyModel2.ResourceReference(), rowAccessPolicyModel3.ResourceReference())
+
+	datasourceModelInDatabase := datasourcemodel.RowAccessPolicies("test").
+		WithInDatabase(rowAccessPolicyId1.DatabaseId()).
+		WithDependsOn(rowAccessPolicyModel1.ResourceReference(), rowAccessPolicyModel2.ResourceReference(), rowAccessPolicyModel3.ResourceReference())
+
+	datasourceModelInSchema := datasourcemodel.RowAccessPolicies("test").
+		WithInSchema(rowAccessPolicyId1.SchemaId()).
+		WithDependsOn(rowAccessPolicyModel1.ResourceReference(), rowAccessPolicyModel2.ResourceReference(), rowAccessPolicyModel3.ResourceReference())
+
+	datasourceModelLikeInDatabase := datasourcemodel.RowAccessPolicies("test").
+		WithLike(prefix+"%").
+		WithInDatabase(rowAccessPolicyId1.DatabaseId()).
+		WithDependsOn(rowAccessPolicyModel1.ResourceReference(), rowAccessPolicyModel2.ResourceReference(), rowAccessPolicyModel3.ResourceReference())
+
+	datasourceModelLikeInSchema := datasourcemodel.RowAccessPolicies("test").
+		WithLike(prefix+"%").
+		WithInSchema(rowAccessPolicyId1.SchemaId()).
+		WithDependsOn(rowAccessPolicyModel1.ResourceReference(), rowAccessPolicyModel2.ResourceReference(), rowAccessPolicyModel3.ResourceReference())
+
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: TestAccProtoV6ProviderFactories,
+		TerraformVersionChecks: []tfversion.TerraformVersionCheck{
+			tfversion.RequireAbove(tfversion.Version1_5_0),
+		},
+		CheckDestroy: CheckDestroy(t, resources.RowAccessPolicy),
+		Steps: []resource.TestStep{
+			// like (exact)
+			{
+				Config: config.FromModels(t, rowAccessPolicyModel1, rowAccessPolicyModel2, rowAccessPolicyModel3, datasourceModelLikeExact),
+				Check: assertThat(
+					t,
+					resourceshowoutputassert.RowAccessPoliciesDatasourceShowOutputWithCount(t, datasourceModelLikeExact.DatasourceReference(), 1).
+						HasName(rowAccessPolicyId1.Name()),
+				),
+			},
+			// like (prefix)
+			{
+				Config: config.FromModels(t, rowAccessPolicyModel1, rowAccessPolicyModel2, rowAccessPolicyModel3, datasourceModelLikePrefix),
+				Check: assertThat(
+					t,
+					resourceshowoutputassert.RowAccessPoliciesDatasourceShowOutputWithCount(t, datasourceModelLikePrefix.DatasourceReference(), 2),
+				),
+			},
+			// in database
+			{
+				Config: config.FromModels(t, rowAccessPolicyModel1, rowAccessPolicyModel2, rowAccessPolicyModel3, datasourceModelInDatabase),
+				Check: assertThat(
+					t,
+					resourceshowoutputassert.RowAccessPoliciesDatasourceShowOutputWithCount(t, datasourceModelInDatabase.DatasourceReference(), 3),
+				),
+			},
+			// in schema
+			{
+				Config: config.FromModels(t, rowAccessPolicyModel1, rowAccessPolicyModel2, rowAccessPolicyModel3, datasourceModelInSchema),
+				Check: assertThat(
+					t,
+					resourceshowoutputassert.RowAccessPoliciesDatasourceShowOutputWithCount(t, datasourceModelInSchema.DatasourceReference(), 3),
+				),
+			},
+			// like + in database
+			{
+				Config: config.FromModels(t, rowAccessPolicyModel1, rowAccessPolicyModel2, rowAccessPolicyModel3, datasourceModelLikeInDatabase),
+				Check: assertThat(
+					t,
+					resourceshowoutputassert.RowAccessPoliciesDatasourceShowOutputWithCount(t, datasourceModelLikeInDatabase.DatasourceReference(), 2),
+				),
+			},
+			// like + in schema
+			{
+				Config: config.FromModels(t, rowAccessPolicyModel1, rowAccessPolicyModel2, rowAccessPolicyModel3, datasourceModelLikeInSchema),
+				Check: assertThat(
+					t,
+					resourceshowoutputassert.RowAccessPoliciesDatasourceShowOutputWithCount(t, datasourceModelLikeInSchema.DatasourceReference(), 2),
+				),
+			},
+		},
+	})
+}
+
+func TestAcc_RowAccessPolicies_CompleteUseCase(t *testing.T) {
+	objectNamePrefix := random.AlphaN(10)
+	id := testClient().Ids.RandomSchemaObjectIdentifierWithPrefix(objectNamePrefix + "1")
+	_ = testClient().Ids.RandomSchemaObjectIdentifierWithPrefix(objectNamePrefix + "2")
+	_ = testClient().Ids.RandomSchemaObjectIdentifier()
+	comment := random.Comment()
+
+	body := "case when current_role() in ('ANALYST') then true else false end"
+
+	rowAccessPolicyModel := model.RowAccessPolicy("test", id.DatabaseName(), id.SchemaName(), id.Name(), []sdk.TableColumnSignature{
+		{
+			Name: "a",
+			Type: testdatatypes.DataTypeVarchar,
+		},
+	}, body).WithComment(comment)
+
+	datasourceModelWithoutDescribe := datasourcemodel.RowAccessPolicies("test").
+		WithLike(id.Name()).
+		WithWithDescribe(false).
+		WithDependsOn(rowAccessPolicyModel.ResourceReference())
+
+	datasourceModelWithDescribe := datasourcemodel.RowAccessPolicies("test").
+		WithLike(id.Name()).
+		WithWithDescribe(true).
+		WithDependsOn(rowAccessPolicyModel.ResourceReference())
+
+	commonShowOutputAsserts := func(t *testing.T, datasourceReference string) *resourceshowoutputassert.RowAccessPolicyShowOutputAssert {
+		return resourceshowoutputassert.RowAccessPoliciesDatasourceShowOutput(t, datasourceReference).
+			HasCreatedOnNotEmpty().
+			HasDatabaseName(id.DatabaseName()).
+			HasKind(string(sdk.PolicyKindRowAccessPolicy)).
+			HasName(id.Name()).
+			HasOptions("").
+			HasOwner(snowflakeroles.Accountadmin.Name()).
+			HasOwnerRoleType("ROLE").
+			HasSchemaName(id.SchemaName()).
+			HasComment(comment)
+	}
+
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: TestAccProtoV6ProviderFactories,
+		TerraformVersionChecks: []tfversion.TerraformVersionCheck{
+			tfversion.RequireAbove(tfversion.Version1_5_0),
+		},
+		CheckDestroy: CheckDestroy(t, resources.RowAccessPolicy),
+		Steps: []resource.TestStep{
+			{
+				Config: config.FromModels(t, rowAccessPolicyModel, datasourceModelWithoutDescribe),
+				Check: assertThat(
+					t,
+					commonShowOutputAsserts(t, datasourceModelWithoutDescribe.DatasourceReference()),
+					resourceshowoutputassert.RowAccessPoliciesDatasourceShowOutputWithCount(t, datasourceModelWithoutDescribe.DatasourceReference(), 1),
+					resourceshowoutputassert.RowAccessPoliciesDatasourceDescribeOutput(t, datasourceModelWithoutDescribe.DatasourceReference()).IsAbsent(),
+				),
+			},
+			{
+				Config: config.FromModels(t, rowAccessPolicyModel, datasourceModelWithDescribe),
+				Check: assertThat(
+					t,
+					commonShowOutputAsserts(t, datasourceModelWithDescribe.DatasourceReference()),
+					resourceshowoutputassert.RowAccessPoliciesDatasourceDescribeOutputWithCount(t, datasourceModelWithDescribe.DatasourceReference(), 1).
+						HasBody(body).
+						HasName(id.Name()).
+						HasReturnType("BOOLEAN"),
+					assert.Check(resource.TestCheckResourceAttr(datasourceModelWithDescribe.DatasourceReference(), "row_access_policies.0.describe_output.0.signature.#", "1")),
+					assert.Check(resource.TestCheckResourceAttr(datasourceModelWithDescribe.DatasourceReference(), "row_access_policies.0.describe_output.0.signature.0.name", "a")),
+					assert.Check(resource.TestCheckResourceAttr(datasourceModelWithDescribe.DatasourceReference(), "row_access_policies.0.describe_output.0.signature.0.type", testdatatypes.DefaultVarcharAsString)),
+				),
+			},
+		},
+	})
+}
+
+func TestAcc_RowAccessPolicies_emptyIn(t *testing.T) {
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: TestAccProtoV6ProviderFactories,
+		TerraformVersionChecks: []tfversion.TerraformVersionCheck{
+			tfversion.RequireAbove(tfversion.Version1_5_0),
+		},
+		CheckDestroy: nil,
+		Steps: []resource.TestStep{
+			{
+				Config:      rowAccessPoliciesDatasourceEmptyIn(),
+				ExpectError: regexp.MustCompile("Invalid combination of arguments"),
+			},
+		},
+	})
+}
+
+func rowAccessPoliciesDatasourceEmptyIn() string {
+	return `
+data "snowflake_row_access_policies" "test" {
+  in {
+  }
+}
+`
+}
+
+func TestAcc_RowAccessPolicies_NotFound_WithPostConditions(t *testing.T) {
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: TestAccProtoV6ProviderFactories,
+		TerraformVersionChecks: []tfversion.TerraformVersionCheck{
+			tfversion.RequireAbove(tfversion.Version1_5_0),
+		},
+		Steps: []resource.TestStep{
+			{
+				Config:      rowAccessPoliciesDatasourceNonExisting(),
+				ExpectError: regexp.MustCompile("there should be at least one row access policy"),
+			},
+		},
+	})
+}
+
+func rowAccessPoliciesDatasourceNonExisting() string {
+	return `
+data "snowflake_row_access_policies" "test" {
+  like = "non-existing-row-access-policy"
+
+  lifecycle {
+    postcondition {
+      condition     = length(self.row_access_policies) > 0
+      error_message = "there should be at least one row access policy"
+    }
+  }
+}
+`
+}

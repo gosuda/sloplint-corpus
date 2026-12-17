@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/tendermint/tendermint
+rev: 9d1be86031365f6f56668d2f5f0e7312eb8fef62
+retrieved: 2026-12-18
+spdx: Apache-2.0
+subset: spec/consensus/proposer-based-timestamp/tla/TendermintPBT_001_draft.tla, spec/light-client/accountability/MC_n4_f1.tla, spec/light-client/accountability/MC_n4_f2.tla, spec/light-client/accountability/MC_n4_f2_amnesia.tla, spec/light-client/accountability/MC_n4_f3.tla, spec/light-client/accountability/MC_n5_f1.tla, spec/light-client/accountability/MC_n5_f2.tla, spec/light-client/accountability/MC_n6_f1.tla, spec/light-client/accountability/TendermintAccDebug_004_draft.tla, spec/light-client/accountability/TendermintAccInv_004_draft.tla, spec/light-client/accountability/TendermintAccTrace_004_draft.tla, spec/light-client/accountability/TendermintAcc_004_draft.tla, spec/light-client/attacks/Blockchain_003_draft.tla, spec/light-client/attacks/Isolation_001_draft.tla, spec/light-client/attacks/LCVerificationApi_003_draft.tla, spec/light-client/detection/Blockchain_003_draft.tla, spec/light-client/detection/LCDetector_003_draft.tla, spec/light-client/verification/Blockchain_002_draft.tla, spec/light-client/verification/Blockchain_A_1.tla, spec/light-client/verification/MC4_3_correct.tla, spec/light-client/verification/MC4_3_faulty.tla, spec/light-client/verification/MC4_4_correct.tla, spec/light-client/verification/MC4_4_correct_drifted.tla, spec/light-client/verification/MC4_4_faulty.tla, spec/light-client/verification/MC4_4_faulty_drifted.tla, spec/light-client/verification/MC4_5_correct.tla, spec/light-client/verification/MC4_5_faulty.tla, spec/light-client/verification/MC4_6_faulty.tla, spec/light-client/verification/MC4_7_faulty.tla, spec/light-client/verification/MC5_5_correct.tla, spec/light-client/verification/MC5_5_correct_peer_two_thirds_faulty.tla, spec/light-client/verification/MC5_7_faulty.tla, spec/light-client/verification/MC7_5_faulty.tla, spec/light-client/verification/MC7_7_faulty.tla
+added_by: sloplint-corpus
+reason: tendermint/tendermint tlaplus source for syntax and diagnostic coverage
+modifications: unmodified subset copy

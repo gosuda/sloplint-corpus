@@ -1,0 +1,281 @@
+// Licensed to Elasticsearch B.V. under one or more contributor
+// license agreements. See the NOTICE file distributed with
+// this work for additional information regarding copyright
+// ownership. Elasticsearch B.V. licenses this file to you under
+// the Apache License, Version 2.0 (the "License"); you may
+// not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package role
+
+import (
+	"context"
+	_ "embed"
+
+	"github.com/hashicorp/terraform-plugin-framework-jsontypes/jsontypes"
+	"github.com/hashicorp/terraform-plugin-framework-validators/setvalidator"
+	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/setplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+
+	"github.com/elastic/terraform-provider-elasticstack/internal/entitycore"
+	"github.com/elastic/terraform-provider-elasticstack/internal/utils/customtypes"
+)
+
+const CurrentSchemaVersion = 1
+
+//go:embed resource-description.md
+var roleResourceDescription string
+
+func getSchemaFactory(_ context.Context) schema.Schema { return GetSchema(CurrentSchemaVersion) }
+
+func GetSchema(version int64) schema.Schema {
+	return schema.Schema{
+		Version:             version,
+		MarkdownDescription: roleResourceDescription,
+		Blocks: map[string]schema.Block{
+			blockApplications: schema.SetNestedBlock{
+				MarkdownDescription: "A list of application privilege entries.",
+				NestedObject: schema.NestedBlockObject{
+					Attributes: map[string]schema.Attribute{
+						attrApplication: schema.StringAttribute{
+							MarkdownDescription: "The name of the application to which this entry applies.",
+							Required:            true,
+						},
+						attrPrivileges: schema.SetAttribute{
+							MarkdownDescription: "A list of strings, where each element is the name of an application privilege or action.",
+							Required:            true,
+							ElementType:         types.StringType,
+							Validators: []validator.Set{
+								setvalidator.SizeAtLeast(1),
+							},
+						},
+						attrResources: schema.SetAttribute{
+							MarkdownDescription: "A list resources to which the privileges are applied.",
+							Required:            true,
+							ElementType:         types.StringType,
+							Validators: []validator.Set{
+								setvalidator.SizeAtLeast(1),
+							},
+						},
+					},
+				},
+			},
+			blockIndices: schema.SetNestedBlock{
+				MarkdownDescription: "A list of indices permissions entries.",
+				NestedObject: schema.NestedBlockObject{
+					Blocks: map[string]schema.Block{
+						attrFieldSecurity: schema.SingleNestedBlock{
+							MarkdownDescription: fieldSecurityDescription,
+							Attributes: map[string]schema.Attribute{
+								attrGrant: schema.SetAttribute{
+									MarkdownDescription: fieldGrantDescription,
+									Optional:            true,
+									ElementType:         types.StringType,
+									Validators: []validator.Set{
+										setvalidator.SizeAtLeast(1),
+									},
+								},
+								attrExcept: schema.SetAttribute{
+									MarkdownDescription: fieldExceptDescription,
+									Optional:            true,
+									Computed:            true,
+									ElementType:         types.StringType,
+									PlanModifiers: []planmodifier.Set{
+										setplanmodifier.UseStateForUnknown(),
+									},
+								},
+							},
+						},
+					},
+					Attributes: map[string]schema.Attribute{
+						attrNames: schema.SetAttribute{
+							MarkdownDescription: indicesNamesDescription,
+							Required:            true,
+							ElementType:         types.StringType,
+							Validators: []validator.Set{
+								setvalidator.SizeAtLeast(1),
+							},
+						},
+						attrPrivileges: schema.SetAttribute{
+							MarkdownDescription: indicesPrivilegesDescription,
+							Required:            true,
+							ElementType:         types.StringType,
+							Validators: []validator.Set{
+								setvalidator.SizeAtLeast(1),
+							},
+						},
+						attrQuery: schema.StringAttribute{
+							MarkdownDescription: indicesQueryDescription,
+							Optional:            true,
+							CustomType:          jsontypes.NormalizedType{},
+						},
+						attrAllowRestrictedIndices: schema.BoolAttribute{
+							MarkdownDescription: allowRestrictedIndicesDescription,
+							Optional:            true,
+							Computed:            true,
+							Default:             booldefault.StaticBool(false),
+						},
+					},
+				},
+			},
+			blockRemoteIndices: schema.SetNestedBlock{
+				MarkdownDescription: remoteIndicesDescription,
+				NestedObject: schema.NestedBlockObject{
+					Blocks: map[string]schema.Block{
+						attrFieldSecurity: schema.SingleNestedBlock{
+							MarkdownDescription: fieldSecurityDescription,
+							Attributes: map[string]schema.Attribute{
+								attrGrant: schema.SetAttribute{
+									MarkdownDescription: fieldGrantDescription,
+									Optional:            true,
+									ElementType:         types.StringType,
+									Validators: []validator.Set{
+										setvalidator.SizeAtLeast(1),
+									},
+								},
+								attrExcept: schema.SetAttribute{
+									MarkdownDescription: fieldExceptDescription,
+									Optional:            true,
+									Computed:            true,
+									ElementType:         types.StringType,
+									PlanModifiers: []planmodifier.Set{
+										setplanmodifier.UseStateForUnknown(),
+									},
+								},
+							},
+						},
+					},
+					Attributes: map[string]schema.Attribute{
+						attrClusters: schema.SetAttribute{
+							MarkdownDescription: "A list of cluster aliases to which the permissions in this entry apply.",
+							Required:            true,
+							ElementType:         types.StringType,
+						},
+						attrQuery: schema.StringAttribute{
+							MarkdownDescription: indicesQueryDescription,
+							Optional:            true,
+							CustomType:          jsontypes.NormalizedType{},
+						},
+						attrNames: schema.SetAttribute{
+							MarkdownDescription: indicesNamesDescription,
+							Required:            true,
+							ElementType:         types.StringType,
+							Validators: []validator.Set{
+								setvalidator.SizeAtLeast(1),
+							},
+						},
+						attrPrivileges: schema.SetAttribute{
+							MarkdownDescription: indicesPrivilegesDescription,
+							Required:            true,
+							ElementType:         types.StringType,
+							Validators: []validator.Set{
+								setvalidator.SizeAtLeast(1),
+							},
+						},
+						attrAllowRestrictedIndices: schema.BoolAttribute{
+							MarkdownDescription: allowRestrictedIndicesDescription,
+							Optional:            true,
+							Computed:            true,
+							Default:             booldefault.StaticBool(false),
+						},
+					},
+				},
+			},
+		},
+		Attributes: map[string]schema.Attribute{
+			"id": entitycore.IDAttribute(),
+			attrName: schema.StringAttribute{
+				MarkdownDescription: "The name of the role.",
+				Required:            true,
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.RequiresReplace(),
+				},
+			},
+			attrDescription: schema.StringAttribute{
+				MarkdownDescription: "The description of the role.",
+				Optional:            true,
+			},
+			attrGlobal: schema.StringAttribute{
+				MarkdownDescription: "An object defining global privileges.",
+				Optional:            true,
+				CustomType:          customtypes.NewJSONWithDefaultsType(populateGlobalPrivilegesDefaults),
+			},
+			attrCluster: schema.SetAttribute{
+				MarkdownDescription: "A list of cluster privileges. These privileges define the cluster level actions that users with this role are able to execute.",
+				Optional:            true,
+				ElementType:         types.StringType,
+			},
+			attrMetadata: schema.StringAttribute{
+				MarkdownDescription: "Optional meta-data.",
+				Optional:            true,
+				Computed:            true,
+				CustomType:          jsontypes.NormalizedType{},
+			},
+			"run_as": schema.SetAttribute{
+				MarkdownDescription: "A list of users that the owners of this role can impersonate.",
+				Optional:            true,
+				ElementType:         types.StringType,
+			},
+		},
+	}
+}
+
+// Helper functions to get attribute types from the schema
+func getApplicationAttrTypes() map[string]attr.Type {
+	attrs := GetSchema(CurrentSchemaVersion).Blocks[blockApplications].(schema.SetNestedBlock).NestedObject.Attributes
+	result := make(map[string]attr.Type)
+	for name, attr := range attrs {
+		result[name] = attr.GetType()
+	}
+	return result
+}
+
+func getFieldSecurityAttrTypes() map[string]attr.Type {
+	attrs := GetSchema(CurrentSchemaVersion).Blocks[blockIndices].(schema.SetNestedBlock).NestedObject.Blocks[attrFieldSecurity].(schema.SingleNestedBlock).Attributes
+	result := make(map[string]attr.Type)
+	for name, attr := range attrs {
+		result[name] = attr.GetType()
+	}
+	return result
+}
+
+func getIndexLikePermsAttrTypes(blockName string) map[string]attr.Type {
+	nestedObj := GetSchema(CurrentSchemaVersion).Blocks[blockName].(schema.SetNestedBlock).NestedObject
+	result := make(map[string]attr.Type)
+	for name, a := range nestedObj.Attributes {
+		result[name] = a.GetType()
+	}
+	for name, block := range nestedObj.Blocks {
+		if b, ok := block.(schema.SingleNestedBlock); ok {
+			blockAttrs := make(map[string]attr.Type)
+			for attrName, a := range b.Attributes {
+				blockAttrs[attrName] = a.GetType()
+			}
+			result[name] = types.ObjectType{AttrTypes: blockAttrs}
+		}
+	}
+	return result
+}
+
+func getIndexPermsAttrTypes() map[string]attr.Type {
+	return getIndexLikePermsAttrTypes(blockIndices)
+}
+
+func getRemoteIndexPermsAttrTypes() map[string]attr.Type {
+	return getIndexLikePermsAttrTypes(blockRemoteIndices)
+}

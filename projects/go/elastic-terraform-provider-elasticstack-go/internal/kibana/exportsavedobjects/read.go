@@ -1,0 +1,105 @@
+// Licensed to Elasticsearch B.V. under one or more contributor
+// license agreements. See the NOTICE file distributed with
+// this work for additional information regarding copyright
+// ownership. Elasticsearch B.V. licenses this file to you under
+// the Apache License, Version 2.0 (the "License"); you may
+// not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package exportsavedobjects
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+
+	"github.com/elastic/terraform-provider-elasticstack/generated/kbapi"
+	"github.com/elastic/terraform-provider-elasticstack/internal/clients"
+	"github.com/elastic/terraform-provider-elasticstack/internal/clients/kibanautil"
+	"github.com/elastic/terraform-provider-elasticstack/internal/utils/typeutils"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+)
+
+// readDataSource is the envelope read callback for the export saved objects data source.
+func readDataSource(ctx context.Context, kbClient *clients.KibanaScopedClient, _ string, spaceID string, config dataSourceModel) (dataSourceModel, bool, diag.Diagnostics) {
+	var diags diag.Diagnostics
+
+	// Get Kibana client
+	oapiClient := kbClient.GetKibanaOapiClient()
+
+	// Set default space_id if not provided
+	if spaceID == "" {
+		spaceID = "default"
+	}
+
+	objectsList := typeutils.ListTypeToSlice(ctx, config.Objects, path.Root("objects"), &diags, func(item objectModel, _ typeutils.ListMeta) struct {
+		//nolint:revive
+		Id   string `json:"id"`
+		Type string `json:"type"`
+	} {
+		return struct {
+			//nolint:revive
+			Id   string `json:"id"`
+			Type string `json:"type"`
+		}{
+			Id:   item.ID.ValueString(),
+			Type: item.Type.ValueString(),
+		}
+	})
+	if diags.HasError() {
+		return config, false, diags
+	}
+
+	// Set default values for boolean options
+	excludeExportDetails := true
+	if typeutils.IsKnown(config.ExcludeExportDetails) {
+		excludeExportDetails = config.ExcludeExportDetails.ValueBool()
+	}
+
+	includeReferencesDeep := true
+	if typeutils.IsKnown(config.IncludeReferencesDeep) {
+		includeReferencesDeep = config.IncludeReferencesDeep.ValueBool()
+	}
+
+	// Create request body
+	body := kbapi.PostSavedObjectsExportJSONRequestBody{
+		ExcludeExportDetails:  &excludeExportDetails,
+		IncludeReferencesDeep: &includeReferencesDeep,
+		Objects:               &objectsList,
+	}
+
+	// Make the API call
+	apiResp, err := oapiClient.API.PostSavedObjectsExportWithResponse(ctx, body, kibanautil.SpaceAwarePathRequestEditor(spaceID))
+	if err != nil {
+		diags.AddError("API call failed", fmt.Sprintf("Unable to export saved objects: %v", err))
+		return config, false, diags
+	}
+
+	if apiResp.StatusCode() != http.StatusOK {
+		diags.AddError(
+			"Unexpected API response",
+			fmt.Sprintf("Unexpected status code from server: got HTTP %d, response: %s", apiResp.StatusCode(), string(apiResp.Body)),
+		)
+		return config, false, diags
+	}
+
+	// Create composite ID for state tracking
+	config.ID = clients.CompositeIDValue(spaceID, "export")
+	config.SpaceID = types.StringValue(spaceID)
+	config.ExcludeExportDetails = types.BoolValue(excludeExportDetails)
+	config.IncludeReferencesDeep = types.BoolValue(includeReferencesDeep)
+	config.ExportedObjects = types.StringValue(string(apiResp.Body))
+
+	return config, true, diags
+}

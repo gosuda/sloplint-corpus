@@ -1,0 +1,78 @@
+package objectparametersassert
+
+import (
+	"testing"
+
+	"github.com/Snowflake-Labs/terraform-provider-snowflake/pkg/acceptance/helpers"
+	"github.com/Snowflake-Labs/terraform-provider-snowflake/pkg/sdk"
+)
+
+// HasAllDefaultsForEnvironment is an environment-aware variant of HasAllDefaults.
+// It replaces HasAllDefaults() in tests that run on preprod, where QUOTED_IDENTIFIERS_IGNORE_CASE
+// and STATEMENT_TIMEOUT_IN_SECONDS are set at ACCOUNT level rather than the Snowflake default level.
+// SYSTEM is accepted in place of the Snowflake default level.
+func (ta *TaskParametersAssert) HasAllDefaultsForEnvironment(t *testing.T, defaults *helpers.SnowflakeDefaultsClient) *TaskParametersAssert {
+	t.Helper()
+	return ta.
+		HasDefaultParameterValueOnDefaultLevel(sdk.TaskParameterSuspendTaskAfterNumFailures).
+		HasDefaultParameterValueOnDefaultLevel(sdk.TaskParameterTaskAutoRetryAttempts).
+		HasDefaultParameterValueOnDefaultLevel(sdk.TaskParameterUserTaskManagedInitialWarehouseSize).
+		HasDefaultParameterValueOnDefaultLevel(sdk.TaskParameterUserTaskMinimumTriggerIntervalInSeconds).
+		HasDefaultParameterValueOnDefaultLevel(sdk.TaskParameterUserTaskTimeoutMs).
+		HasDefaultParameterValueOnDefaultLevel(sdk.TaskParameterAbortDetachedQuery).
+		HasDefaultParameterValueOnDefaultLevel(sdk.TaskParameterAutocommit).
+		HasDefaultParameterValueOnDefaultLevel(sdk.TaskParameterBinaryInputFormat).
+		HasDefaultParameterValueOnDefaultLevel(sdk.TaskParameterBinaryOutputFormat).
+		HasDefaultParameterValueOnDefaultLevel(sdk.TaskParameterClientMemoryLimit).
+		HasDefaultParameterValueOnDefaultLevel(sdk.TaskParameterClientMetadataRequestUseConnectionCtx).
+		HasDefaultParameterValueOnDefaultLevel(sdk.TaskParameterClientPrefetchThreads).
+		HasDefaultParameterValueOnDefaultLevel(sdk.TaskParameterClientResultChunkSize).
+		HasDefaultParameterValueOnDefaultLevel(sdk.TaskParameterClientResultColumnCaseInsensitive).
+		HasDefaultParameterValueOnDefaultLevel(sdk.TaskParameterClientSessionKeepAlive).
+		HasDefaultParameterValueOnDefaultLevel(sdk.TaskParameterClientSessionKeepAliveHeartbeatFrequency).
+		HasDefaultParameterValueOnDefaultLevel(sdk.TaskParameterClientTimestampTypeMapping).
+		HasDefaultParameterValueOnDefaultLevel(sdk.TaskParameterDateInputFormat).
+		HasDefaultParameterValueOnDefaultLevel(sdk.TaskParameterDateOutputFormat).
+		HasDefaultParameterValueOnDefaultLevel(sdk.TaskParameterEnableUnloadPhysicalTypeOptimization).
+		HasDefaultParameterValueOnDefaultLevel(sdk.TaskParameterErrorOnNondeterministicMerge).
+		HasDefaultParameterValueOnDefaultLevel(sdk.TaskParameterErrorOnNondeterministicUpdate).
+		HasDefaultParameterValueOnDefaultLevel(sdk.TaskParameterGeographyOutputFormat).
+		HasDefaultParameterValueOnDefaultLevel(sdk.TaskParameterGeometryOutputFormat).
+		HasDefaultParameterValueOnDefaultLevel(sdk.TaskParameterJdbcTreatTimestampNtzAsUtc).
+		HasDefaultParameterValueOnDefaultLevel(sdk.TaskParameterJdbcUseSessionTimezone).
+		HasDefaultParameterValueOnDefaultLevel(sdk.TaskParameterJsonIndent).
+		HasDefaultParameterValueOnDefaultLevel(sdk.TaskParameterLockTimeout).
+		HasDefaultParameterValueOnDefaultLevel(sdk.TaskParameterLogLevel).
+		HasDefaultParameterValueOnDefaultLevel(sdk.TaskParameterLogEventLevel).
+		HasDefaultParameterValueOnDefaultLevel(sdk.TaskParameterMultiStatementCount).
+		HasDefaultParameterValueOnDefaultLevel(sdk.TaskParameterNoorderSequenceAsDefault).
+		HasDefaultParameterValueOnDefaultLevel(sdk.TaskParameterOdbcTreatDecimalAsInt).
+		HasDefaultParameterValueOnDefaultLevel(sdk.TaskParameterQueryTag).
+		HasDefaultParameterValueOnLevel(sdk.TaskParameterQuotedIdentifiersIgnoreCase, defaults.DefaultQuotedIdentifiersIgnoreCaseLevel(t)).
+		HasDefaultParameterValueOnDefaultLevel(sdk.TaskParameterRowsPerResultset).
+		HasDefaultParameterValueOnDefaultLevel(sdk.TaskParameterS3StageVpceDnsName).
+		HasDefaultParameterValueOnDefaultLevel(sdk.TaskParameterSearchPath).
+		HasDefaultParameterValueOnDefaultLevel(sdk.TaskParameterServerlessTaskMaxStatementSize).
+		HasDefaultParameterValueOnDefaultLevel(sdk.TaskParameterServerlessTaskMinStatementSize).
+		HasDefaultParameterValueOnDefaultLevel(sdk.TaskParameterStatementQueuedTimeoutInSeconds).
+		HasDefaultParameterValueOnLevel(sdk.TaskParameterStatementTimeoutInSeconds, defaults.DefaultStatementTimeoutInSecondsLevel(t)).
+		HasDefaultParameterValueOnDefaultLevel(sdk.TaskParameterStrictJsonOutput).
+		HasDefaultParameterValueOnDefaultLevel(sdk.TaskParameterTimestampDayIsAlways24h).
+		HasDefaultParameterValueOnDefaultLevel(sdk.TaskParameterTimestampInputFormat).
+		HasDefaultParameterValueOnDefaultLevel(sdk.TaskParameterTimestampLtzOutputFormat).
+		HasDefaultParameterValueOnDefaultLevel(sdk.TaskParameterTimestampNtzOutputFormat).
+		HasDefaultParameterValueOnDefaultLevel(sdk.TaskParameterTimestampOutputFormat).
+		HasDefaultParameterValueOnDefaultLevel(sdk.TaskParameterTimestampTypeMapping).
+		HasDefaultParameterValueOnDefaultLevel(sdk.TaskParameterTimestampTzOutputFormat).
+		HasDefaultParameterValueOnDefaultLevel(sdk.TaskParameterTimezone).
+		HasDefaultParameterValueOnDefaultLevel(sdk.TaskParameterTimeInputFormat).
+		HasDefaultParameterValueOnDefaultLevel(sdk.TaskParameterTimeOutputFormat).
+		HasDefaultParameterValueOnDefaultLevel(sdk.TaskParameterTraceLevel).
+		HasDefaultParameterValueOnDefaultLevel(sdk.TaskParameterTransactionAbortOnError).
+		HasDefaultParameterValueOnDefaultLevel(sdk.TaskParameterTransactionDefaultIsolationLevel).
+		HasDefaultParameterValueOnDefaultLevel(sdk.TaskParameterTwoDigitCenturyStart).
+		HasDefaultParameterValueOnDefaultLevel(sdk.TaskParameterUnsupportedDdlAction).
+		HasDefaultParameterValueOnDefaultLevel(sdk.TaskParameterUseCachedResult).
+		HasDefaultParameterValueOnDefaultLevel(sdk.TaskParameterWeekOfYearPolicy).
+		HasDefaultParameterValueOnDefaultLevel(sdk.TaskParameterWeekStart)
+}

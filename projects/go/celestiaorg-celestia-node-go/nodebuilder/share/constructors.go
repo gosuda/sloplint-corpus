@@ -1,0 +1,25 @@
+package share
+
+import (
+	headerServ "github.com/celestiaorg/celestia-node/nodebuilder/header"
+	"github.com/celestiaorg/celestia-node/share"
+	"github.com/celestiaorg/celestia-node/share/shwap"
+	"github.com/celestiaorg/celestia-node/share/shwap/getters"
+	"github.com/celestiaorg/celestia-node/share/shwap/p2p/shrex/shrex_getter"
+	"github.com/celestiaorg/celestia-node/store"
+)
+
+func newShareModule(getter shwap.Getter, avail share.Availability, header headerServ.Module) Module {
+	return &module{getter, avail, header}
+}
+
+func lightGetter(shrexGetter *shrex_getter.Getter) shwap.Getter {
+	return getters.NewCascadeGetter([]shwap.Getter{shrexGetter})
+}
+
+// Getter is added to bridge nodes for the case where Bridge nodes are
+// running in a pruned mode. This ensures the block can be retrieved from
+// the network if it was pruned from the local store.
+func bridgeGetter(storeGetter *store.Getter, shrexGetter *shrex_getter.Getter) shwap.Getter {
+	return getters.NewCascadeGetter([]shwap.Getter{storeGetter, shrexGetter})
+}

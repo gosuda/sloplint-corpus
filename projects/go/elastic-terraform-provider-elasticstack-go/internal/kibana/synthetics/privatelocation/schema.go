@@ -1,0 +1,155 @@
+// Licensed to Elasticsearch B.V. under one or more contributor
+// license agreements. See the NOTICE file distributed with
+// this work for additional information regarding copyright
+// ownership. Elasticsearch B.V. licenses this file to you under
+// the Apache License, Version 2.0 (the "License"); you may
+// not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package privatelocation
+
+import (
+	"context"
+	_ "embed"
+
+	"github.com/elastic/terraform-provider-elasticstack/generated/kbapi"
+	"github.com/elastic/terraform-provider-elasticstack/internal/clients"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/listplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+)
+
+func getSchema(_ context.Context) schema.Schema {
+	return schema.Schema{
+		MarkdownDescription: syntheticsPrivateLocationDescription,
+		Attributes: map[string]schema.Attribute{
+			"id": schema.StringAttribute{
+				Computed:            true,
+				MarkdownDescription: "Generated id for the private location. For monitor setup please use private location label.",
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.UseStateForUnknown(),
+					stringplanmodifier.RequiresReplace(),
+				},
+			},
+			"label": schema.StringAttribute{
+				Optional:            false,
+				Required:            true,
+				MarkdownDescription: "A label for the private location, used as unique identifier",
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.UseStateForUnknown(),
+					stringplanmodifier.RequiresReplace(),
+				},
+			},
+			"agent_policy_id": schema.StringAttribute{
+				Optional:            false,
+				Required:            true,
+				MarkdownDescription: agentPolicyIDDescription,
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.UseStateForUnknown(),
+					stringplanmodifier.RequiresReplace(),
+				},
+			},
+			"space_id": schema.StringAttribute{
+				MarkdownDescription: spaceIDDescription,
+				Optional:            true,
+				Computed:            true,
+				Default:             stringdefault.StaticString(""),
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.UseStateForUnknown(),
+					stringplanmodifier.RequiresReplace(),
+				},
+			},
+			"tags": schema.ListAttribute{
+				ElementType:         types.StringType,
+				Optional:            true,
+				MarkdownDescription: "An array of tags to categorize the private location.",
+				PlanModifiers: []planmodifier.List{
+					listplanmodifier.UseStateForUnknown(),
+					listplanmodifier.RequiresReplace(),
+				},
+			},
+			"geo": geoConfigSchema(),
+		},
+	}
+}
+
+// tagsFromAPIResponse returns the tags slice from the API response, or nil when absent.
+func tagsFromAPIResponse(loc kbapi.SyntheticsGetPrivateLocation) []string {
+	if loc.Tags == nil {
+		return nil
+	}
+	return *loc.Tags
+}
+
+// geoFromAPIResponse converts the nested geo struct from the API response to a tfGeoConfigV0.
+func geoFromAPIResponse(geo *struct {
+	Lat float64 `json:"lat"`
+	Lon float64 `json:"lon"`
+}) *tfGeoConfigV0 {
+	if geo == nil {
+		return nil
+	}
+	return &tfGeoConfigV0{
+		Lat: NewFloat32PrecisionValue(float64(geo.Lat)),
+		Lon: NewFloat32PrecisionValue(float64(geo.Lon)),
+	}
+}
+
+// effectiveSpaceID returns the Kibana space for API calls. When the resource id
+// is a composite import id (<space_id>/<private_location_id>), the space
+// segment is used if space_id is not yet in state (for example right after import).
+func effectiveSpaceID(spaceID types.String, compositeID *clients.CompositeID) string {
+	s := spaceID.ValueString()
+	if compositeID != nil && (spaceID.IsNull() || spaceID.IsUnknown() || s == "") {
+		return compositeID.ClusterID
+	}
+	return s
+}
+
+//go:embed resource-description.md
+var syntheticsPrivateLocationDescription string
+
+//go:embed agent_policy_id-description.md
+var agentPolicyIDDescription string
+
+//go:embed descriptions/space_id.md
+var spaceIDDescription string
+
+// Geographic configuration schema and types
+func geoConfigSchema() schema.Attribute {
+	return schema.SingleNestedAttribute{
+		Optional:    true,
+		Description: "Geographic coordinates (WGS84) for the location",
+		Attributes: map[string]schema.Attribute{
+			"lat": schema.Float64Attribute{
+				Optional:            false,
+				Required:            true,
+				CustomType:          Float32PrecisionType{},
+				MarkdownDescription: "The latitude of the location.",
+			},
+			"lon": schema.Float64Attribute{
+				Optional:            false,
+				Required:            true,
+				CustomType:          Float32PrecisionType{},
+				MarkdownDescription: "The longitude of the location.",
+			},
+		},
+	}
+}
+
+type tfGeoConfigV0 struct {
+	Lat Float32PrecisionValue `tfsdk:"lat"`
+	Lon Float32PrecisionValue `tfsdk:"lon"`
+}

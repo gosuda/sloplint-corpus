@@ -1,0 +1,31 @@
+// SPDX-License-Identifier: Apache-2.0
+// safe-href — pen-test LOW-05: markdown links rendered via dangerouslySetInnerHTML
+// must never emit a javascript:/data:/vbscript: anchor.
+import { describe, it, expect } from 'vitest';
+import { safeHref } from '../lib/safe-href.js';
+
+describe('safeHref', () => {
+  it('allows http(s), mailto, relative, path, and anchor URLs unchanged', () => {
+    for (const ok of ['https://emiliaprotocol.ai', 'http://x.test/p?q=1', 'mailto:team@emiliaprotocol.ai', '/spec', './x', '#section', 'relative/path']) {
+      expect(safeHref(ok)).toBe(ok);
+    }
+  });
+
+  it('drops dangerous schemes to #', () => {
+    for (const bad of ['javascript:alert(1)', 'JavaScript:alert(1)', 'data:text/html,<script>x</script>', 'vbscript:msgbox', 'file:///etc/passwd']) {
+      expect(safeHref(bad)).toBe('#');
+    }
+  });
+
+  it('is not fooled by control-character obfuscation', () => {
+    expect(safeHref('java\tscript:alert(1)')).toBe('#');
+    expect(safeHref('java\nscript:alert(1)')).toBe('#');
+    expect(safeHref('\u0000javascript:alert(1)')).toBe('#');
+  });
+
+  it('null/undefined/empty are safe', () => {
+    expect(safeHref(null)).toBe('');
+    expect(safeHref(undefined)).toBe('');
+    expect(safeHref('')).toBe('');
+  });
+});

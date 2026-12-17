@@ -1,0 +1,122 @@
+// Licensed to Elasticsearch B.V. under one or more contributor
+// license agreements. See the NOTICE file distributed with
+// this work for additional information regarding copyright
+// ownership. Elasticsearch B.V. licenses this file to you under
+// the Apache License, Version 2.0 (the "License"); you may
+// not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package integrationpolicy
+
+import (
+	"context"
+	"fmt"
+
+	"github.com/elastic/terraform-provider-elasticstack/internal/clients/fleet"
+	"github.com/elastic/terraform-provider-elasticstack/internal/entitycore"
+	fleetutils "github.com/elastic/terraform-provider-elasticstack/internal/fleet"
+	"github.com/elastic/terraform-provider-elasticstack/internal/utils/typeutils"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+)
+
+func (r *integrationPolicyResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
+	var planModel integrationPolicyModel
+
+	diags := req.Plan.Get(ctx, &planModel)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	client, diags := r.Client().GetKibanaClient(ctx, planModel.KibanaConnection)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	fleetClient := client.GetFleetClient()
+
+	resp.Diagnostics.Append(entitycore.EnforceVersionRequirements(ctx, client, &planModel)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	feat, diags := resolveIntegrationPolicyFeatures(ctx, client)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	body, diags := planModel.toAPIModel(ctx, feat)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	// Determine space context for creating the package policy.
+	// The package policy must be created in the same space as the agent policy it references.
+	spaceID := fleetutils.SpaceIDFromSet(planModel.SpaceIDs)
+
+	// Create package policy with appropriate space context
+	policy, diags := fleet.CreatePackagePolicy(ctx, fleetClient, spaceID, body)
+
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		if !typeutils.IsKnown(planModel.SpaceIDs) {
+			resp.Diagnostics.AddWarning(
+				"Integration policy space_ids not set",
+				"The agent policy may reside in a non-default Kibana space. If the error above is "+
+					"a 403 Forbidden, set space_ids on the integration policy to match the agent policy's space. "+
+					"For example: space_ids = elasticstack_fleet_agent_policy.<name>.space_ids",
+			)
+		}
+		return
+	}
+
+	diags = HandleReqRespSecrets(ctx, body, policy, resp.Private)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	planHadInput := inputsConfigured(planModel.Inputs)
+	plannedInputs := planModel.Inputs
+
+	if policy.Package == nil {
+		resp.Diagnostics.AddError(
+			"Missing package information",
+			fmt.Sprintf("The integration policy '%s' does not contain package information.", policy.Id),
+		)
+		return
+	}
+
+	pkg, diags := getPackageInfo(ctx, fleetClient, policy.Package.Name, policy.Package.Version, spaceID)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	diags = planModel.populateFromAPI(ctx, pkg, policy, false)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	// If plan didn't have input configured, ensure we don't add it now
+	// This prevents "Provider produced inconsistent result" errors
+	if !planHadInput {
+		planModel.Inputs = inputsWhenUnconfigured(plannedInputs)
+	}
+
+	diags = resp.State.Set(ctx, planModel)
+	resp.Diagnostics.Append(diags...)
+}

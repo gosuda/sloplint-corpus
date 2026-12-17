@@ -1,0 +1,311 @@
+package boundary
+
+import (
+	"bytes"
+	"cmp"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+)
+
+const module = "github.com/gosuda/drher"
+
+var (
+	errGoSource  = errors.New("Go source is not allowed: use .lgo")
+	errUnlisted  = errors.New("unlisted package: add it to the import list")
+	errForbidden = errors.New("forbidden import")
+	errLoad      = errors.New("incomplete package load")
+	errMissing   = errors.New("missing package")
+	errUnbuilt   = errors.New("built in no gate configuration")
+)
+
+type packageError struct{ Err string }
+
+type record struct {
+	ImportPath, Name, Dir, ForTest                    string
+	Module                                            struct{ Path string }
+	Standard, Incomplete                              bool
+	GoFiles, IgnoredGoFiles, TestGoFiles, XTestGoFiles []string
+	CgoFiles, SFiles, SysoFiles                        []string
+	Imports, TestImports, XTestImports                 []string
+	Error                                             *packageError?
+	DepsErrors                                        []packageError
+}
+
+type variant struct { path, parent, dir string }
+
+type graph struct {
+	standard map[string]bool
+	dirs     map[string]string
+	packages []record
+	variants []variant
+}
+
+func (g *graph) add(p record) error {
+	if problem := p.Error; problem != nil {
+		return fmt.Errorf("%w: %s: %s", errLoad, p.ImportPath, problem.Err)
+	}
+	if len(p.DepsErrors) != 0 {
+		return fmt.Errorf("%w: %s: %s", errLoad, p.ImportPath, p.DepsErrors[0].Err)
+	}
+	if p.Incomplete || p.ImportPath == "" {
+		return fmt.Errorf("%w: %s", errLoad, p.ImportPath)
+	}
+	if p.ForTest != "" {
+		if p.Module.Path == module {
+			path := strings.TrimSuffix(p.ImportPath, " ["+p.ForTest+".test]")
+			g.variants = append(g.variants, variant{path, p.ForTest, p.Dir})
+		}
+		return nil
+	}
+	if p.Standard {
+		g.standard[p.ImportPath] = true
+	}
+	if p.Module.Path == module {
+		g.dirs[p.ImportPath] = p.Dir
+		g.packages = append(g.packages, p)
+	}
+	return nil
+}
+
+func (g *graph) generatedMain(p *record) bool {
+	base, test := strings.CutSuffix(p.ImportPath, ".test")
+	if !test || p.Name != "main" || len(p.GoFiles) != 1 {
+		return false
+	}
+	dir, listed := g.dirs[base]
+	file := p.GoFiles[0]
+	return listed && dir == p.Dir && (file == "_testmain.go" || filepath.IsAbs(file) && strings.HasSuffix(file, "-d"))
+}
+
+func (g *graph) missingVariants() []string {
+	var missing []string
+	for _, v := range g.variants {
+		if dir, ok := g.dirs[v.path]; ok && dir == v.dir {
+			continue
+		}
+		if dir, ok := g.dirs[v.parent]; ok && dir == v.dir && v.path == v.parent+"_test" {
+			continue
+		}
+		missing = append(missing, v.path)
+	}
+	slices.Sort(missing)
+	return slices.Compact(missing)
+}
+
+func (g *graph) check(roots []string) error {
+	if missing := g.missingVariants(); len(missing) != 0 {
+		return fmt.Errorf("%w: ordinary records for %v", errMissing, missing)
+	}
+	for _, root := range roots {
+		if _, ok := g.dirs[module + "/" + root]; !ok {
+			return fmt.Errorf("%w: %s", errMissing, root)
+		}
+	}
+	for i := range g.packages {
+		p := &g.packages[i]
+		if !g.generatedMain(p) {
+			g.checkPackage(p)?
+		}
+	}
+	return nil
+}
+
+var layers = map[string][]string{
+	"machine": nil, "pty": nil, "screen": nil, "session": nil, "tailnet": nil,
+	"vt":      {"screen", "session"},
+	"wire":    {"screen", "session"},
+	"agent":   {"screen", "session"},
+	"runtime": {"pty", "vt", "screen", "session", "wire", "agent"},
+	"client":  {"screen", "session", "wire"},
+	"internal/wayland/proto": nil,
+	"internal/wayland/wire":  {"internal/wayland/proto"},
+	"tools/wlgen":            nil,
+}
+
+const (
+	ordinary = iota
+	internalTest
+	externalTest
+)
+
+var grants = map[string][3][]string{
+	"golang.org/x/sys": {
+		ordinary: {"pty", "internal/sigexec"}, internalTest: {"pty", "internal/sigexec"},
+	},
+	"syscall": {
+		ordinary: {"machine", "pty", "tailnet", "cmd/drher"}, internalTest: {"machine", "pty", "tailnet", "internal/sigexec", "cmd/drher"}, externalTest: {"tailnet"},
+	},
+	"unsafe": {ordinary: {"internal/sigexec"}, internalTest: {"machine"}},
+	"os/exec": {
+		ordinary:     {"machine", "pty", "internal/parity"},
+		internalTest: {"machine", "pty", "internal/parity", "internal/boundary", "internal/sigexec", "cmd/drher"},
+		externalTest: {"vt"},
+	},
+}
+
+func (g *graph) allows(dir string, set int, target string) bool {
+	if dir == "agent" && !(g.standard[target] ?? false) {
+		return set == externalTest && target == module + "/agent"
+	}
+	if dir == "machine" && !(g.standard[target] ?? false) {
+		return set != externalTest && slices.Contains([]string{
+			"golang.org/x/sys/unix", "golang.org/x/crypto/ssh",
+			"golang.org/x/crypto/ssh/agent", "golang.org/x/crypto/ssh/knownhosts",
+		}, target)
+	}
+	if target == "net/http" || strings.HasPrefix(target, "net/http/") {
+		return false
+	}
+	if strings.HasPrefix(target, "golang.org/x/sys/") {
+		target = "golang.org/x/sys"
+	}
+	if permitted, restricted := grants[target]; restricted {
+		return slices.Contains(permitted[set], dir)
+	}
+	dep, local := strings.CutPrefix(target, module + "/")
+	if set != ordinary || !local && target != module {
+		return true
+	}
+	if targets, closed := layers[dir]; closed {
+		return slices.Contains(targets, dep)
+	}
+	return !strings.HasPrefix(dep, "internal/")
+}
+
+func (g *graph) checkPackage(p *record) error {
+	dir := strings.TrimPrefix(p.ImportPath, module + "/")
+	if _, known := layers[dir]; !known && !strings.HasPrefix(dir, "cmd/") && !strings.HasPrefix(dir, "internal/") {
+		return fmt.Errorf("%s: %w", dir, errUnlisted)
+	}
+	if len(p.CgoFiles)+len(p.SFiles)+len(p.SysoFiles) != 0 {
+		return fmt.Errorf("%s: cgo, assembly, or object: %w", dir, errGoSource)
+	}
+	for _, files := range [][]string{p.GoFiles, p.IgnoredGoFiles, p.TestGoFiles, p.XTestGoFiles} {
+		for _, file := range files {
+			if !strings.HasSuffix(file, ".lgo") {
+				return fmt.Errorf("%s/%s: %w", dir, file, errGoSource)
+			}
+		}
+	}
+	for set, imports := range [][]string{p.Imports, p.TestImports, p.XTestImports} {
+		for _, target := range imports {
+			if !g.allows(dir, set, target) {
+				return fmt.Errorf("%s %s: %w: %s", dir, [3]string{"Imports", "TestImports", "XTestImports"}[set], errForbidden, target)
+			}
+		}
+	}
+	return nil
+}
+
+func load(ctx context.Context, dir string, flags []string, env []string) (*graph, error) {
+	driver := cmp.Or(os.Getenv("DRHER_LOGOS"), filepath.Join(os.Getenv("LOGOS_ROOT"), "bin", "logos"))
+	args := append([]string{"list", "-p", "1", "-e", "-deps", "-test", "-json"}, flags...)
+	g := &graph{standard: make(map[string]bool), dirs: make(map[string]string)}
+	read := func(patterns ...string) error {
+		cmd := exec.CommandContext(ctx, driver, append(args, patterns...)...)
+		cmd.Dir = dir
+		cmd.Env = append(cmd.Environ(), env...)
+		cmd.Stderr = os.Stderr
+		data := cmd.Output()?
+		dec := json.NewDecoder(bytes.NewReader(data))
+		for {
+			var p record
+			err := dec.Decode(&p)
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			g.add(p)?
+		}
+	}
+	read("./...")?
+	if missing := g.missingVariants(); len(missing) != 0 {
+		read(missing...)?
+	}
+	return g, nil
+}
+
+func moduleSources(dir string) (map[string]struct{}, error) {
+	root := filepath.Abs(dir)?
+	oracle := filepath.Join(root, "oracle")
+	files := make(map[string]struct{})
+	filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
+		if err != nil || path == root {
+			return err
+		}
+		name := entry.Name()
+		unjudged := strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_")
+		switch {
+		case !entry.IsDir():
+			if !unjudged && (filepath.Ext(name) == ".lgo" || filepath.Ext(name) == ".go") {
+				files[path] = struct{}{}
+			}
+			return nil
+		case unjudged || name == "testdata" || path == oracle:
+			return filepath.SkipDir
+		}
+		_, err = os.Lstat(filepath.Join(path, "go.mod"))
+		if err == nil {
+			return filepath.SkipDir
+		}
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	})?
+	return files, nil
+}
+
+func (g *graph) removeBuilt(files map[string]struct{}) {
+	for _, p := range g.packages {
+		for _, built := range [][]string{p.GoFiles, p.TestGoFiles, p.XTestGoFiles} {
+			for _, file := range built {
+				delete(files, filepath.Join(p.Dir, file))
+			}
+		}
+	}
+}
+
+func checkMatrix(ctx context.Context, dir string, roots, extraEnv []string) error {
+	var failures []error
+	unbuilt := moduleSources(dir)?
+	for _, arch := range []string{"amd64", "arm64"} {
+		for _, flags := range [][]string{nil, {"-race"}, {"-tags", "parity"}} {
+			env := []string{"GOOS=linux", "GOARCH=" + arch, "CGO_ENABLED=0"}
+			if slices.Contains(flags, "-race") {
+				env[2] = "CGO_ENABLED=1"
+			}
+			g, err := load(ctx, dir, flags, append(env, extraEnv...))
+			if err == nil {
+				g.removeBuilt(unbuilt)
+				err = g.check(roots)
+			}
+			if err != nil {
+				failures = append(failures, fmt.Errorf("linux/%s %v: %w", arch, flags, err))
+			}
+		}
+	}
+	for _, file := range slices.Sorted(maps.Keys(unbuilt)) {
+		failures = append(failures, fmt.Errorf("%s: %w", file, errUnbuilt))
+	}
+	return errors.Join(failures...)
+}
+
+func TestModuleImports(t *testing.T) {
+	roots := []string{"agent", "machine", "pty", "tailnet", "vt", "internal/parity", "internal/boundary", "internal/sigexec", "cmd/drher"}
+	if err := checkMatrix(t.Context(), "../..", roots, nil); err != nil {
+		t.Fatal(err)
+	}
+}

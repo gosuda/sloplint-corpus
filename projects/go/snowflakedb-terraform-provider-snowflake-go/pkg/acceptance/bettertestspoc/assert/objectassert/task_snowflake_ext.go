@@ -1,0 +1,41 @@
+package objectassert
+
+import (
+	"errors"
+	"fmt"
+	"reflect"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+
+	"github.com/Snowflake-Labs/terraform-provider-snowflake/pkg/sdk"
+)
+
+func (t *TaskAssert) HasPredecessorsInAnyOrder(ids ...sdk.SchemaObjectIdentifier) *TaskAssert {
+	t.AddAssertion(func(t *testing.T, o *sdk.Task) error {
+		t.Helper()
+		if !assert.ElementsMatch(t, ids, o.Predecessors) {
+			return fmt.Errorf("expected %v predecessors in task relations, got %v", ids, o.TaskRelations.Predecessors)
+		}
+		return nil
+	})
+	return t
+}
+
+func (t *TaskAssert) HasTaskRelations(expected sdk.TaskRelations) *TaskAssert {
+	t.AddAssertion(func(t *testing.T, o *sdk.Task) error {
+		t.Helper()
+		errs := make([]error, 0)
+		if !assert.ElementsMatch(t, o.TaskRelations.Predecessors, expected.Predecessors) {
+			errs = append(errs, fmt.Errorf("expected %v predecessors in task relations, got %v", expected.Predecessors, o.TaskRelations.Predecessors))
+		}
+		if !reflect.DeepEqual(expected.FinalizerTask, o.TaskRelations.FinalizerTask) {
+			errs = append(errs, fmt.Errorf("expected finalizer task: %v; got: %v", expected.FinalizerTask, o.TaskRelations.FinalizerTask))
+		}
+		if !reflect.DeepEqual(expected.FinalizedRootTask, o.TaskRelations.FinalizedRootTask) {
+			errs = append(errs, fmt.Errorf("expected finalized root task: %v; got: %v", expected.FinalizedRootTask, o.TaskRelations.FinalizedRootTask))
+		}
+		return errors.Join(errs...)
+	})
+	return t
+}

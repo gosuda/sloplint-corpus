@@ -1,0 +1,84 @@
+package helpers
+
+import (
+	"testing"
+
+	"github.com/Snowflake-Labs/terraform-provider-snowflake/pkg/acceptance/testenvs"
+	"github.com/Snowflake-Labs/terraform-provider-snowflake/pkg/sdk"
+)
+
+type SnowflakeDefaultsClient struct {
+	context *TestClientContext
+	ids     *IdsGenerator
+}
+
+func NewSnowflakeDefaultsClient(context *TestClientContext) *SnowflakeDefaultsClient {
+	return &SnowflakeDefaultsClient{
+		context: context,
+	}
+}
+
+func (c *SnowflakeDefaultsClient) WarehouseGenerationEmptyByDefault(t *testing.T) bool {
+	t.Helper()
+	if c.context.snowflakeEnvironment == testenvs.SnowflakePreProdGovEnvironment {
+		return true
+	}
+	return false
+}
+
+// DefaultQuotedIdentifiersIgnoreCaseLevel returns the expected parameter level for
+// QUOTED_IDENTIFIERS_IGNORE_CASE on a newly created object. Prod accounts surface the
+// Snowflake default (empty level); non-prod accounts have it set at ACCOUNT level.
+func (c *SnowflakeDefaultsClient) DefaultQuotedIdentifiersIgnoreCaseLevel(t *testing.T) sdk.ParameterType {
+	t.Helper()
+	if c.context.snowflakeEnvironment != testenvs.SnowflakeProdEnvironment {
+		return sdk.ParameterTypeAccount
+	}
+	return sdk.ParameterTypeSnowflakeDefault
+}
+
+// DefaultStatementTimeoutInSecondsLevel returns the expected parameter level for
+// STATEMENT_TIMEOUT_IN_SECONDS on a newly created object. Prod inherits the
+// Snowflake default (empty level). Non-prod accounts currently surface ACCOUNT.
+// The value is the catalog default, 172800, in both environments.
+func (c *SnowflakeDefaultsClient) DefaultStatementTimeoutInSecondsLevel(t *testing.T) sdk.ParameterType {
+	t.Helper()
+	if c.context.snowflakeEnvironment != testenvs.SnowflakeProdEnvironment {
+		return sdk.ParameterTypeAccount
+	}
+	return sdk.ParameterTypeSnowflakeDefault
+}
+
+// DefaultMfaEnrollment returns the expected mfa_enrollment value for a newly created
+// authentication policy without an explicit mfa_enrollment setting.
+// Prod accounts still use the legacy OPTIONAL default; non-prod accounts have
+// already moved to the REQUIRED default (Snowflake is deprecating OPTIONAL).
+func (c *SnowflakeDefaultsClient) DefaultMfaEnrollment(t *testing.T) string {
+	t.Helper()
+	if c.context.snowflakeEnvironment != testenvs.SnowflakeProdEnvironment {
+		return string(sdk.MfaEnrollmentReadOptionRequired)
+	}
+	return string(sdk.MfaEnrollmentOptionOptional)
+}
+
+// DefaultEnableCortexAnalystLevel returns the expected parameter level for
+// ENABLE_CORTEX_ANALYST after unset. Prod accounts surface SYSTEM; non-prod
+// accounts inherit the Snowflake default (empty level).
+func (c *SnowflakeDefaultsClient) DefaultEnableCortexAnalystLevel(t *testing.T) sdk.ParameterType {
+	t.Helper()
+	if c.context.snowflakeEnvironment == testenvs.SnowflakeProdEnvironment {
+		return sdk.ParameterTypeSystem
+	}
+	return sdk.ParameterTypeSnowflakeDefault
+}
+
+// DefaultEnableNotebookCreationInPersonalDbLevel returns the expected parameter
+// level for ENABLE_NOTEBOOK_CREATION_IN_PERSONAL_DB after unset. Prod accounts
+// surface SYSTEM; non-prod accounts inherit the Snowflake default (empty level).
+func (c *SnowflakeDefaultsClient) DefaultEnableNotebookCreationInPersonalDbLevel(t *testing.T) sdk.ParameterType {
+	t.Helper()
+	if c.context.snowflakeEnvironment == testenvs.SnowflakeProdEnvironment {
+		return sdk.ParameterTypeSystem
+	}
+	return sdk.ParameterTypeSnowflakeDefault
+}

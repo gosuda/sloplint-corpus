@@ -1,0 +1,12 @@
+import ScopedPath
+
+#print axioms ScopedPath.join_has_declared_root
+#print axioms ScopedPath.sibling_collision_rejected
+#print axioms ScopedPath.validated_relative_cannot_traverse
+#print axioms ScopedPath.normalization_join_preserves_containment
+#print axioms ScopedPath.nested_capability_transitive
+#print axioms ScopedPath.attenuate_stays_within
+#print axioms ScopedPath.nested_join_stays_within
+#print axioms ScopedPath.parsed_join_preserves_containment
+#print axioms ScopedPath.Frozen.frozen_sibling_denied
+#print axioms ScopedPath.Frozen.buggy_string_prefix_accepts

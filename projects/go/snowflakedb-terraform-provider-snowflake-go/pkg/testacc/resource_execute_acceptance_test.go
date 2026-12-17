@@ -1,0 +1,847 @@
+//go:build non_account_level_tests
+
+package testacc
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"regexp"
+	"strings"
+	"testing"
+
+	accconfig "github.com/Snowflake-Labs/terraform-provider-snowflake/pkg/acceptance/bettertestspoc/config"
+	"github.com/Snowflake-Labs/terraform-provider-snowflake/pkg/acceptance/bettertestspoc/config/model"
+	"github.com/Snowflake-Labs/terraform-provider-snowflake/pkg/resources"
+	"github.com/Snowflake-Labs/terraform-provider-snowflake/pkg/sdk"
+	"github.com/hashicorp/terraform-plugin-testing/config"
+	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/plancheck"
+	"github.com/hashicorp/terraform-plugin-testing/terraform"
+	"github.com/hashicorp/terraform-plugin-testing/tfversion"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestAcc_Execute_BasicUseCase(t *testing.T) {
+	id := testClient().Ids.RandomAccountObjectIdentifierWithPrefix("EXECUTE_TEST_DATABASE_")
+	name := id.Name()
+	secondId := testClient().Ids.RandomAccountObjectIdentifierWithPrefix("EXECUTE_TEST_DATABASE_")
+	nameLowerCase := strings.ToLower(secondId.Name())
+	secondIdLowerCased := sdk.NewAccountObjectIdentifier(nameLowerCase)
+	nameLowerCaseEscaped := fmt.Sprintf(`"%s"`, nameLowerCase)
+	createDatabaseStatement := func(id string) string { return fmt.Sprintf("create database %s", id) }
+	dropDatabaseStatement := func(id string) string { return fmt.Sprintf("drop database %s", id) }
+
+	resourceName := "snowflake_execute.test"
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: TestAccProtoV6ProviderFactories,
+		TerraformVersionChecks: []tfversion.TerraformVersionCheck{
+			tfversion.RequireAbove(tfversion.Version1_5_0),
+		},
+		CheckDestroy: testAccCheckDatabaseExistence(t, id, false),
+		Steps: []resource.TestStep{
+			{
+				Config: accconfig.FromModels(t, model.Execute("test", createDatabaseStatement(name), dropDatabaseStatement(name))),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{plancheck.ExpectNonEmptyPlan()},
+				},
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr(resourceName, "execute", createDatabaseStatement(name)),
+					resource.TestCheckResourceAttr(resourceName, "revert", dropDatabaseStatement(name)),
+					resource.TestCheckNoResourceAttr(resourceName, "query"),
+					resource.TestCheckNoResourceAttr(resourceName, "query_results.#"),
+					resource.TestCheckResourceAttrSet(resourceName, "id"),
+					testAccCheckDatabaseExistence(t, id, true),
+				),
+			},
+		},
+	})
+
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: TestAccProtoV6ProviderFactories,
+		TerraformVersionChecks: []tfversion.TerraformVersionCheck{
+			tfversion.RequireAbove(tfversion.Version1_5_0),
+		},
+		CheckDestroy: testAccCheckDatabaseExistence(t, secondIdLowerCased, false),
+		Steps: []resource.TestStep{
+			{
+				Config: accconfig.FromModels(t, model.Execute("test", createDatabaseStatement(nameLowerCaseEscaped), dropDatabaseStatement(nameLowerCaseEscaped))),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{plancheck.ExpectNonEmptyPlan()},
+				},
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr(resourceName, "execute", createDatabaseStatement(nameLowerCaseEscaped)),
+					resource.TestCheckResourceAttr(resourceName, "revert", dropDatabaseStatement(nameLowerCaseEscaped)),
+					resource.TestCheckNoResourceAttr(resourceName, "query"),
+					resource.TestCheckNoResourceAttr(resourceName, "query_results.#"),
+					resource.TestCheckResourceAttrSet(resourceName, "id"),
+					testAccCheckDatabaseExistence(t, secondIdLowerCased, true),
+				),
+			},
+		},
+	})
+}
+
+func TestAcc_Execute_CompleteUseCase_WithRead(t *testing.T) {
+	id := testClient().Ids.RandomAccountObjectIdentifierWithPrefix("EXECUTE_TEST_DATABASE_")
+	name := id.Name()
+	createDatabaseStatement := func(id string) string { return fmt.Sprintf("create database %s", id) }
+	dropDatabaseStatement := func(id string) string { return fmt.Sprintf("drop database %s", id) }
+	showDatabaseStatement := func(id string) string { return fmt.Sprintf("show databases like '%%%s%%'", id) }
+
+	resourceName := "snowflake_execute.test"
+
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: TestAccProtoV6ProviderFactories,
+		TerraformVersionChecks: []tfversion.TerraformVersionCheck{
+			tfversion.RequireAbove(tfversion.Version1_5_0),
+		},
+		CheckDestroy: testAccCheckDatabaseExistence(t, id, false),
+		Steps: []resource.TestStep{
+			{
+				Config: accconfig.FromModels(t, model.Execute("test", createDatabaseStatement(name), dropDatabaseStatement(name)).WithQuery(showDatabaseStatement(name))),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{plancheck.ExpectNonEmptyPlan()},
+				},
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr(resourceName, "execute", createDatabaseStatement(name)),
+					resource.TestCheckResourceAttr(resourceName, "revert", dropDatabaseStatement(name)),
+					resource.TestCheckResourceAttr(resourceName, "query", showDatabaseStatement(name)),
+					resource.TestCheckResourceAttrSet(resourceName, "id"),
+					testAccCheckDatabaseExistence(t, id, true),
+					resource.TestCheckResourceAttrSet(resourceName, "query_results.#"),
+					resource.TestCheckResourceAttr(resourceName, "query_results.0.name", name),
+					resource.TestCheckResourceAttrSet(resourceName, "query_results.0.created_on"),
+					resource.TestCheckResourceAttr(resourceName, "query_results.0.comment", ""),
+				),
+			},
+		},
+	})
+}
+
+func TestAcc_Execute_readRemoved(t *testing.T) {
+	id := testClient().Ids.RandomAccountObjectIdentifierWithPrefix("EXECUTE_TEST_DATABASE_")
+	name := id.Name()
+	createDatabaseStatement := func(id string) string { return fmt.Sprintf("create database %s", id) }
+	dropDatabaseStatement := func(id string) string { return fmt.Sprintf("drop database %s", id) }
+	showDatabaseStatement := func(id string) string { return fmt.Sprintf("show databases like '%%%s%%'", id) }
+	resourceName := "snowflake_execute.test"
+
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: TestAccProtoV6ProviderFactories,
+		TerraformVersionChecks: []tfversion.TerraformVersionCheck{
+			tfversion.RequireAbove(tfversion.Version1_5_0),
+		},
+		CheckDestroy: testAccCheckDatabaseExistence(t, id, false),
+		Steps: []resource.TestStep{
+			{
+				Config: accconfig.FromModels(t, model.Execute("test", createDatabaseStatement(name), dropDatabaseStatement(name)).WithQuery(showDatabaseStatement(name))),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{plancheck.ExpectNonEmptyPlan()},
+				},
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr(resourceName, "query", showDatabaseStatement(name)),
+					resource.TestCheckResourceAttrSet(resourceName, "query_results.#"),
+				),
+			},
+			{
+				Config: accconfig.FromModels(t, model.Execute("test", createDatabaseStatement(name), dropDatabaseStatement(name)).WithQuery("")),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{plancheck.ExpectNonEmptyPlan()},
+				},
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr(resourceName, "query", ""),
+					resource.TestCheckNoResourceAttr(resourceName, "query_results.#"),
+				),
+			},
+		},
+	})
+}
+
+func TestAcc_Execute_badQuery(t *testing.T) {
+	id := testClient().Ids.RandomAccountObjectIdentifierWithPrefix("EXECUTE_TEST_DATABASE_")
+	name := id.Name()
+	createDatabaseStatement := func(id string) string { return fmt.Sprintf("create database %s", id) }
+	dropDatabaseStatement := func(id string) string { return fmt.Sprintf("drop database %s", id) }
+	showDatabaseStatement := func(id string) string { return fmt.Sprintf("show databases like '%%%s%%'", id) }
+	resourceName := "snowflake_execute.test"
+
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: TestAccProtoV6ProviderFactories,
+		TerraformVersionChecks: []tfversion.TerraformVersionCheck{
+			tfversion.RequireAbove(tfversion.Version1_5_0),
+		},
+		CheckDestroy: testAccCheckDatabaseExistence(t, id, false),
+		Steps: []resource.TestStep{
+			{
+				Config: accconfig.FromModels(t, model.Execute("test", createDatabaseStatement(name), dropDatabaseStatement(name)).WithQuery("bad query")),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{plancheck.ExpectNonEmptyPlan()},
+				},
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr(resourceName, "execute", createDatabaseStatement(name)),
+					resource.TestCheckResourceAttr(resourceName, "revert", dropDatabaseStatement(name)),
+					resource.TestCheckResourceAttr(resourceName, "query", "bad query"),
+					resource.TestCheckNoResourceAttr(resourceName, "query_results.#"),
+					testAccCheckDatabaseExistence(t, id, true),
+				),
+			},
+			{
+				Config: accconfig.FromModels(t, model.Execute("test", createDatabaseStatement(name), dropDatabaseStatement(name)).WithQuery(showDatabaseStatement(name))),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{plancheck.ExpectNonEmptyPlan()},
+				},
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr(resourceName, "query", showDatabaseStatement(name)),
+					resource.TestCheckResourceAttrSet(resourceName, "query_results.#"),
+					resource.TestCheckResourceAttr(resourceName, "query_results.0.name", name),
+					testAccCheckDatabaseExistence(t, id, true),
+				),
+			},
+		},
+	})
+}
+
+func TestAcc_Execute_invalidExecuteStatement(t *testing.T) {
+	invalidCreateStatement := "create database"
+	invalidDropStatement := "drop database"
+
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: TestAccProtoV6ProviderFactories,
+		TerraformVersionChecks: []tfversion.TerraformVersionCheck{
+			tfversion.RequireAbove(tfversion.Version1_5_0),
+		},
+		Steps: []resource.TestStep{
+			{
+				Config: accconfig.FromModels(t, model.Execute("test", invalidCreateStatement, invalidDropStatement)),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{plancheck.ExpectNonEmptyPlan()},
+				},
+				ExpectError: regexp.MustCompile("SQL compilation error"),
+			},
+		},
+	})
+}
+
+func TestAcc_Execute_invalidRevertStatement(t *testing.T) {
+	id := testClient().Ids.RandomAccountObjectIdentifierWithPrefix("EXECUTE_TEST_DATABASE_")
+	name := id.Name()
+	updatedId := testClient().Ids.RandomAccountObjectIdentifierWithPrefix("EXECUTE_TEST_DATABASE_")
+	updatedName := updatedId.Name()
+	createDatabaseStatement := func(id string) string { return fmt.Sprintf("create database %s", id) }
+	dropDatabaseStatement := func(id string) string { return fmt.Sprintf("drop database %s", id) }
+	invalidDropStatement := "drop database"
+
+	resourceName := "snowflake_execute.test"
+
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: TestAccProtoV6ProviderFactories,
+		TerraformVersionChecks: []tfversion.TerraformVersionCheck{
+			tfversion.RequireAbove(tfversion.Version1_5_0),
+		},
+		CheckDestroy: func(state *terraform.State) error {
+			err := testAccCheckDatabaseExistence(t, id, false)(state)
+			if err != nil {
+				return err
+			}
+			err = testAccCheckDatabaseExistence(t, updatedId, false)(state)
+			if err != nil {
+				return err
+			}
+			return nil
+		},
+		Steps: []resource.TestStep{
+			{
+				Config: accconfig.FromModels(t, model.Execute("test", createDatabaseStatement(name), invalidDropStatement)),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{plancheck.ExpectNonEmptyPlan()},
+				},
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr(resourceName, "execute", createDatabaseStatement(name)),
+					resource.TestCheckResourceAttr(resourceName, "revert", invalidDropStatement),
+					resource.TestCheckResourceAttrSet(resourceName, "id"),
+					testAccCheckDatabaseExistence(t, id, true),
+				),
+			},
+			{
+				Config: accconfig.FromModels(t, model.Execute("test", createDatabaseStatement(updatedName), invalidDropStatement)),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{plancheck.ExpectNonEmptyPlan()},
+				},
+				ExpectError: regexp.MustCompile("SQL compilation error"),
+			},
+			{
+				Config: accconfig.FromModels(t, model.Execute("test", createDatabaseStatement(name), dropDatabaseStatement(name))),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{plancheck.ExpectNonEmptyPlan()},
+				},
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr(resourceName, "execute", createDatabaseStatement(name)),
+					resource.TestCheckResourceAttr(resourceName, "revert", dropDatabaseStatement(name)),
+					resource.TestCheckResourceAttrSet(resourceName, "id"),
+					testAccCheckDatabaseExistence(t, id, true),
+					testAccCheckDatabaseExistence(t, updatedId, false),
+				),
+			},
+			{
+				Config: accconfig.FromModels(t, model.Execute("test", createDatabaseStatement(updatedName), dropDatabaseStatement(updatedName))),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{plancheck.ExpectNonEmptyPlan()},
+				},
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr(resourceName, "execute", createDatabaseStatement(updatedName)),
+					resource.TestCheckResourceAttr(resourceName, "revert", dropDatabaseStatement(updatedName)),
+					resource.TestCheckResourceAttrSet(resourceName, "id"),
+					testAccCheckDatabaseExistence(t, id, false),
+					testAccCheckDatabaseExistence(t, updatedId, true),
+				),
+			},
+		},
+	})
+}
+
+func TestAcc_Execute_revertUpdated(t *testing.T) {
+	id := testClient().Ids.RandomAccountObjectIdentifierWithPrefix("EXECUTE_TEST_DATABASE_")
+	name := id.Name()
+	execute := fmt.Sprintf("create database %s", name)
+	revert := fmt.Sprintf("drop database %s", name)
+	notMatchingRevert := "select 1"
+	var savedId string
+
+	resourceName := "snowflake_execute.test"
+
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: TestAccProtoV6ProviderFactories,
+		TerraformVersionChecks: []tfversion.TerraformVersionCheck{
+			tfversion.RequireAbove(tfversion.Version1_5_0),
+		},
+		CheckDestroy: testAccCheckDatabaseExistence(t, id, false),
+		Steps: []resource.TestStep{
+			{
+				Config: accconfig.FromModels(t, model.Execute("test", execute, notMatchingRevert)),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{plancheck.ExpectNonEmptyPlan()},
+				},
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr(resourceName, "execute", execute),
+					resource.TestCheckResourceAttr(resourceName, "revert", notMatchingRevert),
+					resource.TestCheckResourceAttrSet(resourceName, "id"),
+					resource.TestCheckResourceAttrWith(resourceName, "id", func(value string) error {
+						savedId = value
+						return nil
+					}),
+					testAccCheckDatabaseExistence(t, id, true),
+				),
+			},
+			{
+				Config: accconfig.FromModels(t, model.Execute("test", execute, revert)),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{plancheck.ExpectNonEmptyPlan()},
+				},
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr(resourceName, "execute", execute),
+					resource.TestCheckResourceAttr(resourceName, "revert", revert),
+					resource.TestCheckResourceAttrSet(resourceName, "id"),
+					resource.TestCheckResourceAttrWith(resourceName, "id", func(value string) error {
+						if savedId != value {
+							return errors.New("different id after revert update")
+						}
+						return nil
+					}),
+					testAccCheckDatabaseExistence(t, id, true),
+				),
+			},
+		},
+	})
+}
+
+func TestAcc_Execute_executeUpdated(t *testing.T) {
+	id := testClient().Ids.RandomAccountObjectIdentifierWithPrefix("EXECUTE_TEST_DATABASE_")
+	name := id.Name()
+	execute := fmt.Sprintf("create database %s", name)
+	revert := fmt.Sprintf("drop database %s", name)
+
+	newId := testClient().Ids.RandomAccountObjectIdentifierWithPrefix("EXECUTE_TEST_DATABASE_")
+	newName := newId.Name()
+	newExecute := fmt.Sprintf("create database %s", newName)
+	newRevert := fmt.Sprintf("drop database %s", newName)
+
+	var savedId string
+
+	resourceName := "snowflake_execute.test"
+
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: TestAccProtoV6ProviderFactories,
+		TerraformVersionChecks: []tfversion.TerraformVersionCheck{
+			tfversion.RequireAbove(tfversion.Version1_5_0),
+		},
+		CheckDestroy: func(state *terraform.State) error {
+			err := testAccCheckDatabaseExistence(t, id, false)(state)
+			if err != nil {
+				return err
+			}
+			err = testAccCheckDatabaseExistence(t, newId, false)(state)
+			if err != nil {
+				return err
+			}
+			return nil
+		},
+		Steps: []resource.TestStep{
+			{
+				Config: accconfig.FromModels(t, model.Execute("test", execute, revert)),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{plancheck.ExpectNonEmptyPlan()},
+				},
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr(resourceName, "execute", execute),
+					resource.TestCheckResourceAttr(resourceName, "revert", revert),
+					resource.TestCheckResourceAttrSet(resourceName, "id"),
+					resource.TestCheckResourceAttrWith(resourceName, "id", func(value string) error {
+						savedId = value
+						return nil
+					}),
+					testAccCheckDatabaseExistence(t, id, true),
+				),
+			},
+			{
+				Config: accconfig.FromModels(t, model.Execute("test", newExecute, newRevert)),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{plancheck.ExpectNonEmptyPlan()},
+				},
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr(resourceName, "execute", newExecute),
+					resource.TestCheckResourceAttr(resourceName, "revert", newRevert),
+					resource.TestCheckResourceAttrSet(resourceName, "id"),
+					resource.TestCheckResourceAttrWith(resourceName, "id", func(value string) error {
+						if savedId == value {
+							return errors.New("same id after execute update")
+						}
+						return nil
+					}),
+					testAccCheckDatabaseExistence(t, id, false),
+					testAccCheckDatabaseExistence(t, newId, true),
+				),
+			},
+		},
+	})
+}
+
+// The resource documents that it does not detect drifts: dropping the object created by `execute` outside of Terraform
+// results in an empty plan, and the resource is not recreated.
+func TestAcc_Execute_noDriftDetection(t *testing.T) {
+	id := testClient().Ids.RandomSchemaObjectIdentifier()
+	execute := fmt.Sprintf("CREATE STAGE %s", id.FullyQualifiedName())
+	// IF EXISTS makes the revert safe to run after the stage was dropped externally.
+	revert := fmt.Sprintf("DROP STAGE IF EXISTS %s", id.FullyQualifiedName())
+	executeModel := model.Execute("test", execute, revert)
+
+	stageExistence := func(shouldExist bool) func(state *terraform.State) error {
+		return func(state *terraform.State) error {
+			_, err := testClient().Stage.Show(t, id)
+			if shouldExist && err != nil {
+				return fmt.Errorf("error while retrieving stage %s, err = %w", id.FullyQualifiedName(), err)
+			}
+			if !shouldExist && err == nil {
+				return fmt.Errorf("stage %s still exists", id.FullyQualifiedName())
+			}
+			return nil
+		}
+	}
+
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: TestAccProtoV6ProviderFactories,
+		TerraformVersionChecks: []tfversion.TerraformVersionCheck{
+			tfversion.RequireAbove(tfversion.Version1_5_0),
+		},
+		Steps: []resource.TestStep{
+			{
+				Config: accconfig.FromModels(t, executeModel),
+				Check:  stageExistence(true),
+			},
+			{
+				PreConfig: func() {
+					testClient().Stage.DropStageFunc(t, id)()
+				},
+				Config: accconfig.FromModels(t, executeModel),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()},
+				},
+				// The stage was dropped outside of Terraform and is not recreated.
+				Check: stageExistence(false),
+			},
+		},
+	})
+}
+
+func TestAcc_Execute_grants(t *testing.T) {
+	client := testClient()
+
+	database, databaseCleanup := client.Database.CreateDatabase(t)
+	t.Cleanup(databaseCleanup)
+
+	role, roleCleanup := client.Role.CreateRole(t)
+	t.Cleanup(roleCleanup)
+
+	privilege := sdk.AccountObjectPrivilegeCreateSchema
+	execute := fmt.Sprintf("GRANT %s ON DATABASE %s TO ROLE %s", privilege, database.ID().FullyQualifiedName(), role.ID().FullyQualifiedName())
+	revert := fmt.Sprintf("REVOKE %s ON DATABASE %s FROM ROLE %s", privilege, database.ID().FullyQualifiedName(), role.ID().FullyQualifiedName())
+
+	resourceName := "snowflake_execute.test"
+
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: TestAccProtoV6ProviderFactories,
+		TerraformVersionChecks: []tfversion.TerraformVersionCheck{
+			tfversion.RequireAbove(tfversion.Version1_5_0),
+		},
+		CheckDestroy: func(state *terraform.State) error {
+			err := verifyGrantExists(t, role.ID(), privilege, false)(state)
+			return err
+		},
+		Steps: []resource.TestStep{
+			{
+				Config: accconfig.FromModels(t, model.Execute("test", execute, revert)),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{plancheck.ExpectNonEmptyPlan()},
+				},
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr(resourceName, "execute", execute),
+					resource.TestCheckResourceAttr(resourceName, "revert", revert),
+					resource.TestCheckResourceAttrSet(resourceName, "id"),
+					verifyGrantExists(t, role.ID(), privilege, true),
+				),
+			},
+		},
+	})
+}
+
+// TestAcc_Execute_grantsComplex test fails with:
+//
+//	testing_new_config.go:156: unexpected index type (string) for "snowflake_execute.test[\"0\"]", for_each is not supported
+//	testing_new.go:68: unexpected index type (string) for "snowflake_execute.test[\"0\"]", for_each is not supported
+//
+// Quick search unveiled this issue: https://github.com/hashicorp/terraform-plugin-sdk/issues/536.
+//
+// It also seems that it is working correctly underneath:
+//
+//	2023/11/26 17:16:03 [DEBUG] SQL "GRANT CREATE SCHEMA,MODIFY ON DATABASE EXECUTE_TEST_DATABASE_4397 TO ROLE EXECUTE_TEST_ROLE_1145" applied successfully
+//	2023/11/26 17:16:03 [DEBUG] SQL "GRANT MODIFY,USAGE ON DATABASE EXECUTE_TEST_DATABASE_3740 TO ROLE EXECUTE_TEST_ROLE_3008" applied successfully
+func TestAcc_Execute_grantsComplex(t *testing.T) {
+	t.Skip("Skipping TestAcc_Execute_grantsComplex because of https://github.com/hashicorp/terraform-plugin-sdk/issues/536 issue")
+
+	client := testClient()
+
+	database1, database1Cleanup := client.Database.CreateDatabase(t)
+	t.Cleanup(database1Cleanup)
+
+	database2, database2Cleanup := client.Database.CreateDatabase(t)
+	t.Cleanup(database2Cleanup)
+
+	role1, role1Cleanup := client.Role.CreateRole(t)
+	t.Cleanup(role1Cleanup)
+
+	role2, role2Cleanup := client.Role.CreateRole(t)
+	t.Cleanup(role2Cleanup)
+
+	dbId1 := database1.ID()
+	dbId2 := database2.ID()
+	roleId1 := role1.ID()
+	roleId2 := role2.ID()
+	privilege1 := sdk.AccountObjectPrivilegeCreateSchema
+	privilege2 := sdk.AccountObjectPrivilegeModify
+	privilege3 := sdk.AccountObjectPrivilegeUsage
+
+	// resourceName1 := "snowflake_execute.test.0"
+	// resourceName2 := "snowflake_execute.test.1"
+	createConfigVariables := func() map[string]config.Variable {
+		return map[string]config.Variable{
+			"database_grants": config.ListVariable(config.ObjectVariable(map[string]config.Variable{
+				"database_name": config.StringVariable(dbId1.Name()),
+				"role_id":       config.StringVariable(roleId1.Name()),
+				"privileges":    config.ListVariable(config.StringVariable(privilege1.String()), config.StringVariable(privilege2.String())),
+			}), config.ObjectVariable(map[string]config.Variable{
+				"database_name": config.StringVariable(dbId2.Name()),
+				"role_id":       config.StringVariable(roleId2.Name()),
+				"privileges":    config.ListVariable(config.StringVariable(privilege2.String()), config.StringVariable(privilege3.String())),
+			})),
+		}
+	}
+
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: TestAccProtoV6ProviderFactories,
+		TerraformVersionChecks: []tfversion.TerraformVersionCheck{
+			tfversion.RequireAbove(tfversion.Version1_5_0),
+		},
+		CheckDestroy: func(state *terraform.State) error {
+			err := verifyGrantExists(t, roleId1, privilege1, false)(state)
+			if err != nil {
+				return err
+			}
+			err = verifyGrantExists(t, roleId1, privilege2, false)(state)
+			if err != nil {
+				return err
+			}
+			err = verifyGrantExists(t, roleId1, privilege3, false)(state)
+			if err != nil {
+				return err
+			}
+			err = verifyGrantExists(t, roleId2, privilege1, false)(state)
+			if err != nil {
+				return err
+			}
+			err = verifyGrantExists(t, roleId2, privilege2, false)(state)
+			if err != nil {
+				return err
+			}
+			err = verifyGrantExists(t, roleId2, privilege3, false)(state)
+			if err != nil {
+				return err
+			}
+			return err
+		},
+		Steps: []resource.TestStep{
+			{
+				ConfigDirectory: config.TestNameDirectory(),
+				ConfigVariables: createConfigVariables(),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{plancheck.ExpectNonEmptyPlan()},
+				},
+				Check: resource.ComposeTestCheckFunc(
+					// resource.TestCheckResourceAttrSet(resourceName1, "id"),
+					// resource.TestCheckResourceAttrSet(resourceName2, "id"),
+					verifyGrantExists(t, roleId1, privilege1, true),
+					verifyGrantExists(t, roleId1, privilege2, true),
+					verifyGrantExists(t, roleId1, privilege3, false),
+					verifyGrantExists(t, roleId2, privilege1, false),
+					verifyGrantExists(t, roleId2, privilege2, true),
+					verifyGrantExists(t, roleId2, privilege3, true),
+				),
+			},
+		},
+	})
+}
+
+// proves https://github.com/Snowflake-Labs/terraform-provider-snowflake/issues/2491
+func TestAcc_Execute_queryResultsBug(t *testing.T) {
+	resourceName := "snowflake_execute.test"
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: TestAccProtoV6ProviderFactories,
+		TerraformVersionChecks: []tfversion.TerraformVersionCheck{
+			tfversion.RequireAbove(tfversion.Version1_5_0),
+		},
+		Steps: []resource.TestStep{
+			{
+				Config: accconfig.FromModels(t, model.Execute("test", "SELECT 18", "SELECT 36").WithQuery("SELECT 108")),
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr(resourceName, "query", "SELECT 108"),
+					resource.TestCheckResourceAttrSet(resourceName, "query_results.#"),
+					resource.TestCheckResourceAttrSet(resourceName, "query_results.0.108"),
+				),
+			},
+			{
+				Config: accconfig.FromModels(t, model.Execute("test", "SELECT 18", "SELECT 36").WithQuery("SELECT 96")),
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr(resourceName, "query", "SELECT 96"),
+					resource.TestCheckResourceAttrSet(resourceName, "query_results.#"),
+					resource.TestCheckResourceAttrSet(resourceName, "query_results.0.96"),
+				),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PostApplyPreRefresh: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()},
+				},
+			},
+		},
+	})
+}
+
+func TestAcc_Execute_CompleteUseCase_QueryResultsRecomputedWithoutQueryChanges(t *testing.T) {
+	id := testClient().Ids.RandomAccountObjectIdentifier()
+
+	resourceName := "snowflake_execute.test"
+	executeModel := model.Execute(
+		"test",
+		fmt.Sprintf(`CREATE DATABASE "%s"`, id.Name()),
+		fmt.Sprintf(`DROP DATABASE "%s"`, id.Name()),
+	).WithQuery(fmt.Sprintf("SHOW DATABASES LIKE '%s'", id.Name()))
+
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: TestAccProtoV6ProviderFactories,
+		TerraformVersionChecks: []tfversion.TerraformVersionCheck{
+			tfversion.RequireAbove(tfversion.Version1_5_0),
+		},
+		Steps: []resource.TestStep{
+			{
+				Config: accconfig.FromModels(t, executeModel),
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr(resourceName, "query_results.#", "1"),
+					resource.TestCheckResourceAttr(resourceName, "query_results.0.name", id.Name()),
+					resource.TestCheckResourceAttr(resourceName, "query_results.0.comment", ""),
+				),
+			},
+			{
+				PreConfig: func() {
+					testClient().Database.Alter(t, sdk.NewAlterDatabaseRequest(id).WithSet(*sdk.NewDatabaseSetRequest().WithComment("some comment")))
+				},
+				Config: accconfig.FromModels(t, executeModel),
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr(resourceName, "query_results.#", "1"),
+					resource.TestCheckResourceAttr(resourceName, "query_results.0.name", id.Name()),
+					resource.TestCheckResourceAttr(resourceName, "query_results.0.comment", "some comment"),
+				),
+			},
+		},
+	})
+}
+
+func verifyGrantExists(t *testing.T, roleId sdk.AccountObjectIdentifier, privilege sdk.AccountObjectPrivilege, shouldExist bool) func(state *terraform.State) error {
+	t.Helper()
+	return func(state *terraform.State) error {
+		grants, err := testClient().Grant.ShowGrantsToAccountRole(t, roleId)
+		if err != nil {
+			return err
+		}
+
+		if shouldExist {
+			require.Len(t, grants, 1)
+			assert.Equal(t, privilege.String(), grants[0].Privilege)
+			assert.Equal(t, sdk.ObjectTypeDatabase, grants[0].GrantedOn)
+			assert.Equal(t, sdk.ObjectTypeRole, grants[0].GrantedTo)
+			assert.Equal(t, roleId.FullyQualifiedName(), grants[0].GranteeName.FullyQualifiedName())
+		} else {
+			require.Empty(t, grants)
+		}
+
+		// it does not matter what we return, because we have assertions above
+		return nil
+	}
+}
+
+func TestAcc_Execute_CompleteUseCase_ImportWithRandomId(t *testing.T) {
+	id := testClient().Ids.RandomAccountObjectIdentifier()
+	newId := testClient().Ids.RandomAccountObjectIdentifier()
+
+	executeModel := func(dbId sdk.AccountObjectIdentifier) *model.ExecuteModel {
+		return model.Execute(
+			"test",
+			fmt.Sprintf(`CREATE DATABASE "%s"`, dbId.Name()),
+			fmt.Sprintf(`DROP DATABASE "%s"`, dbId.Name()),
+		).WithQuery(fmt.Sprintf("SHOW DATABASES LIKE '%s'", dbId.Name()))
+	}
+
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: TestAccProtoV6ProviderFactories,
+		TerraformVersionChecks: []tfversion.TerraformVersionCheck{
+			tfversion.RequireAbove(tfversion.Version1_5_0),
+		},
+		Steps: []resource.TestStep{
+			{
+				PreConfig: func() {
+					_, databaseCleanup := testClient().Database.CreateDatabaseWithIdentifier(t, id)
+					t.Cleanup(databaseCleanup)
+				},
+				Config:                  accconfig.FromModels(t, executeModel(id)),
+				ResourceName:            "snowflake_execute.test",
+				ImportState:             true,
+				ImportStatePersist:      true,
+				ImportStateId:           "random_id",
+				ImportStateVerifyIgnore: []string{"query_results"},
+			},
+			// filling the empty state fields (execute changed from empty)
+			{
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction("snowflake_execute.test", plancheck.ResourceActionUpdate),
+					},
+				},
+				Config: accconfig.FromModels(t, executeModel(id)),
+			},
+			// change the id in every query to see if:
+			// 1. execute will trigger force new behavior
+			// 2. an old database is used in delete (it is)
+			{
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction("snowflake_execute.test", plancheck.ResourceActionDestroyBeforeCreate),
+					},
+					PostApplyPostRefresh: []plancheck.PlanCheck{
+						resources.PlanCheckFunc(func(ctx context.Context, req plancheck.CheckPlanRequest, resp *plancheck.CheckPlanResponse) {
+							_, err := testClient().Database.Show(t, id)
+							if err == nil {
+								resp.Error = fmt.Errorf("database %s still exist", id.FullyQualifiedName())
+								t.Cleanup(testClient().Database.DropDatabaseFunc(t, id))
+							}
+						}),
+					},
+				},
+				Config: accconfig.FromModels(t, executeModel(newId)),
+			},
+		},
+	})
+}
+
+// TODO [SNOW-1348121]: Move this to the file with check_destroy functions.
+func testAccCheckDatabaseExistence(t *testing.T, id sdk.AccountObjectIdentifier, shouldExist bool) func(state *terraform.State) error {
+	t.Helper()
+	return func(state *terraform.State) error {
+		_, err := testClient().Database.Show(t, id)
+		if shouldExist {
+			if err != nil {
+				return fmt.Errorf("error while retrieving database %s, err = %w", id, err)
+			}
+		} else {
+			if err == nil {
+				return fmt.Errorf("database %v still exists", id)
+			}
+		}
+		return nil
+	}
+}
+
+// Result of https://github.com/Snowflake-Labs/terraform-provider-snowflake/issues/3334.
+func TestAcc_Execute_gh3334_allTimeouts(t *testing.T) {
+	resourceName := "snowflake_execute.test"
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: TestAccProtoV6ProviderFactories,
+		TerraformVersionChecks: []tfversion.TerraformVersionCheck{
+			tfversion.RequireAbove(tfversion.Version1_5_0),
+		},
+		CheckDestroy: nil,
+		Steps: []resource.TestStep{
+			{
+				Config: accconfig.FromModels(t, model.Execute("test", "CALL SYSTEM$WAIT(5, 'SECONDS');", "select 2").
+					WithQuery("select 3").
+					WithTimeout(accconfig.Timeouts{Create: "1m", Read: "31m", Update: "32m", Delete: "33m"})),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{plancheck.ExpectNonEmptyPlan()},
+				},
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr(resourceName, "timeouts.create", "1m"),
+					resource.TestCheckResourceAttr(resourceName, "timeouts.read", "31m"),
+					resource.TestCheckResourceAttr(resourceName, "timeouts.update", "32m"),
+					resource.TestCheckResourceAttr(resourceName, "timeouts.delete", "33m"),
+				),
+			},
+		},
+	})
+}
+
+// Result of https://github.com/Snowflake-Labs/terraform-provider-snowflake/issues/3334.
+func TestAcc_Execute_gh3334_longRunningCreate(t *testing.T) {
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: TestAccProtoV6ProviderFactories,
+		TerraformVersionChecks: []tfversion.TerraformVersionCheck{
+			tfversion.RequireAbove(tfversion.Version1_5_0),
+		},
+		CheckDestroy: nil,
+		Steps: []resource.TestStep{
+			{
+				Config: accconfig.FromModels(t, model.Execute("test", "CALL SYSTEM$WAIT(15, 'SECONDS');", "select 2").
+					WithQuery("select 3").
+					WithTimeout(accconfig.Timeouts{Create: "5s"})),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{plancheck.ExpectNonEmptyPlan()},
+				},
+				ExpectError: regexp.MustCompile("Error: context deadline exceeded"),
+			},
+		},
+	})
+}

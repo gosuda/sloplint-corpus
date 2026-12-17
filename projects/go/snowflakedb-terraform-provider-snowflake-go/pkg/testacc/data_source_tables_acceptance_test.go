@@ -1,0 +1,320 @@
+//go:build non_account_level_tests
+
+package testacc
+
+import (
+	"regexp"
+	"strings"
+	"testing"
+
+	accconfig "github.com/Snowflake-Labs/terraform-provider-snowflake/pkg/acceptance/bettertestspoc/config"
+
+	"github.com/Snowflake-Labs/terraform-provider-snowflake/pkg/acceptance/bettertestspoc/assert/resourceparametersassert"
+	"github.com/Snowflake-Labs/terraform-provider-snowflake/pkg/acceptance/bettertestspoc/assert/resourceshowoutputassert"
+	"github.com/Snowflake-Labs/terraform-provider-snowflake/pkg/acceptance/bettertestspoc/config/datasourcemodel"
+	"github.com/Snowflake-Labs/terraform-provider-snowflake/pkg/acceptance/helpers/random"
+	"github.com/Snowflake-Labs/terraform-provider-snowflake/pkg/acceptance/testdatatypes"
+	"github.com/Snowflake-Labs/terraform-provider-snowflake/pkg/internal/snowflakeroles"
+	"github.com/Snowflake-Labs/terraform-provider-snowflake/pkg/sdk"
+	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/tfversion"
+)
+
+func TestAcc_Tables_BasicUseCase(t *testing.T) {
+	table, tableCleanup := testClient().Table.Create(t)
+	t.Cleanup(tableCleanup)
+
+	id := table.ID()
+
+	tablesModel := datasourcemodel.Tables("test").
+		WithLike(id.Name()).
+		WithInSchema(id.SchemaId())
+	tablesModelWithoutAdditional := datasourcemodel.Tables("test").
+		WithWithDescribe(false).
+		WithWithParameters(false).
+		WithLike(id.Name()).
+		WithInSchema(id.SchemaId())
+	tablesModelWithoutDescribe := datasourcemodel.Tables("test").
+		WithWithDescribe(false).
+		WithLike(id.Name()).
+		WithInSchema(id.SchemaId())
+	tablesModelWithoutParameters := datasourcemodel.Tables("test").
+		WithWithParameters(false).
+		WithLike(id.Name()).
+		WithInSchema(id.SchemaId())
+
+	showOutputAssertions := resourceshowoutputassert.TablesDatasourceShowOutput(t, tablesModel.DatasourceReference()).
+		HasName(id.Name()).
+		HasDatabaseName(id.DatabaseName()).
+		HasSchemaName(id.SchemaName()).
+		HasKind("TABLE").
+		HasOwner(snowflakeroles.Accountadmin.Name()).
+		HasOwnerRoleType("ROLE")
+
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: warehouseRequiredProviderFactory,
+		TerraformVersionChecks: []tfversion.TerraformVersionCheck{
+			tfversion.RequireAbove(tfversion.Version1_5_0),
+		},
+		Steps: []resource.TestStep{
+			{
+				Config: accconfig.FromModels(t, tablesModel),
+				Check: assertThat(
+					t,
+					showOutputAssertions,
+					resourceshowoutputassert.TablesDatasourceDescribeOutputWithCount(t, tablesModel.DatasourceReference(), 1).
+						HasName("ID").
+						HasType(testdatatypes.DataTypeNumber_38_0),
+					resourceparametersassert.TablesDatasourceParameters(t, tablesModel.DatasourceReference()).
+						HasDataRetentionTimeInDays(table.RetentionTime),
+				),
+			},
+			{
+				Config: accconfig.FromModels(t, tablesModelWithoutAdditional),
+				Check: assertThat(
+					t,
+					resourceshowoutputassert.TablesDatasourceShowOutputWithCount(t, tablesModelWithoutAdditional.DatasourceReference(), 1),
+					showOutputAssertions,
+					resourceshowoutputassert.TablesDatasourceDescribeOutput(t, tablesModelWithoutAdditional.DatasourceReference()).IsAbsent(),
+					resourceparametersassert.TablesDatasourceParameters(t, tablesModelWithoutAdditional.DatasourceReference()).IsAbsent(),
+				),
+			},
+			{
+				Config: accconfig.FromModels(t, tablesModelWithoutDescribe),
+				Check: assertThat(
+					t,
+					resourceshowoutputassert.TablesDatasourceDescribeOutput(t, tablesModelWithoutDescribe.DatasourceReference()).IsAbsent(),
+					resourceparametersassert.TablesDatasourceParametersWithCount(t, tablesModelWithoutDescribe.DatasourceReference(), 1),
+				),
+			},
+			{
+				Config: accconfig.FromModels(t, tablesModelWithoutParameters),
+				Check: assertThat(
+					t,
+					resourceshowoutputassert.TablesDatasourceDescribeOutputWithCount(t, tablesModelWithoutParameters.DatasourceReference(), 1),
+					resourceparametersassert.TablesDatasourceParameters(t, tablesModelWithoutParameters.DatasourceReference()).IsAbsent(),
+				),
+			},
+		},
+	})
+}
+
+func TestAcc_Tables_Filtering(t *testing.T) {
+	secondSchema, secondSchemaCleanup := testClient().Schema.CreateSchemaInDatabase(t, sdk.NewAccountObjectIdentifier(TestDatabaseName))
+	t.Cleanup(secondSchemaCleanup)
+
+	prefix := strings.ToUpper(random.AlphaN(4))
+	table1, cleanup1 := testClient().Table.CreateWithName(t, testClient().Ids.AlphaWithPrefix(prefix))
+	t.Cleanup(cleanup1)
+	_, cleanup2 := testClient().Table.CreateWithName(t, testClient().Ids.AlphaWithPrefix(prefix))
+	t.Cleanup(cleanup2)
+	_, cleanup3 := testClient().Table.CreateWithRequest(t, sdk.NewCreateTableRequest(
+		testClient().Ids.RandomSchemaObjectIdentifierInSchemaWithPrefix(prefix, secondSchema.ID()),
+		*sdk.NewCreateTableColumnsAndConstraintsRequest().WithColumns([]sdk.TableColumnRequest{*sdk.NewTableColumnRequest("ID", testdatatypes.DataTypeNumber)}),
+	))
+	t.Cleanup(cleanup3)
+
+	likeFirst := datasourcemodel.Tables("test").
+		WithLike(table1.ID().Name()).
+		WithInDatabase(table1.ID().DatabaseId())
+	likePrefixInSchema := datasourcemodel.Tables("test").
+		WithLike(prefix + "%").
+		WithInSchema(table1.ID().SchemaId())
+	likePrefixInDatabase := datasourcemodel.Tables("test").
+		WithLike(prefix + "%").
+		WithInDatabase(table1.ID().DatabaseId())
+	likePrefixInAccount := datasourcemodel.Tables("test").
+		WithLike(prefix + "%").
+		WithInAccount()
+	startsWith := datasourcemodel.Tables("test").
+		WithStartsWith(prefix).
+		WithInDatabase(table1.ID().DatabaseId())
+	withLimit := datasourcemodel.Tables("test").
+		WithLike(prefix + "%").
+		WithInSchema(table1.ID().SchemaId()).
+		WithLimit(1)
+
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: warehouseRequiredProviderFactory,
+		TerraformVersionChecks: []tfversion.TerraformVersionCheck{
+			tfversion.RequireAbove(tfversion.Version1_5_0),
+		},
+		Steps: []resource.TestStep{
+			{
+				Config: accconfig.FromModels(t, likeFirst),
+				Check: assertThat(
+					t,
+					resourceshowoutputassert.TablesDatasourceShowOutputWithCount(t, likeFirst.DatasourceReference(), 1),
+				),
+			},
+			{
+				Config: accconfig.FromModels(t, likePrefixInSchema),
+				Check: assertThat(
+					t,
+					resourceshowoutputassert.TablesDatasourceShowOutputWithCount(t, likePrefixInSchema.DatasourceReference(), 2),
+				),
+			},
+			{
+				Config: accconfig.FromModels(t, likePrefixInDatabase),
+				Check: assertThat(
+					t,
+					resourceshowoutputassert.TablesDatasourceShowOutputWithCount(t, likePrefixInDatabase.DatasourceReference(), 3),
+				),
+			},
+			{
+				Config: accconfig.FromModels(t, likePrefixInAccount),
+				Check: assertThat(
+					t,
+					resourceshowoutputassert.TablesDatasourceShowOutputWithCount(t, likePrefixInAccount.DatasourceReference(), 3),
+				),
+			},
+			{
+				Config: accconfig.FromModels(t, startsWith),
+				Check: assertThat(
+					t,
+					resourceshowoutputassert.TablesDatasourceShowOutputWithCount(t, startsWith.DatasourceReference(), 3),
+				),
+			},
+			{
+				Config: accconfig.FromModels(t, withLimit),
+				Check: assertThat(
+					t,
+					resourceshowoutputassert.TablesDatasourceShowOutputWithCount(t, withLimit.DatasourceReference(), 1),
+				),
+			},
+		},
+	})
+}
+
+func TestAcc_Tables_TerseAndHistory(t *testing.T) {
+	schema, schemaCleanup := testClient().Schema.CreateSchema(t)
+	t.Cleanup(schemaCleanup)
+
+	table, tableCleanup := testClient().Table.CreateInSchema(t, schema.ID())
+	t.Cleanup(tableCleanup)
+
+	droppedTable, droppedTableCleanup := testClient().Table.CreateInSchema(t, schema.ID())
+	t.Cleanup(droppedTableCleanup)
+	testClient().Table.DropFunc(t, droppedTable.ID())()
+
+	terse := datasourcemodel.Tables("test").
+		WithInSchema(schema.ID()).
+		WithLike(table.ID().Name()).
+		WithTerse(true)
+	withoutHistory := datasourcemodel.Tables("test").
+		WithInSchema(schema.ID()).
+		WithLike(droppedTable.ID().Name())
+	withHistory := datasourcemodel.Tables("test").
+		WithInSchema(schema.ID()).
+		WithLike(droppedTable.ID().Name()).
+		WithHistory(true)
+
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: warehouseRequiredProviderFactory,
+		TerraformVersionChecks: []tfversion.TerraformVersionCheck{
+			tfversion.RequireAbove(tfversion.Version1_5_0),
+		},
+		Steps: []resource.TestStep{
+			{
+				Config: accconfig.FromModels(t, terse),
+				Check: assertThat(
+					t,
+					resourceshowoutputassert.TablesDatasourceShowOutputWithCount(t, terse.DatasourceReference(), 1).
+						HasName(table.ID().Name()).
+						HasKind("TABLE").
+						HasOwner(""),
+					resourceshowoutputassert.TablesDatasourceDescribeOutput(t, terse.DatasourceReference()).
+						HasName("ID"),
+					resourceparametersassert.TablesDatasourceParameters(t, terse.DatasourceReference()),
+				),
+			},
+			{
+				Config: accconfig.FromModels(t, withoutHistory),
+				Check: assertThat(
+					t,
+					resourceshowoutputassert.TablesDatasourceShowOutputWithCount(t, withoutHistory.DatasourceReference(), 0),
+				),
+			},
+			{
+				Config: accconfig.FromModels(t, withHistory),
+				Check: assertThat(
+					t,
+					resourceshowoutputassert.TablesDatasourceShowOutputWithCount(t, withHistory.DatasourceReference(), 1).
+						HasName(droppedTable.ID().Name()).
+						HasDroppedOnNotEmpty(),
+					resourceshowoutputassert.TablesDatasourceDescribeOutput(t, withHistory.DatasourceReference()).IsAbsent(),
+					resourceparametersassert.TablesDatasourceParameters(t, withHistory.DatasourceReference()).IsAbsent(),
+				),
+			},
+		},
+	})
+}
+
+func TestAcc_Tables_emptyIn(t *testing.T) {
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: warehouseRequiredProviderFactory,
+		TerraformVersionChecks: []tfversion.TerraformVersionCheck{
+			tfversion.RequireAbove(tfversion.Version1_5_0),
+		},
+		CheckDestroy: nil,
+		Steps: []resource.TestStep{
+			{
+				Config:      accconfig.FromModels(t, datasourcemodel.Tables("test").WithEmptyIn()),
+				ExpectError: regexp.MustCompile("Invalid combination of arguments"),
+			},
+		},
+	})
+}
+
+func TestAcc_Tables_InApplication(t *testing.T) {
+	applicationPackage, cleanup := testClient().ApplicationPackage.CreateApplicationPackage(t)
+	t.Cleanup(cleanup)
+
+	inApplicationPackage := datasourcemodel.Tables("test").
+		WithInApplicationPackage(applicationPackage.ID())
+	inMissingApplication := datasourcemodel.Tables("test").
+		WithInApplication(testClient().Ids.RandomAccountObjectIdentifier())
+
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: warehouseRequiredProviderFactory,
+		TerraformVersionChecks: []tfversion.TerraformVersionCheck{
+			tfversion.RequireAbove(tfversion.Version1_5_0),
+		},
+		Steps: []resource.TestStep{
+			{
+				Config: accconfig.FromModels(t, inApplicationPackage),
+				Check: assertThat(
+					t,
+					resourceshowoutputassert.TablesDatasourceShowOutputWithCount(t, inApplicationPackage.DatasourceReference(), 0),
+				),
+			},
+			{
+				Config:      accconfig.FromModels(t, inMissingApplication),
+				ExpectError: regexp.MustCompile("does not exist"),
+			},
+		},
+	})
+}
+
+func TestAcc_Tables_EmptyResult(t *testing.T) {
+	id := testClient().Ids.RandomSchemaObjectIdentifier()
+	tablesModel := datasourcemodel.Tables("test").
+		WithLike(id.Name()).
+		WithInDatabase(id.DatabaseId())
+
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: warehouseRequiredProviderFactory,
+		TerraformVersionChecks: []tfversion.TerraformVersionCheck{
+			tfversion.RequireAbove(tfversion.Version1_5_0),
+		},
+		Steps: []resource.TestStep{
+			{
+				Config: accconfig.FromModels(t, tablesModel),
+				Check: assertThat(
+					t,
+					resourceshowoutputassert.TablesDatasourceShowOutputWithCount(t, tablesModel.DatasourceReference(), 0),
+				),
+			},
+		},
+	})
+}

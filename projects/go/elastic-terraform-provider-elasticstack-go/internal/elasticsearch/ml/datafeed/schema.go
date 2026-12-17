@@ -1,0 +1,251 @@
+// Licensed to Elasticsearch B.V. under one or more contributor
+// license agreements. See the NOTICE file distributed with
+// this work for additional information regarding copyright
+// ownership. Elasticsearch B.V. licenses this file to you under
+// the Apache License, Version 2.0 (the "License"); you may
+// not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package datafeed
+
+import (
+	"context"
+
+	"github.com/elastic/terraform-provider-elasticstack/internal/elasticsearch/ml"
+	"github.com/elastic/terraform-provider-elasticstack/internal/entitycore"
+	"github.com/elastic/terraform-provider-elasticstack/internal/utils/customtypes"
+	"github.com/elastic/terraform-provider-elasticstack/internal/utils/validators"
+	"github.com/hashicorp/terraform-plugin-framework-jsontypes/jsontypes"
+	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
+	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
+	"github.com/hashicorp/terraform-plugin-framework-validators/setvalidator"
+	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/boolplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/objectplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/setplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-framework/types/basetypes"
+)
+
+// getSchema returns the resource schema without the elasticsearch_connection
+// block, which is injected by the entitycore envelope.
+func getSchema(_ context.Context) schema.Schema {
+	return schema.Schema{
+		MarkdownDescription: schemaMarkdownDescription,
+		Blocks:              map[string]schema.Block{},
+		Attributes: map[string]schema.Attribute{
+			"id": entitycore.IDAttribute(),
+			attrDatafeedID: schema.StringAttribute{
+				MarkdownDescription: datafeedIDMarkdownDescription,
+				Required:            true,
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.RequiresReplace(),
+				},
+				Validators: []validator.String{ml.IDValidatorWithoutLength()},
+			},
+			"job_id": schema.StringAttribute{
+				MarkdownDescription: "Identifier for the anomaly detection job. The job must exist before creating the datafeed.",
+				Required:            true,
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.RequiresReplace(),
+				},
+			},
+			"indices": schema.ListAttribute{
+				MarkdownDescription: "An array of index names. Wildcards are supported. If any of the indices are in remote clusters, the machine learning nodes must have the `remote_cluster_client` role.",
+				Required:            true,
+				ElementType:         types.StringType,
+				Validators: []validator.List{
+					listvalidator.SizeAtLeast(1),
+				},
+			},
+			"query": schema.StringAttribute{
+				MarkdownDescription: queryMarkdownDescription,
+				Optional:            true,
+				Computed:            true,
+				CustomType:          jsontypes.NormalizedType{},
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.UseStateForUnknown(),
+				},
+			},
+			"aggregations": schema.StringAttribute{
+				MarkdownDescription: aggregationsMarkdownDescription,
+				Optional:            true,
+				CustomType:          jsontypes.NormalizedType{},
+				Validators: []validator.String{
+					stringvalidator.ConflictsWith(path.Root("script_fields").Expression()),
+				},
+			},
+			"script_fields": schema.StringAttribute{
+				MarkdownDescription: scriptFieldsMarkdownDescription,
+				Optional:            true,
+				CustomType:          customtypes.NewJSONWithDefaultsType(populateScriptFieldsDefaults),
+				Validators: []validator.String{
+					stringvalidator.ConflictsWith(path.Root("aggregations").Expression()),
+				},
+			},
+			"runtime_mappings": schema.StringAttribute{
+				MarkdownDescription: "Specifies runtime fields for the datafeed search. This should be a JSON object representing the runtime field mappings.",
+				Optional:            true,
+				CustomType:          jsontypes.NormalizedType{},
+			},
+			"scroll_size": schema.Int64Attribute{
+				MarkdownDescription: scrollSizeMarkdownDescription,
+				Optional:            true,
+				Computed:            true,
+				PlanModifiers: []planmodifier.Int64{
+					int64planmodifier.UseStateForUnknown(),
+				},
+				Validators: []validator.Int64{
+					int64validator.AtLeast(1),
+				},
+			},
+			"frequency": schema.StringAttribute{
+				MarkdownDescription: frequencyMarkdownDescription,
+				Optional:            true,
+				Computed:            true,
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.UseStateForUnknown(),
+				},
+				Validators: []validator.String{
+					ml.Duration(),
+				},
+			},
+			"query_delay": schema.StringAttribute{
+				MarkdownDescription: queryDelayMarkdownDescription,
+				Optional:            true,
+				Computed:            true,
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.UseStateForUnknown(),
+				},
+				Validators: []validator.String{
+					ml.Duration(),
+				},
+			},
+			"max_empty_searches": schema.Int64Attribute{
+				MarkdownDescription: maxEmptySearchesMarkdownDescription,
+				Optional:            true,
+				Validators: []validator.Int64{
+					int64validator.AtLeast(1),
+				},
+			},
+			"chunking_config": schema.SingleNestedAttribute{
+				MarkdownDescription: chunkingConfigMarkdownDescription,
+				Optional:            true,
+				Computed:            true,
+				PlanModifiers: []planmodifier.Object{
+					objectplanmodifier.UseStateForUnknown(),
+				},
+				Attributes: map[string]schema.Attribute{
+					attrMode: schema.StringAttribute{
+						MarkdownDescription: chunkingModeMarkdownDescription,
+						Required:            true,
+						Validators: []validator.String{
+							stringvalidator.OneOf("auto", "manual", "off"),
+						},
+					},
+					attrTimeSpan: schema.StringAttribute{
+						MarkdownDescription: "The time span for each chunk. Only applicable and required when mode is `manual`. Must be a valid duration.",
+						Optional:            true,
+						Computed:            true,
+						PlanModifiers: []planmodifier.String{
+							stringplanmodifier.UseStateForUnknown(),
+						},
+						Validators: []validator.String{
+							ml.Duration(),
+							validators.AllowedIfDependentPathEquals(path.Root("chunking_config").AtName(attrMode), "manual", validators.AllowedIfOptions{}),
+						},
+					},
+				},
+			},
+			"delayed_data_check_config": schema.SingleNestedAttribute{
+				MarkdownDescription: delayedDataCheckConfigMarkdownDescription,
+				Optional:            true,
+				Computed:            true,
+				PlanModifiers: []planmodifier.Object{
+					objectplanmodifier.UseStateForUnknown(),
+				},
+				Attributes: map[string]schema.Attribute{
+					"enabled": schema.BoolAttribute{
+						MarkdownDescription: "Specifies whether the datafeed periodically checks for delayed data.",
+						Required:            true,
+					},
+					"check_window": schema.StringAttribute{
+						MarkdownDescription: checkWindowMarkdownDescription,
+						Optional:            true,
+						Computed:            true,
+						PlanModifiers: []planmodifier.String{
+							stringplanmodifier.UseStateForUnknown(),
+						},
+						Validators: []validator.String{
+							ml.Duration(),
+						},
+					},
+				},
+			},
+			"indices_options": schema.SingleNestedAttribute{
+				MarkdownDescription: "Specifies index expansion options that are used during search.",
+				Optional:            true,
+				Computed:            true,
+				PlanModifiers: []planmodifier.Object{
+					objectplanmodifier.UseStateForUnknown(),
+				},
+				Attributes: map[string]schema.Attribute{
+					attrExpandWildcards: schema.SetAttribute{
+						MarkdownDescription: expandWildcardsMarkdownDescription,
+						Optional:            true,
+						Computed:            true,
+						CustomType:          ExpandWildcardsType{SetType: basetypes.SetType{ElemType: types.StringType}},
+						PlanModifiers: []planmodifier.Set{
+							setplanmodifier.UseStateForUnknown(),
+						},
+						Validators: []validator.Set{
+							setvalidator.ValueStringsAre(
+								stringvalidator.OneOf("all", "open", "closed", "hidden", "none"),
+							),
+						},
+					},
+					attrIgnoreUnavailable: schema.BoolAttribute{
+						MarkdownDescription: "If true, unavailable indices (missing or closed) are ignored.",
+						Optional:            true,
+						Computed:            true,
+						PlanModifiers: []planmodifier.Bool{
+							boolplanmodifier.UseStateForUnknown(),
+						},
+					},
+					attrAllowNoIndices: schema.BoolAttribute{
+						MarkdownDescription: "If true, wildcard indices expressions that resolve into no concrete indices are ignored. This includes the `_all` string or when no indices are specified.",
+						Optional:            true,
+						Computed:            true,
+						PlanModifiers: []planmodifier.Bool{
+							boolplanmodifier.UseStateForUnknown(),
+						},
+					},
+					attrIgnoreThrottled: schema.BoolAttribute{
+						MarkdownDescription: "If true, concrete, expanded, or aliased indices are ignored when frozen. This setting is deprecated.",
+						Optional:            true,
+						Computed:            true,
+						PlanModifiers: []planmodifier.Bool{
+							boolplanmodifier.UseStateForUnknown(),
+						},
+						DeprecationMessage: "This setting is deprecated and will be removed in a future version.",
+					},
+				},
+			},
+		},
+	}
+}

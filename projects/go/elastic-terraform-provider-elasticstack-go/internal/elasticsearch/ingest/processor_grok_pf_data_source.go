@@ -1,0 +1,113 @@
+// Licensed to Elasticsearch B.V. under one or more contributor
+// license agreements. See the NOTICE file distributed with
+// this work for additional information regarding copyright
+// ownership. Elasticsearch B.V. licenses this file to you under
+// the Apache License, Version 2.0 (the "License"); you may
+// not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package ingest
+
+import (
+	"context"
+	"maps"
+
+	"github.com/elastic/terraform-provider-elasticstack/internal/utils/typeutils"
+	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
+	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
+	"github.com/hashicorp/terraform-plugin-framework/datasource"
+	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+)
+
+type processorGrokModel struct {
+	CommonProcessorModel
+	Field              types.String `tfsdk:"field"`
+	Patterns           types.List   `tfsdk:"patterns"`
+	PatternDefinitions types.Map    `tfsdk:"pattern_definitions"`
+	EcsCompatibility   types.String `tfsdk:"ecs_compatibility"`
+	TraceMatch         types.Bool   `tfsdk:"trace_match"`
+	IgnoreMissing      types.Bool   `tfsdk:"ignore_missing"`
+}
+
+func (m *processorGrokModel) TypeName() string { return "grok" }
+
+func (m *processorGrokModel) MarshalBody() (any, diag.Diagnostics) {
+	var diags diag.Diagnostics
+	body := processorGrokBody{}
+
+	body.CommonProcessorBody, diags = m.toCommonProcessorBody()
+	if diags.HasError() {
+		return nil, diags
+	}
+
+	if typeutils.IsKnown(m.Field) {
+		body.Field = m.Field.ValueString()
+	}
+	body.Patterns = typeutils.StringElements(m.Patterns, &diags)
+	if typeutils.IsKnown(m.PatternDefinitions) {
+		body.PatternDefinitions = typeutils.MapTypeAs[string](context.Background(), m.PatternDefinitions, path.Root("pattern_definitions"), &diags)
+	}
+	if typeutils.IsKnown(m.EcsCompatibility) {
+		body.EcsCompatibility = m.EcsCompatibility.ValueString()
+	}
+	body.TraceMatch = typeutils.BoolDefault(&m.TraceMatch, false)
+	body.IgnoreMissing = typeutils.BoolDefault(&m.IgnoreMissing, false)
+
+	return body, diags
+}
+
+// NewProcessorGrokDataSource returns a PF data source for the grok processor.
+func NewProcessorGrokDataSource() datasource.DataSource {
+	attrs := map[string]schema.Attribute{
+		attrField: schema.StringAttribute{
+			Description: "The field to use for grok expression parsing",
+			Required:    true,
+		},
+		"patterns": schema.ListAttribute{
+			Description: "An ordered list of grok expression to match and extract named captures with. Returns on the first expression in the list that matches.",
+			Required:    true,
+			ElementType: types.StringType,
+			Validators:  []validator.List{listvalidator.SizeAtLeast(1)},
+		},
+		"pattern_definitions": schema.MapAttribute{
+			Description: "A map of pattern-name and pattern tuples defining custom patterns to be used by the current processor. Patterns matching existing names will override the pre-existing definition.",
+			Optional:    true,
+			ElementType: types.StringType,
+		},
+		"ecs_compatibility": schema.StringAttribute{
+			Description: "Must be disabled or v1. If v1, the processor uses patterns with Elastic Common Schema (ECS) field names.",
+			Optional:    true,
+			Validators:  []validator.String{stringvalidator.OneOf("disabled", "v1")},
+		},
+		"trace_match": schema.BoolAttribute{
+			Description: "when true, `_ingest._grok_match_index` will be inserted into your matched document's metadata with the index into the pattern found in `patterns` that matched.",
+			Optional:    true,
+			Computed:    true,
+		},
+		attrIgnoreMissing: schema.BoolAttribute{
+			Description: "If `true` and `field` does not exist or is `null`, the processor quietly exits without modifying the document",
+			Optional:    true,
+			Computed:    true,
+		},
+	}
+
+	maps.Copy(attrs, CommonProcessorSchemaAttributes())
+
+	return NewProcessorDataSource(&processorGrokModel{}, schema.Schema{
+		Description: processorGrokDataSourceDescription,
+		Attributes:  attrs,
+	})
+}
