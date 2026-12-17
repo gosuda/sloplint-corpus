@@ -1,0 +1,121 @@
+import { Box, Card, CardContent, Tooltip, Typography } from '@mui/material'
+import { Doughnut } from 'react-chartjs-2'
+import { Link } from 'react-router'
+import { useTheme } from '@mui/material/styles'
+import chroma from 'chroma-js'
+import InfoIcon from '@mui/icons-material/Info'
+import PropTypes from 'prop-types'
+import React from 'react'
+
+/**
+ * SummaryCard with a simple pie chart showing some data,
+ * along with a caption. Used mainly by the ReleaseOverview
+ * page.
+ */
+export default function SummaryCard({
+  success = 0,
+  fail = 0,
+  flakes = 0,
+  caption = '',
+  tooltip = '',
+  ...props
+}) {
+  const theme = useTheme()
+
+  const percent = ((success + flakes) / ((flakes || 0) + fail + success)) * 100
+
+  const colors = chroma
+    .scale([
+      theme.palette.error.main,
+      theme.palette.warning.main,
+      theme.palette.success.main,
+    ])
+    .domain([
+      props.threshold.error,
+      props.threshold.warning,
+      props.threshold.success,
+    ])
+
+  const bgColor = colors(percent).hex()
+
+  const labels = ['Pass', 'Flake', 'Fail']
+  const data = [success, flakes, fail]
+  const color = [
+    theme.palette.success.dark,
+    theme.palette.warning.dark,
+    theme.palette.error.dark,
+  ]
+
+  let card = (
+    <Card elevation={5} sx={{ height: '100%', backgroundColor: bgColor }}>
+      <CardContent sx={{ textAlign: 'center' }}>
+        <Typography variant="h6">
+          {props.name}
+          {tooltip ? <InfoIcon /> : ''}
+        </Typography>
+        <div align="center">
+          <div style={{ width: '70%' }}>
+            <Doughnut
+              data={{
+                labels: labels,
+                datasets: [
+                  {
+                    label: props.name,
+                    data: data,
+                    borderColor: bgColor,
+                    backgroundColor: color,
+                  },
+                ],
+              }}
+              options={{
+                plugins: {
+                  legend: {
+                    display: false,
+                  },
+                },
+                cutout: '60%',
+              }}
+            />
+          </div>
+          {caption}
+        </div>
+      </CardContent>
+    </Card>
+  )
+
+  // Wrap in tooltip if we have one
+  if (tooltip !== undefined) {
+    card = (
+      <Tooltip title={tooltip} placement="top">
+        {card}
+      </Tooltip>
+    )
+  }
+
+  // Link if we have one
+  if (props.link !== undefined) {
+    return (
+      <Box component={Link} to={props.link}>
+        {card}
+      </Box>
+    )
+  } else {
+    return card
+  }
+}
+
+SummaryCard.propTypes = {
+  units: PropTypes.string,
+  flakes: PropTypes.number,
+  success: PropTypes.number,
+  fail: PropTypes.number,
+  caption: PropTypes.oneOfType([PropTypes.object, PropTypes.string]),
+  tooltip: PropTypes.string,
+  name: PropTypes.string,
+  link: PropTypes.string,
+  threshold: PropTypes.shape({
+    success: PropTypes.number,
+    warning: PropTypes.number,
+    error: PropTypes.number,
+  }),
+}

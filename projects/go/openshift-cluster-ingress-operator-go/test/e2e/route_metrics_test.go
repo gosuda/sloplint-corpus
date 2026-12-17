@@ -1,0 +1,413 @@
+//go:build e2e
+// +build e2e
+
+package e2e
+
+import (
+	"context"
+	"fmt"
+	"testing"
+	"time"
+
+	operatorv1 "github.com/openshift/api/operator/v1"
+	routev1 "github.com/openshift/api/route/v1"
+	routev1client "github.com/openshift/client-go/route/clientset/versioned"
+	"github.com/openshift/library-go/test/library/metrics"
+	prometheusv1 "github.com/prometheus/client_golang/api/prometheus/v1"
+	"github.com/prometheus/common/model"
+
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/apiserver/pkg/storage/names"
+	"k8s.io/client-go/kubernetes"
+	"sigs.k8s.io/controller-runtime/pkg/client/config"
+)
+
+// TestRouteMetricsControllerOnlyRouteSelector creates an Ingress Controller with only RouteSelector and creates
+// a Route with a label matching the RouteSelector. The Ingress Controller is modified to change the RouteSelector
+// and then again the RouteSelector is changed back to the original value. The Route is then deleted and after that
+// the Ingress Controller is deleted. For all the events (Create, Update, Delete), the metrics is verified with the
+// expected metrics value.
+func TestRouteMetricsControllerOnlyRouteSelector(t *testing.T) {
+	t.Parallel()
+
+	testRouteMetricsControllerLabelSelector(t, true, false)
+}
+
+// TestRouteMetricsControllerOnlyNamespaceSelector creates an Ingress Controller with only NamespaceSelector and creates
+// a Route in a Namespace with a label matching the NamespaceSelector. The Ingress Controller is modified to change the
+// NamespaceSelector and then again the NamespaceSelector is changed back to the original value. The Route is then
+// deleted and after that the Ingress Controller is deleted. For all the events (Create, Update, Delete), the metrics is
+// verified with the expected metrics value.
+func TestRouteMetricsControllerOnlyNamespaceSelector(t *testing.T) {
+	t.Parallel()
+
+	testRouteMetricsControllerLabelSelector(t, false, true)
+}
+
+// TestRouteMetricsControllerRouteAndNamespaceSelector creates an Ingress Controller with both RouteSelector and
+// NamespaceSelector and creates a Route with a label matching the RouteSelector and in a Namespace with a label
+// matching the NamespaceSelector. The Ingress Controller is modified to change the RouteSelector and then again
+// the RouteSelector is changed back to the original value. The Ingress Controller is then modified to change the
+// NamespaceSelector and then again the NamespaceSelector is changed back to the original value. The Route is then
+// deleted and after that the Ingress Controller is deleted. For all the events (Create, Update, Delete), the
+// metrics is verified with the expected metrics value.
+func TestRouteMetricsControllerRouteAndNamespaceSelector(t *testing.T) {
+	t.Parallel()
+
+	testRouteMetricsControllerLabelSelector(t, true, true)
+}
+
+// testRouteMetricsControllerLabelSelector is the common function for testing three different test cases. For testing
+// the case where IC has only RouteLabelSelector then testRS should be set to true and testNS should be set to false.
+// For testing the case where IC has only NamespaceLabelSelector then testRS should be set to false and testNS should
+// be set to true. For testing the case where IC has both RouteLabelSelector and NamespaceLabelSelector then both testRS
+// and testNS should be set to true. This function should not be called with both testRS and testNS set to false.
+func testRouteMetricsControllerLabelSelector(t *testing.T, testRS, testNS bool) {
+
+	// Create a new prometheus client for fetching metrics.
+	kubeConfig, err := config.GetConfig()
+	if err != nil {
+		t.Fatalf("failed to get kube config: %s", err)
+	}
+	kubeClient, err := kubernetes.NewForConfig(kubeConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	routeClient, err := routev1client.NewForConfig(kubeConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prometheusClient, err := metrics.NewPrometheusClient(context.TODO(), kubeClient, routeClient)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Assign the correct values to the strings depending on the values of testRS and testNS.
+	icNameStr := ""
+	correctLabel := ""
+	incorrectLabel := ""
+	routeNameStr := ""
+	if testRS && testNS {
+		icNameStr = "ic-rs-ns-metrics-test"
+		correctLabel = "rs-ns-foo"
+		incorrectLabel = "rs-ns-bar"
+		routeNameStr = "route-rs-ns-foo-label"
+	} else if testNS {
+		icNameStr = "ic-ns-metrics-test"
+		correctLabel = "ns-foo"
+		incorrectLabel = "ns-bar"
+		routeNameStr = "route-ns-foo-label"
+	} else if testRS {
+		icNameStr = "ic-rs-metrics-test"
+		correctLabel = "rs-foo"
+		incorrectLabel = "rs-bar"
+		routeNameStr = "route-rs-foo-label"
+	} else {
+		t.Fatalf("either of testRS or testNS should be set to true. testRS: %t, testNS: %t", testRS, testNS)
+	}
+
+	// Create an Ingress Controller that can admit our Route.
+	icName := types.NamespacedName{Namespace: operatorNamespace, Name: icNameStr}
+	domain := icName.Name + "." + dnsConfig.Spec.BaseDomain
+	ic := newPrivateController(icName, domain)
+
+	// Add RouteSelector if testRS is set to true.
+	if testRS {
+		ic.Spec.RouteSelector = &metav1.LabelSelector{
+			MatchLabels: map[string]string{
+				"label": correctLabel,
+			},
+			MatchExpressions: []metav1.LabelSelectorRequirement{
+				{
+					Key:      "expression",
+					Operator: metav1.LabelSelectorOpIn,
+					Values:   []string{correctLabel},
+				},
+			},
+		}
+	}
+
+	// Add NamespaceSelector if testNS is set to true.
+	if testNS {
+		ic.Spec.NamespaceSelector = &metav1.LabelSelector{
+			MatchLabels: map[string]string{
+				"label": correctLabel,
+			},
+			MatchExpressions: []metav1.LabelSelectorRequirement{
+				{
+					Key:      "expression",
+					Operator: metav1.LabelSelectorOpIn,
+					Values:   []string{correctLabel},
+				},
+			},
+		}
+	}
+
+	if err := createWithRetryOnError(t, context.Background(), ic, DefaultRetryTimeout); err != nil {
+		t.Fatalf("failed to create ingresscontroller: %v", err)
+	}
+
+	// Cleanup step - delete the Ingress Controller.
+	t.Cleanup(func() { assertIngressControllerDeleted(t, kclient, ic) })
+
+	// Wait for metrics to be added and set to 0.
+	if err := waitForRouteMetricsAddorUpdate(t, prometheusClient, ic.Name, 0); err != nil {
+		t.Fatalf("failed to fetch expected metrics: %v", err)
+	}
+
+	// Create a new namespace for the Route.
+	ns := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: names.SimpleNameGenerator.GenerateName("test-e2e-metrics-"),
+		},
+	}
+
+	// Add Label to the Namespace if testRS is set to true.
+	if testNS {
+		ns.Labels = map[string]string{
+			"label":      correctLabel,
+			"expression": correctLabel,
+		}
+	}
+	if err := createWithRetryOnError(t, context.Background(), ns, DefaultRetryTimeout); err != nil {
+		t.Fatalf("failed to create namespace: %v", err)
+	}
+
+	// Cleanup step - delete the Namespace.
+	t.Cleanup(func() { deleteWithRetryOnError(t, context.Background(), ns, DefaultRetryTimeout) })
+
+	// Create a Route to be immediately admitted by this Ingress Controller.
+	routeFooLabelName := types.NamespacedName{Namespace: ns.Name, Name: routeNameStr}
+	routeFooLabel := &routev1.Route{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: routeFooLabelName.Namespace,
+			Name:      routeFooLabelName.Name,
+			Labels: map[string]string{
+				"label":      correctLabel,
+				"expression": correctLabel,
+			},
+		},
+		Spec: routev1.RouteSpec{
+			To: routev1.RouteTargetReference{
+				Kind: "Service",
+				Name: "foo",
+			},
+		},
+	}
+
+	if err := createWithRetryOnError(t, context.Background(), routeFooLabel, DefaultRetryTimeout); err != nil {
+		t.Fatalf("failed to create route: %v", err)
+	}
+
+	// Cleanup step - delete the Route.
+	t.Cleanup(func() { deleteWithRetryOnError(t, context.Background(), routeFooLabel, DefaultRetryTimeout) })
+
+	// Wait for metrics to be updated to 1 as the Route will get admitted by the IC.
+	if err := waitForRouteMetricsAddorUpdate(t, prometheusClient, ic.Name, 1); err != nil {
+		t.Fatalf("failed to fetch expected metrics: %v", err)
+	}
+
+	if testNS {
+		// Update the NamespaceSelector of the Ingress Controller and wait for metrics to be updated to 0 as
+		// the Route will get un-admitted by the IC.
+		updateICAndWaitForMetricsUpdate(t, icName, prometheusClient, 0, func(ic *operatorv1.IngressController) {
+			ic.Spec.NamespaceSelector = &metav1.LabelSelector{
+				MatchLabels: map[string]string{
+					"label": incorrectLabel,
+				},
+				MatchExpressions: []metav1.LabelSelectorRequirement{
+					{
+						Key:      "expression",
+						Operator: metav1.LabelSelectorOpIn,
+						Values:   []string{incorrectLabel},
+					},
+				},
+			}
+		})
+
+		// Update the NamespaceSelector of the Ingress Controller and wait for metrics to be updated to 1 as
+		// the Route will get admitted by the IC again.
+		updateICAndWaitForMetricsUpdate(t, icName, prometheusClient, 1, func(ic *operatorv1.IngressController) {
+			ic.Spec.NamespaceSelector = &metav1.LabelSelector{
+				MatchLabels: map[string]string{
+					"label": correctLabel,
+				},
+				MatchExpressions: []metav1.LabelSelectorRequirement{
+					{
+						Key:      "expression",
+						Operator: metav1.LabelSelectorOpIn,
+						Values:   []string{correctLabel},
+					},
+				},
+			}
+		})
+	}
+
+	if testRS {
+		// Update the RouteSelector of the Ingress Controller and wait for metrics to be updated to 1 as
+		// the Route will get un-admitted by the IC again.
+		updateICAndWaitForMetricsUpdate(t, icName, prometheusClient, 0, func(ic *operatorv1.IngressController) {
+			ic.Spec.RouteSelector = &metav1.LabelSelector{
+				MatchLabels: map[string]string{
+					"label": incorrectLabel,
+				},
+				MatchExpressions: []metav1.LabelSelectorRequirement{
+					{
+						Key:      "expression",
+						Operator: metav1.LabelSelectorOpIn,
+						Values:   []string{incorrectLabel},
+					},
+				},
+			}
+		})
+
+		// Update the RouteSelector of the Ingress Controller and wait for metrics to be updated to 1 as
+		// the Route will get admitted by the IC again.
+		updateICAndWaitForMetricsUpdate(t, icName, prometheusClient, 1, func(ic *operatorv1.IngressController) {
+			ic.Spec.RouteSelector = &metav1.LabelSelector{
+				MatchLabels: map[string]string{
+					"label": correctLabel,
+				},
+				MatchExpressions: []metav1.LabelSelectorRequirement{
+					{
+						Key:      "expression",
+						Operator: metav1.LabelSelectorOpIn,
+						Values:   []string{correctLabel},
+					},
+				},
+			}
+		})
+
+		// Update the label of the route and wait for metrics to be updated to 0 as the Route will get un-admitted by the IC.
+		updateRouteAndWaitForMetricsUpdate(t, routeFooLabelName, prometheusClient, ic.Name, 0, func(routeFooLabel *routev1.Route) {
+			routeFooLabel.Labels = map[string]string{
+				"label":      incorrectLabel,
+				"expression": incorrectLabel,
+			}
+		})
+
+		// Update the Route label and wait for metrics to be updated to 1 as the Route will get admitted by the IC again.
+		updateRouteAndWaitForMetricsUpdate(t, routeFooLabelName, prometheusClient, ic.Name, 1, func(routeFooLabel *routev1.Route) {
+			routeFooLabel.Labels = map[string]string{
+				"label":      correctLabel,
+				"expression": correctLabel,
+			}
+		})
+	}
+
+	// Delete the Route routeFooLabel.
+	func() {
+		if err := kclient.Delete(context.TODO(), routeFooLabel); err != nil {
+			if apierrors.IsNotFound(err) {
+				return
+			} else {
+				t.Fatalf("failed to delete route %s: %v", routeFooLabelName, err)
+			}
+		}
+	}()
+
+	// Wait for metrics to be updated to zero as the admitted Route is deleted.
+	if err := waitForRouteMetricsAddorUpdate(t, prometheusClient, ic.Name, 0); err != nil {
+		t.Fatalf("failed to fetch expected metrics: %v", err)
+	}
+
+	// Delete the IC.
+	assertIngressControllerDeleted(t, kclient, ic)
+
+	// Wait for metrics corresponding to the IC to be deleted.
+	if err := waitForRouteMetricsDelete(t, prometheusClient, ic.Name); err != nil {
+		t.Fatalf("failed to fetch expected metrics: %v", err)
+	}
+}
+
+// updateICAndWaitForMetricsUpdate updates the Ingress Controller and waits for metric to be updated to the expected value.
+func updateICAndWaitForMetricsUpdate(t *testing.T, name types.NamespacedName, prometheusClient prometheusv1.API, value int, mutateIngressControllerFn func(ic *operatorv1.IngressController)) {
+	// Update the Ingress Controller resource.
+	if err := updateIngressControllerWithRetryOnConflict(t, name, timeout, mutateIngressControllerFn); err != nil {
+		t.Fatalf("failed to update ingresscontroller: %v", err)
+	}
+
+	// Wait for metrics to be updated to the expected value.
+	if err := waitForRouteMetricsAddorUpdate(t, prometheusClient, name.Name, value); err != nil {
+		t.Fatalf("failed to fetch expected metrics: %v", err)
+	}
+}
+
+// updateRouteAndWaitForMetricsUpdate updates the Route and waits for metric to be updated to the expected value.
+func updateRouteAndWaitForMetricsUpdate(t *testing.T, name types.NamespacedName, prometheusClient prometheusv1.API, shardName string, value int, mutateRouteFn func(route *routev1.Route)) {
+	// Update the Route resource.
+	if err := updateRouteWithRetryOnConflict(t, name, timeout, mutateRouteFn); err != nil {
+		t.Fatalf("failed to update route: %v", err)
+	}
+
+	// Wait for metrics to be updated to the expected value.
+	if err := waitForRouteMetricsAddorUpdate(t, prometheusClient, shardName, value); err != nil {
+		t.Fatalf("failed to fetch expected metrics: %v", err)
+	}
+}
+
+// waitForRouteMetricsAddorUpdate waits for the metrics for the corresponding shard to be added or updated to the expected value.
+func waitForRouteMetricsAddorUpdate(t *testing.T, prometheusClient prometheusv1.API, shardName string, value int) error {
+	t.Logf("waiting for route_metrics_controller_routes_per_shard{shard_name=%s} to become %d", shardName, value)
+	if err := wait.PollImmediate(1*time.Second, DefaultRetryTimeout, func() (bool, error) {
+		result, _, _, err := prometheusClient.Query(context.TODO(), fmt.Sprintf(`route_metrics_controller_routes_per_shard{shard_name="%s"}`, shardName), time.Now())
+		if err != nil {
+			t.Logf("failed to fetch metrics: %v", err)
+			return false, nil
+		}
+
+		// Check if fetched metrics is of Vector type.
+		vec, ok := result.(model.Vector)
+		if !ok {
+			return ok, nil
+		}
+
+		// Check if length of returned metric Vector is zero.
+		if len(vec) == 0 {
+			t.Logf("metric vector is empty...retrying")
+			return false, nil
+		}
+
+		// Check if metrics is updated.
+		if !vec[0].Value.Equal(model.SampleValue(float64(value))) {
+			t.Logf("expected metric value %d, but got %d...retrying", value, int(vec[0].Value))
+			return false, nil
+		}
+
+		return true, nil
+	}); err != nil {
+		return fmt.Errorf("error waiting for route metrics: %w", err)
+	}
+	return nil
+}
+
+// waitForRouteMetricsDelete waits for the metrics for the corresponding shard to be deleted.
+func waitForRouteMetricsDelete(t *testing.T, prometheusClient prometheusv1.API, shardName string) error {
+	if err := wait.PollImmediate(1*time.Second, DefaultRetryTimeout, func() (bool, error) {
+		result, _, _, err := prometheusClient.Query(context.TODO(), fmt.Sprintf(`route_metrics_controller_routes_per_shard{shard_name="%s"}`, shardName), time.Now())
+		if err != nil {
+			t.Logf("failed to fetch metrics: %v", err)
+			return false, nil
+		}
+
+		// Check if fetched metrics is of Vector type.
+		vec, ok := result.(model.Vector)
+		if !ok {
+			return ok, nil
+		}
+
+		// Check if metrics is deleted.
+		if len(vec) != 0 {
+			return false, nil
+		}
+
+		return true, nil
+	}); err != nil {
+		return fmt.Errorf("error waiting for route metrics: %w", err)
+	}
+	return nil
+}

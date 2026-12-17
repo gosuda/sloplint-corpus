@@ -1,0 +1,573 @@
+package util
+
+import (
+	"context"
+	"fmt"
+	"os"
+
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+	openshiftconfigv1 "github.com/openshift/api/config/v1"
+	operatorv1 "github.com/openshift/api/operator/v1"
+	deschedulerv1 "github.com/openshift/cluster-kube-descheduler-operator/pkg/apis/descheduler/v1"
+	corev1 "k8s.io/api/core/v1"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes/scheme"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/log/zap"
+
+	"github.com/kubevirt/hyperconverged-cluster-operator/pkg/ipstacktype"
+)
+
+var _ = Describe("test clusterInfo", func() {
+	BeforeEach(func() {
+		origVar, origIsVarSet := os.LookupEnv(OperatorConditionNameEnvVar)
+
+		DeferCleanup(func() {
+			if origIsVarSet {
+				Expect(os.Setenv(OperatorConditionNameEnvVar, origVar)).To(Succeed())
+			} else {
+				Expect(os.Unsetenv(OperatorConditionNameEnvVar)).To(Succeed())
+			}
+		})
+	})
+
+	const baseDomain = "basedomain"
+	var (
+		clusterVersion = &openshiftconfigv1.ClusterVersion{
+			Name: "version",
+			Spec: openshiftconfigv1.ClusterVersionSpec{
+				ClusterID: "clusterId",
+			},
+		}
+
+		infrastructure = &openshiftconfigv1.Infrastructure{
+			Name: "cluster",
+			Status: openshiftconfigv1.InfrastructureStatus{
+				ControlPlaneTopology:   openshiftconfigv1.HighlyAvailableTopologyMode,
+				InfrastructureTopology: openshiftconfigv1.HighlyAvailableTopologyMode,
+				PlatformStatus: &openshiftconfigv1.PlatformStatus{
+					Type: "mocked",
+				},
+			},
+		}
+
+		ingress = &openshiftconfigv1.Ingress{
+			Name: "cluster",
+			Spec: openshiftconfigv1.IngressSpec{
+				Domain: "domain",
+			},
+		}
+
+		dns = &openshiftconfigv1.DNS{
+			Name: "cluster",
+			Spec: openshiftconfigv1.DNSSpec{
+				BaseDomain: baseDomain,
+			},
+		}
+
+		ipv4network = &openshiftconfigv1.Network{
+			Name: "cluster",
+			Status: openshiftconfigv1.NetworkStatus{
+				ClusterNetwork: []openshiftconfigv1.ClusterNetworkEntry{
+					{
+						CIDR: "10.128.0.0/14",
+					},
+				},
+			},
+		}
+
+		ipv6network = &openshiftconfigv1.Network{
+			Name: "cluster",
+			Status: openshiftconfigv1.NetworkStatus{
+				ClusterNetwork: []openshiftconfigv1.ClusterNetworkEntry{
+					{
+						CIDR: "fd01::/48",
+					},
+				},
+			},
+		}
+
+		dualStackNetwork = &openshiftconfigv1.Network{
+			Name: "cluster",
+			Status: openshiftconfigv1.NetworkStatus{
+				ClusterNetwork: []openshiftconfigv1.ClusterNetworkEntry{
+					{
+						CIDR: "fd01::/48",
+					},
+					{
+						CIDR: "10.128.0.0/14",
+					},
+				},
+			},
+		}
+
+		deschedulerCRD = &apiextensionsv1.CustomResourceDefinition{
+			Name: DeschedulerCRDName,
+		}
+
+		deschedulerNamespace = &corev1.Namespace{
+			Name: DeschedulerNamespace,
+			Annotations: map[string]string{
+				OpenshiftNodeSelectorAnn: "",
+			},
+		}
+	)
+
+	testScheme := scheme.Scheme
+	Expect(openshiftconfigv1.Install(testScheme)).To(Succeed())
+	Expect(deschedulerv1.AddToScheme(testScheme)).To(Succeed())
+	Expect(apiextensionsv1.AddToScheme(testScheme)).To(Succeed())
+
+	logger := zap.New(zap.WriteTo(GinkgoWriter), zap.UseDevMode(true)).WithName("clusterInfo_test")
+
+	It("check Init on kubernetes, without OLM", func() {
+		Expect(os.Unsetenv(OperatorConditionNameEnvVar)).To(Succeed())
+		cl := fake.NewClientBuilder().
+			WithScheme(testScheme).
+			Build()
+		Expect(GetClusterInfo().Init(context.TODO(), cl, logger)).To(Succeed())
+
+		Expect(GetClusterInfo().PlatformType()).To(BeEmpty())
+		Expect(GetClusterInfo().IsOpenshift()).To(BeFalse(), "should return false for IsOpenshift()")
+		Expect(GetClusterInfo().IsManagedByOLM()).To(BeFalse(), "should return false for IsManagedByOLM()")
+	})
+
+	It("check Init on kubernetes, with OLM", func() {
+		Expect(os.Setenv(OperatorConditionNameEnvVar, "aValue")).To(Succeed())
+		cl := fake.NewClientBuilder().
+			WithScheme(testScheme).
+			Build()
+		Expect(GetClusterInfo().Init(context.TODO(), cl, logger)).To(Succeed())
+
+		Expect(GetClusterInfo().IsOpenshift()).To(BeFalse(), "should return false for IsOpenshift()")
+		Expect(GetClusterInfo().IsManagedByOLM()).To(BeTrue(), "should return true for IsManagedByOLM()")
+	})
+
+	It("check Init on kubernetes, with KubeDescheduler CRD without any CR for it", func() {
+		cl := fake.NewClientBuilder().
+			WithScheme(testScheme).
+			WithObjects(deschedulerCRD).
+			WithStatusSubresource(deschedulerCRD).
+			Build()
+		Expect(GetClusterInfo().Init(context.TODO(), cl, logger)).To(Succeed())
+
+		Expect(GetClusterInfo().IsOpenshift()).To(BeFalse(), "should return false for IsOpenshift()")
+		Expect(GetClusterInfo().IsDeschedulerAvailable()).To(BeTrue(), "should return true for IsDeschedulerAvailable()")
+		Expect(GetClusterInfo().IsDeschedulerCRDDeployed(context.TODO(), cl)).To(BeTrue(), "should return true for IsDeschedulerCRDDeployed(...)")
+	})
+
+	It("check Init on kubernetes, with KubeDescheduler CRD with a CR for it with default values", func() {
+		cl := fake.NewClientBuilder().
+			WithScheme(testScheme).
+			WithObjects(deschedulerCRD, deschedulerNamespace).
+			WithStatusSubresource(deschedulerCRD, deschedulerNamespace).
+			Build()
+		Expect(GetClusterInfo().Init(context.TODO(), cl, logger)).To(Succeed())
+
+		Expect(GetClusterInfo().IsOpenshift()).To(BeFalse(), "should return false for IsOpenshift()")
+		Expect(GetClusterInfo().IsDeschedulerAvailable()).To(BeTrue(), "should return true for IsDeschedulerAvailable()")
+		Expect(GetClusterInfo().IsDeschedulerCRDDeployed(context.TODO(), cl)).To(BeTrue(), "should return true for IsDeschedulerCRDDeployed(...)")
+	})
+
+	It("allows infrastructure without a reported platform", func() {
+		infra := infrastructure.DeepCopy()
+		infra.Status.PlatformStatus = nil
+		cl := fake.NewClientBuilder().WithScheme(testScheme).WithObjects(clusterVersion, infra, ipv4network).Build()
+		Expect(GetClusterInfo().Init(context.TODO(), cl, logger)).To(Succeed())
+		Expect(GetClusterInfo().PlatformType()).To(BeEmpty())
+	})
+
+	It("check Init on openshift, with KubeDescheduler CRD without any CR for it", func() {
+		cl := fake.NewClientBuilder().
+			WithScheme(testScheme).
+			WithObjects(clusterVersion, infrastructure, ingress, dns, ipv4network, deschedulerCRD).
+			WithStatusSubresource(clusterVersion, infrastructure, ingress, dns, ipv4network, deschedulerCRD).
+			Build()
+		Expect(GetClusterInfo().Init(context.TODO(), cl, logger)).To(Succeed())
+
+		Expect(GetClusterInfo().IsOpenshift()).To(BeTrue(), "should return true for IsOpenshift()")
+		Expect(GetClusterInfo().IsDeschedulerAvailable()).To(BeTrue(), "should return true for IsDeschedulerAvailable()")
+		Expect(GetClusterInfo().IsDeschedulerCRDDeployed(context.TODO(), cl)).To(BeTrue(), "should return true for IsDeschedulerCRDDeployed(...)")
+	})
+
+	DescribeTable(
+		"check Init on openshift, with KubeDescheduler CRD with a CR for it ...",
+		func(deschedulerCR *deschedulerv1.KubeDescheduler) {
+			cl := fake.NewClientBuilder().
+				WithScheme(testScheme).
+				WithObjects(clusterVersion, infrastructure, ingress, dns, ipv4network, deschedulerCRD, deschedulerNamespace, deschedulerCR).
+				WithStatusSubresource(clusterVersion, infrastructure, ingress, dns, ipv4network, deschedulerCRD, deschedulerNamespace, deschedulerCR).
+				Build()
+			Expect(GetClusterInfo().Init(context.TODO(), cl, logger)).To(Succeed())
+
+			Expect(GetClusterInfo().IsOpenshift()).To(BeTrue(), "should return true for IsOpenshift()")
+			Expect(GetClusterInfo().IsDeschedulerAvailable()).To(BeTrue(), "should return true for IsDeschedulerAvailable()")
+			Expect(GetClusterInfo().IsDeschedulerCRDDeployed(context.TODO(), cl)).To(BeTrue(), "should return true for IsDeschedulerCRDDeployed(...)")
+		},
+		Entry(
+			"with default configuration",
+			&deschedulerv1.KubeDescheduler{
+				Name:      DeschedulerCRName,
+				Namespace: DeschedulerNamespace,
+				Spec:      deschedulerv1.KubeDeschedulerSpec{},
+			},
+		),
+		Entry(
+			"with KubeVirt specific profile - KubeVirtRelieveAndMigrate",
+			&deschedulerv1.KubeDescheduler{
+				Name:      DeschedulerCRName,
+				Namespace: DeschedulerNamespace,
+				Spec: deschedulerv1.KubeDeschedulerSpec{
+					Profiles: []deschedulerv1.DeschedulerProfile{
+						deschedulerv1.KubeVirtRelieveAndMigrate,
+					},
+					ProfileCustomizations: &deschedulerv1.ProfileCustomizations{
+						DevDeviationThresholds:      &deschedulerv1.AsymmetricLowDeviationThreshold,
+						DevEnableSoftTainter:        true,
+						DevActualUtilizationProfile: deschedulerv1.PrometheusCPUCombinedProfile,
+					},
+				},
+			},
+		),
+		Entry(
+			"with obsolete configuration",
+			&deschedulerv1.KubeDescheduler{
+				Name:      DeschedulerCRName,
+				Namespace: DeschedulerNamespace,
+				Spec: deschedulerv1.KubeDeschedulerSpec{
+					Profiles: []deschedulerv1.DeschedulerProfile{
+						deschedulerv1.LongLifecycle,
+					},
+					ProfileCustomizations: &deschedulerv1.ProfileCustomizations{
+						DevEnableEvictionsInBackground: true,
+					},
+				},
+			},
+		),
+		Entry(
+			"with wrong configuration 1",
+			&deschedulerv1.KubeDescheduler{
+				Name:      DeschedulerCRName,
+				Namespace: DeschedulerNamespace,
+				Spec: deschedulerv1.KubeDeschedulerSpec{
+					ProfileCustomizations: &deschedulerv1.ProfileCustomizations{
+						DevEnableEvictionsInBackground: false,
+					},
+				},
+			},
+		),
+		Entry(
+			"with wrong configuration 2",
+			&deschedulerv1.KubeDescheduler{
+				Name:      DeschedulerCRName,
+				Namespace: DeschedulerNamespace,
+				Spec: deschedulerv1.KubeDeschedulerSpec{
+					ProfileCustomizations: &deschedulerv1.ProfileCustomizations{
+						ThresholdPriorityClassName:     "testvalue",
+						Namespaces:                     deschedulerv1.Namespaces{},
+						DevEnableEvictionsInBackground: false,
+					},
+				},
+			},
+		),
+		Entry(
+			"with wrong configuration 3",
+			&deschedulerv1.KubeDescheduler{
+				Name:      DeschedulerCRName,
+				Namespace: DeschedulerNamespace,
+				Spec: deschedulerv1.KubeDeschedulerSpec{
+					OperatorSpec: operatorv1.OperatorSpec{
+						ManagementState:  "testvalue",
+						LogLevel:         "testvalue",
+						OperatorLogLevel: "testvalue",
+					},
+					Profiles: []deschedulerv1.DeschedulerProfile{"test1", "test2"},
+					Mode:     "testvalue",
+				},
+			},
+		),
+		Entry(
+			"with configuration tuned for KubeVirt but with a wrong name",
+			&deschedulerv1.KubeDescheduler{
+				Name:      "test",
+				Namespace: DeschedulerNamespace,
+				Spec: deschedulerv1.KubeDeschedulerSpec{
+					ProfileCustomizations: &deschedulerv1.ProfileCustomizations{
+						DevEnableEvictionsInBackground: true,
+					},
+				},
+			},
+		),
+		Entry(
+			"with configuration tuned for KubeVirt but in the wrong namespace",
+			&deschedulerv1.KubeDescheduler{
+				Name:      DeschedulerCRName,
+				Namespace: "test",
+				Spec: deschedulerv1.KubeDeschedulerSpec{
+					ProfileCustomizations: &deschedulerv1.ProfileCustomizations{
+						DevEnableEvictionsInBackground: true,
+					},
+				},
+			},
+		),
+	)
+
+	It("check Init on openshift, with OLM", func() {
+		Expect(os.Setenv(OperatorConditionNameEnvVar, "aValue")).To(Succeed())
+		cl := fake.NewClientBuilder().
+			WithScheme(testScheme).
+			WithObjects(clusterVersion, infrastructure, ingress, dns, ipv4network).
+			WithStatusSubresource(clusterVersion, infrastructure, ingress, dns, ipv4network).
+			Build()
+		Expect(GetClusterInfo().Init(context.TODO(), cl, logger)).To(Succeed())
+
+		Expect(GetClusterInfo().IsOpenshift()).To(BeTrue(), "should return true for IsOpenshift()")
+		Expect(GetClusterInfo().IsManagedByOLM()).To(BeTrue(), "should return true for IsManagedByOLM()")
+	})
+
+	It("check Init on openshift, without OLM", func() {
+		Expect(os.Unsetenv(OperatorConditionNameEnvVar)).To(Succeed())
+
+		cl := fake.NewClientBuilder().
+			WithScheme(testScheme).
+			WithObjects(clusterVersion, infrastructure, ingress, dns, ipv4network).
+			WithStatusSubresource(clusterVersion, infrastructure, ingress, dns, ipv4network).
+			Build()
+		Expect(GetClusterInfo().Init(context.TODO(), cl, logger)).To(Succeed())
+
+		Expect(GetClusterInfo().IsOpenshift()).To(BeTrue(), "should return true for IsOpenshift()")
+		Expect(GetClusterInfo().IsManagedByOLM()).To(BeFalse(), "should return false for IsManagedByOLM()")
+		Expect(ipstacktype.Get()).To(Equal(ipstacktype.IPv4SingleStack))
+	})
+
+	It("check init on OpenShift, with single-stack IPv6 network", func() {
+		cl := fake.NewClientBuilder().
+			WithScheme(testScheme).
+			WithObjects(clusterVersion, infrastructure, ingress, dns, ipv6network).
+			WithStatusSubresource(clusterVersion, infrastructure, ingress, dns, ipv6network).
+			Build()
+		Expect(GetClusterInfo().Init(context.TODO(), cl, logger)).To(Succeed())
+
+		Expect(GetClusterInfo().IsOpenshift()).To(BeTrue())
+		Expect(GetClusterInfo().IsSingleStackIPv6()).To(BeTrue())
+		Expect(ipstacktype.Get()).To(Equal(ipstacktype.IPv6SingleStack))
+	})
+
+	It("checks init on OpenShift with dual stack ipv4/ipv6 network configuration", func() {
+		cl := fake.NewClientBuilder().
+			WithScheme(testScheme).
+			WithObjects(clusterVersion, infrastructure, ingress, dns, dualStackNetwork).
+			WithStatusSubresource(clusterVersion, infrastructure, ingress, dns, dualStackNetwork).
+			Build()
+		Expect(GetClusterInfo().Init(context.TODO(), cl, logger)).To(Succeed())
+
+		Expect(GetClusterInfo().IsOpenshift()).To(BeTrue())
+		Expect(GetClusterInfo().IsSingleStackIPv6()).To(BeFalse())
+		Expect(ipstacktype.Get()).To(Equal(ipstacktype.DualStack))
+	})
+
+	Context("HyperShift Detection", func() {
+		It("should detect HyperShift managed cluster with external control plane", func() {
+			hypershiftInfrastructure := &openshiftconfigv1.Infrastructure{
+				Name: "cluster",
+				Labels: map[string]string{
+					"hypershift.openshift.io/managed": "true",
+				},
+				Status: openshiftconfigv1.InfrastructureStatus{
+					ControlPlaneTopology:   openshiftconfigv1.ExternalTopologyMode,
+					InfrastructureTopology: openshiftconfigv1.SingleReplicaTopologyMode,
+					PlatformStatus: &openshiftconfigv1.PlatformStatus{
+						Type: "AWS",
+					},
+				},
+			}
+
+			cl := fake.NewClientBuilder().
+				WithScheme(testScheme).
+				WithObjects(clusterVersion, hypershiftInfrastructure, ingress, dns, ipv4network).
+				WithStatusSubresource(clusterVersion, hypershiftInfrastructure, ingress, dns, ipv4network).
+				Build()
+
+			Expect(GetClusterInfo().Init(context.TODO(), cl, logger)).To(Succeed())
+			Expect(GetClusterInfo().IsOpenshift()).To(BeTrue())
+			Expect(GetClusterInfo().PlatformType()).To(Equal(openshiftconfigv1.AWSPlatformType))
+			Expect(GetClusterInfo().IsHyperShiftManaged()).To(BeTrue())
+		})
+
+		It("should not detect HyperShift when label is missing", func() {
+			externalCPInfrastructure := &openshiftconfigv1.Infrastructure{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "cluster",
+					// No HyperShift label
+				},
+				Status: openshiftconfigv1.InfrastructureStatus{
+					ControlPlaneTopology:   openshiftconfigv1.ExternalTopologyMode,
+					InfrastructureTopology: openshiftconfigv1.SingleReplicaTopologyMode,
+					PlatformStatus: &openshiftconfigv1.PlatformStatus{
+						Type: "None",
+					},
+				},
+			}
+
+			cl := fake.NewClientBuilder().
+				WithScheme(testScheme).
+				WithObjects(clusterVersion, externalCPInfrastructure, ingress, dns, ipv4network).
+				WithStatusSubresource(clusterVersion, externalCPInfrastructure, ingress, dns, ipv4network).
+				Build()
+
+			Expect(GetClusterInfo().Init(context.TODO(), cl, logger)).To(Succeed())
+			Expect(GetClusterInfo().IsOpenshift()).To(BeTrue())
+			Expect(GetClusterInfo().IsHyperShiftManaged()).To(BeFalse())
+		})
+
+		It("should not detect HyperShift when control plane is not external", func() {
+			hypershiftLabeledInfrastructure := &openshiftconfigv1.Infrastructure{
+				Name: "cluster",
+				Labels: map[string]string{
+					"hypershift.openshift.io/managed": "true",
+				},
+				Status: openshiftconfigv1.InfrastructureStatus{
+					ControlPlaneTopology:   openshiftconfigv1.HighlyAvailableTopologyMode,
+					InfrastructureTopology: openshiftconfigv1.HighlyAvailableTopologyMode,
+					PlatformStatus: &openshiftconfigv1.PlatformStatus{
+						Type: "AWS",
+					},
+				},
+			}
+
+			cl := fake.NewClientBuilder().
+				WithScheme(testScheme).
+				WithObjects(clusterVersion, hypershiftLabeledInfrastructure, ingress, dns, ipv4network).
+				WithStatusSubresource(clusterVersion, hypershiftLabeledInfrastructure, ingress, dns, ipv4network).
+				Build()
+
+			Expect(GetClusterInfo().Init(context.TODO(), cl, logger)).To(Succeed())
+			Expect(GetClusterInfo().IsOpenshift()).To(BeTrue())
+			Expect(GetClusterInfo().IsHyperShiftManaged()).To(BeFalse())
+		})
+
+		It("should not detect HyperShift when label value is not 'true'", func() {
+			wrongLabelValueInfrastructure := &openshiftconfigv1.Infrastructure{
+				Name: "cluster",
+				Labels: map[string]string{
+					"hypershift.openshift.io/managed": "false",
+				},
+				Status: openshiftconfigv1.InfrastructureStatus{
+					ControlPlaneTopology:   openshiftconfigv1.ExternalTopologyMode,
+					InfrastructureTopology: openshiftconfigv1.SingleReplicaTopologyMode,
+					PlatformStatus: &openshiftconfigv1.PlatformStatus{
+						Type: "AWS",
+					},
+				},
+			}
+
+			cl := fake.NewClientBuilder().
+				WithScheme(testScheme).
+				WithObjects(clusterVersion, wrongLabelValueInfrastructure, ingress, dns, ipv4network).
+				WithStatusSubresource(clusterVersion, wrongLabelValueInfrastructure, ingress, dns, ipv4network).
+				Build()
+
+			Expect(GetClusterInfo().Init(context.TODO(), cl, logger)).To(Succeed())
+			Expect(GetClusterInfo().IsOpenshift()).To(BeTrue())
+			Expect(GetClusterInfo().IsHyperShiftManaged()).To(BeFalse())
+		})
+
+		It("should not detect HyperShift on non-OpenShift cluster", func() {
+			// Non-OpenShift cluster (missing ClusterVersion)
+			cl := fake.NewClientBuilder().
+				WithScheme(testScheme).
+				Build()
+
+			Expect(GetClusterInfo().Init(context.TODO(), cl, logger)).To(Succeed())
+			Expect(GetClusterInfo().IsOpenshift()).To(BeFalse())
+			Expect(GetClusterInfo().IsHyperShiftManaged()).To(BeFalse())
+		})
+	})
+
+	DescribeTable(
+		"check Init on openshift, with OLM, infrastructure topology ...",
+		func(controlPlaneTopology, infrastructureTopology openshiftconfigv1.TopologyMode, numMasterNodes, numWorkerNodes int, expectedIsControlPlaneHighlyAvailable, expectedIsInfrastructureHighlyAvailable bool) {
+
+			testInfrastructure := &openshiftconfigv1.Infrastructure{
+				Name: "cluster",
+				Status: openshiftconfigv1.InfrastructureStatus{
+					ControlPlaneTopology:   controlPlaneTopology,
+					InfrastructureTopology: infrastructureTopology,
+					PlatformStatus: &openshiftconfigv1.PlatformStatus{
+						Type: "mocked",
+					},
+				},
+			}
+			var nodesArray []client.Object
+			for i := range numMasterNodes {
+				masterNode := &corev1.Node{
+					Name: fmt.Sprintf("master%d", i),
+					Labels: map[string]string{
+						"node-role.kubernetes.io/control-plane": "",
+					},
+				}
+				nodesArray = append(nodesArray, masterNode)
+			}
+			for i := range numWorkerNodes {
+				workerNode := &corev1.Node{
+					Name: fmt.Sprintf("worker%d", i),
+					Labels: map[string]string{
+						"node-role.kubernetes.io/worker": "",
+					},
+				}
+				nodesArray = append(nodesArray, workerNode)
+			}
+
+			Expect(os.Setenv(OperatorConditionNameEnvVar, "aValue")).To(Succeed())
+			cl := fake.NewClientBuilder().
+				WithScheme(testScheme).
+				WithObjects(clusterVersion, testInfrastructure, ingress, dns, ipv4network).
+				WithObjects(nodesArray...).
+				WithStatusSubresource(clusterVersion, testInfrastructure, ingress, dns, ipv4network).
+				Build()
+			Expect(GetClusterInfo().Init(context.TODO(), cl, logger)).To(Succeed())
+
+			Expect(GetClusterInfo().IsOpenshift()).To(BeTrue(), "should return true for IsOpenshift()")
+			Expect(GetClusterInfo().IsManagedByOLM()).To(BeTrue(), "should return true for IsManagedByOLM()")
+		},
+		Entry(
+			"HighlyAvailable ControlPlane and Infrastructure",
+			openshiftconfigv1.HighlyAvailableTopologyMode,
+			openshiftconfigv1.HighlyAvailableTopologyMode,
+			3,
+			2,
+			true,
+			true,
+		),
+		Entry(
+			"HighlyAvailable ControlPlane, SingleReplica Infrastructure",
+			openshiftconfigv1.HighlyAvailableTopologyMode,
+			openshiftconfigv1.SingleReplicaTopologyMode,
+			3,
+			1,
+			true,
+			false,
+		),
+		Entry(
+			"SingleReplica ControlPlane, HighlyAvailable Infrastructure",
+			openshiftconfigv1.SingleReplicaTopologyMode,
+			openshiftconfigv1.HighlyAvailableTopologyMode,
+			1,
+			2,
+			false,
+			true,
+		),
+		Entry(
+			"SingleReplica ControlPlane and Infrastructure",
+			openshiftconfigv1.SingleReplicaTopologyMode,
+			openshiftconfigv1.SingleReplicaTopologyMode,
+			1,
+			1,
+			false,
+			false,
+		),
+	)
+})

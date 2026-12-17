@@ -1,0 +1,232 @@
+package alerts
+
+import (
+	"context"
+	"fmt"
+	"reflect"
+
+	"github.com/go-logr/logr"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
+
+	"github.com/kubevirt/hyperconverged-cluster-operator/controllers/common"
+	"github.com/kubevirt/hyperconverged-cluster-operator/pkg/monitoring/hyperconverged/metrics"
+	"github.com/kubevirt/hyperconverged-cluster-operator/pkg/ownresources"
+	hcoutil "github.com/kubevirt/hyperconverged-cluster-operator/pkg/util"
+)
+
+type MetricReconciler interface {
+	Kind() string
+	ResourceName() string
+	GetFullResource() client.Object
+	EmptyObject() client.Object
+	UpdateExistingResource(context.Context, client.Client, client.Object, logr.Logger) (client.Object, bool, error)
+}
+
+type MonitoringReconciler struct {
+	reconcilers        []MetricReconciler
+	scheme             *runtime.Scheme
+	latestObjects      []client.Object
+	client             client.Client
+	namespace          string
+	eventEmitter       hcoutil.EventEmitter
+	reconcileNamespace reconcileNamespaceFunc
+}
+
+type GetReconcilersFunc func(hcoutil.ClusterInfo, string, metav1.OwnerReference) []MetricReconciler
+
+var logger = logf.Log.WithName("hyperconverged-operator-monitoring-reconciler")
+
+func NewMonitoringReconciler(ci hcoutil.ClusterInfo, cl client.Client, ee hcoutil.EventEmitter, scheme *runtime.Scheme) *MonitoringReconciler {
+	return CreateMonitoringReconciler(ci, cl, ee, scheme, true, getReconcilers)
+}
+
+func CreateMonitoringReconciler(ci hcoutil.ClusterInfo, cl client.Client, ee hcoutil.EventEmitter, scheme *runtime.Scheme, shouldReconcileNS bool, getReconcilersFn GetReconcilersFunc) *MonitoringReconciler {
+	owner := ownresources.GetDeploymentRef()
+
+	namespace := hcoutil.GetOperatorNamespaceFromEnv()
+
+	r := &MonitoringReconciler{
+		reconcilers:  getReconcilersFn(ci, namespace, owner),
+		scheme:       scheme,
+		client:       cl,
+		namespace:    namespace,
+		eventEmitter: ee,
+	}
+
+	if shouldReconcileNS {
+		r.reconcileNamespace = reconcileNamespace
+	} else {
+		r.reconcileNamespace = func(_ context.Context, _ client.Client, _ string, _ logr.Logger) error {
+			return nil
+		}
+	}
+
+	return r
+}
+
+func getReconcilers(ci hcoutil.ClusterInfo, namespace string, owner metav1.OwnerReference) []MetricReconciler {
+	alertRuleReconciler, err := newAlertRuleReconciler(namespace, owner)
+	if err != nil {
+		logger.Error(err, "failed to create the 'PrometheusRule' reconciler")
+	}
+
+	isCertBasedAuth := ci.IsOpenshift()
+
+	refresh := NewRefresher()
+	reconcilers := []MetricReconciler{
+		alertRuleReconciler,
+		newRoleReconciler(namespace, owner),
+		newRoleBindingReconciler(namespace, owner, ci),
+	}
+
+	// if exists, must run before the ServiceMonitor reconciler
+	if !isCertBasedAuth {
+		reconcilers = append(reconcilers,
+			NewSecretReconciler(namespace, owner, secretName, newSecret, refresh),
+		)
+	}
+
+	reconcilers = append(reconcilers,
+		newServiceMonitorReconciler(namespace, owner, refresh, ci),
+	)
+
+	return reconcilers
+}
+
+func (r *MonitoringReconciler) Reconcile(req *common.HcoRequest, firstLoop bool) error {
+	if r == nil {
+		return nil
+	}
+
+	if err := r.reconcileNamespace(req.Ctx, r.client, r.namespace, req.Logger); err != nil {
+		req.Logger.Error(err, "failed to reconcile the namespace")
+		return err
+	}
+
+	objects := make([]client.Object, 0, len(r.reconcilers))
+
+	for _, rc := range r.reconcilers {
+		obj, err := r.reconcileOneResource(req, rc, firstLoop)
+		if err != nil {
+			return err
+		}
+
+		if obj != nil {
+			objects = append(objects, obj)
+		}
+	}
+
+	r.latestObjects = objects
+	return nil
+}
+
+func (r *MonitoringReconciler) reconcileOneResource(req *common.HcoRequest, reconciler MetricReconciler, firstLoop bool) (client.Object, error) {
+	if r == nil {
+		return nil, nil // not initialized (not running on openshift). do nothing
+	}
+
+	req.Logger.V(5).Info(fmt.Sprintf("Reconciling the %s", reconciler.Kind()))
+
+	existing := reconciler.EmptyObject()
+
+	req.Logger.V(5).Info(fmt.Sprintf("Reading the current %s", reconciler.Kind()))
+	err := r.client.Get(req.Ctx, client.ObjectKey{Namespace: r.namespace, Name: reconciler.ResourceName()}, existing)
+
+	if err != nil {
+		if errors.IsNotFound(err) {
+			req.Logger.Info(fmt.Sprintf("Can't find the %s; creating a new one", reconciler.Kind()), "name", reconciler.ResourceName())
+			required := reconciler.GetFullResource()
+			err := r.client.Create(req.Ctx, required)
+			if err != nil {
+				req.Logger.Error(err, fmt.Sprintf("failed to create %s", reconciler.Kind()))
+				r.eventEmitter.EmitEvent(nil, corev1.EventTypeWarning, "UnexpectedError", fmt.Sprintf("failed to create the %s %s", reconciler.ResourceName(), reconciler.Kind()))
+				return nil, err
+			}
+			req.Logger.Info(fmt.Sprintf("successfully created the %s", reconciler.Kind()), "name", reconciler.ResourceName())
+			r.eventEmitter.EmitEvent(required, corev1.EventTypeNormal, "Created", fmt.Sprintf("Created %s %s", reconciler.Kind(), reconciler.ResourceName()))
+
+			return required, nil
+		}
+
+		req.Logger.Error(err, "unexpected error while reading the PrometheusRule")
+		return nil, err
+	}
+
+	req.Logger.Info(reconciler.Kind()+" already exists", reconciler.Kind()+".Namespace", r.namespace, reconciler.Kind()+".Name", reconciler.ResourceName())
+
+	resource, updated, err := reconciler.UpdateExistingResource(req.Ctx, r.client, existing, req.Logger)
+	if err != nil {
+		r.eventEmitter.EmitEvent(nil, corev1.EventTypeWarning, "UnexpectedError", fmt.Sprintf("failed to update the %s %s", reconciler.ResourceName(), reconciler.Kind()))
+		return nil, err
+	}
+
+	if updated {
+		r.handleUpdatedResource(req, reconciler, firstLoop)
+	}
+
+	return resource, nil
+}
+
+func (r *MonitoringReconciler) handleUpdatedResource(req *common.HcoRequest, reconciler MetricReconciler, firstLoop bool) {
+	if req.HCOTriggered {
+		r.eventEmitter.EmitEvent(nil, corev1.EventTypeNormal, "Updated", fmt.Sprintf("Updated %s %s", reconciler.Kind(), reconciler.ResourceName()))
+	} else {
+		r.eventEmitter.EmitEvent(nil, corev1.EventTypeWarning, "Overwritten", fmt.Sprintf("Overwritten %s %s", reconciler.Kind(), reconciler.ResourceName()))
+		if !firstLoop && !req.UpgradeMode {
+			metrics.IncOverwrittenModifications(reconciler.Kind(), reconciler.ResourceName())
+		}
+	}
+}
+
+func (r *MonitoringReconciler) UpdateRelatedObjects(req *common.HcoRequest) error {
+	if r == nil {
+		return nil // not initialized (not running on openshift). do nothing
+	}
+
+	wasChanged := false
+	for _, obj := range r.latestObjects {
+		if obj == nil {
+			continue
+		}
+
+		changed, err := hcoutil.AddCrToTheRelatedObjectList(&req.Instance.Status.RelatedObjects, obj, r.scheme)
+		if err != nil {
+			return err
+		}
+
+		wasChanged = wasChanged || changed
+	}
+
+	if wasChanged {
+		req.StatusDirty = true
+	}
+
+	return nil
+}
+
+// update the labels and the ownerReferences in a metric resource
+// return true if something was changed
+func updateCommonDetails(required, existing *metav1.ObjectMeta) bool {
+	if reflect.DeepEqual(required.OwnerReferences, existing.OwnerReferences) &&
+		hcoutil.CompareLabels(required, existing) {
+		return false
+	}
+
+	hcoutil.MergeLabels(required, existing)
+	if reqLen := len(required.OwnerReferences); reqLen > 0 {
+		refs := make([]metav1.OwnerReference, reqLen)
+		for i, ref := range required.OwnerReferences {
+			ref.DeepCopyInto(&refs[i])
+		}
+		existing.OwnerReferences = refs
+	} else {
+		existing.OwnerReferences = nil
+	}
+
+	return true
+}

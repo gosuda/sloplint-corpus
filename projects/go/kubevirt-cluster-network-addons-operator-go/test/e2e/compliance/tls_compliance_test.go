@@ -1,0 +1,215 @@
+package test
+
+import (
+	"encoding/json"
+	"slices"
+	"strings"
+	"time"
+
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+	ocpv1 "github.com/openshift/api/config/v1"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	cnao "github.com/kubevirt/cluster-network-addons-operator/pkg/apis/networkaddonsoperator/shared"
+
+	"github.com/kubevirt/cluster-network-addons-operator/test/check"
+	"github.com/kubevirt/cluster-network-addons-operator/test/kubectl"
+	"github.com/kubevirt/cluster-network-addons-operator/test/operations"
+)
+
+var _ = Describe("TLS", func() {
+	BeforeEach(func() {
+		By("Create NetworkAddonsConfig deploying all components")
+		c := cnao.NetworkAddonsConfigSpec{
+			KubeMacPool:            &cnao.KubeMacPool{},
+			KubevirtIpamController: &cnao.KubevirtIpamController{},
+			LinuxBridge:            &cnao.LinuxBridge{},
+			Ovs:                    &cnao.Ovs{},
+			MacvtapCni:             &cnao.MacvtapCni{},
+			Multus:                 &cnao.Multus{},
+			MultusDynamicNetworks:  &cnao.MultusDynamicNetworks{},
+			SelfSignConfiguration: &cnao.SelfSignConfiguration{
+				// extend certificate intervals for 1 year to relax expired certificate warnings.
+				CertRotateInterval:  "8760h",
+				CertOverlapInterval: "8760h",
+				CAOverlapInterval:   "8760h",
+				CARotateInterval:    "8760h",
+			},
+		}
+		operations.CreateConfig(operations.GetCnaoV1GroupVersionKind(), c)
+		check.CheckConfigCondition(
+			operations.GetCnaoV1GroupVersionKind(),
+			check.ConditionAvailable,
+			check.ConditionTrue,
+			5*time.Minute,
+			check.CheckDoNotRepeat,
+		)
+	})
+
+	AfterEach(func() {
+		By("Cleanup")
+		gvk := operations.GetCnaoV1GroupVersionKind()
+		if operations.GetConfig(gvk) != nil {
+			operations.DeleteConfig(gvk)
+		}
+		check.CheckComponentsRemoval(check.AllComponents)
+	})
+
+	It("all services in CNAO namespace should be TLS compliant per TLSComplianceReport", func() {
+		const cnaoNamespace = "cluster-network-addons"
+		cnaoHost := "cluster-network-addons-operator-prometheus-metrics." + cnaoNamespace
+		ipamExtHost := "kubevirt-ipam-controller-webhook-service." + cnaoNamespace
+		kmpMetricsHost := "kubemacpool-metrics-service." + cnaoNamespace
+		kmpSvcHost := "kubemacpool-service." + cnaoNamespace
+		expectedStatus := tlsReportStatus{
+			QuantumReady:     true,
+			NegotiatedCurves: map[string]string{"TLS 1.3": "X25519MLKEM768"},
+			Conditions: []metav1.Condition{
+				{Type: "Available", Status: metav1.ConditionTrue},
+				{Type: "TLSCompliant", Status: metav1.ConditionTrue},
+				{Type: "CertificateValid", Status: metav1.ConditionTrue},
+				{Type: "PQCCompliant", Status: metav1.ConditionTrue},
+			},
+		}
+		expectedReports := []tlsReport{
+			{
+				Spec:   tlsReportSpec{Host: cnaoHost, Port: 8443, SourceNamespace: cnaoNamespace},
+				Status: expectedStatus,
+			},
+			{
+				Spec:   tlsReportSpec{Host: ipamExtHost, Port: 443, SourceNamespace: cnaoNamespace},
+				Status: expectedStatus,
+			},
+			{
+				Spec:   tlsReportSpec{Host: kmpMetricsHost, Port: 8443, SourceNamespace: cnaoNamespace},
+				Status: expectedStatus,
+			},
+			{
+				Spec:   tlsReportSpec{Host: kmpSvcHost, Port: 443, SourceNamespace: cnaoNamespace},
+				Status: expectedStatus,
+			},
+		}
+		expectedHostReports := []string{cnaoHost, ipamExtHost, kmpMetricsHost, kmpSvcHost}
+
+		By("asserting TLS reports")
+		Eventually(func(g Gomega) {
+			tlsReports, err := getNamespaceTLSReports(cnaoNamespace)
+			g.Expect(err).NotTo(HaveOccurred())
+			actualReports := filterTLSReportsBySpecHost(tlsReports, expectedHostReports...)
+			g.Expect(actualReports).To(WithTransform(normalizeConditions, ConsistOf(expectedReports)))
+		}, 5*time.Minute, 1*time.Second).Should(Succeed())
+
+		By("set tlsSecurityProfile with custom type and explicit non PQC TLS group")
+		c := operations.ConvertToConfigV1(operations.GetConfig(operations.GetCnaoV1GroupVersionKind()))
+		c.Spec.TLSSecurityProfile = &ocpv1.TLSSecurityProfile{}
+		c.Spec.TLSSecurityProfile.Type = ocpv1.TLSProfileCustomType
+		c.Spec.TLSSecurityProfile.Custom = &ocpv1.CustomTLSProfile{TLSProfileSpec: ocpv1.TLSProfileSpec{
+			MinTLSVersion: ocpv1.VersionTLS13,
+			Groups:        []ocpv1.TLSGroup{ocpv1.TLSGroupSecP521r1},
+		}}
+		operations.UpdateConfig(operations.GetCnaoV1GroupVersionKind(), c.Spec)
+		check.CheckConfigCondition(
+			operations.GetCnaoV1GroupVersionKind(),
+			check.ConditionAvailable,
+			check.ConditionTrue,
+			5*time.Minute,
+			check.CheckDoNotRepeat,
+		)
+
+		By("asserting the specified TLS group is set")
+		for i := range expectedReports {
+			// expect non PQC compliant state because we configured non PQC TLS group
+			expectedReports[i].Status.NegotiatedCurves = map[string]string{"TLS 1.3": "CurveP521"}
+			expectedReports[i].Status.QuantumReady = false
+			expectedReports[i].Status.Conditions = slices.Clone(expectedReports[i].Status.Conditions)
+			for j := range expectedReports[i].Status.Conditions {
+				if expectedReports[i].Status.Conditions[j].Type == "PQCCompliant" {
+					expectedReports[i].Status.Conditions[j].Status = metav1.ConditionFalse
+				}
+			}
+		}
+		Eventually(func(g Gomega) {
+			tlsReports, err := getNamespaceTLSReports(cnaoNamespace)
+			g.Expect(err).NotTo(HaveOccurred())
+			actualReports := filterTLSReportsBySpecHost(tlsReports, expectedHostReports...)
+			g.Expect(actualReports).To(WithTransform(normalizeConditions, ConsistOf(expectedReports)))
+		}, 5*time.Minute, 1*time.Second).Should(Succeed())
+	})
+})
+
+func getNamespaceTLSReports(targetNamespace string) ([]tlsReport, error) {
+	o, _, err := kubectl.Kubectl("get", "tlscompliancereports", "-o", "json")
+	if err != nil {
+		return nil, err
+	}
+
+	var tlsReportList tlsReportList
+	if err := json.Unmarshal([]byte(o), &tlsReportList); err != nil {
+		return nil, err
+	}
+
+	var reports []tlsReport
+	for _, report := range tlsReportList.Items {
+		if report.Spec.SourceNamespace != targetNamespace {
+			continue
+		}
+
+		reports = append(reports, report)
+	}
+	return reports, nil
+}
+
+func filterTLSReportsBySpecHost(reports []tlsReport, hosts ...string) []tlsReport {
+	var filteredReports []tlsReport
+	for _, report := range reports {
+		if slices.Contains(hosts, report.Spec.Host) {
+			filteredReports = append(filteredReports, report)
+		}
+	}
+	return filteredReports
+}
+
+var dynamicTextTLSReportConditionTypes = strings.Join([]string{"Available", "CertificateValid", "PQCCompliant"}, " ")
+
+// normalizeConditions strip status.Condition non-deterministic fields values.
+// Removes all condition's LastTransitionTime, ObservedGeneration, Message and Reason attributes.
+func normalizeConditions(reports []tlsReport) []tlsReport {
+	clonedReports := slices.Clone(reports)
+	// deep copy Conditions because slices.Clone perform shallow copy
+	for i := range clonedReports {
+		clonedReports[i].Status.Conditions = slices.Clone(reports[i].Status.Conditions)
+	}
+
+	for i, report := range clonedReports {
+		for j := range report.Status.Conditions {
+			clonedReports[i].Status.Conditions[j].LastTransitionTime = metav1.Time{}
+			clonedReports[i].Status.Conditions[j].ObservedGeneration = 0
+			clonedReports[i].Status.Conditions[j].Message = ""
+			clonedReports[i].Status.Conditions[j].Reason = ""
+		}
+	}
+
+	return clonedReports
+}
+
+type tlsReportList struct {
+	Items []tlsReport `json:"items"`
+}
+
+type tlsReport struct {
+	Spec   tlsReportSpec   `json:"spec"`
+	Status tlsReportStatus `json:"status"`
+}
+type tlsReportSpec struct {
+	SourceNamespace string `json:"sourceNamespace"`
+	Host            string `json:"host"`
+	Port            int    `json:"port"`
+}
+
+type tlsReportStatus struct {
+	Conditions       []metav1.Condition `json:"conditions"`
+	QuantumReady     bool               `json:"quantumReady"`
+	NegotiatedCurves map[string]string  `json:"negotiatedCurves"`
+}

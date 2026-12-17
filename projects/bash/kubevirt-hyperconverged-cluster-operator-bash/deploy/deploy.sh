@@ -1,0 +1,61 @@
+#!/bin/bash
+
+set -ex
+
+hco_namespace=kubevirt-hyperconverged
+
+CERT_MANAGER_VERSION=${CERT_MANAGER_VERSION:-"v1.18.2"}
+
+IS_OPENSHIFT=${IS_OPENSHIFT:-false}
+if kubectl api-resources |grep clusterversions |grep config.openshift.io; then
+  IS_OPENSHIFT="true"
+fi
+
+# Create the namespaces for the HCO
+kubectl create ns $hco_namespace --dry-run=client -o yaml | kubectl apply -f -
+
+# Create additional namespaces needed for HCO components
+namespaces=("openshift")
+for namespace in ${namespaces[@]}; do
+    if [[ $(kubectl get ns ${namespace}) == "" ]]; then
+        kubectl create ns ${namespace} --dry-run=client -o yaml | kubectl apply -f -
+    fi
+done
+
+# Exclude Openshift specific resources if not on OCP/OKD
+LABEL_SELECTOR_ARG=""
+if [ "$IS_OPENSHIFT" != "true" ]; then
+    LABEL_SELECTOR_ARG="-l name!=ssp-operator,name!=hyperconverged-cluster-cli-download"
+fi
+
+# Launch all of the CRDs.
+kubectl apply --server-side --force-conflicts ${LABEL_SELECTOR_ARG} -f https://raw.githubusercontent.com/kubevirt/hyperconverged-cluster-operator/main/deploy/crds/application-aware-quota00.crd.yaml
+kubectl apply --server-side --force-conflicts ${LABEL_SELECTOR_ARG} -f https://raw.githubusercontent.com/kubevirt/hyperconverged-cluster-operator/main/deploy/crds/cluster-network-addons00.crd.yaml
+kubectl apply --server-side --force-conflicts ${LABEL_SELECTOR_ARG} -f https://raw.githubusercontent.com/kubevirt/hyperconverged-cluster-operator/main/deploy/crds/containerized-data-importer00.crd.yaml
+kubectl apply --server-side --force-conflicts ${LABEL_SELECTOR_ARG} -f https://raw.githubusercontent.com/kubevirt/hyperconverged-cluster-operator/main/deploy/crds/hco00.crd.yaml
+kubectl apply --server-side --force-conflicts ${LABEL_SELECTOR_ARG} -f https://raw.githubusercontent.com/kubevirt/hyperconverged-cluster-operator/main/deploy/crds/hostpath-provisioner00.crd.yaml
+kubectl apply --server-side --force-conflicts ${LABEL_SELECTOR_ARG} -f https://raw.githubusercontent.com/kubevirt/hyperconverged-cluster-operator/main/deploy/crds/inflightoperations00.crd.yaml
+kubectl apply --server-side --force-conflicts ${LABEL_SELECTOR_ARG} -f https://raw.githubusercontent.com/kubevirt/hyperconverged-cluster-operator/main/deploy/crds/inflightoperations01.crd.yaml
+kubectl apply --server-side --force-conflicts ${LABEL_SELECTOR_ARG} -f https://raw.githubusercontent.com/kubevirt/hyperconverged-cluster-operator/main/deploy/crds/kubevirt00.crd.yaml
+kubectl apply --server-side --force-conflicts ${LABEL_SELECTOR_ARG} -f https://raw.githubusercontent.com/kubevirt/hyperconverged-cluster-operator/main/deploy/crds/migration-operator00.crd.yaml
+kubectl apply --server-side --force-conflicts ${LABEL_SELECTOR_ARG} -f https://raw.githubusercontent.com/kubevirt/hyperconverged-cluster-operator/main/deploy/crds/scheduling-scale-performance00.crd.yaml
+kubectl apply --server-side --force-conflicts ${LABEL_SELECTOR_ARG} -f https://raw.githubusercontent.com/kubevirt/hyperconverged-cluster-operator/main/deploy/crds/virt-import00.crd.yaml
+kubectl apply --server-side --force-conflicts ${LABEL_SELECTOR_ARG} -f https://raw.githubusercontent.com/kubevirt/hyperconverged-cluster-operator/main/deploy/crds/vm-file-restore-operator00.crd.yaml
+kubectl apply --server-side --force-conflicts ${LABEL_SELECTOR_ARG} -f https://raw.githubusercontent.com/kubevirt/hyperconverged-cluster-operator/main/deploy/crds/vm-file-restore-operator01.crd.yaml
+
+# Deploy cert-manager for webhook certificates
+kubectl apply -f "https://github.com/cert-manager/cert-manager/releases/download/${CERT_MANAGER_VERSION}/cert-manager.yaml"
+kubectl -n cert-manager wait deployment/cert-manager --for=condition=Available --timeout="300s"
+kubectl -n cert-manager wait deployment/cert-manager-webhook --for=condition=Available --timeout="300s"
+
+# Launch all of the Service Accounts, Cluster Role(Binding)s, and Operators.
+kubectl apply ${LABEL_SELECTOR_ARG} -n $hco_namespace -f https://raw.githubusercontent.com/kubevirt/hyperconverged-cluster-operator/main/deploy/cluster_role.yaml
+kubectl apply ${LABEL_SELECTOR_ARG} -n $hco_namespace -f https://raw.githubusercontent.com/kubevirt/hyperconverged-cluster-operator/main/deploy/service_account.yaml
+kubectl apply ${LABEL_SELECTOR_ARG} -n $hco_namespace -f https://raw.githubusercontent.com/kubevirt/hyperconverged-cluster-operator/main/deploy/cluster_role_binding.yaml
+kubectl apply ${LABEL_SELECTOR_ARG} -n $hco_namespace -f https://raw.githubusercontent.com/kubevirt/hyperconverged-cluster-operator/main/deploy/webhooks.yaml
+kubectl apply ${LABEL_SELECTOR_ARG} -n $hco_namespace -f https://raw.githubusercontent.com/kubevirt/hyperconverged-cluster-operator/main/deploy/operator.yaml
+
+kubectl -n $hco_namespace wait deployment/hyperconverged-cluster-webhook --for=condition=Available --timeout="300s"
+
+# Create an HCO CustomResource, which creates the KubeVirt CR, launching KubeVirt.
+kubectl apply ${LABEL_SELECTOR_ARG} -n $hco_namespace -f https://raw.githubusercontent.com/kubevirt/hyperconverged-cluster-operator/main/deploy/hco.cr.yaml

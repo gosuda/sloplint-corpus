@@ -1,0 +1,396 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/kelseyhightower/envconfig"
+	assistedinstallercontroller "github.com/openshift/assisted-installer/src/assisted_installer_controller"
+	"github.com/openshift/assisted-installer/src/common"
+	"github.com/openshift/assisted-installer/src/config"
+	"github.com/openshift/assisted-installer/src/inventory_client"
+	"github.com/openshift/assisted-installer/src/k8s_client"
+	"github.com/openshift/assisted-installer/src/main/drymock"
+	"github.com/openshift/assisted-installer/src/ops"
+	"github.com/openshift/assisted-installer/src/ops/execute"
+	"github.com/openshift/assisted-installer/src/utils"
+	"github.com/openshift/assisted-service/client/installer"
+	"github.com/openshift/assisted-service/models"
+	"github.com/openshift/assisted-service/pkg/secretdump"
+	"github.com/sirupsen/logrus"
+	gomock "go.uber.org/mock/gomock"
+)
+
+// Added this way to be able to test it
+var (
+	exit                        = os.Exit
+	waitForInstallationInterval = 1 * time.Minute
+)
+
+var Options struct {
+	ControllerConfig assistedinstallercontroller.ControllerConfig
+}
+
+const (
+	maximumInventoryClientRetries = 15
+	maximumErrorsBeforeExit       = 3
+	bootstrapKubeconfigForSNO     = "/tmp/bootstrap-secrets/kubeconfig"
+	pullSecretPath                = "/etc/assisted-installer-controller/token"
+)
+
+func DryRebootComplete() bool {
+	if _, err := os.Stat(Options.ControllerConfig.DryFakeRebootMarkerPath); err == nil {
+		return true
+	}
+
+	return false
+}
+
+func main() {
+	logger := logrus.New()
+	logger.SetReportCaller(true)
+	err := envconfig.Process("myapp", &Options)
+	if err != nil {
+		log.Fatal(err.Error())
+	}
+
+	token, err := parsePullSecretToken(logger, pullSecretPath)
+	if err != nil {
+		log.Fatalf("Failed to parse pull secret token: %v", err)
+	}
+
+	Options.ControllerConfig.PullSecretToken = token
+
+	if Options.ControllerConfig.DryRunEnabled {
+		if err = config.DryParseClusterHosts(Options.ControllerConfig.DryRunClusterHostsPath, &Options.ControllerConfig.ParsedClusterHosts); err != nil {
+			log.Fatalf("Failed to parse dry cluster hosts: %v", err)
+		}
+
+		// In dry run mode, we need to wait for the reboot to complete before starting the controller
+		for !DryRebootComplete() {
+			time.Sleep(time.Second * 1)
+		}
+	}
+
+	logFile, err := os.OpenFile(common.ControllerLogFile, os.O_CREATE|os.O_APPEND|os.O_RDWR, 0666)
+	if err != nil {
+		log.Fatal(err.Error())
+	}
+	mw := io.MultiWriter(os.Stdout, logFile)
+	logger.SetOutput(mw)
+
+	logger.Infof("Start running Assisted-controller. Configuration is:\n %s", secretdump.DumpSecretStruct(Options.ControllerConfig))
+
+	executor := execute.NewExecutor(&config.Config{}, logger, false)
+	o := ops.NewOps(logger, executor)
+
+	var kc k8s_client.K8SClient
+	if !Options.ControllerConfig.DryRunEnabled {
+		// in case of sno we want controller to start as fast as possible,
+		//in that case we want to use kubeconfig from filesystem and not pulling it from api
+		k8sConfigPath := ""
+		if _, errB := os.Stat(bootstrapKubeconfigForSNO); errB == nil {
+			k8sConfigPath = bootstrapKubeconfigForSNO
+		}
+		kc, err = k8s_client.NewK8SClient(k8sConfigPath, logger)
+		if err != nil {
+			log.Fatalf("Failed to create k8 client %v", err)
+		}
+	} else {
+		mockController := gomock.NewController(logger)
+		kc = k8s_client.NewMockK8SClient(mockController)
+		mock, _ := kc.(*k8s_client.MockK8SClient)
+		drymock.PrepareControllerDryMock(mock, logger, o, Options.ControllerConfig.ParsedClusterHosts)
+	}
+
+	err = kc.SetProxyEnvVars()
+	if err != nil {
+		log.Fatalf("Failed to set env vars for installer-controller pod %v", err)
+	}
+
+	// everything in assisted-controller runs in loops, we prefer to fail early on error and to retry on the next loop
+	// this will allow us to show service error more quickly
+	// Currently we will retry maximum for 10 times per call
+	client, err := inventory_client.CreateInventoryClientWithDelay(Options.ControllerConfig.ClusterID,
+		Options.ControllerConfig.URL, Options.ControllerConfig.PullSecretToken, Options.ControllerConfig.SkipCertVerification,
+		Options.ControllerConfig.CACertPath, logger, utils.ProxyFromEnvVars, inventory_client.DefaultRetryMinDelay,
+		inventory_client.DefaultRetryMaxDelay, maximumInventoryClientRetries, inventory_client.DefaultMinRetries)
+	if err != nil {
+		log.Fatalf("Failed to create inventory client %v", err)
+	}
+
+	rn := assistedinstallercontroller.NewRebootsNotifier(o, client, Options.ControllerConfig.NotifyNumReboots, logger)
+	defer rn.Finalize()
+	assistedController := assistedinstallercontroller.NewController(logger,
+		Options.ControllerConfig,
+		o,
+		client,
+		kc,
+		rn,
+	)
+
+	var wg sync.WaitGroup
+	mainContext, mainContextCancel := context.WithCancel(context.Background())
+
+	// No need to cancel with context, will finish quickly
+	// we should fix try to fix dns service issue as soon as possible
+	if !Options.ControllerConfig.DryRunEnabled {
+		// This check is unnecessary in dry run mode, and mocking for it is complicated
+		go assistedController.HackDNSAddressConflict(&wg)
+		wg.Add(1)
+	}
+
+	ephemeralService := common.EphemeralAssistedService(kc, logger)
+	var cluster *models.Cluster
+	var platformType models.PlatformType
+	removeUninitializedTaint := false
+	if ephemeralService {
+		if Options.ControllerConfig.ControlPlaneCount == 1 {
+			// When the agent-based installer installs a SNO cluster, assisted-service
+			// will never be reachable because it will not be running after the boostrap
+			// node reboots to become the SNO cluster. SetReadyState will never be
+			// able to get a connection to assisted-service in this circumstance.
+			//
+			// Using the k8s client to access the cluster can be done once the cluster is
+			// available.
+			logger.Warnf("cluster is SNO and assisted-service ephemeral, skipping access to assisted-service API")
+
+			wg.Add(1)
+			go assistedController.PostInstallConfigsK8sClient(mainContext, &wg, bootstrapKubeconfigForSNO)
+
+			waitForInstallationAgentBasedInstaller(mainContext, kc, logger, false, 0)
+			return
+		}
+		// With the agent-based installer, assisted-service runs on the bootstrap node.
+		// We do not need to wait for an extended amount of time to reach assisted-service
+		// because it should be running on the local network.
+		cluster = assistedController.SetReadyState(5 * time.Minute)
+		if cluster == nil {
+			// assisted-service may no longer be available after bootstrap node reboots
+			// and assisted-installer-controller is restarted. In this case, we try
+			// to determine the platform type by looking at the install-config stored
+			// in the cluster-config-v1 ConfigMap.
+			logger.Warnf("SetReadyState timed out fetching cluster from ephemeral assisted-service")
+			pt, err := common.GetPlatformTypeFromInstallConfig(kc, logger)
+			if err != nil {
+				logger.Warnf("error determining platform type from install-config: %v", err)
+			} else {
+				platformType = pt
+				logger.Infof("platform type from install-config: %v", platformType)
+			}
+		}
+	} else {
+		cluster = assistedController.SetReadyState(assistedinstallercontroller.WaitTimeout)
+		if cluster == nil {
+			logger.Fatal("Failed to retrieve cluster from assisted service")
+		}
+	}
+	if cluster != nil {
+		platformType = *cluster.Platform.Type
+	}
+	removeUninitializedTaint = common.RemoveUninitializedTaint(mainContext, client, kc, logger, platformType, Options.ControllerConfig.OpenshiftVersion, ephemeralService)
+	logger.Infof("Remove uninitialized taint: %v", removeUninitializedTaint)
+
+	// While adding new routine don't miss to add wg.add(1)
+	// without adding it will panic
+
+	defer func() {
+		// stop all go routines
+		mainContextCancel()
+		logger.Infof("Waiting for all go routines to finish")
+		wg.Wait()
+		logger.Infof("Finished all")
+	}()
+
+	go assistedController.WaitAndUpdateNodesStatus(mainContext, &wg, removeUninitializedTaint)
+	wg.Add(1)
+	if ephemeralService {
+		go assistedController.PostInstallConfigsK8sClient(mainContext, &wg, "")
+	} else {
+		go assistedController.PostInstallConfigs(mainContext, &wg)
+	}
+	wg.Add(1)
+
+	if cluster != nil && *cluster.Platform.Type == models.PlatformTypeBaremetal {
+		go assistedController.UpdateBMHs(mainContext, &wg)
+		wg.Add(1)
+	} else {
+		logger.Infof("Cluster platform is not %s, skipping BMH", models.PlatformTypeBaremetal)
+	}
+
+	go assistedController.UploadLogs(mainContext, &wg, ephemeralService)
+	wg.Add(1)
+
+	go assistedController.UpdateNodeLabels(mainContext, &wg)
+	wg.Add(1)
+
+	// monitoring installation by cluster status
+	if ephemeralService {
+		waitForInstallationAgentBasedInstaller(mainContext, kc, logger, removeUninitializedTaint, Options.ControllerConfig.ControlPlaneCount)
+	} else {
+		waitForInstallation(client, logger, assistedController)
+	}
+}
+
+// waitForInstallation monitor cluster status and is blocking main from cancelling all go routine s
+// if cluster status is (cancelled,installed) there is no need to continue and we will exit.
+// if cluster is in error, in addition to stop waiting we need to set error status to tell upload logs to send must-gather.
+// if we have maximumErrorsBeforeExit GetClusterNotFound/GetClusterUnauthorized errors in a row we force exiting controller
+func waitForInstallation(client inventory_client.InventoryClient, log logrus.FieldLogger, controller assistedinstallercontroller.Controller) {
+	log.Infof("monitor cluster installation status")
+	reqCtx := utils.GenerateRequestContext()
+	errCounter := 0
+
+	for {
+		time.Sleep(waitForInstallationInterval)
+		cluster, err := client.GetCluster(reqCtx, false)
+		if err != nil {
+			// In case cluster was deleted or controller is not authorised
+			// we should exit controller after maximumErrorsBeforeExit errors
+			// in case cluster was deleted we should exit immediately
+			switch err.(type) {
+			case *installer.V2GetClusterNotFound:
+				errCounter = errCounter + maximumErrorsBeforeExit
+				log.WithError(err).Errorf("Cluster was not found in inventory or user is not authorized")
+			case *installer.V2GetClusterUnauthorized:
+				errCounter++
+				log.WithError(err).Errorf("User is not authenticated to perform the operation")
+			}
+
+			// if we get maximumErrorsBeforeExit errors in a row
+			// there is no point to try to reach assisted service
+			// we should exit with 0 cause in case of another exit status
+			// job will restart assisted-controller.
+			if errCounter >= maximumErrorsBeforeExit {
+				log.Infof("Got more than %d errors from assisted service in a row, exiting", maximumErrorsBeforeExit)
+				exit(0)
+			}
+			continue
+		}
+		// reset error counter in case no error occurred
+		errCounter = 0
+		finished := didInstallationFinish(*cluster.Status, log, controller.GetStatus())
+		if finished {
+			return
+		}
+	}
+}
+
+// The agent-based installer version of waitForInstallation only uses the kubernetes
+// client to determine if the cluster installation has finished. It does not use
+// the inventory client because assisted-service is deployed on the bootstrap node
+// and when the bootstrap node reboots to join the cluster, assisted-service becomes
+// unavailable.
+//
+// When expectedNodes > 0, the function waits not only for ClusterVersion Available=True
+// but also for all expected nodes to join the cluster. This prevents the controller
+// from exiting before the rendezvous (bootstrap) node has rebooted and joined,
+// which is necessary because the controller's ApproveCsrs goroutine must keep
+// running to approve the rendezvous node's kubelet CSRs.
+func waitForInstallationAgentBasedInstaller(ctx context.Context, kubeClient k8s_client.K8SClient, log logrus.FieldLogger, removeUninitializedTaint bool, expectedNodes int) {
+	clusterVersionAvailable := false
+	ticker := time.NewTicker(waitForInstallationInterval)
+	defer ticker.Stop()
+	for {
+		if removeUninitializedTaint {
+			// After the boostrap node has rebooted, assisted-service becomes unavailable
+			// and nodes can no longer be untainted through
+			// assistedController.WaitAndUpdateNodesStatus(mainContext, &wg, removeUninitializedTaint).
+			// because the call to retrieve hosts (c.ic.GetHosts(ctxReq, log, ignoreStatuses))
+			// will fail immediately.
+			// Here we have an alternative mechanism to untaint nodes when
+			// assisted-service is no longer available.
+			nodes, err := kubeClient.ListNodes()
+			if err != nil {
+				log.WithError(err).Error("Failed to get list of nodes from k8s client")
+			}
+			for _, node := range nodes.Items {
+				if err := kubeClient.UntaintNode(node.Name); err != nil {
+					log.WithError(err).Errorf("Failed to remove uninitialized taint from node %s", node.Name)
+					continue
+				}
+			}
+		}
+		if !clusterVersionAvailable {
+			clusterVersion, err := kubeClient.GetClusterVersion()
+			if err != nil {
+				log.WithError(err).Error("Failed to get cluster version from k8s client")
+			} else {
+				for _, condition := range clusterVersion.Status.Conditions {
+					if condition.Type == "Available" && condition.Status == "True" {
+						clusterVersionAvailable = true
+						log.Info("ClusterVersion Available=True")
+						break
+					}
+				}
+			}
+		}
+		if clusterVersionAvailable {
+			if expectedNodes <= 0 {
+				return
+			}
+			nodes, err := kubeClient.ListNodesByRole("master")
+			if err != nil {
+				log.WithError(err).Errorf("Failed to list control-plane nodes while waiting for all nodes to join")
+			} else if len(nodes.Items) >= expectedNodes {
+				log.Infof("All expected control-plane nodes have joined the cluster (%d/%d)", len(nodes.Items), expectedNodes)
+				return
+			} else {
+				log.Infof("Waiting for all control-plane nodes to join the cluster (%d/%d)", len(nodes.Items), expectedNodes)
+			}
+		}
+		if !clusterVersionAvailable {
+			log.Infof("ClusterVersion Available!=True, sleeping %s", waitForInstallationInterval)
+		}
+		select {
+		case <-ctx.Done():
+			log.Info("Context cancelled, exiting waitForInstallationAgentBasedInstaller")
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func didInstallationFinish(clusterStatus string, log logrus.FieldLogger, status *assistedinstallercontroller.ControllerStatus) bool {
+	log.Info("Checking if the cluster installation finished...")
+	switch clusterStatus {
+	case models.ClusterStatusError:
+		log.Infof("Cluster installation failed.")
+		status.Error()
+		return true
+	case models.ClusterStatusCancelled:
+		log.Infof("Cluster installation aborted. Signal the status")
+		return true
+	case models.ClusterStatusInstalled:
+		log.Infof("Cluster installation successfully finished.")
+		return true
+	case models.ClusterStatusAddingHosts:
+		log.Infof("Cluster is day2")
+		return true
+	}
+	return false
+}
+
+func parsePullSecretToken(log logrus.FieldLogger, path string) (string, error) {
+	content, err := os.ReadFile(path)
+	ret := string(content)
+
+	if err != nil {
+		switch {
+		case os.IsNotExist(err):
+			log.Infof("Pull secret file %s does not exist, fall back to PULL_SECRET_TOKEN env variable", path)
+
+			ret = os.Getenv("PULL_SECRET_TOKEN")
+		default:
+			return "", fmt.Errorf("failed to read pull secret file %s: %w", path, err)
+		}
+	}
+
+	return strings.TrimSpace(ret), nil
+}

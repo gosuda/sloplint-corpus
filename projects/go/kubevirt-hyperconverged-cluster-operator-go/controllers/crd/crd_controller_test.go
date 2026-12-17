@@ -1,0 +1,225 @@
+package crd
+
+import (
+	"context"
+
+	"github.com/go-logr/logr"
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+
+	openshiftconfigv1 "github.com/openshift/api/config/v1"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/log/zap"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+
+	"github.com/kubevirt/hyperconverged-cluster-operator/controllers/commontestutils"
+	hcoutil "github.com/kubevirt/hyperconverged-cluster-operator/pkg/util"
+)
+
+// Mock TestRequest to simulate Reconcile() being called on an event for a watched resource
+var (
+	deschedulerRequest = reconcile.Request{
+		Name: hcoutil.DeschedulerCRDName,
+	}
+	otherRequest = reconcile.Request{
+		Name: "other",
+	}
+)
+
+var _ = Describe("CRDController", func() {
+
+	getClusterInfo := hcoutil.GetClusterInfo
+
+	Describe("Reconcile KubeDescheduler", func() {
+
+		Context("Descheduler CRD", func() {
+
+			externalClusterInfo := hcoutil.GetClusterInfo
+
+			logger := zap.New(zap.WriteTo(GinkgoWriter), zap.UseDevMode(true)).WithName("descheduler_controller_test")
+
+			BeforeEach(func() {
+				hcoutil.GetClusterInfo = getClusterInfo
+			})
+
+			AfterEach(func() {
+				hcoutil.GetClusterInfo = externalClusterInfo
+			})
+
+			clusterObjects := []client.Object{
+				&openshiftconfigv1.ClusterVersion{
+					Name: "version",
+					Spec: openshiftconfigv1.ClusterVersionSpec{
+						ClusterID: "clusterId",
+					},
+				},
+				&openshiftconfigv1.Infrastructure{
+					Name: "cluster",
+					Status: openshiftconfigv1.InfrastructureStatus{
+						ControlPlaneTopology:   openshiftconfigv1.HighlyAvailableTopologyMode,
+						InfrastructureTopology: openshiftconfigv1.HighlyAvailableTopologyMode,
+						PlatformStatus: &openshiftconfigv1.PlatformStatus{
+							Type: "mocked",
+						},
+					},
+				},
+				&openshiftconfigv1.Ingress{
+					Name: "cluster",
+					Spec: openshiftconfigv1.IngressSpec{
+						Domain: "domain",
+					},
+				},
+				&openshiftconfigv1.DNS{
+					Name: "cluster",
+					Spec: openshiftconfigv1.DNSSpec{
+						BaseDomain: commontestutils.BaseDomain,
+					},
+				},
+				&openshiftconfigv1.Network{
+					Name: "cluster",
+					Status: openshiftconfigv1.NetworkStatus{
+						ClusterNetwork: []openshiftconfigv1.ClusterNetworkEntry{
+							{
+								CIDR: "10.128.0.0/14",
+							},
+						},
+					},
+				},
+				&openshiftconfigv1.APIServer{
+					Name: "cluster",
+					Spec: openshiftconfigv1.APIServerSpec{},
+				},
+			}
+
+			It("Should trigger a restart of the operator if KubeDescheduler was not there and it appeared", func(ctx context.Context) {
+				ctx = logr.NewContext(ctx, GinkgoLogr)
+				cl := commontestutils.InitClient(clusterObjects)
+				Expect(hcoutil.GetClusterInfo().Init(ctx, cl, logger)).To(Succeed())
+
+				Expect(hcoutil.GetClusterInfo().IsDeschedulerAvailable()).To(BeFalse(), "KubeDescheduler is not installed")
+				Expect(hcoutil.GetClusterInfo().IsDeschedulerCRDDeployed(ctx, cl)).To(BeFalse(), "KubeDescheduler is not installed")
+
+				testCh := make(chan struct{}, 1)
+
+				r := &ReconcileCRD{
+					client:       cl,
+					restartCh:    testCh,
+					eventEmitter: commontestutils.NewEventEmitterMock(),
+				}
+
+				deschedulerCRD := &apiextensionsv1.CustomResourceDefinition{
+					Name: hcoutil.DeschedulerCRDName,
+				}
+
+				err := cl.Create(ctx, deschedulerCRD)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(hcoutil.GetClusterInfo().IsDeschedulerAvailable()).To(BeFalse(), "When the operator started the KubeDescheduler wasn't available")
+				Expect(hcoutil.GetClusterInfo().IsDeschedulerCRDDeployed(ctx, cl)).To(BeTrue(), "KubeDescheduler is now installed")
+
+				res, err := r.Reconcile(context.Background(), deschedulerRequest)
+				Expect(err).ToNot(HaveOccurred())
+				Expect(res.IsZero()).To(BeTrue())
+				Expect(res).To(Equal(reconcile.Result{}))
+				Eventually(testCh).Should(Receive())
+
+			})
+
+			It("Should not trigger a restart of the operator if KubeDescheduler was not there and another CRD appeared", func(ctx context.Context) {
+				ctx = logr.NewContext(ctx, GinkgoLogr)
+
+				cl := commontestutils.InitClient(clusterObjects)
+				Expect(hcoutil.GetClusterInfo().Init(ctx, cl, logger)).To(Succeed())
+
+				Expect(hcoutil.GetClusterInfo().IsDeschedulerAvailable()).To(BeFalse(), "KubeDescheduler is not installed")
+				Expect(hcoutil.GetClusterInfo().IsDeschedulerCRDDeployed(ctx, cl)).To(BeFalse(), "KubeDescheduler is not installed")
+
+				testCh := make(chan struct{}, 1)
+
+				r := &ReconcileCRD{
+					client:       cl,
+					restartCh:    testCh,
+					eventEmitter: commontestutils.NewEventEmitterMock(),
+				}
+
+				Expect(hcoutil.GetClusterInfo().IsDeschedulerAvailable()).To(BeFalse(), "When the operator started the KubeDescheduler wasn't available")
+				Expect(hcoutil.GetClusterInfo().IsDeschedulerCRDDeployed(ctx, cl)).To(BeFalse(), "KubeDescheduler is still not installed")
+
+				res, err := r.Reconcile(ctx, otherRequest)
+				Expect(err).ToNot(HaveOccurred())
+				Expect(res.IsZero()).To(BeTrue())
+				Expect(res).To(Equal(reconcile.Result{}))
+				Consistently(testCh).ShouldNot(Receive())
+
+			})
+
+			It("Should not trigger a restart of the operator if KubeDescheduler was already there and its CRD got updated", func(ctx context.Context) {
+				ctx = logr.NewContext(ctx, GinkgoLogr)
+
+				deschedulerCRD := &apiextensionsv1.CustomResourceDefinition{
+					Name: hcoutil.DeschedulerCRDName,
+				}
+				clusterObjects := append(clusterObjects, deschedulerCRD)
+
+				cl := commontestutils.InitClient(clusterObjects)
+				Expect(hcoutil.GetClusterInfo().Init(ctx, cl, logger)).To(Succeed())
+
+				Expect(hcoutil.GetClusterInfo().IsDeschedulerAvailable()).To(BeTrue(), "KubeDescheduler is alredy installed")
+				Expect(hcoutil.GetClusterInfo().IsDeschedulerCRDDeployed(ctx, cl)).To(BeTrue(), "KubeDescheduler is already installed")
+
+				testCh := make(chan struct{}, 1)
+
+				r := &ReconcileCRD{
+					client:       cl,
+					restartCh:    testCh,
+					eventEmitter: commontestutils.NewEventEmitterMock(),
+				}
+
+				Expect(hcoutil.GetClusterInfo().IsDeschedulerAvailable()).To(BeTrue(), "When the operator started the KubeDescheduler was already available")
+				Expect(hcoutil.GetClusterInfo().IsDeschedulerCRDDeployed(ctx, cl)).To(BeTrue(), "KubeDescheduler is already installed")
+
+				res, err := r.Reconcile(ctx, deschedulerRequest)
+				Expect(err).ToNot(HaveOccurred())
+				Expect(res.IsZero()).To(BeTrue())
+				Expect(res).To(Equal(reconcile.Result{}))
+				Consistently(testCh).ShouldNot(Receive())
+
+			})
+
+			It("Should not trigger a restart of the operator if KubeDescheduler was already there and another CRD got updated", func(ctx context.Context) {
+				ctx = logr.NewContext(ctx, GinkgoLogr)
+
+				deschedulerCRD := &apiextensionsv1.CustomResourceDefinition{
+					Name: hcoutil.DeschedulerCRDName,
+				}
+				clusterObjects := append(clusterObjects, deschedulerCRD)
+
+				cl := commontestutils.InitClient(clusterObjects)
+				Expect(hcoutil.GetClusterInfo().Init(ctx, cl, logger)).To(Succeed())
+
+				Expect(hcoutil.GetClusterInfo().IsDeschedulerAvailable()).To(BeTrue(), "KubeDescheduler is alredy installed")
+				Expect(hcoutil.GetClusterInfo().IsDeschedulerCRDDeployed(ctx, cl)).To(BeTrue(), "KubeDescheduler is already installed")
+
+				testCh := make(chan struct{}, 1)
+
+				r := &ReconcileCRD{
+					client:       cl,
+					restartCh:    testCh,
+					eventEmitter: commontestutils.NewEventEmitterMock(),
+				}
+
+				Expect(hcoutil.GetClusterInfo().IsDeschedulerAvailable()).To(BeTrue(), "When the operator started the KubeDescheduler was already available")
+				Expect(hcoutil.GetClusterInfo().IsDeschedulerCRDDeployed(ctx, cl)).To(BeTrue(), "KubeDescheduler is already installed")
+
+				res, err := r.Reconcile(ctx, otherRequest)
+				Expect(err).ToNot(HaveOccurred())
+				Expect(res.IsZero()).To(BeTrue())
+				Expect(res).To(Equal(reconcile.Result{}))
+				Consistently(testCh).ShouldNot(Receive())
+
+			})
+
+		})
+
+	})
+})

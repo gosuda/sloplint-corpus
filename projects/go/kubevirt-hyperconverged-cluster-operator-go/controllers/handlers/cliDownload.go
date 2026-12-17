@@ -1,0 +1,232 @@
+package handlers
+
+import (
+	"errors"
+	"reflect"
+	"strconv"
+	"sync"
+
+	consolev1 "github.com/openshift/api/console/v1"
+	routev1 "github.com/openshift/api/route/v1"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/intstr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	hcov1 "github.com/kubevirt/hyperconverged-cluster-operator/api/v1"
+	"github.com/kubevirt/hyperconverged-cluster-operator/controllers/common"
+	"github.com/kubevirt/hyperconverged-cluster-operator/controllers/operands"
+	"github.com/kubevirt/hyperconverged-cluster-operator/pkg/downloadhost"
+	"github.com/kubevirt/hyperconverged-cluster-operator/pkg/util"
+)
+
+const (
+	descriptionText = "The virtctl client is a supplemental command-line utility for managing virtualization resources from the command line."
+	displayName     = "virtctl - KubeVirt command line interface"
+)
+
+// **** Handler for ConsoleCliDownload ****
+func NewCliDownloadHandler(Client client.Client, Scheme *runtime.Scheme) *operands.GenericOperand {
+	return operands.NewGenericOperand(Client, Scheme, "ConsoleCLIDownload", &cliDownloadHooks{}, false)
+}
+
+type cliDownloadHooks struct{}
+
+func (*cliDownloadHooks) GetFullCr(_ *hcov1.HyperConverged) (client.Object, error) {
+	return NewConsoleCLIDownload(), nil
+}
+
+func (*cliDownloadHooks) GetEmptyCr() client.Object {
+	return &consolev1.ConsoleCLIDownload{}
+}
+
+func (*cliDownloadHooks) UpdateCR(req *common.HcoRequest, Client client.Client, exists runtime.Object, required runtime.Object) (bool, bool, error) {
+	ccd, ok1 := required.(*consolev1.ConsoleCLIDownload)
+	found, ok2 := exists.(*consolev1.ConsoleCLIDownload)
+	if !ok1 || !ok2 {
+		return false, false, errors.New("can't convert to ConsoleCLIDownload")
+	}
+	if !reflect.DeepEqual(found.Spec, ccd.Spec) ||
+		!util.CompareLabels(ccd, found) {
+		if req.HCOTriggered {
+			req.Logger.Info("Updating existing ConsoleCLIDownload's Spec to new opinionated values")
+		} else {
+			req.Logger.Info("Reconciling an externally updated ConsoleCLIDownload's Spec to its opinionated values")
+		}
+		util.MergeLabels(&ccd.ObjectMeta, &found.ObjectMeta)
+		ccd.Spec.DeepCopyInto(&found.Spec)
+		err := Client.Update(req.Ctx, found)
+		if err != nil {
+			return false, false, err
+		}
+		return true, !req.HCOTriggered, nil
+	}
+	return false, false, nil
+}
+
+func NewConsoleCLIDownload() *consolev1.ConsoleCLIDownload {
+	host := string(downloadhost.Get().CurrentHost)
+	baseURL := "https://" + host
+
+	return &consolev1.ConsoleCLIDownload{
+		Name:   "virtctl-clidownloads-" + util.HyperConvergedName,
+		Labels: operands.GetLabels(util.AppComponentCompute),
+
+		Spec: consolev1.ConsoleCLIDownloadSpec{
+			Description: descriptionText,
+			DisplayName: displayName,
+			Links: []consolev1.CLIDownloadLink{
+				{
+					Href: baseURL + "/amd64/linux/virtctl.tar.gz",
+					Text: "Download virtctl for Linux for x86_64",
+				},
+				{
+					Href: baseURL + "/arm64/linux/virtctl.tar.gz",
+					Text: "Download virtctl for Linux for ARM 64",
+				},
+				{
+					Href: baseURL + "/s390x/linux/virtctl.tar.gz",
+					Text: "Download virtctl for Linux for IBM Z",
+				},
+				{
+					Href: baseURL + "/amd64/mac/virtctl.zip",
+					Text: "Download virtctl for Mac for x86_64",
+				},
+				{
+					Href: baseURL + "/arm64/mac/virtctl.zip",
+					Text: "Download virtctl for Mac for ARM 64",
+				},
+				{
+					Href: baseURL + "/amd64/windows/virtctl.zip",
+					Text: "Download virtctl for Windows for x86_64",
+				},
+				{
+					Href: baseURL + "/arm64/windows/virtctl.zip",
+					Text: "Download virtctl for Windows for ARM 64",
+				},
+			},
+		},
+	}
+}
+
+// **** Handler for Service ****
+
+// NewCliDownloadsService creates a service object for the CLI downloads
+func NewCliDownloadsService() *corev1.Service {
+	return &corev1.Service{
+		Name:      downloadhost.CLIDownloadsServiceName,
+		Namespace: util.GetOperatorNamespaceFromEnv(),
+		Labels:    operands.GetLabels(util.AppComponentCompute),
+		Spec: corev1.ServiceSpec{
+			Selector: map[string]string{
+				"name": downloadhost.CLIDownloadsServiceName,
+			},
+			Ports: []corev1.ServicePort{
+				{
+					Name:       strconv.Itoa(int(util.CliDownloadsServerPort)),
+					Port:       util.CliDownloadsServerPort,
+					Protocol:   corev1.ProtocolTCP,
+					TargetPort: intstr.FromInt32(util.CliDownloadsServerPort),
+				},
+			},
+		},
+	}
+}
+
+func NewCliDownloadsRouteHandler(Client client.Client, Scheme *runtime.Scheme) *operands.GenericOperand {
+	return operands.NewGenericOperand(Client, Scheme, "Route", &cliDownloadsRouteHooks{Mutex: &sync.Mutex{}}, true)
+}
+
+type cliDownloadsRouteHooks struct {
+	*sync.Mutex
+	route *routev1.Route
+}
+
+func (h cliDownloadsRouteHooks) GetFullCr(_ *hcov1.HyperConverged) (client.Object, error) {
+	h.Lock()
+	defer h.Unlock()
+
+	if h.route == nil {
+		h.route = NewCliDownloadsRoute()
+	}
+
+	return h.route.DeepCopy(), nil
+}
+
+func (h cliDownloadsRouteHooks) Reset() {
+	h.Lock()
+	defer h.Unlock()
+
+	h.route = nil
+}
+
+func (cliDownloadsRouteHooks) GetEmptyCr() client.Object {
+	return &routev1.Route{}
+}
+
+func (cliDownloadsRouteHooks) UpdateCR(req *common.HcoRequest, Client client.Client, exists runtime.Object, required runtime.Object) (bool, bool, error) {
+	route, ok1 := required.(*routev1.Route)
+	found, ok2 := exists.(*routev1.Route)
+	if !ok1 || !ok2 {
+		return false, false, errors.New("can't convert to Route")
+	}
+	if !hasRouteRightFields(found, route) {
+		if req.HCOTriggered {
+			req.Logger.Info("Updating existing Route Spec to new opinionated values")
+		} else {
+			req.Logger.Info("Reconciling an externally updated Route Spec to its opinionated values")
+		}
+		util.MergeLabels(&route.ObjectMeta, &found.ObjectMeta)
+		route.Spec.DeepCopyInto(&found.Spec)
+		err := Client.Update(req.Ctx, found)
+		if err != nil {
+			return false, false, err
+		}
+		return true, !req.HCOTriggered, nil
+	}
+	return false, false, nil
+}
+
+func NewCliDownloadsRoute() *routev1.Route {
+	host := downloadhost.Get()
+
+	route := &routev1.Route{
+		Name:      downloadhost.CLIDownloadsServiceName,
+		Namespace: util.GetOperatorNamespaceFromEnv(),
+		Labels:    operands.GetLabels(util.AppComponentCompute),
+		Spec: routev1.RouteSpec{
+			Host: string(downloadhost.Get().CurrentHost),
+			Port: &routev1.RoutePort{
+				TargetPort: intstr.IntOrString{IntVal: util.CliDownloadsServerPort},
+			},
+			TLS: &routev1.TLSConfig{
+				Termination:                   routev1.TLSTerminationEdge,
+				InsecureEdgeTerminationPolicy: routev1.InsecureEdgeTerminationPolicyRedirect,
+			},
+			To: routev1.RouteTargetReference{
+				Kind:   "Service",
+				Name:   downloadhost.CLIDownloadsServiceName,
+				Weight: new(int32(100)),
+			},
+		},
+	}
+
+	if len(host.Cert) > 0 && len(host.Key) > 0 {
+		route.Spec.TLS.Certificate = host.Cert
+		route.Spec.TLS.Key = host.Key
+	}
+
+	return route
+}
+
+// We need to check only certain fields of Route object. Since there
+// are some fields in the Spec that are set by k8s like "host". When
+// we compare current spec with expected spec by using reflect.DeepEqual, it
+// never returns true.
+func hasRouteRightFields(found *routev1.Route, required *routev1.Route) bool {
+	return reflect.DeepEqual(found.Labels, required.Labels) &&
+		reflect.DeepEqual(found.Spec.Port, required.Spec.Port) &&
+		reflect.DeepEqual(found.Spec.TLS, required.Spec.TLS) &&
+		reflect.DeepEqual(found.Spec.To, required.Spec.To) &&
+		found.Spec.Host == required.Spec.Host
+}

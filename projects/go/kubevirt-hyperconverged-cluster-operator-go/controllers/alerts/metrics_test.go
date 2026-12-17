@@ -1,0 +1,1155 @@
+package alerts
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"testing"
+
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+	"github.com/onsi/gomega/gstruct"
+	monitoringv1 "github.com/prometheus-operator/prometheus-operator/pkg/apis/monitoring/v1"
+	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	"github.com/kubevirt/hyperconverged-cluster-operator/controllers/common"
+	"github.com/kubevirt/hyperconverged-cluster-operator/controllers/commontestutils"
+	"github.com/kubevirt/hyperconverged-cluster-operator/pkg/monitoring/hyperconverged/metrics"
+	"github.com/kubevirt/hyperconverged-cluster-operator/pkg/monitoring/hyperconverged/rules"
+	fakeownresources "github.com/kubevirt/hyperconverged-cluster-operator/pkg/ownresources/fake"
+	hcoutil "github.com/kubevirt/hyperconverged-cluster-operator/pkg/util"
+	fakeclusterinfo "github.com/kubevirt/hyperconverged-cluster-operator/pkg/util/fake/clusterinfo"
+)
+
+func TestAlerts(t *testing.T) {
+	RegisterFailHandler(Fail)
+	RunSpecs(t, "Alerts Suite")
+}
+
+var _ = Describe("alert tests", func() {
+	var (
+		ci            = fakeclusterinfo.New(fakeclusterinfo.WithIsOpenshift(false))
+		ee            = commontestutils.NewEventEmitterMock()
+		ns            *corev1.Namespace
+		req           *common.HcoRequest
+		currentMetric float64
+		deploymentRef metav1.OwnerReference
+	)
+
+	BeforeEach(func() {
+		origNS, nsVarExists := os.LookupEnv(hcoutil.OperatorNamespaceEnv)
+		Expect(os.Setenv(hcoutil.OperatorNamespaceEnv, commontestutils.Namespace)).To(Succeed())
+
+		fakeownresources.OLMV0OwnResourcesMock()
+		deploymentRef = fakeownresources.GetFakeDeploymentRef()
+
+		ee.Reset()
+		ns = &corev1.Namespace{
+			Name: commontestutils.Namespace,
+		}
+
+		req = commontestutils.NewReq(nil)
+
+		DeferCleanup(func() {
+			fakeownresources.ResetOwnResources()
+
+			if nsVarExists {
+				Expect(os.Setenv(hcoutil.OperatorNamespaceEnv, origNS)).To(Succeed())
+			} else {
+				Expect(os.Unsetenv(hcoutil.OperatorNamespaceEnv)).To(Succeed())
+			}
+		})
+	})
+
+	Context("test reconciler", func() {
+
+		expectedEvents := []commontestutils.MockEvent{
+			{
+				EventType: corev1.EventTypeNormal,
+				Reason:    "Created",
+				Msg:       "Created PrometheusRule " + ruleName,
+			},
+			{
+				EventType: corev1.EventTypeNormal,
+				Reason:    "Created",
+				Msg:       "Created Role " + roleName,
+			},
+			{
+				EventType: corev1.EventTypeNormal,
+				Reason:    "Created",
+				Msg:       "Created RoleBinding " + roleName,
+			},
+			{
+				EventType: corev1.EventTypeNormal,
+				Reason:    "Created",
+				Msg:       "Created ServiceMonitor " + serviceMonitorName,
+			},
+		}
+
+		It("should create all the resources if missing", func() {
+			cl := commontestutils.InitClient([]client.Object{ns})
+			r := NewMonitoringReconciler(ci, cl, ee, commontestutils.GetScheme())
+
+			Expect(r.Reconcile(req, false)).To(Succeed())
+
+			pr := &monitoringv1.PrometheusRule{}
+			Expect(cl.Get(context.Background(), client.ObjectKey{Namespace: r.namespace, Name: ruleName}, pr)).To(Succeed())
+			sm := &monitoringv1.ServiceMonitor{}
+			Expect(cl.Get(context.Background(), client.ObjectKey{Namespace: r.namespace, Name: serviceMonitorName}, sm)).To(Succeed())
+			role := &rbacv1.Role{}
+			Expect(cl.Get(context.Background(), client.ObjectKey{Namespace: r.namespace, Name: roleName}, role)).To(Succeed())
+			rb := &rbacv1.RoleBinding{}
+			Expect(cl.Get(context.Background(), client.ObjectKey{Namespace: r.namespace, Name: roleName}, rb)).To(Succeed())
+
+			hco := commontestutils.NewHco()
+			req = commontestutils.NewReq(hco)
+			Expect(r.UpdateRelatedObjects(req)).To(Succeed())
+			Expect(req.StatusDirty).To(BeTrue())
+			Expect(hco.Status.RelatedObjects).To(HaveLen(5))
+
+			Expect(ee.CheckEvents(expectedEvents)).To(BeTrue())
+		})
+
+		It("should fail on error", func() {
+			cl := commontestutils.InitClient([]client.Object{ns})
+			fakeError := fmt.Errorf("fake error")
+			cl.InitiateCreateErrors(func(obj client.Object) error {
+				if obj.GetObjectKind().GroupVersionKind().Kind == "Role" {
+					return fakeError
+				}
+				return nil
+			})
+			r := NewMonitoringReconciler(ci, cl, ee, commontestutils.GetScheme())
+
+			err := r.Reconcile(req, false)
+			Expect(err).To(MatchError(fakeError))
+		})
+
+		It("in K8s: should recreate Secret, and delete ServiceMonitor, if token is changed", func(ctx context.Context) {
+			cl := commontestutils.InitClient([]client.Object{ns})
+			r := NewMonitoringReconciler(ci, cl, ee, commontestutils.GetScheme())
+
+			Expect(r.Reconcile(req, false)).To(Succeed())
+
+			// Secret
+			sec := &corev1.Secret{}
+			Expect(cl.Get(ctx, client.ObjectKey{Namespace: commontestutils.Namespace, Name: secretName}, sec)).To(Succeed())
+			Expect(sec.StringData).To(HaveKey("token"))
+
+			origToken := sec.StringData["token"]
+			sec.StringData["token"] = "some-wrong-token"
+			Expect(cl.Update(ctx, sec)).To(Succeed())
+
+			newSec := &corev1.Secret{}
+			Expect(cl.Get(ctx, client.ObjectKey{Namespace: commontestutils.Namespace, Name: secretName}, newSec)).To(Succeed())
+			Expect(newSec.StringData).To(HaveKey("token"))
+			Expect(newSec.StringData["token"]).To(Equal("some-wrong-token"))
+
+			// Reconcile should delete the old secret and create a new one
+			Expect(r.Reconcile(req, false)).To(Succeed())
+
+			newSec = &corev1.Secret{}
+			Expect(cl.Get(ctx, client.ObjectKey{Namespace: commontestutils.Namespace, Name: secretName}, newSec)).To(Succeed())
+			Expect(newSec.StringData).To(HaveKey("token"))
+			Expect(newSec.StringData["token"]).To(Equal(origToken))
+
+			newSM := &monitoringv1.ServiceMonitor{}
+			Expect(cl.Get(ctx, client.ObjectKey{Namespace: commontestutils.Namespace, Name: serviceMonitorName}, newSM)).To(MatchError(apierrors.IsNotFound, "not found error"))
+
+			Expect(r.Reconcile(req, false)).To(Succeed())
+			newSM = &monitoringv1.ServiceMonitor{}
+			Expect(cl.Get(ctx, client.ObjectKey{Namespace: commontestutils.Namespace, Name: serviceMonitorName}, newSM)).To(Succeed())
+		})
+
+		It("in openshift: should not recreate Secret, and delete ServiceMonitor, if token is changed", func(ctx context.Context) {
+			cl := commontestutils.InitClient([]client.Object{ns})
+			openshiftCI := fakeclusterinfo.New(fakeclusterinfo.WithIsOpenshift(true))
+			r := NewMonitoringReconciler(openshiftCI, cl, ee, commontestutils.GetScheme())
+
+			Expect(r.Reconcile(req, false)).To(Succeed())
+
+			const secretContent = "some-wrong-token"
+			// Secret
+			sec := &corev1.Secret{}
+			Expect(cl.Get(ctx, client.ObjectKey{Namespace: commontestutils.Namespace, Name: secretName}, sec)).To(MatchError(apierrors.IsNotFound, "not found error"))
+			sec = newSecret(commontestutils.Namespace, fakeownresources.GetFakeDeploymentRef(), secretContent)
+			Expect(cl.Create(ctx, sec)).To(Succeed())
+
+			newSec := &corev1.Secret{}
+			Expect(cl.Get(ctx, client.ObjectKey{Namespace: commontestutils.Namespace, Name: secretName}, newSec)).To(Succeed())
+			Expect(newSec.StringData).To(HaveKey("token"))
+			Expect(newSec.StringData["token"]).To(Equal(secretContent))
+
+			// Reconcile ignore the secret in OpenShift
+			Expect(r.Reconcile(req, false)).To(Succeed())
+
+			newSec = &corev1.Secret{}
+			Expect(cl.Get(ctx, client.ObjectKey{Namespace: commontestutils.Namespace, Name: secretName}, newSec)).To(Succeed())
+			Expect(newSec.StringData).To(HaveKey("token"))
+			Expect(newSec.StringData["token"]).To(Equal(secretContent), "should ignore the secret in OpenShift")
+
+			newSM := &monitoringv1.ServiceMonitor{}
+			Expect(cl.Get(ctx, client.ObjectKey{Namespace: commontestutils.Namespace, Name: serviceMonitorName}, newSM)).To(Succeed(), "should not delete the ServiceMonitor")
+		})
+	})
+
+	Context("test PrometheusRule", func() {
+		BeforeEach(func() {
+			currentMetric, _ = metrics.GetOverwrittenModificationsCount(monitoringv1.PrometheusRuleKind, ruleName)
+
+			err := rules.SetupRules()
+			Expect(err).ToNot(HaveOccurred())
+		})
+
+		AfterEach(func() {
+			err := os.Unsetenv(runbookURLTemplateEnv)
+			Expect(err).ToNot(HaveOccurred())
+		})
+
+		expectedEvents := []commontestutils.MockEvent{
+			{
+				EventType: corev1.EventTypeNormal,
+				Reason:    "Updated",
+				Msg:       "Updated PrometheusRule " + ruleName,
+			},
+		}
+
+		It("should update the labels if modified", func() {
+			existRule, err := rules.BuildPrometheusRule(commontestutils.Namespace, deploymentRef)
+			Expect(err).ToNot(HaveOccurred())
+			existRule.Labels = map[string]string{
+				"wrongKey1": "wrongValue1",
+				"wrongKey2": "wrongValue2",
+				"wrongKey3": "wrongValue3",
+			}
+
+			cl := commontestutils.InitClient([]client.Object{ns, existRule})
+			r := NewMonitoringReconciler(ci, cl, ee, commontestutils.GetScheme())
+
+			Expect(r.Reconcile(req, false)).To(Succeed())
+			pr := &monitoringv1.PrometheusRule{}
+			Expect(cl.Get(context.Background(), client.ObjectKey{Namespace: r.namespace, Name: ruleName}, pr)).To(Succeed())
+
+			Expect(pr.Labels).To(gstruct.MatchKeys(gstruct.IgnoreExtras, commontestutils.KeysFromSSMap(hcoutil.GetLabels(hcoutil.HyperConvergedName, hcoutil.AppComponentMonitoring))))
+			Expect(ee.CheckEvents(expectedEvents)).To(BeTrue())
+			Expect(metrics.GetOverwrittenModificationsCount(monitoringv1.PrometheusRuleKind, ruleName)).To(BeEquivalentTo(currentMetric))
+		})
+
+		It("should add the labels if it's missing", func() {
+			existRule, err := rules.BuildPrometheusRule(commontestutils.Namespace, deploymentRef)
+			Expect(err).ToNot(HaveOccurred())
+			existRule.Labels = nil
+
+			cl := commontestutils.InitClient([]client.Object{ns, existRule})
+			r := NewMonitoringReconciler(ci, cl, ee, commontestutils.GetScheme())
+
+			Expect(r.Reconcile(req, false)).To(Succeed())
+			pr := &monitoringv1.PrometheusRule{}
+			Expect(cl.Get(context.Background(), client.ObjectKey{Namespace: r.namespace, Name: ruleName}, pr)).To(Succeed())
+
+			Expect(pr.Labels).To(Equal(hcoutil.GetLabels(hcoutil.HyperConvergedName, hcoutil.AppComponentMonitoring)))
+			Expect(ee.CheckEvents(expectedEvents)).To(BeTrue())
+			Expect(metrics.GetOverwrittenModificationsCount(monitoringv1.PrometheusRuleKind, ruleName)).To(BeEquivalentTo(currentMetric))
+		})
+
+		It("should update the referenceOwner if modified", func() {
+			owner := metav1.OwnerReference{
+				APIVersion:         "wrongAPIVersion",
+				Kind:               "wrongKind",
+				Name:               "wrongName",
+				Controller:         new(true),
+				BlockOwnerDeletion: new(true),
+				UID:                "0987654321",
+			}
+			existRule, err := rules.BuildPrometheusRule(commontestutils.Namespace, owner)
+			Expect(err).ToNot(HaveOccurred())
+			cl := commontestutils.InitClient([]client.Object{ns, existRule})
+			r := NewMonitoringReconciler(ci, cl, ee, commontestutils.GetScheme())
+
+			Expect(r.Reconcile(req, false)).To(Succeed())
+			pr := &monitoringv1.PrometheusRule{}
+			Expect(cl.Get(context.Background(), client.ObjectKey{Namespace: r.namespace, Name: ruleName}, pr)).To(Succeed())
+
+			Expect(pr.OwnerReferences).To(HaveLen(1))
+			Expect(pr.OwnerReferences[0]).To(Equal(deploymentRef))
+
+			Expect(ee.CheckEvents(expectedEvents)).To(BeTrue())
+			Expect(metrics.GetOverwrittenModificationsCount(monitoringv1.PrometheusRuleKind, ruleName)).To(BeEquivalentTo(currentMetric))
+		})
+
+		It("should update the referenceOwner if modified; not HCO triggered", func() {
+
+			req.HCOTriggered = false
+			owner := metav1.OwnerReference{
+				APIVersion:         "wrongAPIVersion",
+				Kind:               "wrongKind",
+				Name:               "wrongName",
+				Controller:         new(true),
+				BlockOwnerDeletion: new(true),
+				UID:                "0987654321",
+			}
+			existRule, err := rules.BuildPrometheusRule(commontestutils.Namespace, owner)
+			Expect(err).ToNot(HaveOccurred())
+			cl := commontestutils.InitClient([]client.Object{ns, existRule})
+			r := NewMonitoringReconciler(ci, cl, ee, commontestutils.GetScheme())
+
+			Expect(r.Reconcile(req, false)).To(Succeed())
+			pr := &monitoringv1.PrometheusRule{}
+			Expect(cl.Get(context.Background(), client.ObjectKey{Namespace: r.namespace, Name: ruleName}, pr)).To(Succeed())
+
+			Expect(pr.OwnerReferences).To(HaveLen(1))
+			Expect(pr.OwnerReferences[0]).To(Equal(deploymentRef))
+
+			overrideExpectedEvents := []commontestutils.MockEvent{
+				{
+					EventType: corev1.EventTypeWarning,
+					Reason:    "Overwritten",
+					Msg:       "Overwritten PrometheusRule " + ruleName,
+				},
+			}
+
+			Expect(ee.CheckEvents(overrideExpectedEvents)).To(BeTrue())
+			Expect(metrics.GetOverwrittenModificationsCount(monitoringv1.PrometheusRuleKind, ruleName)).To(BeEquivalentTo(currentMetric + 1))
+		})
+
+		It("should update the referenceOwner if missing", func() {
+			owner := metav1.OwnerReference{}
+			existRule, err := rules.BuildPrometheusRule(commontestutils.Namespace, owner)
+			Expect(err).ToNot(HaveOccurred())
+			existRule.OwnerReferences = nil
+			cl := commontestutils.InitClient([]client.Object{ns, existRule})
+			r := NewMonitoringReconciler(ci, cl, ee, commontestutils.GetScheme())
+
+			Expect(r.Reconcile(req, false)).To(Succeed())
+			pr := &monitoringv1.PrometheusRule{}
+			Expect(cl.Get(context.Background(), client.ObjectKey{Namespace: r.namespace, Name: ruleName}, pr)).To(Succeed())
+
+			Expect(pr.OwnerReferences).To(HaveLen(1))
+			Expect(pr.OwnerReferences[0]).To(Equal(deploymentRef))
+
+			Expect(ee.CheckEvents(expectedEvents)).To(BeTrue())
+			Expect(metrics.GetOverwrittenModificationsCount(monitoringv1.PrometheusRuleKind, ruleName)).To(BeEquivalentTo(currentMetric))
+		})
+
+		It("should update the spec if modified", func() {
+			existRule, err := rules.BuildPrometheusRule(commontestutils.Namespace, deploymentRef)
+			Expect(err).ToNot(HaveOccurred())
+
+			existRule.Spec.Groups[1].Rules = []monitoringv1.Rule{
+				existRule.Spec.Groups[1].Rules[0],
+				existRule.Spec.Groups[1].Rules[2],
+				existRule.Spec.Groups[1].Rules[3],
+			}
+			// modify the first rule
+			existRule.Spec.Groups[1].Rules[0].Alert = "modified alert"
+
+			cl := commontestutils.InitClient([]client.Object{ns, existRule})
+			r := NewMonitoringReconciler(ci, cl, ee, commontestutils.GetScheme())
+
+			Expect(r.Reconcile(req, false)).To(Succeed())
+			pr := &monitoringv1.PrometheusRule{}
+			Expect(cl.Get(context.Background(), client.ObjectKey{Namespace: r.namespace, Name: ruleName}, pr)).To(Succeed())
+			newRule, err := rules.BuildPrometheusRule(commontestutils.Namespace, deploymentRef)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(pr.Spec).To(Equal(newRule.Spec))
+
+			Expect(ee.CheckEvents(expectedEvents)).To(BeTrue())
+			Expect(metrics.GetOverwrittenModificationsCount(monitoringv1.PrometheusRuleKind, ruleName)).To(BeEquivalentTo(currentMetric))
+		})
+
+		It("should update the spec if it's missing", func() {
+			existRule, err := rules.BuildPrometheusRule(commontestutils.Namespace, deploymentRef)
+			Expect(err).ToNot(HaveOccurred())
+
+			existRule.Spec = monitoringv1.PrometheusRuleSpec{}
+
+			cl := commontestutils.InitClient([]client.Object{ns, existRule})
+			r := NewMonitoringReconciler(ci, cl, ee, commontestutils.GetScheme())
+
+			Expect(r.Reconcile(req, false)).To(Succeed())
+			pr := &monitoringv1.PrometheusRule{}
+			Expect(cl.Get(context.Background(), client.ObjectKey{Namespace: r.namespace, Name: ruleName}, pr)).To(Succeed())
+			newRule, err := rules.BuildPrometheusRule(commontestutils.Namespace, deploymentRef)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(pr.Spec).To(Equal(newRule.Spec))
+
+			Expect(ee.CheckEvents(expectedEvents)).To(BeTrue())
+			Expect(metrics.GetOverwrittenModificationsCount(monitoringv1.PrometheusRuleKind, ruleName)).To(BeEquivalentTo(currentMetric))
+		})
+
+		It("should use the default runbook URL template when no ENV Variable is set", func() {
+			promRule, err := rules.BuildPrometheusRule(commontestutils.Namespace, deploymentRef)
+			Expect(err).ToNot(HaveOccurred())
+
+			for _, group := range promRule.Spec.Groups {
+				for _, rule := range group.Rules {
+					if rule.Alert != "" {
+						if rule.Annotations["runbook_url"] != "" {
+							Expect(rule.Annotations["runbook_url"]).To(Equal(fmt.Sprintf(defaultRunbookURLTemplate, rule.Alert)))
+						}
+					}
+				}
+			}
+		})
+
+		It("should use the desired runbook URL template when its ENV Variable is set", func() {
+			desiredRunbookURLTemplate := "desired/runbookURL/template/%s"
+			Expect(os.Setenv(runbookURLTemplateEnv, desiredRunbookURLTemplate)).To(Succeed())
+
+			err := rules.SetupRules()
+			Expect(err).ToNot(HaveOccurred())
+
+			promRule, err := rules.BuildPrometheusRule(commontestutils.Namespace, deploymentRef)
+			Expect(err).ToNot(HaveOccurred())
+
+			for _, group := range promRule.Spec.Groups {
+				for _, rule := range group.Rules {
+					if rule.Alert != "" {
+						if rule.Annotations["runbook_url"] != "" {
+							Expect(rule.Annotations["runbook_url"]).To(Equal(fmt.Sprintf(desiredRunbookURLTemplate, rule.Alert)))
+						}
+					}
+				}
+			}
+		})
+
+		DescribeTable("test the OverwrittenModificationsCount", func(hcoTriggered, upgradeMode, firstLoop bool, expectedCountDelta float64) {
+			req.HCOTriggered = hcoTriggered
+			req.UpgradeMode = upgradeMode
+
+			owner := metav1.OwnerReference{
+				APIVersion:         "wrongAPIVersion",
+				Kind:               "wrongKind",
+				Name:               "wrongName",
+				Controller:         new(true),
+				BlockOwnerDeletion: new(true),
+				UID:                "0987654321",
+			}
+			existRule, err := rules.BuildPrometheusRule(commontestutils.Namespace, owner)
+			Expect(err).ToNot(HaveOccurred())
+			cl := commontestutils.InitClient([]client.Object{ns, existRule})
+			r := NewMonitoringReconciler(ci, cl, ee, commontestutils.GetScheme())
+
+			Expect(r.Reconcile(req, firstLoop)).To(Succeed())
+			pr := &monitoringv1.PrometheusRule{}
+			Expect(cl.Get(context.Background(), client.ObjectKey{Namespace: r.namespace, Name: ruleName}, pr)).To(Succeed())
+
+			Expect(metrics.GetOverwrittenModificationsCount(monitoringv1.PrometheusRuleKind, ruleName)).To(BeEquivalentTo(currentMetric + expectedCountDelta))
+		},
+			Entry("should not increase the counter if it HCO triggered, in upgrade mode and in the first loop", true, true, true, float64(0)), // can't really happen
+			Entry("should not increase the counter if it HCO triggered, not in upgrade mode but in the first loop", true, false, true, float64(0)),
+			Entry("should not increase the counter if it HCO triggered, in upgrade mode but not in the first loop", true, true, false, float64(0)),
+			Entry("should not increase the counter if it HCO triggered, not in upgrade mode and not in the first loop", true, false, false, float64(0)),
+
+			Entry("should not increase the counter if it not HCO triggered, in upgrade mode and in the first loop", false, true, true, float64(0)), // can't really happen
+			Entry("should not increase the counter if it not HCO triggered, not in upgrade mode but in the first loop", false, false, true, float64(0)),
+			Entry("should not increase the counter if it not HCO triggered, in upgrade mode and not in the first loop", false, true, false, float64(0)),
+			Entry("should increase the counter if it not HCO triggered, not in upgrade mode and not in the first loop", false, false, false, float64(1)),
+		)
+	})
+
+	Context("test Role", func() {
+		BeforeEach(func() {
+			currentMetric, _ = metrics.GetOverwrittenModificationsCount("Role", roleName)
+		})
+
+		expectedEvents := []commontestutils.MockEvent{
+			{
+				EventType: corev1.EventTypeNormal,
+				Reason:    "Updated",
+				Msg:       "Updated Role " + roleName,
+			},
+		}
+
+		It("should update the labels if modified", func() {
+			existRole := newRole(deploymentRef, commontestutils.Namespace)
+			existRole.Labels = map[string]string{
+				"wrongKey1": "wrongValue1",
+				"wrongKey2": "wrongValue2",
+				"wrongKey3": "wrongValue3",
+			}
+
+			cl := commontestutils.InitClient([]client.Object{ns, existRole})
+			r := NewMonitoringReconciler(ci, cl, ee, commontestutils.GetScheme())
+
+			Expect(r.Reconcile(req, false)).To(Succeed())
+			role := &rbacv1.Role{}
+			Expect(cl.Get(context.Background(), client.ObjectKey{Namespace: r.namespace, Name: roleName}, role)).To(Succeed())
+
+			Expect(role.Labels).To(gstruct.MatchKeys(gstruct.IgnoreExtras, commontestutils.KeysFromSSMap(hcoutil.GetLabels(hcoutil.HyperConvergedName, hcoutil.AppComponentMonitoring))))
+			Expect(ee.CheckEvents(expectedEvents)).To(BeTrue())
+			Expect(metrics.GetOverwrittenModificationsCount("Role", roleName)).To(BeEquivalentTo(currentMetric))
+		})
+
+		It("should update the labels if it's missing", func() {
+			existRole := newRole(deploymentRef, commontestutils.Namespace)
+			existRole.Labels = nil
+
+			cl := commontestutils.InitClient([]client.Object{ns, existRole})
+			r := NewMonitoringReconciler(ci, cl, ee, commontestutils.GetScheme())
+
+			Expect(r.Reconcile(req, false)).To(Succeed())
+			role := &rbacv1.Role{}
+			Expect(cl.Get(context.Background(), client.ObjectKey{Namespace: r.namespace, Name: roleName}, role)).To(Succeed())
+
+			Expect(role.Labels).To(Equal(hcoutil.GetLabels(hcoutil.HyperConvergedName, hcoutil.AppComponentMonitoring)))
+			Expect(ee.CheckEvents(expectedEvents)).To(BeTrue())
+			Expect(metrics.GetOverwrittenModificationsCount("Role", roleName)).To(BeEquivalentTo(currentMetric))
+		})
+
+		It("should update the referenceOwner if modified", func() {
+			owner := metav1.OwnerReference{
+				APIVersion:         "wrongAPIVersion",
+				Kind:               "wrongKind",
+				Name:               "wrongName",
+				Controller:         new(true),
+				BlockOwnerDeletion: new(true),
+				UID:                "0987654321",
+			}
+			existRole := newRole(owner, commontestutils.Namespace)
+			cl := commontestutils.InitClient([]client.Object{ns, existRole})
+			r := NewMonitoringReconciler(ci, cl, ee, commontestutils.GetScheme())
+
+			Expect(r.Reconcile(req, false)).To(Succeed())
+			role := &rbacv1.Role{}
+			Expect(cl.Get(context.Background(), client.ObjectKey{Namespace: r.namespace, Name: roleName}, role)).To(Succeed())
+
+			Expect(role.OwnerReferences).To(HaveLen(1))
+			Expect(role.OwnerReferences[0]).To(Equal(deploymentRef))
+
+			Expect(ee.CheckEvents(expectedEvents)).To(BeTrue())
+			Expect(metrics.GetOverwrittenModificationsCount("Role", roleName)).To(BeEquivalentTo(currentMetric))
+		})
+
+		It("should update the referenceOwner if modified; not HCO triggered", func() {
+			req.HCOTriggered = false
+
+			owner := metav1.OwnerReference{
+				APIVersion:         "wrongAPIVersion",
+				Kind:               "wrongKind",
+				Name:               "wrongName",
+				Controller:         new(true),
+				BlockOwnerDeletion: new(true),
+				UID:                "0987654321",
+			}
+			existRole := newRole(owner, commontestutils.Namespace)
+			cl := commontestutils.InitClient([]client.Object{ns, existRole})
+			r := NewMonitoringReconciler(ci, cl, ee, commontestutils.GetScheme())
+
+			Expect(r.Reconcile(req, false)).To(Succeed())
+			role := &rbacv1.Role{}
+			Expect(cl.Get(context.Background(), client.ObjectKey{Namespace: r.namespace, Name: roleName}, role)).To(Succeed())
+
+			Expect(role.OwnerReferences).To(HaveLen(1))
+			Expect(role.OwnerReferences[0]).To(Equal(deploymentRef))
+
+			overrideExpectedEvents := []commontestutils.MockEvent{
+				{
+					EventType: corev1.EventTypeWarning,
+					Reason:    "Overwritten",
+					Msg:       "Overwritten Role " + roleName,
+				},
+			}
+
+			Expect(ee.CheckEvents(overrideExpectedEvents)).To(BeTrue())
+			Expect(metrics.GetOverwrittenModificationsCount("Role", roleName)).To(BeEquivalentTo(currentMetric + 1))
+		})
+
+		It("should update the referenceOwner if missing", func() {
+			owner := metav1.OwnerReference{}
+			existRole := newRole(owner, commontestutils.Namespace)
+			existRole.OwnerReferences = nil
+			cl := commontestutils.InitClient([]client.Object{ns, existRole})
+			r := NewMonitoringReconciler(ci, cl, ee, commontestutils.GetScheme())
+
+			Expect(r.Reconcile(req, false)).To(Succeed())
+			role := &rbacv1.Role{}
+			Expect(cl.Get(context.Background(), client.ObjectKey{Namespace: r.namespace, Name: roleName}, role)).To(Succeed())
+
+			Expect(role.OwnerReferences).To(HaveLen(1))
+			Expect(role.OwnerReferences[0]).To(Equal(deploymentRef))
+
+			Expect(ee.CheckEvents(expectedEvents)).To(BeTrue())
+			Expect(metrics.GetOverwrittenModificationsCount("Role", roleName)).To(BeEquivalentTo(currentMetric))
+		})
+
+		It("should update the Rules if modified", func() {
+			existRole := newRole(deploymentRef, commontestutils.Namespace)
+
+			existRole.Rules = []rbacv1.PolicyRule{
+				{
+					APIGroups: []string{"wrongGroup1"},
+					Resources: []string{"wrongResource1", "wrongResource2", "wrongResource3", "wrongResource4"},
+					Verbs:     []string{"list", "update"},
+				},
+				{
+					APIGroups: []string{"wrongGroup2"},
+					Verbs:     []string{"list", "update", "help"},
+				},
+			}
+
+			cl := commontestutils.InitClient([]client.Object{ns, existRole})
+			r := NewMonitoringReconciler(ci, cl, ee, commontestutils.GetScheme())
+
+			Expect(r.Reconcile(req, false)).To(Succeed())
+			role := &rbacv1.Role{}
+			Expect(cl.Get(context.Background(), client.ObjectKey{Namespace: r.namespace, Name: roleName}, role)).To(Succeed())
+			Expect(role.Rules).To(HaveLen(1))
+			Expect(role.Rules[0].APIGroups).To(Equal([]string{""}))
+			Expect(role.Rules[0].Resources).To(Equal([]string{"services", "endpoints", "pods"}))
+			Expect(role.Rules[0].Verbs).To(Equal([]string{"get", "list", "watch"}))
+
+			Expect(ee.CheckEvents(expectedEvents)).To(BeTrue())
+			Expect(metrics.GetOverwrittenModificationsCount("Role", roleName)).To(BeEquivalentTo(currentMetric))
+		})
+
+		It("should update the Rules if it's missing", func() {
+			existRole := newRole(deploymentRef, commontestutils.Namespace)
+
+			existRole.Rules = nil
+
+			cl := commontestutils.InitClient([]client.Object{ns, existRole})
+			r := NewMonitoringReconciler(ci, cl, ee, commontestutils.GetScheme())
+
+			Expect(r.Reconcile(req, false)).To(Succeed())
+			role := &rbacv1.Role{}
+			Expect(cl.Get(context.Background(), client.ObjectKey{Namespace: r.namespace, Name: roleName}, role)).To(Succeed())
+			Expect(role.Rules).To(HaveLen(1))
+			Expect(role.Rules[0].APIGroups).To(Equal([]string{""}))
+			Expect(role.Rules[0].Resources).To(Equal([]string{"services", "endpoints", "pods"}))
+			Expect(role.Rules[0].Verbs).To(Equal([]string{"get", "list", "watch"}))
+
+			Expect(ee.CheckEvents(expectedEvents)).To(BeTrue())
+			Expect(metrics.GetOverwrittenModificationsCount("Role", roleName)).To(BeEquivalentTo(currentMetric))
+		})
+	})
+
+	Context("test RoleBinding", func() {
+		BeforeEach(func() {
+			currentMetric, _ = metrics.GetOverwrittenModificationsCount("RoleBinding", roleName)
+		})
+
+		expectedEvents := []commontestutils.MockEvent{
+			{
+				EventType: corev1.EventTypeNormal,
+				Reason:    "Updated",
+				Msg:       "Updated RoleBinding " + roleName,
+			},
+		}
+
+		It("should update the labels if modified", func() {
+			existRB := newRoleBinding(deploymentRef, commontestutils.Namespace, ci)
+			existRB.Labels = map[string]string{
+				"wrongKey1": "wrongValue1",
+				"wrongKey2": "wrongValue2",
+				"wrongKey3": "wrongValue3",
+			}
+
+			cl := commontestutils.InitClient([]client.Object{ns, existRB})
+			r := NewMonitoringReconciler(ci, cl, ee, commontestutils.GetScheme())
+
+			Expect(r.Reconcile(req, false)).To(Succeed())
+			rb := &rbacv1.RoleBinding{}
+			Expect(cl.Get(context.Background(), client.ObjectKey{Namespace: r.namespace, Name: roleName}, rb)).To(Succeed())
+
+			Expect(rb.Labels).To(gstruct.MatchKeys(gstruct.IgnoreExtras, commontestutils.KeysFromSSMap(hcoutil.GetLabels(hcoutil.HyperConvergedName, hcoutil.AppComponentMonitoring))))
+			Expect(ee.CheckEvents(expectedEvents)).To(BeTrue())
+			Expect(metrics.GetOverwrittenModificationsCount("RoleBinding", roleName)).To(BeEquivalentTo(currentMetric))
+		})
+
+		It("should update the labels if it's missing", func() {
+			existRB := newRoleBinding(deploymentRef, commontestutils.Namespace, ci)
+			existRB.Labels = nil
+
+			cl := commontestutils.InitClient([]client.Object{ns, existRB})
+			r := NewMonitoringReconciler(ci, cl, ee, commontestutils.GetScheme())
+
+			Expect(r.Reconcile(req, false)).To(Succeed())
+			rb := &rbacv1.RoleBinding{}
+			Expect(cl.Get(context.Background(), client.ObjectKey{Namespace: r.namespace, Name: roleName}, rb)).To(Succeed())
+
+			Expect(rb.Labels).To(Equal(hcoutil.GetLabels(hcoutil.HyperConvergedName, hcoutil.AppComponentMonitoring)))
+			Expect(ee.CheckEvents(expectedEvents)).To(BeTrue())
+			Expect(metrics.GetOverwrittenModificationsCount("RoleBinding", roleName)).To(BeEquivalentTo(currentMetric))
+		})
+
+		It("should update the referenceOwner if modified", func() {
+			owner := metav1.OwnerReference{
+				APIVersion:         "wrongAPIVersion",
+				Kind:               "wrongKind",
+				Name:               "wrongName",
+				Controller:         new(true),
+				BlockOwnerDeletion: new(true),
+				UID:                "0987654321",
+			}
+			existRB := newRoleBinding(owner, commontestutils.Namespace, ci)
+			cl := commontestutils.InitClient([]client.Object{ns, existRB})
+			r := NewMonitoringReconciler(ci, cl, ee, commontestutils.GetScheme())
+
+			Expect(r.Reconcile(req, false)).To(Succeed())
+			rb := &rbacv1.RoleBinding{}
+			Expect(cl.Get(context.Background(), client.ObjectKey{Namespace: r.namespace, Name: roleName}, rb)).To(Succeed())
+
+			Expect(rb.OwnerReferences).To(HaveLen(1))
+			Expect(rb.OwnerReferences[0]).To(Equal(deploymentRef))
+
+			Expect(ee.CheckEvents(expectedEvents)).To(BeTrue())
+			Expect(metrics.GetOverwrittenModificationsCount("RoleBinding", roleName)).To(BeEquivalentTo(currentMetric))
+		})
+
+		It("should update the referenceOwner if modified; not HCO triggered", func() {
+			req.HCOTriggered = false
+
+			owner := metav1.OwnerReference{
+				APIVersion:         "wrongAPIVersion",
+				Kind:               "wrongKind",
+				Name:               "wrongName",
+				Controller:         new(true),
+				BlockOwnerDeletion: new(true),
+				UID:                "0987654321",
+			}
+			existRB := newRoleBinding(owner, commontestutils.Namespace, ci)
+			cl := commontestutils.InitClient([]client.Object{ns, existRB})
+			r := NewMonitoringReconciler(ci, cl, ee, commontestutils.GetScheme())
+
+			Expect(r.Reconcile(req, false)).To(Succeed())
+			rb := &rbacv1.RoleBinding{}
+			Expect(cl.Get(context.Background(), client.ObjectKey{Namespace: r.namespace, Name: roleName}, rb)).To(Succeed())
+
+			Expect(rb.OwnerReferences).To(HaveLen(1))
+			Expect(rb.OwnerReferences[0]).To(Equal(deploymentRef))
+
+			overrideExpectedEvents := []commontestutils.MockEvent{
+				{
+					EventType: corev1.EventTypeWarning,
+					Reason:    "Overwritten",
+					Msg:       "Overwritten RoleBinding " + roleName,
+				},
+			}
+
+			Expect(ee.CheckEvents(overrideExpectedEvents)).To(BeTrue())
+			Expect(metrics.GetOverwrittenModificationsCount("RoleBinding", roleName)).To(BeEquivalentTo(currentMetric + 1))
+		})
+
+		It("should update the referenceOwner if missing", func() {
+			owner := metav1.OwnerReference{}
+			existRB := newRoleBinding(owner, commontestutils.Namespace, ci)
+			existRB.OwnerReferences = nil
+			cl := commontestutils.InitClient([]client.Object{ns, existRB})
+			r := NewMonitoringReconciler(ci, cl, ee, commontestutils.GetScheme())
+
+			Expect(r.Reconcile(req, false)).To(Succeed())
+			rb := &rbacv1.RoleBinding{}
+			Expect(cl.Get(context.Background(), client.ObjectKey{Namespace: r.namespace, Name: roleName}, rb)).To(Succeed())
+
+			Expect(rb.OwnerReferences).To(HaveLen(1))
+			Expect(rb.OwnerReferences[0]).To(Equal(deploymentRef))
+
+			Expect(ee.CheckEvents(expectedEvents)).To(BeTrue())
+			Expect(metrics.GetOverwrittenModificationsCount("RoleBinding", roleName)).To(BeEquivalentTo(currentMetric))
+		})
+
+		It("should update the RoleRef if modified", func() {
+			existRB := newRoleBinding(deploymentRef, commontestutils.Namespace, ci)
+
+			existRB.RoleRef = rbacv1.RoleRef{
+				APIGroup: "wrongAPIGroup",
+				Kind:     "wrongKind",
+				Name:     "wrongName",
+			}
+
+			cl := commontestutils.InitClient([]client.Object{ns, existRB})
+			r := NewMonitoringReconciler(ci, cl, ee, commontestutils.GetScheme())
+
+			Expect(r.Reconcile(req, false)).To(Succeed())
+			rb := &rbacv1.RoleBinding{}
+			Expect(cl.Get(context.Background(), client.ObjectKey{Namespace: r.namespace, Name: roleName}, rb)).To(Succeed())
+			Expect(rb.RoleRef.APIGroup).To(Equal(rbacv1.GroupName))
+			Expect(rb.RoleRef.Kind).To(Equal("Role"))
+			Expect(rb.RoleRef.Name).To(Equal(roleName))
+
+			Expect(ee.CheckEvents(expectedEvents)).To(BeTrue())
+			Expect(metrics.GetOverwrittenModificationsCount("RoleBinding", roleName)).To(BeEquivalentTo(currentMetric))
+		})
+
+		It("should update the RoleRef if it's missing", func() {
+			existRB := newRoleBinding(deploymentRef, commontestutils.Namespace, ci)
+
+			existRB.RoleRef = rbacv1.RoleRef{}
+
+			cl := commontestutils.InitClient([]client.Object{ns, existRB})
+			r := NewMonitoringReconciler(ci, cl, ee, commontestutils.GetScheme())
+
+			Expect(r.Reconcile(req, false)).To(Succeed())
+			rb := &rbacv1.RoleBinding{}
+			Expect(cl.Get(context.Background(), client.ObjectKey{Namespace: r.namespace, Name: roleName}, rb)).To(Succeed())
+			Expect(rb.RoleRef.APIGroup).To(Equal(rbacv1.GroupName))
+			Expect(rb.RoleRef.Kind).To(Equal("Role"))
+			Expect(rb.RoleRef.Name).To(Equal(roleName))
+
+			Expect(ee.CheckEvents(expectedEvents)).To(BeTrue())
+			Expect(metrics.GetOverwrittenModificationsCount("RoleBinding", roleName)).To(BeEquivalentTo(currentMetric))
+		})
+
+		It("should update the Subjects if modified", func() {
+			existRB := newRoleBinding(deploymentRef, commontestutils.Namespace, ci)
+
+			existRB.Subjects = []rbacv1.Subject{
+				{
+					Kind:      "wrongKind1",
+					Name:      "wrongName1",
+					Namespace: "wrongNamespace1",
+				},
+				{
+					Kind:      "wrongKind2",
+					Name:      "wrongName2",
+					Namespace: "wrongNamespace2",
+				},
+			}
+
+			cl := commontestutils.InitClient([]client.Object{ns, existRB})
+			r := NewMonitoringReconciler(ci, cl, ee, commontestutils.GetScheme())
+
+			Expect(r.Reconcile(req, false)).To(Succeed())
+			rb := &rbacv1.RoleBinding{}
+			Expect(cl.Get(context.Background(), client.ObjectKey{Namespace: r.namespace, Name: roleName}, rb)).To(Succeed())
+			Expect(rb.Subjects).To(HaveLen(1))
+			Expect(rb.Subjects[0].Kind).To(Equal(rbacv1.ServiceAccountKind))
+			Expect(rb.Subjects[0].Name).To(Equal("prometheus-k8s"))
+			Expect(rb.Subjects[0].Namespace).To(Equal(getMonitoringNamespace(ci)))
+
+			Expect(ee.CheckEvents(expectedEvents)).To(BeTrue())
+			Expect(metrics.GetOverwrittenModificationsCount("RoleBinding", roleName)).To(BeEquivalentTo(currentMetric))
+		})
+
+		It("should update the Subjects if it's missing", func() {
+			existRB := newRoleBinding(deploymentRef, commontestutils.Namespace, ci)
+
+			existRB.Subjects = nil
+
+			cl := commontestutils.InitClient([]client.Object{ns, existRB})
+			r := NewMonitoringReconciler(ci, cl, ee, commontestutils.GetScheme())
+
+			Expect(r.Reconcile(req, false)).To(Succeed())
+
+			rb := &rbacv1.RoleBinding{}
+			Expect(cl.Get(context.Background(), client.ObjectKey{Namespace: r.namespace, Name: roleName}, rb)).To(Succeed())
+			Expect(rb.Subjects).To(HaveLen(1))
+			Expect(rb.Subjects[0].Kind).To(Equal(rbacv1.ServiceAccountKind))
+			Expect(rb.Subjects[0].Name).To(Equal("prometheus-k8s"))
+			Expect(rb.Subjects[0].Namespace).To(Equal(getMonitoringNamespace(ci)))
+
+			Expect(ee.CheckEvents(expectedEvents)).To(BeTrue())
+			Expect(metrics.GetOverwrittenModificationsCount("RoleBinding", roleName)).To(BeEquivalentTo(currentMetric))
+		})
+	})
+
+	Context("test ServiceMonitor", func() {
+		BeforeEach(func() {
+			currentMetric, _ = metrics.GetOverwrittenModificationsCount("ServiceMonitor", serviceMonitorName)
+		})
+
+		expectedEvents := []commontestutils.MockEvent{
+			{
+				EventType: corev1.EventTypeNormal,
+				Reason:    "Updated",
+				Msg:       "Updated ServiceMonitor " + serviceMonitorName,
+			},
+		}
+
+		It("should update the labels if modified", func() {
+			existSM := NewServiceMonitor(commontestutils.Namespace, deploymentRef, false)
+			existSM.Labels = map[string]string{
+				"wrongKey1": "wrongValue1",
+				"wrongKey2": "wrongValue2",
+				"wrongKey3": "wrongValue3",
+			}
+
+			cl := commontestutils.InitClient([]client.Object{ns, existSM})
+			r := NewMonitoringReconciler(ci, cl, ee, commontestutils.GetScheme())
+
+			Expect(r.Reconcile(req, false)).To(Succeed())
+			sm := &monitoringv1.ServiceMonitor{}
+			Expect(cl.Get(context.Background(), client.ObjectKey{Namespace: r.namespace, Name: serviceMonitorName}, sm)).To(Succeed())
+
+			Expect(sm.Labels).To(gstruct.MatchKeys(gstruct.IgnoreExtras, commontestutils.KeysFromSSMap(hcoutil.GetLabels(hcoutil.HyperConvergedName, hcoutil.AppComponentMonitoring))))
+			Expect(ee.CheckEvents(expectedEvents)).To(BeTrue())
+			Expect(metrics.GetOverwrittenModificationsCount("ServiceMonitor", serviceMonitorName)).To(BeEquivalentTo(currentMetric))
+		})
+
+		It("should update the labels if it's missing", func() {
+			existSM := NewServiceMonitor(commontestutils.Namespace, deploymentRef, false)
+			existSM.Labels = nil
+
+			cl := commontestutils.InitClient([]client.Object{ns, existSM})
+			r := NewMonitoringReconciler(ci, cl, ee, commontestutils.GetScheme())
+
+			Expect(r.Reconcile(req, false)).To(Succeed())
+			sm := &monitoringv1.ServiceMonitor{}
+			Expect(cl.Get(context.Background(), client.ObjectKey{Namespace: r.namespace, Name: serviceMonitorName}, sm)).To(Succeed())
+
+			Expect(sm.Labels).To(Equal(hcoutil.GetLabels(hcoutil.HyperConvergedName, hcoutil.AppComponentMonitoring)))
+			Expect(ee.CheckEvents(expectedEvents)).To(BeTrue())
+			Expect(metrics.GetOverwrittenModificationsCount("ServiceMonitor", serviceMonitorName)).To(BeEquivalentTo(currentMetric))
+		})
+
+		It("should update the referenceOwner if modified", func() {
+			owner := metav1.OwnerReference{
+				APIVersion:         "wrongAPIVersion",
+				Kind:               "wrongKind",
+				Name:               "wrongName",
+				Controller:         new(true),
+				BlockOwnerDeletion: new(true),
+				UID:                "0987654321",
+			}
+			existSM := NewServiceMonitor(commontestutils.Namespace, owner, false)
+			cl := commontestutils.InitClient([]client.Object{ns, existSM})
+			r := NewMonitoringReconciler(ci, cl, ee, commontestutils.GetScheme())
+
+			Expect(r.Reconcile(req, false)).To(Succeed())
+			sm := &monitoringv1.ServiceMonitor{}
+			Expect(cl.Get(context.Background(), client.ObjectKey{Namespace: r.namespace, Name: serviceMonitorName}, sm)).To(Succeed())
+
+			Expect(sm.OwnerReferences).To(HaveLen(1))
+			Expect(sm.OwnerReferences[0]).To(Equal(deploymentRef))
+
+			Expect(ee.CheckEvents(expectedEvents)).To(BeTrue())
+			Expect(metrics.GetOverwrittenModificationsCount("ServiceMonitor", serviceMonitorName)).To(BeEquivalentTo(currentMetric))
+		})
+
+		It("should update the referenceOwner if modified; no HCO triggered", func() {
+			req.HCOTriggered = false
+
+			owner := metav1.OwnerReference{
+				APIVersion:         "wrongAPIVersion",
+				Kind:               "wrongKind",
+				Name:               "wrongName",
+				Controller:         new(true),
+				BlockOwnerDeletion: new(true),
+				UID:                "0987654321",
+			}
+			existSM := NewServiceMonitor(commontestutils.Namespace, owner, false)
+			cl := commontestutils.InitClient([]client.Object{ns, existSM})
+			r := NewMonitoringReconciler(ci, cl, ee, commontestutils.GetScheme())
+
+			Expect(r.Reconcile(req, false)).To(Succeed())
+			sm := &monitoringv1.ServiceMonitor{}
+			Expect(cl.Get(context.Background(), client.ObjectKey{Namespace: r.namespace, Name: serviceMonitorName}, sm)).To(Succeed())
+
+			Expect(sm.OwnerReferences).To(HaveLen(1))
+			Expect(sm.OwnerReferences[0]).To(Equal(deploymentRef))
+
+			overrideExpectedEvents := []commontestutils.MockEvent{
+				{
+					EventType: corev1.EventTypeWarning,
+					Reason:    "Overwritten",
+					Msg:       "Overwritten ServiceMonitor " + serviceMonitorName,
+				},
+			}
+
+			Expect(ee.CheckEvents(overrideExpectedEvents)).To(BeTrue())
+			Expect(metrics.GetOverwrittenModificationsCount("ServiceMonitor", serviceMonitorName)).To(BeEquivalentTo(currentMetric + 1))
+		})
+
+		It("should update the referenceOwner if missing", func() {
+			owner := metav1.OwnerReference{}
+			existSM := NewServiceMonitor(commontestutils.Namespace, owner, false)
+			existSM.OwnerReferences = nil
+			cl := commontestutils.InitClient([]client.Object{ns, existSM})
+			r := NewMonitoringReconciler(ci, cl, ee, commontestutils.GetScheme())
+
+			Expect(r.Reconcile(req, false)).To(Succeed())
+			sm := &monitoringv1.ServiceMonitor{}
+			Expect(cl.Get(context.Background(), client.ObjectKey{Namespace: r.namespace, Name: serviceMonitorName}, sm)).To(Succeed())
+
+			Expect(sm.OwnerReferences).To(HaveLen(1))
+			Expect(sm.OwnerReferences[0]).To(Equal(deploymentRef))
+
+			Expect(ee.CheckEvents(expectedEvents)).To(BeTrue())
+			Expect(metrics.GetOverwrittenModificationsCount("ServiceMonitor", serviceMonitorName)).To(BeEquivalentTo(currentMetric))
+		})
+
+		It("should update the Spec if modified", func() {
+			existSM := NewServiceMonitor(commontestutils.Namespace, deploymentRef, false)
+
+			existSM.Spec = monitoringv1.ServiceMonitorSpec{
+				Selector: metav1.LabelSelector{
+					MatchLabels: map[string]string{
+						"wrongKey1": "wrongValue1",
+						"wrongKey2": "wrongValue2",
+					},
+				},
+				Endpoints: []monitoringv1.Endpoint{{Port: "wrongPort", Path: "/metrics"}},
+			}
+
+			cl := commontestutils.InitClient([]client.Object{ns, existSM})
+			r := NewMonitoringReconciler(ci, cl, ee, commontestutils.GetScheme())
+
+			Expect(r.Reconcile(req, false)).To(Succeed())
+			sm := &monitoringv1.ServiceMonitor{}
+			Expect(cl.Get(context.Background(), client.ObjectKey{Namespace: r.namespace, Name: serviceMonitorName}, sm)).To(Succeed())
+			expectedSelector := hcoutil.GetLabels(hcoutil.HCOOperatorName, hcoutil.AppComponentMonitoring)
+			delete(expectedSelector, hcoutil.AppLabelManagedBy)
+			delete(expectedSelector, hcoutil.AppLabelVersion)
+			Expect(sm.Spec.Selector).To(Equal(metav1.LabelSelector{MatchLabels: expectedSelector}))
+			Expect(sm.Spec.Endpoints[0].Port).To(Equal(OperatorPortName))
+
+			Expect(ee.CheckEvents(expectedEvents)).To(BeTrue())
+			Expect(metrics.GetOverwrittenModificationsCount("ServiceMonitor", serviceMonitorName)).To(BeEquivalentTo(currentMetric))
+		})
+
+		It("should update the Spec if it's missing", func() {
+			existSM := NewServiceMonitor(commontestutils.Namespace, deploymentRef, false)
+
+			existSM.Spec = monitoringv1.ServiceMonitorSpec{}
+
+			cl := commontestutils.InitClient([]client.Object{ns, existSM})
+			r := NewMonitoringReconciler(ci, cl, ee, commontestutils.GetScheme())
+
+			Expect(r.Reconcile(req, false)).To(Succeed())
+			sm := &monitoringv1.ServiceMonitor{}
+			Expect(cl.Get(context.Background(), client.ObjectKey{Namespace: r.namespace, Name: serviceMonitorName}, sm)).To(Succeed())
+
+			expectedSelector := hcoutil.GetLabels(hcoutil.HCOOperatorName, hcoutil.AppComponentMonitoring)
+			delete(expectedSelector, hcoutil.AppLabelManagedBy)
+			delete(expectedSelector, hcoutil.AppLabelVersion)
+			Expect(sm.Spec.Selector).To(Equal(metav1.LabelSelector{MatchLabels: expectedSelector}))
+			Expect(sm.Spec.Endpoints[0].Port).To(Equal(OperatorPortName))
+
+			Expect(ee.CheckEvents(expectedEvents)).To(BeTrue())
+			Expect(metrics.GetOverwrittenModificationsCount("ServiceMonitor", serviceMonitorName)).To(BeEquivalentTo(currentMetric))
+		})
+
+		It("should update an cert-based auth Spec if it's missing", func() {
+			existSM := NewServiceMonitor(commontestutils.Namespace, deploymentRef, true)
+
+			existSM.Spec = monitoringv1.ServiceMonitorSpec{}
+
+			cl := commontestutils.InitClient([]client.Object{ns, existSM})
+			r := NewMonitoringReconciler(ci, cl, ee, commontestutils.GetScheme())
+
+			Expect(r.Reconcile(req, false)).To(Succeed())
+			sm := &monitoringv1.ServiceMonitor{}
+			Expect(cl.Get(context.Background(), client.ObjectKey{Namespace: r.namespace, Name: serviceMonitorName}, sm)).To(Succeed())
+
+			expectedSelector := hcoutil.GetLabels(hcoutil.HCOOperatorName, hcoutil.AppComponentMonitoring)
+			delete(expectedSelector, hcoutil.AppLabelManagedBy)
+			delete(expectedSelector, hcoutil.AppLabelVersion)
+			Expect(sm.Spec.Selector).To(Equal(metav1.LabelSelector{MatchLabels: expectedSelector}))
+			Expect(sm.Spec.Endpoints[0].Port).To(Equal(OperatorPortName))
+
+			Expect(ee.CheckEvents(expectedEvents)).To(BeTrue())
+			Expect(metrics.GetOverwrittenModificationsCount("ServiceMonitor", serviceMonitorName)).To(BeEquivalentTo(currentMetric))
+		})
+	})
+
+	Context("test Namespace", func() {
+
+		DescribeTable("validate the annotation and the label", func(nsGenerator func() *corev1.Namespace) {
+			cl := commontestutils.InitClient([]client.Object{nsGenerator()})
+			r := NewMonitoringReconciler(ci, cl, ee, commontestutils.GetScheme())
+
+			Expect(r.Reconcile(req, false)).To(Succeed())
+
+			foundNS := &corev1.Namespace{}
+			Expect(cl.Get(context.Background(), client.ObjectKey{Name: r.namespace}, foundNS)).To(Succeed())
+			Expect(foundNS.Annotations).ToNot(BeEmpty())
+			annotation, ok := foundNS.Annotations[hcoutil.OpenshiftNodeSelectorAnn]
+			Expect(ok).To(BeTrue())
+			Expect(annotation).To(BeEmpty())
+
+			label, ok := foundNS.Labels[hcoutil.PrometheusNSLabel]
+			Expect(ok).To(BeTrue())
+			Expect(label).To(Equal("true"))
+		},
+			Entry("when the annotations and the labels fields are nil", func() *corev1.Namespace { return ns }),
+			Entry("when the annotations and the labels fields are empty", func() *corev1.Namespace {
+				ns.Annotations = map[string]string{}
+				ns.Labels = map[string]string{}
+				return ns
+			}),
+			Entry("when the annotation is not empty", func() *corev1.Namespace {
+				ns.Annotations = map[string]string{hcoutil.OpenshiftNodeSelectorAnn: "notEmpty"}
+				return ns
+			}),
+			Entry("when the label is empty", func() *corev1.Namespace {
+				ns.Labels = map[string]string{hcoutil.PrometheusNSLabel: ""}
+				return ns
+			}),
+			Entry("when the label is false", func() *corev1.Namespace {
+				ns.Labels = map[string]string{hcoutil.PrometheusNSLabel: "false"}
+				return ns
+			}),
+			Entry("when the label is wrong", func() *corev1.Namespace {
+				ns.Labels = map[string]string{hcoutil.PrometheusNSLabel: "wrong"}
+				return ns
+			}),
+		)
+
+		It("should not modify other labels", func() {
+			ns.Labels = map[string]string{"aaa": "AAA", "bbb": "BBB"}
+			cl := commontestutils.InitClient([]client.Object{ns})
+			r := NewMonitoringReconciler(ci, cl, ee, commontestutils.GetScheme())
+
+			Expect(r.Reconcile(req, false)).To(Succeed())
+
+			foundNS := &corev1.Namespace{}
+			Expect(cl.Get(context.Background(), client.ObjectKey{Name: r.namespace}, foundNS)).To(Succeed())
+
+			Expect(foundNS.Labels).To(HaveLen(3))
+			Expect(foundNS.Labels).To(HaveKeyWithValue("aaa", "AAA"))
+			Expect(foundNS.Labels).To(HaveKeyWithValue("bbb", "BBB"))
+			Expect(foundNS.Labels).To(HaveKeyWithValue(hcoutil.PrometheusNSLabel, "true"))
+		})
+
+		It("should not modify other annotations", func() {
+			ns.Annotations = map[string]string{"aaa": "AAA", "bbb": "BBB"}
+			cl := commontestutils.InitClient([]client.Object{ns})
+			r := NewMonitoringReconciler(ci, cl, ee, commontestutils.GetScheme())
+
+			Expect(r.Reconcile(req, false)).To(Succeed())
+
+			foundNS := &corev1.Namespace{}
+			Expect(cl.Get(context.Background(), client.ObjectKey{Name: r.namespace}, foundNS)).To(Succeed())
+
+			Expect(foundNS.Annotations).To(HaveLen(3))
+			Expect(foundNS.Annotations).To(HaveKeyWithValue("aaa", "AAA"))
+			Expect(foundNS.Annotations).To(HaveKeyWithValue("bbb", "BBB"))
+			Expect(foundNS.Annotations).To(HaveKeyWithValue(hcoutil.OpenshiftNodeSelectorAnn, ""))
+		})
+
+		It("should return error if can't read the namespace", func() {
+			cl := commontestutils.InitClient([]client.Object{})
+			r := NewMonitoringReconciler(ci, cl, ee, commontestutils.GetScheme())
+
+			Expect(r.Reconcile(req, false)).To(HaveOccurred())
+		})
+
+		It("should return error if failed to read the namespace", func() {
+			cl := commontestutils.InitClient([]client.Object{ns})
+			err := errors.New("fake error")
+			cl.InitiateGetErrors(func(_ client.ObjectKey) error {
+				return err
+			})
+			r := NewMonitoringReconciler(ci, cl, ee, commontestutils.GetScheme())
+
+			Expect(r.Reconcile(req, false)).To(MatchError(err))
+		})
+
+		It("should return error if can't update the namespace", func() {
+			cl := commontestutils.InitClient([]client.Object{ns})
+			err := errors.New("fake error")
+			cl.InitiateUpdateErrors(func(_ client.Object) error {
+				return err
+			})
+			r := NewMonitoringReconciler(ci, cl, ee, commontestutils.GetScheme())
+
+			Expect(r.Reconcile(req, false)).To(MatchError(err))
+		})
+	})
+})

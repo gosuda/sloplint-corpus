@@ -1,0 +1,114 @@
+package util
+
+import (
+	"errors"
+	"io/fs"
+	"os"
+	"strings"
+	"testing/fstest"
+
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+)
+
+var _ = Describe("test file", func() {
+	Context("Test UnmarshalYamlFileToObject", func() {
+		type nestedObj struct {
+			NestedStr string `json:"nestedStr,omitempty"`
+			NestedInt int    `json:"nestedInt,omitempty"`
+		}
+
+		type testType struct {
+			FieldStr string `json:"fieldStr,omitempty"`
+			FieldInt int    `json:"fieldInt,omitempty"`
+			FieldObj *nestedObj
+		}
+
+		It("should unmarshal valid input", func() {
+			input := `
+fieldStr: abcd
+fieldInt: 123            
+fieldObj:
+  nestedStr: nested
+  nestedInt: 456
+            `
+			reader := strings.NewReader(input)
+			var obj testType
+			Expect(UnmarshalYamlFileToObject(reader, &obj)).To(Succeed())
+
+			Expect(obj).To(Equal(testType{FieldStr: "abcd", FieldInt: 123, FieldObj: &nestedObj{NestedStr: "nested", NestedInt: 456}}))
+		})
+
+		It("should unmarshal invalid input", func() {
+			input := `
+fieldStr: abcd
+fieldInt: "123"            
+fieldObj:
+  nestedStr: nested
+  nestedInt: 456
+            `
+			reader := strings.NewReader(input)
+			var obj testType
+			Expect(UnmarshalYamlFileToObject(reader, &obj)).ToNot(Succeed())
+		})
+
+		It("should return error if failed to read", func() {
+			reader := badReader{}
+			var obj testType
+			Expect(UnmarshalYamlFileToObject(reader, &obj)).ToNot(Succeed())
+		})
+	})
+
+	Context("test ValidateManifestDir", func() {
+
+		It("should return nil wrapped with error, if the directory des not exist", func() {
+			dir := fstest.MapFS{}
+
+			err := ValidateManifestDir("not-existing-dir", dir)
+			Expect(err).To(HaveOccurred())
+			Expect(errors.Unwrap(err)).ToNot(HaveOccurred())
+		})
+
+		It("should return real error if trying to get the file stat (instead of a dir)", func() {
+			fileName := "testFile.txt"
+			dir := fstest.MapFS{
+				"testFile.txt": &fstest.MapFile{
+					Data: []byte("test content"),
+				},
+			}
+			err := ValidateManifestDir(fileName, dir)
+			Expect(err).To(HaveOccurred())
+			err = errors.Unwrap(err)
+			Expect(err).To(MatchError(fileName + " is not a directory"))
+		})
+
+		It("should return no error for a valid dir name", func() {
+			dir := fstest.MapFS{
+				"testdir": &fstest.MapFile{
+					Mode: fs.ModeDir,
+				},
+			}
+			Expect(ValidateManifestDir("testdir", dir)).To(Succeed())
+		})
+	})
+
+	Context("test GetManifestDirPath", func() {
+		It("should return default if the environment variable is not set", func() {
+			result := GetManifestDirPath("TEST_VAR_NAME", "defaultValue")
+			Expect(result).To(Equal("defaultValue"))
+		})
+
+		It("should return value of the environment variable is it set", func() {
+			os.Setenv("TEST_VAR_NAME", "non-default-value")
+			defer os.Unsetenv("TEST_VAR_NAME")
+			result := GetManifestDirPath("TEST_VAR_NAME", "defaultValue")
+			Expect(result).To(Equal("non-default-value"))
+		})
+	})
+})
+
+type badReader struct{}
+
+func (badReader) Read(_ []byte) (int, error) {
+	return 0, errors.New("fake error")
+}

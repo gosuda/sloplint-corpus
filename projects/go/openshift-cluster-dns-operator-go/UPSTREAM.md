@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/openshift/cluster-dns-operator
+rev: 09e58b646c01e9ab8a3615dfeefcde6d291b621e
+retrieved: 2026-12-18
+spdx: Apache-2.0
+subset: cmd/dns-operator/main.go, pkg/operator/client/client.go, pkg/operator/config/config.go, pkg/operator/controller/controller.go, pkg/operator/controller/controller_cabundle_configmap.go, pkg/operator/controller/controller_cabundle_configmap_test.go, pkg/operator/controller/controller_cluster_role.go, pkg/operator/controller/controller_cluster_role_test.go, pkg/operator/controller/controller_dns_configmap.go, pkg/operator/controller/controller_dns_configmap_test.go, pkg/operator/controller/controller_dns_daemonset.go, pkg/operator/controller/controller_dns_daemonset_test.go, pkg/operator/controller/controller_dns_networkpolicy.go, pkg/operator/controller/controller_dns_networkpolicy_test.go, pkg/operator/controller/controller_dns_node_resolver_daemonset.go, pkg/operator/controller/controller_dns_node_resolver_daemonset_test.go, pkg/operator/controller/controller_dns_service.go, pkg/operator/controller/controller_dns_service_test.go, pkg/operator/controller/controller_service_monitor.go, pkg/operator/controller/controller_service_monitor_test.go, pkg/operator/controller/controller_test.go, pkg/operator/controller/dns_status.go, pkg/operator/controller/dns_status_test.go, pkg/operator/controller/names.go, pkg/operator/controller/status/controller.go, pkg/operator/controller/status/controller_test.go, pkg/operator/controller/tls.go, pkg/operator/controller/tls_test.go, pkg/operator/operator.go, pkg/util/conditions/conditions.go, pkg/util/retryableerror/retryableerror.go, test/e2e/operator_test.go, test/e2e/utils.go, tests-extension/cmd/main.go, tests-extension/test/qe/dns-operator.go, tests-extension/test/qe/dns.go, tests-extension/test/qe/fixtures.go, tests-extension/test/util.go, tools/tools.go
+added_by: sloplint-corpus
+reason: openshift/cluster-dns-operator go source for syntax and diagnostic coverage
+modifications: unmodified subset copy

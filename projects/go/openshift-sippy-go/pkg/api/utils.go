@@ -1,0 +1,160 @@
+package api
+
+import (
+	"fmt"
+	"net/http"
+	"net/url"
+	"strings"
+
+	"github.com/openshift/sippy/pkg/apis/api/componentreport/crtest"
+	"k8s.io/apimachinery/pkg/util/sets"
+)
+
+// VariantsStringToSet converts comma separated variant string into a set; also validates that the variants are known
+func VariantsStringToSet(allJobVariants crtest.JobVariants, variantsString string) (sets.Set[string], error) {
+	variantSet := sets.New[string]()
+	if variantsString == "" {
+		return variantSet, nil
+	}
+	variants := strings.Split(variantsString, ",")
+	for _, v := range variants {
+		// ensure the variant is one we've recorded in BQ, not just some random string
+		if _, ok := allJobVariants.Variants[v]; !ok {
+			return variantSet, &ValidationError{Message: fmt.Sprintf("invalid variant %s in variants string %s", v, variantsString)}
+		}
+		variantSet.Insert(v)
+	}
+	return variantSet, nil
+}
+
+// VariantListToMap collects a list of variants like "Architecture:amd64" into a map [Architecture -> amd64];
+// it also validates that the variants are known
+func VariantListToMap(allJobVariants crtest.JobVariants, variants []string) (map[string][]string, error) {
+	variantsMap := map[string][]string{}
+	var err error
+	for _, variant := range variants {
+		key, value := crtest.VariantStringToKeyValue(variant)
+		if key == "" {
+			err = &ValidationError{Message: fmt.Sprintf("invalid variant %s in list", variant)}
+			return variantsMap, err
+		}
+		// ensure the variant name/value is one we've recorded in BQ, not just some random string
+		values, ok := allJobVariants.Variants[key]
+		if !ok {
+			err = &ValidationError{Message: fmt.Sprintf("invalid name from list variant %s", variant)}
+			return variantsMap, err
+		}
+		found := false
+		for _, v := range values {
+			if v == value {
+				variantsMap[key] = append(variantsMap[key], value)
+				found = true
+				break
+			}
+		}
+		if !found {
+			err = &ValidationError{Message: fmt.Sprintf("invalid value from list variant %s", variant)}
+			return variantsMap, err
+		}
+	}
+	return variantsMap, err
+}
+
+// ValidateVariants checks if variant names and values exist in BigQuery and returns warnings for any that don't.
+// The source parameter is appended to warning messages to indicate where the variants came from (e.g., " from view").
+func ValidateVariants(allJobVariants crtest.JobVariants, variantsMap map[string][]string, source string) []string {
+	var warnings []string
+	for variantName, variantValues := range variantsMap {
+		validValues, ok := allJobVariants.Variants[variantName]
+		if !ok {
+			warnings = append(warnings, fmt.Sprintf("Unknown variant name: %s%s", variantName, source))
+			continue
+		}
+
+		// Build a set for O(1) lookup instead of O(n) iteration
+		validSet := make(map[string]bool, len(validValues))
+		for _, v := range validValues {
+			validSet[v] = true
+		}
+
+		for _, variantValue := range variantValues {
+			if !validSet[variantValue] {
+				warnings = append(warnings, fmt.Sprintf("Unknown variant value: %s (for variant %s%s)", variantValue, variantName, source))
+			}
+		}
+	}
+	return warnings
+}
+
+// VariantListToMapWithWarnings collects a list of variants like "Architecture:amd64" into a map [Architecture -> amd64];
+// it validates that the variants are known, but collects warnings instead of failing for invalid variants
+func VariantListToMapWithWarnings(allJobVariants crtest.JobVariants, variants []string) (map[string][]string, []string, error) {
+	variantsMap := map[string][]string{}
+	for _, variant := range variants {
+		key, value := crtest.VariantStringToKeyValue(variant)
+		if key == "" {
+			return variantsMap, nil, &ValidationError{Message: fmt.Sprintf("invalid variant %s in list", variant)}
+		}
+		variantsMap[key] = append(variantsMap[key], value)
+	}
+
+	// Validate all variants and collect warnings
+	warnings := ValidateVariants(allJobVariants, variantsMap, "")
+
+	// Remove invalid variants from the map
+	for variantName, variantValues := range variantsMap {
+		validValues, ok := allJobVariants.Variants[variantName]
+		if !ok {
+			// Remove entire variant name if it doesn't exist
+			delete(variantsMap, variantName)
+			continue
+		}
+
+		// Build a set for O(1) lookup
+		validSet := make(map[string]bool, len(validValues))
+		for _, v := range validValues {
+			validSet[v] = true
+		}
+
+		// Filter out invalid values
+		filteredValues := make([]string, 0, len(variantValues))
+		for _, variantValue := range variantValues {
+			if validSet[variantValue] {
+				filteredValues = append(filteredValues, variantValue)
+			}
+		}
+
+		if len(filteredValues) > 0 {
+			variantsMap[variantName] = filteredValues
+		} else {
+			delete(variantsMap, variantName)
+		}
+	}
+
+	return variantsMap, warnings, nil
+}
+
+// GetBaseURL returns the base URL (protocol + host) from the request.
+// Otherwise it uses the request host and handles TLS and X-Forwarded-Proto for the protocol.
+func GetBaseURL(req *http.Request) string {
+	protocol := "http"
+	if req.TLS != nil {
+		protocol = "https"
+	}
+	if proto := req.Header.Get("X-Forwarded-Proto"); proto != "" {
+		protocol = proto
+	}
+	return protocol + "://" + req.Host
+}
+
+// GetBaseFrontendURL returns the base URL for the frontend using the Origin header.
+// If not present, it defaults to GetBaseURL.
+func GetBaseFrontendURL(req *http.Request) string {
+	if origin := req.Header.Get("Origin"); origin != "" {
+		if u, err := url.Parse(origin); err == nil && u.Scheme != "" && u.Host != "" {
+			return u.Scheme + "://" + u.Host
+		}
+	}
+
+	return GetBaseURL(req)
+}

@@ -1,0 +1,1 @@
+export const DEFAULT_GRAPH_SAMPLES = 60;

@@ -1,0 +1,1198 @@
+package handlers
+
+import (
+	"context"
+	"maps"
+	"time"
+
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+	openshiftconfigv1 "github.com/openshift/api/config/v1"
+	conditionsv1 "github.com/openshift/custom-resource-status/conditions/v1"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/reference"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	networkaddonsshared "github.com/kubevirt/cluster-network-addons-operator/pkg/apis/networkaddonsoperator/shared"
+	networkaddonsv1 "github.com/kubevirt/cluster-network-addons-operator/pkg/apis/networkaddonsoperator/v1"
+	sdkapi "kubevirt.io/controller-lifecycle-operator-sdk/api"
+
+	hcov1 "github.com/kubevirt/hyperconverged-cluster-operator/api/v1"
+	"github.com/kubevirt/hyperconverged-cluster-operator/controllers/common"
+	"github.com/kubevirt/hyperconverged-cluster-operator/controllers/commontestutils"
+	hcoutil "github.com/kubevirt/hyperconverged-cluster-operator/pkg/util"
+)
+
+var _ = Describe("CNA Operand", func() {
+
+	Context("NetworkAddonsConfig", func() {
+		var hco *hcov1.HyperConverged
+		var req *common.HcoRequest
+
+		BeforeEach(func() {
+			hco = commontestutils.NewHco()
+			req = commontestutils.NewReq(hco)
+		})
+
+		It("should create if not present", func() {
+			expectedResource, err := NewNetworkAddons(hco)
+			Expect(err).ToNot(HaveOccurred())
+			cl := commontestutils.InitClient([]client.Object{})
+			handler := NewCnaHandler(cl, commontestutils.GetScheme())
+			res := handler.Ensure(req)
+			Expect(res.UpgradeDone).To(BeFalse())
+			Expect(res.Err).ToNot(HaveOccurred())
+
+			foundResource := &networkaddonsv1.NetworkAddonsConfig{}
+			Expect(
+				cl.Get(context.TODO(),
+					types.NamespacedName{Name: expectedResource.Name, Namespace: expectedResource.Namespace},
+					foundResource),
+			).To(Succeed())
+			Expect(foundResource.Name).To(Equal(expectedResource.Name))
+			Expect(foundResource.Labels).To(HaveKeyWithValue(hcoutil.AppLabel, commontestutils.Name))
+			Expect(foundResource.Namespace).To(Equal(expectedResource.Namespace))
+			Expect(foundResource.Spec.Multus).To(Equal(&networkaddonsshared.Multus{}))
+			Expect(foundResource.Spec.LinuxBridge).To(Equal(&networkaddonsshared.LinuxBridge{}))
+			Expect(foundResource.Spec.KubeMacPool).To(Equal(&networkaddonsshared.KubeMacPool{}))
+			Expect(foundResource.Spec.KubevirtIpamController).To(Equal(&networkaddonsshared.KubevirtIpamController{}))
+		})
+
+		It("should find if present", func() {
+			expectedResource, err := NewNetworkAddons(hco)
+			Expect(err).ToNot(HaveOccurred())
+			cl := commontestutils.InitClient([]client.Object{hco, expectedResource})
+			handler := NewCnaHandler(cl, commontestutils.GetScheme())
+			res := handler.Ensure(req)
+			Expect(res.UpgradeDone).To(BeFalse())
+			Expect(res.Err).ToNot(HaveOccurred())
+
+			// Check HCO's status
+			Expect(hco.Status.RelatedObjects).ToNot(BeNil())
+			objectRef, err := reference.GetReference(handler.Scheme, expectedResource)
+			Expect(err).ToNot(HaveOccurred())
+			// ObjectReference should have been added
+			Expect(hco.Status.RelatedObjects).To(ContainElement(*objectRef))
+			// Check conditions
+			Expect(req.Conditions[hcov1.ConditionAvailable]).To(commontestutils.RepresentCondition(metav1.Condition{
+				Type:    hcov1.ConditionAvailable,
+				Status:  metav1.ConditionFalse,
+				Reason:  "NetworkAddonsConfigConditions",
+				Message: "NetworkAddonsConfig resource has no conditions",
+			}))
+			Expect(req.Conditions[hcov1.ConditionProgressing]).To(commontestutils.RepresentCondition(metav1.Condition{
+				Type:    hcov1.ConditionProgressing,
+				Status:  metav1.ConditionTrue,
+				Reason:  "NetworkAddonsConfigConditions",
+				Message: "NetworkAddonsConfig resource has no conditions",
+			}))
+			Expect(req.Conditions[hcov1.ConditionUpgradeable]).To(commontestutils.RepresentCondition(metav1.Condition{
+				Type:    hcov1.ConditionUpgradeable,
+				Status:  metav1.ConditionFalse,
+				Reason:  "NetworkAddonsConfigConditions",
+				Message: "NetworkAddonsConfig resource has no conditions",
+			}))
+		})
+
+		It("should find reconcile to default", func() {
+			existingResource, err := NewNetworkAddons(hco)
+			Expect(err).ToNot(HaveOccurred())
+			existingResource.Spec.ImagePullPolicy = corev1.PullAlways // set non-default value
+
+			cl := commontestutils.InitClient([]client.Object{hco, existingResource})
+			handler := NewCnaHandler(cl, commontestutils.GetScheme())
+			res := handler.Ensure(req)
+			Expect(res.UpgradeDone).To(BeFalse())
+			Expect(res.Updated).To(BeTrue())
+			Expect(res.Err).ToNot(HaveOccurred())
+
+			foundResource := &networkaddonsv1.NetworkAddonsConfig{}
+			Expect(
+				cl.Get(context.TODO(),
+					types.NamespacedName{Name: existingResource.Name, Namespace: existingResource.Namespace},
+					foundResource),
+			).To(Succeed())
+			Expect(foundResource.Spec.ImagePullPolicy).To(BeEmpty())
+
+			Expect(req.Conditions).To(BeEmpty())
+
+			// ObjectReference should have been updated
+			Expect(hco.Status.RelatedObjects).ToNot(BeNil())
+			objectRefOutdated, err := reference.GetReference(handler.Scheme, existingResource)
+			Expect(err).ToNot(HaveOccurred())
+			objectRefFound, err := reference.GetReference(handler.Scheme, foundResource)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(hco.Status.RelatedObjects).ToNot(ContainElement(*objectRefOutdated))
+			Expect(hco.Status.RelatedObjects).To(ContainElement(*objectRefFound))
+
+		})
+
+		It("should reconcile managed labels to default without touching user added ones", func() {
+			const userLabelKey = "userLabelKey"
+			const userLabelValue = "userLabelValue"
+			outdatedResource, err := NewNetworkAddons(hco)
+			Expect(err).ToNot(HaveOccurred())
+			expectedLabels := maps.Clone(outdatedResource.Labels)
+			for k, v := range expectedLabels {
+				outdatedResource.Labels[k] = "wrong_" + v
+			}
+			outdatedResource.Labels[userLabelKey] = userLabelValue
+
+			cl := commontestutils.InitClient([]client.Object{hco, outdatedResource})
+			handler := NewCnaHandler(cl, commontestutils.GetScheme())
+
+			res := handler.Ensure(req)
+			Expect(res.UpgradeDone).To(BeFalse())
+			Expect(res.Updated).To(BeTrue())
+			Expect(res.Err).ToNot(HaveOccurred())
+
+			foundResource := &networkaddonsv1.NetworkAddonsConfig{}
+			Expect(
+				cl.Get(context.TODO(),
+					types.NamespacedName{Name: outdatedResource.Name, Namespace: outdatedResource.Namespace},
+					foundResource),
+			).ToNot(HaveOccurred())
+
+			for k, v := range expectedLabels {
+				Expect(foundResource.Labels).To(HaveKeyWithValue(k, v))
+			}
+			Expect(foundResource.Labels).To(HaveKeyWithValue(userLabelKey, userLabelValue))
+		})
+
+		It("should reconcile managed labels to default on label deletion without touching user added ones", func() {
+			const userLabelKey = "userLabelKey"
+			const userLabelValue = "userLabelValue"
+			outdatedResource, err := NewNetworkAddons(hco)
+			Expect(err).ToNot(HaveOccurred())
+			expectedLabels := maps.Clone(outdatedResource.Labels)
+			outdatedResource.Labels[userLabelKey] = userLabelValue
+			delete(outdatedResource.Labels, hcoutil.AppLabelVersion)
+
+			cl := commontestutils.InitClient([]client.Object{hco, outdatedResource})
+			handler := NewCnaHandler(cl, commontestutils.GetScheme())
+
+			res := handler.Ensure(req)
+			Expect(res.UpgradeDone).To(BeFalse())
+			Expect(res.Updated).To(BeTrue())
+			Expect(res.Err).ToNot(HaveOccurred())
+
+			foundResource := &networkaddonsv1.NetworkAddonsConfig{}
+			Expect(
+				cl.Get(context.TODO(),
+					types.NamespacedName{Name: outdatedResource.Name, Namespace: outdatedResource.Namespace},
+					foundResource),
+			).ToNot(HaveOccurred())
+
+			for k, v := range expectedLabels {
+				Expect(foundResource.Labels).To(HaveKeyWithValue(k, v))
+			}
+			Expect(foundResource.Labels).To(HaveKeyWithValue(userLabelKey, userLabelValue))
+		})
+
+		It("should add node placement if missing in CNAO", func() {
+			existingResource, err := NewNetworkAddons(hco)
+			Expect(err).ToNot(HaveOccurred())
+
+			commontestutils.SetNodePlacement(hco)
+
+			cl := commontestutils.InitClient([]client.Object{hco, existingResource})
+			handler := NewCnaHandler(cl, commontestutils.GetScheme())
+			res := handler.Ensure(req)
+			Expect(res.UpgradeDone).To(BeFalse())
+			Expect(res.Updated).To(BeTrue())
+			Expect(res.Err).ToNot(HaveOccurred())
+
+			foundResource := &networkaddonsv1.NetworkAddonsConfig{}
+			Expect(
+				cl.Get(context.TODO(),
+					types.NamespacedName{Name: existingResource.Name, Namespace: existingResource.Namespace},
+					foundResource),
+			).To(Succeed())
+
+			Expect(existingResource.Spec.PlacementConfiguration).To(BeNil())
+			Expect(foundResource.Spec.PlacementConfiguration).ToNot(BeNil())
+			placementConfig := foundResource.Spec.PlacementConfiguration
+			Expect(placementConfig.Infra).ToNot(BeNil())
+			Expect(placementConfig.Infra.NodeSelector["key1"]).To(Equal("value1"))
+			Expect(placementConfig.Infra.NodeSelector["key2"]).To(Equal("value2"))
+
+			Expect(placementConfig.Workloads).ToNot(BeNil())
+			Expect(placementConfig.Workloads.Tolerations).To(Equal(hco.Spec.Deployment.NodePlacements.Workload.Tolerations))
+
+			Expect(req.Conditions).To(BeEmpty())
+		})
+
+		It("should remove node placement if missing in HCO CR", func() {
+
+			hcoNodePlacement := commontestutils.NewHco()
+			commontestutils.SetNodePlacement(hcoNodePlacement)
+			existingResource, err := NewNetworkAddons(hcoNodePlacement)
+			Expect(err).ToNot(HaveOccurred())
+
+			cl := commontestutils.InitClient([]client.Object{hco, existingResource})
+			handler := NewCnaHandler(cl, commontestutils.GetScheme())
+			res := handler.Ensure(req)
+			Expect(res.UpgradeDone).To(BeFalse())
+			Expect(res.Updated).To(BeTrue())
+			Expect(res.Err).ToNot(HaveOccurred())
+
+			foundResource := &networkaddonsv1.NetworkAddonsConfig{}
+			Expect(
+				cl.Get(context.TODO(),
+					types.NamespacedName{Name: existingResource.Name, Namespace: existingResource.Namespace},
+					foundResource),
+			).To(Succeed())
+
+			Expect(existingResource.Spec.PlacementConfiguration).ToNot(BeNil())
+			Expect(foundResource.Spec.PlacementConfiguration).To(BeNil())
+
+			Expect(req.Conditions).To(BeEmpty())
+		})
+
+		It("should modify node placement according to HCO CR", func() {
+
+			commontestutils.SetNodePlacement(hco)
+			existingResource, err := NewNetworkAddons(hco)
+			Expect(err).ToNot(HaveOccurred())
+
+			// now, modify HCO's node placement
+			hco.Spec.Deployment.NodePlacements.Infra.Tolerations = append(hco.Spec.Deployment.NodePlacements.Infra.Tolerations, corev1.Toleration{
+				Key: "key3", Operator: "operator3", Value: "value3", Effect: "effect3", TolerationSeconds: new(int64(3)),
+			})
+
+			hco.Spec.Deployment.NodePlacements.Workload.NodeSelector["key1"] = "something else"
+
+			cl := commontestutils.InitClient([]client.Object{hco, existingResource})
+			handler := NewCnaHandler(cl, commontestutils.GetScheme())
+			res := handler.Ensure(req)
+			Expect(res.UpgradeDone).To(BeFalse())
+			Expect(res.Updated).To(BeTrue())
+			Expect(res.Err).ToNot(HaveOccurred())
+
+			foundResource := &networkaddonsv1.NetworkAddonsConfig{}
+			Expect(
+				cl.Get(context.TODO(),
+					types.NamespacedName{Name: existingResource.Name, Namespace: existingResource.Namespace},
+					foundResource),
+			).To(Succeed())
+
+			Expect(existingResource.Spec.PlacementConfiguration).ToNot(BeNil())
+			Expect(existingResource.Spec.PlacementConfiguration.Infra.Tolerations).To(HaveLen(2))
+			Expect(existingResource.Spec.PlacementConfiguration.Workloads.NodeSelector["key1"]).To(Equal("value1"))
+
+			Expect(foundResource.Spec.PlacementConfiguration).ToNot(BeNil())
+			Expect(foundResource.Spec.PlacementConfiguration.Infra.Tolerations).To(HaveLen(3))
+			Expect(foundResource.Spec.PlacementConfiguration.Workloads.NodeSelector["key1"]).To(Equal("something else"))
+
+			Expect(req.Conditions).To(BeEmpty())
+		})
+
+		It("should overwrite node placement if directly set on CNAO CR", func() {
+			commontestutils.SetNodePlacement(hco)
+			existingResource, err := NewNetworkAddons(hco)
+			Expect(err).ToNot(HaveOccurred())
+
+			// mock a reconciliation triggered by a change in CNAO CR
+			req.HCOTriggered = false
+
+			// now, modify CNAO node placement
+			existingResource.Spec.PlacementConfiguration.Infra.Tolerations = append(hco.Spec.Deployment.NodePlacements.Infra.Tolerations, corev1.Toleration{
+				Key: "key3", Operator: "operator3", Value: "value3", Effect: "effect3", TolerationSeconds: new(int64(3)),
+			})
+			existingResource.Spec.PlacementConfiguration.Workloads.Tolerations = append(hco.Spec.Deployment.NodePlacements.Workload.Tolerations, corev1.Toleration{
+				Key: "key3", Operator: "operator3", Value: "value3", Effect: "effect3", TolerationSeconds: new(int64(3)),
+			})
+
+			existingResource.Spec.PlacementConfiguration.Infra.NodeSelector["key1"] = "BADvalue1"
+			existingResource.Spec.PlacementConfiguration.Workloads.NodeSelector["key2"] = "BADvalue2"
+
+			cl := commontestutils.InitClient([]client.Object{hco, existingResource})
+			handler := NewCnaHandler(cl, commontestutils.GetScheme())
+			res := handler.Ensure(req)
+			Expect(res.UpgradeDone).To(BeFalse())
+			Expect(res.Updated).To(BeTrue())
+			Expect(res.Overwritten).To(BeTrue())
+			Expect(res.Err).ToNot(HaveOccurred())
+
+			foundResource := &networkaddonsv1.NetworkAddonsConfig{}
+			Expect(
+				cl.Get(context.TODO(),
+					types.NamespacedName{Name: existingResource.Name, Namespace: existingResource.Namespace},
+					foundResource),
+			).To(Succeed())
+
+			Expect(existingResource.Spec.PlacementConfiguration.Infra.Tolerations).To(HaveLen(3))
+			Expect(existingResource.Spec.PlacementConfiguration.Workloads.Tolerations).To(HaveLen(3))
+			Expect(existingResource.Spec.PlacementConfiguration.Infra.NodeSelector["key1"]).To(Equal("BADvalue1"))
+			Expect(existingResource.Spec.PlacementConfiguration.Workloads.NodeSelector["key2"]).To(Equal("BADvalue2"))
+
+			Expect(foundResource.Spec.PlacementConfiguration.Infra.Tolerations).To(HaveLen(2))
+			Expect(foundResource.Spec.PlacementConfiguration.Workloads.Tolerations).To(HaveLen(2))
+			Expect(foundResource.Spec.PlacementConfiguration.Infra.NodeSelector["key1"]).To(Equal("value1"))
+			Expect(foundResource.Spec.PlacementConfiguration.Workloads.NodeSelector["key2"]).To(Equal("value2"))
+
+			Expect(req.Conditions).To(BeEmpty())
+		})
+
+		It("should add self signed configuration if missing in CNAO", func() {
+			existingResource, err := NewNetworkAddons(hco)
+			Expect(err).ToNot(HaveOccurred())
+
+			hco.Spec.Security.CertConfig = hcov1.HyperConvergedCertConfig{
+				CA: hcov1.CertRotateConfigCA{
+					Duration:    &metav1.Duration{Duration: 24 * time.Hour},
+					RenewBefore: &metav1.Duration{Duration: 1 * time.Hour},
+				},
+				Server: hcov1.CertRotateConfigServer{
+					Duration:    &metav1.Duration{Duration: 12 * time.Hour},
+					RenewBefore: &metav1.Duration{Duration: 30 * time.Minute},
+				},
+			}
+
+			cl := commontestutils.InitClient([]client.Object{hco, existingResource})
+			handler := NewCnaHandler(cl, commontestutils.GetScheme())
+			res := handler.Ensure(req)
+			Expect(res.UpgradeDone).To(BeFalse())
+			Expect(res.Updated).To(BeTrue())
+			Expect(res.Err).ToNot(HaveOccurred())
+
+			foundResource := &networkaddonsv1.NetworkAddonsConfig{}
+			Expect(
+				cl.Get(context.TODO(),
+					types.NamespacedName{Name: existingResource.Name, Namespace: existingResource.Namespace},
+					foundResource),
+			).To(Succeed())
+
+			Expect(foundResource.Spec.SelfSignConfiguration).ToNot(BeNil())
+			selfSignedConfig := foundResource.Spec.SelfSignConfiguration
+			Expect(selfSignedConfig.CARotateInterval).To(Equal("24h0m0s"))
+			Expect(selfSignedConfig.CAOverlapInterval).To(Equal("1h0m0s"))
+			Expect(selfSignedConfig.CertRotateInterval).To(Equal("12h0m0s"))
+			Expect(selfSignedConfig.CertOverlapInterval).To(Equal("30m0s"))
+
+			Expect(req.Conditions).To(BeEmpty())
+		})
+
+		It("should set self signed configuration to defaults if missing in HCO CR", func() {
+			existingResource := NewNetworkAddonsWithNameOnly()
+
+			cl := commontestutils.InitClient([]client.Object{hco})
+			handler := NewCnaHandler(cl, commontestutils.GetScheme())
+			res := handler.Ensure(req)
+			Expect(res.UpgradeDone).To(BeFalse())
+			Expect(res.Updated).To(BeFalse())
+			Expect(res.Err).ToNot(HaveOccurred())
+
+			foundResource := &networkaddonsv1.NetworkAddonsConfig{}
+			Expect(
+				cl.Get(context.TODO(),
+					types.NamespacedName{Name: existingResource.Name, Namespace: existingResource.Namespace},
+					foundResource),
+			).To(Succeed())
+
+			Expect(existingResource.Spec.SelfSignConfiguration).To(BeNil())
+
+			Expect(foundResource.Spec.SelfSignConfiguration.CARotateInterval).ToNot(BeNil())
+			selfSignedConfig := foundResource.Spec.SelfSignConfiguration
+			Expect(selfSignedConfig.CARotateInterval).To(Equal("48h0m0s"))
+			Expect(selfSignedConfig.CAOverlapInterval).To(Equal("24h0m0s"))
+			Expect(selfSignedConfig.CertRotateInterval).To(Equal("24h0m0s"))
+			Expect(selfSignedConfig.CertOverlapInterval).To(Equal("12h0m0s"))
+
+			Expect(req.Conditions).To(BeEmpty())
+		})
+
+		It("should modify self signed configuration according to HCO CR", func() {
+
+			hco.Spec.Security.CertConfig = hcov1.HyperConvergedCertConfig{
+				CA: hcov1.CertRotateConfigCA{
+					Duration:    &metav1.Duration{Duration: 24 * time.Hour},
+					RenewBefore: &metav1.Duration{Duration: 1 * time.Hour},
+				},
+				Server: hcov1.CertRotateConfigServer{
+					Duration:    &metav1.Duration{Duration: 12 * time.Hour},
+					RenewBefore: &metav1.Duration{Duration: 30 * time.Minute},
+				},
+			}
+			existingResource, err := NewNetworkAddons(hco)
+			Expect(err).ToNot(HaveOccurred())
+
+			By("Modify HCO's cert configuration")
+			hco.Spec.Security.CertConfig.CA.Duration.Duration *= 2
+			hco.Spec.Security.CertConfig.CA.RenewBefore.Duration *= 2
+			hco.Spec.Security.CertConfig.Server.Duration.Duration *= 2
+			hco.Spec.Security.CertConfig.Server.RenewBefore.Duration *= 2
+
+			cl := commontestutils.InitClient([]client.Object{hco, existingResource})
+			handler := NewCnaHandler(cl, commontestutils.GetScheme())
+			res := handler.Ensure(req)
+			Expect(res.UpgradeDone).To(BeFalse())
+			Expect(res.Updated).To(BeTrue())
+			Expect(res.Err).ToNot(HaveOccurred())
+
+			foundResource := &networkaddonsv1.NetworkAddonsConfig{}
+			Expect(
+				cl.Get(context.TODO(),
+					types.NamespacedName{Name: existingResource.Name, Namespace: existingResource.Namespace},
+					foundResource),
+			).To(Succeed())
+
+			Expect(existingResource.Spec.SelfSignConfiguration).ToNot(BeNil())
+			existingSelfSignedConfig := existingResource.Spec.SelfSignConfiguration
+			Expect(existingSelfSignedConfig.CARotateInterval).To(Equal("24h0m0s"))
+			Expect(existingSelfSignedConfig.CAOverlapInterval).To(Equal("1h0m0s"))
+			Expect(existingSelfSignedConfig.CertRotateInterval).To(Equal("12h0m0s"))
+			Expect(existingSelfSignedConfig.CertOverlapInterval).To(Equal("30m0s"))
+
+			Expect(foundResource.Spec.SelfSignConfiguration).ToNot(BeNil())
+			foundSelfSignedConfig := foundResource.Spec.SelfSignConfiguration
+			Expect(foundSelfSignedConfig.CARotateInterval).To(Equal("48h0m0s"))
+			Expect(foundSelfSignedConfig.CAOverlapInterval).To(Equal("2h0m0s"))
+			Expect(foundSelfSignedConfig.CertRotateInterval).To(Equal("24h0m0s"))
+			Expect(foundSelfSignedConfig.CertOverlapInterval).To(Equal("1h0m0s"))
+
+			Expect(req.Conditions).To(BeEmpty())
+		})
+
+		It("should overwrite self signed configuration if directly set on CNAO CR", func() {
+
+			hco.Spec.Security.CertConfig = hcov1.HyperConvergedCertConfig{
+				CA: hcov1.CertRotateConfigCA{
+					Duration:    &metav1.Duration{Duration: 24 * time.Hour},
+					RenewBefore: &metav1.Duration{Duration: 1 * time.Hour},
+				},
+				Server: hcov1.CertRotateConfigServer{
+					Duration:    &metav1.Duration{Duration: 12 * time.Hour},
+					RenewBefore: &metav1.Duration{Duration: 30 * time.Minute},
+				},
+			}
+			existingResource, err := NewNetworkAddons(hco)
+			Expect(err).ToNot(HaveOccurred())
+
+			By("Mock a reconciliation triggered by a change in CNAO CR")
+			req.HCOTriggered = false
+
+			By("Modify CNAO's cert configuration")
+			existingResource.Spec.SelfSignConfiguration.CARotateInterval = "48h0m0s"
+			existingResource.Spec.SelfSignConfiguration.CAOverlapInterval = "2h0m0s"
+			existingResource.Spec.SelfSignConfiguration.CertRotateInterval = "24h0m0s"
+			existingResource.Spec.SelfSignConfiguration.CertOverlapInterval = "1h0m0s"
+
+			cl := commontestutils.InitClient([]client.Object{hco, existingResource})
+			handler := NewCnaHandler(cl, commontestutils.GetScheme())
+			res := handler.Ensure(req)
+			Expect(res.UpgradeDone).To(BeFalse())
+			Expect(res.Updated).To(BeTrue())
+			Expect(res.Overwritten).To(BeTrue())
+			Expect(res.Err).ToNot(HaveOccurred())
+
+			foundResource := &networkaddonsv1.NetworkAddonsConfig{}
+			Expect(
+				cl.Get(context.TODO(),
+					types.NamespacedName{Name: existingResource.Name, Namespace: existingResource.Namespace},
+					foundResource),
+			).To(Succeed())
+
+			Expect(existingResource.Spec.SelfSignConfiguration).ToNot(BeNil())
+			existingSelfSignedConfig := existingResource.Spec.SelfSignConfiguration
+			Expect(existingSelfSignedConfig.CARotateInterval).To(Equal("48h0m0s"))
+			Expect(existingSelfSignedConfig.CAOverlapInterval).To(Equal("2h0m0s"))
+			Expect(existingSelfSignedConfig.CertRotateInterval).To(Equal("24h0m0s"))
+			Expect(existingSelfSignedConfig.CertOverlapInterval).To(Equal("1h0m0s"))
+
+			Expect(foundResource.Spec.SelfSignConfiguration).ToNot(BeNil())
+			foundSelfSignedConfig := foundResource.Spec.SelfSignConfiguration
+			Expect(foundSelfSignedConfig.CARotateInterval).To(Equal("24h0m0s"))
+			Expect(foundSelfSignedConfig.CAOverlapInterval).To(Equal("1h0m0s"))
+			Expect(foundSelfSignedConfig.CertRotateInterval).To(Equal("12h0m0s"))
+			Expect(foundSelfSignedConfig.CertOverlapInterval).To(Equal("30m0s"))
+
+			Expect(req.Conditions).To(BeEmpty())
+		})
+
+		type ovsAnnotationParams struct {
+			ovsExists         bool
+			setAnnotation     bool
+			annotationValue   string
+			ovsDeployExpected bool
+		}
+		DescribeTable("when reconciling ovs-cni", func(o ovsAnnotationParams) {
+			existingCNAO, err := NewNetworkAddons(hco)
+			Expect(err).ToNot(HaveOccurred())
+			if o.ovsExists {
+				existingCNAO.Spec.Ovs = &networkaddonsshared.Ovs{}
+			}
+
+			if o.setAnnotation {
+				hco.Annotations = map[string]string{
+					"deployOVS": o.annotationValue,
+				}
+			}
+
+			cl := commontestutils.InitClient([]client.Object{hco, existingCNAO})
+			handler := NewCnaHandler(cl, commontestutils.GetScheme())
+			res := handler.Ensure(req)
+			Expect(res.UpgradeDone).To(BeFalse())
+			Expect(res.Err).ToNot(HaveOccurred())
+
+			foundCNAO := &networkaddonsv1.NetworkAddonsConfig{}
+			Expect(
+				cl.Get(context.TODO(),
+					types.NamespacedName{Name: existingCNAO.Name, Namespace: existingCNAO.Namespace},
+					foundCNAO),
+			).To(Succeed())
+
+			if o.ovsDeployExpected {
+				Expect(foundCNAO.Spec.Ovs).ToNot(BeNil(), "OVS spec should be added")
+			} else {
+				Expect(foundCNAO.Spec.Ovs).To(BeNil(), "OVS spec should not be added")
+			}
+		},
+			Entry("should have OVS if deployOVS annotation is set to true", ovsAnnotationParams{
+				ovsExists:         false,
+				setAnnotation:     true,
+				annotationValue:   "true",
+				ovsDeployExpected: true,
+			}),
+			Entry("should not have ovs if deployOVS annotation is set to false", ovsAnnotationParams{
+				ovsExists:         true,
+				setAnnotation:     true,
+				annotationValue:   "false",
+				ovsDeployExpected: false,
+			}),
+			Entry("should not have ovs if deployOVS annotation is not set to true", ovsAnnotationParams{
+				ovsExists:         true,
+				setAnnotation:     true,
+				annotationValue:   "someValue",
+				ovsDeployExpected: false,
+			}),
+			Entry("should not have ovs if deployOVS annotation is empty", ovsAnnotationParams{
+				ovsExists:         true,
+				setAnnotation:     true,
+				annotationValue:   "",
+				ovsDeployExpected: false,
+			}),
+			Entry("should not have ovs if deployOVS annotation does not exist", ovsAnnotationParams{
+				ovsExists:         false,
+				setAnnotation:     false,
+				annotationValue:   "",
+				ovsDeployExpected: false,
+			}),
+		)
+
+		It("when running on openshift, it should override kubernetes-ipam-controller default network NAD namespace", func() {
+			getClusterInfo := hcoutil.GetClusterInfo
+			hcoutil.GetClusterInfo = func() hcoutil.ClusterInfo { return &commontestutils.ClusterInfoMock{} }
+			defer func() { hcoutil.GetClusterInfo = getClusterInfo }()
+
+			cr, err := NewNetworkAddons(hco)
+			Expect(err).ToNot(HaveOccurred())
+
+			Expect(cr.Spec.KubevirtIpamController.DefaultNetworkNADNamespace).To(Equal("openshift-ovn-kubernetes"))
+		})
+
+		It("should handle conditions", func() {
+			expectedResource, err := NewNetworkAddons(hco)
+			Expect(err).ToNot(HaveOccurred())
+			expectedResource.Status.Conditions = []conditionsv1.Condition{
+				{
+					Type:    conditionsv1.ConditionAvailable,
+					Status:  corev1.ConditionFalse,
+					Reason:  "Foo",
+					Message: "Bar",
+				},
+				{
+					Type:    conditionsv1.ConditionProgressing,
+					Status:  corev1.ConditionTrue,
+					Reason:  "Foo",
+					Message: "Bar",
+				},
+				{
+					Type:    conditionsv1.ConditionDegraded,
+					Status:  corev1.ConditionTrue,
+					Reason:  "Foo",
+					Message: "Bar",
+				},
+			}
+			cl := commontestutils.InitClient([]client.Object{hco, expectedResource})
+			handler := NewCnaHandler(cl, commontestutils.GetScheme())
+			res := handler.Ensure(req)
+			Expect(res.UpgradeDone).To(BeFalse())
+			Expect(res.Err).ToNot(HaveOccurred())
+
+			// Check HCO's status
+			Expect(hco.Status.RelatedObjects).ToNot(BeNil())
+			objectRef, err := reference.GetReference(handler.Scheme, expectedResource)
+			Expect(err).ToNot(HaveOccurred())
+			// ObjectReference should have been added
+			Expect(hco.Status.RelatedObjects).To(ContainElement(*objectRef))
+			// Check conditions
+			Expect(req.Conditions[hcov1.ConditionAvailable]).To(commontestutils.RepresentCondition(metav1.Condition{
+				Type:    hcov1.ConditionAvailable,
+				Status:  metav1.ConditionFalse,
+				Reason:  "NetworkAddonsConfigNotAvailable",
+				Message: "NetworkAddonsConfig is not available: Bar",
+			}))
+			Expect(req.Conditions[hcov1.ConditionProgressing]).To(commontestutils.RepresentCondition(metav1.Condition{
+				Type:    hcov1.ConditionProgressing,
+				Status:  metav1.ConditionTrue,
+				Reason:  "NetworkAddonsConfigProgressing",
+				Message: "NetworkAddonsConfig is progressing: Bar",
+			}))
+			Expect(req.Conditions[hcov1.ConditionUpgradeable]).To(commontestutils.RepresentCondition(metav1.Condition{
+				Type:    hcov1.ConditionUpgradeable,
+				Status:  metav1.ConditionFalse,
+				Reason:  "NetworkAddonsConfigProgressing",
+				Message: "NetworkAddonsConfig is progressing: Bar",
+			}))
+			Expect(req.Conditions[hcov1.ConditionDegraded]).To(commontestutils.RepresentCondition(metav1.Condition{
+				Type:    hcov1.ConditionDegraded,
+				Status:  metav1.ConditionTrue,
+				Reason:  "NetworkAddonsConfigDegraded",
+				Message: "NetworkAddonsConfig is degraded: Bar",
+			}))
+		})
+
+		It("should handle upgrade condition", func() {
+			expectedResource, err := NewNetworkAddons(hco)
+			Expect(err).ToNot(HaveOccurred())
+			expectedResource.Status.Conditions = []conditionsv1.Condition{
+				{
+					Type:   conditionsv1.ConditionAvailable,
+					Status: corev1.ConditionTrue,
+				},
+				{
+					Type:    conditionsv1.ConditionUpgradeable,
+					Status:  corev1.ConditionFalse,
+					Reason:  "Foo",
+					Message: "Bar",
+				},
+			}
+			cl := commontestutils.InitClient([]client.Object{hco, expectedResource})
+			handler := NewCnaHandler(cl, commontestutils.GetScheme())
+			res := handler.Ensure(req)
+			Expect(res.UpgradeDone).To(BeFalse())
+			Expect(res.Err).ToNot(HaveOccurred())
+
+			// Check HCO's status
+			Expect(hco.Status.RelatedObjects).ToNot(BeNil())
+			objectRef, err := reference.GetReference(handler.Scheme, expectedResource)
+			Expect(err).ToNot(HaveOccurred())
+			// ObjectReference should have been added
+			Expect(hco.Status.RelatedObjects).To(ContainElement(*objectRef))
+			// Check conditions
+			Expect(req.Conditions).To(HaveLen(1))
+			Expect(req.Conditions[hcov1.ConditionUpgradeable]).To(commontestutils.RepresentCondition(metav1.Condition{
+				Type:    hcov1.ConditionUpgradeable,
+				Status:  metav1.ConditionFalse,
+				Reason:  "NetworkAddonsConfigNotUpgradeable",
+				Message: "NetworkAddonsConfig is not upgradeable: Bar",
+			}))
+		})
+
+		It("should override an existing upgrade condition, if the operand one is false", func() {
+			expectedResource, err := NewNetworkAddons(hco)
+			req.Conditions.SetStatusCondition(metav1.Condition{
+				Type:    hcov1.ConditionUpgradeable,
+				Status:  metav1.ConditionFalse,
+				Reason:  "another reason",
+				Message: "another message",
+			})
+
+			Expect(err).ToNot(HaveOccurred())
+			expectedResource.Status.Conditions = []conditionsv1.Condition{
+				{
+					Type:   conditionsv1.ConditionAvailable,
+					Status: corev1.ConditionTrue,
+				},
+				{
+					Type:    conditionsv1.ConditionUpgradeable,
+					Status:  corev1.ConditionFalse,
+					Reason:  "Foo",
+					Message: "Bar",
+				},
+			}
+			cl := commontestutils.InitClient([]client.Object{hco, expectedResource})
+			handler := NewCnaHandler(cl, commontestutils.GetScheme())
+			res := handler.Ensure(req)
+			Expect(res.UpgradeDone).To(BeFalse())
+			Expect(res.Err).ToNot(HaveOccurred())
+
+			// Check HCO's status
+			Expect(hco.Status.RelatedObjects).ToNot(BeNil())
+			objectRef, err := reference.GetReference(handler.Scheme, expectedResource)
+			Expect(err).ToNot(HaveOccurred())
+			// ObjectReference should have been added
+			Expect(hco.Status.RelatedObjects).To(ContainElement(*objectRef))
+			// Check conditions
+			Expect(req.Conditions).To(HaveLen(1))
+			Expect(req.Conditions[hcov1.ConditionUpgradeable]).To(commontestutils.RepresentCondition(metav1.Condition{
+				Type:    hcov1.ConditionUpgradeable,
+				Status:  metav1.ConditionFalse,
+				Reason:  "NetworkAddonsConfigNotUpgradeable",
+				Message: "NetworkAddonsConfig is not upgradeable: Bar",
+			}))
+		})
+
+		Context("jsonpath Annotation", func() {
+			It("Should create CNA object with changes from the annotation", func() {
+				hco.Annotations = map[string]string{common.JSONPatchCNAOAnnotationName: `[
+					{
+						"op": "add",
+						"path": "/spec/kubeMacPool",
+						"value": {"rangeStart": "1.1.1.1.1.1", "rangeEnd": "5.5.5.5.5.5" }
+					},
+					{
+						"op": "add",
+						"path": "/spec/imagePullPolicy",
+						"value": "Always"
+					}
+				]`}
+
+				cna, err := NewNetworkAddons(hco)
+				Expect(err).ToNot(HaveOccurred())
+				Expect(cna).ToNot(BeNil())
+				Expect(cna.Spec.KubeMacPool.RangeStart).To(Equal("1.1.1.1.1.1"))
+				Expect(cna.Spec.KubeMacPool.RangeEnd).To(Equal("5.5.5.5.5.5"))
+				Expect(cna.Spec.ImagePullPolicy).To(BeEquivalentTo("Always"))
+			})
+
+			It("Should fail to create CNA object with wrong jsonPatch", func() {
+				hco.Annotations = map[string]string{common.JSONPatchCNAOAnnotationName: `[
+					{
+						"op": "notExists",
+						"path": "/spec/kubeMacPool",
+						"value": {"rangeStart": "1.1.1.1.1.1", "rangeEnd": "5.5.5.5.5.5" }
+					}
+				]`}
+
+				_, err := NewNetworkAddons(hco)
+				Expect(err).To(HaveOccurred())
+			})
+
+			It("Ensure func should create CNA object with changes from the annotation", func() {
+				hco.Annotations = map[string]string{common.JSONPatchCNAOAnnotationName: `[
+					{
+						"op": "add",
+						"path": "/spec/kubeMacPool",
+						"value": {"rangeStart": "1.1.1.1.1.1", "rangeEnd": "5.5.5.5.5.5" }
+					},
+					{
+						"op": "add",
+						"path": "/spec/imagePullPolicy",
+						"value": "Always"
+					}
+				]`}
+
+				expectedResource := NewNetworkAddonsWithNameOnly()
+				cl := commontestutils.InitClient([]client.Object{})
+				handler := NewCnaHandler(cl, commontestutils.GetScheme())
+				res := handler.Ensure(req)
+				Expect(res.UpgradeDone).To(BeFalse())
+				Expect(res.Err).ToNot(HaveOccurred())
+
+				cna := &networkaddonsv1.NetworkAddonsConfig{}
+				Expect(
+					cl.Get(context.TODO(),
+						types.NamespacedName{Name: expectedResource.Name, Namespace: expectedResource.Namespace},
+						cna),
+				).To(Succeed())
+
+				Expect(cna).ToNot(BeNil())
+				Expect(cna.Spec.KubeMacPool.RangeStart).To(Equal("1.1.1.1.1.1"))
+				Expect(cna.Spec.KubeMacPool.RangeEnd).To(Equal("5.5.5.5.5.5"))
+				Expect(cna.Spec.ImagePullPolicy).To(BeEquivalentTo("Always"))
+			})
+
+			It("Ensure func should fail to create CNA object with wrong jsonPatch", func() {
+				hco.Annotations = map[string]string{common.JSONPatchCNAOAnnotationName: `[
+					{
+						"op": "notExists",
+						"path": "/spec/kubeMacPool",
+						"value": {"rangeStart": "1.1.1.1.1.1", "rangeEnd": "5.5.5.5.5.5" }
+					}
+				]`}
+
+				expectedResource := NewNetworkAddonsWithNameOnly()
+				cl := commontestutils.InitClient([]client.Object{})
+				handler := NewCnaHandler(cl, commontestutils.GetScheme())
+				res := handler.Ensure(req)
+				Expect(res.Err).To(HaveOccurred())
+
+				cna := &networkaddonsv1.NetworkAddonsConfig{}
+
+				Expect(cl.Get(context.TODO(),
+					types.NamespacedName{Name: expectedResource.Name, Namespace: expectedResource.Namespace},
+					cna,
+				)).To(MatchError(errors.IsNotFound, "not found error"))
+			})
+
+			It("Ensure func should update CNA object with changes from the annotation", func() {
+				existsCna, err := NewNetworkAddons(hco)
+				Expect(err).ToNot(HaveOccurred())
+
+				hco.Annotations = map[string]string{common.JSONPatchCNAOAnnotationName: `[
+					{
+						"op": "add",
+						"path": "/spec/kubeMacPool",
+						"value": {"rangeStart": "1.1.1.1.1.1", "rangeEnd": "5.5.5.5.5.5" }
+					},
+					{
+						"op": "add",
+						"path": "/spec/imagePullPolicy",
+						"value": "Always"
+					}
+				]`}
+
+				cl := commontestutils.InitClient([]client.Object{hco, existsCna})
+
+				handler := NewCnaHandler(cl, commontestutils.GetScheme())
+				res := handler.Ensure(req)
+				Expect(res.Err).ToNot(HaveOccurred())
+				Expect(res.Updated).To(BeTrue())
+				Expect(res.UpgradeDone).To(BeFalse())
+
+				cna := &networkaddonsv1.NetworkAddonsConfig{}
+
+				expectedResource := NewNetworkAddonsWithNameOnly()
+				Expect(
+					cl.Get(context.TODO(),
+						types.NamespacedName{Name: expectedResource.Name, Namespace: expectedResource.Namespace},
+						cna),
+				).To(Succeed())
+
+				Expect(cna.Spec.KubeMacPool.RangeStart).To(Equal("1.1.1.1.1.1"))
+				Expect(cna.Spec.KubeMacPool.RangeEnd).To(Equal("5.5.5.5.5.5"))
+				Expect(cna.Spec.ImagePullPolicy).To(BeEquivalentTo("Always"))
+			})
+
+			It("Ensure func should fail to update CNA object with wrong jsonPatch", func() {
+				existsCna, err := NewNetworkAddons(hco)
+				Expect(err).ToNot(HaveOccurred())
+
+				hco.Annotations = map[string]string{common.JSONPatchCNAOAnnotationName: `[
+					{
+						"op": "notExists",
+						"path": "/spec/kubeMacPool",
+						"value": {"rangeStart": "1.1.1.1.1.1", "rangeEnd": "5.5.5.5.5.5" }
+					}
+				]`}
+
+				cl := commontestutils.InitClient([]client.Object{hco, existsCna})
+
+				handler := NewCnaHandler(cl, commontestutils.GetScheme())
+				res := handler.Ensure(req)
+				Expect(res.Err).To(HaveOccurred())
+
+				cna := &networkaddonsv1.NetworkAddonsConfig{}
+
+				expectedResource := NewNetworkAddonsWithNameOnly()
+				Expect(
+					cl.Get(context.TODO(),
+						types.NamespacedName{Name: expectedResource.Name, Namespace: expectedResource.Namespace},
+						cna),
+				).To(Succeed())
+
+				Expect(cna.Spec.KubeMacPool.RangeStart).To(BeEmpty())
+				Expect(cna.Spec.KubeMacPool.RangeEnd).To(BeEmpty())
+				Expect(cna.Spec.ImagePullPolicy).To(BeEmpty())
+			})
+		})
+
+		Context("KubeMacPoolConfiguration", func() {
+			It("should create KubeMacPool with empty config when KubeMacPoolConfiguration is nil", func() {
+				hco.Spec.Networking = &hcov1.NetworkingConfig{KubeMacPoolConfiguration: nil}
+
+				expectedResource, err := NewNetworkAddons(hco)
+				Expect(err).ToNot(HaveOccurred())
+				Expect(expectedResource.Spec.KubeMacPool).ToNot(BeNil())
+				Expect(expectedResource.Spec.KubeMacPool.RangeStart).To(BeEmpty())
+				Expect(expectedResource.Spec.KubeMacPool.RangeEnd).To(BeEmpty())
+			})
+
+			It("should create KubeMacPool with empty config when KubeMacPoolConfiguration is empty", func() {
+				hco.Spec.Networking = &hcov1.NetworkingConfig{KubeMacPoolConfiguration: &hcov1.KubeMacPoolConfig{}}
+
+				expectedResource, err := NewNetworkAddons(hco)
+				Expect(err).ToNot(HaveOccurred())
+				Expect(expectedResource.Spec.KubeMacPool).ToNot(BeNil())
+				Expect(expectedResource.Spec.KubeMacPool.RangeStart).To(BeEmpty())
+				Expect(expectedResource.Spec.KubeMacPool.RangeEnd).To(BeEmpty())
+			})
+
+			It("should create KubeMacPool with both RangeStart and RangeEnd when both are specified", func() {
+				hco.Spec.Networking = &hcov1.NetworkingConfig{
+					KubeMacPoolConfiguration: &hcov1.KubeMacPoolConfig{
+						RangeStart: new("02:00:00:00:00:00"),
+						RangeEnd:   new("FD:FF:FF:FF:FF:FF"),
+					},
+				}
+
+				expectedResource, err := NewNetworkAddons(hco)
+				Expect(err).ToNot(HaveOccurred())
+				Expect(expectedResource.Spec.KubeMacPool).ToNot(BeNil())
+				Expect(expectedResource.Spec.KubeMacPool.RangeStart).To(Equal("02:00:00:00:00:00"))
+				Expect(expectedResource.Spec.KubeMacPool.RangeEnd).To(Equal("FD:FF:FF:FF:FF:FF"))
+			})
+
+		})
+
+		Context("LinuxBridgeConfig", func() {
+			DescribeTable("should not set the bridge-marker health port when it is not configured", func(networking *hcov1.NetworkingConfig) {
+				hco.Spec.Networking = networking
+
+				expectedResource, err := NewNetworkAddons(hco)
+				Expect(err).ToNot(HaveOccurred())
+				Expect(expectedResource.Spec.LinuxBridge).ToNot(BeNil())
+				Expect(expectedResource.Spec.LinuxBridge.BridgeMarkerHealthPort).To(BeNil())
+			},
+				Entry("when Networking is nil", nil),
+				Entry("when LinuxBridgeConfig is nil", &hcov1.NetworkingConfig{}),
+				Entry("when BridgeMarkerHealthProberPort is nil", &hcov1.NetworkingConfig{LinuxBridgeConfig: &hcov1.LinuxBridgeConfig{}}),
+			)
+
+			It("should propagate BridgeMarkerHealthProberPort to the LinuxBridge when set", func() {
+				hco.Spec.Networking = &hcov1.NetworkingConfig{
+					LinuxBridgeConfig: &hcov1.LinuxBridgeConfig{BridgeMarkerHealthProberPort: new(int32(9090))},
+				}
+
+				expectedResource, err := NewNetworkAddons(hco)
+				Expect(err).ToNot(HaveOccurred())
+				Expect(expectedResource.Spec.LinuxBridge).ToNot(BeNil())
+				Expect(expectedResource.Spec.LinuxBridge.BridgeMarkerHealthPort).To(HaveValue(Equal(int32(9090))))
+			})
+		})
+
+		Context("Cache", func() {
+			It("should create new cache if it empty", func() {
+				hook := &cnaHooks{}
+
+				Expect(hook.cache).To(BeNil())
+
+				firstCallResult, err := hook.GetFullCr(hco)
+				Expect(err).ToNot(HaveOccurred())
+				Expect(firstCallResult).ToNot(BeNil())
+				Expect(hook.cache).To(BeIdenticalTo(firstCallResult))
+
+				secondCallResult, err := hook.GetFullCr(hco)
+				Expect(err).ToNot(HaveOccurred())
+				Expect(secondCallResult).ToNot(BeNil())
+				Expect(hook.cache).To(BeIdenticalTo(secondCallResult))
+				Expect(firstCallResult).To(BeIdenticalTo(secondCallResult))
+
+				hook.Reset()
+				Expect(hook.cache).To(BeNil())
+
+				thirdCallResult, err := hook.GetFullCr(hco)
+				Expect(err).ToNot(HaveOccurred())
+				Expect(thirdCallResult).ToNot(BeNil())
+				Expect(hook.cache).To(BeIdenticalTo(thirdCallResult))
+				Expect(thirdCallResult).ToNot(BeIdenticalTo(firstCallResult))
+				Expect(thirdCallResult).ToNot(BeIdenticalTo(secondCallResult))
+			})
+		})
+
+		Context("TLSSecurityProfile", func() {
+
+			intermediateTLSSecurityProfile := &openshiftconfigv1.TLSSecurityProfile{
+				Type:         openshiftconfigv1.TLSProfileIntermediateType,
+				Intermediate: &openshiftconfigv1.IntermediateTLSProfile{},
+			}
+			modernTLSSecurityProfile := &openshiftconfigv1.TLSSecurityProfile{
+				Type:   openshiftconfigv1.TLSProfileModernType,
+				Modern: &openshiftconfigv1.ModernTLSProfile{},
+			}
+
+			It("should modify TLSSecurityProfile on CNAO CR according to ApiServer or HCO CR", func() {
+				existingResource, err := NewNetworkAddons(hco)
+				Expect(err).ToNot(HaveOccurred())
+				Expect(existingResource.Spec.TLSSecurityProfile).To(Equal(intermediateTLSSecurityProfile))
+
+				// now, modify HCO's TLSSecurityProfile
+				hco.Spec.Security.TLSSecurityProfile = modernTLSSecurityProfile
+
+				cl := commontestutils.InitClient([]client.Object{hco, existingResource})
+				handler := NewCnaHandler(cl, commontestutils.GetScheme())
+				res := handler.Ensure(req)
+				Expect(res.UpgradeDone).To(BeFalse())
+				Expect(res.Updated).To(BeTrue())
+				Expect(res.Err).ToNot(HaveOccurred())
+
+				foundResource := &networkaddonsv1.NetworkAddonsConfig{}
+				Expect(
+					cl.Get(context.TODO(),
+						types.NamespacedName{Name: existingResource.Name, Namespace: existingResource.Namespace},
+						foundResource),
+				).To(Succeed())
+
+				Expect(foundResource.Spec.TLSSecurityProfile).To(Equal(modernTLSSecurityProfile))
+
+				Expect(req.Conditions).To(BeEmpty())
+			})
+
+			It("should overwrite TLSSecurityProfile if directly set on CNAO CR", func() {
+				hco.Spec.Security.TLSSecurityProfile = intermediateTLSSecurityProfile
+				existingResource, err := NewNetworkAddons(hco)
+				Expect(err).ToNot(HaveOccurred())
+
+				// mock a reconciliation triggered by a change in CNAO CR
+				req.HCOTriggered = false
+
+				// now, modify CNAO node placement
+				existingResource.Spec.TLSSecurityProfile = modernTLSSecurityProfile
+
+				cl := commontestutils.InitClient([]client.Object{hco, existingResource})
+				handler := NewCnaHandler(cl, commontestutils.GetScheme())
+				res := handler.Ensure(req)
+				Expect(res.UpgradeDone).To(BeFalse())
+				Expect(res.Updated).To(BeTrue())
+				Expect(res.Overwritten).To(BeTrue())
+				Expect(res.Err).ToNot(HaveOccurred())
+
+				foundResource := &networkaddonsv1.NetworkAddonsConfig{}
+				Expect(
+					cl.Get(context.TODO(),
+						types.NamespacedName{Name: existingResource.Name, Namespace: existingResource.Namespace},
+						foundResource),
+				).To(Succeed())
+
+				Expect(foundResource.Spec.TLSSecurityProfile).To(Equal(hco.Spec.Security.TLSSecurityProfile))
+				Expect(foundResource.Spec.TLSSecurityProfile).ToNot(Equal(existingResource.Spec.TLSSecurityProfile))
+
+				Expect(req.Conditions).To(BeEmpty())
+			})
+		})
+
+	})
+
+	Context("hcoConfig2CnaoPlacement", func() {
+		tolr1 := corev1.Toleration{
+			Key: "key1", Operator: "operator1", Value: "value1", Effect: "effect1", TolerationSeconds: new(int64(1)),
+		}
+		tolr2 := corev1.Toleration{
+			Key: "key2", Operator: "operator2", Value: "value2", Effect: "effect2", TolerationSeconds: new(int64(2)),
+		}
+
+		It("Should return nil if HCO's input is empty", func() {
+			Expect(hcoConfig2CnaoPlacement(&sdkapi.NodePlacement{})).To(BeNil())
+		})
+
+		It("Should return only NodeSelector", func() {
+			hcoConf := &sdkapi.NodePlacement{
+				NodeSelector: map[string]string{
+					"key1": "value1",
+					"key2": "value2",
+				},
+			}
+			cnaoPlacement := hcoConfig2CnaoPlacement(hcoConf)
+			Expect(cnaoPlacement).ToNot(BeNil())
+
+			Expect(cnaoPlacement.NodeSelector).ToNot(BeNil())
+			Expect(cnaoPlacement.Tolerations).To(BeNil())
+			Expect(cnaoPlacement.Affinity.NodeAffinity).To(BeNil())
+			Expect(cnaoPlacement.Affinity.PodAffinity).To(BeNil())
+			Expect(cnaoPlacement.Affinity.PodAntiAffinity).To(BeNil())
+
+			Expect(cnaoPlacement.NodeSelector["key1"]).To(Equal("value1"))
+			Expect(cnaoPlacement.NodeSelector["key2"]).To(Equal("value2"))
+		})
+
+		It("Should return only Tolerations", func() {
+			hcoConf := &sdkapi.NodePlacement{
+				Tolerations: []corev1.Toleration{tolr1, tolr2},
+			}
+			cnaoPlacement := hcoConfig2CnaoPlacement(hcoConf)
+			Expect(cnaoPlacement).ToNot(BeNil())
+
+			Expect(cnaoPlacement.NodeSelector).To(BeNil())
+			Expect(cnaoPlacement.Tolerations).ToNot(BeNil())
+			Expect(cnaoPlacement.Affinity.NodeAffinity).To(BeNil())
+			Expect(cnaoPlacement.Affinity.PodAffinity).To(BeNil())
+			Expect(cnaoPlacement.Affinity.PodAntiAffinity).To(BeNil())
+
+			Expect(cnaoPlacement.Tolerations[0]).To(Equal(tolr1))
+			Expect(cnaoPlacement.Tolerations[1]).To(Equal(tolr2))
+		})
+
+		It("Should return only Affinity", func() {
+			affinity := &corev1.Affinity{
+				NodeAffinity: &corev1.NodeAffinity{
+					RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{
+						NodeSelectorTerms: []corev1.NodeSelectorTerm{
+							{
+								MatchExpressions: []corev1.NodeSelectorRequirement{
+									{Key: "key1", Operator: "operator1", Values: []string{"value11, value12"}},
+									{Key: "key2", Operator: "operator2", Values: []string{"value21, value22"}},
+								},
+								MatchFields: []corev1.NodeSelectorRequirement{
+									{Key: "key1", Operator: "operator1", Values: []string{"value11, value12"}},
+									{Key: "key2", Operator: "operator2", Values: []string{"value21, value22"}},
+								},
+							},
+						},
+					},
+				},
+			}
+			hcoConf := &sdkapi.NodePlacement{
+				Affinity: affinity,
+			}
+			cnaoPlacement := hcoConfig2CnaoPlacement(hcoConf)
+			Expect(cnaoPlacement).ToNot(BeNil())
+
+			Expect(cnaoPlacement.NodeSelector).To(BeNil())
+			Expect(cnaoPlacement.Tolerations).To(BeNil())
+			Expect(cnaoPlacement.Affinity.NodeAffinity).ToNot(BeNil())
+			Expect(cnaoPlacement.Affinity.PodAffinity).To(BeNil())
+			Expect(cnaoPlacement.Affinity.PodAntiAffinity).To(BeNil())
+
+			Expect(cnaoPlacement.Affinity.NodeAffinity).To(Equal(affinity.NodeAffinity))
+		})
+
+		It("Should return the whole object", func() {
+			hcoConf := &sdkapi.NodePlacement{
+
+				NodeSelector: map[string]string{
+					"key1": "value1",
+					"key2": "value2",
+				},
+				Affinity: &corev1.Affinity{
+					NodeAffinity: &corev1.NodeAffinity{
+						RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{
+							NodeSelectorTerms: []corev1.NodeSelectorTerm{
+								{
+									MatchExpressions: []corev1.NodeSelectorRequirement{
+										{Key: "key1", Operator: "operator1", Values: []string{"value11, value12"}},
+										{Key: "key2", Operator: "operator2", Values: []string{"value21, value22"}},
+									},
+									MatchFields: []corev1.NodeSelectorRequirement{
+										{Key: "key1", Operator: "operator1", Values: []string{"value11, value12"}},
+										{Key: "key2", Operator: "operator2", Values: []string{"value21, value22"}},
+									},
+								},
+							},
+						},
+					},
+				},
+				Tolerations: []corev1.Toleration{tolr1, tolr2},
+			}
+
+			cnaoPlacement := hcoConfig2CnaoPlacement(hcoConf)
+			Expect(cnaoPlacement).ToNot(BeNil())
+
+			Expect(cnaoPlacement.NodeSelector).ToNot(BeNil())
+			Expect(cnaoPlacement.Tolerations).ToNot(BeNil())
+			Expect(cnaoPlacement.Affinity.NodeAffinity).ToNot(BeNil())
+
+			Expect(cnaoPlacement.NodeSelector["key1"]).To(Equal("value1"))
+			Expect(cnaoPlacement.NodeSelector["key2"]).To(Equal("value2"))
+
+			Expect(cnaoPlacement.Tolerations[0]).To(Equal(tolr1))
+			Expect(cnaoPlacement.Tolerations[1]).To(Equal(tolr2))
+
+			Expect(cnaoPlacement.Affinity.NodeAffinity).To(Equal(hcoConf.Affinity.NodeAffinity))
+		})
+	})
+})

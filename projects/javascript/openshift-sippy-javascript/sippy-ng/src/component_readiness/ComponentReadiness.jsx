@@ -1,0 +1,704 @@
+import './ComponentReadiness.css'
+import { BooleanParam, StringParam, useQueryParam } from 'use-query-params'
+import {
+  Box,
+  Grid,
+  Tab,
+  TableContainer,
+  Tabs,
+  Tooltip,
+  Typography,
+} from '@mui/material'
+import {
+  buildCRStyles,
+  ComponentReadinessStyleContext,
+} from './ComponentReadinessStyles'
+import {
+  cancelledDataTable,
+  createLatestRequest,
+  formColumnName,
+  getColumns,
+  getCRMainAPIUrl,
+  getKeeperColumns,
+  getUpdatedUrlParts,
+  gotFetchError,
+  initialPageTable,
+  makePageTitle,
+  makeRFC3339Time,
+  noDataTable,
+  StatusLegend,
+} from './CompReadyUtils'
+import { CompReadyVarsContext } from './CompReadyVars'
+import { escapeRegex, safeEncodeURIComponent } from '../helpers'
+import { Navigate, Route, Routes, useLocation, useParams } from 'react-router'
+import { useTheme } from '@mui/material/styles'
+import ComponentReadinessHelp from './ComponentReadinessHelp'
+import ComponentReadinessToolBar from './ComponentReadinessToolBar'
+import CompReadyCancelled from './CompReadyCancelled'
+import CompReadyEnvCapabilities from './CompReadyEnvCapabilities'
+import CompReadyEnvCapability from './CompReadyEnvCapability'
+import CompReadyEnvCapabilityTest from './CompReadyEnvCapabilityTest'
+import CompReadyPageTitle from './CompReadyPageTitle'
+import CompReadyProgress from './CompReadyProgress'
+import CompReadyRow from './CompReadyRow'
+import CopyPageURL from './CopyPageURL'
+import GeneratedAt from './GeneratedAt'
+import React, {
+  Fragment,
+  useContext,
+  useEffect,
+  useMemo,
+  useState,
+} from 'react'
+import RegressionRedirect from './RegressionRedirect'
+import Sidebar from './Sidebar'
+import Table from '@mui/material/Table'
+import TableBody from '@mui/material/TableBody'
+import TableCell from '@mui/material/TableCell'
+import TableHead from '@mui/material/TableHead'
+import TableRow from '@mui/material/TableRow'
+import TestDetailsReport from './TestDetailsReport'
+import Triage from './Triage'
+import TriageList from './TriageList'
+import WarningsBanner from './WarningsBanner'
+
+function TriageWrapper() {
+  const { triageId } = useParams()
+  return <Triage id={triageId} />
+}
+
+export const TestCapabilitiesContext = React.createContext([])
+export const TestLifecyclesContext = React.createContext([])
+
+// Big query requests take a while so give the user the option to
+// abort in case they inadvertently requested a huge dataset.
+let abortController = new AbortController()
+// A new report does not cancel the one already in flight. Drop the older
+// response so it cannot replace the newer selection. Only the newest request
+// clears loading.
+const reportRequests = createLatestRequest()
+const _cancelFetch = () => {
+  abortController.abort()
+}
+
+export default function ComponentReadiness(_props) {
+  const theme = useTheme()
+  const classes = useMemo(() => buildCRStyles(theme), [theme])
+
+  const [searchRowRegexURL, setSearchRowRegexURL] = useQueryParam(
+    'searchRow',
+    StringParam
+  )
+  const [searchRowRegex, setSearchRowRegex] = useState(searchRowRegexURL)
+  const handleSearchRowRegexChange = (event) => {
+    const searchValue = event.target.value
+    setSearchRowRegex(searchValue)
+  }
+
+  const [searchColumnRegexURL, setSearchColumnRegexURL] = useQueryParam(
+    'searchColumn',
+    StringParam
+  )
+  const [searchColumnRegex, setSearchColumnRegex] =
+    useState(searchColumnRegexURL)
+  const handleSearchColumnRegexChange = (event) => {
+    const searchValue = event.target.value
+    setSearchColumnRegex(searchValue)
+  }
+
+  const [redOnlyURL = false, setRedOnlyURL] = useQueryParam(
+    'redOnly',
+    BooleanParam
+  )
+  const [redOnlyChecked, setRedOnlyChecked] = React.useState(redOnlyURL)
+  const handleRedOnlyCheckboxChange = (event) => {
+    setRedOnlyChecked(event.target.checked)
+  }
+
+  const varsContext = useContext(CompReadyVarsContext)
+
+  // Get test-related parameters from context instead of local state
+  const { testId, testName, testBasisRelease } =
+    useContext(CompReadyVarsContext)
+
+  const location = useLocation()
+
+  const [fetchError, setFetchError] = React.useState('')
+  const [isLoaded, setIsLoaded] = React.useState(false)
+  const [data, setData] = React.useState({})
+  const [warnings, setWarnings] = React.useState([])
+
+  const [triageActionTaken, setTriageActionTaken] = React.useState(false)
+  const [componentTab, setComponentTab] = React.useState(0)
+
+  const clearSearches = () => {
+    setSearchRowRegex('')
+    if (searchRowRegexURL && searchRowRegexURL !== '') {
+      setSearchRowRegexURL('')
+    }
+
+    setSearchColumnRegex('')
+    if (searchColumnRegexURL && searchColumnRegexURL !== '') {
+      setSearchColumnRegexURL('')
+    }
+
+    if (setRedOnlyChecked) {
+      setRedOnlyURL(false)
+    }
+    setRedOnlyChecked(false)
+  }
+
+  document.title = `Sippy > Component Readiness`
+
+  // Show the current state of the filter variables and the url.
+  // Create API call string and return it.
+  const showValuesForReport = () => {
+    let apiCallStr = getCRMainAPIUrl()
+
+    if (varsContext.view != null && varsContext.view !== '') {
+      apiCallStr += '?view=' + varsContext.view
+      if (varsContext.dataSource) {
+        apiCallStr +=
+          '&dataSource=' + safeEncodeURIComponent(varsContext.dataSource)
+      }
+    } else {
+      apiCallStr += getUpdatedUrlParts(varsContext)
+    }
+    return makeRFC3339Time(apiCallStr)
+  }
+
+  // Only calculate columnNames and keepColumnsList for main route
+  const isMainRoute =
+    location.pathname.endsWith('/component_readiness/main') ||
+    location.pathname === '/component_readiness'
+  const columnNames = isMainRoute ? getColumns(data) : []
+  const keepColumnsList =
+    isMainRoute && data?.rows?.length > 0
+      ? getKeeperColumns(data, columnNames, redOnlyChecked)
+      : []
+
+  const fetchData = () => {
+    // prevent a slightly expensive duplicate request when user navs to /main with no query params,
+    // and we're still in the process of setting the default view to use
+    // Only skip if we have views AND we're in the process of setting a default view
+    // (indicated by missing query params since any normal report request would specify baseRelease or view)
+    if (
+      varsContext.views !== undefined &&
+      varsContext.views.length > 0 &&
+      varsContext.view === undefined &&
+      varsContext.urlParams.view === undefined &&
+      varsContext.urlParams.baseRelease === undefined
+    ) {
+      return
+    }
+
+    let formattedApiCallStr = showValuesForReport()
+    const requestId = reportRequests.start()
+    console.log('fetchData api call str: ' + formattedApiCallStr)
+    fetch(formattedApiCallStr, { signal: abortController.signal })
+      .then((response) => {
+        if (response.status !== 200) {
+          throw new Error('API server returned ' + response.status)
+        }
+        return response.json()
+      })
+      .then((json) => {
+        if (!reportRequests.isCurrent(requestId)) {
+          return
+        }
+        if (
+          Object.keys(json).length === 0 ||
+          json.rows === undefined ||
+          json.rows.length === 0
+        ) {
+          // The api call returned 200 OK but the data was empty
+          setData(noDataTable)
+          setWarnings([])
+        } else {
+          setData(json)
+          // Extract warnings from the API response
+          setWarnings(json.warnings || [])
+        }
+      })
+      .catch((error) => {
+        if (!reportRequests.isCurrent(requestId)) {
+          return
+        }
+        if (error.name === 'AbortError') {
+          setData(cancelledDataTable)
+
+          // Once this fired, we need a new one for the next button click.
+          abortController = new AbortController()
+        } else {
+          setFetchError(`API call failed: ${formattedApiCallStr}\n${error}`)
+        }
+      })
+      .finally(() => {
+        if (!reportRequests.isCurrent(requestId)) {
+          return
+        }
+        // Mark the attempt as finished whether successful or not.
+        setIsLoaded(true)
+      })
+  }
+
+  // Helper function to get only report-related parameters (excluding UI state params)
+  const getReportParams = () => {
+    const params = new URLSearchParams(location.search)
+    const uiOnlyParams = [
+      'regressedModal',
+      'regressedModalTab',
+      'regressedModalRow',
+      'regressedModalPage',
+      'regressedModalTestRow',
+      'regressedModalTestPage',
+      'regressedModalFilters',
+      'regressedModalTestFilters',
+      'triageFilters',
+      'searchComponent',
+      'searchColumn',
+      'searchRow',
+      'redOnly',
+    ]
+
+    // Remove UI-only parameters
+    uiOnlyParams.forEach((param) => params.delete(param))
+
+    return params.toString()
+  }
+
+  const reportParams = getReportParams()
+
+  const [testCapabilities, setTestCapabilities] = React.useState([])
+  function fetchCapabilities() {
+    fetch(import.meta.env.VITE_API_URL + '/api/tests/capabilities')
+      .then((testCapabilities) => {
+        if (testCapabilities.status !== 200) {
+          throw new Error('server returned ' + testCapabilities.status)
+        }
+        return testCapabilities.json()
+      })
+      .then((testCapabilities) => {
+        setTestCapabilities(testCapabilities)
+      })
+      .catch((error) => {
+        setFetchError('could not retrieve data:' + error)
+      })
+  }
+
+  const [testLifecycles, setTestLifecycles] = React.useState([])
+  function fetchLifecycles() {
+    fetch(import.meta.env.VITE_API_URL + '/api/tests/lifecycles')
+      .then((response) => {
+        if (response.status !== 200) {
+          throw new Error('server returned ' + response.status)
+        }
+        return response.json()
+      })
+      .then((lifecycles) => {
+        // Ensure we always set an array
+        setTestLifecycles(Array.isArray(lifecycles) ? lifecycles : [])
+      })
+      .catch((error) => {
+        // Don't fail the whole page for lifecycle fetch errors, just log it
+        console.error('could not retrieve lifecycles:', error)
+        setTestLifecycles([])
+      })
+  }
+
+  useEffect(() => {
+    fetchCapabilities()
+    fetchLifecycles()
+    setIsLoaded(false)
+    if (
+      location.pathname.endsWith('/component_readiness/main') ||
+      location.pathname === '/component_readiness'
+    ) {
+      fetchData()
+    } else {
+      setIsLoaded(true)
+    }
+    setTriageActionTaken(false)
+  }, [triageActionTaken, location.pathname, reportParams])
+
+  // These returns stay below every hook. An earlier return skips useState
+  // and useEffect on the next render and React unmounts the page.
+  if (fetchError !== '') {
+    return gotFetchError(fetchError)
+  }
+  if (
+    isMainRoute &&
+    columnNames.length > 0 &&
+    (columnNames[0] === 'Cancelled' || columnNames[0] === 'None')
+  ) {
+    return (
+      <CompReadyCancelled
+        message={columnNames[0]}
+        apiCallStr={showValuesForReport()}
+      />
+    )
+  }
+
+  if (!isLoaded) {
+    if (!isMainRoute) {
+      return <CompReadyProgress apiLink={showValuesForReport()} />
+    }
+    return (
+      <ComponentReadinessStyleContext.Provider value={classes}>
+        <TestCapabilitiesContext.Provider value={testCapabilities}>
+          <TestLifecyclesContext.Provider value={testLifecycles}>
+            <div className="cr-view">
+              <Sidebar
+                controlsOpts={{
+                  filterByCapabilities: true,
+                  filterByLifecycles: true,
+                }}
+              />
+              <CompReadyProgress apiLink={showValuesForReport()} />
+            </div>
+          </TestLifecyclesContext.Provider>
+        </TestCapabilitiesContext.Provider>
+      </ComponentReadinessStyleContext.Provider>
+    )
+  }
+
+  const pageTitle = makePageTitle(
+    `Component Readiness for ${varsContext.sampleRelease} vs. ${varsContext.baseRelease}`,
+    `page 1`,
+    `rows: ${data && data.rows ? data.rows.length : 0}, columns: ${
+      data && data.rows && data.rows[0] && data.rows[0].columns
+        ? data.rows[0].columns.length
+        : 0
+    }`
+  )
+
+  return (
+    <ComponentReadinessStyleContext.Provider value={classes}>
+      <TestCapabilitiesContext.Provider value={testCapabilities}>
+        <TestLifecyclesContext.Provider value={testLifecycles}>
+          <Fragment>
+            <Grid
+              container
+              justifyContent="center"
+              size="xl"
+              className="cr-view"
+            ></Grid>
+            {isMainRoute && <WarningsBanner warnings={warnings} />}
+            <Routes>
+              <Route index element={<Navigate to="main" replace />} />
+              <Route
+                path="help"
+                element={<ComponentReadinessHelp key="cr-help" />}
+              />
+              <Route
+                path="test_details"
+                element={
+                  <TestDetailsReport
+                    key="testreport"
+                    filterVals={getUpdatedUrlParts(varsContext)}
+                    component={varsContext.component}
+                    capability={varsContext.capability}
+                    environment={varsContext.environment}
+                    testId={testId}
+                    testName={testName}
+                    testBasisRelease={testBasisRelease}
+                  />
+                }
+              />
+              <Route
+                path="test"
+                element={
+                  <CompReadyEnvCapabilityTest
+                    key="capabilitytest"
+                    filterVals={getUpdatedUrlParts(varsContext)}
+                    component={varsContext.component}
+                    capability={varsContext.capability}
+                    testId={testId}
+                  />
+                }
+              />
+              <Route
+                path="env_test"
+                element={
+                  <CompReadyEnvCapabilityTest
+                    key="capabilitytest"
+                    filterVals={getUpdatedUrlParts(varsContext)}
+                    component={varsContext.component}
+                    capability={varsContext.capability}
+                    testId={testId}
+                    environment={varsContext.environment}
+                    theme={theme}
+                  />
+                }
+              />
+              <Route
+                path="capability"
+                element={
+                  <CompReadyEnvCapability
+                    key="capabilities"
+                    filterVals={getUpdatedUrlParts(varsContext)}
+                    component={varsContext.component}
+                    capability={varsContext.capability}
+                    theme={theme}
+                  />
+                }
+              />
+              <Route
+                path="env_capability"
+                element={
+                  <CompReadyEnvCapability
+                    key="capabilities"
+                    filterVals={getUpdatedUrlParts(varsContext)}
+                    component={varsContext.component}
+                    capability={varsContext.capability}
+                    environment={varsContext.environment}
+                    theme={theme}
+                  />
+                }
+              />
+              <Route
+                path="capabilities"
+                element={
+                  <CompReadyEnvCapabilities
+                    filterVals={getUpdatedUrlParts(varsContext)}
+                    component={varsContext.component}
+                    theme={theme}
+                  />
+                }
+              />
+              <Route
+                path="env_capabilities"
+                element={
+                  <CompReadyEnvCapabilities
+                    filterVals={getUpdatedUrlParts(varsContext)}
+                    component={varsContext.component}
+                    environment={varsContext.environment}
+                    theme={theme}
+                  />
+                }
+              />
+              <Route path="/triages/:triageId" element={<TriageWrapper />} />
+              <Route path="/triages" element={<TriageList />} />
+              <Route
+                path="regressions/:regressionId"
+                element={<RegressionRedirect />}
+              />
+              <Route
+                path="main"
+                element={
+                  <div className="cr-view">
+                    <Sidebar
+                      controlsOpts={{
+                        filterByCapabilities: true,
+                        filterByLifecycles: true,
+                      }}
+                    />
+                    <CompReadyPageTitle
+                      pageTitle={pageTitle}
+                      apiCallStr={showValuesForReport()}
+                    />
+                    {data === initialPageTable ? (
+                      <Typography variant="h6" style={{ textAlign: 'left' }}>
+                        To get started, make your filter selections on the left,
+                        left, then click Generate Report
+                      </Typography>
+                    ) : (
+                      <div>
+                        <ComponentReadinessToolBar
+                          searchRowRegex={searchRowRegex}
+                          handleSearchRowRegexChange={
+                            handleSearchRowRegexChange
+                          }
+                          searchColumnRegex={searchColumnRegex}
+                          handleSearchColumnRegexChange={
+                            handleSearchColumnRegexChange
+                          }
+                          redOnlyChecked={redOnlyChecked}
+                          handleRedOnlyCheckboxChange={
+                            handleRedOnlyCheckboxChange
+                          }
+                          clearSearches={clearSearches}
+                          data={data}
+                          setTriageActionTaken={setTriageActionTaken}
+                        />
+                        {(() => {
+                          const filteredColumns = columnNames.filter(
+                            (column, idx) =>
+                              column.match(
+                                new RegExp(escapeRegex(searchColumnRegex), 'i')
+                              ) && keepColumnsList[idx]
+                          )
+
+                          const renderColumnHeaders = (keyPrefix) => (
+                            <TableHead>
+                              <TableRow>
+                                <TableCell sx={classes.crColResultFull}>
+                                  <Typography sx={classes.crCellName}>
+                                    Name
+                                  </Typography>
+                                </TableCell>
+                                {filteredColumns.map((column, idx) => {
+                                  if (column !== 'Name') {
+                                    return (
+                                      <TableCell
+                                        sx={classes.crColResult}
+                                        key={keyPrefix + '-column' + '-' + idx}
+                                      >
+                                        <Tooltip
+                                          title={
+                                            'Single row report for ' + column
+                                          }
+                                        >
+                                          <Typography sx={classes.crCellName}>
+                                            {' '}
+                                            {column}
+                                          </Typography>
+                                        </Tooltip>
+                                      </TableCell>
+                                    )
+                                  }
+                                })}
+                              </TableRow>
+                            </TableHead>
+                          )
+
+                          const renderRow = (componentIndex, keyPrefix) => (
+                            <CompReadyRow
+                              key={keyPrefix + '-' + componentIndex}
+                              componentName={
+                                data.rows[componentIndex].component
+                              }
+                              results={data.rows[componentIndex].columns.filter(
+                                (column, idx) =>
+                                  formColumnName(column).match(
+                                    new RegExp(
+                                      escapeRegex(searchColumnRegex),
+                                      'i'
+                                    )
+                                  ) &&
+                                  keepColumnsList &&
+                                  keepColumnsList[idx]
+                              )}
+                              columnNames={filteredColumns}
+                              grayFactor={redOnlyChecked ? 100 : 0}
+                              filterVals={getUpdatedUrlParts(varsContext)}
+                            />
+                          )
+
+                          const rowMatchesSearch = (componentIndex) =>
+                            data.rows[componentIndex].component.match(
+                              new RegExp(escapeRegex(searchRowRegex), 'i')
+                            )
+
+                          const rowVisibleColumns = (componentIndex) =>
+                            data.rows[componentIndex].columns.filter(
+                              (column, idx) =>
+                                formColumnName(column).match(
+                                  new RegExp(
+                                    escapeRegex(searchColumnRegex),
+                                    'i'
+                                  )
+                                ) &&
+                                keepColumnsList &&
+                                keepColumnsList[idx]
+                            )
+
+                          const rowHasRegression = (componentIndex) =>
+                            rowVisibleColumns(componentIndex).some(
+                              (column) => column.status <= -200
+                            )
+
+                          const rowMatchesRedOnly = (componentIndex) =>
+                            rowVisibleColumns(componentIndex).some(
+                              (column) => column.status <= -2
+                            )
+
+                          const searchFilteredRows = data.rows
+                            ? Object.keys(data.rows).filter(rowMatchesSearch)
+                            : []
+
+                          const caseInsensitiveSort = (a, b) =>
+                            data.rows[a].component
+                              .toLowerCase()
+                              .localeCompare(
+                                data.rows[b].component.toLowerCase()
+                              )
+
+                          const regressionRows = searchFilteredRows
+                            .filter(rowHasRegression)
+                            .sort(caseInsensitiveSort)
+
+                          const allRowsSorted = [...searchFilteredRows].sort(
+                            caseInsensitiveSort
+                          )
+
+                          const renderTable = (rows, keyPrefix) => (
+                            <TableContainer
+                              component="div"
+                              className="cr-table-wrapper"
+                            >
+                              <Table className="cr-comp-read-table">
+                                {renderColumnHeaders(keyPrefix)}
+                                <TableBody>
+                                  {rows.map((componentIndex) =>
+                                    renderRow(componentIndex, keyPrefix)
+                                  )}
+                                </TableBody>
+                              </Table>
+                            </TableContainer>
+                          )
+
+                          return (
+                            <Box>
+                              <StatusLegend />
+                              <Tabs
+                                value={componentTab}
+                                onChange={(e, val) => setComponentTab(val)}
+                                sx={{ marginBottom: 1 }}
+                              >
+                                <Tab
+                                  label={`🔴 Regressed Components (${regressionRows.length})`}
+                                  value={0}
+                                />
+                                <Tab
+                                  label={`📋 All Components (${allRowsSorted.length})`}
+                                  value={1}
+                                />
+                              </Tabs>
+                              {componentTab === 0 &&
+                                (regressionRows.length > 0 ? (
+                                  renderTable(regressionRows, 'reg')
+                                ) : (
+                                  <Typography
+                                    variant="body1"
+                                    sx={{ padding: 2 }}
+                                  >
+                                    {data === noDataTable
+                                      ? 'No Data found'
+                                      : 'No regressions detected.'}
+                                  </Typography>
+                                ))}
+                              {componentTab === 1 &&
+                                renderTable(
+                                  redOnlyChecked
+                                    ? allRowsSorted.filter(rowMatchesRedOnly)
+                                    : allRowsSorted,
+                                  'all'
+                                )}
+                            </Box>
+                          )
+                        })()}
+                        <GeneratedAt time={data.generated_at} />
+                        <CopyPageURL apiCallStr={showValuesForReport()} />
+                      </div>
+                    )}
+                  </div>
+                }
+              />
+            </Routes>
+          </Fragment>
+        </TestLifecyclesContext.Provider>
+      </TestCapabilitiesContext.Provider>
+    </ComponentReadinessStyleContext.Provider>
+  )
+}
