@@ -1,0 +1,67 @@
+RSpec.describe "link expansion inclusion" do
+  def links_for(source_edition, link_type:, with_drafts:)
+    Presenters::Queries::ExpandedLinkSet
+      .by_edition(source_edition, with_drafts:)
+      .links
+      .fetch(link_type.to_sym, [])
+  end
+
+  test_cases = LinkExpansionInclusionHelpers::DirectLinks::TestCaseFactory.all
+
+  %i[link_set_links edition_links].each do |link_kind|
+    context "when the link kind is #{link_kind}" do
+      test_cases.each do |test_case|
+        context test_case.with_drafts_description do
+          context test_case.source_edition_locale_description do
+            it test_case.description do
+              linked_edition = create(
+                :edition,
+                state: test_case.state,
+                content_store: test_case.state == "draft" ? "draft" : "live",
+                document_type: test_case.linked_edition_document_type,
+                document: create(
+                  :document,
+                  locale: test_case.locale,
+                ),
+              )
+
+              if test_case.state == "unpublished"
+                create(
+                  :unpublishing,
+                  edition: linked_edition,
+                  type: test_case.linked_edition_unpublishing_type,
+                )
+              end
+
+              source_edition = create(
+                :live_edition,
+                document: create(
+                  :document,
+                  locale: test_case.root_locale,
+                ),
+                link_kind => [
+                  {
+                    link_type: test_case.link_type,
+                    target_content_id: linked_edition.content_id,
+                  },
+                ],
+              )
+
+              result = links_for(
+                source_edition,
+                link_type: test_case.link_type,
+                with_drafts: test_case.with_drafts?,
+              )
+
+              if test_case.included
+                expect(result.size).to eq(1)
+              else
+                expect(result).to be_empty
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+end

@@ -1,0 +1,181 @@
+module ManageIQ::Providers::Vmware::InfraManager::Provision::Configuration::Network
+  def build_config_network_adapters(vmcs)
+    requested_networks = normalize_network_adapter_settings
+    template_networks  = get_network_adapters
+
+    if requested_networks.blank?
+      options[:requested_network_adapter_count] = template_networks.length
+      _log.warn "VLan options is nil.  VLan settings will be inherited from the template."
+    else
+      options[:requested_network_adapter_count] = requested_networks.length
+      requested_networks.each_with_index do |net, idx|
+        vim_net_adapter = template_networks[idx]
+
+        build_config_spec_vlan(net, vim_net_adapter, vmcs)
+      end
+
+      # Remove any unneeded template networks
+      # Use Array.wrap to handle cases where more networks are requested than exist on the source VM
+      # in which case the array [length..-1] logic will return nil.  (So please do not remove it...again.)
+      Array.wrap(template_networks[requested_networks.length..-1]).each do |vim_net_adapter|
+        build_config_spec_delete_existing_vlan(vmcs, vim_net_adapter)
+      end
+    end
+  end
+
+  def normalize_network_adapter_settings
+    options[:networks] = Array(options[:networks])
+
+    if options[:networks].first.blank?
+      convert_vlan_options_to_network_hash
+    else
+      convert_network_hash_to_vlan_options
+    end
+    options[:networks]
+  end
+
+  def build_config_spec_vlan(network, vnicDev, vmcs)
+    operation = vnicDev.nil? ? VirtualDeviceConfigSpecOperation::Add : VirtualDeviceConfigSpecOperation::Edit
+    add_device_config_spec(vmcs, operation) do |vdcs|
+      vdcs.device = vnicDev ? edit_vlan_device(network, vnicDev) : create_vlan_device(network)
+      _log.info "Setting target network device to Device Name:<#{network[:network]}>  Device:<#{vdcs.device.inspect}>"
+
+      vdcs.device.backing = create_vlan_backing(network)
+
+      #
+      # Manually assign MAC address to target VM.
+      #
+      mac_addr = network[:mac_address]
+      if mac_addr.present?
+        vdcs.device.macAddress = mac_addr
+        vdcs.device.addressType = 'Manual'
+      end
+    end
+  end
+
+  def create_vlan_backing(network)
+    if network[:is_dvs]
+      VimHash.new('VirtualEthernetCardDistributedVirtualPortBackingInfo') do |vecdvpbi|
+        lan = find_lan_by_name!(network)
+
+        vecdvpbi.port = VimHash.new('DistributedVirtualSwitchPortConnection') do |dvspc|
+          dvspc.switchUuid   = lan.switch.switch_uuid
+          dvspc.portgroupKey = lan.uid_ems
+        end
+      end
+    elsif network[:is_opaque]
+      VimHash.new('VirtualEthernetCardOpaqueNetworkBackingInfo') do |vecdvpbi|
+        lan = find_lan_by_name!(network)
+
+        vecdvpbi.opaqueNetworkId = lan.uid_ems
+        vecdvpbi.opaqueNetworkType = 'nsx.LogicalSwitch'
+      end
+    else
+      VimHash.new('VirtualEthernetCardNetworkBackingInfo') do |vecnbi|
+        vecnbi.deviceName = network[:network]
+      end
+    end
+  end
+
+  def find_lan_by_name!(network)
+    hosts = dest_cluster.try(:hosts) || dest_host
+    Lan.find_by(:name => network[:network], :switch_id => HostSwitch.where(:host_id => hosts).pluck(:switch_id)).tap do |lan|
+      raise MiqException::MiqProvisionError, "Port group [#{network[:network]}] is not available on target" if lan.nil?
+
+      _log.info("portgroupName: #{lan.name}, portgroupKey: #{lan.uid_ems}, switchUuid: #{lan.switch.switch_uuid}")
+    end
+  end
+
+  def create_vlan_device(network)
+    device_type = get_config_spec_value(network, 'VirtualPCNet32', nil, [:devicetype])
+    VimHash.new(device_type) do |vDev|
+      vDev.key = get_next_device_idx
+      vDev.connectable = VimHash.new('VirtualDeviceConnectInfo') do |con|
+        con.allowGuestControl = get_config_spec_value(network, 'true', nil, [:connectable, :allowguestcontrol])
+        con.startConnected    = get_config_spec_value(network, 'true', nil, [:connectable, :startconnected])
+        con.connected         = get_config_spec_value(network, 'true', nil, [:connectable, :connected])
+      end
+    end
+  end
+
+  def edit_vlan_device(network, vnic)
+    # If a device type was provided override the type of the existing vnic
+    device_type = get_config_spec_value(network, nil, nil, [:devicetype])
+    if device_type && vnic.xsiType != device_type
+      vnic.xsiType = device_type
+    end
+
+    vnic
+  end
+
+  def find_dvs_by_name(vim, dvs_name)
+    dvs = vim.queryDvsConfigTarget(vim.sic.dvSwitchManager, dest_host.ems_ref_obj, nil) rescue nil
+    # List the names of the non-uplink portgroups.
+    unless dvs.nil? || dvs.distributedVirtualPortgroup.nil?
+      return vim.applyFilter(dvs.distributedVirtualPortgroup, 'portgroupName' => dvs_name, 'uplinkPortgroup' => 'false').first
+    end
+    nil
+  end
+
+  def build_config_spec_delete_existing_vlan(vmcs, net_device)
+    add_device_config_spec(vmcs, VirtualDeviceConfigSpecOperation::Remove) do |vdcs|
+      _log.info "Deleting network device with Device Name:<#{net_device.fetch_path('deviceInfo', 'label')}>"
+      vdcs.device    = net_device
+    end
+  end
+
+  def get_network_adapters
+    inventory_hash = source.with_provider_connection do |vim|
+      vim.virtualMachineByMor(source.ems_ref_obj)
+    end
+
+    devs = inventory_hash.fetch_path("config", "hardware", "device") || []
+    devs.select { |d| d.key?('macAddress') }.sort_by { |d| d['unitNumber'].to_i }
+  end
+
+  def get_network_device(vimVm, _vmcs, _vim = nil, vlan = nil)
+    svm = source
+    nic = svm.hardware.nil? ? nil : svm.hardware.nics.first
+    unless nic.nil?
+      # if passed a vlan, validate that the target host supports it.
+      unless vlan.nil?
+        raise MiqException::MiqProvisionError, "vLan [#{vlan}] is not available on target host [#{dest_host.name}]" unless dest_host.lans.any? { |l| l.name == vlan }
+      end
+
+      vnicDev = vimVm.devicesByFilter('deviceInfo.label' => nic.device_name).first
+      raise MiqException::MiqProvisionError, "Target network device <#{nic.device_name}> was not found." if vnicDev.nil?
+      return vnicDev
+    else
+      if svm.hardware.nil?
+        raise MiqException::MiqProvisionError, "Source template does not have a connection to the hardware table."
+      else
+        raise MiqException::MiqProvisionError, "Source template does not have a nic defined."
+      end
+    end
+  end
+
+  private def convert_vlan_options_to_network_hash
+    vlan = get_option(:vlan)
+    _log.info("vlan: #{vlan.inspect}")
+    return unless vlan
+
+    options[:networks][0] = {:network => vlan}.tap do |net|
+      net[:mac_address] = get_option_last(:mac_address) if get_option_last(:mac_address)
+
+      if vlan[0, 4] == 'dvs_'
+        # Remove the "dvs_" prefix on the name
+        net[:network] = vlan[4..-1]
+        net[:is_dvs]  = true
+      else
+        hosts = dest_cluster.try(:hosts) || dest_host
+        lan = Lan.find_by(:name => vlan, :switch_id => HostSwitch.where(:host_id => hosts).pluck(:switch_id))
+        net[:is_opaque] = lan.switch.type == ManageIQ::Providers::Vmware::InfraManager::OpaqueSwitch.name unless lan.nil?
+      end
+    end
+  end
+
+  private def convert_network_hash_to_vlan_options
+    net = options[:networks].first
+    options[:vlan] = [net[:is_dvs] == true ? "dvs_#{net[:network]}" : net[:network], net[:network]]
+  end
+end
