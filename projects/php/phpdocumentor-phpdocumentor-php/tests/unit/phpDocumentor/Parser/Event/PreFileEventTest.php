@@ -1,0 +1,52 @@
+<?php
+
+declare(strict_types=1);
+
+/**
+ * This file is part of phpDocumentor.
+ *
+ * For the full copyright and license information, please view the LICENSE
+ * file that was distributed with this source code.
+ *
+ * @link https://phpdoc.org
+ */
+
+namespace phpDocumentor\Parser\Event;
+
+use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\TestCase;
+use stdClass;
+
+#[CoversClass(PreFileEvent::class)]
+#[CoversClass(PreFileEvent::class)]
+class PreFileEventTest extends TestCase
+{
+    /** @var PreFileEvent $fixture */
+    protected $fixture;
+
+    /**
+     * Sets up a fixture.
+     */
+    protected function setUp(): void
+    {
+        $this->fixture = new PreFileEvent(new stdClass());
+    }
+
+    public function testCreatingAnInstance(): void
+    {
+        $subject = new stdClass();
+        $this->fixture = PreFileEvent::createInstance($subject);
+        $this->assertSame($subject, $this->fixture->getSubject());
+    }
+
+    public function testRemembersFileThatTriggersIt(): void
+    {
+        $filename = 'myfile.txt';
+
+        $this->assertEmpty($this->fixture->getFile());
+
+        $this->fixture->setFile($filename);
+
+        $this->assertSame($filename, $this->fixture->getFile());
+    }
+}

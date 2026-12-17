@@ -1,0 +1,1124 @@
+// The data that Filament backends send to the shared frontend as Inertia props.
+
+/** The panel a page belongs to, sent as the `panel` prop. */
+export interface Panel {
+    id: string
+    path: string
+    brandName: string
+    /** Actions in the top bar or below a simple page. */
+    actions?: SchemaComponent[]
+    /** Ungrouped pages first, then each group in the order of its first page. */
+    navigation: NavigationGroup[]
+}
+
+/** Pages in the panel's navigation that share a group, or have none. */
+export interface NavigationGroup {
+    /** Absent for pages without a group. */
+    label?: string
+    icon?: string
+    items: NavigationItem[]
+}
+
+/** A link in the panel's navigation. */
+export interface NavigationItem {
+    label: string
+    url: string
+    /** The page's active icon when it's active, otherwise its icon. */
+    icon?: string
+    active: boolean
+}
+
+/** Authorized metadata returned by an upload endpoint, never a storage path. */
+export interface UploadFile {
+    /** A temporary reference starting with `tmp:` or an application identifier. */
+    reference: string
+    /**
+     * Bytes.
+     * @asType integer
+     * @minimum 0
+     */
+    size: number
+    mimeType: string
+    /** An optional display image, never used for opening or editing. */
+    thumbnailUrl?: string
+    previewUrl?: string
+    /** Overrides the preview destination for Open, without changing the editor source. */
+    openUrl?: string
+    downloadUrl?: string
+}
+
+/** A signed PUT destination for one file or one multipart upload part. */
+export interface UploadDestination {
+    url: string
+    headers: Record<string, string>
+}
+
+/** An opaque handle for one S3 multipart upload. */
+export interface MultipartUploadTicket {
+    ticket: string
+}
+
+/** Only the panel can exchange a whole-file upload ticket for a file. */
+export interface UploadTicket extends UploadDestination {
+    ticket: string
+}
+
+/**
+ * A column count or numeric span.
+ * @minimum 1
+ * @asType integer
+ */
+export type ColumnCount = number
+
+/**
+ * Each value applies from its viewport breakpoint until the next supplied value.
+ * @minProperties 1
+ */
+export type Responsive<Value> = Partial<
+    Record<'default' | 'sm' | 'md' | 'lg' | 'xl' | '2xl', Value>
+>
+
+/**
+ * The grid for a schema's immediate children.
+ * @minProperties 1
+ */
+export interface SchemaLayout {
+    columns?: Responsive<ColumnCount>
+    gap?: 'compact' | 'none'
+    alignment?: 'start' | 'center' | 'end' | 'between'
+}
+
+export type ColumnSpan = Responsive<ColumnCount | 'full'>
+
+/** The panel page being shown, sent as the `page` prop. */
+export interface Page {
+    title: string
+    /** The schema fills the page without the panel's navigation and header. */
+    simple?: boolean
+    heading: string
+    subheading?: string
+    schema: SchemaComponent[]
+    schemaLayout?: SchemaLayout
+
+    /**
+     * The URL that runs a component's method from a POST whose JSON body holds
+     * `component` (its absolute key, such as `settings.city`), `method`,
+     * `arguments`, and the `state` of the form around it by state path, and
+     * that responds with a {@link MethodResponse}. A component's own methods
+     * only read, except writing methods such as a repeater's `add`, which
+     * the form sends in turn with its own. A form's `afterStateUpdated` and
+     * `submit` methods, and writing methods, send the user's changes: their
+     * body also holds the state paths of the fields `updated` since the
+     * server last saw them, in the order of their last change, and the `old`
+     * value of each. The server runs the hooks of those that have any.
+     * Uploads POST to this same URL with `X-Filament-Upload`, the component
+     * key and current state. They don't submit changes or run update hooks.
+     */
+    methodsUrl: string
+}
+
+/**
+ * Each built-in schema component `type` that Filament backends send,
+ * and the `props` of the React component that renders it. Custom components
+ * register their own with `registerComponents()`.
+ */
+export interface SchemaComponentProps {
+    center: CenterProps
+    section: SectionProps
+    'simple-header': SimpleHeaderProps
+    /** A named child schema. Its key and state scope include the slot name. */
+    slot: {
+        /** @pattern ^[a-zA-Z][a-zA-Z0-9_-]*$ */
+        slot: string
+    }
+    text: TextProps
+    button: ActionProps
+    /** A footer position for an action or group rendered against a local form. */
+    'footer-action': { form: string; action: string }
+    'action-group': ActionGroupProps
+    'text-entry': TextEntryProps
+    'repeatable-entry': RepeatableEntryProps
+    'repeatable-item': Record<string, never>
+    'unordered-list': UnorderedListProps
+    form: FormProps
+    'text-input': TextInputFieldProps
+    hidden: FieldProps
+    checkbox: CheckboxFieldProps
+    'file-upload': FileUploadFieldProps
+    select: SelectFieldProps
+    'collection-item': CollectionItemProps
+    repeater: RepeaterFieldProps
+    'repeater-item': RepeaterItemProps
+}
+
+/**
+ * One component of a schema: its `type`, which selects the React component
+ * that renders it, that component's `props`, and any child components.
+ */
+export type BuiltInSchemaComponent = {
+    [Type in keyof SchemaComponentProps]: {
+        type: Type
+        /**
+         * The absolute key that addresses the component's methods and partial
+         * renders: the keys of the keyed components around it and its own,
+         * such as `settings.billing.city`. A field's own key is its name
+         * unless it sets one.
+         */
+        key?: string
+        hidden?: false
+        /**
+         * An expression that hides the component in the browser while it's
+         * `true`, as the user changes the form. The server applies it too.
+         */
+        hiddenWhen?: Expression
+        /** In an item template only, the absolute path of the collection being previewed. */
+        itemsFrom?: string
+        props: SchemaComponentProps[Type]
+        /**
+         * Expressions that work out props, by name, in the browser as the
+         * user changes the form, replacing the values in `props`.
+         */
+        expressions?: Record<string, Expression>
+        schema?: SchemaComponent[]
+        surfaces?: Record<string, ModalSurfaceDefinition>
+        schemaLayout?: SchemaLayout
+        columnSpan?: ColumnSpan
+    }
+}[keyof SchemaComponentProps]
+
+/**
+ * A component of a `type` that an app or a package registered with
+ * `registerComponents()`, such as a custom field, whose `props` its renderer
+ * types.
+ */
+export interface CustomSchemaComponent {
+    type: string
+    key?: string
+    hidden?: false
+    hiddenWhen?: Expression
+    itemsFrom?: string
+    props: Record<string, unknown>
+    expressions?: Record<string, Expression>
+    schema?: SchemaComponent[]
+    surfaces?: Record<string, ModalSurfaceDefinition>
+    schemaLayout?: SchemaLayout
+    columnSpan?: ColumnSpan
+}
+
+/**
+ * A hidden component of any `type`. It keeps its place, so it shows again in
+ * it, but sends no props or components, since nothing inside it renders.
+ */
+export interface HiddenSchemaComponent {
+    type: string
+    key?: string
+    hidden: true
+    props: Record<string, never>
+}
+
+/**
+ * An expression that both the server and the browser evaluate against a form's
+ * values, so a setting follows the user's changes without a request. Each is
+ * one operation:
+ *
+ * - `state`: the value of the field at this state path, absolute in the form,
+ *   or `null`.
+ * - `entryState`: the first nonblank scalar from the source and default,
+ *   or `null` if neither supplies one.
+ * - `value`: a fixed value.
+ * - `eq`: whether two values are the same JSON, without converting types,
+ *   comparing numbers by value.
+ * - `in`: whether the first value, or one of its items when it's a list,
+ *   equals one of the items of the second.
+ * - `gt` and `lt`: whether the first value is a number greater or less than
+ *   the second, where text written as a decimal number, such as `"-1.5"`,
+ *   counts as one. Anything else is neither.
+ * - `filled`: whether the value isn't `null`, text of only whitespace, or an
+ *   empty list or object.
+ * - `not`, `all` and `any`: logic, where only `true` is true.
+ * - `if`: the second operation's value while the first is `true`, otherwise
+ *   the third's.
+ * - `switch`: the value of the first case whose value the subject equals, as
+ *   `eq` compares them, otherwise `otherwise`'s.
+ */
+export type Expression =
+    | { state: string }
+    | { entryState: [Expression, Expression] }
+    | { value: FormValue }
+    | { eq: [Expression, Expression] }
+    | { in: [Expression, Expression] }
+    | { gt: [Expression, Expression] }
+    | { lt: [Expression, Expression] }
+    | { filled: Expression }
+    | { not: Expression }
+    | { all: Expression[] }
+    | { any: Expression[] }
+    | { if: [Expression, Expression, Expression] }
+    | {
+          switch: Expression
+          cases: [FormValue, Expression][]
+          otherwise: Expression
+      }
+
+/**
+ * A component of a page's schema: a built-in one, one an app registered, or a
+ * hidden one.
+ */
+export type SchemaComponent =
+    BuiltInSchemaComponent | CustomSchemaComponent | HiddenSchemaComponent
+
+/** A successful action can open a sibling dialog with fresh opening arguments. */
+export interface ActionReplacement {
+    action: string
+    arguments?: Record<string, unknown>
+}
+
+/** The application result is independent of form updates and action transitions. */
+export interface MethodResponse<Result = unknown> {
+    result: Result
+    outcome?: 'halt' | 'cancel' | 'failure' | 'partialSuccess' | 'unknown'
+    /** The action's plain-text feedback for a failure, partial success or unknown outcome. */
+    message?: string
+    replacement?: ActionReplacement
+    /** The values the hooks changed in the form. */
+    state?: Record<string, FormValue>
+    /**
+     * Validation messages from a form submission or action, keyed by field
+     * state path or form-relative group key. Unmatched keys appear only in
+     * the form summary. A field can show a list of failed rules' messages.
+     */
+    errors?: Record<string, string | string[]>
+    /** Validation messages that cannot be assigned to a specific field. */
+    formErrors?: string[]
+    /** The write succeeded, but the form couldn't reload. Stop further writes. */
+    savedWithoutReload?: true
+    /**
+     * From a form's `submit` that succeeded: its values and components as
+     * they load again.
+     */
+    submitted?: { state: Record<string, FormValue>; schema: SchemaComponent[] }
+    /** The form's components, rendered again after the request changed fields. */
+    schema?: SchemaComponent[]
+    /** Only some of the form's components, rendered again, by key. */
+    nodes?: Record<string, SchemaComponent>
+    /** Replaces this form's own surface definitions on a processed write; omission means empty. */
+    surfaces?: Record<string, ModalSurfaceDefinition>
+}
+
+/** A semantic HTML heading level. */
+export type HeadingLevel = 'h1' | 'h2' | 'h3' | 'h4' | 'h5' | 'h6'
+
+/** A child schema centered in the available space. */
+export interface CenterProps {
+    maxWidth?: Width | null
+    extraAttributes?: ExtraAttributes
+}
+
+/** A centered heading with optional logo text and a child schema for the subheading. */
+export interface SimpleHeaderProps {
+    heading: string
+    logo?: string
+    extraAttributes?: ExtraAttributes
+}
+
+/** Shared disclosure configuration for mounted, presentation-only collapsing. */
+export interface DisclosureProps {
+    /** Enables a disclosure control. Defaults to false. */
+    collapsible?: boolean
+    /** Initial collapsed state, used until a user choice or stored preference exists. Defaults to false. */
+    collapsed?: boolean
+    /** Remembers the user's choice in the browser, under the component's absolute key. Defaults to false. */
+    persistCollapsed?: boolean
+}
+
+/** The `props` of a `section` component. Its named positions are the `afterHeader`, `footer`, `beforeLabel`, `afterLabel`, `aboveContent` and `belowContent` slots. */
+export interface SectionProps extends DisclosureProps {
+    extraAttributes?: ExtraAttributes
+    heading: string | null
+    description: string | null
+    /** A label above the section, between the `beforeLabel` and `afterLabel` slots. */
+    label?: string | null
+    /** The semantic heading element, independent of its appearance. Defaults to `h2`. */
+    headingLevel?: HeadingLevel
+    icon?: string | null
+    iconColor?: Color | null
+    /** Defaults to `lg`. */
+    iconSize?: 'sm' | 'md' | 'lg' | null
+    /** Places the header beside the content when the section is at least `64rem` wide. Defaults to false. */
+    aside?: boolean
+    /** Places the content before the header when it is aside. Defaults to false. */
+    contentBefore?: boolean
+    /** Uses less padding. Defaults to false. */
+    compact?: boolean
+    /** Uses a less contrasting background. Defaults to false. */
+    secondary?: boolean
+    /** Divides the content's components from each other. Defaults to false. */
+    divided?: boolean
+    /** Draws the section as a card. Defaults to true. */
+    contained?: boolean
+}
+
+/**
+ * A semantic, Tailwind or custom stylesheet color name.
+ * @pattern ^[a-z][a-z0-9-]*$
+ */
+export type Color = string
+
+/** Position along the line in the current reading direction. */
+export type Alignment =
+    'start' | 'left' | 'center' | 'end' | 'right' | 'justify' | 'between'
+
+/** Where a table column's cells sit vertically. */
+export type VerticalAlignment = 'start' | 'center' | 'end'
+
+/** A text's font size. */
+export type TextSize = 'xs' | 'sm' | 'md' | 'lg' | 'xl'
+
+/** A text's font weight. */
+export type FontWeight =
+    | 'thin'
+    | 'extralight'
+    | 'light'
+    | 'normal'
+    | 'medium'
+    | 'semibold'
+    | 'bold'
+    | 'extrabold'
+    | 'black'
+
+/** Prepared props, with expressions evaluated against the enclosing form. */
+export interface PreparedProps<Props> {
+    props: Props
+    expressions?: Record<string, Expression>
+}
+
+/** The presentation and default footer labels of a modal. */
+export interface ModalProps {
+    slideOver?: boolean
+    width?: Width | null
+    alignment?: Alignment
+    slideOverPosition?: 'start' | 'end'
+    stickyHeader?: boolean
+    stickyFooter?: boolean
+    closeButton?: boolean
+    closeByClickingAway?: boolean
+    closeByEscaping?: boolean
+    autofocus?: boolean
+    icon?: string | null
+    eyebrow?: string | null
+    heading: string
+    description: string | null
+    submitActionLabel: string
+    cancelActionLabel: string
+}
+
+/** Separately mounted content. Explicit forms own any editable state. */
+export interface SurfaceContent {
+    schema: SchemaComponent[]
+    schemaLayout?: SchemaLayout
+    /** Opening-time browser-value overlays, by exact local form key and field state path. */
+    fill?: Record<string, Record<string, Expression>>
+}
+
+/** Application results and successful UI completion have separate meanings. */
+export interface SurfaceResponse extends MethodResponse<unknown> {
+    completion?: { close: boolean }
+}
+
+export interface ModalSurfaceDefinition extends PreparedProps<ModalProps> {
+    key: string
+    applyForm: string | null
+    unsavedChangesAlert: boolean
+    /** The opening button has an operation to run on agreement. */
+    action?: boolean
+    defaultFooter?: boolean
+    closeAfterSubmit?: boolean
+    content?: SurfaceContent
+}
+
+/** A maximum width on Tailwind's scale. */
+export type Width =
+    | '3xs'
+    | '2xs'
+    | 'xs'
+    | 'sm'
+    | 'md'
+    | 'lg'
+    | 'xl'
+    | '2xl'
+    | '3xl'
+    | '4xl'
+    | '5xl'
+    | '6xl'
+    | '7xl'
+    | 'none'
+    | 'full'
+    | 'min'
+    | 'max'
+    | 'fit'
+    | 'prose'
+    | 'container'
+    | 'screen-sm'
+    | 'screen-md'
+    | 'screen-lg'
+    | 'screen-xl'
+    | 'screen-2xl'
+    | 'screen'
+
+/** How an action or an action group is drawn. Inside a group's dropdown, actions are always dropdown items. */
+export type TriggerKind =
+    'button' | 'link' | 'iconButton' | 'badge' | 'dropdownItem'
+
+export interface ActionTriggerProps {
+    label: string
+    extraAttributes?: ExtraAttributes
+    trigger?: TriggerKind
+    icon?: string | null
+    color?: Color | null
+    disabled?: boolean
+    size?: 'xs' | 'sm' | 'md' | 'lg' | 'xl'
+    outlined?: boolean
+    hiddenLabel?: boolean
+    iconPosition?: 'before' | 'after'
+    iconSize?: 'sm' | 'md' | 'lg'
+    labeledFrom?: 'sm' | 'md' | 'lg' | 'xl' | '2xl'
+    tooltip?: string | null
+    badge?: string | number | null
+    badgeColor?: Color | null
+}
+
+export type DropdownPlacement =
+    | `${'top' | 'right' | 'bottom' | 'left'}${'' | '-start' | '-end'}`
+    /** The side with more room when the menu opens. */
+    | 'auto'
+
+export interface ActionGroupProps extends ActionTriggerProps {
+    buttonGroup?: boolean
+    /** False puts the actions in the parent menu as a divided section. */
+    dropdown?: boolean
+    dropdownPlacement?: DropdownPlacement | null
+    dropdownWidth?: Width | null
+    /** A single CSS length. */
+    dropdownMaxHeight?: string | null
+    extraDropdownAttributes?: ExtraAttributes
+}
+
+/** A schema button, styled independently of whether it navigates or runs a method. */
+export interface ActionProps extends ActionTriggerProps {
+    /** Register the dialog without rendering a control. */
+    hiddenTrigger?: true
+    arguments?: Record<string, unknown>
+    keyBindings?: string[]
+    openUrlInNewTab?: boolean
+    postToUrl?: boolean
+    /** On successful submission reset to the opening state, retaining these field paths. */
+    resetFormAfterSubmit?: string[]
+    /** Allow opening this dialog via the action query parameter. */
+    openFromUrl?: boolean
+    successNotificationTitle?: string | null
+    failureNotificationTitle?: string | null
+    successRedirectUrl?: string | null
+    failureRedirectUrl?: string | null
+    /** Local key for dialogs and actions whose own key contains a dot. */
+    actionName?: string
+    modalLabel?: 'submit' | 'cancel'
+    cancelParentActions?: true | string
+    cancelParentActionsOnClose?: true | string
+    url?: string | null
+    action?: {
+        component?: string
+        method: string
+        arguments?: Record<string, unknown>
+        writing: boolean
+        /** Only present while the configured control retains its default operation. */
+        repeaterOperation?:
+            | 'add'
+            | 'addBetween'
+            | 'moveUp'
+            | 'moveDown'
+            | 'reorder'
+            | 'delete'
+            | 'clone'
+            | 'collapse'
+            | 'expand'
+            | 'collapseAll'
+            | 'expandAll'
+    } | null
+    surface?: string | null
+    /** Only simple operations may skip their confirmation. Input schemas always open. */
+    requiresConfirmation?: boolean
+    /** Validate the enclosing draft before opening as well as on execution. */
+    validateParentForm?: boolean
+    /** A local form key, or true for the enclosing form, primary form or opening operation, in that order. */
+    submit?: string | true | null
+    close?: boolean
+}
+
+/** Ordinary text, or explicit HTML with its plain-text equivalent. */
+export type TextContent = string | { html: string; plain: string }
+
+/** The `props` of a `text` component. */
+export interface TextProps {
+    extraAttributes?: ExtraAttributes
+    content: TextContent
+    color: Color
+    size: TextSize | null
+    weight: FontWeight | null
+    badge: boolean
+    fontFamily?: 'sans' | 'serif' | 'mono' | null
+    /** An icon inside the badge. Plain text shows no icon, as in Classic. */
+    icon?: string | null
+    iconPosition?: 'before' | 'after' | null
+    iconSize?: 'sm' | 'md' | 'lg' | null
+    tooltip?: string | null
+    /** Sent with the message when copying is configured. */
+    copyable?: boolean
+    copyMessage?: string | null
+}
+
+/** The label and empty state shared by scalar and collection entries. */
+export interface EntryLabelProps extends HintProps {
+    label: string
+    placeholder: string | null
+    hiddenLabel: boolean
+    inlineLabel: boolean
+    helperText?: string | null
+    /** HTML attributes for the entry's displayed value. */
+    extraAttributes?: ExtraAttributes
+    /** HTML attributes for the entry wrapper around the label and content. */
+    extraEntryWrapperAttributes?: ExtraAttributes
+}
+
+/** A labelled read-only value. Entries have no field name or form state. */
+export interface EntryProps extends EntryLabelProps {
+    /** Includes any default. Only null displays the placeholder. */
+    state: string | number | boolean | null
+    alignment: Alignment
+    tooltip: string | null
+    /** Replaces `tooltip` while the entry displays its placeholder. */
+    emptyTooltip?: string | null
+    url: string | null
+    openUrlInNewTab: boolean
+}
+
+/**
+ * A labelled read-only text value or list of values. Without `items`, the
+ * browser displays `state` itself, so it can follow a state expression.
+ */
+export interface TextEntryProps extends EntryProps {
+    /**
+     * Values formatted on the server, sent with a `null` state. Without them,
+     * the browser displays `state`. A single value's empty color, icon, link
+     * and tooltip fall back to the entry's own.
+     */
+    items?: TextEntryItem[]
+    color?: Color
+    icon?: string
+    iconColor?: Color
+    /** Defaults to `before`. */
+    iconPosition?: 'before' | 'after'
+    badge?: boolean
+    size?: TextSize
+    weight?: FontWeight
+    fontFamily?: 'sans' | 'serif' | 'mono'
+    /** @minimum 1 */
+    lineClamp?: number
+    /** Defaults to `true`. */
+    wrap?: boolean
+    /** Sanitizes the text and renders it as HTML. */
+    html?: boolean
+    /** Converts the text from Markdown before sanitizing it. Comes with `html`. */
+    markdown?: boolean
+    prose?: boolean
+    copyable?: boolean
+    /** Sent while copying can be on. */
+    copyMessage?: string
+    /** Puts each item on its own line even when bullets are off. */
+    listWithLineBreaks?: boolean
+    bulleted?: boolean
+    /**
+     * Shows only this many items until the user expands the list.
+     * @minimum 1
+     */
+    limitList?: number
+    /**
+     * How many items the server left out of an already shortened list.
+     * @minimum 1
+     */
+    moreListItemsCount?: number
+}
+
+/** One displayed value of a `text-entry`, with its own decorations. */
+export interface TextEntryItem {
+    prefix: string | null
+    text: TextContent
+    /** Localize already rounded, ungrouped decimal text in the browser. */
+    numberLocale?: string
+    /** ISO 4217 code for a localized monetary amount. */
+    currency?: string
+    suffix: string | null
+    /** Copied instead of the displayed plain text and affixes. */
+    copyableState: string | null
+    color: Color | null
+    icon: string | null
+    iconColor: Color | null
+    url: string | null
+    tooltip: string | null
+}
+
+/** A collection of keyed `repeatable-item` schemas, without the underlying records. */
+export interface RepeatableEntryProps extends EntryLabelProps {
+    contained: boolean
+    /** One heading per immediate component in the item schema, including hidden cells. */
+    table: TableColumn[] | null
+}
+
+export interface TableColumn {
+    label: string
+    /** Marks the heading without changing field validation. */
+    required?: boolean
+    hiddenHeaderLabel: boolean
+    wrapHeader: boolean
+    alignment: Alignment
+    verticalAlignment: VerticalAlignment
+    width: string | null
+}
+
+/** The `props` of an `unordered-list`. Each component in its `schema` is one item. */
+export interface UnorderedListProps {
+    extraAttributes?: ExtraAttributes
+    /** The bullet size, independent of the content of each item. */
+    size: TextSize | null
+}
+
+/** The `props` of a `form` component. Its fields are in its `schema`. */
+export interface FormProps {
+    extraAttributes?: ExtraAttributes
+    /** Each field's initial value, by state path, such as `address.city`. */
+    state: Record<string, FormValue>
+    submitActionLabel: string | null
+    /** Send named controls only on submit, with the encoded form key in `X-Filament-Form`. */
+    submitDirectly?: true
+    /** Absent when structural edits need a server render. */
+    localItems?: LocalItems
+}
+
+/** Local collection operations and reusable rows. Never part of submitted state. */
+export interface LocalItems {
+    /** Maximum number of items across the form, including nested items. */
+    limit: number
+    /** Absolute collection paths, with `__fi__` in place of each enclosing item key. */
+    fields: Record<
+        string,
+        {
+            limit: number
+            /** Most the browser can do: create from defaults, copy a row,
+             * move/remove existing rows, reorder only, or just count them toward the limit. */
+            mode: 'create' | 'copy' | 'existing' | 'reorder' | 'server'
+            /** How many empty items a new surrounding item starts this collection with. */
+            defaultItems?: number
+        }
+    >
+    /** Hidden nodes retain the corresponding live subtree without templating it. */
+    schema?: SchemaComponent[]
+    state?: Record<string, FormValue>
+}
+
+/**
+ * A field's value: any JSON value, such as text, a select's chosen value or
+ * values, a repeater's item keys in order, a custom field's number, or
+ * nothing.
+ */
+export type FormValue =
+    | string
+    | number
+    | boolean
+    | null
+    | FormValue[]
+    | { [key: string]: FormValue }
+
+/** The `props` that every field sends, whatever its type. */
+/** A hint beside a field's or entry's label, sent only when set. Its actions render in the `hintActions` slot. */
+export interface HintProps {
+    hint?: string | null
+    /** A Heroicon name, or a custom icon's name. */
+    hintIcon?: string | null
+    hintIconTooltip?: string | null
+    /** The color of the hint and its icon. */
+    hintColor?: Color
+}
+
+export interface FieldProps extends HintProps {
+    name: string
+    /** An untrusted selector at `<name>.<item>.{itemIdentity}` for each rendered item. */
+    itemIdentity?: string
+    label: string
+    helperText: string | null
+    required: boolean
+    disabled: boolean
+    /**
+     * How a live field sends its changes at once, through its form's
+     * `afterStateUpdated` method, which runs the pending hooks and renders the
+     * form again; `null` for a field that isn't live. `debounce` is in
+     * milliseconds, and `null` leaves it to the field.
+     */
+    live: { onBlur: boolean; debounce: LiveDebounce | null } | null
+    /**
+     * HTML attributes for the field's input element, by attribute name, sent
+     * only when there are some. `true` adds an attribute without a value. The
+     * field's own attributes win, except `class` and `aria-describedby`, which join, and event
+     * handler attributes are ignored.
+     */
+    extraInputAttributes?: ExtraAttributes
+    /** HTML attributes for the field's outer element, such as a text input's input wrapper. */
+    extraAttributes?: ExtraAttributes
+    /** HTML attributes for the field wrapper around the label and content. */
+    extraFieldWrapperAttributes?: ExtraAttributes
+    /** Whether the label shows the required mark; follows `required` when absent. */
+    markedAsRequired?: boolean
+    /** Hides the label visually, keeping it for screen readers. */
+    hiddenLabel?: boolean
+    /** Shows the label beside the content instead of above it. */
+    inlineLabel?: boolean
+    /** Focuses the field's control when the page loads. */
+    autofocus?: boolean
+    /** Renders the field's validation messages as HTML, which the browser sanitizes. */
+    allowHtmlValidationMessages?: boolean
+}
+
+/**
+ * HTML attributes by name, sent only when there are some. `true` adds an
+ * attribute without a value. A component's own attributes win, except
+ * `class`, which joins them, and event handler attributes are ignored.
+ */
+export interface ExtraAttributes {
+    [name: string]: string | true
+}
+
+/**
+ * Milliseconds. A configured delay of zero is sent as `null`.
+ * @minimum 1
+ * @asType integer
+ */
+export type LiveDebounce = number
+
+/**
+ * @minimum 1
+ * @asType integer
+ */
+export type TextInputLength = number
+
+/**
+ * @exclusiveMinimum 0
+ */
+export type TextInputStep = number
+
+/**
+ * S3 multipart part size in kilobytes, only for direct uploads.
+ * @minimum 5120
+ * @maximum 5242880
+ * @asType integer
+ */
+export type UploadChunkSize = number
+
+/**
+ * A file size in kilobytes.
+ * @minimum 1
+ * @asType integer
+ */
+export type UploadFileSize = number
+
+/** The `props` of a `file-upload` component. Only references and optional display names enter form state. */
+export interface FileUploadFieldProps extends FieldProps {
+    direct: boolean
+    acceptedFileTypes: string[]
+    mimeTypeMap: Record<string, string>
+    /** Without a minimum, any nonempty file passes. */
+    minSize: UploadFileSize | null
+    maxSize: UploadFileSize
+    chunkSize: UploadChunkSize | null
+    fetchFileInformation: boolean
+    multiple: boolean
+    minFiles: number
+    maxFiles: number
+    maxParallelUploads: number
+    withFileNames: boolean
+    reorderable: boolean
+    deletable: boolean
+    pasteable: boolean
+    previewable: boolean
+    openable: boolean
+    downloadable: boolean
+    /** Lists files in rows by default. */
+    panelLayout: 'grid' | null
+    /** Shows one file as a compact circle. */
+    avatar: boolean
+    placeholder: string | null
+    uploadingMessage: string | null
+    uploadFailedMessage: string | null
+    /** The browser processes images only when this is set. */
+    image: FileUploadImage | null
+}
+
+/** Image transforms run before transfer. Ratios are width divided by height. */
+export interface FileUploadImage {
+    imageEditor: boolean
+    /** Masks the editor's crop as a circle, cropping 1:1. */
+    circleCropper: boolean
+    /** Lets the editor convert a local SVG to PNG before uploading. */
+    editableSvgs: boolean
+    /** Applies EXIF orientation before cropping or resizing. */
+    orientImagesFromExif: boolean
+    /** The ratio the browser crops to or prompts for, and the editor's first ratio. */
+    imageAspectRatio: number | null
+    automaticallyCropImagesToAspectRatio: boolean
+    automaticallyOpenImageEditorForAspectRatio: boolean
+    /** Ratios the editor offers; `null` offers a free crop. */
+    imageEditorAspectRatioOptions: (number | null)[]
+    automaticallyResizeImagesMode: 'contain' | 'cover' | 'force'
+    automaticallyResizeImagesToWidth: number | null
+    automaticallyResizeImagesToHeight: number | null
+    automaticallyUpscaleImagesWhenResizing: boolean
+    imageEditorEmptyFillColor: string | null
+}
+
+/** Text and icons shown before and after a field's input. */
+export interface AffixProps {
+    /** Text before the input, which isn't part of the value. */
+    prefix: string | null
+    /** Text after the input, which isn't part of the value. */
+    suffix: string | null
+    /** An icon name before the input. */
+    prefixIcon: string | null
+    /** An icon name after the input. */
+    suffixIcon: string | null
+    /** The prefix icon's color, `gray` by default. */
+    prefixIconColor: Color
+    /** The suffix icon's color, `gray` by default. */
+    suffixIconColor: Color
+    /** Shows the prefix inside the input, without a divider. */
+    inlinePrefix: boolean
+    /** Shows the suffix inside the input, without a divider. */
+    inlineSuffix: boolean
+}
+
+/** The `props` of a `text-input` component. */
+export interface TextInputFieldProps extends FieldProps, AffixProps {
+    /**
+     * What the input holds. `numeric` and `integer` hold a number, or `null`
+     * while empty, instead of text, and step by `step` within `minValue` and
+     * `maxValue`.
+     */
+    type: 'email' | 'integer' | 'numeric' | 'password' | 'tel' | 'text' | 'url'
+    placeholder: string | null
+    /** Let the server clean up the raw text before applying length limits. */
+    hasStateCleanup?: boolean
+    /** The most Unicode code points the input takes, or `null` for no limit. */
+    maxLength: TextInputLength | null
+    /** The fewest Unicode code points the input needs, or `null` for no minimum. */
+    minLength: TextInputLength | null
+    /** The `inputmode` attribute, such as `decimal`, or `null` for the type's own keyboard. */
+    inputMode: string | null
+    /** The `autocomplete` attribute, such as `off` or `email`, or `null` to leave it to the browser. */
+    autocomplete: string | null
+    /** The `autocapitalize` attribute, such as `off` or `words`, or `null` to leave it to the browser. */
+    autocapitalize: string | null
+    /** Whether the user can focus and copy the value but not change it. It's still submitted. */
+    readOnly: boolean
+    /**
+     * Values the browser suggests as the user types, through a `<datalist>`.
+     * The user can still enter any other value, and the server doesn't
+     * validate against them. Empty for none.
+     */
+    datalist: string[]
+    /**
+     * Whether a `password` input has a button that reveals and hides what the
+     * user types, which a disabled field disables.
+     */
+    revealable: boolean
+    /** Enables copying the displayed text, excluding affixes; concealed passwords cannot be copied. */
+    copyable?: boolean
+    /** The text shown and announced after copying, `Copied` unless the developer sets another. */
+    copyMessage?: string
+    /** The lowest number a `numeric` or `integer` input accepts, or `null` for none. */
+    minValue: number | null
+    /** The highest number a `numeric` or `integer` input accepts, or `null` for none. */
+    maxValue: number | null
+    /**
+     * How far a `numeric` or `integer` input steps, counted from `minValue`,
+     * or from 0 without one. Its value must land on a step. `null` for none:
+     * an `integer` input then steps by 1, and a `numeric` input takes any
+     * decimal and has no step buttons.
+     */
+    step: TextInputStep | null
+}
+
+/** The `props` of a `checkbox` component. Its state is `true` or `false`. */
+export interface CheckboxFieldProps extends FieldProps {
+    /** Shows the label beside the box instead of above it. `inlineLabel` takes precedence. */
+    inline: boolean
+}
+
+/** One option of a select. */
+export interface SelectOption {
+    value: string
+    label: TextContent
+    disabled?: boolean
+}
+
+/** Options shown together under a label. Groups don't nest. */
+export interface SelectOptionGroup {
+    label: string
+    options: SelectOption[]
+}
+
+/** The `props` of a `select` component. */
+export interface SelectFieldProps extends FieldProps, AffixProps {
+    placeholder: string | null
+    /** Use the browser's single select when the options don't require the enhanced control. */
+    native: boolean
+    /** Text in place of the skeleton while the enhanced control loads. */
+    loadingPlaceholder: string | null
+    /** Retain the query when leaving the list to create or edit an option. */
+    managesOptions?: boolean
+    multiple: boolean
+    /** Whether the user can filter the options by typing. */
+    searchable: boolean
+    /** Whether typing searches the server instead of filtering `options`. */
+    searchesServer: boolean
+    /** The full local list, or the initial options shown while a server search is empty. */
+    options: (SelectOption | SelectOptionGroup)[]
+    /** Labels of chosen values, using the ID itself for unresolved remote choices. */
+    optionLabels: Record<string, TextContent>
+    /** How long typing must pause before a server search runs. */
+    searchDebounce: SelectSearchDebounce
+    /**
+     * The most matching options the list shows while the user can filter
+     * it. Chosen values keep their labels.
+     */
+    optionsLimit: SelectOptionsLimit
+    /** Whether filtering `options` matches their labels, ignoring case and accents. */
+    searchLabels: boolean
+    /** Whether filtering `options` matches their values, ignoring case and accents. */
+    searchValues: boolean
+    /** Whether long option labels wrap onto more lines instead of being truncated. */
+    wrapOptionLabels: boolean
+    /**
+     * The fewest values a multiple select accepts, or `null` for no minimum.
+     * The server checks the count on submit; a single select ignores it.
+     */
+    minItems: SelectItemCount | null
+    /**
+     * The most values a multiple select accepts, or `null` for no maximum.
+     * At the maximum, the options not chosen can't be chosen. The server
+     * checks the count on submit; a single select ignores it.
+     */
+    maxItems: SelectItemCount | null
+    /** Shown in the list at `maxItems`, in which `:count` is the maximum. */
+    maxItemsMessage: string | null
+    /**
+     * Whether a single select has a button that returns it to nothing
+     * chosen. Clearing a required select still fails on submit.
+     */
+    selectablePlaceholder: boolean
+    /** Shown when the select has no options. `null` keeps the English text, as for each message and label below. */
+    noOptionsMessage: string | null
+    /** Shown when no option matches the search. */
+    noSearchResultsMessage: string | null
+    /** Shown before the user types when there are no initial options. */
+    searchPrompt: string | null
+    /** Shown while a server search loads. */
+    searchingMessage: string | null
+}
+
+/**
+ * Milliseconds.
+ * @minimum 0
+ * @asType integer
+ */
+export type SelectSearchDebounce = number
+
+/**
+ * @minimum 1
+ * @asType integer
+ */
+export type SelectOptionsLimit = number
+
+/**
+ * @minimum 1
+ * @asType integer
+ */
+export type SelectItemCount = number
+
+/**
+ * The `props` of a `repeater` component. Its value is its item keys in order,
+ * and its `schema` holds a `repeater-item` for each, whose fields' state paths
+ * follow the repeater's and the item's key, such as `members.k3f9.name`. Its
+ * writing methods change the items: `add` with `{}`, or `{ after }` to add an
+ * item right after another, `delete` and `clone` with `{ item }`, and
+ * `reorder` with `{ items }`, which holds every key once. The server checks
+ * button permissions when handling these methods. Non-live repeaters can
+ * apply equivalent edits locally when the form supplies `localItems`.
+ */
+export interface RepeaterFieldProps extends FieldProps {
+    /** An empty string uses “Add to” and the current expression-driven field label. */
+    addActionLabel: string
+    /** Whether the user can add items. */
+    addable: boolean
+    /** Whether items can be cloned, unless an item's own `cloneable` says otherwise. */
+    cloneable: boolean
+    /** Whether the user can reorder the items. */
+    reorderable: boolean
+    /** Whether the user can drag items to reorder them, with hidden move buttons for keyboard users. */
+    reorderableWithDragAndDrop: boolean
+    /** Whether each item shows move up and move down buttons. */
+    reorderableWithButtons: boolean
+    /** Whether the user can add an item between two others, with `add` and `{ after }`. */
+    addBetween: boolean
+    /** The label of the buttons that add an item between two others. */
+    addBetweenActionLabel: string
+    /** Where the add button sits under the items. */
+    addActionAlignment: Alignment
+    /** The fewest and most items the form accepts. The add and clone buttons hide at the maximum. */
+    minItems: number | null
+    maxItems: number | null
+    /** Whether the user can collapse and expand items, which stays in the browser. */
+    collapsible: boolean
+    /** Whether items start collapsed. */
+    collapsed: boolean
+    /** Whether each item's header shows its position. */
+    itemNumbers: boolean
+    /** Whether items have a header for their label and actions. */
+    itemHeaders: boolean
+    /** Whether a long item label is cut short on one line. */
+    truncateItemLabel: boolean
+    /** Text shown between items, or null for none. */
+    labelBetweenItems: string | null
+    /** Whether a table repeater uses less padding. */
+    compact: boolean
+    /** Columns of items at each breakpoint, when the items sit in a grid. */
+    grid?: Record<string, number>
+    /** Whether each item holds one field, shown beside its actions where space allows, without its label. */
+    simple: boolean
+    /** One heading per immediate component in the item schema, excluding the actions. */
+    table?: TableColumn[]
+}
+
+export interface CollectionItemProps {
+    [key: string]: unknown
+    /** @pattern ^[a-zA-Z0-9_-]{1,64}$ */
+    item: string
+}
+
+/**
+ * The `props` of a `repeater-item` component: its key in its repeater, and
+ * whether the user can delete it, allowed when left out, whether the user
+ * can clone it, which follows the repeater's `cloneable` when left out, and
+ * its label. Copies start without record selectors.
+ */
+export interface RepeaterItemProps extends CollectionItemProps {
+    deletable?: boolean
+    cloneable?: boolean
+    /** The item's label from `itemLabel()`, or null when it has none. */
+    label?: string | null
+}

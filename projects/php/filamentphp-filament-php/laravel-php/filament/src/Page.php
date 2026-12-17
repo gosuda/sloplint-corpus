@@ -1,0 +1,237 @@
+<?php
+
+namespace Filament;
+
+use BackedEnum;
+use Filament\Forms\Components\Form;
+use Filament\Forms\FormState;
+use Filament\Http\UploadRequest;
+use Filament\Schemas\Components\Component;
+use Filament\Schemas\Tree;
+use Illuminate\Contracts\Support\Htmlable;
+use Illuminate\Support\Str;
+use ReflectionMethod;
+use UnitEnum;
+
+class Page
+{
+    protected ?string $title = null;
+
+    protected ?string $heading = null;
+
+    protected ?string $subheading = null;
+
+    protected ?string $navigationLabel = null;
+
+    protected string | BackedEnum | null $navigationIcon = null;
+
+    protected string | BackedEnum | null $activeNavigationIcon = null;
+
+    protected ?int $navigationSort = null;
+
+    protected string | UnitEnum | null $navigationGroup = null;
+
+    protected bool $shouldRegisterNavigation = true;
+
+    /** @var list<Component | string | Htmlable> | Schema */
+    protected array | Schema $content = [];
+
+    public function __construct(protected ?string $slug = null) {}
+
+    public static function make(?string $slug = null): static
+    {
+        return app(static::class, ['slug' => $slug]);
+    }
+
+    public function title(?string $title): static
+    {
+        $this->title = $title;
+
+        return $this;
+    }
+
+    public function getTitle(): string
+    {
+        return filled($this->title) ? $this->title : ucwords(str_replace('-', ' ', $this->getSlug()));
+    }
+
+    public function getSlug(): string
+    {
+        return $this->slug ?? Str::kebab(class_basename(static::class));
+    }
+
+    public function heading(?string $heading): static
+    {
+        $this->heading = $heading;
+
+        return $this;
+    }
+
+    public function getHeading(): string
+    {
+        return filled($this->heading) ? $this->heading : $this->getTitle();
+    }
+
+    public function subheading(?string $subheading): static
+    {
+        $this->subheading = $subheading;
+
+        return $this;
+    }
+
+    public function getSubheading(): ?string
+    {
+        return filled($this->subheading) ? $this->subheading : null;
+    }
+
+    public function navigationLabel(?string $label): static
+    {
+        $this->navigationLabel = $label;
+
+        return $this;
+    }
+
+    public function getNavigationLabel(): string
+    {
+        return filled($this->navigationLabel) ? $this->navigationLabel : $this->getTitle();
+    }
+
+    public function navigationIcon(string | BackedEnum | null $icon): static
+    {
+        $this->navigationIcon = $icon;
+
+        return $this;
+    }
+
+    public function getNavigationIcon(): string | BackedEnum | null
+    {
+        return filled($this->navigationIcon) ? $this->navigationIcon : null;
+    }
+
+    public function activeNavigationIcon(string | BackedEnum | null $icon): static
+    {
+        $this->activeNavigationIcon = $icon;
+
+        return $this;
+    }
+
+    public function getActiveNavigationIcon(): string | BackedEnum | null
+    {
+        return filled($this->activeNavigationIcon) ? $this->activeNavigationIcon : $this->getNavigationIcon();
+    }
+
+    public function navigationSort(?int $sort): static
+    {
+        $this->navigationSort = $sort;
+
+        return $this;
+    }
+
+    public function getNavigationSort(): ?int
+    {
+        return $this->navigationSort;
+    }
+
+    public function navigationGroup(string | UnitEnum | null $group): static
+    {
+        $this->navigationGroup = $group;
+
+        return $this;
+    }
+
+    public function getNavigationGroup(): string | UnitEnum | null
+    {
+        return filled($this->navigationGroup) ? $this->navigationGroup : null;
+    }
+
+    public function registerNavigation(bool $condition = true): static
+    {
+        $this->shouldRegisterNavigation = $condition;
+
+        return $this;
+    }
+
+    public function shouldRegisterNavigation(): bool
+    {
+        return $this->shouldRegisterNavigation;
+    }
+
+    /** @param list<Component | string | Htmlable> | Schema $components */
+    public function content(array | Schema $components): static
+    {
+        $this->content = Schema::from($components);
+
+        return $this;
+    }
+
+    public function getContent(): Schema
+    {
+        // Only copy existing components when a page hook can modify them.
+        $schema = match (true) {
+            $this->content === [] => Schema::make(),
+            new ReflectionMethod($this, 'configureContent')->getDeclaringClass()->name === self::class => Schema::from($this->content),
+            default => Schema::forConfiguration($this->content),
+        };
+
+        return $this->configureContent($schema);
+    }
+
+    public function configureContent(Schema $schema): Schema
+    {
+        return $schema;
+    }
+
+    public function validate(): void
+    {
+        Schema::validate($this->getContent());
+    }
+
+    /**
+     * @param  UploadRequest | array{component: string, form?: ?string, method: string, arguments: array<string, mixed>, state: array<string, mixed>, updated: list<string>, old: array<string, mixed>}  $request
+     * @return ($request is UploadRequest ? Upload : array<string, mixed>)
+     */
+    public function call(Context $context, array | UploadRequest $request): array | Upload
+    {
+        $state = new FormState;
+        $tree = new Tree($this->getContent(), $context, $state);
+        $component = $request instanceof UploadRequest ? $request->component : $request['component'];
+        $form = $request instanceof UploadRequest ? $request->form : ($request['form'] ?? null);
+
+        // Dotted keys can share a prefix across forms. Resolve only the requested form.
+        if ($form !== null && $form !== '') {
+            $entry = $tree->find($form);
+            abort_unless($entry?->component instanceof Form && ($component === $form || str_starts_with($component, $form . '.')), 404);
+        } else {
+            $entry = $tree->formFor($component);
+        }
+
+        if ($entry?->component instanceof Form) {
+            abort_if($entry->component->shouldSubmitDirectly() || $entry->isHidden($context, $state), 404);
+
+            return $entry->component->call($context, $entry->key, $request, $entry->isDisabled($context, $state));
+        }
+
+        if ($request instanceof UploadRequest) {
+            return $request->resolve($tree->find($component), $context, $state);
+        }
+
+        return $tree->callComponent($context, $state, $request);
+    }
+
+    /** @return array{title: string, simple?: true, heading: string, subheading?: string, methodsUrl: string, schema: list<array<string, mixed>>, schemaLayout?: array{columns?: array<string, int>, gap?: string, alignment?: string}} */
+    public function getProps(Context $context, string $url): array
+    {
+        $content = $this->getContent();
+        $subheading = $this->getSubheading();
+
+        return [
+            'title' => $this->getTitle(),
+            ...($this instanceof SimplePage ? ['simple' => true] : []),
+            'heading' => $this->getHeading(),
+            ...($subheading === null ? [] : ['subheading' => $subheading]),
+            'methodsUrl' => $url,
+            'schema' => Schema::render($content, $context),
+            ...$content->getLayoutProps(),
+        ];
+    }
+}

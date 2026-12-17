@@ -1,0 +1,240 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Rector\Privatization\NodeManipulator;
+
+use PhpParser\Modifiers;
+use PhpParser\Node\Param;
+use PhpParser\Node\Stmt\Class_;
+use PhpParser\Node\Stmt\ClassConst;
+use PhpParser\Node\Stmt\ClassMethod;
+use PhpParser\Node\Stmt\Property;
+use Rector\NodeNameResolver\NodeNameResolver;
+use Rector\ValueObject\MethodName;
+use Rector\ValueObject\Visibility;
+use Webmozart\Assert\Assert;
+
+/**
+ * @see \Rector\Tests\Privatization\NodeManipulator\VisibilityManipulatorTest
+ */
+final readonly class VisibilityManipulator
+{
+    public function __construct(
+        private NodeNameResolver $nodeNameResolver
+    ) {
+    }
+
+    public function hasVisibility(Class_|ClassMethod|Property|ClassConst|Param $node, int $visibility): bool
+    {
+        return (bool) ($node->flags & $visibility);
+    }
+
+    /**
+     * @api
+     */
+    public function makeStatic(ClassMethod|Property|ClassConst|Param $node): void
+    {
+        $this->addVisibilityFlag($node, Visibility::STATIC);
+    }
+
+    /**
+     * @api
+     */
+    public function makeNonStatic(ClassMethod|Property $node): void
+    {
+        if (! $node->isStatic()) {
+            return;
+        }
+
+        $node->flags -= Modifiers::STATIC;
+    }
+
+    /**
+     * @api
+     */
+    public function makeNonAbstract(ClassMethod|Class_ $node): void
+    {
+        if (! $node->isAbstract()) {
+            return;
+        }
+
+        $node->flags -= Modifiers::ABSTRACT;
+    }
+
+    /**
+     * @api
+     */
+    public function makeFinal(Class_|ClassMethod|Param|ClassConst $node): void
+    {
+        $this->addVisibilityFlag($node, Visibility::FINAL);
+    }
+
+    /**
+     * @api
+     */
+    public function makeNonFinal(Class_|ClassMethod|Param $node): void
+    {
+        if (! $this->hasVisibility($node, Visibility::FINAL)) {
+            return;
+        }
+
+        $node->flags -= Modifiers::FINAL;
+    }
+
+    /**
+     * @param Visibility::* $visibility
+     */
+    public function changeNodeVisibility(ClassMethod|Property|ClassConst $node, int $visibility): void
+    {
+        Assert::oneOf($visibility, [
+            Visibility::PUBLIC,
+            Visibility::PROTECTED,
+            Visibility::PRIVATE,
+            Visibility::STATIC,
+            Visibility::ABSTRACT,
+            Visibility::FINAL,
+        ]);
+
+        $this->replaceVisibilityFlag($node, $visibility);
+    }
+
+    public function makePublic(ClassMethod|Property|ClassConst|Param $node): void
+    {
+        $this->replaceVisibilityFlag($node, Visibility::PUBLIC);
+    }
+
+    /**
+     * @api
+     */
+    public function makeProtected(ClassMethod|Property|ClassConst $node): void
+    {
+        $this->replaceVisibilityFlag($node, Visibility::PROTECTED);
+    }
+
+    public function makePrivate(ClassMethod|Property|ClassConst|Param $node): void
+    {
+        $this->replaceVisibilityFlag($node, Visibility::PRIVATE);
+
+        // private property cannot have wider set visibility, and private(set) is redundant
+        if ($node instanceof Property || $node instanceof Param) {
+            $node->flags &= ~Modifiers::VISIBILITY_SET_MASK;
+        }
+
+        // only constructor can be both private and final
+        if ($node instanceof ClassMethod && $this->nodeNameResolver->isName($node, MethodName::CONSTRUCT)) {
+            return;
+        }
+
+        $node->flags &= ~Modifiers::FINAL;
+    }
+
+    /**
+     * @api
+     */
+    public function removeFinal(Class_|ClassConst $node): void
+    {
+        $node->flags -= Modifiers::FINAL;
+    }
+
+    public function makeReadonly(Class_|Property|Param $node): void
+    {
+        $this->addVisibilityFlag($node, Visibility::READONLY);
+    }
+
+    /**
+     * @api
+     */
+    public function isReadonly(Class_|Property|Param $node): bool
+    {
+        return $this->hasVisibility($node, Visibility::READONLY);
+    }
+
+    public function removeReadonly(Class_|Property|Param $node): void
+    {
+        $isConstructorPromotionBefore = $node instanceof Param && $node->isPromoted();
+
+        $node->flags &= ~Modifiers::READONLY;
+
+        $isConstructorPromotionAfter = $node instanceof Param && $node->isPromoted();
+
+        if ($node instanceof Param && $isConstructorPromotionBefore && ! $isConstructorPromotionAfter) {
+            $this->makePublic($node);
+        }
+
+        if ($node instanceof Property) {
+            $this->publicize($node);
+        }
+    }
+
+    /**
+     * @template TNode of ClassConst|ClassMethod|Property
+     * @param TNode $node
+     * @return TNode|null
+     */
+    public function publicize(ClassConst|ClassMethod|Property $node): ClassConst|ClassMethod|Property|null
+    {
+        // already non-public
+        if (! $node->isPublic()) {
+            return null;
+        }
+
+        // explicitly public
+        if ($this->hasVisibility($node, Visibility::PUBLIC)) {
+            return null;
+        }
+
+        $this->makePublic($node);
+        return $node;
+    }
+
+    /**
+     * This way "abstract", "static", "final" are kept
+     */
+    private function removeVisibility(ClassMethod|Property|ClassConst|Param $node): void
+    {
+        // no modifier
+        if ($node->flags === 0) {
+            return;
+        }
+
+        if ($node->isPublic()) {
+            $node->flags |= Modifiers::PUBLIC;
+            $node->flags -= Modifiers::PUBLIC;
+        }
+
+        if ($node->isProtected()) {
+            $node->flags -= Modifiers::PROTECTED;
+        }
+
+        if ($node->isPrivate()) {
+            $node->flags -= Modifiers::PRIVATE;
+        }
+    }
+
+    /**
+     * @api
+     */
+    private function addVisibilityFlag(Class_|ClassMethod|Property|ClassConst|Param $node, int $visibility): void
+    {
+        $node->flags |= $visibility;
+    }
+
+    private function replaceVisibilityFlag(ClassMethod|Property|ClassConst|Param $node, int $visibility): void
+    {
+        $isStatic = $node instanceof ClassMethod && $node->isStatic();
+        if ($isStatic) {
+            $this->makeNonStatic($node);
+        }
+
+        if (! in_array($visibility, [Visibility::STATIC, Visibility::ABSTRACT, Visibility::FINAL], true)) {
+            $this->removeVisibility($node);
+        }
+
+        $this->addVisibilityFlag($node, $visibility);
+
+        if ($isStatic) {
+            $this->makeStatic($node);
+        }
+    }
+}

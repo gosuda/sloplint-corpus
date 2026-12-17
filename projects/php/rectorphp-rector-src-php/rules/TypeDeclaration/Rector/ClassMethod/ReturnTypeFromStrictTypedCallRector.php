@@ -1,0 +1,205 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Rector\TypeDeclaration\Rector\ClassMethod;
+
+use PhpParser\Node;
+use PhpParser\Node\ComplexType;
+use PhpParser\Node\Expr\Closure;
+use PhpParser\Node\Identifier;
+use PhpParser\Node\Name;
+use PhpParser\Node\NullableType;
+use PhpParser\Node\Stmt\ClassMethod;
+use PhpParser\Node\Stmt\Function_;
+use PhpParser\Node\UnionType as PhpParserUnionType;
+use PHPStan\Analyser\Scope;
+use PHPStan\Type\UnionType;
+use Rector\Php\PhpVersionProvider;
+use Rector\PhpParser\Node\BetterNodeFinder;
+use Rector\PHPStan\ScopeFetcher;
+use Rector\PHPStanStaticTypeMapper\Enum\TypeKind;
+use Rector\Rector\AbstractRector;
+use Rector\RuleDoc\CodeSample\CodeSample;
+use Rector\RuleDoc\RuleDefinition;
+use Rector\StaticTypeMapper\StaticTypeMapper;
+use Rector\TypeDeclaration\NodeAnalyzer\ReturnAnalyzer;
+use Rector\TypeDeclaration\NodeAnalyzer\TypeNodeUnwrapper;
+use Rector\TypeDeclaration\TypeAnalyzer\ReturnStrictTypeAnalyzer;
+use Rector\TypeDeclaration\TypeInferer\ReturnTypeInferer;
+use Rector\ValueObject\PhpVersion;
+use Rector\VendorLocker\NodeVendorLocker\ClassMethodReturnTypeOverrideGuard;
+use Rector\VersionBonding\Contract\MinPhpVersionInterface;
+
+/**
+ * @see \Rector\Tests\TypeDeclaration\Rector\ClassMethod\ReturnTypeFromStrictTypedCallRector\ReturnTypeFromStrictTypedCallRectorTest
+ */
+final class ReturnTypeFromStrictTypedCallRector extends AbstractRector implements MinPhpVersionInterface
+{
+    public function __construct(
+        private readonly TypeNodeUnwrapper $typeNodeUnwrapper,
+        private readonly ReturnStrictTypeAnalyzer $returnStrictTypeAnalyzer,
+        private readonly ReturnTypeInferer $returnTypeInferer,
+        private readonly BetterNodeFinder $betterNodeFinder,
+        private readonly PhpVersionProvider $phpVersionProvider,
+        private readonly ClassMethodReturnTypeOverrideGuard $classMethodReturnTypeOverrideGuard,
+        private readonly ReturnAnalyzer $returnAnalyzer,
+        private readonly StaticTypeMapper $staticTypeMapper
+    ) {
+    }
+
+    public function getRuleDefinition(): RuleDefinition
+    {
+        return new RuleDefinition('Add return type from strict return type of call', [
+            new CodeSample(
+                <<<'CODE_SAMPLE'
+final class SomeClass
+{
+    public function getData()
+    {
+        return $this->getNumber();
+    }
+
+    private function getNumber(): int
+    {
+        return 1000;
+    }
+}
+CODE_SAMPLE
+                ,
+                <<<'CODE_SAMPLE'
+final class SomeClass
+{
+    public function getData(): int
+    {
+        return $this->getNumber();
+    }
+
+    private function getNumber(): int
+    {
+        return 1000;
+    }
+}
+CODE_SAMPLE
+            ),
+        ]);
+    }
+
+    /**
+     * @return array<class-string<Node>>
+     */
+    public function getNodeTypes(): array
+    {
+        return [ClassMethod::class, Function_::class];
+    }
+
+    public function provideMinPhpVersion(): int
+    {
+        return PhpVersion::PHP_70;
+    }
+
+    /**
+     * @param ClassMethod|Function_ $node
+     */
+    public function refactor(Node $node): ?Node
+    {
+        // already filled → skip
+        if ($node->returnType instanceof Node) {
+            return null;
+        }
+
+        if ($node->stmts === null) {
+            return null;
+        }
+
+        $currentScopeReturns = $this->betterNodeFinder->findReturnsScoped($node);
+        if (! $this->returnAnalyzer->hasOnlyReturnWithExpr($node, $currentScopeReturns)) {
+            return null;
+        }
+
+        $scope = ScopeFetcher::fetch($node);
+        if ($this->shouldSkip($node, $scope)) {
+            return null;
+        }
+
+        $returnedStrictTypes = $this->returnStrictTypeAnalyzer->collectStrictReturnTypes($currentScopeReturns, $scope);
+        if ($returnedStrictTypes === []) {
+            return null;
+        }
+
+        // never type forbids any return in the method body
+        foreach ($returnedStrictTypes as $returnedStrictType) {
+            if ($returnedStrictType instanceof Identifier && $returnedStrictType->toLowerString() === 'never') {
+                return null;
+            }
+        }
+
+        if (count($returnedStrictTypes) === 1) {
+            return $this->refactorSingleReturnType($returnedStrictTypes[0], $node);
+        }
+
+        if ($this->phpVersionProvider->isAtLeastPhpVersion(PhpVersion::PHP_80)) {
+            /** @var PhpParserUnionType[] $returnedStrictTypes */
+            $unwrappedTypes = $this->typeNodeUnwrapper->unwrapNullableUnionTypes($returnedStrictTypes);
+            $unionType = new PhpParserUnionType($unwrappedTypes);
+
+            $type = $this->staticTypeMapper->mapPhpParserNodePHPStanType($unionType);
+            $returnType = $this->staticTypeMapper->mapPHPStanTypeToPhpParserNode($type, TypeKind::RETURN);
+
+            // verify type transformed into node
+            if (! $returnType instanceof Node) {
+                return null;
+            }
+
+            $node->returnType = $returnType;
+
+            return $node;
+        }
+
+        return null;
+    }
+
+    private function isUnionPossibleReturnsVoid(ClassMethod|Function_|Closure $node): bool
+    {
+        $inferReturnType = $this->returnTypeInferer->inferFunctionLike($node);
+        if ($inferReturnType instanceof UnionType) {
+            foreach ($inferReturnType->getTypes() as $type) {
+                if ($type->isVoid()->yes()) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private function shouldSkip(ClassMethod|Function_|Closure $node, Scope $scope): bool
+    {
+        if ($node->returnType instanceof Node) {
+            return true;
+        }
+
+        if ($node instanceof ClassMethod && $this->classMethodReturnTypeOverrideGuard->shouldSkipClassMethod(
+            $node,
+            $scope
+        )) {
+            return true;
+        }
+
+        return $this->isUnionPossibleReturnsVoid($node);
+    }
+
+    /**
+     * @template TFunctionLike of ClassMethod|Function_|Closure
+     * @param TFunctionLike $functionLike
+     * @return TFunctionLike
+     */
+    private function refactorSingleReturnType(
+        Identifier|Name|NullableType|ComplexType $returnedStrictTypeNode,
+        ClassMethod|Function_|Closure $functionLike
+    ): Closure|ClassMethod|Function_ {
+        $functionLike->returnType = $returnedStrictTypeNode;
+
+        return $functionLike;
+    }
+}

@@ -1,0 +1,670 @@
+<?php
+
+namespace Filament\Schemas\Components;
+
+use Closure;
+use Filament\Context;
+use Filament\Expression;
+use Filament\Forms\Components\Field;
+use Filament\Forms\Components\Form;
+use Filament\Forms\Submission;
+use Filament\Persistence\ModelPersistence;
+use Filament\Schema;
+use Filament\Schemas\Columns;
+use Filament\Schemas\Concerns\HasSubject;
+use Filament\Schemas\Method;
+use Filament\Schemas\Slot;
+use Filament\Schemas\Surface;
+use Filament\Subject;
+use Filament\Upload;
+use Illuminate\Contracts\Support\Htmlable;
+use LogicException;
+
+abstract class Component
+{
+    use HasSubject;
+
+    protected const bool CAN_CONTAIN_CHILDREN = true;
+
+    /** @var array{name: string, mapping: ModelPersistence | null} | null */
+    protected ?array $relationship = null;
+
+    /** @var bool | Expression<bool> | Closure(mixed ...): bool */
+    protected bool | Expression | Closure $relationshipCondition = true;
+
+    /**
+     * `$persistence` customizes how the related records load and save, as a `ModelPersistence` or a callback that
+     * receives a new one to configure, returning it or nothing.
+     *
+     * @param  bool | Expression<bool> | Closure  $condition
+     * @param  ModelPersistence | Closure(ModelPersistence): (ModelPersistence | null) | null  $persistence
+     */
+    public function relationship(string $name, bool | Expression | Closure $condition = true, ModelPersistence | Closure | null $persistence = null): static
+    {
+        if ($this instanceof Field && $condition !== true) {
+            throw new LogicException('Only singular relationship layouts support a relationship condition.');
+        }
+
+        if ($persistence instanceof Closure) {
+            // Each callback configures its own object, which also identifies this relationship.
+            $configured = ModelPersistence::make();
+            $persistence = $persistence($configured) ?? $configured;
+        }
+
+        $this->relationship = ['name' => $name, 'mapping' => $persistence];
+        $this->relationshipCondition = $condition;
+
+        return $this;
+    }
+
+    /**
+     * @param  class-string | null  $parentModel
+     * @return ($parentModel is null ? array{name: string, mapping: ModelPersistence | null} | null : array{name: string, mapping: ModelPersistence} | null)
+     */
+    public function getRelationship(?string $parentModel = null): ?array
+    {
+        $relationship = $this->relationship;
+
+        if ($relationship !== null && $parentModel !== null) {
+            $relationship['mapping'] = ModelPersistence::related($parentModel, $relationship['name'], $relationship['mapping'], $this);
+        }
+
+        return $relationship;
+    }
+
+    public function getRelationshipCondition(Context $context): bool
+    {
+        return $this->evaluateBoolean($this->relationshipCondition, $context);
+    }
+
+    protected ?string $key = null;
+
+    /** @var string | Closure(mixed ...): (string | null) | null */
+    protected string | Closure | null $id = null;
+
+    /** @var array<string, int | 'full'> */
+    protected array $columnSpan = [];
+
+    /** @var bool | Expression<bool> | Closure(mixed ...): bool */
+    protected bool | Expression | Closure $isHidden = false;
+
+    /** @var list<Component | string | Htmlable> | Schema | Closure(mixed ...): (list<Component | string | Htmlable> | Schema) */
+    protected array | Schema | Closure $schema = [];
+
+    /** @var array<string, int> | null */
+    protected ?array $columns = null;
+
+    protected ?bool $hasGap = null;
+
+    protected ?bool $isDense = null;
+
+    /** @var array<string, Slot> */
+    protected array $slots = [];
+
+    /** @var list<array<string, scalar | null> | Closure(mixed ...): array<string, scalar | null>> */
+    protected array $extraAttributes = [];
+
+    protected ?string $statePath = null;
+
+    /** @var bool | Expression<bool> | Closure(mixed ...): bool */
+    protected bool | Expression | Closure $isDisabled = false;
+
+    /** @var list<Closure(mixed ...): void> */
+    protected array $afterStateUpdated = [];
+
+    /** @var array<string, Method> */
+    protected array $methods = [];
+
+    protected ?Upload $upload = null;
+
+    /** @var array<string, Surface> */
+    protected array $surfaces = [];
+
+    /** @internal */
+    public function copyForConfiguration(): static
+    {
+        $copy = clone $this;
+
+        if (($this->schema !== []) && (! $this->schema instanceof Closure)) {
+            $copy->schema = Schema::forConfiguration($this->schema);
+        }
+
+        if ($this->upload !== null) {
+            $copy->upload = clone $this->upload;
+        }
+
+        foreach ($this->slots as $name => $slot) {
+            $copy->slots[$name] = $slot->copyForConfiguration();
+            $copy->slots[$name]->owner = $copy;
+        }
+
+        foreach ($this->surfaces as $name => $surface) {
+            $copy->surfaces[$name] = clone $surface;
+        }
+
+        return $copy;
+    }
+
+    public function surface(string $name, ?Surface $surface): static
+    {
+        if (! preg_match('/\A[a-zA-Z][a-zA-Z0-9_-]*\z/', $name)) {
+            throw new LogicException('A surface name must start with a letter and contain only letters, digits, underscores or hyphens.');
+        }
+
+        if ($surface === null) {
+            unset($this->surfaces[$name]);
+        } else {
+            $this->surfaces[$name] = $surface;
+        }
+
+        return $this;
+    }
+
+    /** @return array<string, Surface> */
+    public function getSurfaces(): array
+    {
+        $surfaces = $this->resolveSurfaces();
+
+        if ($surfaces !== [] && $this->methods !== [] && array_intersect(['prepareSurface', 'surface', 'readSurface', 'applySurface'], array_keys($this->methods)) !== []) {
+            throw new LogicException('A surface owner cannot override the surface transport methods.');
+        }
+
+        return $surfaces;
+    }
+
+    /** @return array<string, Surface> */
+    protected function resolveSurfaces(): array
+    {
+        return $this->surfaces;
+    }
+
+    /** @return array<string, array<string, mixed>> */
+    public function renderSurfaces(Context $context): array
+    {
+        $surfaces = $this->getSurfaces();
+
+        if ($surfaces !== [] && ($this->key === null || $this->key === '')) {
+            throw new LogicException('A surface owner needs a key.');
+        }
+
+        $definitions = [];
+
+        foreach ($surfaces as $name => $surface) {
+            $definitions[$name] = $surface->definition($context, $name, $this);
+        }
+
+        return $definitions;
+    }
+
+    /** @internal */
+    public function subjectBinding(Subject $subject): static
+    {
+        $this->subjectBinding = $subject;
+
+        return $this;
+    }
+
+    /** @internal */
+    public function bindSubjectContext(Context $context, string $address): Context
+    {
+        if (($relationship = $this->getRelationship($context->getSubjectType())) !== null) {
+            if ($this->subjectBinding !== null) {
+                throw new LogicException('A relationship component cannot also configure a subject.');
+            }
+
+            if (! $this instanceof Field || $this->getItemSchema() === null) {
+                if ($relationship['mapping'] === null) {
+                    throw new LogicException('A relationship requires a parent model.');
+                }
+
+                return $relationship['mapping']->relatedSubject($relationship['name'])->resolve($context, $address)->withSubjectPath('');
+            }
+        }
+
+        return $this->subjectBinding?->resolve($context, $address)->withSubjectPath('') ?? $context;
+    }
+
+    /** @internal */
+    public function scopeChildren(Context $context): Context
+    {
+        if ($this->subjectBinding !== null || $this->getRelationship() !== null || $this->getStatePath() === '') {
+            return $context;
+        }
+
+        return $context->withSubjectPath(trim(($context->getEntryScope()['path'] ?? '') . '.' . $this->getStatePath(), '.'));
+    }
+
+    public function statePath(?string $path): static
+    {
+        $this->statePath = $path;
+
+        return $this;
+    }
+
+    public function getStatePath(): string
+    {
+        return $this->statePath ?? ($this instanceof Field ? '' : ($this->getRelationship()['name'] ?? ''));
+    }
+
+    /** @param bool | Expression<bool> | Closure $condition */
+    public function disabled(bool | Expression | Closure $condition = true): static
+    {
+        $this->isDisabled = $condition;
+
+        return $this;
+    }
+
+    public function isDisabled(Context $context): bool
+    {
+        return $this->evaluateBoolean($this->isDisabled, $context);
+    }
+
+    /** @return Expression<bool> | null */
+    public function getDisabledExpression(): ?Expression
+    {
+        if (! $this->isDisabled instanceof Expression) {
+            return null;
+        }
+
+        $this->isDisabled->assertBooleanResult();
+
+        return $this->isDisabled;
+    }
+
+    public function clearAfterStateUpdatedHooks(): static
+    {
+        return $this->afterStateUpdated(null);
+    }
+
+    public function afterStateUpdated(?Closure $callback): static
+    {
+        if ($callback === null) {
+            $this->afterStateUpdated = [];
+
+            return $this;
+        }
+
+        $this->afterStateUpdated[] = $callback;
+
+        return $this;
+    }
+
+    /** @return list<Closure(mixed ...): void> */
+    public function getAfterStateUpdated(): array
+    {
+        return $this->afterStateUpdated;
+    }
+
+    public function callAfterStateUpdated(Context $context): void
+    {
+        foreach ($this->afterStateUpdated as $callback) {
+            $this->evaluate($callback, $context);
+        }
+    }
+
+    /** @param array<string, Method> $methods */
+    public function methods(array $methods): static
+    {
+        $this->methods = $methods;
+
+        return $this;
+    }
+
+    /** @return array<string, Method> */
+    public function getMethods(): array
+    {
+        $surfaces = $this->getSurfaces();
+
+        if ($surfaces === []) {
+            return $this->methods;
+        }
+
+        $resolve = function (array $arguments) use ($surfaces): array {
+            $name = $arguments['surface'] ?? null;
+
+            if (! is_string($name) || ! isset($surfaces[$name])) {
+                abort(404);
+            }
+            $surfaces[$name]->validate($this);
+
+            return [$name, $surfaces[$name]];
+        };
+        $call = function (Context $context, array $arguments, bool $reading = false, bool $applying = false) use ($resolve): array {
+            [$name, $surface] = $resolve($arguments);
+
+            return $surface->call($context, $arguments, $this, $name, $reading, $applying);
+        };
+
+        return [...$this->methods,
+            'prepareSurface' => Method::make(function (Context $context, array $arguments) use ($resolve): array {
+                [$name, $surface] = $resolve($arguments);
+                abort_if(isset($arguments['key']) && $arguments['key'] !== ($surface->getKey() ?? $name), 404);
+
+                return $surface->prepare($context, $surface->mountArguments($arguments), $this);
+            }),
+            'surface' => Method::isolated($call),
+            'readSurface' => Method::make(static fn (Context $context, array $arguments): array => $call($context, $arguments, true)),
+            'applySurface' => Method::write(static fn (Context $context, array $arguments): Submission => new Submission($call($context, $arguments, applying: true))),
+        ];
+    }
+
+    public function key(?string $key): static
+    {
+        $this->key = $key;
+
+        return $this;
+    }
+
+    public function getKey(): ?string
+    {
+        return $this->key;
+    }
+
+    /** @param array<string, int | 'full'> | int $span */
+    public function columnSpan(array | int $span): static
+    {
+        $this->columnSpan = Columns::merge($this->columnSpan, $span, allowFull: true);
+
+        return $this;
+    }
+
+    public function columnSpanFull(): static
+    {
+        return $this->columnSpan(['default' => 'full']);
+    }
+
+    /** @return array<string, int | 'full'> */
+    public function getColumnSpan(): array
+    {
+        return $this->columnSpan;
+    }
+
+    /** @param bool | Expression<bool> | Closure $condition */
+    public function hidden(bool | Expression | Closure $condition = true): static
+    {
+        $this->isHidden = $condition;
+
+        return $this;
+    }
+
+    /** @param bool | Expression<bool> | Closure $condition */
+    public function visible(bool | Expression | Closure $condition = true): static
+    {
+        if ($condition instanceof Expression) {
+            $condition->assertBooleanResult();
+        }
+
+        return $this->hidden(match (true) {
+            $condition instanceof Expression => $condition->not(),
+            $condition instanceof Closure => static fn (Context $context, Component $component): bool => ! $component->evaluate($condition, $context),
+            default => ! $condition,
+        });
+    }
+
+    public function isHidden(Context $context): bool
+    {
+        return $this->evaluateBoolean($this->isHidden, $context);
+    }
+
+    /** @return Expression<bool> | null */
+    public function getHiddenExpression(): ?Expression
+    {
+        if (! $this->isHidden instanceof Expression) {
+            return null;
+        }
+
+        $this->isHidden->assertBooleanResult();
+
+        return $this->isHidden;
+    }
+
+    /** @param list<Component | string | Htmlable> | Schema | Closure $components */
+    public function schema(array | Schema | Closure $components): static
+    {
+        $schema = $components instanceof Closure ? $components : Schema::from($components);
+        $this->assertCanContainChildren($schema);
+        $this->schema = $schema;
+
+        return $this;
+    }
+
+    /** @param array<string, int> | int $columns */
+    public function columns(array | int $columns = 2): static
+    {
+        $this->assertCanContainChildren();
+        $this->columns = Columns::merge($this->columns ?? [], $columns);
+
+        return $this;
+    }
+
+    public function gap(bool $condition = true): static
+    {
+        $this->assertCanContainChildren();
+        $this->hasGap = $condition;
+
+        return $this;
+    }
+
+    public function dense(bool $condition = true): static
+    {
+        $this->assertCanContainChildren();
+        $this->isDense = $condition;
+
+        return $this;
+    }
+
+    protected function assertCanContainChildren(Schema | Closure | null $schema = null): void
+    {
+        if (static::CAN_CONTAIN_CHILDREN || ($schema instanceof Schema && $schema->getComponents() === [] && $schema->getLayoutProps() === [])) {
+            return;
+        }
+
+        throw new LogicException(class_basename($this) . ' cannot contain child components. Put them in a section.');
+    }
+
+    public function hasDynamicSchema(): bool
+    {
+        return $this->schema instanceof Closure;
+    }
+
+    /** Only opt in when every item can reuse the same render without calling application code. */
+    public function supportsLocalItems(bool $fromState): bool
+    {
+        return false;
+    }
+
+    /** @internal Whether the browser can count all collections under this component. */
+    public function hasVisibleItemState(): bool
+    {
+        return $this->isHidden === false || $this->isHidden instanceof Expression;
+    }
+
+    /** @internal Whether existing keyed rows can change position without restoring protected state. */
+    public function canMoveLocalItems(): bool
+    {
+        return $this->hasVisibleItemState() && $this->isDisabled === false && $this->surfaces === [];
+    }
+
+    protected function hasFixedItemSettings(): bool
+    {
+        if (! $this->canMoveLocalItems() || $this->subjectBinding !== null || $this->relationship !== null || $this->slots !== [] || $this->methods !== []) {
+            return false;
+        }
+
+        // Reject new callback settings by default. The template never runs hooks, form
+        // loads or submission. Fields check their fill and default settings separately.
+        $settings = get_object_vars($this);
+        unset($settings['afterStateUpdated'], $settings['fillUsing'], $settings['submitUsing']);
+
+        if ($this instanceof Field) {
+            unset(
+                $settings['default'], $settings['rules'], $settings['validationMessages'], $settings['validationAttribute'], $settings['shouldShowAllValidationMessages'],
+                $settings['isValidated'], $settings['isSubmitted'], $settings['isSubmittedWhenHidden'], $settings['isSubmittedWhenDisabled'],
+                $settings['componentsToPartiallyRenderAfterStateUpdated'], $settings['isPartiallyRenderedAfterStateUpdated'],
+                $settings['regexPattern'], $settings['inValidationRuleValues'], $settings['shouldUniqueValidationIgnoreRecordByDefault'],
+            );
+        }
+
+        return ! array_any($settings, static fn (mixed $setting): bool => $setting instanceof Closure || (is_array($setting) && array_any($setting, static fn (mixed $item): bool => $item instanceof Closure)));
+    }
+
+    /** @param array<string, mixed> $parameters */
+    public function getSchema(?Context $context = null, array $parameters = []): Schema
+    {
+        $schema = $this->schema;
+
+        if ($schema instanceof Closure) {
+            // Item schemas read sibling fields from inside the item, but `$state` belongs to the collection.
+            if ($context?->getItemKey() !== null && $this instanceof Field && $this->getItemSchema() !== null) {
+                $parameters['state'] = $context->get('../') ?? [];
+            }
+
+            $schema = $context === null ? [] : $this->evaluate($schema, $context, $parameters);
+        }
+
+        return Schema::from($schema, $this->columns, $this->hasGap, $this->isDense);
+    }
+
+    /** @param list<Component | string | Htmlable> | Schema | Closure $components */
+    public function slot(string $name, array | Schema | Closure $components): static
+    {
+        if ($this instanceof Field || $this instanceof Form || ! static::CAN_CONTAIN_CHILDREN) {
+            throw new LogicException('Named slots are supported on layout and custom components.');
+        }
+
+        $this->slots[$name] = app(Slot::class, ['name' => $name, 'owner' => $this])->schema($components);
+
+        return $this;
+    }
+
+    /** @return list<Slot> */
+    public function getSlots(): array
+    {
+        return array_values($this->slots);
+    }
+
+    /**
+     * @template TValue
+     * @template TResult = mixed
+     *
+     * @param  TValue | Expression<TValue> | Closure(mixed ...): TResult  $value
+     * @param  array<string, mixed>  $parameters
+     * @return ($value is Closure ? TResult : TValue)
+     */
+    public function evaluate(mixed $value, Context $context, array $parameters = []): mixed
+    {
+        return $context->evaluate($value, $this, $parameters);
+    }
+
+    /**
+     * @param  bool | Expression<mixed> | Closure(mixed ...): bool  $value
+     * @param  array<string, mixed>  $parameters
+     */
+    protected function evaluateBoolean(bool | Expression | Closure $value, Context $context, ?string $prop = null, array $parameters = []): bool
+    {
+        return $context->evaluateBoolean($value, $this, $prop, $parameters);
+    }
+
+    abstract public function getType(): string;
+
+    public function validate(): void {}
+
+    /** Only at startup, not during discovery while form values and defaults are still being filled. */
+    public function validateFixedSchema(): void {}
+
+    /** @param array<string, mixed> $props */
+    public function validateItemSchema(int $componentCount, array $props): void {}
+
+    public function upload(?Upload $upload): static
+    {
+        $this->upload = $upload;
+
+        return $this;
+    }
+
+    public function getUpload(): ?Upload
+    {
+        return $this->upload;
+    }
+
+    /** @return array<string, mixed> */
+    public function getProps(Context $context): array
+    {
+        return [];
+    }
+
+    /** @param string | Closure(mixed ...): (string | null) | null $id */
+    public function id(string | Closure | null $id): static
+    {
+        $this->id = $id;
+
+        return $this;
+    }
+
+    public function getId(Context $context): ?string
+    {
+        $id = $this->evaluate($this->id, $context);
+
+        if ($id === null) {
+            return null;
+        }
+
+        $id = preg_replace('/[<>"\'`\x00-\x20\x7F]/', '', $id);
+
+        return $id === '' ? null : $id;
+    }
+
+    /** @param array<string, scalar | null> | Closure $attributes */
+    public function extraAttributes(array | Closure $attributes, bool $merge = false): static
+    {
+        if (! $merge) {
+            $this->extraAttributes = [];
+        }
+
+        $this->extraAttributes[] = $attributes;
+
+        return $this;
+    }
+
+    /** @return array<string, string | true> */
+    public function getExtraAttributes(Context $context): array
+    {
+        $attributes = $this->evaluateAttributes($this->extraAttributes, $context);
+
+        if (! $this instanceof Field && ($id = $this->getId($context)) !== null) {
+            $attributes['id'] = $id;
+        }
+
+        return $attributes;
+    }
+
+    /**
+     * Merges attribute arrays in order: a later value replaces an earlier one, `class` joins, and `null` or
+     * `false` removes the attribute.
+     *
+     * @param  list<array<string, scalar | null> | Closure(mixed ...): array<string, scalar | null>>  $registrations
+     * @return array<string, string | true>
+     */
+    protected function evaluateAttributes(array $registrations, Context $context): array
+    {
+        $attributes = [];
+
+        foreach ($registrations as $registration) {
+            foreach ($this->evaluate($registration, $context) as $name => $value) {
+                if ($name === 'class' && is_string($value) && isset($attributes['class']) && is_string($attributes['class'])) {
+                    $value = "{$attributes['class']} {$value}";
+                }
+
+                if ($value === null || $value === false) {
+                    unset($attributes[$name]);
+
+                    continue;
+                }
+
+                $attributes[$name] = $value === true ? true : (string) $value;
+            }
+        }
+
+        return $attributes;
+    }
+}

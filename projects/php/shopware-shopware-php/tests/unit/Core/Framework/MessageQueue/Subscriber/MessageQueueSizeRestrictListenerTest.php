@@ -1,0 +1,138 @@
+<?php declare(strict_types=1);
+
+namespace Shopware\Tests\Unit\Core\Framework\MessageQueue\Subscriber;
+
+use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\Attributes\DoesNotPerformAssertions;
+use PHPUnit\Framework\TestCase;
+use Shopware\Core\Framework\Log\Package;
+use Shopware\Core\Framework\MessageQueue\MessageQueueException;
+use Shopware\Core\Framework\MessageQueue\Service\MessageSizeCalculator;
+use Shopware\Core\Framework\MessageQueue\Subscriber\MessageQueueSizeRestrictListener;
+use Symfony\Component\Messenger\Envelope;
+use Symfony\Component\Messenger\Event\SendMessageToTransportsEvent;
+use Symfony\Component\Messenger\Transport\Serialization\Serializer;
+use Symfony\Component\Messenger\Transport\Sync\SyncTransport;
+
+/**
+ * @internal
+ */
+#[Package('framework')]
+#[CoversClass(MessageQueueSizeRestrictListener::class)]
+class MessageQueueSizeRestrictListenerTest extends TestCase
+{
+    #[DoesNotPerformAssertions]
+    public function testSmallMessageSyncTransportNoException(): void
+    {
+        $serializer = new Serializer();
+
+        $listener = new MessageQueueSizeRestrictListener(new MessageSizeCalculator($serializer), true, 1024);
+
+        $envelope = new Envelope(new \stdClass());
+
+        $event = new SendMessageToTransportsEvent($envelope, ['test' => static::createStub(SyncTransport::class)]);
+
+        $listener($event);
+    }
+
+    #[DoesNotPerformAssertions]
+    public function testBigMessageSyncTransportNoException(): void
+    {
+        $serializer = new Serializer();
+
+        $maxMessageSizeKiB = 1024;
+
+        $listener = new MessageQueueSizeRestrictListener(new MessageSizeCalculator($serializer), true, $maxMessageSizeKiB);
+
+        $message = new \stdClass();
+        $message->a = str_repeat('a', $maxMessageSizeKiB * 1024);
+        $envelope = new Envelope($message);
+
+        $event = new SendMessageToTransportsEvent($envelope, ['test' => static::createStub(SyncTransport::class)]);
+
+        $listener($event);
+    }
+
+    #[DoesNotPerformAssertions]
+    public function testSmallMessageAsyncTransportNoException(): void
+    {
+        $serializer = new Serializer();
+
+        $listener = new MessageQueueSizeRestrictListener(new MessageSizeCalculator($serializer), true, 1024);
+
+        $envelope = new Envelope(new \stdClass());
+
+        $event = new SendMessageToTransportsEvent($envelope, []);
+
+        $listener($event);
+    }
+
+    #[DoesNotPerformAssertions]
+    public function testMessageNoMessageSizeLimitNoException(): void
+    {
+        $serializer = new Serializer();
+
+        $listener = new MessageQueueSizeRestrictListener(new MessageSizeCalculator($serializer), true, 0);
+
+        $message = new \stdClass();
+        $message->a = str_repeat('a', 1024 * 1024 * 2);
+        $envelope = new Envelope($message);
+
+        $event = new SendMessageToTransportsEvent($envelope, []);
+
+        $listener($event);
+    }
+
+    public function testBigMessageAsyncTransportException(): void
+    {
+        $serializer = new Serializer();
+
+        $maxMessageSizeKiB = 1024;
+
+        $listener = new MessageQueueSizeRestrictListener(new MessageSizeCalculator($serializer), true, $maxMessageSizeKiB);
+
+        $message = new \stdClass();
+        $message->a = str_repeat('a', $maxMessageSizeKiB * 1024);
+        $envelope = new Envelope($message);
+
+        $event = new SendMessageToTransportsEvent($envelope, []);
+
+        // 0.0859375 is the overhead of the serialization
+        $size = $maxMessageSizeKiB + 0.0859375;
+        $this->expectExceptionObject(MessageQueueException::maxQueueMessageSizeExceeded('stdClass', $size, $maxMessageSizeKiB));
+
+        $listener($event);
+    }
+
+    #[DoesNotPerformAssertions]
+    public function testSmallMessageAsyncTransportNoExceptionWithDisabledEnforceMessageSize(): void
+    {
+        $serializer = new Serializer();
+
+        $listener = new MessageQueueSizeRestrictListener(new MessageSizeCalculator($serializer), false, 1024);
+
+        $envelope = new Envelope(new \stdClass());
+
+        $event = new SendMessageToTransportsEvent($envelope, []);
+
+        $listener($event);
+    }
+
+    #[DoesNotPerformAssertions]
+    public function testBigMessageAsyncTransportNoExceptionWithDisabledEnforceMessageSize(): void
+    {
+        $serializer = new Serializer();
+
+        $maxMessageSizeKiB = 1024;
+
+        $listener = new MessageQueueSizeRestrictListener(new MessageSizeCalculator($serializer), false, $maxMessageSizeKiB);
+
+        $message = new \stdClass();
+        $message->a = str_repeat('a', $maxMessageSizeKiB * 1024);
+        $envelope = new Envelope($message);
+
+        $event = new SendMessageToTransportsEvent($envelope, []);
+
+        $listener($event);
+    }
+}

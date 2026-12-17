@@ -1,0 +1,200 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Rector\Php71\Rector\FuncCall;
+
+use PhpParser\Node;
+use PhpParser\Node\Arg;
+use PhpParser\Node\Expr;
+use PhpParser\Node\Expr\Assign;
+use PhpParser\Node\Expr\AssignOp;
+use PhpParser\Node\Expr\AssignRef;
+use PhpParser\Node\Expr\FuncCall;
+use PhpParser\Node\Expr\MethodCall;
+use PhpParser\Node\Expr\PostDec;
+use PhpParser\Node\Expr\PostInc;
+use PhpParser\Node\Expr\PreDec;
+use PhpParser\Node\Expr\PreInc;
+use PhpParser\Node\Expr\StaticCall;
+use PhpParser\Node\Name;
+use PHPStan\Reflection\Annotations\AnnotationMethodReflection;
+use PHPStan\Reflection\FunctionReflection;
+use PHPStan\Reflection\MethodReflection;
+use PHPStan\Reflection\Php\PhpMethodReflection;
+use PHPStan\Reflection\Type\UnionTypeMethodReflection;
+use Rector\DeadCode\SideEffect\SideEffectNodeDetector;
+use Rector\Enum\ObjectReference;
+use Rector\NodeAnalyzer\VariadicAnalyzer;
+use Rector\PhpParser\Node\BetterNodeFinder;
+use Rector\Rector\AbstractRector;
+use Rector\Reflection\ReflectionResolver;
+use Rector\RuleDoc\CodeSample\CodeSample;
+use Rector\RuleDoc\RuleDefinition;
+use Rector\ValueObject\PhpVersion;
+use Rector\VersionBonding\Contract\MinPhpVersionInterface;
+
+/**
+ * @see \Rector\Tests\Php71\Rector\FuncCall\RemoveExtraParametersRector\RemoveExtraParametersRectorTest
+ */
+final class RemoveExtraParametersRector extends AbstractRector implements MinPhpVersionInterface
+{
+    public function __construct(
+        private readonly VariadicAnalyzer $variadicAnalyzer,
+        private readonly ReflectionResolver $reflectionResolver,
+        private readonly SideEffectNodeDetector $sideEffectNodeDetector,
+        private readonly BetterNodeFinder $betterNodeFinder
+    ) {
+    }
+
+    public function provideMinPhpVersion(): int
+    {
+        return PhpVersion::PHP_71;
+    }
+
+    public function getRuleDefinition(): RuleDefinition
+    {
+        return new RuleDefinition('Remove extra parameters', [
+            new CodeSample('strlen("asdf", 1);', 'strlen("asdf");'),
+        ]);
+    }
+
+    /**
+     * @return array<class-string<Node>>
+     */
+    public function getNodeTypes(): array
+    {
+        return [FuncCall::class, MethodCall::class, StaticCall::class];
+    }
+
+    /**
+     * @param FuncCall|MethodCall|StaticCall $node
+     */
+    public function refactor(Node $node): ?Node
+    {
+        if ($this->shouldSkip($node)) {
+            return null;
+        }
+
+        if ($node->isPartialFunctionApplication()) {
+            return null;
+        }
+
+        // unreliable count of arguments
+        $functionLikeReflection = $this->reflectionResolver->resolveFunctionLikeReflectionFromCall($node);
+        if ($functionLikeReflection instanceof UnionTypeMethodReflection) {
+            return null;
+        }
+
+        if ($functionLikeReflection === null) {
+            return null;
+        }
+
+        // magic @method has no real parameters to compare against
+        if ($functionLikeReflection instanceof AnnotationMethodReflection) {
+            return null;
+        }
+
+        if ($functionLikeReflection instanceof PhpMethodReflection) {
+            if ($functionLikeReflection->isAbstract()) {
+                return null;
+            }
+
+            $classReflection = $functionLikeReflection->getDeclaringClass();
+            if ($classReflection->isInterface()) {
+                return null;
+            }
+        }
+
+        $maximumAllowedParameterCount = $this->resolveMaximumAllowedParameterCount($functionLikeReflection);
+
+        if ($this->shouldSkipFunctionReflection($functionLikeReflection)) {
+            return null;
+        }
+
+        $numberOfArguments = count($node->getRawArgs());
+        if ($numberOfArguments <= $maximumAllowedParameterCount) {
+            return null;
+        }
+
+        // the arg would not be evaluated anymore, e.g. array_shift($items)
+        foreach (array_slice($node->getRawArgs(), $maximumAllowedParameterCount) as $extraArg) {
+            if ($extraArg instanceof Arg && $this->hasSideEffect($extraArg->value)) {
+                return null;
+            }
+        }
+
+        for ($i = $maximumAllowedParameterCount; $i <= $numberOfArguments; ++$i) {
+            unset($node->args[$i]);
+        }
+
+        return $node;
+    }
+
+    private function hasSideEffect(Expr $expr): bool
+    {
+        if ($this->sideEffectNodeDetector->detect($expr)) {
+            return true;
+        }
+
+        return $this->betterNodeFinder->hasInstancesOf(
+            $expr,
+            [Assign::class, AssignOp::class, AssignRef::class, PreInc::class, PostInc::class, PreDec::class, PostDec::class]
+        );
+    }
+
+    private function shouldSkipFunctionReflection(MethodReflection|FunctionReflection $reflection): bool
+    {
+        if ($reflection instanceof FunctionReflection) {
+            $fileName = (string) $reflection->getFileName();
+            if (str_contains($fileName, 'phpstan.phar')) {
+                return true;
+            }
+        }
+
+        if ($reflection instanceof MethodReflection) {
+            $classReflection = $reflection->getDeclaringClass();
+            $fileName = (string) $classReflection->getFileName();
+            if (str_contains($fileName, 'phpstan.phar')) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private function shouldSkip(FuncCall|MethodCall|StaticCall $call): bool
+    {
+        if ($call->args === []) {
+            return true;
+        }
+
+        if ($call instanceof StaticCall) {
+            if (! $call->class instanceof Name) {
+                return true;
+            }
+
+            if ($this->isName($call->class, ObjectReference::PARENT)) {
+                return true;
+            }
+        }
+
+        return $this->variadicAnalyzer->hasVariadicParameters($call);
+    }
+
+    private function resolveMaximumAllowedParameterCount(
+        MethodReflection|FunctionReflection $functionLikeReflection
+    ): int {
+        $parameterCounts = [0];
+        foreach ($functionLikeReflection->getVariants() as $parametersAcceptor) {
+            $parameterCounts[] = count($parametersAcceptor->getParameters());
+        }
+
+        // empty variants -> use max value possibly has to prevent removing arguments incorrectly
+        if ($parameterCounts === [0]) {
+            return PHP_INT_MAX;
+        }
+
+        return max($parameterCounts);
+    }
+}

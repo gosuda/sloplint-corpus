@@ -1,0 +1,32 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Rector\Tests\FileSystem\FileAndDirectoryFilter;
+
+use PHPUnit\Framework\TestCase;
+use Rector\FileSystem\FileAndDirectoryFilter;
+
+final class FileAndDirectoryFilterTest extends TestCase
+{
+    private FileAndDirectoryFilter $fileAndDirectoryFilter;
+
+    protected function setUp(): void
+    {
+        $this->fileAndDirectoryFilter = new FileAndDirectoryFilter();
+    }
+
+    public function testSeparateFilesAndDirectories(): void
+    {
+        $sources = [__DIR__, __DIR__ . '/FileAndDirectoryFilterTest.php'];
+
+        $files = $this->fileAndDirectoryFilter->filterFiles($sources);
+        $directories = $this->fileAndDirectoryFilter->filterDirectories($sources);
+
+        $this->assertCount(1, $files);
+        $this->assertCount(1, $directories);
+
+        $this->assertSame([__DIR__ . '/FileAndDirectoryFilterTest.php'], $files);
+        $this->assertSame([__DIR__], $directories);
+    }
+}

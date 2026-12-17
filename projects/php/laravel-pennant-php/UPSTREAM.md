@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/laravel/pennant
+rev: a88e21ea3390427505c99bafc99521bdb6e3923e
+retrieved: 2026-12-18
+spdx: MIT
+subset: config/pennant.php, src/Attributes/Name.php, src/Commands/FeatureMakeCommand.php, src/Commands/PurgeCommand.php, src/Concerns/HasFeatures.php, src/Contracts/CanListStoredFeatures.php, src/Contracts/CanSetManyFeaturesForScopes.php, src/Contracts/DefinesFeaturesExternally.php, src/Contracts/Driver.php, src/Contracts/FeatureScopeSerializeable.php, src/Contracts/FeatureScopeable.php, src/Contracts/HasFlushableCache.php, src/Drivers/ArrayDriver.php, src/Drivers/DatabaseDriver.php, src/Drivers/Decorator.php, src/Events/AllFeaturesPurged.php, src/Events/DynamicallyRegisteringFeatureClass.php, src/Events/FeatureDeleted.php, src/Events/FeatureResolved.php, src/Events/FeatureRetrieved.php, src/Events/FeatureUpdated.php, src/Events/FeatureUpdatedForAllScopes.php, src/Events/FeaturesPurged.php, src/Events/UnexpectedNullScopeEncountered.php, src/Events/UnknownFeatureResolved.php, src/Feature.php, src/FeatureManager.php, src/GlobalScope.php, src/LazilyResolvedFeature.php, src/Middleware/EnsureFeaturesAreActive.php, src/PendingScopedFeatureInteraction.php, src/PennantServiceProvider.php, src/functions.php, src/helpers.php, tests/Feature/ArrayDriverTest.php, tests/Feature/DatabaseDriverTest.php, tests/Feature/DefinesFeaturesExternallyTest.php, tests/Feature/EnumTest.php, tests/Feature/FeatureDirectiveTest.php, tests/Feature/FeatureHelperTest.php, tests/Feature/FeatureManagerTest.php, tests/Feature/FeatureMiddlewareTest.php, tests/Feature/HasFeatureTest.php, tests/Feature/PurgeCommandTest.php, tests/Feature/QueueEventsTest.php, tests/IntersectionTypeTest.php, tests/TestCase.php, workbench/app/Features/NewApi.php, workbench/app/Models/Team.php, workbench/app/Models/User.php, workbench/database/factories/UserFactory.php
+added_by: sloplint-corpus
+reason: laravel/pennant php source for syntax and diagnostic coverage
+modifications: unmodified subset copy

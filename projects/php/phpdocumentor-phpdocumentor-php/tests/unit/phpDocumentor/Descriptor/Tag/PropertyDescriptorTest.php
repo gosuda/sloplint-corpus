@@ -1,0 +1,48 @@
+<?php
+
+declare(strict_types=1);
+
+/**
+ * This file is part of phpDocumentor.
+ *
+ * For the full copyright and license information, please view the LICENSE
+ * file that was distributed with this source code.
+ *
+ * @link https://phpdoc.org
+ */
+
+namespace phpDocumentor\Descriptor\Tag;
+
+use phpDocumentor\Descriptor\Tag\BaseTypes\TypedVariableAbstract;
+use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\TestCase;
+
+/**
+ * Tests the functionality for the PropertyDescriptor class.
+ */
+#[CoversClass(TypedVariableAbstract::class)]
+class PropertyDescriptorTest extends TestCase
+{
+    final public const EXAMPLE_NAME = 'variableName';
+
+    /** @var PropertyDescriptor $fixture */
+    protected $fixture;
+
+    /**
+     * Creates a new fixture object.
+     */
+    protected function setUp(): void
+    {
+        $this->fixture = new PropertyDescriptor('name');
+    }
+
+    public function testSetAndGetVariableName(): void
+    {
+        $this->assertEmpty($this->fixture->getVariableName());
+
+        $this->fixture->setVariableName(self::EXAMPLE_NAME);
+        $result = $this->fixture->getVariableName();
+
+        $this->assertSame(self::EXAMPLE_NAME, $result);
+    }
+}

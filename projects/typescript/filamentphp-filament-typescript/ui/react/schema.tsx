@@ -1,0 +1,626 @@
+import {
+    createContext,
+    createRef,
+    type CSSProperties,
+    Fragment,
+    type ReactNode,
+    useContext,
+    useId,
+    useMemo,
+} from 'react'
+
+import type {
+    ColumnSpan,
+    ExtraAttributes,
+    FormValue,
+    ModalSurfaceDefinition,
+    SchemaComponent,
+    SchemaComponentProps,
+    SchemaLayout,
+} from '../core/contract'
+import { evaluate } from '../core/expression'
+import { ownValue, validationMessages } from '../core/object'
+import { Action } from './action'
+import { ActionGroup } from './action-group'
+import { Center } from './center'
+import { CheckboxField } from './checkbox'
+import {
+    type ComponentRenderer,
+    type ComponentRendererContext,
+    components,
+    registerBuiltIns,
+} from './components'
+import { FileUpload } from './file-upload'
+import { Form, LocalFieldContext, useFieldState } from './form'
+import { FooterAction } from './footer-action'
+import { FormTargets, FormTargetsContext } from './form-targets'
+import { HiddenField } from './hidden'
+import { withAttributes } from './input-attributes'
+import { RepeatableEntry } from './infolists/repeatable-entry'
+import { TextEntry } from './infolists/text-entry'
+import { OperationScopeContext } from './operation-scope'
+import { RepeatableItem } from './repeatable-table'
+import { RepeaterField, RepeaterItem } from './repeater'
+import { componentProps, renderKeys } from './schema-values'
+import { Section } from './section'
+import { convertSelectValue, SelectField } from './select'
+import { SimpleHeader } from './simple-header'
+import { Text } from './text'
+import { convertTextInputValue, TextInputField } from './text-input'
+import { UnorderedList } from './unordered-list'
+import { canCloneFiles } from './upload-queue'
+import { type SurfaceAnchor, SurfaceOwner, SurfaceTrigger } from './use-surface'
+
+// These controls require a server-managed draft, not just local field state.
+function SyncedField({ children }: { children: ReactNode }) {
+    return useContext(LocalFieldContext) ? null : children
+}
+
+/** Filament's original renderers, including their value conversion and layout settings. */
+export const builtInRenderers: {
+    readonly [Type in keyof SchemaComponentProps]: ComponentRenderer<
+        SchemaComponentProps[Type]
+    >
+} = {
+    slot: Object.assign(
+        (
+            _props: SchemaComponentProps['slot'],
+            { children }: ComponentRendererContext,
+        ) => children,
+        { layoutOnly: true },
+    ),
+    center: Object.assign(
+        (
+            props: SchemaComponentProps['center'],
+            { children }: ComponentRendererContext,
+        ) => <Center {...props}>{children}</Center>,
+        { layoutOnly: true },
+    ),
+    section: Object.assign(
+        ((props, { children, key, slots }) => (
+            <Section {...props} componentKey={key} slots={slots}>
+                {children}
+            </Section>
+        )) satisfies ComponentRenderer<SchemaComponentProps['section']>,
+        { layoutOnly: true },
+    ),
+    'simple-header': Object.assign(
+        (
+            props: SchemaComponentProps['simple-header'],
+            { children }: ComponentRendererContext,
+        ) => <SimpleHeader {...props}>{children}</SimpleHeader>,
+        { layoutOnly: true },
+    ),
+    text: (props: SchemaComponentProps['text']) => <Text {...props} />,
+    'footer-action': (props: SchemaComponentProps['footer-action']) => (
+        <FooterAction {...props} />
+    ),
+    'text-entry': (
+        props: SchemaComponentProps['text-entry'],
+        { children, slots },
+    ) => (
+        <TextEntry {...props} slots={slots}>
+            {children}
+        </TextEntry>
+    ),
+    'repeatable-entry': (
+        props: SchemaComponentProps['repeatable-entry'],
+        { schema, layout, slots },
+    ) => (
+        <RepeatableEntry
+            {...props}
+            schema={schema}
+            layout={layout}
+            slots={slots}
+        />
+    ),
+    'repeatable-item': Object.assign(
+        (
+            _props: SchemaComponentProps['repeatable-item'],
+            { children, schema }: ComponentRendererContext,
+        ) => <RepeatableItem schema={schema}>{children}</RepeatableItem>,
+        { hideWhenEmpty: true, scopesIds: true },
+    ),
+    'unordered-list': Object.assign(
+        (
+            props: SchemaComponentProps['unordered-list'],
+            { schema, layout }: ComponentRendererContext,
+        ) => <UnorderedList {...props} schema={schema} layout={layout} />,
+        { hideWhenEmpty: true, layoutOnly: true },
+    ),
+    button: Object.assign(
+        ((props, { key, surfaces }) => (
+            <Action
+                {...props}
+                componentKey={key}
+                surfaceKey={
+                    props.surface ? surfaces?.[props.surface]?.key : undefined
+                }
+            />
+        )) satisfies ComponentRenderer<SchemaComponentProps['button']>,
+        {
+            isRegistration: (props: SchemaComponentProps['button']) =>
+                props.hiddenTrigger === true,
+        },
+    ),
+    'action-group': Object.assign(
+        (
+            props: SchemaComponentProps['action-group'],
+            { children }: ComponentRendererContext,
+        ) => <ActionGroup {...props}>{children}</ActionGroup>,
+        { hideWhenEmpty: true, layoutOnly: true },
+    ),
+    form: Object.assign(
+        ((props, { schema, key, layout, surfaces }) => (
+            <Form
+                {...props}
+                componentKey={key}
+                schema={schema}
+                layout={layout}
+                surfaces={surfaces}
+            />
+        )) satisfies ComponentRenderer<SchemaComponentProps['form']>,
+        { ownsSurfaces: true, ownsSlots: true },
+    ),
+    'text-input': Object.assign(
+        ((props, { slots }) => (
+            <TextInputField {...props} slots={slots} />
+        )) satisfies ComponentRenderer<SchemaComponentProps['text-input']>,
+        { convertValue: convertTextInputValue },
+    ),
+    hidden: (props) => <HiddenField {...props} />,
+    checkbox: ((props, { slots }) => (
+        <CheckboxField {...props} slots={slots} />
+    )) satisfies ComponentRenderer<SchemaComponentProps['checkbox']>,
+    'file-upload': Object.assign(
+        ((props, { key, slots }) => (
+            <SyncedField>
+                <FileUpload {...props} componentKey={key} slots={slots} />
+            </SyncedField>
+        )) satisfies ComponentRenderer<SchemaComponentProps['file-upload']>,
+        { canCloneValue: canCloneFiles },
+    ),
+    select: Object.assign(
+        ((props, { key, slots }) => (
+            <SelectField {...props} componentKey={key} slots={slots} />
+        )) satisfies ComponentRenderer<SchemaComponentProps['select']>,
+        { convertValue: convertSelectValue },
+    ),
+    'collection-item': Object.assign(
+        (
+            _props: SchemaComponentProps['collection-item'],
+            { children }: ComponentRendererContext,
+        ) => children,
+        { scopesIds: true },
+    ),
+    repeater: Object.assign(
+        ((props, { children, schema, key, slots }) => (
+            <SyncedField>
+                <RepeaterField
+                    {...props}
+                    componentKey={key}
+                    schema={schema}
+                    slots={slots}
+                >
+                    {children}
+                </RepeaterField>
+            </SyncedField>
+        )) satisfies ComponentRenderer<SchemaComponentProps['repeater']>,
+        { preserveEmptySlots: true },
+    ),
+    'repeater-item': Object.assign(
+        ((props, { children, schema, slots }) => (
+            <RepeaterItem {...props} schema={schema} slots={slots}>
+                {children}
+            </RepeaterItem>
+        )) satisfies ComponentRenderer<SchemaComponentProps['repeater-item']>,
+        { preserveEmptySlots: true, scopesIds: true },
+    ),
+}
+
+registerBuiltIns(builtInRenderers)
+
+const noValues: Record<string, FormValue> = {}
+const noSurfaces: Record<string, ModalSurfaceDefinition> = {}
+
+type Node = Exclude<SchemaComponent, { hidden: true }>
+
+const IdScope = createContext(new Map<string, string>())
+const targets = [
+    'extraAttributes',
+    'extraFieldWrapperAttributes',
+    'extraInputAttributes',
+    'extraEntryWrapperAttributes',
+    'extraDropdownAttributes',
+] as const
+
+function ItemIds({
+    schema,
+    children,
+}: {
+    schema?: SchemaComponent[]
+    children: ReactNode
+}) {
+    const parent = useContext(IdScope)
+    const suffix = useId()
+    const ids = useMemo(() => {
+        const local = new Map(parent)
+        function collect(nodes: SchemaComponent[]) {
+            for (const node of nodes) {
+                if (node.hidden || components.get(node.type)?.scopesIds)
+                    continue
+                const props = node.props as Partial<
+                    Record<(typeof targets)[number], ExtraAttributes>
+                >
+                for (const target of targets) {
+                    const id = props[target]?.id
+                    if (typeof id === 'string' && id)
+                        local.set(id, `${id}-${suffix}`)
+                }
+                if (node.schema) collect(node.schema)
+            }
+        }
+        if (schema) collect(schema)
+        return local
+    }, [schema, parent, suffix])
+
+    return <IdScope.Provider value={ids}>{children}</IdScope.Provider>
+}
+
+function scopeIds(props: object, ids: Map<string, string>) {
+    if (!ids.size) return props
+
+    const scoped = { ...props } as Partial<
+        Record<(typeof targets)[number], ExtraAttributes>
+    >
+    for (const target of targets) {
+        const attributes = scoped[target]
+        if (!attributes) continue
+        const local = { ...attributes }
+        for (const name of [
+            'id',
+            'for',
+            'aria-describedby',
+            'aria-labelledby',
+            'aria-controls',
+            'aria-details',
+            'aria-errormessage',
+            'aria-owns',
+            'aria-flowto',
+            'aria-activedescendant',
+        ]) {
+            const value = attributes[name]
+            if (typeof value === 'string')
+                local[name] = value.replace(/\S+/g, (id) => ids.get(id) ?? id)
+        }
+        scoped[target] = local
+    }
+    return scoped
+}
+
+// Only mark the new body and slot arrays we pass to layout renderers. A nested
+// `Schema` can then skip the scan without caching any application-owned schema.
+const separatedLayouts = new WeakMap<
+    SchemaComponent[],
+    Map<Node, SurfaceAnchor>
+>()
+
+// A registration must survive its last visible sibling leaving a menu, list or
+// disclosure. Keep it in the nearest state scope, outside the layout it opens from.
+function prepareSchema(schema: SchemaComponent[]) {
+    const inherited = separatedLayouts.get(schema)
+    const anchors = inherited ?? new Map<Node, SurfaceAnchor>()
+    const registrations: {
+        node: Node
+        parents: Node[]
+        render?: ComponentRenderer<unknown>
+        anchor?: SurfaceAnchor
+    }[] = []
+    const parents: Node[] = []
+    function separate(nodes: SchemaComponent[]): SchemaComponent[] {
+        let remaining: SchemaComponent[] | undefined
+        for (const [index, node] of nodes.entries()) {
+            if (node.hidden) continue
+            const render = components.get(node.type) as
+                ComponentRenderer<unknown> | undefined
+            if (render?.isRegistration?.(node.props)) {
+                registrations.push({ node, parents: [...parents], render })
+                remaining ??= nodes.slice()
+                remaining[index] = {
+                    type: node.type,
+                    key: node.key,
+                    hidden: true,
+                    props: {},
+                }
+            } else if (render?.isRegistration && node.key && node.surfaces) {
+                const anchor: SurfaceAnchor = createRef()
+                anchors.set(node, anchor)
+                registrations.push({ node, parents: [...parents], anchor })
+            } else if (render?.layoutOnly && node.schema) {
+                parents.push(node)
+                const children = separate(node.schema)
+                parents.pop()
+                if (children === node.schema) continue
+                remaining ??= nodes.slice()
+                remaining[index] = { ...node, schema: children }
+            }
+        }
+        return remaining ?? nodes
+    }
+    const visible = inherited ? schema : separate(schema)
+    const keys = renderKeys(visible)
+    const items = visible.map((component, index) => {
+        const body: SchemaComponent[] = []
+        const slots: { name: string; schema: [Node] }[] = []
+        if (!component.hidden) {
+            for (const child of component.schema ?? []) {
+                if (
+                    child.type !== 'slot' ||
+                    components.get(component.type)?.ownsSlots
+                )
+                    body.push(child)
+                else if (!child.hidden && typeof child.props.slot === 'string')
+                    slots.push({ name: child.props.slot, schema: [child] })
+            }
+            if (components.get(component.type)?.layoutOnly) {
+                separatedLayouts.set(body, anchors)
+                for (const slot of slots)
+                    separatedLayouts.set(slot.schema, anchors)
+            }
+        }
+        return {
+            component,
+            key: keys[index],
+            body,
+            slots,
+            anchor: component.hidden ? undefined : anchors.get(component),
+        }
+    })
+    return { items, registrations }
+}
+
+const breakpoints = ['default', 'sm', 'md', 'lg', 'xl', '2xl'] as const
+
+// Carry the requested span forward, not the clamped span: the grid may grow again.
+export function gridStyle(
+    columns: SchemaLayout['columns'],
+    span?: ColumnSpan,
+): CSSProperties {
+    const style: Record<string, number> = {}
+    let count = 1
+    let requested: number | 'full' = 1
+
+    for (const breakpoint of breakpoints) {
+        count = columns?.[breakpoint] ?? count
+        requested = span?.[breakpoint] ?? requested
+        style[`--fi-sc-${breakpoint}`] =
+            !span || requested === 'full' ? count : Math.min(count, requested)
+    }
+
+    return style
+}
+
+/** Applies the same visibility rules to raw schema rows and ordinary components. */
+export function useSchemaVisibility() {
+    const values = useFieldState()?.shownValues ?? noValues
+
+    return function isVisible(node: SchemaComponent): node is Node {
+        if (
+            node.hidden ||
+            (node.hiddenWhen && evaluate(node.hiddenWhen, values) === true)
+        )
+            return false
+        if (!components.get(node.type)?.hideWhenEmpty) return true
+        return (
+            node.schema?.some(
+                (child) => child.type !== 'slot' && isVisible(child),
+            ) ?? false
+        )
+    }
+}
+
+/**
+ * Renders the components of a schema that a Filament page sends, applying
+ * their expressions to the values of the form around them that the server
+ * shows.
+ */
+export function Schema({
+    schema,
+    layout,
+    list,
+    className,
+    attributes,
+    unwrapped,
+}: {
+    schema: SchemaComponent[]
+    layout?: SchemaLayout
+    list?: 'ul' | 'ol'
+    className?: string
+    /** A component's `extraAttributes`, for the schema's root element. */
+    attributes?: ExtraAttributes
+    /** Render directly into a parent that owns the layout, such as a table body. */
+    unwrapped?: boolean
+}) {
+    const form = useFieldState()
+    const values = form?.shownValues ?? noValues
+    const isVisible = useSchemaVisibility()
+    const ids = useContext(IdScope)
+    const targets = useContext(FormTargetsContext)
+    const scope = useContext(OperationScopeContext)
+    const Root = list ?? 'div'
+    const Item = list ? 'li' : 'div'
+
+    const { items, registrations } = useMemo(
+        () => prepareSchema(schema),
+        [schema],
+    )
+    const rendered = items.map(
+        ({ component, key, body, slots: namedSlots, anchor }) => {
+            const render = components.get(component.type) as
+                ComponentRenderer<unknown> | undefined
+
+            // The server may send a `type` that nothing registered.
+            if (!render) {
+                throw new Error(
+                    `Filament has no component for the schema type \`${component.type}\`. Register it with \`registerComponents()\`.`,
+                )
+            }
+
+            if (!isVisible(component) || (list && component.type === 'slot')) {
+                return null
+            }
+
+            const props = component.expressions
+                ? componentProps(component, values)
+                : component.props
+
+            const slots: Record<string, ReactNode> = Object.create(null)
+            for (const { name, schema } of namedSlots) {
+                const [child] = schema
+                if (isVisible(child) && child.schema?.some(isVisible)) {
+                    slots[name] = <Schema schema={schema} />
+                } else if (render.preserveEmptySlots) {
+                    slots[name] = null
+                }
+            }
+
+            const content = render(scopeIds(props, ids), {
+                children: (render.hideWhenEmpty || body.some(isVisible)) && (
+                    <Schema schema={body} layout={component.schemaLayout} />
+                ),
+                schema: body,
+                key: component.key ?? '',
+                layout: component.schemaLayout,
+                slots,
+                surfaces: component.surfaces,
+            })
+
+            if (list && (content == null || typeof content === 'boolean')) {
+                return null
+            }
+
+            const owned = anchor ? (
+                <SurfaceTrigger componentKey={component.key!} anchor={anchor}>
+                    {content}
+                </SurfaceTrigger>
+            ) : render.ownsSurfaces ? (
+                content
+            ) : (
+                <SurfaceOwner
+                    key={key}
+                    componentKey={component.key ?? ''}
+                    definitions={component.surfaces ?? noSurfaces}
+                >
+                    {content}
+                </SurfaceOwner>
+            )
+            const scoped = render.scopesIds ? (
+                <ItemIds schema={component.schema}>{owned}</ItemIds>
+            ) : (
+                owned
+            )
+            if (unwrapped) {
+                return <Fragment key={key}>{scoped}</Fragment>
+            }
+
+            const group =
+                form &&
+                render.layoutOnly &&
+                component.key?.startsWith(`${form.componentKey}.`)
+                    ? component.key.slice(form.componentKey.length + 1)
+                    : undefined
+            const errors =
+                form && group && !Object.hasOwn(values, group)
+                    ? validationMessages(ownValue(form.errors, group))
+                    : []
+
+            return (
+                <Item
+                    key={key}
+                    className="fi-sc-item"
+                    data-span={component.columnSpan && ''}
+                    style={
+                        component.columnSpan &&
+                        gridStyle(layout?.columns, component.columnSpan)
+                    }
+                >
+                    {scoped}
+                    {errors.map((message, index) => (
+                        <p
+                            key={index}
+                            className="fi-fo-field-wrp-error-message"
+                            data-fi-error-for={group}
+                        >
+                            {message}
+                        </p>
+                    ))}
+                </Item>
+            )
+        },
+    )
+
+    const body = (
+        <>
+            {registrations.map(({ node, parents, render, anchor }) => {
+                if (
+                    !isVisible(node) ||
+                    parents.some(
+                        (parent) =>
+                            parent.hiddenWhen &&
+                            evaluate(parent.hiddenWhen, values) === true,
+                    )
+                )
+                    return null
+                const disabled =
+                    scope.disabled ||
+                    parents.some((parent) =>
+                        parent.expressions?.disabled
+                            ? evaluate(parent.expressions.disabled, values) ===
+                              true
+                            : 'disabled' in parent.props &&
+                              parent.props.disabled === true,
+                    )
+                return (
+                    <OperationScopeContext.Provider
+                        key={node.key}
+                        value={disabled ? { ...scope, disabled } : scope}
+                    >
+                        <SurfaceOwner
+                            componentKey={node.key ?? ''}
+                            definitions={node.surfaces ?? noSurfaces}
+                            anchor={anchor}
+                        >
+                            {render?.(
+                                scopeIds(componentProps(node, values), ids),
+                                {
+                                    children: null,
+                                    schema: [],
+                                    key: node.key ?? '',
+                                    slots: {},
+                                    surfaces: node.surfaces,
+                                },
+                            )}
+                        </SurfaceOwner>
+                    </OperationScopeContext.Provider>
+                )
+            })}
+            {unwrapped
+                ? rendered
+                : rendered.some(Boolean) && (
+                      <Root
+                          {...withAttributes(attributes, {
+                              className: `fi-sc${className ? ` ${className}` : ''}`,
+                              'data-gap': layout?.gap,
+                              'data-alignment': layout?.alignment,
+                              'data-columns': layout?.columns && '',
+                              style:
+                                  layout?.columns && gridStyle(layout.columns),
+                          })}
+                      >
+                          {rendered}
+                      </Root>
+                  )}
+        </>
+    )
+    return targets ? body : <FormTargets schema={schema}>{body}</FormTargets>
+}

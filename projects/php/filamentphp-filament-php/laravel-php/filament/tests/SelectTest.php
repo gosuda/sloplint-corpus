@@ -1,0 +1,643 @@
+<?php
+
+use Filament\Actions\Action;
+use Filament\Context;
+use Filament\Contracts\HasLabel;
+use Filament\Expression;
+use Filament\Forms\Components\Form;
+use Filament\Forms\Components\Repeater;
+use Filament\Forms\Components\Select;
+use Filament\Forms\Components\TextInput;
+use Filament\Forms\Get;
+use Filament\Forms\SelectOption;
+use Filament\Page;
+use Filament\Panel;
+use Filament\Schema;
+use Filament\Schemas\Components\Section;
+use Filament\Schemas\Components\Text;
+use Illuminate\Http\Request;
+use Illuminate\Support\HtmlString;
+
+enum SelectTestPriority
+{
+    case Low;
+    case High;
+}
+
+enum SelectTestStatus: string implements HasLabel
+{
+    case Draft = 'draft';
+    case Published = 'published';
+
+    public function getLabel(): ?string
+    {
+        return $this === self::Draft ? 'Draft post' : null;
+    }
+}
+
+it('fills selects in browser representation and labels the first enabled option for each value', function (): void {
+    Panel::make('admin')->pages([Page::make('settings')->content([
+        Form::make('form')->fillUsing(static fn (): array => ['status' => 2, 'tags' => [1, '1', true, false], 'single' => ['2', '1']])->schema([
+            Select::make('status')->options(static fn (): never => throw new RuntimeException('Replaced options ran'))->options([
+                SelectOption::make('2', 'Disabled')->disabled(),
+                SelectOption::make('2', 'Review'),
+                SelectOption::make('2', 'Later'),
+            ]),
+            Select::make('tags')->multiple()->options(['1' => 'One', 'true' => 'Yes', 'false' => 'No']),
+            Select::make('single')->options([2 => 'Review', 3 => 'Pending'])
+                ->disableOptionWhen(static fn (string $value, string $state): bool => $value === '3' && $state === '2'),
+            Select::make('empty')->multiple(),
+            Select::make('transformed')->multiple()->fillUsing(static fn (array $state): array => [...$state, '1'])->options([1 => 'One']),
+            Select::make('explicit_null')->multiple()->default(null)->fillUsing(static fn (null $state): array => ['1'])->options([1 => 'One']),
+            Select::make('fallback')->default(42)->fillUsing(static fn (mixed $state): string => 'id-' . $state)->options(['id-42' => 'Answer']),
+        ]),
+    ])])->register();
+
+    $this->get('/admin/settings', ['X-Inertia' => 'true'])->assertOk()
+        ->assertJsonPath('props.page.schema.0.props.state', ['status' => '2', 'tags' => ['1', 'true', 'false'], 'single' => '2', 'empty' => [], 'transformed' => ['1'], 'explicit_null' => ['1'], 'fallback' => 'id-42'])
+        ->assertJsonPath('props.page.schema.0.schema.0.props.optionLabels.2', 'Review')
+        ->assertJsonPath('props.page.schema.0.schema.1.props.options.0', ['value' => '1', 'label' => 'One'])
+        ->assertJsonPath('props.page.schema.0.schema.2.props.options.1.disabled', true);
+});
+
+it('validates fixed option forms at registration without calling dynamic schemas or action customizers', function (): void {
+    Schema::validate([Select::make('owner')->manageOptionForm(static fn (): never => throw new RuntimeException)->manageOptionActions(static fn (): never => throw new RuntimeException)]);
+
+    expect(static fn () => Schema::validate([Select::make('owner')->editOptionForm([TextInput::make('name'), TextInput::make('name')])]))
+        ->toThrow(LogicException::class, 'More than one component has the key');
+});
+
+it('resolves option actions against the whole form without sharing writes between customizers', function (): void {
+    $owner = Select::make('owner')->default('0')
+        ->options(Expression::when(Expression::state('group')->is('writers'), then: [SelectOption::make('0', 'Ada')], otherwise: []))
+        ->manageOptionForm([TextInput::make('name')])
+        ->manageOptionActions(static function (Context $context): void {
+            $context->set('owner', '1');
+        })
+        ->editOptionAction(static fn (Action $action, string $state): Action => $action->label("Edit {$state}"));
+
+    Panel::make('admin')->pages([Page::make('settings')->content([
+        Form::make('form')->schema([$owner, TextInput::make('group')->default('writers')]),
+    ])])->register();
+
+    $this->get('/admin/settings', ['X-Inertia' => 'true'])->assertOk()
+        ->assertJsonPath('props.page.schema.0.props.state.owner', '0')
+        ->assertJsonFragment(['label' => 'Edit 0']);
+});
+
+it('injects the owner, action schema and validated data in a nested option form and bubbles the change once', function (): void {
+    $updated = [];
+    $created = [];
+    $owner = Select::make('owner')->options(['0' => 'Ada', '1' => 'Grace'])
+        ->suffixAction(Action::make('inspect')->icon('heroicon-m-eye')->action(static fn (): string => 'Inspected'))
+        ->manageOptionForm(static fn (Schema $form, Schema $schema): Schema => $form === $schema ? $schema->components([TextInput::make('name')->required()]) : throw new RuntimeException)
+        ->editOptionForm(null)
+        ->manageOptionActions(static fn (Action $action): Action => $action->label('Manage'))
+        ->createOptionAction(static fn (Action $action): Action => $action->label('Add person'))
+        ->createOptionUsing(static function (Select $component, Schema $schema, Schema $form, array $data, Get $get, string $state) use (&$created): int {
+            $created[] = [$component->getName(), $schema === $form, $schema->getComponents()[0]->getName(), $data, $get('title'), $state];
+
+            return 0;
+        })
+        ->afterStateUpdated(static function (string $state) use (&$updated): void {
+            $updated[] = $state;
+        });
+
+    Panel::make('admin')->pages([Page::make('settings')->content([
+        Form::make('form')->schema([
+            Section::make('Details')->key('details')->statePath('details')->schema([TextInput::make('title'), $owner]),
+        ]),
+    ])])->register();
+
+    $state = ['details.owner' => '1', 'details.title' => 'Unsaved'];
+    $slot = 'form.details.owner.@suffixActions';
+    $this->postJson('/admin/settings', ['component' => "{$slot}.inspect", 'method' => 'action', 'state' => $state])->assertOk()->assertJsonPath('result', 'Inspected');
+    $this->postJson('/admin/settings', ['component' => "{$slot}.editOption", 'method' => 'prepareSurface', 'state' => $state, 'arguments' => ['surface' => 'modal', 'key' => 'editOption:1']])->assertNotFound();
+    $this->postJson('/admin/settings', [
+        'component' => "{$slot}.createOption", 'method' => 'applySurface', 'state' => $state,
+        'arguments' => ['surface' => 'modal', 'key' => 'modal', 'request' => [
+            'component' => 'form', 'method' => 'submit', 'arguments' => (object) [], 'state' => ['name' => 'Ada', 'extra' => 'Ignored'],
+        ]],
+    ])->assertOk()->assertJsonPath('state', ['details.owner' => '0'])->assertJsonFragment(['label' => 'Add person']);
+
+    expect($created)->toBe([['owner', true, 'name', ['name' => 'Ada'], 'Unsaved', '1']])
+        ->and($updated)->toBe(['0']);
+});
+
+it('derives plain labels from `Htmlable` options in groups and expressions', function (): void {
+    $option = SelectOption::make('1', new HtmlString('<strong>Ada</strong><br>R&amp;D'));
+    expect($option->getLabel())->toBe('Ada R&D');
+    $field = Select::make('owner')->default('1')->native(false)->native()->loadingPlaceholder('Loading')->loadingPlaceholder(null)
+        ->options(Expression::when(Expression::state('mode')->is('all'), then: [SelectOption::group('Members', [$option])], otherwise: []));
+
+    Panel::make('admin')->pages([Page::make('settings')->content([
+        Form::make('form')->schema([TextInput::make('mode')->default('all'), $field]),
+    ])])->register();
+    $this->get('/admin/settings', ['X-Inertia' => 'true'])->assertOk()
+        ->assertJsonPath('props.page.schema.0.schema.1.props.options.0.options.0.label.plain', 'Ada R&D')
+        ->assertJsonPath('props.page.schema.0.schema.1.props.optionLabels.1.html', '<strong>Ada</strong><br>R&amp;D')
+        ->assertJsonPath('props.page.schema.0.schema.1.props.native', true)
+        ->assertJsonPath('props.page.schema.0.schema.1.props.loadingPlaceholder', null);
+});
+
+it('rejects children and schema callbacks on selects without evaluating them', function (): void {
+    foreach ([[], Schema::make()] as $schema) {
+        $select = Select::make('status');
+        expect($select->schema($schema))->toBe($select);
+        expect($select->getSchema()->getComponents())->toBe([]);
+    }
+
+    foreach ([[Text::make('Child')], Schema::make()->components([Text::make('Child')]), static fn (): never => throw new RuntimeException('Leaf schema evaluated')] as $schema) {
+        expect(fn () => Select::make('status')->schema($schema))->toThrow(LogicException::class);
+    }
+});
+
+it('uses current scoped options for submission and preserves native application validation', function (): void {
+    $submitted = null;
+    Panel::make('admin')->pages([Page::make('settings')->content([
+        Form::make('form')->submitUsing(function (array $data) use (&$submitted): void {
+            $submitted = $data;
+        })->schema([
+            Section::make('Address')->key('address')->statePath('address')->schema([
+                TextInput::make('country'),
+                Select::make('city')->required()->options(static fn (Get $get): array => $get('country') === 'fr' ? ['paris' => 'Paris'] : ['london' => 'London'])
+                    ->rules(['not_in:london'])->validationMessages(['not_in' => 'Choose another city.'])
+                    ->submitUsing(static fn (string $state): string => strtoupper($state)),
+            ]),
+            Select::make('ignored')->options([])->rules(['exclude']),
+        ]),
+    ])])->register();
+
+    foreach ([['gb', 'paris', 'The selected city is invalid.'], ['gb', 'london', 'Choose another city.'], ['fr', null, 'The city field is required.']] as [$country, $city, $error]) {
+        $this->postJson('/admin/settings', ['component' => 'form', 'method' => 'submit', 'state' => ['address.country' => $country, 'address.city' => $city]])
+            ->assertOk()->assertJsonFragment(['address.city' => $error]);
+        expect($submitted)->toBeNull();
+    }
+
+    $this->postJson('/admin/settings', ['component' => 'form', 'method' => 'submit', 'state' => ['address.country' => 'fr', 'address.city' => 'paris', 'ignored' => 'invented']])
+        ->assertOk()->assertJsonMissingPath('errors');
+    expect($submitted)->toBe(['address' => ['country' => 'fr', 'city' => 'PARIS']]);
+});
+
+it('uses literal `in` and `max` messages for built-in select validation', function (): void {
+    app('translator')->handleMissingKeysUsing(static fn (string $key): string => str_contains($key, ':attribute') ? 'Missing translation' : $key);
+
+    Panel::make('admin')->pages([Page::make('settings')->content([
+        Form::make('form')->schema([
+            Select::make('city')->options(['paris' => 'Paris'])->validationAttribute('destination')
+                ->validationMessages(['in' => 'Pick an available :attribute.']),
+            Select::make('owners')->multiple()->options(['1' => 'Ada', '2' => 'Grace', '3' => 'Linus'])->maxItems(2)
+                ->validationMessages(static fn (): array => ['max' => 'Select at most :max :attribute.']),
+        ]),
+    ])])->register();
+
+    $this->postJson('/admin/settings', ['component' => 'form', 'method' => 'submit', 'state' => [
+        'city' => 'london', 'owners' => ['1', '2', '3'],
+    ]])->assertOk()->assertJsonPath('errors', [
+        'city' => 'Pick an available destination.', 'owners' => 'Select at most 2 owners.',
+    ]);
+});
+
+it('uses overridden `getMinItems()` and `getMaxItems()` for rendering and validation', function (): void {
+    $select = new class('tags') extends Select
+    {
+        public function getMinItems(Context $context): ?int
+        {
+            return 1;
+        }
+
+        public function getMaxItems(Context $context): ?int
+        {
+            return 2;
+        }
+    };
+
+    Panel::make('admin')->pages([Page::make('settings')->content([
+        Form::make('form')->schema([
+            $select->multiple()->maxItems(1)->options(['news' => 'News', 'guides' => 'Guides', 'releases' => 'Releases']),
+        ]),
+    ])])->register();
+
+    $this->get('/admin/settings', ['X-Inertia' => 'true'])->assertOk()
+        ->assertJsonPath('props.page.schema.0.schema.0.props.minItems', 1)
+        ->assertJsonPath('props.page.schema.0.schema.0.props.maxItems', 2);
+
+    foreach ([[], ['news', 'guides', 'releases']] as $tags) {
+        $this->postJson('/admin/settings', ['component' => 'form', 'method' => 'submit', 'state' => ['tags' => $tags]])
+            ->assertOk()->assertJsonStructure(['errors' => ['tags']]);
+    }
+
+    $this->postJson('/admin/settings', ['component' => 'form', 'method' => 'submit', 'state' => ['tags' => ['news', 'guides']]])
+        ->assertOk()->assertJsonMissingPath('errors');
+});
+
+it('rejects malformed, disabled, forged and duplicate browser choices', function (bool $multiple, mixed $value): void {
+    $submitted = false;
+    Panel::make('admin')->pages([Page::make('settings')->content([
+        Form::make('form')->submitUsing(function () use (&$submitted): void {
+            $submitted = true;
+        })->schema([
+            Select::make('choice')->multiple($multiple)->options([
+                SelectOption::make('allowed', 'Allowed'),
+                SelectOption::make('disabled', 'Disabled')->disabled(),
+            ]),
+        ]),
+    ])])->register();
+
+    $this->postJson('/admin/settings', ['component' => 'form', 'method' => 'submit', 'state' => ['choice' => $value]])
+        ->assertOk()->assertJsonPath('errors.choice', 'The selected choice is invalid.');
+    expect($submitted)->toBeFalse();
+})->with([
+    'number' => [false, 1], 'boolean' => [false, true], 'single list' => [false, ['allowed']],
+    'single object' => [false, (object) ['id' => 'allowed']], 'invented' => [false, 'invented'], 'disabled' => [false, 'disabled'],
+    'multiple string' => [true, 'allowed'], 'multiple empty string' => [true, ''], 'multiple object' => [true, (object) ['id' => 'allowed']],
+    'nested list' => [true, [['allowed']]], 'numeric list' => [true, [1]], 'duplicate' => [true, ['allowed', 'allowed']],
+    'disabled list' => [true, ['allowed', 'disabled']], 'invented list' => [true, ['allowed', 'invented']],
+]);
+
+it('submits empty selects as null or an empty list', function (): void {
+    $submitted = null;
+    Panel::make('admin')->pages([Page::make('settings')->content([
+        Form::make('form')->schema([Select::make('single'), Select::make('multiple')->multiple()])
+            ->submitUsing(function (array $data) use (&$submitted): void {
+                $submitted = $data;
+            }),
+    ])])->register();
+    $this->postJson('/admin/settings', ['component' => 'form', 'method' => 'submit', 'state' => ['single' => '', 'multiple' => null]])
+        ->assertOk()->assertJsonMissingPath('errors');
+    expect($submitted)->toBe(['single' => null, 'multiple' => []]);
+});
+
+it('normalizes outgoing select state without normalizing malformed input before validation', function (): void {
+    Panel::make('admin')->pages([Page::make('settings')->content([
+        Form::make('form')->schema([
+            TextInput::make('mode'),
+            Select::make('choice')->multiple(Expression::state('mode')->is('many'))->options(['a' => 'A', 'b' => 'B']),
+        ]),
+    ])])->register();
+
+    $this->postJson('/admin/settings', ['component' => 'form', 'method' => 'afterStateUpdated', 'updated' => ['mode'], 'state' => ['mode' => 'many', 'choice' => 'b']])
+        ->assertOk()->assertJsonPath('state.choice', ['b']);
+    $this->postJson('/admin/settings', ['component' => 'form', 'method' => 'submit', 'state' => ['mode' => 'many', 'choice' => ['b', 'a', 'b']]])
+        ->assertOk()->assertJsonPath('state.choice', ['b', 'a'])->assertJsonPath('errors.choice', 'The selected choice is invalid.');
+});
+
+it('searches with injected search text and scoped protected state without running hooks or rendering', function (): void {
+    $labels = 0;
+    $renders = 0;
+    $searches = [];
+    Panel::make('admin')->pages([Page::make('settings')->content([
+        Form::make('form')->schema([
+            Section::make('Address')->key('address')->statePath('address')->schema([
+                TextInput::make('country')->default('fr')->disabled()->afterStateUpdated(static fn (): never => throw new RuntimeException('Read ran a hook')),
+                Select::make('owner')->searchable(false)
+                    ->options(static function (Get $get) use (&$renders): array {
+                        $renders++;
+
+                        return ['2' => 'Recent in ' . $get('country')];
+                    })
+                    ->getSearchResultsUsing(static function (Get $get, Context $context, string $search) use (&$searches): array {
+                        $searches[] = $search;
+                        $country = $get('country');
+                        $context->set('country', 'changed');
+
+                        return ['1' => $search . ' in ' . $country];
+                    })
+                    ->getOptionLabelsUsing(function (Get $get, array $values) use (&$labels): array {
+                        $labels++;
+
+                        return in_array('1', $values, true) ? ['1' => 'Ada in ' . $get('country')] : [];
+                    }),
+            ]),
+        ]),
+    ])])->register();
+
+    $this->get('/admin/settings', ['X-Inertia' => 'true'])->assertOk()
+        ->assertJsonPath('props.page.schema.0.schema.0.schema.1.props.searchable', true)
+        ->assertJsonPath('props.page.schema.0.schema.0.schema.1.props.options', [['value' => '2', 'label' => 'Recent in fr']]);
+    expect($searches)->toBe([]);
+
+    foreach (['Ada', ''] as $search) {
+        $this->postJson('/admin/settings', [
+            'component' => 'form.address.owner', 'method' => 'search', 'arguments' => ['search' => $search, 'context' => 'forged'],
+            'state' => ['address.country' => 'forged', 'address.owner' => '1'], 'updated' => ['address.country'],
+        ])->assertOk()->assertExactJson(['result' => [['value' => '1', 'label' => $search . ' in fr']]]);
+    }
+    expect($labels)->toBe(0)
+        ->and($renders)->toBe(1)
+        ->and($searches)->toBe(['Ada', '']);
+
+    foreach ([[], ['search' => 1], ['search' => null], ['search' => []]] as $arguments) {
+        $this->postJson('/admin/settings', ['component' => 'form.address.owner', 'method' => 'search', 'arguments' => (object) $arguments])->assertUnprocessable()->assertJsonValidationErrors('arguments.search');
+    }
+});
+
+it('uses the remote resolver for labels and eligibility even for initial options', function (): void {
+    $initial = [SelectOption::make('1', 'Ada'), SelectOption::make('2', 'Grace')];
+    Panel::make('admin')->pages([Page::make('settings')->content([
+        Form::make('form')->schema([
+            Select::make('owner')->default('1')
+                ->options(Expression::when(Expression::state('owner')->isFilled(), then: $initial, otherwise: []))
+                ->getSearchResultsUsing(static fn (): array => [])
+                ->getOptionLabelsUsing(static fn (): array => ['1' => 'Ada Lovelace']),
+        ]),
+    ])])->register();
+
+    $this->get('/admin/settings', ['X-Inertia' => 'true'])->assertOk()
+        ->assertJsonPath('props.page.schema.0.schema.0.expressions.options.if.1.value.0.label', 'Ada')
+        ->assertJsonPath('props.page.schema.0.schema.0.props.optionLabels.1', 'Ada Lovelace');
+
+    $this->postJson('/admin/settings', ['component' => 'form', 'method' => 'submit', 'state' => ['owner' => '2']])
+        ->assertOk()->assertJsonPath('errors.owner', 'The selected owner is invalid.');
+});
+
+it('bounds label queries and rejects oversized or duplicate submissions before looking up labels', function (): void {
+    $lookups = [];
+    Panel::make('admin')->pages([Page::make('settings')->content([
+        Form::make('form')->schema([
+            TextInput::make('country')->default('fr'),
+            Section::make('Address')->key('address')->statePath('address')->schema([
+                TextInput::make('country')->default('gb'),
+                Select::make('owners')->multiple()->getSearchResultsUsing(static fn (): array => [])
+                    ->getOptionLabelsUsing(function (Context $context, Get $get, array $values) use (&$lookups): array {
+                        $lookups[] = [$values, $get('country')];
+                        $context->set('country', 'mutated');
+
+                        return array_map(static fn (string $value): SelectOption => SelectOption::make($value, 'Person ' . $value), array_values(array_filter($values, static fn (string $value): bool => $value !== 'invalid')));
+                    }),
+            ]),
+        ]),
+    ])])->register();
+
+    $values = array_map(strval(...), range(1, 101));
+    $this->get('/admin/settings', ['X-Inertia' => 'true'])->assertOk();
+    $this->postJson('/admin/settings', ['component' => 'form', 'method' => 'submit', 'state' => ['address.owners' => []]])
+        ->assertOk()->assertJsonMissingPath('errors');
+    expect($lookups)->toBe([]);
+
+    $this->postJson('/admin/settings', ['component' => 'form', 'method' => 'afterStateUpdated', 'updated' => ['country'], 'state' => ['country' => 'fr', 'address.country' => 'gb', 'address.owners' => [...$values, '1']]])
+        ->assertOk()->assertJsonCount(100, 'schema.1.schema.1.props.optionLabels');
+    expect($lookups)->toBe([[array_slice($values, 0, 100), 'gb']]);
+
+    foreach ([[$values, 'The owners field must not have more than 100 items.'], [array_fill(0, 101, '1'), 'The selected owners is invalid.']] as [$value, $error]) {
+        $lookups = [];
+        $this->postJson('/admin/settings', ['component' => 'form', 'method' => 'submit', 'state' => ['address.country' => 'gb', 'address.owners' => $value]])
+            ->assertOk()->assertJsonFragment(['address.owners' => $error]);
+        expect($lookups)->toBe([]);
+    }
+    $this->postJson('/admin/settings', ['component' => 'form', 'method' => 'submit', 'state' => ['address.country' => 'gb', 'address.owners' => ['invalid', '1']]])
+        ->assertOk()->assertJsonFragment(['address.owners' => 'The selected owners is invalid.']);
+    expect($lookups)->toBe([[['invalid', '1'], 'gb']]);
+});
+
+it('registers `Select` expressions and checks the selected branch on submission', function (): void {
+    Panel::make('admin')->pages([Page::make('settings')->content([
+        Form::make('form')->schema([
+            TextInput::make('country')->default('fr'),
+            Select::make('city')->options(Expression::when(Expression::state('country')->is('fr'), then: [SelectOption::make('paris', 'Paris')], otherwise: [SelectOption::make('london', 'London')]))
+                ->multiple(Expression::state('country')->is('gb'))
+                ->searchable(Expression::state('country')->isFilled())
+                ->placeholder(Expression::when(Expression::state('country')->is('fr'), then: 'Choose a city', otherwise: 'Choose cities')),
+        ]),
+    ])])->register();
+    $this->get('/admin/settings', ['X-Inertia' => 'true'])->assertOk()
+        ->assertJsonPath('props.page.schema.0.schema.1.props.options', [['value' => 'paris', 'label' => 'Paris']])
+        ->assertJsonPath('props.page.schema.0.schema.1.expressions.options.if.1.value', [['value' => 'paris', 'label' => 'Paris']]);
+
+    $this->postJson('/admin/settings', ['component' => 'form', 'method' => 'submit', 'state' => ['country' => 'gb', 'city' => ['paris']]])
+        ->assertOk()->assertJsonPath('errors.city', 'The selected city is invalid.');
+    $this->postJson('/admin/settings', ['component' => 'form', 'method' => 'submit', 'state' => ['country' => 'gb', 'city' => ['london']]])
+        ->assertOk()->assertJsonMissingPath('errors');
+});
+
+it('checks invalid fixed `Select` configuration without evaluating callbacks', function (Closure $configure): void {
+    Panel::make('admin')->pages([Page::make('settings')->content([Form::make('form')->schema([$configure(Select::make('choice'))])])])->register();
+})->with([
+    'missing resolver callback' => [static fn (Select $select): Select => $select->getSearchResultsUsing(static fn (): array => [])],
+    'missing search callback' => [static fn (Select $select): Select => $select->getOptionLabelsUsing(static fn (): array => [])],
+])->throws(LogicException::class);
+
+it('leaves callback settings unevaluated at startup and checks dynamically introduced selects', function (): void {
+    Panel::make('admin')->pages([Page::make('settings')->content([
+        Form::make('form')->schema([
+            Select::make('choice')->options(static fn (): never => throw new RuntimeException('Startup options ran'))
+                ->multiple(static fn (): never => throw new RuntimeException('Startup multiple ran'))
+                ->default(static fn (): never => throw new RuntimeException('Startup default ran'))
+                ->selectablePlaceholder(static fn (): never => throw new RuntimeException('Startup clearable ran'))
+                ->noOptionsMessage(static fn (): never => throw new RuntimeException('Startup message ran')),
+        ]),
+        Section::make('Dynamic')->schema(static fn (): array => [Select::make('invalid')->getSearchResultsUsing(static fn (): array => [])]),
+    ])])->register();
+
+    $this->withoutExceptionHandling()->get('/admin/settings');
+})->throws(LogicException::class, 'A select must configure getSearchResultsUsing() and getOptionLabelsUsing() together');
+
+it('rejects a fixed `optionsLimit()` below 1 at startup', function (): void {
+    $select = Select::make('owner')->optionsLimit(0);
+
+    Panel::make('admin')->pages([Page::make('settings')->content([Form::make('form')->schema([$select])])])->register();
+})->throws(LogicException::class, 'optionsLimit() must be a positive integer');
+
+it('rejects fixed item counts no selection satisfies at startup', function (Select $select, string $message): void {
+    expect(static fn () => Panel::make('admin')->pages([Page::make('settings')->content([Form::make('form')->schema([$select])])])->register())
+        ->toThrow(LogicException::class, $message);
+})->with([
+    'negative minimum' => [fn (): Select => Select::make('tags')->multiple()->minItems(-1), 'minItems() must be a non-negative integer'],
+    'zero maximum' => [fn (): Select => Select::make('tags')->multiple()->maxItems(0), 'maxItems() must be a positive integer'],
+    'minimum above maximum' => [fn (): Select => Select::make('tags')->multiple()->minItems(3)->maxItems(2), 'minItems() must not be greater than maxItems()'],
+]);
+
+it('protects search methods with field and ancestor visibility and disabling', function (bool $hidden, bool $disabled, bool $ancestor, int $status): void {
+    $select = Select::make('owner')->getSearchResultsUsing(static fn (): array => ['1' => 'Ada'])->getOptionLabelsUsing(static fn (): array => ['1' => 'Ada']);
+    $component = $ancestor ? Section::make('Container')->key('container')->schema([$select]) : $select;
+    $component->hidden($hidden)->disabled($disabled);
+    Panel::make('admin')->pages([Page::make('settings')->content([Form::make('form')->schema([$component])])])->register();
+
+    $this->postJson('/admin/settings', [
+        'component' => $ancestor ? 'form.container.owner' : 'form.owner', 'method' => 'search', 'arguments' => ['search' => 'Ada'],
+    ])->assertStatus($status);
+})->with([
+    'hidden field' => [true, false, false, 404],
+    'disabled field read' => [false, true, false, 200],
+    'hidden ancestor' => [true, false, true, 404],
+    'disabled ancestor read' => [false, true, true, 200],
+]);
+
+it('rejects a fixed group inside a group at startup', function (): void {
+    $select = Select::make('status')->options(['Outer' => [SelectOption::group('Inner', ['draft' => 'Draft'])]]);
+
+    Panel::make('admin')->pages([Page::make('settings')->content([Form::make('form')->schema([$select])])])->register();
+})->throws(LogicException::class, 'Groups cannot contain groups');
+
+it('sends option groups and validates their options like any other', function (): void {
+    $submitted = null;
+    Panel::make('admin')->pages([Page::make('settings')->content([
+        Form::make('form')->submitUsing(function (array $data) use (&$submitted): void {
+            $submitted = $data;
+        })->schema([
+            Select::make('nested')->options(['top' => 'Top', 'In process' => ['draft' => 'Draft', 'review' => 'Review']])
+                ->disableOptionWhen(static fn (string $value): bool => $value === 'review'),
+            Select::make('grouped')->options([SelectOption::group('Reviewed', ['published' => 'Published', SelectOption::make('rejected', 'Rejected')->disabled()])]),
+            Select::make('field')->options(['Fields' => ['label' => 'Label', 'name' => 'Name']])->submitted(false),
+        ]),
+    ])])->register();
+
+    $this->get('/admin/settings', ['X-Inertia' => 'true'])->assertOk()
+        ->assertJsonPath('props.page.schema.0.schema.0.props.options', [
+            ['value' => 'top', 'label' => 'Top'],
+            ['label' => 'In process', 'options' => [['value' => 'draft', 'label' => 'Draft'], ['value' => 'review', 'label' => 'Review', 'disabled' => true]]],
+        ])
+        ->assertJsonPath('props.page.schema.0.schema.1.props.options.0.label', 'Reviewed')
+        ->assertJsonPath('props.page.schema.0.schema.2.props.options', [['label' => 'Fields', 'options' => [['value' => 'label', 'label' => 'Label'], ['value' => 'name', 'label' => 'Name']]]])
+        ->assertJsonPath('props.page.schema.0.schema.1.props.options.0.options.1', ['value' => 'rejected', 'label' => 'Rejected', 'disabled' => true]);
+
+    foreach (['review', 'In process'] as $invalid) {
+        $this->postJson('/admin/settings', ['component' => 'form', 'method' => 'submit', 'state' => ['nested' => $invalid, 'grouped' => 'published']])
+            ->assertOk()->assertJsonPath('errors.nested', 'The selected nested is invalid.');
+    }
+
+    $this->postJson('/admin/settings', ['component' => 'form', 'method' => 'submit', 'state' => ['nested' => 'draft', 'grouped' => 'rejected']])
+        ->assertOk()->assertJsonPath('errors.grouped', 'The selected grouped is invalid.');
+
+    $this->postJson('/admin/settings', ['component' => 'form', 'method' => 'submit', 'state' => ['nested' => 'draft', 'grouped' => 'published']])
+        ->assertOk()->assertJsonMissingPath('errors');
+    expect($submitted)->toBe(['nested' => 'draft', 'grouped' => 'published']);
+});
+
+it('keeps option record keys as values in named groups', function (): void {
+    $select = Select::make('field')->options([
+        'Fields' => ['value' => 'Value', 'label' => 'Label'],
+        'Settings' => ['options' => 'Options', 'disabled' => 'Disabled'],
+    ]);
+
+    expect($select->getOptions(new Context(Request::create('/'))))->toBe([
+        ['label' => 'Fields', 'options' => [['value' => 'value', 'label' => 'Value'], ['value' => 'label', 'label' => 'Label']]],
+        ['label' => 'Settings', 'options' => [['value' => 'options', 'label' => 'Options'], ['value' => 'disabled', 'label' => 'Disabled']]],
+    ]);
+});
+
+it('accepts option and group records in lists and expressions', function (): void {
+    $context = new Context(Request::create('/'));
+    $options = [
+        ['value' => 'draft', 'label' => 'Draft'],
+        ['label' => 'Reviewed', 'options' => [['value' => 'published', 'label' => 'Published', 'disabled' => true]]],
+    ];
+    $select = Select::make('status')->options($options);
+
+    expect($select->getOptions($context))->toBe($options);
+
+    $select->options(Expression::when(Expression::state('status')->is('draft'), then: [], otherwise: [
+        SelectOption::make('draft', 'Draft'),
+        SelectOption::group('Reviewed', [SelectOption::make('published', 'Published')->disabled()]),
+    ]));
+
+    expect($select->getOptions($context))->toBe($options);
+});
+
+it('reads sibling choices once across flat and grouped options', function (): void {
+    $select = new class('role') extends Select
+    {
+        public int $reads = 0;
+
+        public function getSiblingRepeaterItemStates(Context $context): array
+        {
+            $this->reads++;
+
+            return ['members.first.role' => 'editor', 'members.second.role' => 'owner'];
+        }
+    };
+    $select->disableOptionsWhenSelectedInSiblingRepeaterItems()->options(['owner' => 'Owner', 'Staff' => ['editor' => 'Editor'], 'guest' => 'Guest']);
+
+    expect($select->getOptions(new Context(Request::create('/'))))->toBe([
+        ['value' => 'owner', 'label' => 'Owner', 'disabled' => true],
+        ['label' => 'Staff', 'options' => [['value' => 'editor', 'label' => 'Editor', 'disabled' => true]]],
+        ['value' => 'guest', 'label' => 'Guest'],
+    ])->and($select->reads)->toBe(1);
+});
+
+it('labels enum options and accepts only enum cases', function (): void {
+    Panel::make('admin')->pages([Page::make('settings')->content([
+        Form::make('form')->fillUsing(static fn (): array => ['status' => SelectTestStatus::Published, 'priority' => SelectTestPriority::High])->submitUsing(static fn (): null => null)->schema([
+            Select::make('status')->options(SelectTestStatus::class),
+            Select::make('subset')->enum(SelectTestStatus::class)->options(['draft' => 'Draft', 'archived' => 'Archived']),
+            Select::make('priority')->options(SelectTestPriority::class)->submitted(false),
+        ]),
+    ])])->register();
+
+    $this->get('/admin/settings', ['X-Inertia' => 'true'])->assertOk()
+        ->assertJsonPath('props.page.schema.0.schema.0.props.options', [['value' => 'draft', 'label' => 'Draft post'], ['value' => 'published', 'label' => 'Published']])
+        ->assertJsonPath('props.page.schema.0.props.state.status', 'published')
+        ->assertJsonPath('props.page.schema.0.props.state.priority', 'High');
+
+    $this->postJson('/admin/settings', ['component' => 'form', 'method' => 'submit', 'state' => ['status' => 'Draft', 'subset' => 'archived']])
+        ->assertOk()
+        ->assertJsonPath('errors.status', 'The selected status is invalid.')
+        ->assertJsonPath('errors.subset', 'The selected subset is invalid.');
+
+    $this->postJson('/admin/settings', ['component' => 'form', 'method' => 'submit', 'state' => ['status' => 'published', 'subset' => 'draft']])
+        ->assertOk()->assertJsonMissingPath('errors');
+});
+
+it('removes an option chosen in one repeater item from the same select in the others with `fixIndistinctState()`', function (): void {
+    Panel::make('admin')->pages([Page::make('settings')->content([
+        Form::make('form')->schema([
+            Repeater::make('members')->schema([
+                Select::make('role')->options(['1' => 'Owner', '2' => 'Editor'])->fixIndistinctState(),
+                Select::make('topics')->multiple()->options(['news' => 'News', 'guides' => 'Guides', 'tips' => 'Tips'])->fixIndistinctState(),
+                Select::make('team')->options(['a' => 'A'])->fixIndistinctState(static fn (): bool => false),
+            ]),
+        ]),
+    ])])->register();
+
+    $update = fn (string $updated, array $state) => $this->postJson('/admin/settings', [
+        'component' => 'form', 'method' => 'afterStateUpdated', 'updated' => [$updated],
+        'state' => ['members' => ['a', 'b', 'c'], ...$state],
+    ])->assertOk()->json('state');
+
+    // The response holds only the values that changed. Item `c` holds the integer 1, which matches the chosen '1'.
+    expect($update('members.a.role', ['members.a.role' => '1', 'members.b.role' => '1', 'members.c.role' => 1]))
+        ->toMatchArray(['members.b.role' => null, 'members.c.role' => null])->not->toHaveKey('members.a.role');
+    expect($update('members.a.role', ['members.a.role' => '2', 'members.b.role' => '1']))->not->toHaveKey('members.b.role');
+    expect($update('members.a.topics', ['members.a.topics' => ['news', 'tips'], 'members.b.topics' => ['guides', 'news'], 'members.c.topics' => ['tips']]))
+        ->toMatchArray(['members.b.topics' => ['guides'], 'members.c.topics' => []])->not->toHaveKey('members.a.topics');
+    expect($update('members.a.team', ['members.a.team' => 'a', 'members.b.team' => 'a']))->not->toHaveKey('members.b.team');
+});
+
+it('disables options chosen in the repeater\'s other items alongside `disableOptionWhen()`', function (): void {
+    Panel::make('admin')->pages([Page::make('settings')->content([
+        Form::make('form')->fillUsing(static fn (): array => ['members' => [
+            'a' => ['roles' => ['1', '2']],
+            'b' => ['roles' => ['2']],
+            'c' => ['roles' => []],
+        ]])->schema([
+            Repeater::make('members')->schema([
+                Select::make('roles')->multiple()
+                    ->options(['1' => 'Owner', '2' => 'Editor', '3' => 'Viewer', '4' => 'Guest'])
+                    ->disableOptionWhen(static fn (string $value): bool => $value === '4')
+                    ->disableOptionsWhenSelectedInSiblingRepeaterItems(),
+            ]),
+            Repeater::make('teams')->schema([Select::make('lead')->options(['1' => 'Owner'])->disableOptionsWhenSelectedInSiblingRepeaterItems()]),
+        ]),
+    ])])->register();
+
+    $page = $this->get('/admin/settings', ['X-Inertia' => 'true'])->assertOk();
+    // Only reordering leaves every item's sibling choices unchanged.
+    expect($page->json('props.page.schema.0.props.localItems.fields.members.mode'))->toBe('reorder')
+        ->and($page->json('props.page.schema.0.props.localItems.fields.teams.mode'))->toBe('reorder');
+
+    $items = $page->json('props.page.schema.0.schema.0.schema');
+    $disabled = array_map(static fn (array $item): array => array_values(array_map(
+        static fn (array $option): string => $option['value'],
+        array_filter($item['schema'][0]['props']['options'], static fn (array $option): bool => $option['disabled'] ?? false),
+    )), $items);
+
+    // An item's own choices stay enabled, even when a sibling shares them.
+    expect($disabled)->toBe([['4'], ['1', '4'], ['1', '2', '4']]);
+
+    $this->postJson('/admin/settings', ['component' => 'form', 'method' => 'submit', 'state' => [
+        'members' => ['a', 'b'], 'members.a.roles' => ['1'], 'members.b.roles' => ['1'],
+    ]])->assertOk()->assertJsonPath('errors', [
+        'members.a.roles' => 'The roles field has a duplicate value.',
+        'members.b.roles' => 'The roles field has a duplicate value.',
+    ]);
+});

@@ -1,0 +1,214 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Rector\Tests\PhpParser\Printer;
+
+use Iterator;
+use PhpParser\Comment;
+use PhpParser\Node;
+use PhpParser\Node\Arg;
+use PhpParser\Node\ArrayItem;
+use PhpParser\Node\Expr\Array_;
+use PhpParser\Node\Expr\MethodCall;
+use PhpParser\Node\Expr\Variable;
+use PhpParser\Node\Expr\Yield_;
+use PhpParser\Node\Scalar\String_;
+use PhpParser\Node\Stmt\Class_;
+use PhpParser\Node\Stmt\ClassMethod;
+use PhpParser\Node\Stmt\Expression;
+use PhpParser\Node\Stmt\Return_;
+use PhpParser\NodeTraverser;
+use PhpParser\NodeVisitor\CloningVisitor;
+use PHPUnit\Framework\Attributes\DataProvider;
+use Rector\Configuration\Option;
+use Rector\Configuration\Parameter\SimpleParameterProvider;
+use Rector\NodeTypeResolver\Node\AttributeKey;
+use Rector\PhpParser\Parser\RectorParser;
+use Rector\PhpParser\Printer\BetterStandardPrinter;
+use Rector\Testing\PHPUnit\AbstractLazyTestCase;
+
+final class BetterStandardPrinterTest extends AbstractLazyTestCase
+{
+    private BetterStandardPrinter $betterStandardPrinter;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+
+        $this->betterStandardPrinter = $this->make(BetterStandardPrinter::class);
+    }
+
+    public function testAddingCommentOnSomeNodesFail(): void
+    {
+        $methodCall = new MethodCall(new Variable('this'), 'run');
+
+        // cannot be on MethodCall, must be Expression
+        $methodCallExpression = new Expression($methodCall);
+        $methodCallExpression->setAttribute(AttributeKey::COMMENTS, [new Comment('// todo: fix')]);
+
+        $classMethod = new ClassMethod('run');
+        $classMethod->stmts = [$methodCallExpression];
+
+        $printed = str_replace("\n", PHP_EOL, $this->betterStandardPrinter->print($classMethod) . "\n");
+        $this->assertStringEqualsFile(
+            __DIR__ . '/Source/expected_code_with_non_stmt_placed_nested_comment.php.inc',
+            $printed
+        );
+    }
+
+    public function testKeepBlankLinesBetweenMethodsWhenImplementsRemoved(): void
+    {
+        $fileContent = <<<'PHP'
+<?php
+
+class SomeClass implements \SomeInterface
+{
+    public function first()
+    {
+    }
+
+    public function second()
+    {
+    }
+}
+PHP;
+
+        $printed = $this->printWithRemovedImplements($fileContent);
+
+        // the interface is gone...
+        $this->assertStringNotContainsString('implements', $printed);
+
+        // ...but the blank line between methods is kept
+        $this->assertStringContainsString("    }\n\n    public function second()", $printed);
+    }
+
+    public function testStringWithAddedComment(): void
+    {
+        $string = new String_('hey');
+        $string->setAttribute(AttributeKey::COMMENTS, [new Comment('// todo: fix')]);
+
+        $printed = str_replace("\n", PHP_EOL, $this->betterStandardPrinter->print($string) . "\n");
+        $this->assertStringEqualsFile(__DIR__ . '/Source/expected_code_with_comment.php.inc', $printed);
+    }
+
+    #[DataProvider('provideDataForDoubleSlashEscaping')]
+    public function testDoubleSlashEscaping(string $content, string $expectedOutput): void
+    {
+        $printed = $this->betterStandardPrinter->print(new String_($content));
+        $this->assertSame($expectedOutput, $printed);
+    }
+
+    /**
+     * @return Iterator<string[]>
+     */
+    public static function provideDataForDoubleSlashEscaping(): Iterator
+    {
+        yield ['Vendor\Name', "'Vendor\Name'"];
+        yield ['Vendor\\', "'Vendor\\\\'"];
+        yield ["Vendor'Name", "'Vendor\'Name'"];
+    }
+
+    #[DataProvider('provideDataForYield')]
+    public function testYield(Node $node, string $expectedPrintedNode): void
+    {
+        $printedNode = $this->betterStandardPrinter->print($node);
+        $this->assertSame($expectedPrintedNode, $printedNode);
+    }
+
+    public function testPerNodeNewlineOnFluentCallAttribute(): void
+    {
+        SimpleParameterProvider::setParameter(Option::NEW_LINE_ON_FLUENT_CALL, false);
+
+        $innerCall = new MethodCall(new Variable('foo'), 'bar');
+        $outerCall = new MethodCall($innerCall, 'baz');
+        $outerCall->setAttribute(AttributeKey::NEWLINE_ON_FLUENT_CALL, true);
+
+        $printed = $this->betterStandardPrinter->print($outerCall);
+        $this->assertSame('$foo->bar()' . "\n    ->baz()", $printed);
+    }
+
+    public function testNewlineOnFluentCallIndentsMultilineArgument(): void
+    {
+        SimpleParameterProvider::setParameter(Option::NEW_LINE_ON_FLUENT_CALL, false);
+
+        $innerItem = new MethodCall(new MethodCall(new Variable('rules'), 'string'), 'required');
+        $innerItem->setAttribute(AttributeKey::NEWLINE_ON_FLUENT_CALL, true);
+
+        $array = new Array_([new ArrayItem($innerItem, new String_('name'))]);
+        $array->setAttribute(AttributeKey::NEWLINED_ARRAY_PRINT, true);
+
+        $outerCall = new MethodCall(new MethodCall(new Variable('rules'), 'array'), 'each', [new Arg($array)]);
+        $outerCall->setAttribute(AttributeKey::NEWLINE_ON_FLUENT_CALL, true);
+
+        $returnedArray = new Array_([new ArrayItem($outerCall, new String_('items'))]);
+        $returnedArray->setAttribute(AttributeKey::NEWLINED_ARRAY_PRINT, true);
+
+        $return = new Return_($returnedArray);
+
+        $printed = $this->betterStandardPrinter->print($return);
+
+        $expected = <<<'PHP'
+return [
+    'items' => $rules->array()
+        ->each([
+            'name' => $rules->string()
+                ->required(),
+        ]),
+];
+PHP;
+
+        $this->assertSame(str_replace("\r\n", "\n", $expected), $printed);
+    }
+
+    public function testNoNewlineOnFluentCallWithoutAttribute(): void
+    {
+        SimpleParameterProvider::setParameter(Option::NEW_LINE_ON_FLUENT_CALL, false);
+
+        $innerCall = new MethodCall(new Variable('foo'), 'bar');
+        $outerCall = new MethodCall($innerCall, 'baz');
+
+        $printed = $this->betterStandardPrinter->print($outerCall);
+        $this->assertSame('$foo->bar()->baz()', $printed);
+    }
+
+    private function printWithRemovedImplements(string $fileContent): string
+    {
+        $rectorParser = $this->make(RectorParser::class);
+        $stmtsAndTokens = $rectorParser->parseFileContentToStmtsAndTokens($fileContent);
+
+        $oldStmts = $stmtsAndTokens->getStmts();
+        $tokens = $stmtsAndTokens->getTokens();
+
+        $nodeTraverser = new NodeTraverser(new CloningVisitor());
+        $newStmts = $nodeTraverser->traverse($oldStmts);
+
+        foreach ($newStmts as $newStmt) {
+            if ($newStmt instanceof Class_) {
+                $newStmt->implements = [];
+            }
+        }
+
+        $printed = $this->betterStandardPrinter->printFormatPreserving($newStmts, $oldStmts, $tokens);
+
+        return str_replace("\r\n", "\n", $printed);
+    }
+
+    /**
+     * @return Iterator<array<int, (Yield_|Expression|string)>>
+     */
+    public static function provideDataForYield(): Iterator
+    {
+        $yield = new Yield_(new String_('value'));
+        yield [$yield, "yield 'value'"];
+
+        yield [new Yield_(), 'yield'];
+
+        $expression = new Expression($yield);
+        yield [$expression, "yield 'value';"];
+
+        $assignedToYield = clone $yield;
+        $assignedToYield->setAttribute(AttributeKey::IS_ASSIGNED_TO, true);
+        yield [$assignedToYield, "(yield 'value')"];
+    }
+}

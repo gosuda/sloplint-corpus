@@ -1,0 +1,310 @@
+<?php
+
+namespace Filament;
+
+use Filament\Forms\Components\Field;
+use Filament\Forms\Components\Form;
+use Filament\Forms\Components\Item;
+use Filament\Schemas\Columns;
+use Filament\Schemas\Components\Component;
+use Filament\Schemas\Components\Text;
+use Filament\Schemas\Concerns\HasSubject;
+use Filament\Schemas\Contracts\HasDisplayItems;
+use Filament\Schemas\DisplayItems;
+use Filament\Schemas\Slot;
+use Filament\Schemas\Tree;
+use Illuminate\Contracts\Support\Htmlable;
+use LogicException;
+
+class Schema
+{
+    use HasSubject;
+
+    /** @var list<Component> */
+    protected array $components = [];
+
+    /** @var array<string, int> */
+    protected array $columns = [];
+
+    protected bool $hasGap = true;
+
+    protected bool $isDense = false;
+
+    protected ?Alignment $alignment = null;
+
+    protected ?bool $isFromState = null;
+
+    protected ?bool $isLabelInline = null;
+
+    public static function make(): static
+    {
+        return app(static::class);
+    }
+
+    /** @param list<Component | string | Htmlable> | self | Component | string | Htmlable $components */
+    public static function start(array | self | Component | string | Htmlable $components): self
+    {
+        return static::aligned($components, Alignment::Start);
+    }
+
+    /** @param list<Component | string | Htmlable> | self | Component | string | Htmlable $components */
+    public static function center(array | self | Component | string | Htmlable $components): self
+    {
+        return static::aligned($components, Alignment::Center);
+    }
+
+    /** @param list<Component | string | Htmlable> | self | Component | string | Htmlable $components */
+    public static function end(array | self | Component | string | Htmlable $components): self
+    {
+        return static::aligned($components, Alignment::End);
+    }
+
+    /** @param list<Component | string | Htmlable> | self | Component | string | Htmlable $components */
+    public static function between(array | self | Component | string | Htmlable $components): self
+    {
+        return static::aligned($components, Alignment::Between);
+    }
+
+    /** @param list<Component | string | Htmlable> | self | Component | string | Htmlable $components */
+    protected static function aligned(array | self | Component | string | Htmlable $components, Alignment $alignment): self
+    {
+        $schema = $components instanceof self ? clone $components : static::make()->components(Slot::toContentComponents($components));
+        $schema->alignment = $alignment;
+
+        return $schema;
+    }
+
+    /** @param list<Component | string | Htmlable> $components */
+    public function components(array $components): static
+    {
+        $this->components = array_map(
+            static fn (Component | string | Htmlable $component): Component => $component instanceof Component ? $component : Text::make($component),
+            $components,
+        );
+
+        return $this;
+    }
+
+    /** @return list<Component> */
+    public function getComponents(): array
+    {
+        return $this->components;
+    }
+
+    /** @param array<string, int> | int $columns */
+    public function columns(array | int $columns = 2): static
+    {
+        $this->columns = Columns::merge($this->columns, $columns);
+
+        return $this;
+    }
+
+    /** @return array<string, int> */
+    public function getColumns(): array
+    {
+        return $this->columns;
+    }
+
+    public function fromState(?bool $condition = true): static
+    {
+        $this->isFromState = $condition;
+
+        return $this;
+    }
+
+    /** @internal */
+    public function supportsLocalItems(): bool
+    {
+        return static::class === self::class && $this->subjectBinding === null;
+    }
+
+    public function inlineLabel(?bool $condition = true): static
+    {
+        $this->isLabelInline = $condition;
+
+        return $this;
+    }
+
+    /** @internal */
+    public function scopeContext(Context $context, string $address, string $container, ?Item $item = null): Context
+    {
+        if ($this->subjectBinding !== null) {
+            $source = $context->at(clone $context->state, $container);
+
+            if ($item !== null) {
+                $source = $source->withItem((string) $item->getKey(), $item->index);
+            }
+
+            $bound = $this->subjectBinding->resolve($source, 'schema:' . $address);
+            $context = $context->withSubjectScope($bound->getSubjectScope());
+        } elseif ($this->isFromState === null && $this->isLabelInline === null) {
+            return $context;
+        }
+
+        $parent = $context->getEntryScope();
+        $inherited = $this->subjectBinding === null ? $parent : null;
+
+        return $context->withEntryScope([
+            'fromState' => $this->isFromState ?? $inherited['fromState'] ?? false,
+            'path' => $inherited['path'] ?? '',
+            'inlineLabel' => $this->isLabelInline ?? $parent['inlineLabel'] ?? false,
+        ]);
+    }
+
+    public function gap(bool $condition = true): static
+    {
+        $this->hasGap = $condition;
+
+        return $this;
+    }
+
+    public function hasGap(): bool
+    {
+        return $this->hasGap;
+    }
+
+    public function dense(bool $condition = true): static
+    {
+        $this->isDense = $condition;
+
+        return $this;
+    }
+
+    public function isDense(): bool
+    {
+        return $this->isDense;
+    }
+
+    /**
+     * @internal
+     *
+     * @return array{schemaLayout?: array{columns?: array<string, int>, gap?: string, alignment?: string}}
+     */
+    public function getLayoutProps(): array
+    {
+        $layout = [];
+
+        if ($this->alignment !== null) {
+            $layout['alignment'] = $this->alignment->value;
+        }
+
+        if (($columns = $this->getColumns()) !== []) {
+            $layout['columns'] = $columns;
+        }
+
+        if (! $this->hasGap()) {
+            $layout['gap'] = 'none';
+        } elseif ($this->isDense()) {
+            $layout['gap'] = 'compact';
+        }
+
+        return $layout === [] ? [] : ['schemaLayout' => $layout];
+    }
+
+    /**
+     * @internal
+     *
+     * @param  list<Component | string | Htmlable> | self  $schema
+     * @param  array<string, int> | null  $columns  Normalized column overrides.
+     */
+    public static function from(array | self $schema, ?array $columns = null, ?bool $hasGap = null, ?bool $isDense = null): self
+    {
+        $schema = $schema instanceof self ? clone $schema : static::make()->components($schema);
+        $schema->columns = $columns ?? $schema->columns;
+        $schema->hasGap = $hasGap ?? $schema->hasGap;
+        $schema->isDense = $isDense ?? $schema->isDense;
+
+        return $schema;
+    }
+
+    /**
+     * @internal
+     *
+     * @param  list<Component | string | Htmlable> | self  $schema
+     */
+    public static function forConfiguration(array | self $schema): self
+    {
+        $schema = static::from($schema);
+        $schema->components = array_map(static fn (Component $component): Component => $component->copyForConfiguration(), $schema->components);
+
+        return $schema;
+    }
+
+    /**
+     * @param  list<Component | string | Htmlable> | self  $components
+     * @return list<array<string, mixed>>
+     */
+    public static function render(array | self $components, Context $context): array
+    {
+        return new Tree($components, $context, $context->state)->render($context, $context->state);
+    }
+
+    /**
+     * Checks static schemas without evaluating request callbacks.
+     *
+     * @param  list<Component | string | Htmlable> | self  $components
+     */
+    public static function validate(array | self $components): void
+    {
+        $keys = [];
+        static::validateComponents(static::from($components)->getComponents(), '', $keys);
+    }
+
+    /**
+     * @param  list<Component>  $components
+     * @param  array<string, true>  $keys
+     */
+    protected static function validateComponents(array $components, string $parentKey, array &$keys, bool $displayOnly = false, bool $direct = false): void
+    {
+        foreach ($components as $component) {
+            DisplayItems::validateComponent($component, $displayOnly);
+            $component->validate();
+            $component->getUpload()?->validate();
+            $component->validateFixedSchema();
+
+            foreach ($component->getSurfaces() as $surface) {
+                $surface->validate($component);
+            }
+
+            $key = static::absoluteKey($parentKey, $component->getKey());
+            static::checkKey($component->getKey() !== null && $component->getKey() !== '' ? $key : '', $keys);
+
+            if ($direct) {
+                Form::validateDirectComponent($component, $key);
+            }
+
+            static::validateComponents($component->getSlots(), $key, $keys, $displayOnly, $direct);
+
+            if ($component instanceof HasDisplayItems) {
+                // Each item gets its own key namespace, even when its owner has no key.
+                $itemKeys = [];
+                static::validateComponents($component->getSchema()->getComponents(), '', $itemKeys, displayOnly: true);
+            } elseif ($component instanceof Field && ($schema = $component->getItemSchema()) !== null) {
+                static::validateComponents($schema->getComponents(), $key . '.*', $keys);
+            } elseif ($component instanceof Form) {
+                static::validateComponents($component->getSchemaWithActions()->getComponents(), $key, $keys, $displayOnly, $component->shouldSubmitDirectly());
+            } else {
+                static::validateComponents($component->getSchema()->getComponents(), $key, $keys, $displayOnly, $direct);
+            }
+        }
+    }
+
+    protected static function absoluteKey(string $parent, ?string $key): string
+    {
+        return implode('.', array_filter([$parent, $key], static fn (?string $part): bool => $part !== null && $part !== ''));
+    }
+
+    /** @param array<string, true> $keys */
+    protected static function checkKey(string $key, array &$keys): void
+    {
+        if ($key === '') {
+            return;
+        }
+
+        if (isset($keys[$key])) {
+            throw new LogicException("More than one component has the key [{$key}]. Give one of them another key.");
+        }
+
+        $keys[$key] = true;
+    }
+}

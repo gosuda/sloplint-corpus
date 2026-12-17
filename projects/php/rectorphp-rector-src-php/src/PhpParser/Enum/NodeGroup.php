@@ -1,0 +1,83 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Rector\PhpParser\Enum;
+
+use PhpParser\Node;
+use PhpParser\Node\Expr\Closure;
+use PhpParser\Node\Stmt\Block;
+use PhpParser\Node\Stmt\Case_;
+use PhpParser\Node\Stmt\Catch_;
+use PhpParser\Node\Stmt\ClassMethod;
+use PhpParser\Node\Stmt\Declare_;
+use PhpParser\Node\Stmt\Do_;
+use PhpParser\Node\Stmt\Else_;
+use PhpParser\Node\Stmt\ElseIf_;
+use PhpParser\Node\Stmt\Finally_;
+use PhpParser\Node\Stmt\For_;
+use PhpParser\Node\Stmt\Foreach_;
+use PhpParser\Node\Stmt\Function_;
+use PhpParser\Node\Stmt\If_;
+use PhpParser\Node\Stmt\Namespace_;
+use PhpParser\Node\Stmt\TryCatch;
+use PhpParser\Node\Stmt\While_;
+use Rector\PhpParser\Node\FileNode;
+
+final class NodeGroup
+{
+    /**
+     * These nodes have Stmt[] $stmts iterable public property
+     *
+     * If https://github.com/nikic/PHP-Parser/pull/1113 gets merged, can replace those.
+     *
+     * @var array<class-string<Node>>
+     */
+    public const array STMTS_AWARE = [
+        Block::class,
+        Closure::class,
+        Case_::class,
+        Catch_::class,
+        ClassMethod::class,
+        Do_::class,
+        Else_::class,
+        ElseIf_::class,
+        Finally_::class,
+        For_::class,
+        Foreach_::class,
+        Function_::class,
+        If_::class,
+        Namespace_::class,
+        TryCatch::class,
+        While_::class,
+        FileNode::class,
+        Declare_::class,
+    ];
+
+    public static function isStmtAwareNode(Node $node): bool
+    {
+        // native instanceof instead of array_any() over STMTS_AWARE - avoids the per-element
+        // closure call and dynamic instanceof on this hot traversal path; subclass semantics kept
+        return match (true) {
+            $node instanceof Block,
+            $node instanceof Closure,
+            $node instanceof Case_,
+            $node instanceof Catch_,
+            $node instanceof ClassMethod,
+            $node instanceof Do_,
+            $node instanceof Else_,
+            $node instanceof ElseIf_,
+            $node instanceof Finally_,
+            $node instanceof For_,
+            $node instanceof Foreach_,
+            $node instanceof Function_,
+            $node instanceof If_,
+            $node instanceof Namespace_,
+            $node instanceof TryCatch,
+            $node instanceof While_,
+            $node instanceof FileNode,
+            $node instanceof Declare_ => true,
+            default => false,
+        };
+    }
+}

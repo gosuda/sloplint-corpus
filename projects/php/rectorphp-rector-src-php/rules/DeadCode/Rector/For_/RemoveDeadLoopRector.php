@@ -1,0 +1,222 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Rector\DeadCode\Rector\For_;
+
+use PhpParser\Node;
+use PhpParser\Node\Expr;
+use PhpParser\Node\Expr\Assign;
+use PhpParser\Node\Expr\AssignOp;
+use PhpParser\Node\Expr\AssignRef;
+use PhpParser\Node\Expr\PostDec;
+use PhpParser\Node\Expr\PostInc;
+use PhpParser\Node\Expr\PreDec;
+use PhpParser\Node\Expr\PreInc;
+use PhpParser\Node\Expr\Variable;
+use PhpParser\Node\Stmt\Do_;
+use PhpParser\Node\Stmt\For_;
+use PhpParser\Node\Stmt\Foreach_;
+use PhpParser\Node\Stmt\While_;
+use Rector\DeadCode\SideEffect\SideEffectNodeDetector;
+use Rector\NodeManipulator\StmtsManipulator;
+use Rector\PhpParser\Enum\NodeGroup;
+use Rector\PhpParser\Node\BetterNodeFinder;
+use Rector\Rector\AbstractRector;
+use Rector\RuleDoc\CodeSample\CodeSample;
+use Rector\RuleDoc\RuleDefinition;
+
+/**
+ * @see \Rector\Tests\DeadCode\Rector\For_\RemoveDeadLoopRector\RemoveDeadLoopRectorTest
+ */
+final class RemoveDeadLoopRector extends AbstractRector
+{
+    /**
+     * @var array<class-string<Expr>>
+     */
+    private const array STATE_CHANGE_NODE_TYPES = [
+        Assign::class,
+        AssignOp::class,
+        AssignRef::class,
+        PreInc::class,
+        PostInc::class,
+        PreDec::class,
+        PostDec::class,
+    ];
+
+    public function __construct(
+        private readonly SideEffectNodeDetector $sideEffectNodeDetector,
+        private readonly BetterNodeFinder $betterNodeFinder,
+        private readonly StmtsManipulator $stmtsManipulator
+    ) {
+    }
+
+    public function getRuleDefinition(): RuleDefinition
+    {
+        return new RuleDefinition(
+            'Remove loop with no body',
+            [
+                new CodeSample(
+                    <<<'CODE_SAMPLE'
+class SomeClass
+{
+    public function run($values)
+    {
+        for ($i=1; $i<count($values); ++$i) {
+        }
+    }
+}
+CODE_SAMPLE
+                    ,
+                    <<<'CODE_SAMPLE'
+class SomeClass
+{
+    public function run($values)
+    {
+    }
+}
+CODE_SAMPLE
+                ),
+            ]
+        );
+    }
+
+    /**
+     * @return array<class-string<Node>>
+     */
+    public function getNodeTypes(): array
+    {
+        return NodeGroup::STMTS_AWARE;
+    }
+
+    /**
+     * @param StmtsAware $node
+     */
+    public function refactor(Node $node): ?Node
+    {
+        if ($node->stmts === null) {
+            return null;
+        }
+
+        $hasChanged = false;
+        foreach ($node->stmts as $key => $stmt) {
+            if (! $stmt instanceof Do_ && ! $stmt instanceof For_ && ! $stmt instanceof Foreach_ && ! $stmt instanceof While_) {
+                continue;
+            }
+
+            if (! $this->isDeadLoop($stmt)) {
+                continue;
+            }
+
+            if ($this->isLoopVariableUsedInNextStmt($stmt, $node, $key)) {
+                continue;
+            }
+
+            unset($node->stmts[$key]);
+            $hasChanged = true;
+        }
+
+        if ($hasChanged) {
+            return $node;
+        }
+
+        return null;
+    }
+
+    private function isDeadLoop(Do_|For_|Foreach_|While_ $loop): bool
+    {
+        if ($loop->stmts !== []) {
+            return false;
+        }
+
+        if ($loop instanceof Do_ || $loop instanceof While_) {
+            if ($this->hasStateChange([$loop->cond])) {
+                return false;
+            }
+
+            $exprs = [$loop->cond];
+        } elseif ($loop instanceof For_) {
+            if ($this->hasStateChange($loop->cond)) {
+                return false;
+            }
+
+            $exprs = [...$loop->init, ...$loop->cond, ...$loop->loop];
+        } else {
+            // iterating a generator or an Iterator runs its code
+            if (! $this->getNativeType($loop->expr)->isArray()->yes()) {
+                return false;
+            }
+
+            $exprs = [$loop->expr, $loop->valueVar];
+        }
+
+        foreach ($exprs as $expr) {
+            if ($expr instanceof Assign) {
+                $expr = $expr->expr;
+            }
+
+            if ($this->sideEffectNodeDetector->detect($expr)) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * The loop can be used to find the last item or the first matching position, e.g.
+     * for ($i = 0; $text[$i] === ' '; ++$i) {}
+     *
+     * @param StmtsAware $stmtsAware
+     */
+    private function isLoopVariableUsedInNextStmt(
+        Do_|For_|Foreach_|While_ $loop,
+        Node $stmtsAware,
+        int $key
+    ): bool {
+        foreach ($this->resolveChangedVariables($loop) as $variable) {
+            $variableName = $this->getName($variable);
+
+            // dynamic variable, we can't tell
+            if ($variableName === null) {
+                return true;
+            }
+
+            if ($this->stmtsManipulator->isVariableUsedInNextStmt($stmtsAware, $key + 1, $variableName)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * @return Variable[]
+     */
+    private function resolveChangedVariables(Do_|For_|Foreach_|While_ $loop): array
+    {
+        if ($loop instanceof Foreach_) {
+            $changedExprs = array_filter([$loop->keyVar, $loop->valueVar]);
+        } elseif ($loop instanceof For_) {
+            /** @var array<Assign|AssignOp|AssignRef|PreInc|PostInc|PreDec|PostDec> $stateChanges */
+            $stateChanges = $this->betterNodeFinder->findInstancesOf(
+                [...$loop->init, ...$loop->loop],
+                self::STATE_CHANGE_NODE_TYPES
+            );
+            $changedExprs = array_map(static fn (Expr $expr): Expr => $expr->var, $stateChanges);
+        } else {
+            // condition without any change
+            return [];
+        }
+
+        return $this->betterNodeFinder->findInstanceOf($changedExprs, Variable::class);
+    }
+
+    /**
+     * @param Expr[] $exprs
+     */
+    private function hasStateChange(array $exprs): bool
+    {
+        return $this->betterNodeFinder->hasInstancesOf($exprs, self::STATE_CHANGE_NODE_TYPES);
+    }
+}

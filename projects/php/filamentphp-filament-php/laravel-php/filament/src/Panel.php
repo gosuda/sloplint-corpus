@@ -1,0 +1,393 @@
+<?php
+
+namespace Filament;
+
+use BackedEnum;
+use Filament\Auth\Pages\AuthPage;
+use Filament\Http\AuthenticatePanel;
+use Filament\Http\MethodController;
+use Filament\Http\PageController;
+use Filament\Navigation\NavigationGroup;
+use Filament\Panel\Concerns\HasAuth;
+use Illuminate\Http\RedirectResponse;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Route;
+use Inertia\Inertia;
+use Inertia\Response;
+use LogicException;
+use UnitEnum;
+
+class Panel
+{
+    use HasAuth;
+
+    protected string $path;
+
+    protected ?string $brandName = null;
+
+    protected string $viteTheme = 'node_modules/@filament-hq/ui/core/theme.css';
+
+    protected string $middlewareGroup = 'web';
+
+    /** @var list<string> */
+    protected array $middleware = [];
+
+    /** @var list<Page> */
+    protected array $pages;
+
+    /** @var array<string, Resources\Resource> */
+    protected array $resources = [];
+
+    /** @var array<string | int, NavigationGroup | string> */
+    protected array $navigationGroups = [];
+
+    public function __construct(protected string $id)
+    {
+        $this->path = '/' . trim($id, '/');
+        $this->pages([Page::make('dashboard')]);
+    }
+
+    public static function make(string $id): static
+    {
+        return app(static::class, ['id' => $id]);
+    }
+
+    public function getId(): string
+    {
+        return $this->id;
+    }
+
+    /** @internal */
+    public static function fromRequest(Request $request): self
+    {
+        /** @var string $id */
+        $id = $request->route('filamentPanel');
+        /** @var self $panel */
+        $panel = app('filament.panels.' . $id);
+
+        return $panel;
+    }
+
+    public function path(string $path): static
+    {
+        $this->path = '/' . trim($path, '/');
+
+        return $this;
+    }
+
+    public function brandName(?string $brandName): static
+    {
+        $this->brandName = $brandName;
+
+        return $this;
+    }
+
+    public function viteTheme(string $path): static
+    {
+        $this->viteTheme = $path;
+
+        return $this;
+    }
+
+    public function middlewareGroup(string $middlewareGroup): static
+    {
+        $this->middlewareGroup = $middlewareGroup;
+
+        return $this;
+    }
+
+    /** @param list<string> $middleware */
+    public function middleware(array $middleware): static
+    {
+        $this->middleware = [...$this->middleware, ...$middleware];
+
+        return $this;
+    }
+
+    /** @param list<Page | class-string<Page>> $pages */
+    public function pages(array $pages): static
+    {
+        $this->pages = array_map(static function (Page | string $page): Page {
+            if (is_string($page) && ! is_a($page, AuthPage::class, true)) {
+                $page = app($page);
+            }
+
+            if (is_string($page) || $page instanceof AuthPage) {
+                throw new LogicException('Register account pages using their authentication methods instead of `pages()`.');
+            }
+
+            return $page;
+        }, $pages);
+
+        return $this;
+    }
+
+    /** @param list<Resources\Resource | class-string<Resources\Resource>> $resources */
+    public function resources(array $resources): static
+    {
+        foreach ($resources as $resource) {
+            $resource = is_string($resource) ? app($resource) : $resource;
+            $slug = $resource->getSlug();
+
+            if (isset($this->resources[$slug])) {
+                throw new LogicException("Panel [{$this->id}] has more than one resource with the slug [{$slug}].");
+            }
+
+            $resource->lockSlug($slug);
+            $this->resources[$slug] = $resource;
+        }
+
+        return $this;
+    }
+
+    public function getResource(string $slug): Resources\Resource
+    {
+        $resource = $this->resources[$slug] ?? throw new LogicException("Panel [{$this->id}] has no resource with the slug [{$slug}].");
+
+        if ($resource->getSlug() !== $slug) {
+            throw new LogicException("The slug of resource [{$slug}] changed after registration.");
+        }
+
+        return $resource;
+    }
+
+    public function register(): void
+    {
+        if (app()->bound('filament.panels.' . $this->id)) {
+            throw new LogicException("More than one panel has the ID [{$this->id}]. Give one of them another ID.");
+        }
+
+        $slugs = $this->validateAuth();
+
+        foreach ($this->pages as $page) {
+            if (isset($slugs[$page->getSlug()])) {
+                throw new LogicException("Panel [{$this->id}] has more than one page with the slug [{$page->getSlug()}].");
+            }
+
+            $slugs[$page->getSlug()] = true;
+            $page->validate();
+        }
+
+        app()->instance('filament.panels.' . $this->id, $this);
+
+        if (app()->routesAreCached()) {
+            return;
+        }
+
+        $middleware = [$this->middlewareGroup, ...$this->middleware];
+
+        if (isset($this->authPages['login'])) {
+            Route::middleware($middleware)->prefix($this->path)->name('filament.' . $this->id . '.auth.')->group($this->registerAuthRoutes(...));
+        }
+
+        if ($this->canAccessPanel !== null) {
+            $middleware[] = AuthenticatePanel::class;
+        }
+
+        Route::middleware($middleware)
+            ->name('filament.' . $this->id)
+            ->group(function (): void {
+                if ($this->pages !== []) {
+                    // Like Classic, the panel's path goes to the first navigation item.
+                    $first = $this->url($this->getNavigation()[0]['pages'][0] ?? $this->pages[0]);
+                    Route::get($this->path, static fn (): RedirectResponse => app(RedirectResponse::class, ['url' => $first]))
+                        ->defaults('filamentPanel', $this->id)
+                        ->name('.home');
+                }
+
+                foreach ($this->pages as $page) {
+                    Route::get($this->url($page), PageController::class)
+                        ->defaults('filamentPanel', $this->id)
+                        ->defaults('filamentPage', $page->getSlug())
+                        ->name('.pages.' . $page->getSlug());
+
+                    Route::post($this->url($page), MethodController::class)
+                        ->defaults('filamentPanel', $this->id)
+                        ->defaults('filamentPage', $page->getSlug())
+                        ->name('.pages.' . $page->getSlug() . '.methods');
+                }
+            });
+    }
+
+    public function render(Request $request, string $slug): Response
+    {
+        $page = $this->getPage($slug);
+
+        return $this->renderPage($request, $page, $this->pageUrl($request, $page), $this->getProps($page));
+    }
+
+    /** @internal */
+    public function pageUrl(Request $request, Page $page): string
+    {
+        $query = $request->getQueryString();
+
+        return $this->url($page) . ($query === null ? '' : '?' . $query);
+    }
+
+    /** @param array<string, mixed> $panel */
+    protected function renderPage(Request $request, Page $page, string $url, array $panel): Response
+    {
+        return Inertia::render('filament/Page', [
+            'panel' => $panel,
+            'page' => $page->getProps(app(Context::class, ['request' => $request]), $url),
+        ])->withViewData('filament', [
+            'theme' => $this->viteTheme,
+            'page' => 'node_modules/@filament-hq/ui/react/pages/page.tsx',
+        ]);
+    }
+
+    protected function url(Page $page): string
+    {
+        return rtrim($this->path, '/') . '/' . $page->getSlug();
+    }
+
+    public function getPage(string $slug): Page
+    {
+        foreach ($this->pages as $page) {
+            if ($page->getSlug() === $slug) {
+                return $page;
+            }
+        }
+
+        abort(404);
+    }
+
+    public function getBrandName(): string
+    {
+        return filled($this->brandName) ? $this->brandName : config()->string('app.name');
+    }
+
+    /** @param array<string | int, NavigationGroup | string> | class-string<UnitEnum> $groups */
+    public function navigationGroups(array | string $groups): static
+    {
+        if (is_string($groups)) {
+            if (! enum_exists($groups)) {
+                throw new LogicException("Enum class [{$groups}] does not exist for navigation groups.");
+            }
+
+            $groups = array_combine(
+                array_map(static fn (UnitEnum $case): string => $case->name, $groups::cases()),
+                array_map(NavigationGroup::fromEnum(...), $groups::cases()),
+            );
+        }
+
+        $this->navigationGroups = [...$this->navigationGroups, ...$groups];
+
+        return $this;
+    }
+
+    /** @return array<string | int, NavigationGroup | string> */
+    public function getNavigationGroups(): array
+    {
+        return $this->navigationGroups;
+    }
+
+    /**
+     * The groups of pages in the navigation, ungrouped pages first, as Classic orders them.
+     *
+     * @return list<array{label: ?string, icon: string | BackedEnum | null, pages: non-empty-list<Page>}>
+     */
+    public function getNavigation(): array
+    {
+        $pages = array_values(array_filter($this->pages, static fn (Page $page): bool => $page->shouldRegisterNavigation()));
+        // Pages without a sort count as -1, and equal sorts keep their registration order.
+        usort($pages, static fn (Page $first, Page $second): int => ($first->getNavigationSort() ?? -1) <=> ($second->getNavigationSort() ?? -1));
+
+        $registered = $this->getNavigationGroups();
+        $groups = [];
+
+        foreach ($pages as $page) {
+            $group = $page->getNavigationGroup();
+            // Prefixed keys stay strings, so numeric labels aren't renumbered.
+            $key = 'group:' . ($group instanceof UnitEnum ? $group::class . '::' . $group->name : ($group ?? ''));
+            $groups[$key] ??= $this->resolveNavigationGroup($group, $registered);
+            $groups[$key]['pages'][] = $page;
+        }
+
+        $groups = array_values($groups);
+        // Stable, so groups with the same position keep the order of their first page.
+        usort($groups, static fn (array $first, array $second): int => $first['sort'] <=> $second['sort']);
+
+        return array_map(static fn (array $group): array => [
+            'label' => $group['label'],
+            'icon' => $group['icon'],
+            'pages' => $group['pages'],
+        ], $groups);
+    }
+
+    /**
+     * @param  array<string | int, NavigationGroup | string>  $registered
+     * @return array{label: ?string, icon: string | BackedEnum | null, sort: int, pages: list<Page>}
+     */
+    protected function resolveNavigationGroup(string | UnitEnum | null $group, array $registered): array
+    {
+        if ($group === null) {
+            return ['label' => null, 'icon' => null, 'sort' => -1, 'pages' => []];
+        }
+
+        $name = $group instanceof UnitEnum ? $group->name : $group;
+        $position = 0;
+        $match = null;
+
+        // Like Classic, a group matches a `navigationGroups()` entry by its key, a string entry, or its label.
+        foreach ($registered as $key => $entry) {
+            if ($key === $name || $entry === $name || ($entry instanceof NavigationGroup && $entry->getLabel() === $name)) {
+                $match = $entry;
+
+                break;
+            }
+
+            $position++;
+        }
+
+        $fallback = $group instanceof UnitEnum ? NavigationGroup::fromEnum($group) : NavigationGroup::make($name);
+        $resolved = $match instanceof NavigationGroup ? $match : $fallback;
+
+        if ($group instanceof UnitEnum) {
+            // Like Classic, enum groups follow the order of their cases.
+            $sort = array_search($group, $group::cases(), strict: true);
+        } else {
+            $sort = $match === null ? count($registered) : $position;
+        }
+
+        return [
+            'label' => $resolved->getLabel() ?? $name,
+            'icon' => $resolved->getIcon(),
+            'sort' => (int) $sort,
+            'pages' => [],
+        ];
+    }
+
+    /** @return array<string, mixed> */
+    public function getProps(?Page $current, bool $showActions = true): array
+    {
+        $navigation = $current === null ? [] : array_map(fn (array $group): array => [
+            ...($group['label'] === null ? [] : ['label' => $group['label']]),
+            ...($group['icon'] === null ? [] : ['icon' => static::serializeIcon($group['icon'])]),
+            'items' => array_map(function (Page $page) use ($current): array {
+                $active = $page === $current;
+                $icon = $active ? $page->getActiveNavigationIcon() : $page->getNavigationIcon();
+
+                return [
+                    'label' => $page->getNavigationLabel(),
+                    'url' => $this->url($page),
+                    ...($icon === null ? [] : ['icon' => static::serializeIcon($icon)]),
+                    'active' => $active,
+                ];
+            }, $group['pages']),
+        ], $this->getNavigation());
+
+        return [
+            'id' => $this->id,
+            'path' => $this->path,
+            'brandName' => $this->getBrandName(),
+            ...($showActions && $this->logoutAction ? ['actions' => Schema::render([$this->logoutAction], app(Context::class))] : []),
+            'navigation' => $navigation,
+        ];
+    }
+
+    protected static function serializeIcon(string | BackedEnum $icon): string
+    {
+        return $icon instanceof BackedEnum ? (string) $icon->value : $icon;
+    }
+}

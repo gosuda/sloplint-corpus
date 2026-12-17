@@ -1,0 +1,275 @@
+<?php
+
+declare(strict_types=1);
+
+/**
+ * This file is part of phpDocumentor.
+ *
+ * For the full copyright and license information, please view the LICENSE
+ * file that was distributed with this source code.
+ *
+ * @link https://phpdoc.org
+ */
+
+namespace phpDocumentor\Descriptor;
+
+use phpDocumentor\Descriptor\DocBlock\DescriptionDescriptor;
+use phpDocumentor\Descriptor\Validation\Error;
+use phpDocumentor\Reflection\DocBlock\Description;
+use phpDocumentor\Reflection\Fqsen;
+use phpDocumentor\Reflection\Location;
+use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\TestCase;
+use Prophecy\PhpUnit\ProphecyTrait;
+
+/**
+ * Tests the functionality for the DescriptorAbstract class.
+ */
+#[CoversClass(DescriptorAbstract::class)]
+class DescriptorAbstractTest extends TestCase
+{
+    use ProphecyTrait;
+
+    /** @var DescriptorAbstract $fixture */
+    protected $fixture;
+
+    /**
+     * Creates a new mocked fixture object.
+     */
+    protected function setUp(): void
+    {
+        $this->fixture = new TestSubjectDescriptor();
+    }
+
+    public function testInitialize(): void
+    {
+        $mock = $this->getMockBuilder(DescriptorAbstract::class)
+            ->disableOriginalConstructor()
+            ->getMock();
+        $mock->expects($this->once())->method('setTags')->with(new Collection());
+        $mock->expects($this->once())->method('setErrors')->with(new Collection());
+        $mock->__construct();
+    }
+
+    public function testSettingAndGettingFullyQualifiedStructuralElementName(): void
+    {
+        self::assertSame(null, $this->fixture->getFullyQualifiedStructuralElementName());
+
+        $this->fixture->setFullyQualifiedStructuralElementName(new Fqsen('\phpDocumentor'));
+
+        self::assertSame('\phpDocumentor', (string) $this->fixture->getFullyQualifiedStructuralElementName());
+    }
+
+    public function testSettingAndGettingName(): void
+    {
+        self::assertSame('', $this->fixture->getName());
+
+        $this->fixture->setName('name');
+
+        self::assertSame('name', $this->fixture->getName());
+    }
+
+    public function testSettingAndGettingNamespace(): void
+    {
+        self::assertEquals('', $this->fixture->getNamespace());
+
+        $mock = new NamespaceDescriptor();
+
+        $this->fixture->setNamespace($mock);
+
+        self::assertSame($mock, $this->fixture->getNamespace());
+    }
+
+    public function testSettingAndGettingSummary(): void
+    {
+        self::assertSame('', $this->fixture->getSummary());
+
+        $this->fixture->setSummary('summary');
+
+        self::assertSame('summary', $this->fixture->getSummary());
+    }
+
+    public function testSummaryInheritsWhenNoneIsPresent(): void
+    {
+        // Arrange
+        $summary = 'This is a summary';
+        $parent = new TestSubjectDescriptor();
+        $parent->setSummary($summary);
+
+        $this->fixture->setSummary('');
+        $this->fixture->setParent($parent);
+
+        // Act
+        $result = $this->fixture->getSummary();
+
+        // Assert
+        self::assertSame($summary, $result);
+    }
+
+    public function testSettingAndGettingDescription(): void
+    {
+        $description = new DescriptionDescriptor(new Description(''), []);
+        self::assertEquals($description, $this->fixture->getDescription());
+        self::assertNotSame($description, $this->fixture->getDescription());
+
+        $description = new DescriptionDescriptor(new Description('description'), []);
+        $this->fixture->setDescription($description);
+
+        self::assertSame($description, $this->fixture->getDescription());
+    }
+
+    public function testWhenDescriptionIsNullParentDescriptionIsInherited(): void
+    {
+        $parent = new TestSubjectDescriptor();
+        $description = new DescriptionDescriptor(new Description('parent'), []);
+        $parent->setDescription($description);
+        $this->fixture->setParent($parent);
+
+        self::assertSame($description, $this->fixture->getDescription());
+    }
+
+    public function testSettingAndGettingPackage(): void
+    {
+        $package = new PackageDescriptor();
+        self::assertNull($this->fixture->getPackage());
+
+        $this->fixture->setPackage($package);
+
+        self::assertSame($package, $this->fixture->getPackage());
+    }
+
+    public function testGetAuthor(): void
+    {
+        $mock = new TestSubjectDescriptor();
+
+        $author = new Collection(['author']);
+
+        $collection = new Collection();
+        $collection->offsetSet('author', $author);
+
+        $mock->setTags($collection);
+        self::assertSame($author, $mock->getAuthor());
+    }
+
+    public function testGetVersion(): void
+    {
+        $mock = new TestSubjectDescriptor();
+
+        $version = new Collection(['version']);
+
+        $collection = new Collection();
+        $collection->offsetSet('version', $version);
+
+        $mock->setTags($collection);
+        self::assertSame($version, $mock->getVersion());
+    }
+
+    public function testGetCopyRight(): void
+    {
+        $mock = new TestSubjectDescriptor();
+
+        $copyright = new Collection(['copyright']);
+
+        $collection = new Collection();
+        $collection->offsetSet('copyright', $copyright);
+
+        $mock->setTags($collection);
+        self::assertSame($copyright, $mock->getCopyright());
+    }
+
+    public function testSettingAndGettingLocation(): void
+    {
+        self::assertNull($this->fixture->getFile());
+        self::assertSame(0, $this->fixture->getLine());
+
+        $startLocation = new Location(5, 100);
+        $this->fixture->setLocation(new FileDescriptor('path'), $startLocation);
+
+        self::assertInstanceOf(FileDescriptor::class, $this->fixture->getFile());
+        self::assertSame($startLocation, $this->fixture->getStartLocation());
+    }
+
+    public function testSettingAndGettingStartLocation(): void
+    {
+        self::assertNull($this->fixture->getStartLocation());
+
+        $startLocation = new Location(10, 200);
+        $this->fixture->setStartLocation($startLocation);
+
+        self::assertSame($startLocation, $this->fixture->getStartLocation());
+    }
+
+    public function testSettingAndGettingEndLocation(): void
+    {
+        self::assertNull($this->fixture->getEndLocation());
+
+        $endLocation = new Location(99, 5200);
+        $this->fixture->setEndLocation($endLocation);
+
+        self::assertSame($endLocation, $this->fixture->getEndLocation());
+    }
+
+    public function testGetPath(): void
+    {
+        self::assertSame('', $this->fixture->getPath());
+
+        $file = new FileDescriptor('path');
+        $file->setPath('path');
+        $this->fixture->setLocation($file, new Location(10));
+
+        self::assertSame('path', $this->fixture->getPath());
+    }
+
+    public function testSettingAndGettingTags(): void
+    {
+        $mock = new Collection();
+        $this->fixture->setTags($mock);
+
+        self::assertSame($mock, $this->fixture->getTags());
+    }
+
+    public function testIsDeprecated(): void
+    {
+        self::assertFalse($this->fixture->isDeprecated());
+
+        $this->fixture->setTags(new Collection(['deprecated' => 'deprecated']));
+
+        self::assertTrue($this->fixture->isDeprecated());
+    }
+
+    public function testSettingAndGettingErrors(): void
+    {
+        $tagError = new Error('error', 'myTag Error', 0);
+        $descriptorError = new Error('error', 'myDescriptor Error', 10);
+
+        $tagErrors = new Collection([$tagError]);
+        $tagDescriptor = $this->prophesize(TagDescriptor::class);
+        $tagDescriptor->getErrors()->willReturn($tagErrors);
+
+        $this->fixture->setErrors(new Collection([$descriptorError]));
+        $this->fixture->setTags(new Collection([new Collection([$tagDescriptor->reveal()])]));
+
+        self::assertSame([$tagError, $descriptorError], $this->fixture->getErrors()->getAll());
+    }
+
+    public function testErrorsInTagsAdoptElementsLineNumberWhenNoneIsAvailable(): void
+    {
+        $lineNumber = 10;
+        $tagError = new Error('error', 'myTag Error', 0);
+
+        $tagErrors = new Collection([$tagError]);
+        $tagDescriptor = $this->prophesize(TagDescriptor::class);
+        $tagDescriptor->getErrors()->willReturn($tagErrors);
+
+        $this->fixture->setStartLocation(new Location($lineNumber));
+        $this->fixture->setTags(new Collection([new Collection([$tagDescriptor->reveal()])]));
+
+        self::assertSame($lineNumber, $this->fixture->getErrors()->first()->getLine());
+    }
+
+    public function testToString(): void
+    {
+        $this->fixture->setFullyQualifiedStructuralElementName(new Fqsen('\Fqn'));
+        self::assertSame('\Fqn', (string) $this->fixture);
+    }
+}

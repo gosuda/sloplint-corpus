@@ -1,0 +1,947 @@
+import type {
+    FormValue,
+    LocalItems,
+    MethodResponse,
+    SchemaComponent,
+} from '../core/contract'
+import { sameValue } from '../core/expression'
+import { ownValue } from '../core/object'
+import { editItems, isCollection, type ItemEdit } from './local-items'
+import {
+    isMethodResponse,
+    MethodError,
+    unconfirmed,
+    unknownOutcome,
+} from './method-error'
+import { replaceNodes } from './replace-nodes'
+
+/** What a form sends with one of its writing methods. */
+export interface WriteRequest {
+    /**
+     * The absolute key of the component inside the form whose writing method
+     * this is, such as a repeater's `add`, or none for the form's own:
+     * `afterStateUpdated` or `submit`.
+     */
+    component?: string
+    method: string
+    /** The writing method's arguments, for a component's. */
+    arguments?: Record<string, unknown>
+    state: Record<string, FormValue>
+    /**
+     * The state paths of the fields whose value the server hasn't seen, in
+     * the order of their last change.
+     */
+    updated: string[]
+    /** The value of each changed field when the server last saw it. */
+    old: Record<string, FormValue>
+}
+
+/** A writing method to run: the form's own, or a component's. */
+type Call = Pick<WriteRequest, 'component' | 'method' | 'arguments'> & {
+    repeat?: NonNullable<MethodResponse['submitted']> & {
+        retain: string[]
+        surfaces?: MethodResponse['surfaces']
+    }
+}
+
+export function hasValidationErrors(response: MethodResponse) {
+    return Boolean(
+        response.formErrors?.length ||
+        (response.errors && Object.keys(response.errors).length),
+    )
+}
+
+export function resetFormValues(
+    initial: Record<string, FormValue>,
+    sent: Record<string, FormValue>,
+    retain: string[],
+) {
+    const state = { ...initial }
+    for (const path of retain) {
+        if (Object.hasOwn(state, path) && Object.hasOwn(sent, path))
+            state[path] = sent[path]
+    }
+    return state
+}
+
+function isSubmitResponse(response: MethodResponse | null) {
+    if (!isMethodResponse(response)) return false
+    if (
+        response.savedWithoutReload ||
+        response.outcome ||
+        hasValidationErrors(response)
+    )
+        return true
+
+    const { state, schema } = response.submitted ?? {}
+    return (
+        state !== null &&
+        typeof state === 'object' &&
+        !Array.isArray(state) &&
+        Array.isArray(schema)
+    )
+}
+
+export function blocksResubmission(response: MethodResponse) {
+    return (
+        response.outcome === 'partialSuccess' || response.outcome === 'unknown'
+    )
+}
+
+export function outcomeMessage({ outcome, message }: MethodResponse) {
+    switch (outcome) {
+        case 'failure':
+            return message?.trim() || 'The action failed.'
+        case 'partialSuccess':
+            return (
+                message?.trim() ||
+                'Only part of the action completed. Check the result before continuing.'
+            )
+        case 'unknown':
+            return message?.trim() || unknownOutcome.message
+        default:
+            return null
+    }
+}
+
+export interface FormUpdatesOptions {
+    /** The form's values now, by state path. */
+    values: () => Record<string, FormValue>
+    /** The current schema, including identity metadata omitted by partial renders. */
+    schema?: () => SchemaComponent[]
+    localItems?: LocalItems
+    /** Sets values against the returned schema at once, before queued requests read them. */
+    setValues: (
+        values: Record<string, FormValue>,
+        schema: SchemaComponent[],
+        response?: MethodResponse,
+        removedItem?: string,
+    ) => void
+    /** Posts a request and resolves to the server's response. */
+    send: (
+        request: WriteRequest,
+        signal: AbortSignal,
+        repeat?: boolean,
+    ) => Promise<MethodResponse<unknown>>
+    /** Reports a failed request. */
+    failed: (error: unknown) => void
+    /** Clears an earlier failure when its advice no longer applies. */
+    clearFailure: () => void
+    /** Locks the mounted surface and its ancestors while queued or running. */
+    beginWrite?: () => () => void
+    hasSurfaces?: () => boolean
+}
+
+/** How long an update may take before it fails, so a live field can retry. */
+const updateTimeout = 30_000
+
+export class FormResponseError extends Error {}
+
+export type MethodGuard = (values: Record<string, FormValue>) => boolean
+
+export interface WriteOptions {
+    edit?: ItemEdit
+    signal?: AbortSignal
+    /** The initiating control disappeared after dispatch, including during the accepted render. */
+    onDetached?: (response: MethodResponse) => void
+    canStart?: () => boolean
+    isCurrent?: MethodGuard
+    /** Appending depends on the owning list, not its current items. */
+    appendTo?: string
+}
+
+/**
+ * Sends a form's changes to the server through its writing methods:
+ * `afterStateUpdated`, which runs the changed fields' hooks and renders the
+ * form again, `submit`, which also validates and saves, and the writing
+ * methods of the components inside it, such as a repeater's `add`, which run
+ * after the changes' hooks in the same request.
+ *
+ * - Each request sends the changed fields whose value differs from the one
+ *   the server last saw, in the order of their last change, so a change the
+ *   user undid isn't sent. An update with nothing to send doesn't run.
+ * - Requests run one at a time, so a submit runs after the updates before
+ *   it, and renders apply in order. Only updates time out.
+ * - From each response, the form takes the values the server changed, or
+ *   reloaded after a submit, that the user hasn't changed since the request
+ *   was sent, and its render. When a list such as a repeater's loses items,
+ *   the values under them go too. A submit's reload drops the values it
+ *   doesn't hold, and under a list whose items it changed, such as a
+ *   repeater keyed again, takes its values over the user's edits.
+ * - A request that the server refused drops its changes, which would fail
+ *   the same way again, and its failure shows until a request succeeds.
+ *   One that got no answer keeps them for the next.
+ */
+export class FormUpdates {
+    // Each changed field's state path, in the order of its last change.
+    private changes: string[] = []
+    private batch = 0
+    private queue: Promise<unknown> = Promise.resolve()
+    private resetVersion = 0
+    private readonly destroyed = new AbortController()
+    private readonly options: FormUpdatesOptions
+    // The values the server last saw, which tell what changed since.
+    private serverValues: Record<string, FormValue>
+    // Undo compares against the new row, but its fields have no server old value yet.
+    private readonly initialValues = new Map<string, FormValue>()
+    // Set while applying a response or local edit, before the next write can run.
+    private applying?: {
+        sent: Record<string, FormValue>
+        current: Record<string, FormValue>
+        component?: string
+        result: unknown
+    }
+    // Whether the last request failed with a refusal, which dropped its
+    // changes, and hasn't been followed by a success.
+    private showsRefusal = false
+
+    constructor(
+        options: FormUpdatesOptions,
+        serverValues: Record<string, FormValue>,
+    ) {
+        this.options = options
+        this.serverValues = serverValues
+    }
+
+    /** Adds `name` to the changes to send and returns their batch for a delayed update. */
+    changed(name: string): number {
+        this.changes = [...this.changes.filter((other) => other !== name), name]
+
+        return this.batch
+    }
+
+    /** The field just before the response being applied, for layout effects. */
+    applyingChange(name: string) {
+        if (!this.applying) return
+
+        const { sent, current, component, result } = this.applying
+        const previous = ownValue(current, name)
+
+        return {
+            component,
+            result,
+            previous,
+            edited: !sameValue(previous, ownValue(sent, name)),
+        }
+    }
+
+    /**
+     * Sends the changes when the request's turn comes, and resolves to the
+     * response, or to `null` when there was nothing to send. It fails after
+     * 30 seconds without a response.
+     */
+    update(batch = this.batch): Promise<MethodResponse<unknown> | null> {
+        return this.enqueue({ method: 'afterStateUpdated' }, { batch })
+    }
+
+    /**
+     * Submits the form with the changes when the request's turn comes, and
+     * resolves to validation messages, a reloaded form or a save without a reload.
+     */
+    submit(
+        methodArguments?: Record<string, unknown>,
+        repeat?: Call['repeat'],
+    ): Promise<MethodResponse<unknown>> {
+        return this.enqueue({
+            method: 'submit',
+            arguments: methodArguments,
+            repeat,
+        }) as Promise<MethodResponse<unknown>>
+    }
+
+    /**
+     * Runs the writing method `method` of the component at the absolute key
+     * `component` with the changes when the request's turn comes, and
+     * resolves to the response.
+     */
+    write(
+        component: string,
+        method: string,
+        methodArguments: Record<string, unknown>,
+        options?: WriteOptions,
+    ): Promise<MethodResponse<unknown>> {
+        return this.enqueue(
+            {
+                component,
+                method,
+                arguments: methodArguments,
+            },
+            options,
+        ) as Promise<MethodResponse<unknown>>
+    }
+
+    /** Stops the request in flight and those waiting, when the form unmounts. */
+    destroy(): void {
+        this.destroyed.abort()
+    }
+
+    private enqueue(
+        call: Call,
+        {
+            batch,
+            edit,
+            signal,
+            onDetached,
+            canStart,
+            isCurrent,
+            appendTo,
+        }: WriteOptions & { batch?: number } = {},
+    ): Promise<MethodResponse<unknown> | null> {
+        const schema = call.component && this.options.schema?.()
+        const values = schema && this.options.values()
+        const version = this.resetVersion
+        const release = this.options.beginWrite?.()
+
+        // Another request may already have sent this batch by the time a
+        // debounce or blur reaches the front of the queue. Leave newer edits alone.
+        const task = this.queue
+            .then(() => {
+                if (batch !== undefined && batch !== this.batch) return null
+
+                if (schema && values && !this.destroyed.signal.aborted) {
+                    const current = this.options.values()
+                    const rendered = this.options.schema!()
+                    const target = appendTo
+                        ? { component: appendTo, method: call.method }
+                        : call
+
+                    if (
+                        (current !== values || rendered !== schema) &&
+                        !sameValue(
+                            writeTarget(target, schema, values) ?? [],
+                            writeTarget(target, rendered, current) ?? [],
+                        )
+                    ) {
+                        const failure = new FormResponseError(
+                            'The list changed. Check the items and try again.',
+                        )
+                        this.options.failed(failure)
+                        throw failure
+                    }
+                }
+
+                // Only a list append has no dependency on the previous draft.
+                if (
+                    call.component &&
+                    version !== this.resetVersion &&
+                    !appendTo
+                ) {
+                    throw new DOMException(
+                        'The form has been reset.',
+                        'AbortError',
+                    )
+                }
+
+                if (canStart && !canStart()) {
+                    const failure = new FormResponseError(
+                        'This action changed. Check the form and try again.',
+                    )
+                    this.options.failed(failure)
+                    throw failure
+                }
+                // A preceding write may have changed the controls since the click.
+                // In that case have the server check the operation again.
+                return this.send(
+                    call,
+                    signal,
+                    isCurrent,
+                    onDetached,
+                    edit &&
+                        schema &&
+                        values === this.options.values() &&
+                        schema === this.options.schema?.()
+                        ? { edit, schema }
+                        : undefined,
+                )
+            })
+            .finally(() => release?.())
+        this.queue = task.catch(() => {})
+
+        return task
+    }
+
+    private async send(
+        { component, method, arguments: methodArguments, repeat }: Call,
+        signal?: AbortSignal,
+        isCurrent?: MethodGuard,
+        onDetached?: WriteOptions['onDetached'],
+        local?: { edit: ItemEdit; schema: SchemaComponent[] },
+    ): Promise<MethodResponse<unknown> | null> {
+        this.destroyed.signal.throwIfAborted()
+        signal?.throwIfAborted()
+        if (isCurrent && !isCurrent(this.options.values())) {
+            throw new DOMException(
+                'The method owner has changed.',
+                'AbortError',
+            )
+        }
+
+        const sent = this.options.values()
+
+        if (local && component && this.options.localItems) {
+            const { edit, schema } = local
+            const next = editItems(
+                this.options.localItems,
+                component,
+                edit,
+                schema,
+                sent,
+            )
+            if (next === null) return { result: false }
+            if (next) {
+                const response = {
+                    result: true,
+                    state: { [edit.name]: next.values[edit.name] },
+                }
+                this.applying = { sent, current: sent, component, result: true }
+                try {
+                    this.options.setValues(
+                        next.values,
+                        next.schema,
+                        undefined,
+                        next.removedItem,
+                    )
+                    this.changes = this.changes.filter((name) =>
+                        Object.hasOwn(next.values, name),
+                    )
+                    for (const name of this.initialValues.keys()) {
+                        if (!Object.hasOwn(next.values, name))
+                            this.initialValues.delete(name)
+                    }
+                    for (const [name, value] of Object.entries(next.values)) {
+                        if (!Object.hasOwn(sent, name))
+                            this.initialValues.set(name, value)
+                    }
+                    this.changed(edit.name)
+                    if (signal?.aborted && !this.destroyed.signal.aborted)
+                        onDetached?.(response)
+                    return response
+                } finally {
+                    this.applying = undefined
+                }
+            }
+        }
+
+        this.changes = this.changes.filter(
+            (name) =>
+                !sameValue(
+                    ownValue(sent, name),
+                    this.initialValues.has(name)
+                        ? this.initialValues.get(name)
+                        : ownValue(this.serverValues, name),
+                ),
+        )
+
+        const updated = this.changes
+        const isUpdate = !component && method === 'afterStateUpdated'
+        const isSubmit = !component && method === 'submit'
+
+        if (isUpdate && updated.length === 0) {
+            // A refusal dropped its changes, so having none left doesn't
+            // mean it no longer applies.
+            if (!this.showsRefusal) {
+                this.options.clearFailure()
+            }
+
+            return null
+        }
+
+        this.batch++
+
+        // Cancellation cannot undo server work, but a disposed owner must not
+        // receive the result. Combine signals without `AbortSignal.any()`.
+        const controller = new AbortController()
+        const abort = () => controller.abort()
+        const timeout = isUpdate
+            ? setTimeout(
+                  () =>
+                      controller.abort(
+                          new DOMException(
+                              'The update timed out.',
+                              'TimeoutError',
+                          ),
+                      ),
+                  updateTimeout,
+              )
+            : undefined
+        this.destroyed.signal.addEventListener('abort', abort, { once: true })
+        signal?.addEventListener('abort', abort, { once: true })
+
+        let response: MethodResponse<unknown>
+
+        try {
+            response = await this.options.send(
+                {
+                    ...(component ? { component } : {}),
+                    ...(methodArguments ? { arguments: methodArguments } : {}),
+                    method,
+                    state: sent,
+                    updated,
+                    old: Object.fromEntries(
+                        updated.map((name) => [
+                            name,
+                            ownValue(this.serverValues, name) ?? null,
+                        ]),
+                    ),
+                },
+                controller.signal,
+                !!repeat,
+            )
+            // Applying an incomplete owner render could remove the editor
+            // before it can warn that the save wasn't confirmed.
+            if (
+                (isSubmit && !isSubmitResponse(response)) ||
+                (method === 'applySurface' &&
+                    !hasValidationErrors(response) &&
+                    !isSubmitResponse(response.result as MethodResponse | null))
+            ) {
+                throw new MethodError('The submit response was incomplete.', 0)
+            }
+        } catch (error) {
+            // A modal submit may still be queued in its owner when the
+            // control disappears. Only a dispatched write can be uncertain.
+            if (unconfirmed(error)) {
+                if (method === 'action' || method === 'applySurface')
+                    this.options.clearFailure()
+                if (method === 'applySurface') {
+                    if (signal?.aborted)
+                        onDetached?.({ result: unknownOutcome })
+                    throw error
+                }
+                if (isSubmit || method === 'action') {
+                    if (signal?.aborted) onDetached?.(unknownOutcome)
+                    if (isSubmit) this.destroy()
+                    return unknownOutcome
+                }
+            }
+            if (
+                this.destroyed.signal.aborted ||
+                signal?.aborted ||
+                (isCurrent && !isCurrent(this.options.values()))
+            ) {
+                throw error
+            }
+
+            this.options.failed(error)
+
+            // A refusal or a failed hook would fail the same way again, so
+            // the changes sent count as seen, so they don't block the submit.
+            // Without an answer, or when the server is busy or unreachable,
+            // they wait for the next request. A component's method may be
+            // refused for its own reasons, a disabled component or one
+            // that's gone, so its changes wait then too.
+            this.showsRefusal =
+                refused(error) && !(component && refusedMethod(error))
+
+            // Request and hook limits reject the batch before any hook runs.
+            // Retain the draft so reducing the list won't skip its hooks.
+            const plan = this.options.localItems
+            const rejectedDraft =
+                error instanceof MethodError &&
+                (error.status === 413 || error.status === 422) &&
+                plan &&
+                updated.some((name) => isCollection(plan, name))
+            if (this.showsRefusal && !rejectedDraft) {
+                this.serverValues = sent
+                this.initialValues.clear()
+            }
+
+            throw error
+        } finally {
+            clearTimeout(timeout)
+            this.destroyed.signal.removeEventListener('abort', abort)
+            signal?.removeEventListener('abort', abort)
+        }
+
+        // The form may have unmounted while the response was read.
+        this.destroyed.signal.throwIfAborted()
+        signal?.throwIfAborted()
+        if (isCurrent && !isCurrent(this.options.values())) {
+            throw new DOMException(
+                'The method owner has changed.',
+                'AbortError',
+            )
+        }
+
+        if (
+            response.savedWithoutReload ||
+            (isSubmit && blocksResubmission(response))
+        ) {
+            // A queued write could repeat a create against the old form.
+            this.destroy()
+            return response
+        }
+
+        // A recovery envelope contains no owner render. Keep the editor mounted
+        // so it can report the successful save and prevent a second submission.
+        const applied =
+            method === 'applySurface'
+                ? (response.result as MethodResponse | null)
+                : null
+        if (applied?.savedWithoutReload) {
+            this.serverValues = sent
+            this.options.clearFailure()
+            return response
+        }
+
+        try {
+            // A queued submit can send newer values than the ones visible at click time.
+            if (repeat && response.submitted) {
+                const state = resetFormValues(repeat.state, sent, repeat.retain)
+                response = {
+                    ...response,
+                    submitted: { state, schema: repeat.schema },
+                    surfaces: repeat.surfaces,
+                }
+            }
+
+            // A submit's response holds every value as it loads again, so the
+            // values it doesn't hold go; an update's, only those its hooks
+            // changed.
+            const reloaded = response.submitted?.state
+            const schema = response.submitted?.schema ?? response.schema
+            const returnedSchema =
+                schema ??
+                (this.options.schema
+                    ? replaceNodes(this.options.schema(), response.nodes ?? {})
+                    : Object.values(response.nodes ?? {}))
+
+            const current = this.options.values()
+            this.applying = {
+                sent,
+                current,
+                component,
+                result: response.result,
+            }
+
+            if (reloaded) {
+                this.resetVersion++
+                this.serverValues = reloaded
+                this.options.setValues(
+                    mergeReloadedState(current, sent, reloaded, returnedSchema),
+                    returnedSchema,
+                    response,
+                )
+            } else {
+                const changes = response.state ?? {}
+                const changedNames = Object.keys(changes)
+                this.serverValues = withoutRemovedItems(
+                    mergeReturnedState(sent, sent, changes, returnedSchema),
+                    sent,
+                    changedNames,
+                )
+
+                if (changedNames.length > 0) {
+                    this.options.setValues(
+                        withoutRemovedItems(
+                            mergeReturnedState(
+                                current,
+                                sent,
+                                changes,
+                                returnedSchema,
+                            ),
+                            current,
+                            changedNames,
+                        ),
+                        returnedSchema,
+                        response,
+                    )
+                } else if (
+                    schema ||
+                    response.nodes ||
+                    response.surfaces ||
+                    this.options.hasSurfaces?.()
+                ) {
+                    this.options.setValues(current, returnedSchema, response)
+                }
+            }
+
+            this.initialValues.clear()
+            this.showsRefusal = false
+            this.options.clearFailure()
+            if (signal?.aborted && !this.destroyed.signal.aborted)
+                onDetached?.(response)
+
+            // A newer edit was never validated. Keep the user in the parent draft.
+            if (method === 'validateParentForm' && !sameValue(current, sent))
+                return { result: null, outcome: 'halt' }
+
+            return response
+        } catch (error) {
+            if (response.submitted) {
+                this.destroyed.abort(error)
+                return { result: response.result, savedWithoutReload: true }
+            }
+
+            const failure = new FormResponseError(
+                "The form couldn't be updated. Reload the page to continue.",
+                { cause: error },
+            )
+            // The server already processed the request. Stop queued writes
+            // rather than retry against a response the form couldn't apply.
+            this.destroyed.abort(failure)
+            this.options.failed(failure)
+
+            // The owner couldn't refresh, but the write already has a result.
+            if (applied?.submitted)
+                return {
+                    result: {
+                        result: applied.result,
+                        savedWithoutReload: true,
+                    },
+                }
+            if (applied?.outcome) return { result: applied }
+            if (method === 'action' && !hasValidationErrors(response)) {
+                const { outcome, message } = response
+                return outcome
+                    ? { result: null, outcome, message }
+                    : unknownOutcome
+            }
+            throw failure
+        } finally {
+            this.applying = undefined
+        }
+    }
+}
+
+/** The item keys and record selectors a queued write depends on, including outer lists. */
+function writeTarget(
+    call: Call,
+    schema: SchemaComponent[],
+    values: Record<string, FormValue>,
+): FormValue[] | undefined {
+    for (const node of schema) {
+        if (node.hidden) continue
+
+        const own = node.key === call.component
+        const target = own ? [] : writeTarget(call, node.schema ?? [], values)
+        if (!target) continue
+
+        // Appending an item doesn't refer to any existing key in this list.
+        if (own && !Object.keys(call.arguments ?? {}).length) return target
+
+        if (
+            'name' in node.props &&
+            typeof node.props.name === 'string' &&
+            node.schema?.some((child) => 'item' in child.props)
+        ) {
+            const { name, itemIdentity } = node.props
+            const items = ownValue(values, name)
+            target.push(name, items ?? null)
+
+            if (typeof itemIdentity === 'string' && Array.isArray(items)) {
+                for (const item of items) {
+                    if (typeof item !== 'string') continue
+
+                    const path = `${name}.${item}.${itemIdentity}`
+                    target.push(ownValue(values, path) ?? null)
+                }
+            }
+        }
+
+        return target
+    }
+}
+
+/**
+ * Whether the server answered `error` by refusing the request or failing to
+ * run it, rather than being busy or unreachable: a 4xx other than a timeout
+ * or rate limit, or a 500.
+ */
+export function refused(error: unknown): boolean {
+    if (!(error instanceof MethodError)) {
+        return false
+    }
+
+    const { status } = error
+
+    return (
+        (status >= 400 && status < 500 && status !== 408 && status !== 429) ||
+        status === 500
+    )
+}
+
+/**
+ * Whether the server refused a component's method for the method's own
+ * reasons, rather than for the changes sent with it: the component is
+ * disabled (403) or gone (404). A 422 may be about the changes, such as too
+ * many of them, which would fail every later request the same way, so it
+ * drops them as it does an update's.
+ */
+function refusedMethod(error: unknown): boolean {
+    return (
+        error instanceof MethodError &&
+        (error.status === 403 || error.status === 404)
+    )
+}
+
+/** What the form shows when sending its changes fails with `error`. */
+export function failureMessage(error: unknown): string {
+    if (error instanceof FormResponseError) {
+        return error.message
+    }
+
+    if (error instanceof MethodError) {
+        // Laravel's status for a CSRF token that expired with the session.
+        if (error.status === 419) {
+            return 'This page has expired. Reload it to continue.'
+        }
+
+        if (error.status === 401) {
+            return "You're no longer signed in. Sign in again to continue."
+        }
+
+        if (error.status === 403) {
+            return "You aren't allowed to make these changes."
+        }
+    }
+
+    if (refused(error)) {
+        return "Your changes couldn't be applied. Check them and try again."
+    }
+
+    return "Your changes couldn't be sent. Check your connection and try again."
+}
+
+/**
+ * The form's values after a response: the server's value for each field the
+ * user left alone while the request ran, and the user's own value for each
+ * field they edited meanwhile, which `sent` no longer matches. An item whose
+ * identity changed is replaced in full, including its nested values.
+ */
+export function mergeReturnedState(
+    current: Record<string, FormValue>,
+    sent: Record<string, FormValue>,
+    returned: Record<string, FormValue>,
+    schema: SchemaComponent[] = [],
+): Record<string, FormValue> {
+    const replaced = replacedItems(sent, returned, schema)
+    return Object.fromEntries([
+        ...Object.entries(current).filter(
+            ([name]) => !replaced.some((prefix) => name.startsWith(prefix)),
+        ),
+        ...Object.entries(returned).filter(
+            ([name]) =>
+                sameValue(ownValue(current, name), ownValue(sent, name)) ||
+                replaced.some((prefix) => name.startsWith(prefix)),
+        ),
+    ])
+}
+
+/**
+ * The form's values after a submit reloaded them as `reloaded`: only the
+ * fields it holds, each with the server's value, except a field the user
+ * edited while the request ran, which `sent` no longer matches. Under a
+ * list whose items the reload changed, such as a repeater keyed again, an
+ * item key may now be another item's, so the server's values win there,
+ * as they do under an item whose record identity changed.
+ */
+export function mergeReloadedState(
+    current: Record<string, FormValue>,
+    sent: Record<string, FormValue>,
+    reloaded: Record<string, FormValue>,
+    schema: SchemaComponent[] = [],
+): Record<string, FormValue> {
+    const replaced = replacedItems(sent, reloaded, schema)
+    const changedLists = Object.keys(reloaded).filter(
+        (name) =>
+            Array.isArray(ownValue(sent, name)) &&
+            !sameValue(ownValue(sent, name), reloaded[name]),
+    )
+
+    return Object.fromEntries(
+        Object.entries(reloaded).map(([name, value]) => [
+            name,
+            !Object.hasOwn(current, name) ||
+            sameValue(ownValue(current, name), ownValue(sent, name)) ||
+            replaced.some((prefix) => name.startsWith(prefix)) ||
+            changedLists.some((list) => name.startsWith(`${list}.`))
+                ? value
+                : current[name],
+        ]),
+    )
+}
+
+/** The item subtree prefixes whose returned record identity differs from `sent`. */
+function replacedItems(
+    sent: Record<string, FormValue>,
+    returned: Record<string, FormValue>,
+    schema: SchemaComponent[],
+): string[] {
+    return schema.flatMap((component) => {
+        if (component.hidden) {
+            return []
+        }
+
+        const replaced: string[] = []
+
+        if (
+            'name' in component.props &&
+            typeof component.props.name === 'string' &&
+            typeof component.props.itemIdentity === 'string'
+        ) {
+            const { name, itemIdentity } = component.props
+            const prefix = `${name}.`
+            const suffix = `.${itemIdentity}`
+
+            for (const path of Object.keys(returned)) {
+                if (!path.startsWith(prefix) || !path.endsWith(suffix)) {
+                    continue
+                }
+
+                const item = path.slice(prefix.length, -suffix.length)
+
+                if (
+                    item &&
+                    !item.includes('.') &&
+                    !sameValue(ownValue(sent, path), returned[path])
+                ) {
+                    replaced.push(`${prefix}${item}.`)
+                }
+            }
+        }
+
+        return [
+            ...replaced,
+            ...replacedItems(sent, returned, component.schema ?? []),
+        ]
+    })
+}
+
+/**
+ * `values` without the values inside the items that the fields `names` lost
+ * since `previous`: for each text item of a list, such as a repeater's item
+ * key, that's gone, those at state paths under `<name>.<item>.`.
+ */
+export function withoutRemovedItems(
+    values: Record<string, FormValue>,
+    previous: Record<string, FormValue>,
+    names: string[],
+): Record<string, FormValue> {
+    const removed = names.flatMap((name) => {
+        const before = ownValue(previous, name)
+        const after = ownValue(values, name)
+
+        if (!Array.isArray(before)) {
+            return []
+        }
+
+        return before
+            .filter(
+                (item): item is string =>
+                    typeof item === 'string' &&
+                    !(Array.isArray(after) && after.includes(item)),
+            )
+            .map((item) => `${name}.${item}.`)
+    })
+
+    if (removed.length === 0) {
+        return values
+    }
+
+    return Object.fromEntries(
+        Object.entries(values).filter(
+            ([name]) => !removed.some((prefix) => name.startsWith(prefix)),
+        ),
+    )
+}
