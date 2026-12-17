@@ -1,0 +1,27 @@
+plugins {
+  id("com.android.library")
+}
+
+dependencies {
+  implementation(libs.kotlin.stdlib)
+}
+
+android {
+  compileSdk = libs.versions.androidCompileSdk.get().toInt()
+  defaultConfig {
+    minSdk = libs.versions.androidMinSdk.get().toInt()
+  }
+  namespace = "com.squareup.leakcanary.app.service"
+  lint {
+    checkOnly += "Interoperability"
+    disable += "GoogleAppIndexingWarning"
+    disable += "InvalidPackage"
+  }
+}
+
+dependencies {
+  implementation(projects.leakcanary.leakcanaryAppAidl)
+  implementation(projects.leakcanary.leakcanaryAndroidCore)
+  implementation(projects.shark.shark)
+  implementation(projects.shark.sharkAndroid)
+}

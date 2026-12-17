@@ -1,0 +1,613 @@
+package org.jetbrains.kotlinx.dataframe.api
+
+import org.jetbrains.kotlinx.dataframe.ColumnGroupReference
+import org.jetbrains.kotlinx.dataframe.DataFrame
+import org.jetbrains.kotlinx.dataframe.DataRow
+import org.jetbrains.kotlinx.dataframe.annotations.AccessApiOverload
+import org.jetbrains.kotlinx.dataframe.annotations.Interpretable
+import org.jetbrains.kotlinx.dataframe.columns.ColumnAccessor
+import org.jetbrains.kotlinx.dataframe.columns.ColumnGroup
+import org.jetbrains.kotlinx.dataframe.columns.ColumnPath
+import org.jetbrains.kotlinx.dataframe.columns.ColumnSet
+import org.jetbrains.kotlinx.dataframe.columns.SingleColumn
+import org.jetbrains.kotlinx.dataframe.documentation.AccessApiLink
+import org.jetbrains.kotlinx.dataframe.documentation.DocumentationUrls
+import org.jetbrains.kotlinx.dataframe.documentation.DslGrammarTemplateColumnsSelectionDsl.DslGrammarTemplate
+import org.jetbrains.kotlinx.dataframe.documentation.ExcludeFromSources
+import org.jetbrains.kotlinx.dataframe.documentation.Indent
+import org.jetbrains.kotlinx.dataframe.documentation.Issues
+import org.jetbrains.kotlinx.dataframe.documentation.LineBreak
+import org.jetbrains.kotlinx.dataframe.impl.columns.getAt
+import org.jetbrains.kotlinx.dataframe.impl.columns.singleImpl
+import org.jetbrains.kotlinx.dataframe.impl.columns.transformSingle
+import org.jetbrains.kotlinx.dataframe.util.COL_REPLACE
+import org.jetbrains.kotlinx.dataframe.util.DEPRECATED_ACCESS_API
+import org.jetbrains.kotlinx.dataframe.util.IDENTITY_FUNCTION
+import kotlin.reflect.KProperty
+
+// region ColumnsSelectionDsl
+
+/**
+ * ## Col {@include [ColumnsSelectionDslLink]}
+ *
+ * See [Grammar] for all functions in this interface.
+ * @param _UNUSED {@include [Issues.ConflictingOverloadsK2Link]}
+ */
+public interface ColColumnsSelectionDsl<out _UNUSED> {
+
+    /**
+     * ## Col Grammar
+     *
+     * @include [DslGrammarTemplate]
+     * {@set [DslGrammarTemplate.DEFINITIONS]
+     *  {@include [DslGrammarTemplate.ColumnSetDef]}
+     *  {@include [LineBreak]}
+     *  {@include [DslGrammarTemplate.ColumnGroupDef]}
+     *  {@include [LineBreak]}
+     *  {@include [DslGrammarTemplate.ColumnDef]}
+     *  {@include [LineBreak]}
+     *  {@include [DslGrammarTemplate.IndexDef]}
+     *  {@include [LineBreak]}
+     *  {@include [DslGrammarTemplate.ColumnTypeDef]}
+     * }
+     *
+     * {@set [DslGrammarTemplate.PLAIN_DSL_FUNCTIONS]
+     *  {@include [PlainDslName]}`[`**`<`**{@include [DslGrammarTemplate.ColumnTypeRef]}**`>`**`]`**`(`**{@include [DslGrammarTemplate.ColumnRef]}`  |  `{@include [DslGrammarTemplate.IndexRef]}**`)`**
+     * }
+     *
+     * {@set [DslGrammarTemplate.COLUMN_SET_FUNCTIONS]
+     *  {@include [Indent]}{@include [ColumnSetName]}**`(`**{@include [DslGrammarTemplate.IndexRef]}**`)`**`  |  `[**`[`**][ColumnsSelectionDsl.col]{@include [DslGrammarTemplate.IndexRef]}[**`]`**][ColumnsSelectionDsl.col]
+     * }
+     *
+     * {@set [DslGrammarTemplate.COLUMN_GROUP_FUNCTIONS]
+     *  {@include [Indent]}{@include [ColumnGroupName]}`[`**`<`**{@include [DslGrammarTemplate.ColumnTypeRef]}**`>`**`]`**`(`**{@include [DslGrammarTemplate.ColumnRef]}`  |  `{@include [DslGrammarTemplate.IndexRef]}**`)`**
+     * }
+     */
+    public interface Grammar {
+
+        /** [**`col`**][ColumnsSelectionDsl.col] */
+        @ExcludeFromSources
+        public typealias PlainDslName = Nothing
+
+        /** __`.`__[**`col`**][ColumnsSelectionDsl.col] */
+        @ExcludeFromSources
+        public typealias ColumnSetName = Nothing
+
+        /** __`.`__[**`col`**][ColumnsSelectionDsl.col] */
+        @ExcludeFromSources
+        public typealias ColumnGroupName = Nothing
+    }
+
+    /**
+     * ## Col
+     *
+     * Creates a [ColumnAccessor] (or [SingleColumn]) for a column with the given argument which can be either
+     * an index ([Int]) or a reference to a column
+     * ([String], [ColumnPath], [KProperty], or [ColumnAccessor]; any {@include [AccessApiLink]}).
+     *
+     * This is a DSL-shorthand for [column] and can be both typed and untyped (in case you're supplying
+     * a column name, -path, or index).
+     * The function can also be called on [ColumnGroups][ColumnGroupReference] to create
+     * an accessor for a column inside a [ColumnGroup].
+     * {@include [LineBreak]}
+     * $[CommonColDocs.NOTE]
+     *
+     * For more information: {@include [DocumentationUrls.Col]}
+     *
+     * ### Check out: [Grammar]
+     *
+     * #### For example:
+     *
+     * `df.`[select][DataFrame.select]`  {  `[col][col]`<`[String][String]`>("colA") }`
+     *
+     * `df.`[select][DataFrame.select]`  {  `[col][col]`(SomeType::colB) }`
+     *
+     * `df.`[select][DataFrame.select]` { myColumnGroup.`[col][col]`(1) }`
+     *
+     * #### Examples for this overload:
+     *
+     * $[CommonColDocs.EXAMPLE]
+     *
+     * To create a [ColumnAccessor] for a specific kind of column with runtime checks, take a look at the functions
+     * [valueCol][ColumnsSelectionDsl.valueCol],
+     * [colGroup][ColumnsSelectionDsl.colGroup],
+     * and [frameCol][ColumnsSelectionDsl.frameCol].
+     *
+     * @return A [ColumnAccessor] for the column with the given argument if possible, else a [SingleColumn].
+     * @throws [IllegalStateException\] if the column with the given argument does not exist.
+     *
+     * @see [column\]
+     * @see [ColumnsSelectionDsl.colGroup\]
+     * @see [ColumnsSelectionDsl.frameCol\]
+     * @see [ColumnsSelectionDsl.valueCol\]
+     * {@set [CommonColDocs.NOTE]}
+     */
+    @ExcludeFromSources
+    private interface CommonColDocs {
+
+        // Example argument, can be either {@include [SingleExample]} or {@include [DoubleExample]}
+        typealias EXAMPLE = Nothing
+
+        /**
+         * `df.`[select][DataFrame.select]` { $[CommonColDocs.RECEIVER]`[col][col]`($[CommonColDocs.ARG]) \}`
+         */
+        typealias SingleExample = Nothing
+
+        /**
+         * `df.`[select][DataFrame.select]` { $[CommonColDocs.RECEIVER]`[col][col]`($[CommonColDocs.ARG]) \}`
+         *
+         * `df.`[select][DataFrame.select]` { $[CommonColDocs.RECEIVER]`[col][col]`<`[String][String]`>($[CommonColDocs.ARG]) \}`
+         */
+        typealias DoubleExample = Nothing
+
+        // Receiver argument for the example(s)
+        typealias RECEIVER = Nothing
+
+        // Argument for the example(s)
+        typealias ARG = Nothing
+
+        // Optional note
+        typealias NOTE = Nothing
+
+        /** @param [C\] The type of the column. */
+        typealias ColumnTypeParam = Nothing
+    }
+
+    // region reference
+
+    /**
+     * @include [CommonColDocs]
+     * {@set [CommonColDocs.ARG] columnA}
+     * {@set [CommonColDocs.EXAMPLE] {@include [CommonColDocs.SingleExample]}}
+     * @param [col\] The [ColumnAccessor] pointing to the column.
+     * @include [CommonColDocs.ColumnTypeParam]
+     */
+    @ExcludeFromSources
+    private typealias ColReferenceDocs = Nothing
+
+    /**
+     * @include [ColReferenceDocs] {@set [CommonColDocs.RECEIVER]}
+     * {@set [CommonColDocs.NOTE] NOTE: This overload is an identity function and can be omitted.}
+     */
+    @AccessApiOverload
+    @Deprecated(IDENTITY_FUNCTION, ReplaceWith(COL_REPLACE))
+    public fun <C> col(col: ColumnAccessor<C>): ColumnAccessor<C> = col
+
+    /**
+     * @include [ColReferenceDocs] {@set [CommonColDocs.RECEIVER] myColumnGroup.}
+     */
+    @AccessApiOverload
+    @Deprecated(DEPRECATED_ACCESS_API)
+    public fun <C> SingleColumn<DataRow<*>>.col(col: ColumnAccessor<C>): SingleColumn<C> =
+        this.ensureIsColumnGroup().transformSingle {
+            val child = it.getCol(col)
+                ?: throw IllegalStateException("Column '${col.path()}' not found in column group '${it.path}'")
+            listOf(child)
+        }.singleImpl()
+
+    /**
+     * @include [ColReferenceDocs] {@set [CommonColDocs.RECEIVER] myColumnGroup.}
+     */
+    @AccessApiOverload
+    @Deprecated(DEPRECATED_ACCESS_API)
+    public fun <C> ColumnAccessor<DataRow<*>>.col(col: ColumnAccessor<C>): ColumnAccessor<C> =
+        this.ensureIsColumnGroup().column(col.path())
+
+    /**
+     * @include [ColReferenceDocs] {@set [CommonColDocs.RECEIVER] "myColumnGroup".}
+     */
+    @AccessApiOverload
+    @Deprecated(DEPRECATED_ACCESS_API)
+    public fun <C> String.col(col: ColumnAccessor<C>): ColumnAccessor<C> =
+        columnGroup(this).ensureIsColumnGroup().column(col.path())
+
+    /**
+     * @include [ColReferenceDocs] {@set [CommonColDocs.RECEIVER] Type::myColumnGroup.}
+     */
+    @AccessApiOverload
+    @Deprecated(DEPRECATED_ACCESS_API)
+    public fun <C> KProperty<*>.col(col: ColumnAccessor<C>): ColumnAccessor<C> =
+        columnGroup(this).ensureIsColumnGroup().column(col.path())
+
+    /**
+     * @include [ColReferenceDocs] {@set [CommonColDocs.RECEIVER] "pathTo"["myColumnGroup"].}
+     */
+    @AccessApiOverload
+    @Deprecated(DEPRECATED_ACCESS_API)
+    public fun <C> ColumnPath.col(col: ColumnAccessor<C>): ColumnAccessor<C> =
+        columnGroup(this).ensureIsColumnGroup().column(col.path())
+
+    // endregion
+
+    // region name
+
+    /**
+     * @include [CommonColDocs]
+     * {@set [CommonColDocs.ARG] "columnName"}
+     * {@set [CommonColDocs.EXAMPLE] {@include [CommonColDocs.DoubleExample]}}
+     * @param [name\] The name of the column.
+     */
+    @ExcludeFromSources
+    private typealias ColNameDocs = Nothing
+
+    /**
+     * @include [ColNameDocs] {@set [CommonColDocs.RECEIVER]}
+     */
+    @Interpretable("ColByStringUntyped")
+    @JvmName("colUnTyped")
+    @Suppress("INAPPLICABLE_JVM_NAME")
+    public fun col(name: String): ColumnAccessor<*> = column<Any?>(name)
+
+    /**
+     * @include [ColNameDocs] {@set [CommonColDocs.RECEIVER]}
+     * @include [CommonColDocs.ColumnTypeParam]
+     */
+    @Interpretable("ColByString")
+    public fun <C> col(name: String): ColumnAccessor<C> = column(name)
+
+    /**
+     * @include [ColNameDocs] {@set [CommonColDocs.RECEIVER] myColumnGroup.}
+     */
+    @Interpretable("SingleColumnNestedColUntyped")
+    @JvmName("colUnTyped")
+    @Suppress("INAPPLICABLE_JVM_NAME")
+    public fun SingleColumn<DataRow<*>>.col(name: String): SingleColumn<*> = col<Any?>(name)
+
+    /**
+     * @include [ColNameDocs] {@set [CommonColDocs.RECEIVER] myColumnGroup.}
+     * @include [CommonColDocs.ColumnTypeParam]
+     */
+    @Interpretable("SingleColumnNestedCol")
+    public fun <C> SingleColumn<DataRow<*>>.col(name: String): SingleColumn<C> =
+        this.ensureIsColumnGroup().transformSingle {
+            val child = it.getCol(name)?.cast<C>()
+                ?: throw IllegalStateException("Column '$name' not found in column group '${it.path}'")
+            listOf(child)
+        }.singleImpl()
+
+    /**
+     * @include [ColNameDocs] {@set [CommonColDocs.RECEIVER] myColumnGroup.}
+     */
+    @JvmName("colUnTyped")
+    @Suppress("INAPPLICABLE_JVM_NAME")
+    public fun ColumnAccessor<DataRow<*>>.col(name: String): ColumnAccessor<*> = col<Any?>(name)
+
+    /**
+     * @include [ColNameDocs] {@set [CommonColDocs.RECEIVER] myColumnGroup.}
+     * @include [CommonColDocs.ColumnTypeParam]
+     */
+    public fun <C> ColumnAccessor<DataRow<*>>.col(name: String): ColumnAccessor<C> =
+        this.ensureIsColumnGroup().column(name)
+
+    /**
+     * @include [ColNameDocs] {@set [CommonColDocs.RECEIVER] "myColumnGroup".}
+     */
+    @Interpretable("StringNestedColUntyped")
+    @JvmName("colUnTyped")
+    @Suppress("INAPPLICABLE_JVM_NAME")
+    public fun String.col(name: String): ColumnAccessor<*> = col<Any?>(name)
+
+    /**
+     * @include [ColNameDocs] {@set [CommonColDocs.RECEIVER] "myColumnGroup".}
+     * @include [CommonColDocs.ColumnTypeParam]
+     */
+    @Interpretable("StringNestedCol")
+    public fun <C> String.col(name: String): ColumnAccessor<C> =
+        columnGroup(this)
+            .ensureIsColumnGroup()
+            .column(name)
+
+    /**
+     * @include [ColNameDocs] {@set [CommonColDocs.RECEIVER] Type::myColumnGroup.}
+     */
+    @AccessApiOverload
+    @Deprecated(DEPRECATED_ACCESS_API)
+    @JvmName("colUnTyped")
+    @Suppress("INAPPLICABLE_JVM_NAME")
+    public fun KProperty<*>.col(name: String): ColumnAccessor<*> = col<Any?>(name)
+
+    /**
+     * @include [ColNameDocs] {@set [CommonColDocs.RECEIVER] Type::myColumnGroup.}
+     * @include [CommonColDocs.ColumnTypeParam]
+     */
+    @AccessApiOverload
+    @Deprecated(DEPRECATED_ACCESS_API)
+    public fun <C> KProperty<*>.col(name: String): ColumnAccessor<C> =
+        columnGroup(this).ensureIsColumnGroup().column(name)
+
+    /**
+     * @include [ColNameDocs] {@set [CommonColDocs.RECEIVER] "pathTo"["myColumnGroup"].}
+     */
+    @Interpretable("ColumnPathColUntyped")
+    @JvmName("colUnTyped")
+    @Suppress("INAPPLICABLE_JVM_NAME")
+    public fun ColumnPath.col(name: String): ColumnAccessor<*> = col<Any?>(name)
+
+    /**
+     * @include [ColNameDocs] {@set [CommonColDocs.RECEIVER] "pathTo"["myColumnGroup"].}
+     * @include [CommonColDocs.ColumnTypeParam]
+     */
+    @Interpretable("ColumnPathCol")
+    public fun <C> ColumnPath.col(name: String): ColumnAccessor<C> =
+        columnGroup(this).ensureIsColumnGroup().column(name)
+
+    // endregion
+
+    // region path
+
+    /**
+     * @include [CommonColDocs]
+     * {@set [CommonColDocs.ARG] "pathTo"["columnName"\] }
+     * {@set [CommonColDocs.EXAMPLE] {@include [CommonColDocs.DoubleExample]}}
+     * @param [path\] The path to the column.
+     */
+    @ExcludeFromSources
+    private typealias ColPathDocs = Nothing
+
+    /**
+     * @include [ColPathDocs] {@set [CommonColDocs.RECEIVER]}
+     */
+    @JvmName("colUnTyped")
+    @Suppress("INAPPLICABLE_JVM_NAME")
+    public fun col(path: ColumnPath): ColumnAccessor<*> = column<Any?>(path)
+
+    /**
+     * @include [ColPathDocs] {@set [CommonColDocs.RECEIVER]}
+     * @include [CommonColDocs.ColumnTypeParam]
+     */
+    public fun <C> col(path: ColumnPath): ColumnAccessor<C> = column(path)
+
+    /**
+     * @include [ColPathDocs] {@set [CommonColDocs.RECEIVER] myColumnGroup.}
+     */
+    @JvmName("colUnTyped")
+    @Suppress("INAPPLICABLE_JVM_NAME")
+    public fun SingleColumn<DataRow<*>>.col(path: ColumnPath): SingleColumn<*> = col<Any?>(path)
+
+    /**
+     * @include [ColPathDocs] {@set [CommonColDocs.RECEIVER] myColumnGroup.}
+     * @include [CommonColDocs.ColumnTypeParam]
+     */
+    public fun <C> SingleColumn<DataRow<*>>.col(path: ColumnPath): SingleColumn<C> =
+        this.ensureIsColumnGroup().transformSingle {
+            val child = it.getCol(path)?.cast<C>()
+                ?: throw IllegalStateException("Column '$path' not found in column group '${it.path}'")
+            listOf(child)
+        }.singleImpl()
+
+    /**
+     * @include [ColPathDocs] {@set [CommonColDocs.RECEIVER] myColumnGroup.}
+     */
+    @JvmName("colUnTyped")
+    @Suppress("INAPPLICABLE_JVM_NAME")
+    public fun ColumnAccessor<DataRow<*>>.col(path: ColumnPath): ColumnAccessor<*> = col<Any?>(path)
+
+    /**
+     * @include [ColPathDocs] {@set [CommonColDocs.RECEIVER] myColumnGroup.}
+     * @include [CommonColDocs.ColumnTypeParam]
+     */
+    public fun <C> ColumnAccessor<DataRow<*>>.col(path: ColumnPath): ColumnAccessor<C> =
+        this.ensureIsColumnGroup().column(path)
+
+    /**
+     * @include [ColPathDocs] {@set [CommonColDocs.RECEIVER] "myColumnGroup".}
+     */
+    @JvmName("colUnTyped")
+    @Suppress("INAPPLICABLE_JVM_NAME")
+    public fun String.col(path: ColumnPath): ColumnAccessor<*> = col<Any?>(path)
+
+    /**
+     * @include [ColPathDocs] {@set [CommonColDocs.RECEIVER] "myColumnGroup".}
+     * @include [CommonColDocs.ColumnTypeParam]
+     */
+    public fun <C> String.col(path: ColumnPath): ColumnAccessor<C> =
+        columnGroup(this).ensureIsColumnGroup().column(path)
+
+    /**
+     * @include [ColPathDocs] {@set [CommonColDocs.RECEIVER] Type::myColumnGroup.}
+     */
+    @AccessApiOverload
+    @Deprecated(DEPRECATED_ACCESS_API)
+    @JvmName("colUnTyped")
+    @Suppress("INAPPLICABLE_JVM_NAME")
+    public fun KProperty<*>.col(path: ColumnPath): ColumnAccessor<*> = col<Any?>(path)
+
+    /**
+     * @include [ColPathDocs] {@set [CommonColDocs.RECEIVER] Type::myColumnGroup.}
+     * @include [CommonColDocs.ColumnTypeParam]
+     */
+    @AccessApiOverload
+    @Deprecated(DEPRECATED_ACCESS_API)
+    public fun <C> KProperty<*>.col(path: ColumnPath): ColumnAccessor<C> =
+        columnGroup(this).ensureIsColumnGroup().column(path)
+
+    /**
+     * @include [ColPathDocs] {@set [CommonColDocs.RECEIVER] "pathTo"["myColumnGroup"].}
+     */
+    @JvmName("colUnTyped")
+    @Suppress("INAPPLICABLE_JVM_NAME")
+    public fun ColumnPath.col(path: ColumnPath): ColumnAccessor<*> = col<Any?>(path)
+
+    /**
+     * @include [ColPathDocs] {@set [CommonColDocs.RECEIVER] "pathTo"["myColumnGroup"].}
+     * @include [CommonColDocs.ColumnTypeParam]
+     */
+    public fun <C> ColumnPath.col(path: ColumnPath): ColumnAccessor<C> =
+        columnGroup(this).ensureIsColumnGroup().column(path)
+
+    // endregion
+
+    // region property
+
+    /**
+     * @include [CommonColDocs]
+     * {@set [CommonColDocs.ARG] Type::columnA}
+     * {@set [CommonColDocs.EXAMPLE] {@include [CommonColDocs.SingleExample]}}
+     * @param [property\] The [KProperty] reference to the column.
+     * @include [CommonColDocs.ColumnTypeParam]
+     */
+    @ExcludeFromSources
+    private typealias ColKPropertyDocs = Nothing
+
+    /**
+     * @include [ColKPropertyDocs] {@set [CommonColDocs.RECEIVER]}
+     */
+    @AccessApiOverload
+    @Deprecated(DEPRECATED_ACCESS_API)
+    public fun <C> col(property: KProperty<C>): SingleColumn<C> = column(property)
+
+    /**
+     * @include [ColKPropertyDocs] {@set [CommonColDocs.RECEIVER] myColumnGroup.}
+     */
+    @AccessApiOverload
+    @Deprecated(DEPRECATED_ACCESS_API)
+    public fun <C> SingleColumn<DataRow<*>>.col(property: KProperty<C>): SingleColumn<C> = col<C>(property.name)
+
+    /**
+     * @include [ColKPropertyDocs] {@set [CommonColDocs.RECEIVER] myColumnGroup.}
+     */
+    @AccessApiOverload
+    @Deprecated(DEPRECATED_ACCESS_API)
+    public fun <C> ColumnAccessor<DataRow<*>>.col(property: KProperty<C>): ColumnAccessor<C> =
+        this.ensureIsColumnGroup().column(property)
+
+    /**
+     * @include [ColKPropertyDocs] {@set [CommonColDocs.RECEIVER] "myColumnGroup".}
+     */
+    @AccessApiOverload
+    @Deprecated(DEPRECATED_ACCESS_API)
+    public fun <C> String.col(property: KProperty<C>): ColumnAccessor<C> =
+        columnGroup(this).ensureIsColumnGroup().column(property)
+
+    /**
+     * @include [ColKPropertyDocs] {@set [CommonColDocs.RECEIVER] Type::myColumnGroup.}
+     */
+    @AccessApiOverload
+    @Deprecated(DEPRECATED_ACCESS_API)
+    public fun <C> KProperty<*>.col(property: KProperty<C>): ColumnAccessor<C> =
+        columnGroup(this).ensureIsColumnGroup().column(property)
+
+    /**
+     * @include [ColKPropertyDocs] {@set [CommonColDocs.RECEIVER] "pathTo"["myColumnGroup"].}
+     */
+    @AccessApiOverload
+    @Deprecated(DEPRECATED_ACCESS_API)
+    public fun <C> ColumnPath.col(property: KProperty<C>): ColumnAccessor<C> =
+        columnGroup(this).ensureIsColumnGroup().column(property)
+
+    // endregion
+
+    // region index
+
+    /**
+     * @include [CommonColDocs]
+     * {@set [CommonColDocs.ARG] 0}
+     * {@set [CommonColDocs.EXAMPLE] {@include [CommonColDocs.DoubleExample]}}
+     * @param [index\] The index of the column.
+     * @throws [IndexOutOfBoundsException\] if the index is out of bounds.
+     */
+    @ExcludeFromSources
+    private typealias ColIndexDocs = Nothing
+
+    /**
+     * @include [ColIndexDocs] {@set [CommonColDocs.RECEIVER] `[colsOf][ColumnsSelectionDsl.colsOf]`<`[Int][Int]`>().}
+     * @include [CommonColDocs.ColumnTypeParam]
+     * {@set [CommonColDocs.EXAMPLE]
+     * {@include [CommonColDocs.SingleExample]}
+     *
+     * `df.`[select][DataFrame.select]`  {  `[colsOf][ColumnsSelectionDsl.colsOf]`<`[String][String]`>()`[`[`][col]`1`[`]`][col]` \}`
+     * }
+     * {@set [CommonColDocs.NOTE] NOTE: You can use the get-[] operator on [ColumnSets][ColumnSet] as well!}
+     */
+    public fun <C> ColumnSet<C>.col(index: Int): SingleColumn<C> = getAt(index)
+
+    /**
+     * @include [ColIndexDocs] {@set [CommonColDocs.RECEIVER] `[colsOf][ColumnsSelectionDsl.colsOf]`<`[Int][Int]`>().}
+     * @include [CommonColDocs.ColumnTypeParam]
+     * {@set [CommonColDocs.EXAMPLE]
+     * {@include [CommonColDocs.SingleExample]}
+     *
+     * `df.`[select][DataFrame.select]`  {  `[colsOf][ColumnsSelectionDsl.colsOf]`<`[String][String]`>()`[`[`][col]`1`[`]`][col]` \}`
+     * }
+     */
+    public operator fun <C> ColumnSet<C>.get(index: Int): SingleColumn<C> = col(index)
+
+    /**
+     * @include [ColIndexDocs] {@set [CommonColDocs.RECEIVER]}
+     */
+    @Interpretable("ColByIndexUntyped")
+    @JvmName("colUnTyped")
+    @Suppress("INAPPLICABLE_JVM_NAME")
+    public fun ColumnsSelectionDsl<*>.col(index: Int): SingleColumn<*> = col<Any?>(index)
+
+    /**
+     * @include [ColIndexDocs] {@set [CommonColDocs.RECEIVER]}
+     * @include [CommonColDocs.ColumnTypeParam]
+     */
+    @Interpretable("ColByIndex")
+    public fun <C> ColumnsSelectionDsl<*>.col(index: Int): SingleColumn<C> = asSingleColumn().col<C>(index)
+
+    /**
+     * @include [ColIndexDocs] {@set [CommonColDocs.RECEIVER] myColumnGroup.}
+     */
+    @JvmName("colUnTyped")
+    @Suppress("INAPPLICABLE_JVM_NAME")
+    public fun SingleColumn<DataRow<*>>.col(index: Int): SingleColumn<*> = col<Any?>(index)
+
+    /**
+     * @include [ColIndexDocs] {@set [CommonColDocs.RECEIVER] myColumnGroup.}
+     * @include [CommonColDocs.ColumnTypeParam]
+     */
+    public fun <C> SingleColumn<DataRow<*>>.col(index: Int): SingleColumn<C> =
+        this.ensureIsColumnGroup()
+            .allColumnsInternal()
+            .getAt(index)
+            .cast()
+
+    /**
+     * @include [ColIndexDocs] {@set [CommonColDocs.RECEIVER] "myColumnGroup".}
+     */
+    @JvmName("colUnTyped")
+    @Suppress("INAPPLICABLE_JVM_NAME")
+    public fun String.col(index: Int): SingleColumn<*> = col<Any?>(index)
+
+    /**
+     * @include [ColIndexDocs] {@set [CommonColDocs.RECEIVER] "myColumnGroup".}
+     * @include [CommonColDocs.ColumnTypeParam]
+     */
+    public fun <C> String.col(index: Int): SingleColumn<C> = columnGroup(this).col<C>(index)
+
+    /**
+     * @include [ColIndexDocs] {@set [CommonColDocs.RECEIVER] Type::myColumnGroup.}
+     */
+    @AccessApiOverload
+    @Deprecated(DEPRECATED_ACCESS_API)
+    @JvmName("colUnTyped")
+    @Suppress("INAPPLICABLE_JVM_NAME")
+    public fun KProperty<*>.col(index: Int): SingleColumn<*> = col<Any?>(index)
+
+    /**
+     * @include [ColIndexDocs] {@set [CommonColDocs.RECEIVER] Type::myColumnGroup.}
+     * @include [CommonColDocs.ColumnTypeParam]
+     */
+    @AccessApiOverload
+    @Deprecated(DEPRECATED_ACCESS_API)
+    public fun <C> KProperty<*>.col(index: Int): SingleColumn<C> = columnGroup(this).col<C>(index)
+
+    /**
+     * @include [ColIndexDocs] {@set [CommonColDocs.RECEIVER] "pathTo"["myColumnGroup"].}
+     */
+    @JvmName("colUnTyped")
+    @Suppress("INAPPLICABLE_JVM_NAME")
+    public fun ColumnPath.col(index: Int): SingleColumn<*> = col<Any?>(index)
+
+    /**
+     * @include [ColIndexDocs] {@set [CommonColDocs.RECEIVER] "pathTo"["myColumnGroup"].}
+     * @include [CommonColDocs.ColumnTypeParam]
+     */
+    public fun <C> ColumnPath.col(index: Int): SingleColumn<C> = columnGroup(this).col<C>(index)
+
+    // endregion
+}
+
+// endregion

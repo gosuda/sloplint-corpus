@@ -1,0 +1,41 @@
+/*
+ * Copyright 2014-2024 JetBrains s.r.o. Use of this source code is governed by the Apache 2.0 license.
+ */
+
+import dokkabuild.overridePublicationArtifactId
+
+plugins {
+    id("dokkabuild.kotlin-jvm")
+    id("dokkabuild.publish-shadow")
+}
+
+overridePublicationArtifactId("analysis-kotlin-symbols")
+
+dependencies {
+    compileOnly(projects.dokkaSubprojects.dokkaCore)
+
+    implementation(projects.dokkaSubprojects.analysisKotlinApi)
+    implementation(projects.dokkaSubprojects.analysisMarkdownJb)
+    implementation(projects.dokkaSubprojects.analysisJavaPsi)
+
+    // ----------- Analysis dependencies ----------------------------------------------------------------------------
+
+    implementation(libs.kotlin.analysis.api)
+    // should be runtimeOnly, but it's needed for kotlinLightMethodChecker (`org.jetbrains.kotlin.asJava.*` classes)
+    // and the other platform classes (org.jetbrains.kotlin.platform.*)
+    // also, see KT-91823
+    compileOnly(libs.kotlin.analysis.api.impl)
+
+    // TODO [beresnev] get rid of it
+    compileOnly(libs.kotlinx.coroutines.core)
+
+    // to gain access to `com.intellij.openapi.util.NlsSafe` (and other annotation classes referenced
+    // by the inferred types of the Analysis API) at compile time in KtExpression.text
+    compileOnly(libs.intellij.util.base)
+}
+
+tasks.shadowJar {
+    // service files are merged to make sure all Dokka plugins
+    // from the dependencies are loaded, and not just a single one.
+    mergeServiceFiles()
+}

@@ -1,0 +1,106 @@
+package org.jetbrains.kotlinx.dataframe.api
+
+import org.jetbrains.kotlinx.dataframe.ColumnsSelector
+import org.jetbrains.kotlinx.dataframe.DataFrame
+import org.jetbrains.kotlinx.dataframe.annotations.AccessApiOverload
+import org.jetbrains.kotlinx.dataframe.annotations.Interpretable
+import org.jetbrains.kotlinx.dataframe.annotations.Refine
+import org.jetbrains.kotlinx.dataframe.annotations.StringApiInterpretable
+import org.jetbrains.kotlinx.dataframe.columns.ColumnReference
+import org.jetbrains.kotlinx.dataframe.columns.toColumnSet
+import org.jetbrains.kotlinx.dataframe.documentation.DocumentationUrls
+import org.jetbrains.kotlinx.dataframe.documentation.ExcludeFromSources
+import org.jetbrains.kotlinx.dataframe.documentation.SelectingColumns
+import org.jetbrains.kotlinx.dataframe.impl.api.removeImpl
+import org.jetbrains.kotlinx.dataframe.util.DEPRECATED_ACCESS_API
+import org.jetbrains.kotlinx.dataframe.util.MINUS
+import org.jetbrains.kotlinx.dataframe.util.MINUS_REPLACE
+import kotlin.reflect.KProperty
+
+// region DataFrame
+
+// region remove
+
+/**
+ * ## The Remove Operation
+ *
+ * Removes the specified [columns] from the original [DataFrame] and returns a new [DataFrame] without them.
+ *
+ * @include [SelectingColumns.ColumnGroupsAndNestedColumnsSnippet]
+ *
+ * See [Selecting Columns][Select.SelectSelectingOptions].
+ *
+ * For more information: {@include [DocumentationUrls.Remove]}
+ */
+@ExcludeFromSources
+internal typealias Remove = Nothing
+
+/** {@set [SelectingColumns.OPERATION] [remove][remove]} */
+@ExcludeFromSources
+private typealias SetRemoveOperationArg = Nothing
+
+/**
+ * {@include [Remove]}
+ * ### This Remove Overload
+ */
+@ExcludeFromSources
+private typealias CommonRemoveDocs = Nothing
+
+/**
+ * @include [CommonRemoveDocs]
+ * @include [SelectingColumns.ColumnsSelectionDsl.ColumnsSelectionDslWithExample] {@include [SetRemoveOperationArg]}
+ * @param [columns] The [Columns Selector][ColumnsSelector] used to remove the columns of this [DataFrame].
+ */
+@Interpretable("Remove0")
+@Refine
+public fun <T> DataFrame<T>.remove(columns: ColumnsSelector<T, *>): DataFrame<T> =
+    removeImpl(allowMissingColumns = true, columns = columns).df
+
+/**
+ * @include [CommonRemoveDocs]
+ * @include [SelectingColumns.ColumnNamesApi.ColumnNamesApiWithExample] {@include [SetRemoveOperationArg]}
+ * @param [columns] The [Column Names][String] used to remove the columns of this [DataFrame].
+ */
+@Refine
+@StringApiInterpretable(interpreter = "Remove0", stringArgument = "columns", targetArgument = "columns")
+public fun <T> DataFrame<T>.remove(vararg columns: String): DataFrame<T> = remove { columns.toColumnSet() }
+
+/**
+ * @include [CommonRemoveDocs]
+ *
+ * @param [columns] The [Column Accessors][ColumnReference] used to remove the columns of this [DataFrame].
+ */
+@AccessApiOverload
+@Deprecated(DEPRECATED_ACCESS_API)
+public fun <T> DataFrame<T>.remove(vararg columns: ColumnReference<*>): DataFrame<T> = remove { columns.toColumnSet() }
+
+/**
+ * @include [CommonRemoveDocs]
+ *
+ * @param [columns] The [KProperties][KProperty] used to remove the columns of this [DataFrame].
+ */
+@AccessApiOverload
+@Deprecated(DEPRECATED_ACCESS_API)
+public fun <T> DataFrame<T>.remove(vararg columns: KProperty<*>): DataFrame<T> = remove { columns.toColumnSet() }
+
+// endregion
+
+// region minus
+
+@Deprecated(MINUS, ReplaceWith(MINUS_REPLACE), DeprecationLevel.ERROR)
+public infix operator fun <T> DataFrame<T>.minus(columns: ColumnsSelector<T, *>): DataFrame<T> = remove(columns)
+
+@Deprecated(MINUS, ReplaceWith(MINUS_REPLACE), DeprecationLevel.ERROR)
+public infix operator fun <T> DataFrame<T>.minus(column: String): DataFrame<T> = remove(column)
+
+@AccessApiOverload
+@Deprecated(MINUS, ReplaceWith(MINUS_REPLACE), DeprecationLevel.ERROR)
+public infix operator fun <T> DataFrame<T>.minus(column: ColumnReference<*>): DataFrame<T> = remove(column)
+
+@AccessApiOverload
+@Deprecated(MINUS, ReplaceWith(MINUS_REPLACE), DeprecationLevel.ERROR)
+public infix operator fun <T> DataFrame<T>.minus(columns: KProperty<*>): DataFrame<T> = remove(columns)
+
+// endregion
+
+// endregion

@@ -1,0 +1,243 @@
+/*
+ * Copyright 2003-2023 The IdeaVim authors
+ *
+ * Use of this source code is governed by an MIT-style
+ * license that can be found in the LICENSE.txt file or at
+ * https://opensource.org/licenses/MIT.
+ */
+
+@file:Suppress("RemoveCurlyBracesFromTemplate")
+
+package org.jetbrains.plugins.ideavim.action.motion.updown
+
+import com.maddyhome.idea.vim.state.mode.Mode
+import com.maddyhome.idea.vim.state.mode.SelectionType
+import org.jetbrains.plugins.ideavim.SkipNeovimReason
+import org.jetbrains.plugins.ideavim.TestWithoutNeovim
+import org.jetbrains.plugins.ideavim.VimTestCase
+import org.junit.jupiter.api.Test
+
+class MotionArrowUpActionTest : VimTestCase() {
+  @TestWithoutNeovim(SkipNeovimReason.OPTION)
+  @Test
+  fun `test visual default options`() {
+    doTest(
+      listOf("v", "<Up>"),
+      """
+                A Discovery
+
+                I found it in a legendary land
+                all ${c}rocks and lavender and tufted grass,
+                where it was settled on some sodden sand
+                hard by the torrent of a mountain pass.
+      """.trimIndent(),
+      """
+                A Discovery
+
+                I fo${s}${c}und it in a legendary land
+                all r${se}ocks and lavender and tufted grass,
+                where it was settled on some sodden sand
+                hard by the torrent of a mountain pass.
+      """.trimIndent(),
+      Mode.VISUAL(SelectionType.CHARACTER_WISE),
+    )
+  }
+
+  @TestWithoutNeovim(SkipNeovimReason.OPTION)
+  @Test
+  fun `test visual stopsel`() {
+    doTest(
+      listOf("v", "<Up>"),
+      """
+                A Discovery
+
+                I found it in a legendary land
+                all ${c}rocks and lavender and tufted grass,
+                where it was settled on some sodden sand
+                hard by the torrent of a mountain pass.
+      """.trimIndent(),
+      """
+                A Discovery
+
+                I fo${c}und it in a legendary land
+                all rocks and lavender and tufted grass,
+                where it was settled on some sodden sand
+                hard by the torrent of a mountain pass.
+      """.trimIndent(),
+    ) {
+      enterCommand("set keymodel=stopsel")
+    }
+  }
+
+  @TestWithoutNeovim(SkipNeovimReason.OPTION)
+  @Test
+  fun `test visual stopselect`() {
+    doTest(
+      listOf("v", "<Up>"),
+      """
+                A Discovery
+
+                I found it in a legendary land
+                all ${c}rocks and lavender and tufted grass,
+                where it was settled on some sodden sand
+                hard by the torrent of a mountain pass.
+      """.trimIndent(),
+      """
+                A Discovery
+
+                I fo${s}${c}und it in a legendary land
+                all r${se}ocks and lavender and tufted grass,
+                where it was settled on some sodden sand
+                hard by the torrent of a mountain pass.
+      """.trimIndent(),
+      Mode.VISUAL(SelectionType.CHARACTER_WISE),
+    ) {
+      enterCommand("set keymodel=stopselect")
+    }
+  }
+
+  @TestWithoutNeovim(SkipNeovimReason.OPTION)
+  @Test
+  fun `test visual stopvisual`() {
+    doTest(
+      listOf("v", "<Up>"),
+      """
+                A Discovery
+
+                I found it in a legendary land
+                all ${c}rocks and lavender and tufted grass,
+                where it was settled on some sodden sand
+                hard by the torrent of a mountain pass.
+      """.trimIndent(),
+      """
+                A Discovery
+
+                I fo${c}und it in a legendary land
+                all rocks and lavender and tufted grass,
+                where it was settled on some sodden sand
+                hard by the torrent of a mountain pass.
+      """.trimIndent(),
+    ) {
+      enterCommand("set keymodel=stopvisual")
+    }
+  }
+
+  @TestWithoutNeovim(SkipNeovimReason.OPTION)
+  @Test
+  fun `test visual stopvisual multicaret`() {
+    doTest(
+      listOf("v", "<Up>"),
+      """
+                A Discovery
+
+                I found it in a legendary land
+                all ${c}rocks and lavender and tufted grass,
+                where it was ${c}settled on some sodden sand
+                hard by the torrent of a mountain pass.
+      """.trimIndent(),
+      """
+                A Discovery
+
+                I fo${c}und it in a legendary land
+                all rocks and${c} lavender and tufted grass,
+                where it was settled on some sodden sand
+                hard by the torrent of a mountain pass.
+      """.trimIndent(),
+    ) {
+      enterCommand("set keymodel=stopvisual")
+    }
+  }
+
+  @TestWithoutNeovim(SkipNeovimReason.OPTION)
+  @Test
+  fun `test char select simple move`() {
+    doTest(
+      listOf("gH", "<Up>"),
+      """
+                A Discovery
+
+                ${c}I found it in a legendary land
+                all rocks and lavender and tufted grass,
+                where it was settled on some sodden sand
+                hard by the torrent of a mountain pass.
+      """.trimIndent(),
+      """
+                A Discovery
+                ${c}
+                I found it in a legendary land
+                all rocks and lavender and tufted grass,
+                where it was settled on some sodden sand
+                hard by the torrent of a mountain pass.
+      """.trimIndent(),
+    ) {
+      enterCommand("set keymodel=stopselect")
+    }
+  }
+
+  @TestWithoutNeovim(SkipNeovimReason.OPTION)
+  @Test
+  fun `test char select stopsel`() {
+    doTest(
+      listOf("gh", "<Up>"),
+      """
+                A Discovery
+
+                I found it in a legendary land
+                all ${c}rocks and lavender and tufted grass,
+                where it was settled on some sodden sand
+                hard by the torrent of a mountain pass.
+      """.trimIndent(),
+      """
+                A Discovery
+
+                I fou${s}${c}nd it in a legendary land
+                all ${se}rocks and lavender and tufted grass,
+                where it was settled on some sodden sand
+                hard by the torrent of a mountain pass.
+      """.trimIndent(),
+      Mode.SELECT(SelectionType.CHARACTER_WISE)
+    ) {
+      enterCommand("set keymodel=")
+    }
+  }
+
+  @TestWithoutNeovim(SkipNeovimReason.OPTION)
+  @Test
+  fun `test select multiple carets`() {
+    doTest(
+      listOf("gH", "<Up>"),
+      """
+                A ${c}Discovery
+
+                ${c}I found it in a legendary land
+                all rocks and lavender and tufted grass,
+                where it was settled on some sodden sand
+                hard by the torrent of a mountain pass.
+      """.trimIndent(),
+      """
+                A ${c}Discovery
+                ${c}
+                I found it in a legendary land
+                all rocks and lavender and tufted grass,
+                where it was settled on some sodden sand
+                hard by the torrent of a mountain pass.
+      """.trimIndent(),
+    ) {
+      enterCommand("set keymodel=stopselect")
+    }
+  }
+
+  @TestWithoutNeovim(SkipNeovimReason.OPTION)
+  @Test
+  fun `test arrow up in insert mode scrolls caret at scrolloff`() {
+    configureByPages(5)
+    enterCommand("set scrolljump=10")
+    enterCommand("set scrolloff=5")
+    setPositionAndScroll(19, 24)
+
+    typeText("i", "<Up>")
+
+    assertPosition(23, 0)
+    assertVisibleArea(9, 43)
+  }
+}

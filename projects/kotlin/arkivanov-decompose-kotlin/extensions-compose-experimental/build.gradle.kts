@@ -1,0 +1,62 @@
+import com.arkivanov.gradle.bundle
+import com.arkivanov.gradle.iosCompat
+import com.arkivanov.gradle.macosCompat
+import com.arkivanov.gradle.setupBinaryCompatibilityValidator
+import com.arkivanov.gradle.setupMultiplatform
+import com.arkivanov.gradle.setupPublication
+import com.arkivanov.gradle.setupSourceSets
+
+plugins {
+    id("kotlin-multiplatform")
+    id("com.android.library")
+    id("org.jetbrains.compose")
+    id("org.jetbrains.kotlin.plugin.compose")
+    id("com.arkivanov.gradle.setup")
+    id("com.dropbox.dependency-guard")
+}
+
+setupMultiplatform {
+    androidTarget()
+    jvm()
+    macosCompat()
+    iosCompat()
+    js { browser() }
+    wasmJs { browser() }
+}
+
+setupPublication()
+setupBinaryCompatibilityValidator()
+
+android {
+    namespace = "com.arkivanov.decompose.extensions.compose.experimental"
+}
+
+dependencyGuard {
+    configuration("releaseRuntimeClasspath")
+}
+
+kotlin {
+    setupSourceSets {
+        val jvm by bundle()
+
+        all {
+            languageSettings {
+                optIn("com.arkivanov.decompose.InternalDecomposeApi")
+                optIn("com.arkivanov.decompose.ExperimentalDecomposeApi")
+            }
+        }
+
+        common.main.dependencies {
+            implementation(project(":decompose"))
+            api(project(":extensions-compose"))
+            implementation(compose.foundation)
+        }
+
+        jvm.test.dependencies {
+            implementation(deps.jetbrains.compose.ui.uiTestJunit4)
+            implementation(deps.jetbrains.kotlinx.kotlinxCoroutinesSwing)
+            implementation(deps.junit.junit)
+            implementation(compose.desktop.currentOs)
+        }
+    }
+}

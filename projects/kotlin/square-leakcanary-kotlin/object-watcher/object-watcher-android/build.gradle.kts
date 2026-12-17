@@ -1,0 +1,27 @@
+plugins {
+  id("com.android.library")
+  id("com.vanniktech.maven.publish")
+}
+
+dependencies {
+  api(projects.objectWatcher.objectWatcherAndroidCore)
+}
+
+android {
+  resourcePrefix = "leak_canary_watcher_"
+  compileSdk = libs.versions.androidCompileSdk.get().toInt()
+
+  compileOptions {
+    sourceCompatibility = JavaVersion.VERSION_1_8
+    targetCompatibility = JavaVersion.VERSION_1_8
+  }
+
+  defaultConfig {
+    minSdk = libs.versions.androidMinSdk.get().toInt()
+  }
+  namespace = "com.squareup.leakcanary.objectwatcher"
+  lint {
+    checkOnly += "Interoperability"
+    disable += "GoogleAppIndexingWarning"
+  }
+}

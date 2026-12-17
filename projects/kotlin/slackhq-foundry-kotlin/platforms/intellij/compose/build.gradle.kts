@@ -1,0 +1,63 @@
+/*
+ * Copyright (C) 2023 Slack Technologies, LLC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *    https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+import org.jetbrains.kotlin.gradle.plugin.KotlinPlatformType
+
+plugins {
+  id("foundry.spotless")
+  alias(libs.plugins.kotlin.multiplatform)
+  id("foundry.kotlin-multiplatform-intellij")
+  alias(libs.plugins.buildConfig)
+  alias(libs.plugins.compose)
+  alias(libs.plugins.kotlin.plugin.compose)
+  id("foundry.lint")
+}
+
+kotlin {
+  jvm()
+
+  sourceSets {
+    jvmMain {
+      dependencies {
+        implementation(libs.compose.jb.animation)
+        implementation(libs.compose.jb.components.resources)
+        implementation(libs.compose.jb.desktop)
+        implementation(libs.compose.jb.desktop.linux.arm64)
+        implementation(libs.compose.jb.desktop.linux.x64)
+        implementation(libs.compose.jb.desktop.macos.arm64)
+        implementation(libs.compose.jb.desktop.macos.x64)
+        implementation(libs.compose.jb.desktop.windows.x64)
+        implementation(libs.compose.jb.foundation)
+        implementation(libs.compose.jb.material)
+        implementation(libs.compose.jb.material3)
+        implementation(libs.compose.jb.ui)
+        implementation(libs.circuit.foundation)
+        implementation(libs.compose.markdown)
+        implementation(libs.jewel.bridge)
+        implementation(libs.kotlin.poet)
+        implementation(libs.markdown)
+        implementation(project(":tools:foundry-common"))
+      }
+    }
+    jvmTest { dependencies { implementation(libs.junit) } }
+  }
+}
+
+// Tell lint to only resolve the jvm attrs for our compose deps
+configurations
+  .named { it.endsWith("ForLint") }
+  .configureEach { attributes { attribute(KotlinPlatformType.attribute, KotlinPlatformType.jvm) } }
+
+dependencies { lintChecks(libs.composeLints) }

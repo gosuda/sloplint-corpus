@@ -1,0 +1,96 @@
+/*
+ * Copyright 2023-2025 JetBrains s.r.o and contributors. Use of this source code is governed by the Apache 2.0 license.
+ */
+
+import util.other.isPublicModule
+import util.other.libs
+import util.registerBuildCrashbtShimTask
+import util.setupPage
+import util.tasks.*
+import java.nio.file.Path
+import kotlin.io.path.*
+
+plugins {
+    id("org.jetbrains.dokka")
+}
+
+// project-report plugin is applied in conventions-common.gradle.kts per subproject
+// run ./gradlew htmlDependencyReport
+// Report can normally be found in build/reports/project/dependencies/index.html
+plugins.apply("project-report")
+
+private val validatePublishedArtifacts = tasks.register<ValidatePublishedArtifactsTask>(ValidatePublishedArtifactsTask.NAME)
+
+gradle.projectsEvaluated {
+    validatePublishedArtifacts.configure {
+        collectPublications(subprojects.filter { it.isPublicModule })
+    }
+}
+
+dokka {
+    val libVersion = libs.versions.kotlinx.rpc.get()
+
+    moduleVersion.set(libVersion)
+
+    val globalRootDir = project.extra["globalRootDir"] as String
+
+    val pagesDirectory = java.nio.file.Path.of(globalRootDir)
+        .resolve("docs")
+        .resolve("pages")
+
+    val dokkaVersionsDirectory = pagesDirectory
+        .resolve("api")
+        .toFile()
+
+    pluginsConfiguration {
+        html {
+            setupPage(globalRootDir)
+        }
+    }
+
+    dokkaPublications.html {
+        outputDirectory.set(dokkaVersionsDirectory)
+    }
+
+    tasks.dokkaGenerate {
+        doFirst {
+            dokkaVersionsDirectory.mkdirs()
+            dokkaVersionsDirectory.resolve("version.txt").writeText(libVersion)
+        }
+    }
+
+    tasks.clean {
+        delete(dokkaVersionsDirectory)
+    }
+}
+
+dependencies {
+    dokkaPlugin(libs.dokka.rpc.plugin)
+    dokka("org.jetbrains.kotlinx:gradle-plugin")
+}
+
+configureNpm()
+
+registerDumpPlatformTableTask()
+registerChangelogTask()
+registerBuildCrashbtShimTask()
+
+tasks.register("updateProperties") {
+    val globalRootDir = project.extra["globalRootDir"] as String
+
+    doLast {
+        val root = Path.of(globalRootDir)
+        val rootProperties = root.resolve("gradle.properties").readBytes()
+        root.listDirectoryEntries()
+            .filter { it.isDirectory() && it.name != "gradle-conventions-settings" && it.name != "gradle-conventions" }
+            .filter { it.resolve("settings.gradle.kts").exists() }
+            .forEach { includedBuild ->
+                val properties = includedBuild.resolve("gradle.properties")
+                if (!properties.exists() || !properties.readBytes().contentEquals(rootProperties)) {
+                    properties.writeBytes(rootProperties)
+                }
+            }
+    }
+}
+
+

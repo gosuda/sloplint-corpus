@@ -1,0 +1,68 @@
+/*
+ * Copyright 2023-2025 JetBrains s.r.o and contributors. Use of this source code is governed by the Apache 2.0 license.
+ */
+
+package kotlinx.rpc.codegen
+
+import org.jetbrains.kotlin.GeneratedDeclarationKey
+import org.jetbrains.kotlin.fir.declarations.FirDeclarationOrigin
+import org.jetbrains.kotlin.fir.symbols.FirBasedSymbol
+import org.jetbrains.kotlin.fir.symbols.impl.FirClassSymbol
+import org.jetbrains.kotlin.name.Name
+
+internal class RpcGeneratedStubKey(
+    private val serviceName: Name,
+) : GeneratedDeclarationKey() {
+    override fun toString(): String {
+        return "RpcGeneratedStubKey.$serviceName"
+    }
+}
+
+internal val FirBasedSymbol<*>.generatedRpcServiceStubKey: RpcGeneratedStubKey? get() =
+    (origin as? FirDeclarationOrigin.Plugin)?.key as? RpcGeneratedStubKey
+
+internal object FirRpcServiceStubCompanionObject : GeneratedDeclarationKey() {
+    override fun toString(): String {
+        return "FirRpcServiceStubCompanionObject"
+    }
+}
+
+internal class FirGeneratedProtoMessageCompanionObjectKey(
+    val message: FirClassSymbol<*>
+) : GeneratedDeclarationKey() {
+    override fun toString(): String {
+        return "FirGeneratedProtoMessageCompanionObjectKey.${message.classId}"
+    }
+}
+
+internal val FirBasedSymbol<*>.generatedProtoMessageCompanionObjectKey: FirGeneratedProtoMessageCompanionObjectKey?
+    get() = (origin as? FirDeclarationOrigin.Plugin)?.key as? FirGeneratedProtoMessageCompanionObjectKey
+
+internal object FirGeneratedProtoMessageCompanionObjectFunctionKey : GeneratedDeclarationKey() {
+    override fun toString(): String {
+        return "FirGeneratedProtoMessageCompanionObjectFunctionKey"
+    }
+}
+
+internal class FirGeneratedProtoMessageBuilderKey(
+    val message: FirClassSymbol<*>,
+) : GeneratedDeclarationKey() {
+    override fun toString(): String {
+        return "FirGeneratedProtoMessageBuilderKey.${message.classId}"
+    }
+}
+
+internal val FirBasedSymbol<*>.generatedProtoMessageBuilderKey: FirGeneratedProtoMessageBuilderKey? get() =
+    (origin as? FirDeclarationOrigin.Plugin)?.key as? FirGeneratedProtoMessageBuilderKey
+
+internal object FirGeneratedProtoMessageBuilderPropertyKey : GeneratedDeclarationKey() {
+    override fun toString(): String {
+        return "FirGeneratedProtoMessageBuilderPropertyKey"
+    }
+}
+
+internal object FirGeneratedProtoMessageBuilderFunctionKey : GeneratedDeclarationKey() {
+    override fun toString(): String {
+        return "FirGeneratedProtoMessageBuilderFunctionKey"
+    }
+}

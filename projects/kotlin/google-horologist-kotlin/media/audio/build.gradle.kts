@@ -1,0 +1,100 @@
+/*
+ * Copyright 2022 The Android Open Source Project
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+plugins {
+  id("com.android.library")
+  alias(libs.plugins.dokka)
+  alias(libs.plugins.metalavaGradle)
+}
+
+android {
+  compileSdk = 37
+
+  defaultConfig {
+    minSdk = 26
+    testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+  }
+
+  compileOptions {
+    sourceCompatibility = JavaVersion.VERSION_17
+    targetCompatibility = JavaVersion.VERSION_17
+  }
+
+  buildFeatures { buildConfig = false }
+
+  packaging { resources { excludes += listOf("/META-INF/AL2.0", "/META-INF/LGPL2.1") } }
+
+  testOptions { unitTests { isIncludeAndroidResources = true } }
+
+  lint {
+    checkReleaseBuilds = false
+    textReport = true
+  }
+  namespace = "com.google.android.horologist.audio"
+}
+
+// Configured outside the `android { }` block to use the public-DSL
+// LibraryExtension type, whose AndroidSourceSet implementation is
+// compatible with AGP 9.2+.
+project.extensions
+  .getByType(com.android.build.api.dsl.LibraryExtension::class.java)
+  .sourceSets
+  .named("test")
+  .configure {
+    java.srcDir("src/sharedTest/kotlin")
+    res.srcDir("src/sharedTest/res")
+  }
+
+project.extensions
+  .getByType(com.android.build.api.dsl.LibraryExtension::class.java)
+  .sourceSets
+  .named("androidTest")
+  .configure {
+    java.srcDir("src/sharedTest/kotlin")
+    res.srcDir("src/sharedTest/res")
+  }
+
+project.tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach {
+  // Workaround for https://youtrack.jetbrains.com/issue/KT-37652
+  if (!this.name.endsWith("TestKotlin") && !this.name.startsWith("compileDebug")) {
+    compilerOptions { freeCompilerArgs.add("-Xexplicit-api=strict") }
+  }
+}
+
+metalava { filename.set("api/current.api") }
+
+dependencies {
+  implementation(libs.kotlin.stdlib)
+  api(projects.annotations)
+
+  implementation(libs.androidx.mediarouter)
+  implementation(libs.androidx.lifecycle.runtime)
+  implementation(libs.kotlinx.coroutines.android)
+
+  testImplementation(platform(libs.compose.bom))
+  testImplementation(libs.androidx.lifecycle.testing)
+  testImplementation(libs.androidx.test.rules)
+  testImplementation(libs.truth)
+  testImplementation(libs.compose.ui.test.junit4)
+
+  debugImplementation(platform(libs.compose.bom))
+  debugImplementation(libs.compose.ui.test.manifest)
+  testImplementation(libs.androidx.test.espressocore)
+  testImplementation(libs.junit)
+  testImplementation(libs.robolectric)
+}
+
+apply(plugin = "com.vanniktech.maven.publish")

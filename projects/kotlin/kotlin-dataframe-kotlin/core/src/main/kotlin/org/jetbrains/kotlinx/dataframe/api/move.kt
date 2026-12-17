@@ -1,0 +1,881 @@
+package org.jetbrains.kotlinx.dataframe.api
+
+import org.jetbrains.kotlinx.dataframe.ColumnSelector
+import org.jetbrains.kotlinx.dataframe.ColumnsSelector
+import org.jetbrains.kotlinx.dataframe.DataFrame
+import org.jetbrains.kotlinx.dataframe.DataRow
+import org.jetbrains.kotlinx.dataframe.annotations.AccessApiOverload
+import org.jetbrains.kotlinx.dataframe.annotations.Interpretable
+import org.jetbrains.kotlinx.dataframe.annotations.Refine
+import org.jetbrains.kotlinx.dataframe.annotations.StringApiInterpretable
+import org.jetbrains.kotlinx.dataframe.columns.ColumnAccessor
+import org.jetbrains.kotlinx.dataframe.columns.ColumnGroup
+import org.jetbrains.kotlinx.dataframe.columns.ColumnReference
+import org.jetbrains.kotlinx.dataframe.columns.ColumnWithPath
+import org.jetbrains.kotlinx.dataframe.columns.toColumnSet
+import org.jetbrains.kotlinx.dataframe.documentation.DocumentationUrls
+import org.jetbrains.kotlinx.dataframe.documentation.DslGrammarLink
+import org.jetbrains.kotlinx.dataframe.documentation.ExcludeFromSources
+import org.jetbrains.kotlinx.dataframe.documentation.Indent
+import org.jetbrains.kotlinx.dataframe.documentation.LineBreak
+import org.jetbrains.kotlinx.dataframe.documentation.SelectingColumns
+import org.jetbrains.kotlinx.dataframe.impl.api.afterOrBefore
+import org.jetbrains.kotlinx.dataframe.impl.api.moveImpl
+import org.jetbrains.kotlinx.dataframe.impl.api.moveTo
+import org.jetbrains.kotlinx.dataframe.impl.api.moveToImpl
+import org.jetbrains.kotlinx.dataframe.ncol
+import org.jetbrains.kotlinx.dataframe.util.DEPRECATED_ACCESS_API
+import org.jetbrains.kotlinx.dataframe.util.MOVE_TO_LEFT
+import org.jetbrains.kotlinx.dataframe.util.MOVE_TO_LEFT_REPLACE
+import org.jetbrains.kotlinx.dataframe.util.MOVE_TO_RIGHT
+import org.jetbrains.kotlinx.dataframe.util.MOVE_TO_RIGHT_REPLACE
+import org.jetbrains.kotlinx.dataframe.util.TO_LEFT
+import org.jetbrains.kotlinx.dataframe.util.TO_LEFT_REPLACE
+import org.jetbrains.kotlinx.dataframe.util.TO_RIGHT
+import org.jetbrains.kotlinx.dataframe.util.TO_RIGHT_REPLACE
+import kotlin.reflect.KProperty
+
+// region DataFrame
+
+// region move
+
+/**
+ * Moves the specified [columns\] within the [DataFrame].
+ *
+ * This function does not immediately move the columns but instead selects columns to move and
+ * returns a [MoveClause],
+ * which serves as an intermediate step. The [MoveClause] allows specifying the final
+ * destination of the selected columns using methods such as [to][MoveClause.to], [toStart][MoveClause.toStart],
+ * [toEnd][MoveClause.toEnd], [into][MoveClause.into], [intoIndexed][MoveClause.intoIndexed], [toTop][MoveClause.toTop],
+ * [after][MoveClause.after] or [under][MoveClause.under], that return a new [DataFrame]
+ * with an updated column structure.
+ *
+ * Check out [Grammar].
+ *
+ * @include [SelectingColumns.ColumnGroupsAndNestedColumnsSnippet]
+ *
+ * See [Selecting Columns][MoveSelectingOptions].
+ *
+ * For more information: {@include [DocumentationUrls.Move]}
+ */
+internal interface Move {
+
+    /**
+     * {@comment Version of [SelectingColumns] with correctly filled in examples}
+     * @include [SelectingColumns] {@include [SetMoveOperationArg]}
+     */
+    typealias MoveSelectingOptions = Nothing
+
+    /**
+     * ## Move Operation Grammar
+     * {@include [LineBreak]}
+     * {@include [DslGrammarLink]}
+     * {@include [LineBreak]}
+     *
+     * **[`move`][move]****`  {  `**`columnsSelector: `[`ColumnsSelector`][ColumnsSelector]**` }`**
+     *
+     * {@include [Indent]}
+     * __`.`__[**`into`**][MoveClause.into]**`  {  `**`targetColumnPaths: `[`ColumnsSelector`][ColumnsSelector]**`  }  `**
+     *
+     * {@include [Indent]}
+     * `| `__`.`__[**`intoIndexed`**][MoveClause.intoIndexed]**`  {  `**`targetColumnPaths: `[`ColumnsSelector`][ColumnsSelector]**` }`**
+     *
+     * {@include [Indent]}
+     * `| `__`.`__[**`under`**][MoveClause.under]**`  {  `**`parentColumnGroupPath: `[`ColumnSelector`][ColumnSelector]**` }`**
+     *
+     * {@include [Indent]}
+     * `| `__`.`__[**`after`**][MoveClause.after]**`  {  `**`column: `[`ColumnSelector`][ColumnSelector]**` }`**
+     *
+     * {@include [Indent]}
+     * `| `__`.`__[**`to`**][MoveClause.to]**`(`**`position: `[`Int`][Int]**`)`**
+     *
+     * {@include [Indent]}
+     * `| `__`.`__[**`toTop`**][MoveClause.toTop]**`()`**
+     *
+     * {@include [Indent]}
+     * `| `__`.`__[**`toStart`**][MoveClause.toStart]**`()`**
+     *
+     * {@include [Indent]}
+     * `| `__`.`__[**`toEnd`**][MoveClause.toEnd]**`()`**
+     */
+    typealias Grammar = Nothing
+}
+
+/** {@set [SelectingColumns.OPERATION] [move][move]} */
+@ExcludeFromSources
+private typealias SetMoveOperationArg = Nothing
+
+/**
+ * {@include [Move]}
+ * ### This Move Overload
+ */
+@ExcludeFromSources
+private typealias CommonMoveDocs = Nothing
+
+/**
+ * @include [CommonMoveDocs]
+ * @include [SelectingColumns.ColumnsSelectionDsl] {@include [SetMoveOperationArg]}
+ * ### Examples:
+ * ```kotlin
+ * df.move { columnA and columnB }.after { columnC }
+ * df.move { cols(0..3) }.under("info")
+ * df.move { colsOf<String>() }.to(5)
+ * ```
+ * @param [columns\] The [Columns Selector][ColumnsSelector] used to select the columns of this [DataFrame] to move.
+ */
+@Interpretable("Move0")
+public fun <T, C> DataFrame<T>.move(columns: ColumnsSelector<T, C>): MoveClause<T, C> = MoveClause(this, columns)
+
+/**
+ * @include [CommonMoveDocs]
+ * @include [SelectingColumns.ColumnNamesApi] {@include [SetMoveOperationArg]}
+ * ### Examples:
+ * ```kotlin
+ * df.move("columnA", "columnB").after("columnC")
+ * df.move("age").under("info")
+ * ```
+ * @param [columns\] The [Column Names][String] used to select the columns of this [DataFrame] to move.
+ */
+@StringApiInterpretable(interpreter = "Move0", stringArgument = "columns", targetArgument = "columns")
+public fun <T> DataFrame<T>.move(vararg columns: String): MoveClause<T, Any?> = move { columns.toColumnSet() }
+
+@AccessApiOverload
+@Deprecated(DEPRECATED_ACCESS_API)
+public fun <T, C> DataFrame<T>.move(vararg columns: ColumnReference<C>): MoveClause<T, C> =
+    move { columns.toColumnSet() }
+
+@AccessApiOverload
+@Deprecated(DEPRECATED_ACCESS_API)
+public fun <T, C> DataFrame<T>.move(vararg columns: KProperty<C>): MoveClause<T, C> = move { columns.toColumnSet() }
+
+// endregion
+
+// region moveTo
+
+/**
+ * Moves the specified [columns\] to a new position specified by
+ * [newColumnIndex] within the [DataFrame].
+ *
+ * Returns a new [DataFrame] with an updated column structure.
+ *
+ * @include [SelectingColumns.ColumnGroupsAndNestedColumnsSnippet]
+ *
+ * See [Selecting Columns][MoveToSelectingOptions].
+ *
+ * For more information: {@include [DocumentationUrls.Move]}
+ */
+internal interface MoveTo {
+    /**
+     * {@comment Version of [SelectingColumns] with correctly filled in examples}
+     * @include [SelectingColumns] {@include [SetMoveToOperationArg]}
+     */
+    typealias MoveToSelectingOptions = Nothing
+}
+
+/** {@set [SelectingColumns.OPERATION] [moveTo][moveTo]} */
+@ExcludeFromSources
+private typealias SetMoveToOperationArg = Nothing
+
+/**
+ * {@include [MoveTo]}
+ * ### This MoveTo Overload
+ */
+@ExcludeFromSources
+private typealias CommonMoveToDocs = Nothing
+
+/**
+ * @include [CommonMoveToDocs]
+ * @include [SelectingColumns.ColumnsSelectionDsl] {@include [SetMoveToOperationArg]}
+ * ### Examples:
+ * ```kotlin
+ * df.moveTo(0) { length and age }
+ * df.moveTo(2) { cols(1..5) }
+ * ```
+ * @param [newColumnIndex] The index specifying the position in the [DataFrame] columns
+ * where the selected columns will be moved.
+ * @param [columns\] The [Columns Selector][ColumnsSelector] used to select the columns of this [DataFrame] to move.
+ */
+@Interpretable("MoveTo1")
+@Refine
+public fun <T> DataFrame<T>.moveTo(newColumnIndex: Int, columns: ColumnsSelector<T, *>): DataFrame<T> =
+    move(columns).to(newColumnIndex)
+
+/**
+ * @include [CommonMoveToDocs]
+ * @include [SelectingColumns.ColumnNamesApi] {@include [SetMoveToOperationArg]}
+ * ### Examples:
+ * ```kotlin
+ * df.moveTo(0) { length and age }
+ * df.moveTo(2) { cols(1..5) }
+ * ```
+ * @param [newColumnIndex] The index specifying the position in the [DataFrame] columns
+ * where the selected columns will be moved.
+ * @param [columns\] The [Columns Selector][ColumnsSelector] used to select the columns of this [DataFrame] to move.
+ */
+@Refine
+@StringApiInterpretable(interpreter = "MoveTo1", stringArgument = "columns", targetArgument = "columns")
+public fun <T> DataFrame<T>.moveTo(newColumnIndex: Int, vararg columns: String): DataFrame<T> =
+    moveTo(newColumnIndex) { columns.toColumnSet() }
+
+@AccessApiOverload
+@Deprecated(DEPRECATED_ACCESS_API)
+public fun <T> DataFrame<T>.moveTo(newColumnIndex: Int, vararg columns: ColumnReference<*>): DataFrame<T> =
+    moveTo(newColumnIndex) { columns.toColumnSet() }
+
+@AccessApiOverload
+@Deprecated(DEPRECATED_ACCESS_API)
+public fun <T> DataFrame<T>.moveTo(newColumnIndex: Int, vararg columns: KProperty<*>): DataFrame<T> =
+    moveTo(newColumnIndex) { columns.toColumnSet() }
+
+/**
+ * Moves the specified [columns\] to a new position specified
+ * by [newColumnIndex]. If [insideGroup] is true selected columns
+ * will be moved remaining within their [ColumnGroup],
+ * else they will be moved to the top level.
+ *
+ * @include [CommonMoveToDocs]
+ * @include [SelectingColumns.ColumnsSelectionDsl] {@include [SetMoveToOperationArg]}
+ * ### Examples:
+ * ```kotlin
+ * df.moveTo(0, true) { length and age }
+ * df.moveTo(2, false) { cols(1..5) }
+ * ```
+ * @param [newColumnIndex] The index specifying the position in the [DataFrame] columns
+ * where the selected columns will be moved.
+ * @param [insideGroup] If true, selected columns will be moved remaining inside their group,
+ * else they will be moved to the top level.
+ * @param [columns\] The [Columns Selector][ColumnsSelector] used to select the columns of this [DataFrame] to move.
+ */
+@Interpretable("MoveTo1")
+@Refine
+public fun <T> DataFrame<T>.moveTo(
+    newColumnIndex: Int,
+    insideGroup: Boolean,
+    columns: ColumnsSelector<T, *>,
+): DataFrame<T> = move(columns).to(newColumnIndex, insideGroup)
+
+// endregion
+
+// region moveToStart
+
+/**
+ * Moves the specified [columns\] to the [DataFrame] start (on top-level).
+ * Returns a new [DataFrame] with an updated column structure.
+ *
+ * @include [SelectingColumns.ColumnGroupsAndNestedColumnsSnippet]
+ *
+ * See [Selecting Columns][MoveToStartSelectingOptions].
+ *
+ * For more information: {@include [DocumentationUrls.Move]}
+ */
+internal interface MoveToStart {
+    /**
+     * {@comment Version of [SelectingColumns] with correctly filled in examples}
+     * @include [SelectingColumns] {@include [SetMoveToStartOperationArg]}
+     */
+    typealias MoveToStartSelectingOptions = Nothing
+}
+
+/** {@set [SelectingColumns.OPERATION] [moveToStart][moveToStart]} */
+@ExcludeFromSources
+private typealias SetMoveToStartOperationArg = Nothing
+
+/**
+ * {@include [MoveToStart]}
+ * ### This MoveToStart Overload
+ */
+@ExcludeFromSources
+private typealias CommonMoveToStartDocs = Nothing
+
+@Deprecated(MOVE_TO_LEFT, ReplaceWith(MOVE_TO_LEFT_REPLACE), DeprecationLevel.ERROR)
+public fun <T> DataFrame<T>.moveToLeft(columns: ColumnsSelector<T, *>): DataFrame<T> = move(columns).toStart()
+
+/**
+ * @include [CommonMoveToStartDocs]
+ * @include [SelectingColumns.ColumnsSelectionDsl.ColumnsSelectionDslWithExample] {@include [SetMoveToStartOperationArg]}
+ * @param [columns\] The [Columns Selector][ColumnsSelector] used to select the columns of this [DataFrame] to move.
+ */
+@Interpretable("MoveToStart1")
+@Refine
+public fun <T> DataFrame<T>.moveToStart(columns: ColumnsSelector<T, *>): DataFrame<T> = move(columns).toStart()
+
+/**
+ * @include [CommonMoveToStartDocs]
+ * @include [SelectingColumns.ColumnsSelectionDsl.ColumnsSelectionDslWithExample] {@include [SetMoveToStartOperationArg]}
+ * @param [columns\] The [Columns Selector][ColumnsSelector] used to select the columns of this [DataFrame] to move.
+ * @param [insideGroup] If true, selected columns will be moved to the start remaining inside their group,
+ * else they will be moved to the start of the top level.
+ */
+@Interpretable("MoveToStart1")
+@Refine
+public fun <T> DataFrame<T>.moveToStart(insideGroup: Boolean, columns: ColumnsSelector<T, *>): DataFrame<T> =
+    move(columns).toStart(insideGroup)
+
+@Deprecated(MOVE_TO_LEFT, ReplaceWith(MOVE_TO_LEFT_REPLACE), DeprecationLevel.ERROR)
+public fun <T> DataFrame<T>.moveToLeft(vararg columns: String): DataFrame<T> = moveToStart { columns.toColumnSet() }
+
+/**
+ * @include [CommonMoveToStartDocs]
+ * @include [SelectingColumns.ColumnNamesApi.ColumnNamesApiWithExample] {@include [SetMoveToStartOperationArg]}
+ * @param [columns\] The [Columns Selector][ColumnsSelector] used to select the columns of this [DataFrame] to move.
+ */
+@Refine
+@StringApiInterpretable(interpreter = "MoveToStart1", stringArgument = "columns", targetArgument = "columns")
+public fun <T> DataFrame<T>.moveToStart(vararg columns: String): DataFrame<T> = moveToStart { columns.toColumnSet() }
+
+@AccessApiOverload
+@Deprecated(MOVE_TO_LEFT, ReplaceWith(MOVE_TO_LEFT_REPLACE), DeprecationLevel.ERROR)
+public fun <T> DataFrame<T>.moveToLeft(vararg columns: ColumnReference<*>): DataFrame<T> =
+    moveToStart { columns.toColumnSet() }
+
+@AccessApiOverload
+@Deprecated(DEPRECATED_ACCESS_API)
+public fun <T> DataFrame<T>.moveToStart(vararg columns: ColumnReference<*>): DataFrame<T> =
+    moveToStart { columns.toColumnSet() }
+
+@AccessApiOverload
+@Deprecated(MOVE_TO_LEFT, ReplaceWith(MOVE_TO_LEFT_REPLACE), DeprecationLevel.ERROR)
+public fun <T> DataFrame<T>.moveToLeft(vararg columns: KProperty<*>): DataFrame<T> =
+    moveToStart { columns.toColumnSet() }
+
+@AccessApiOverload
+@Deprecated(DEPRECATED_ACCESS_API)
+public fun <T> DataFrame<T>.moveToStart(vararg columns: KProperty<*>): DataFrame<T> =
+    moveToStart { columns.toColumnSet() }
+
+// endregion
+
+// region moveToEnd
+
+/**
+ * Moves the specified [columns\] to the [DataFrame] end.
+ * Returns a new [DataFrame] with an updated column structure.
+ *
+ * @include [SelectingColumns.ColumnGroupsAndNestedColumnsSnippet]
+ *
+ * See [Selecting Columns][MoveToEndSelectingOptions].
+ *
+ * For more information: {@include [DocumentationUrls.Move]}
+ */
+internal interface MoveToEnd {
+    /**
+     * {@comment Version of [SelectingColumns] with correctly filled in examples}
+     * @include [SelectingColumns] {@include [SetMoveToEndOperationArg]}
+     */
+    typealias MoveToEndSelectingOptions = Nothing
+}
+
+/** {@set [SelectingColumns.OPERATION] [moveToEnd][moveToEnd]} */
+@ExcludeFromSources
+private typealias SetMoveToEndOperationArg = Nothing
+
+/**
+ * {@include [MoveToEnd]}
+ * ### This MoveToEnd Overload
+ */
+@ExcludeFromSources
+private typealias CommonMoveToEndDocs = Nothing
+
+@Deprecated(MOVE_TO_RIGHT, ReplaceWith(MOVE_TO_RIGHT_REPLACE), DeprecationLevel.ERROR)
+public fun <T> DataFrame<T>.moveToRight(columns: ColumnsSelector<T, *>): DataFrame<T> = move(columns).toEnd()
+
+/**
+ * @include [CommonMoveToEndDocs]
+ * @include [SelectingColumns.ColumnsSelectionDsl.ColumnsSelectionDslWithExample] {@include [SetMoveToEndOperationArg]}
+ * @param [columns\] The [Columns Selector][ColumnsSelector] used to select the columns of this [DataFrame] to move.
+ */
+@Interpretable("MoveToEnd1")
+@Refine
+public fun <T> DataFrame<T>.moveToEnd(columns: ColumnsSelector<T, *>): DataFrame<T> = move(columns).toEnd()
+
+/**
+ * @include [CommonMoveToEndDocs]
+ * @include [SelectingColumns.ColumnsSelectionDsl.ColumnsSelectionDslWithExample] {@include [SetMoveToEndOperationArg]}
+ * @param [columns\] The [Columns Selector][ColumnsSelector] used to select the columns of this [DataFrame] to move.
+ * @param [insideGroup] If true, selected columns will be moved to the end remaining inside their group,
+ * else they will be moved to the end of the top level.
+ */
+@Interpretable("MoveToEnd1")
+@Refine
+public fun <T> DataFrame<T>.moveToEnd(insideGroup: Boolean, columns: ColumnsSelector<T, *>): DataFrame<T> =
+    move(columns).toEnd(insideGroup)
+
+@Deprecated(MOVE_TO_RIGHT, ReplaceWith(MOVE_TO_RIGHT_REPLACE), DeprecationLevel.ERROR)
+public fun <T> DataFrame<T>.moveToRight(vararg columns: String): DataFrame<T> = moveToEnd { columns.toColumnSet() }
+
+/**
+ * @include [CommonMoveToEndDocs]
+ * @include [SelectingColumns.ColumnNamesApi.ColumnNamesApiWithExample] {@include [SetMoveToEndOperationArg]}
+ * @param [columns\] The [Columns Selector][ColumnsSelector] used to select the columns of this [DataFrame] to move.
+ */
+@Refine
+@StringApiInterpretable(interpreter = "MoveToEnd1", stringArgument = "columns", targetArgument = "columns")
+public fun <T> DataFrame<T>.moveToEnd(vararg columns: String): DataFrame<T> = moveToEnd { columns.toColumnSet() }
+
+@AccessApiOverload
+@Deprecated(MOVE_TO_RIGHT, ReplaceWith(MOVE_TO_RIGHT_REPLACE), DeprecationLevel.ERROR)
+public fun <T> DataFrame<T>.moveToRight(vararg columns: ColumnReference<*>): DataFrame<T> =
+    moveToEnd { columns.toColumnSet() }
+
+@AccessApiOverload
+@Deprecated(DEPRECATED_ACCESS_API)
+public fun <T> DataFrame<T>.moveToEnd(vararg columns: ColumnReference<*>): DataFrame<T> =
+    moveToEnd { columns.toColumnSet() }
+
+@AccessApiOverload
+@Deprecated(MOVE_TO_RIGHT, ReplaceWith(MOVE_TO_RIGHT_REPLACE), DeprecationLevel.ERROR)
+public fun <T> DataFrame<T>.moveToRight(vararg columns: KProperty<*>): DataFrame<T> =
+    moveToEnd { columns.toColumnSet() }
+
+@AccessApiOverload
+@Deprecated(DEPRECATED_ACCESS_API)
+public fun <T> DataFrame<T>.moveToEnd(vararg columns: KProperty<*>): DataFrame<T> = moveToEnd { columns.toColumnSet() }
+
+// endregion
+
+// endregion
+
+// region MoveClause
+
+// region into
+
+/**
+ * Moves columns, previously selected with [move] into a new position specified by a
+ * given column path within the [DataFrame].
+ *
+ * {@include [org.jetbrains.kotlinx.dataframe.documentation.ColumnPathCreationSnippet]}
+ *
+ * See [Selecting Columns][SelectingColumns].
+ *
+ * For more information: {@include [DocumentationUrls.Move]}
+ *
+ * @include [SelectingColumns.ColumnsSelectionDsl]
+ *
+ * ### Examples:
+ * ```kotlin
+ * df.move { age and weight }.into { pathOf("info", it.name()) }
+ * df.move { age and weight }.into { "info"[it.name()] }
+ * df.move { name.firstName and name.lastName }.into { pathOf("fullName", it.name().dropLast(4)) }
+ * ```
+ *
+ * @param [column] The [Column With Path Selector][ColumnsSelector] used to specify
+ * a path in the [DataFrame] to move columns.
+ */
+public fun <T, C> MoveClause<T, C>.into(
+    column: ColumnsSelectionDsl<T>.(ColumnWithPath<C>) -> ColumnReference<*>,
+): DataFrame<T> =
+    moveImpl(
+        under = false,
+        newPathExpression = column,
+    )
+
+/**
+ * Moves the selected column, previously specified with [move],
+ * to the top level of the [DataFrame] and assigns it a new name.
+ *
+ * For more information: {@include [DocumentationUrls.Move]}
+ *
+ * ### Example:
+ * ```kotlin
+ * // Move "info"."salary" column to the top level with a new name "income"
+ * df.move { info.salary }.into("income")
+ * ```
+ *
+ * @param column The new [String] name of the column after the move.
+ * @return A new [DataFrame] with the column moved and renamed.
+ */
+@Interpretable("MoveInto0")
+@Refine
+public fun <T, C> MoveClause<T, C>.into(column: String): DataFrame<T> = pathOf(column).let { path -> into { path } }
+
+/**
+ * Moves columns, previously selected with [move] into a new position specified by a
+ * given column path within the [DataFrame].
+ * Provides selected column indices.
+ *
+ * {@include [org.jetbrains.kotlinx.dataframe.documentation.ColumnPathCreationSnippet]}
+ *
+ * See [Selecting Columns][SelectingColumns].
+ *
+ * For more information: {@include [DocumentationUrls.Move]}
+ *
+ * @include [SelectingColumns.ColumnsSelectionDsl]
+ *
+ * ### Examples:
+ * ```kotlin
+ * df.move { cols { it.name == "user" } }
+ *    .intoIndexed { it, index -> "allUsers"["user\$index"] }
+ * ```
+ *
+ * @param [newPathExpression] The [Column With Path Selector And Indices][ColumnsSelector] used to specify
+ * a path in the [DataFrame] to move columns.
+ */
+public fun <T, C> MoveClause<T, C>.intoIndexed(
+    newPathExpression: ColumnsSelectionDsl<T>.(ColumnWithPath<C>, Int) -> ColumnReference<*>,
+): DataFrame<T> {
+    var counter = 0
+    return into { col ->
+        newPathExpression(this, col, counter++)
+    }
+}
+
+// endregion
+
+// region under
+
+/**
+ * Moves columns, previously selected with [move] under a new or
+ * an existing column group within the [DataFrame].
+ * If the column group doesn't exist, it will be created.
+ *
+ * See [Selecting Columns][SelectingColumns].
+ *
+ * For more information: {@include [DocumentationUrls.Move]}
+ *
+ * @include [SelectingColumns.ColumnNamesApi]
+ *
+ * ### Examples:
+ * ```kotlin
+ * df.move("age", "weight").under("info")
+ * df.move { age and weight }.under("info")
+ * ```
+ *
+ * @param [column] The [String] name of the [ColumnGroup] in the [DataFrame]
+ * the selected columns will be moved under.
+ */
+@Interpretable("MoveUnder0")
+@Refine
+public fun <T, C> MoveClause<T, C>.under(column: String): DataFrame<T> = under { pathOf(column) }
+
+@AccessApiOverload
+@Deprecated(DEPRECATED_ACCESS_API)
+public fun <T, C> MoveClause<T, C>.under(column: ColumnAccessor<DataRow<*>>): DataFrame<T> = under { column.path() }
+
+/**
+ * Moves columns, previously selected with [move] under a new or
+ * an existing column group specified by a
+ * column path within the [DataFrame].
+ *
+ * {@include [org.jetbrains.kotlinx.dataframe.documentation.ColumnPathCreationSnippet]}
+ *
+ * See [Selecting Columns][SelectingColumns].
+ *
+ * For more information: {@include [DocumentationUrls.Move]}
+ *
+ * @include [SelectingColumns.ColumnsSelectionDsl]
+ *
+ * ### Examples:
+ * ```kotlin
+ * // move under an existing column group
+ * df.move { age and weight }.under { info }
+ * // move under a new column group
+ * df.move { age and weight }.under { colGroup("newInfo") }
+ * ```
+ *
+ * @param [column] The [ColumnsSelector] that defines the path to a [ColumnGroup]
+ * in the [DataFrame], where the selected columns will be moved.
+ */
+@Interpretable("MoveUnder1")
+@Refine
+public fun <T, C> MoveClause<T, C>.under(
+    column: ColumnsSelectionDsl<T>.(ColumnWithPath<C>) -> ColumnReference<*>,
+): DataFrame<T> =
+    moveImpl(
+        under = true,
+        newPathExpression = column,
+    )
+
+// endregion
+
+// region to
+
+/**
+ * Moves columns, previously selected with [move] to a new position specified
+ * by [columnIndex] within the [DataFrame].
+ *
+ * Returns a new [DataFrame] with an updated column structure.
+ *
+ * For more information: {@include [DocumentationUrls.Move]}
+ *
+ * ### Examples:
+ * ```kotlin
+ * df.move { age and weight }.to(0)
+ * df.move("age", "weight").to(2)
+ * ```
+ *
+ * @param [columnIndex] The index specifying the position in the [DataFrame] columns
+ * where the selected columns will be moved.
+ */
+@Interpretable("MoveTo")
+@Refine
+public fun <T, C> MoveClause<T, C>.to(columnIndex: Int): DataFrame<T> = moveTo(columnIndex)
+
+/**
+ * Moves columns, previously selected with [move] to a new position specified
+ * by [columnIndex]. If [insideGroup] is true, selected columns will be moved remaining within their [ColumnGroup],
+ * else they will be moved to the top level.
+ *
+ * Returns a new [DataFrame] with an updated column structure.
+ *
+ * For more information: {@include [DocumentationUrls.Move]}
+ *
+ * ### Examples:
+ * ```kotlin
+ * df.move { age and weight }.to(0, true)
+ * df.move("age", "weight").to(2, false)
+ * ```
+ *
+ * @param [columnIndex] The index specifying the position in the [ColumnGroup] columns
+ * where the selected columns will be moved.
+ *
+ * @param [insideGroup] If true, selected columns will be moved remaining inside their group,
+ * else they will be moved to the top level.
+ */
+@Interpretable("MoveTo")
+@Refine
+public fun <T, C> MoveClause<T, C>.to(columnIndex: Int, insideGroup: Boolean): DataFrame<T> =
+    moveToImpl(columnIndex, insideGroup)
+
+/**
+ * Moves columns, previously selected with [move] to the top-level within the [DataFrame].
+ * Moved columns name can be specified via special ColumnSelectionDsl.
+ *
+ * Returns a new [DataFrame] with updated columns.
+ *
+ * See [Selecting Columns][SelectingColumns].
+ *
+ * For more information: {@include [DocumentationUrls.Move]}
+ *
+ * ### Examples:
+ * ```kotlin
+ * df.move { info.age and info.weight }.toTop()
+ * df.move { colsAtAnyDepth { it.name() == "number" } }.toTop { it.parentName + it.name() }
+ * ```
+ *
+ * @param [newColumnName] The special [ColumnsSelector] for defining the name of the moved column.
+ * Optional, the original name is used by default
+ */
+@Interpretable("ToTop")
+@Refine
+public fun <T, C> MoveClause<T, C>.toTop(
+    newColumnName: ColumnsSelectionDsl<T>.(ColumnWithPath<C>) -> String = { it.name() },
+): DataFrame<T> = into { newColumnName(it).toColumnAccessor() }
+
+// endregion
+
+// region after
+
+/**
+ * Moves columns, previously selected with [move] to the position after the
+ * specified [column] within the [DataFrame].
+ *
+ * Returns a new [DataFrame] with updated columns.
+ *
+ * See [Selecting Columns][SelectingColumns].
+ *
+ * For more information: {@include [DocumentationUrls.Move]}
+ *
+ * ### This After Overload
+ */
+@ExcludeFromSources
+internal typealias MoveAfter = Nothing
+
+/**
+ * {@include [MoveAfter]}
+ * @include [SelectingColumns.ColumnsSelectionDsl]
+ *
+ * ### Examples:
+ * ```kotlin
+ * df.move { age and weight }.after { surname }
+ * df.move { cols(0..2) }.after { col(3) }
+ * ```
+ *
+ * @param [column] A [ColumnSelector] specifying the column
+ * after which the selected columns will be placed.
+ */
+@Interpretable("MoveAfter0")
+@Refine
+public fun <T, C> MoveClause<T, C>.after(column: ColumnSelector<T, *>): DataFrame<T> = afterOrBefore(column, true)
+
+/**
+ * {@include [MoveAfter]}
+ * @include [SelectingColumns.ColumnNamesApi]
+ *
+ * ### Examples:
+ * ```kotlin
+ * df.move("age", "weight").after("surname")
+ * ```
+ * @param [column] The [Column Name][String] specifying the column
+ * after which the selected columns will be placed.
+ */
+public fun <T, C> MoveClause<T, C>.after(column: String): DataFrame<T> = after { column.toColumnAccessor() }
+
+@AccessApiOverload
+@Deprecated(DEPRECATED_ACCESS_API)
+public fun <T, C> MoveClause<T, C>.after(column: ColumnReference<*>): DataFrame<T> = after { column }
+
+@AccessApiOverload
+@Deprecated(DEPRECATED_ACCESS_API)
+public fun <T, C> MoveClause<T, C>.after(column: KProperty<*>): DataFrame<T> = after { column.toColumnAccessor() }
+
+// endregion
+
+// region before
+
+/**
+ * Moves columns, previously selected with [move] to the position before the
+ * specified [column] within the [DataFrame].
+ *
+ * Returns a new [DataFrame] with updated columns.
+ *
+ * See [Selecting Columns][SelectingColumns].
+ *
+ * For more information: {@include [DocumentationUrls.Move]}
+ *
+ * ### This Before Overload
+ */
+@ExcludeFromSources
+internal typealias MoveBefore = Nothing
+
+/**
+ * {@include [MoveBefore]}
+ * @include [SelectingColumns.ColumnsSelectionDsl]
+ *
+ * ### Examples:
+ * ```kotlin
+ * df.move { age and weight }.before { surname }
+ * df.move { cols(3..5) }.before { col(2) }
+ * ```
+ *
+ * @param [column] A [ColumnSelector] specifying the column
+ * before which the selected columns will be placed.
+ */
+@Interpretable("MoveBefore0")
+@Refine
+public fun <T, C> MoveClause<T, C>.before(column: ColumnSelector<T, *>): DataFrame<T> = afterOrBefore(column, false)
+
+/**
+ * {@include [MoveBefore]}
+ * @include [SelectingColumns.ColumnNamesApi]
+ *
+ * ### Examples:
+ * ```kotlin
+ * df.move("age", "weight").before("surname")
+ * ```
+ * @param [column] The [Column Name][String] specifying the column
+ * before which the selected columns will be placed.
+ */
+public fun <T, C> MoveClause<T, C>.before(column: String): DataFrame<T> = before { column.toColumnAccessor() }
+
+// endregion
+
+@Deprecated(TO_LEFT, ReplaceWith(TO_LEFT_REPLACE), DeprecationLevel.ERROR)
+public fun <T, C> MoveClause<T, C>.toLeft(): DataFrame<T> = to(0)
+
+/**
+ * Moves columns, previously selected with [move] to the [DataFrame] start (on top-level).
+ *
+ * Returns a new [DataFrame] with updated columns.
+ *
+ * For more information: {@include [DocumentationUrls.Move]}
+ *
+ * ### Examples:
+ * ```kotlin
+ * df.move { age and weight }.toStart()
+ * df.move { colsOf<String>() }.toStart()
+ * df.move("age", "weight").toStart()
+ * ```
+ */
+@Interpretable("MoveToStart0")
+@Refine
+public fun <T, C> MoveClause<T, C>.toStart(): DataFrame<T> = to(0)
+
+/**
+ * If insideGroup is true, moves columns previously selected with [move] to the start of their [ColumnGroup].
+ * Else, selected columns will be moved to the start of their [DataFrame] (to the top-level).
+ *
+ * Returns a new [DataFrame] with updated columns.
+ *
+ * For more information: {@include [DocumentationUrls.Move]}
+ *
+ * ### Examples:
+ * ```kotlin
+ * df.move { age and weight }.toStart(true)
+ * df.move { colsOf<String>() }.toStart(true)
+ * df.move("age", "weight").toStart(false)
+ * ```
+ *
+ * @param [insideGroup] If true, selected columns will be moved to the start remaining inside their group,
+ * else they will be moved to the start on top level.
+ */
+@Interpretable("MoveToStart0")
+@Refine
+public fun <T, C> MoveClause<T, C>.toStart(insideGroup: Boolean): DataFrame<T> = to(0, insideGroup)
+
+@Deprecated(TO_RIGHT, ReplaceWith(TO_RIGHT_REPLACE), DeprecationLevel.ERROR)
+public fun <T, C> MoveClause<T, C>.toRight(): DataFrame<T> = to(df.ncol)
+
+/**
+ * Moves columns, previously selected with [move] to the [DataFrame] end.
+ *
+ * Returns a new [DataFrame] with updated columns.
+ *
+ * For more information: {@include [DocumentationUrls.Move]}
+ *
+ * ### Examples:
+ * ```kotlin
+ * df.move { age and weight }.toEnd()
+ * df.move { colsOf<String>() }.toEnd()
+ * df.move("age", "weight").toEnd()
+ * ```
+ */
+@Interpretable("MoveToEnd0")
+@Refine
+public fun <T, C> MoveClause<T, C>.toEnd(): DataFrame<T> = to(df.ncol)
+
+/**
+ * If insideGroup is true, moves columns previously selected with [move] to the end of their [ColumnGroup].
+ * Else, selected columns will be moved to the end of their [DataFrame] (to the top-level).
+ *
+ * Returns a new [DataFrame] with updated columns.
+ *
+ * For more information: {@include [DocumentationUrls.Move]}
+ *
+ * ### Examples:
+ * ```kotlin
+ * df.move { age and weight }.toEnd(true)
+ * df.move { colsOf<String>() }.toEnd(true)
+ * df.move("age", "weight").toEnd(false)
+ * ```
+ *
+ * @param [insideGroup] If true, selected columns will be moved to the end remaining inside their group,
+ * else they will be moved to the end on top level.
+ */
+@Interpretable("MoveToEnd0")
+@Refine
+public fun <T, C> MoveClause<T, C>.toEnd(insideGroup: Boolean): DataFrame<T> = to(df.ncol, insideGroup)
+
+/**
+ * An intermediate class used in the [move] operation.
+ *
+ * This class itself does nothing—it is just a transitional step before specifying
+ * where to move the selected columns.
+ * It must be followed by one of the positioning methods
+ * to produce a new [DataFrame] with the updated column structure.
+ *
+ * Use the following methods to finalize the move:
+ * - [to] – moves columns to a specific index.
+ * - [toStart] – moves columns to the beginning.
+ * - [toEnd] – moves columns to the end.
+ * - [into] / [intoIndexed] – moves columns to a new position.
+ * - [toTop] – moves columns to the top-level.
+ * - [after] – places columns after a specific column.
+ * - [under] – nests columns under a column group.
+ *
+ * See [Grammar][Move.Grammar] for more details.
+ */
+public class MoveClause<T, C>(internal val df: DataFrame<T>, internal val columns: ColumnsSelector<T, C>) {
+    override fun toString(): String = "MoveClause(df=$df, columns=$columns)"
+}
+
+// endregion

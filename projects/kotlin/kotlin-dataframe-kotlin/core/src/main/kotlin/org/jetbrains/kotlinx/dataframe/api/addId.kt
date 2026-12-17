@@ -1,0 +1,27 @@
+package org.jetbrains.kotlinx.dataframe.api
+
+import org.jetbrains.kotlinx.dataframe.DataColumn
+import org.jetbrains.kotlinx.dataframe.DataFrame
+import org.jetbrains.kotlinx.dataframe.annotations.AccessApiOverload
+import org.jetbrains.kotlinx.dataframe.annotations.Interpretable
+import org.jetbrains.kotlinx.dataframe.annotations.Refine
+import org.jetbrains.kotlinx.dataframe.columns.ColumnAccessor
+import org.jetbrains.kotlinx.dataframe.util.DEPRECATED_ACCESS_API
+
+// region DataColumn
+
+public fun DataColumn<*>.addId(columnName: String = "id"): DataFrame<*> = toDataFrame().addId(columnName)
+
+// endregion
+
+// region DataFrame
+
+@AccessApiOverload
+@Deprecated(DEPRECATED_ACCESS_API)
+public fun <T> DataFrame<T>.addId(column: ColumnAccessor<Int>): DataFrame<T> = insert(column) { index() }.at(0)
+
+@Interpretable("AddId")
+@Refine
+public fun <T> DataFrame<T>.addId(columnName: String = "id"): DataFrame<T> = insert(columnName) { index() }.at(0)
+
+// endregion
