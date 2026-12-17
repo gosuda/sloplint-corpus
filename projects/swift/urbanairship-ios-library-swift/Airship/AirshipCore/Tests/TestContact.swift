@@ -1,0 +1,146 @@
+import Foundation
+import Combine
+
+@testable import AirshipCore
+
+class TestContact: InternalAirshipContact, AirshipComponent, @unchecked Sendable {
+    var contactChannelUpdates: AsyncStream<AirshipCore.ContactChannelsResult> = AsyncStream<ContactChannelsResult>.init { _ in }
+
+    var contactChannelPublisher: AnyPublisher<AirshipCore.ContactChannelsResult, Never> = Just(.success([])).eraseToAnyPublisher()
+
+    func getStableContactInfo() async -> StableContactInfo {
+        return StableContactInfo(contactID: await getStableContactID(), namedUserID: namedUserID)
+    }
+    
+    init() {}
+
+    func registerEmail(_ address: String, options: AirshipCore.EmailRegistrationOptions) {
+
+    }
+    
+    func registerSMS(_ msisdn: String, options: AirshipCore.SMSRegistrationOptions) {
+
+    }
+    
+    func registerOpen(_ address: String, options: AirshipCore.OpenRegistrationOptions) {
+
+    }
+
+    func resend(_ channel: AirshipCore.ContactChannel) {
+
+    }
+    
+    func disassociateChannel(_ channel: AirshipCore.ContactChannel) {
+
+    }
+
+    func associateChannel(_ channelID: String, type: AirshipCore.ChannelType) {
+
+    }
+
+
+    func notifyRemoteLogin() {
+    }
+
+    var contactIDInfo: AirshipCore.ContactIDInfo? = nil
+
+    let contactIDUpdatesSubject = PassthroughSubject<ContactIDInfo, Never>()
+    var contactIDUpdates: AnyPublisher<ContactIDInfo, Never>  {
+        contactIDUpdatesSubject.eraseToAnyPublisher()
+    }
+
+    var contactID: String? = nil
+
+    var authTokenProvider: AuthTokenProvider = TestAuthTokenProvider { id in
+        return ""
+    }
+
+    func getStableContactID() async -> String {
+        return contactID ?? ""
+    }
+
+    public static let contactConflictEvent = NSNotification.Name(
+        "com.urbanairship.contact_conflict"
+    )
+
+    public static let contactConflictEventKey = "event"
+
+    public static let maxNamedUserIDLength = 128
+
+
+    private let conflictEventSubject = PassthroughSubject<ContactConflictEvent, Never>()
+    public var conflictEventPublisher: AnyPublisher<ContactConflictEvent, Never> {
+        conflictEventSubject.eraseToAnyPublisher()
+    }
+
+    private let namedUserUpdatesSubject = PassthroughSubject<String?, Never>()
+    public var namedUserIDPublisher: AnyPublisher<String?, Never> {
+        namedUserUpdatesSubject
+            .prepend(namedUserID)
+            .removeDuplicates()
+            .eraseToAnyPublisher()
+    }
+
+    public var subscriptionListEdits: AnyPublisher<AirshipCore.ScopedSubscriptionListEdit, Never> {
+        subscriptionListEditsSubject.eraseToAnyPublisher()
+    }
+    private let subscriptionListEditsSubject = PassthroughSubject<ScopedSubscriptionListEdit, Never>()
+
+    public var isComponentEnabled: Bool = true
+
+    public var namedUserID: String?
+
+    public var pendingAttributeUpdates: [AttributeUpdate] = []
+
+    public var pendingTagGroupUpdates: [TagGroupUpdate] = []
+
+    public var tagGroupEditor: TagGroupsEditor?
+
+    public var attributeEditor: AttributesEditor?
+
+    public var subscriptionListEditor: ScopedSubscriptionListEditor?
+
+    public func identify(_ namedUserID: String) {
+        self.namedUserID = namedUserID
+    }
+
+    public func reset() {
+        self.namedUserID = nil
+    }
+
+    public func editTagGroups() -> TagGroupsEditor {
+        return tagGroupEditor!
+    }
+
+    public func editAttributes() -> AttributesEditor {
+        return attributeEditor!
+    }
+
+    public func editTagGroups(_ editorBlock: (TagGroupsEditor) -> Void) {
+        let editor = editTagGroups()
+        editorBlock(editor)
+        editor.apply()
+    }
+
+    public func editAttributes(_ editorBlock: (AttributesEditor) -> Void) {
+        let editor = editAttributes()
+        editorBlock(editor)
+        editor.apply()
+    }
+
+    public func editSubscriptionLists() -> ScopedSubscriptionListEditor {
+        return subscriptionListEditor!
+    }
+
+    public func editSubscriptionLists(
+        _ editorBlock: (ScopedSubscriptionListEditor) -> Void
+    ) {
+        let editor = editSubscriptionLists()
+        editorBlock(editor)
+        editor.apply()
+    }
+
+    public func fetchSubscriptionLists() async throws ->  [String: [ChannelScope]] {
+        return [:]
+    }
+}

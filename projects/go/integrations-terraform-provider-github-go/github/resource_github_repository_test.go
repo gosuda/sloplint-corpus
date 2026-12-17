@@ -1,0 +1,1606 @@
+package github
+
+import (
+	"fmt"
+	"strings"
+	"testing"
+
+	"github.com/google/go-github/v92/github"
+	"github.com/hashicorp/go-cty/cty"
+	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
+	"github.com/hashicorp/terraform-plugin-testing/terraform"
+
+	"github.com/hashicorp/terraform-plugin-testing/helper/acctest"
+	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/plancheck"
+)
+
+func TestAccGithubRepository(t *testing.T) {
+	t.Parallel()
+	skipUnauthenticated(t)
+
+	t.Run("creates_and_updates_repositories_without_error", func(t *testing.T) {
+		t.Parallel()
+
+		randomID := acctest.RandStringFromCharSet(5, acctest.CharSetAlphaNum)
+		testRepoName := fmt.Sprintf("%screate-%s", testResourcePrefix, randomID)
+		config := fmt.Sprintf(`
+			resource "github_repository" "test" {
+
+				name                        = "%s"
+				description                 = "Terraform acceptance tests %[1]s"
+				has_discussions             = true
+				has_issues                  = true
+				has_wiki                    = true
+				allow_merge_commit          = true
+				allow_squash_merge          = false
+				allow_rebase_merge          = false
+				allow_auto_merge            = true
+				merge_commit_title          = "MERGE_MESSAGE"
+				merge_commit_message        = "PR_TITLE"
+				auto_init                   = false
+				web_commit_signoff_required = true
+				visibility                  = "%s"
+			}
+		`, testRepoName, testAccConf.testRepositoryVisibility)
+
+		resource.Test(t, resource.TestCase{
+			ProviderFactories: providerFactories,
+			Steps: []resource.TestStep{
+				{
+					Config: config,
+					Check: resource.ComposeTestCheckFunc(
+						resource.TestCheckResourceAttr("github_repository.test", "has_issues", "true"),
+						resource.TestCheckResourceAttr("github_repository.test", "has_discussions", "true"),
+						resource.TestCheckResourceAttr("github_repository.test", "allow_auto_merge", "true"),
+						resource.TestCheckResourceAttr("github_repository.test", "merge_commit_title", "MERGE_MESSAGE"),
+						resource.TestCheckResourceAttr("github_repository.test", "web_commit_signoff_required", "true"),
+					),
+				},
+			},
+		})
+	})
+
+	t.Run("updates_a_repositories_name_without_error", func(t *testing.T) {
+		t.Parallel()
+
+		randomID := acctest.RandStringFromCharSet(5, acctest.CharSetAlphaNum)
+		oldName := fmt.Sprintf(`%srename-%s`, testResourcePrefix, randomID)
+		newName := fmt.Sprintf(`%s-renamed`, oldName)
+
+		config := fmt.Sprintf(`
+			resource "github_repository" "test" {
+				name         = "%[1]s"
+				description  = "Terraform acceptance tests %[2]s"
+				visibility   = "%s"
+			}
+		`, oldName, randomID, testAccConf.testRepositoryVisibility)
+
+		resource.Test(t, resource.TestCase{
+			ProviderFactories: providerFactories,
+			Steps: []resource.TestStep{
+				{
+					Config: config,
+					Check: resource.ComposeTestCheckFunc(
+						resource.TestCheckResourceAttr("github_repository.test", "name", oldName),
+						testCheckResourceAttrContains("github_repository.test", "full_name", oldName),
+					),
+				},
+				{
+					// Rename the repo to something else
+					Config: strings.Replace(
+						config,
+						oldName,
+						newName, 1,
+					),
+					Check: resource.ComposeTestCheckFunc(
+						resource.TestCheckResourceAttr("github_repository.test", "name", newName),
+						testCheckResourceAttrContains("github_repository.test", "full_name", newName),
+					),
+				},
+			},
+		})
+	})
+
+	t.Run("imports_repositories_without_error", func(t *testing.T) {
+		t.Parallel()
+
+		randomID := acctest.RandStringFromCharSet(5, acctest.CharSetAlphaNum)
+		testRepoName := fmt.Sprintf("%s%s", testResourcePrefix, randomID)
+		config := fmt.Sprintf(`
+			resource "github_repository" "test" {
+				name         = "%s"
+				description  = "Terraform acceptance tests %[1]s"
+				auto_init 	 = false
+				visibility   = "%s"
+			}
+		`, testRepoName, testAccConf.testRepositoryVisibility)
+
+		resource.Test(t, resource.TestCase{
+			ProviderFactories: providerFactories,
+			Steps: []resource.TestStep{
+				{
+					Config: config,
+					Check:  resource.TestCheckResourceAttrSet("github_repository.test", "name"),
+				},
+				{
+					ResourceName:            "github_repository.test",
+					ImportState:             true,
+					ImportStateVerify:       true,
+					ImportStateVerifyIgnore: []string{"auto_init", "etag", "vulnerability_alerts", "ignore_vulnerability_alerts_during_read"},
+				},
+			},
+		})
+	})
+
+	t.Run("archives_repositories_without_error", func(t *testing.T) {
+		t.Parallel()
+
+		randomID := acctest.RandStringFromCharSet(5, acctest.CharSetAlphaNum)
+		testRepoName := fmt.Sprintf("%s%s", testResourcePrefix, randomID)
+
+		config := `
+resource "github_repository" "test" {
+	name         = "%s"
+	archived     = %s
+	visibility   = "%s"
+}
+`
+
+		resource.Test(t, resource.TestCase{
+			ProviderFactories: providerFactories,
+			Steps: []resource.TestStep{
+				{
+					Config: fmt.Sprintf(config, testRepoName, "false", testAccConf.testRepositoryVisibility),
+					Check:  resource.TestCheckResourceAttr("github_repository.test", "archived", "false"),
+				},
+				{
+					Config: fmt.Sprintf(config, testRepoName, "true", testAccConf.testRepositoryVisibility),
+					Check:  resource.TestCheckResourceAttr("github_repository.test", "archived", "true"),
+				},
+			},
+		})
+	})
+
+	t.Run("manages_the_project_feature_for_a_repository", func(t *testing.T) {
+		t.Parallel()
+
+		randomID := acctest.RandStringFromCharSet(5, acctest.CharSetAlphaNum)
+		testRepoName := fmt.Sprintf("%sproject-%s", testResourcePrefix, randomID)
+		config := fmt.Sprintf(`
+			resource "github_repository" "test" {
+				name         = "%s"
+				description  = "Terraform acceptance tests %[1]s"
+				has_projects = false
+				visibility   = "%s"
+			}
+		`, testRepoName, testAccConf.testRepositoryVisibility)
+
+		resource.Test(t, resource.TestCase{
+			ProviderFactories: providerFactories,
+			Steps: []resource.TestStep{
+				{
+					Config: config,
+					Check:  resource.TestCheckResourceAttr("github_repository.test", "has_projects", "false"),
+				},
+				{
+					Config: strings.Replace(config,
+						`has_projects = false`,
+						`has_projects = true`, 1),
+					Check: resource.TestCheckResourceAttr("github_repository.test", "has_projects", "true"),
+				},
+			},
+		})
+	})
+
+	t.Run("manages_the_default_branch_feature_for_a_repository", func(t *testing.T) {
+		t.Parallel()
+
+		randomID := acctest.RandStringFromCharSet(5, acctest.CharSetAlphaNum)
+		testRepoName := fmt.Sprintf("%sbranch-%s", testResourcePrefix, randomID)
+		config := fmt.Sprintf(`
+			resource "github_repository" "test" {
+				name           = "%s"
+				description    = "Terraform acceptance tests %[1]s"
+				default_branch = "main"
+				auto_init      = true
+				visibility     = "%s"
+			}
+
+			resource "github_branch" "default" {
+				repository = github_repository.test.name
+				branch     = "default"
+			}
+		`, testRepoName, testAccConf.testRepositoryVisibility)
+
+		resource.Test(t, resource.TestCase{
+			ProviderFactories: providerFactories,
+			Steps: []resource.TestStep{
+				{
+					Config: config,
+					Check:  resource.TestCheckResourceAttr("github_repository.test", "default_branch", "main"),
+				},
+				// Test changing default_branch
+				{
+					Config: strings.Replace(config,
+						`default_branch = "main"`,
+						`default_branch = "default"`, 1),
+					Check: resource.TestCheckResourceAttr("github_repository.test", "default_branch", "default"),
+				},
+				// Test changing default_branch back to main again
+				{
+					Config: config,
+					Check:  resource.TestCheckResourceAttr("github_repository.test", "default_branch", "main"),
+				},
+			},
+		})
+	})
+
+	t.Run("allows_setting_default_branch_on_an_empty_repository", func(t *testing.T) {
+		t.Parallel()
+
+		// Although default_branch is deprecated, for backwards compatibility
+		// we allow setting it to "main".
+
+		randomID := acctest.RandStringFromCharSet(5, acctest.CharSetAlphaNum)
+		testRepoName := fmt.Sprintf("%sempty-%s", testResourcePrefix, randomID)
+		config := fmt.Sprintf(`
+			resource "github_repository" "test" {
+				name           = "%s"
+				description    = "Terraform acceptance tests %[1]s"
+				default_branch = "main"
+				visibility     = "%s"
+			}
+		`, testRepoName, testAccConf.testRepositoryVisibility)
+
+		resource.Test(t, resource.TestCase{
+			ProviderFactories: providerFactories,
+			Steps: []resource.TestStep{
+				// Test creation with default_branch set
+				{
+					Config: config,
+					Check:  resource.TestCheckResourceAttr("github_repository.test", "default_branch", "main"),
+				},
+				// Test that changing another property does not try to set
+				// default_branch (which would crash).
+				{
+					Config: strings.Replace(config,
+						`acceptance tests`,
+						`acceptance test`, 1),
+					Check: resource.TestCheckResourceAttr("github_repository.test", "default_branch", "main"),
+				},
+			},
+		})
+	})
+
+	t.Run("manages_the_license_and_gitignore_feature_for_a_repository", func(t *testing.T) {
+		t.Parallel()
+
+		randomID := acctest.RandStringFromCharSet(5, acctest.CharSetAlphaNum)
+		testRepoName := fmt.Sprintf("%slicense-%s", testResourcePrefix, randomID)
+		config := fmt.Sprintf(`
+			resource "github_repository" "test" {
+				name           = "%s"
+				description    = "Terraform acceptance tests %[1]s"
+				license_template   = "ms-pl"
+				gitignore_template = "C++"
+				visibility         = "%s"
+			}
+		`, testRepoName, testAccConf.testRepositoryVisibility)
+
+		resource.Test(t, resource.TestCase{
+			ProviderFactories: providerFactories,
+			Steps: []resource.TestStep{
+				{
+					Config: config,
+					Check: resource.ComposeTestCheckFunc(
+						resource.TestCheckResourceAttr("github_repository.test", "license_template", "ms-pl"),
+						resource.TestCheckResourceAttr("github_repository.test", "gitignore_template", "C++"),
+					),
+				},
+			},
+		})
+	})
+
+	t.Run("configures_topics_for_a_repository", func(t *testing.T) {
+		t.Parallel()
+
+		randomID := acctest.RandStringFromCharSet(5, acctest.CharSetAlphaNum)
+		testRepoName := fmt.Sprintf("%stopic-%s", testResourcePrefix, randomID)
+		topicsBefore := `["terraform", "testing"]`
+		topicsAfter := `["terraform", "testing", "extra-topic"]`
+		config := `
+			resource "github_repository" "test" {
+				name        = "%s"
+				description = "Terraform acceptance tests %[1]s"
+				topics			= %s
+				visibility     = "%s"
+			}
+		`
+
+		resource.Test(t, resource.TestCase{
+			ProviderFactories: providerFactories,
+			Steps: []resource.TestStep{
+				{
+					Config: fmt.Sprintf(config, testRepoName, topicsBefore, testAccConf.testRepositoryVisibility),
+					Check:  resource.TestCheckResourceAttr("github_repository.test", "topics.#", "2"),
+				},
+				{
+					Config: fmt.Sprintf(config, testRepoName, topicsAfter, testAccConf.testRepositoryVisibility),
+					Check:  resource.TestCheckResourceAttr("github_repository.test", "topics.#", "3"),
+				},
+			},
+		})
+	})
+
+	t.Run("creates_a_repository_using_a_public_template", func(t *testing.T) {
+		t.Parallel()
+		skipIfEMUEnterprise(t)
+
+		randomID := acctest.RandStringFromCharSet(5, acctest.CharSetAlphaNum)
+		testRepoName := fmt.Sprintf("%stemplate-%s", testResourcePrefix, randomID)
+		config := fmt.Sprintf(`
+			resource "github_repository" "test" {
+				name        = "%s"
+				description = "Terraform acceptance tests %[1]s"
+				visibility  = "%s"
+				template {
+					owner = "%s"
+					repository = "%s"
+				}
+
+			}
+		`, testRepoName, testAccConf.testRepositoryVisibility, testAccConf.testPublicTemplateRepositoryOwner, testAccConf.testPublicTemplateRepository)
+
+		resource.Test(t, resource.TestCase{
+			ProviderFactories: providerFactories,
+			Steps: []resource.TestStep{
+				{
+					Config: config,
+					Check:  resource.TestCheckResourceAttr("github_repository.test", "is_template", "false"),
+				},
+			},
+		})
+	})
+
+	t.Run("creates_a_repository_using_an_org_template", func(t *testing.T) {
+		t.Parallel()
+		skipUnlessHasOrgs(t)
+
+		template := mustCreateTestRepository(t, func(r *github.Repository) {
+			r.IsTemplate = new(true)
+		})
+
+		randomID := acctest.RandStringFromCharSet(5, acctest.CharSetAlphaNum)
+		testRepoName := fmt.Sprintf("%s%s", testResourcePrefix, randomID)
+
+		config := fmt.Sprintf(`
+resource "github_repository" "test" {
+  name        = "%s"
+  description = "Terraform acceptance tests"
+  visibility  = "%s"
+
+  template {
+    owner      = "%s"
+    repository = "%s"
+  }
+}
+`, testRepoName, testAccConf.testRepositoryVisibility, testAccConf.owner, template.GetName())
+
+		resource.Test(t, resource.TestCase{
+			ProviderFactories: providerFactories,
+			Steps: []resource.TestStep{
+				{
+					Config: config,
+				},
+			},
+		})
+	})
+
+	t.Run("archives_repositories_on_destroy", func(t *testing.T) {
+		t.Parallel()
+
+		randomID := acctest.RandStringFromCharSet(5, acctest.CharSetAlphaNum)
+		testRepoName := fmt.Sprintf("%s%s", testResourcePrefix, randomID)
+
+		config := `
+resource "github_repository" "test" {
+	name               = "%s"
+	auto_init          = true
+	archive_on_destroy = true
+	archived           = %s
+	visibility         = "%s"
+}
+`
+
+		resource.Test(t, resource.TestCase{
+			ProviderFactories: providerFactories,
+			Steps: []resource.TestStep{
+				{
+					Config: fmt.Sprintf(config, testRepoName, "false", testAccConf.testRepositoryVisibility),
+					Check:  resource.TestCheckResourceAttr("github_repository.test", "archived", "false"),
+				},
+				{
+					Config: fmt.Sprintf(config, testRepoName, "true", testAccConf.testRepositoryVisibility),
+					Check:  resource.TestCheckResourceAttr("github_repository.test", "archived", "true"),
+				},
+			},
+		})
+	})
+
+	t.Run("create_private_with_forking", func(t *testing.T) {
+		t.Parallel()
+		skipUnlessHasOrgs(t)
+		t.Skip("Skipping: the test organization does not allow private repository forking, revisit once this can be configured")
+
+		randomID := acctest.RandStringFromCharSet(5, acctest.CharSetAlphaNum)
+		repoName := fmt.Sprintf("%s%s", testResourcePrefix, randomID)
+
+		config := fmt.Sprintf(`
+resource "github_repository" "test" {
+	name       = "%s"
+	visibility = "private"
+
+	allow_forking = true
+}
+`, repoName)
+
+		resource.Test(t, resource.TestCase{
+			ProviderFactories: providerFactories,
+			Steps: []resource.TestStep{
+				{
+					Config: config,
+					Check: resource.ComposeTestCheckFunc(
+						resource.TestCheckResourceAttr("github_repository.test", "visibility", "private"),
+						resource.TestCheckResourceAttr("github_repository.test", "allow_forking", "true"),
+					),
+				},
+			},
+		})
+	})
+
+	t.Run("create_private_without_forking", func(t *testing.T) {
+		t.Parallel()
+		skipUnlessHasOrgs(t)
+		t.Skip("Skipping: the test organization does not allow private repository forking, revisit once this can be configured")
+
+		randomID := acctest.RandStringFromCharSet(5, acctest.CharSetAlphaNum)
+		repoName := fmt.Sprintf("%s%s", testResourcePrefix, randomID)
+
+		config := fmt.Sprintf(`
+		resource "github_repository" "test" {
+			name       = "%s"
+			visibility = "private"
+
+			allow_forking = false
+		}
+		`, repoName)
+
+		resource.Test(t, resource.TestCase{
+			ProviderFactories: providerFactories,
+			Steps: []resource.TestStep{
+				{
+					Config: config,
+					Check: resource.ComposeTestCheckFunc(
+						resource.TestCheckResourceAttr("github_repository.test", "visibility", "private"),
+						resource.TestCheckResourceAttr("github_repository.test", "allow_forking", "false"),
+					),
+				},
+			},
+		})
+	})
+
+	t.Run("create_private_with_forking_unset", func(t *testing.T) {
+		t.Parallel()
+		skipUnlessHasOrgs(t)
+
+		randomID := acctest.RandStringFromCharSet(5, acctest.CharSetAlphaNum)
+		repoName := fmt.Sprintf("%s%s", testResourcePrefix, randomID)
+
+		config := fmt.Sprintf(`
+resource "github_repository" "test" {
+	name       = "%s"
+	visibility = "private"
+}
+`, repoName)
+
+		resource.Test(t, resource.TestCase{
+			ProviderFactories: providerFactories,
+			Steps: []resource.TestStep{
+				{
+					Config: config,
+					Check: resource.ComposeTestCheckFunc(
+						resource.TestCheckResourceAttr("github_repository.test", "visibility", "private"),
+						resource.TestCheckResourceAttrSet("github_repository.test", "allow_forking"),
+					),
+				},
+			},
+		})
+	})
+
+	t.Run("update_public_to_private_allow_forking", func(t *testing.T) {
+		t.Parallel()
+		skipIfEMUEnterprise(t)
+		t.Skip("Skipping: the test organization does not allow private repository forking, revisit once this can be configured")
+
+		randomID := acctest.RandStringFromCharSet(5, acctest.CharSetAlphaNum)
+		testRepoName := fmt.Sprintf("%svisibility-%s", testResourcePrefix, randomID)
+		config := fmt.Sprintf(`
+			resource "github_repository" "test" {
+				name       = "%s"
+				visibility = "public"
+			}
+		`, testRepoName)
+
+		configPrivate := fmt.Sprintf(`
+			resource "github_repository" "test" {
+				name          = "%s"
+				visibility    = "private"
+				allow_forking = false
+			}
+		`, testRepoName)
+
+		configPrivateForking := fmt.Sprintf(`
+			resource "github_repository" "test" {
+				name          = "%s"
+				visibility    = "private"
+				allow_forking = true
+			}
+		`, testRepoName)
+
+		resource.Test(t, resource.TestCase{
+			ProviderFactories: providerFactories,
+			Steps: []resource.TestStep{
+				{
+					Config: config,
+					Check: resource.ComposeTestCheckFunc(
+						resource.TestCheckResourceAttr("github_repository.test", "visibility", "public"),
+						resource.TestCheckResourceAttr("github_repository.test", "allow_forking", "true"),
+					),
+				},
+				{
+					Config: configPrivate,
+					Check: resource.ComposeTestCheckFunc(
+						resource.TestCheckResourceAttr("github_repository.test", "visibility", "private"),
+						resource.TestCheckResourceAttr("github_repository.test", "allow_forking", "false"),
+					),
+				},
+				{
+					Config: configPrivateForking,
+					Check: resource.ComposeTestCheckFunc(
+						resource.TestCheckResourceAttr("github_repository.test", "visibility", "private"),
+						resource.TestCheckResourceAttr("github_repository.test", "allow_forking", "true"),
+					),
+				},
+			},
+		})
+	})
+
+	t.Run("create_with_vulnerability_alerts", func(t *testing.T) {
+		t.Parallel()
+
+		randomID := acctest.RandStringFromCharSet(5, acctest.CharSetAlphaNum)
+		repoName := fmt.Sprintf("%s%s", testResourcePrefix, randomID)
+
+		config := fmt.Sprintf(`
+		resource "github_repository" "test" {
+			name       = "%s"
+			visibility = "%s"
+
+			vulnerability_alerts = true
+		}
+		`, repoName, testAccConf.testRepositoryVisibility)
+
+		resource.Test(t, resource.TestCase{
+			ProviderFactories: providerFactories,
+			Steps: []resource.TestStep{
+				{
+					Config: config,
+					Check:  resource.TestCheckResourceAttr("github_repository.test", "vulnerability_alerts", "true"),
+				},
+			},
+		})
+	})
+
+	t.Run("create_without_vulnerability_alerts", func(t *testing.T) {
+		t.Parallel()
+		t.Skip("Legacy repository vulnerability_alerts API behavior is covered by github_repository_vulnerability_alerts acceptance tests.")
+
+		randomID := acctest.RandStringFromCharSet(5, acctest.CharSetAlphaNum)
+		repoName := fmt.Sprintf("%s%s", testResourcePrefix, randomID)
+
+		config := fmt.Sprintf(`
+		resource "github_repository" "test" {
+			name       = "%s"
+			visibility = "%s"
+
+			vulnerability_alerts = false
+		}
+		`, repoName, testAccConf.testRepositoryVisibility)
+
+		resource.Test(t, resource.TestCase{
+			ProviderFactories: providerFactories,
+			Steps: []resource.TestStep{
+				{
+					Config: config,
+					Check:  resource.TestCheckResourceAttr("github_repository.test", "vulnerability_alerts", "false"),
+				},
+			},
+		})
+	})
+
+	t.Run("create_with_vulnerability_alerts_unset", func(t *testing.T) {
+		t.Parallel()
+		t.Skip("The GitHub API returns vulnerability_alerts even when the legacy argument is unset.")
+
+		randomID := acctest.RandStringFromCharSet(5, acctest.CharSetAlphaNum)
+		repoName := fmt.Sprintf("%s%s", testResourcePrefix, randomID)
+
+		config := fmt.Sprintf(`
+		resource "github_repository" "test" {
+			name       = "%s"
+			visibility = "%s"
+		}
+		`, repoName, testAccConf.testRepositoryVisibility)
+
+		resource.Test(t, resource.TestCase{
+			ProviderFactories: providerFactories,
+			Steps: []resource.TestStep{
+				{
+					Config: config,
+					Check: resource.ComposeTestCheckFunc(
+						resource.TestCheckNoResourceAttr("github_repository.test", "vulnerability_alerts"), // This will error if it's run as an unprivileged user but that shouldn't ever happen
+					),
+				},
+			},
+		})
+	})
+
+	t.Run("update_vulnerability_alerts", func(t *testing.T) {
+		t.Parallel()
+		t.Skip("Skipping: the test organization automatically enables Dependabot alerts on new repositories, so vulnerability_alerts cannot be disabled; revisit once this can be configured")
+
+		randomID := acctest.RandStringFromCharSet(5, acctest.CharSetAlphaNum)
+		repoName := fmt.Sprintf("%s%s", testResourcePrefix, randomID)
+
+		config := `
+		resource "github_repository" "test" {
+			name       = "%s"
+			visibility = "%s"
+
+			vulnerability_alerts = %t
+		}
+		`
+
+		resource.Test(t, resource.TestCase{
+			ProviderFactories: providerFactories,
+			Steps: []resource.TestStep{
+				{
+					Config: fmt.Sprintf(config, repoName, testAccConf.testRepositoryVisibility, false),
+					Check:  resource.TestCheckResourceAttr("github_repository.test", "vulnerability_alerts", "false"),
+				},
+				{
+					Config: fmt.Sprintf(config, repoName, testAccConf.testRepositoryVisibility, true),
+					Check:  resource.TestCheckResourceAttr("github_repository.test", "vulnerability_alerts", "true"),
+				},
+			},
+		})
+	})
+
+	t.Run("create_and_modify_merge_commit_strategy_without_error", func(t *testing.T) {
+		t.Parallel()
+
+		randomID := acctest.RandStringFromCharSet(5, acctest.CharSetAlphaNum)
+		testRepoName := fmt.Sprintf("%smodify-co-str-%s", testResourcePrefix, randomID)
+		mergeCommitTitle := "PR_TITLE"
+		mergeCommitMessage := "BLANK"
+		updatedMergeCommitTitle := "MERGE_MESSAGE"
+		updatedMergeCommitMessage := "PR_TITLE"
+		config := `
+resource "github_repository" "test" {
+
+		name                 = "%[1]s"
+		allow_merge_commit   = true
+		merge_commit_title   = "%s"
+		merge_commit_message = "%s"
+		visibility           = "%s"
+}
+`
+
+		resource.Test(t, resource.TestCase{
+			ProviderFactories: providerFactories,
+			Steps: []resource.TestStep{
+				{
+					Config: fmt.Sprintf(config, testRepoName, mergeCommitTitle, mergeCommitMessage, testAccConf.testRepositoryVisibility),
+					Check: resource.ComposeTestCheckFunc(
+						resource.TestCheckResourceAttr("github_repository.test", "merge_commit_title", mergeCommitTitle),
+						resource.TestCheckResourceAttr("github_repository.test", "merge_commit_message", mergeCommitMessage),
+					),
+				},
+				{
+					Config: fmt.Sprintf(config, testRepoName, updatedMergeCommitTitle, updatedMergeCommitMessage, testAccConf.testRepositoryVisibility),
+					Check: resource.ComposeTestCheckFunc(
+						resource.TestCheckResourceAttr("github_repository.test", "merge_commit_title", updatedMergeCommitTitle),
+						resource.TestCheckResourceAttr("github_repository.test", "merge_commit_message", updatedMergeCommitMessage),
+					),
+				},
+			},
+		})
+	})
+
+	t.Run("create_and_modify_squash_merge_commit_strategy_without_error", func(t *testing.T) {
+		t.Parallel()
+
+		randomID := acctest.RandStringFromCharSet(5, acctest.CharSetAlphaNum)
+		testRepoName := fmt.Sprintf("%smodify-sq-str-%s", testResourcePrefix, randomID)
+		testRepoNameAfter := fmt.Sprintf("%s-modified", testRepoName)
+		squashMergeCommitTitle := "PR_TITLE"
+		squashMergeCommitMessage := "PR_BODY"
+		updatedSquashMergeCommitTitle := "COMMIT_OR_PR_TITLE"
+		updatedSquashMergeCommitMessage := "COMMIT_MESSAGES"
+
+		config := `
+		resource "github_repository" "test" {
+				name                        = "%s"
+				allow_squash_merge          = true
+				squash_merge_commit_title   = "%s"
+				squash_merge_commit_message = "%s"
+				visibility                  = "%s"
+		}
+`
+
+		resource.Test(t, resource.TestCase{
+			ProviderFactories: providerFactories,
+			Steps: []resource.TestStep{
+				{
+					Config: fmt.Sprintf(config, testRepoName, squashMergeCommitTitle, squashMergeCommitMessage, testAccConf.testRepositoryVisibility),
+					Check: resource.ComposeTestCheckFunc(
+						resource.TestCheckResourceAttr("github_repository.test", "squash_merge_commit_title", squashMergeCommitTitle),
+						resource.TestCheckResourceAttr("github_repository.test", "squash_merge_commit_message", squashMergeCommitMessage),
+					),
+				},
+				{
+					Config: fmt.Sprintf(config, testRepoNameAfter, updatedSquashMergeCommitTitle, updatedSquashMergeCommitMessage, testAccConf.testRepositoryVisibility),
+					Check: resource.ComposeTestCheckFunc(
+						resource.TestCheckResourceAttr("github_repository.test", "squash_merge_commit_title", updatedSquashMergeCommitTitle),
+						resource.TestCheckResourceAttr("github_repository.test", "squash_merge_commit_message", updatedSquashMergeCommitMessage),
+					),
+				},
+			},
+		})
+	})
+
+	// t.Run("create a repository with go as primary_language", func(t *testing.T) {
+	// 	t.Parallel()
+
+	// 	randomID := acctest.RandStringFromCharSet(5, acctest.CharSetAlphaNum)
+	// 	testResourceName := fmt.Sprintf("%srepo-%s", testResourcePrefix, randomID)
+	// 	config := fmt.Sprintf(`
+	// 		resource "github_repository" "test" {
+	// 			name = "%s"
+	// 			auto_init = true
+	// 		}
+	// 		resource "github_repository_file" "test" {
+	// 			repository     = github_repository.test.name
+	// 			file           = "test.go"
+	// 			content        = "package main"
+	// 		}
+	// 	`, testResourceName)
+
+	// 	check := resource.ComposeTestCheckFunc(
+	// 		resource.TestCheckResourceAttr("github_repository.test", "primary_language", "Go"),
+	// 	)
+
+	// 	resource.Test(t, resource.TestCase{
+	// 		PreCheck:          func() { skipUnauthenticated(t) },
+	// 		ProviderFactories: providerFactories,
+	// 		Steps: []resource.TestStep{
+	// 			{
+	// 				// Not doing any checks since the file needs to be created before the language can be updated
+	// 				Config: config,
+	// 			},
+	// 			{
+	// 				// Re-running the terraform will refresh the language since the go-file has been created
+	// 				Config: config,
+	// 				Check:  check,
+	// 			},
+	// 		},
+	// 	})
+	// })
+
+	t.Run("manages_the_legacy_pages_feature_for_a_repository", func(t *testing.T) {
+		t.Parallel()
+
+		randomID := acctest.RandStringFromCharSet(5, acctest.CharSetAlphaNum)
+		testRepoName := fmt.Sprintf("%slegacy-pages-%s", testResourcePrefix, randomID)
+		config := fmt.Sprintf(`
+			resource "github_repository" "test" {
+				name         = "%s"
+				auto_init    = true
+				visibility   = "%s"
+				pages {
+					build_type = "legacy"
+
+					source {
+						branch = "main"
+					}
+				}
+			}
+			`, testRepoName, testAccConf.testRepositoryVisibility)
+
+		resource.Test(t, resource.TestCase{
+			ProviderFactories: providerFactories,
+			Steps: []resource.TestStep{
+				{
+					Config: config,
+					Check: resource.ComposeTestCheckFunc(
+						resource.TestCheckResourceAttr("github_repository.test", "pages.0.source.0.branch", "main"),
+						resource.TestCheckResourceAttr("github_repository.test", "pages.0.source.0.path", "/"),
+					),
+				},
+			},
+		})
+	})
+
+	t.Run("manages_the_pages_from_workflow_feature_for_a_repository", func(t *testing.T) {
+		t.Parallel()
+
+		randomID := acctest.RandStringFromCharSet(5, acctest.CharSetAlphaNum)
+		testRepoName := fmt.Sprintf("%sworkflow-pages-%s", testResourcePrefix, randomID)
+		config := fmt.Sprintf(`
+		resource "github_repository" "test" {
+			name         = "%s"
+			auto_init    = true
+			visibility   = "%s"
+			pages {
+				build_type = "workflow"
+			}
+		}
+		`, testRepoName, testAccConf.testRepositoryVisibility)
+
+		resource.Test(t, resource.TestCase{
+			ProviderFactories: providerFactories,
+			Steps: []resource.TestStep{
+				{
+					Config: config,
+					Check:  resource.TestCheckNoResourceAttr("github_repository.test", "pages.0.source.#"),
+				},
+			},
+		})
+	})
+
+	t.Run("manages_the_security_feature_for_a_private_repository", func(t *testing.T) {
+		t.Parallel()
+
+		if !testAccConf.testAdvancedSecurity {
+			t.Skip("Advanced Security is not enabled for this account")
+		}
+
+		randomID := acctest.RandStringFromCharSet(5, acctest.CharSetAlphaNum)
+		testRepoName := fmt.Sprintf("%ssecurity-private-%s", testResourcePrefix, randomID)
+		config := fmt.Sprintf(`
+			resource "github_repository" "test" {
+				name        = "%s"
+				description = "A repository created by Terraform to test security features"
+				visibility  = "private"
+				security_and_analysis {
+					advanced_security {
+						status = "enabled"
+					}
+					code_security {
+						status = "enabled"
+					}
+					secret_scanning {
+						status = "enabled"
+					}
+					secret_scanning_push_protection {
+						status = "enabled"
+					}
+					secret_scanning_ai_detection {
+						status = "enabled"
+					}
+					secret_scanning_non_provider_patterns {
+						status = "enabled"
+					}
+				}
+			}
+			`, testRepoName)
+
+		resource.Test(t, resource.TestCase{
+			ProviderFactories: providerFactories,
+			Steps: []resource.TestStep{
+				{
+					Config: config,
+					Check: resource.ComposeTestCheckFunc(
+						resource.TestCheckResourceAttr("github_repository.test", "security_and_analysis.0.advanced_security.0.status", "enabled"),
+						resource.TestCheckResourceAttr("github_repository.test", "security_and_analysis.0.code_security.0.status", "enabled"),
+						resource.TestCheckResourceAttr("github_repository.test", "security_and_analysis.0.secret_scanning.0.status", "enabled"),
+						resource.TestCheckResourceAttr("github_repository.test", "security_and_analysis.0.secret_scanning_push_protection.0.status", "enabled"),
+						resource.TestCheckResourceAttr("github_repository.test", "security_and_analysis.0.secret_scanning_ai_detection.0.status", "enabled"),
+						resource.TestCheckResourceAttr("github_repository.test", "security_and_analysis.0.secret_scanning_non_provider_patterns.0.status", "enabled"),
+					),
+				},
+			},
+		})
+	})
+
+	t.Run("manages_the_security_feature_for_a_public_repository", func(t *testing.T) {
+		t.Parallel()
+		skipIfEMUEnterprise(t)
+		t.Skip("Skipping: the test organization automatically enables secret scanning push protection on new public repositories, so it cannot be disabled; revisit once this can be configured")
+
+		randomID := acctest.RandStringFromCharSet(5, acctest.CharSetAlphaNum)
+		testRepoName := fmt.Sprintf("%ssecurity-public-%s", testResourcePrefix, randomID)
+		config := fmt.Sprintf(`
+			resource "github_repository" "test" {
+				name        = "%s"
+				description = "A repository created by Terraform to test security features"
+				visibility  = "public"
+				security_and_analysis {
+					secret_scanning {
+						status = "enabled"
+					}
+					# seems like it can only be "enabled" for an organization that has purchased GHAS
+					secret_scanning_push_protection {
+						 status = "disabled"
+					}
+				}
+			}
+			`, testRepoName)
+
+		resource.Test(t, resource.TestCase{
+			ProviderFactories: providerFactories,
+			Steps: []resource.TestStep{
+				{
+					Config: config,
+					Check: resource.ComposeTestCheckFunc(
+						resource.TestCheckResourceAttr("github_repository.test", "security_and_analysis.0.secret_scanning.0.status", "enabled"),
+						resource.TestCheckResourceAttr("github_repository.test", "security_and_analysis.0.secret_scanning_push_protection.0.status", "disabled"),
+					),
+				},
+			},
+		})
+	})
+
+	t.Run("creates_repos_with_private_visibility", func(t *testing.T) {
+		t.Parallel()
+
+		randomID := acctest.RandStringFromCharSet(5, acctest.CharSetAlphaNum)
+		testRepoName := fmt.Sprintf("%svisibility-private-%s", testResourcePrefix, randomID)
+		config := `
+			resource "github_repository" "private" {
+				name       = "%s"
+				visibility = "private"
+			}
+		`
+
+		resource.Test(t, resource.TestCase{
+			ProviderFactories: providerFactories,
+			Steps: []resource.TestStep{
+				{
+					Config: fmt.Sprintf(config, testRepoName),
+					Check: resource.ComposeTestCheckFunc(
+						resource.TestCheckResourceAttr("github_repository.private", "visibility", "private"),
+					),
+				},
+			},
+		})
+	})
+
+	t.Run("creates_repos_with_internal_visibility", func(t *testing.T) {
+		t.Parallel()
+		skipUnlessEnterprise(t)
+
+		randomID := acctest.RandStringFromCharSet(5, acctest.CharSetAlphaNum)
+		testRepoName := fmt.Sprintf("%svisibility-internal-%s", testResourcePrefix, randomID)
+		config := fmt.Sprintf(`
+			resource "github_repository" "test" {
+				name       = "%s"
+				visibility = "internal"
+			}
+		`, testRepoName)
+
+		resource.Test(t, resource.TestCase{
+			ProviderFactories: providerFactories,
+			Steps: []resource.TestStep{
+				{
+					Config: config,
+					Check:  resource.TestCheckResourceAttr("github_repository.test", "visibility", "internal"),
+				},
+			},
+		})
+	})
+
+	t.Run("updates_repos_to_private_visibility", func(t *testing.T) {
+		t.Parallel()
+		skipIfEMUEnterprise(t)
+		t.Skip("Skipping: the test organization automatically enables Dependabot alerts on new repositories, so vulnerability_alerts cannot be disabled; revisit once this can be configured")
+
+		randomID := acctest.RandStringFromCharSet(5, acctest.CharSetAlphaNum)
+		testRepoName := fmt.Sprintf("%svisibility-public-%s", testResourcePrefix, randomID)
+		config := `
+			resource "github_repository" "public" {
+				name       = "%s"
+				visibility = "%s"
+				vulnerability_alerts = false
+			}
+		`
+
+		resource.Test(t, resource.TestCase{
+			ProviderFactories: providerFactories,
+			Steps: []resource.TestStep{
+				{
+					Config: fmt.Sprintf(config, testRepoName, "public"),
+					Check:  resource.TestCheckResourceAttr("github_repository.public", "visibility", "public"),
+				},
+				{
+					Config: fmt.Sprintf(config, testRepoName, "private"),
+					Check:  resource.TestCheckResourceAttr("github_repository.public", "visibility", "private"),
+				},
+			},
+		})
+	})
+
+	t.Run("updates_repos_to_public_visibility", func(t *testing.T) {
+		t.Parallel()
+
+		randomID := acctest.RandStringFromCharSet(5, acctest.CharSetAlphaNum)
+		testRepoName := fmt.Sprintf("%spublic-vuln-%s", testResourcePrefix, randomID)
+		config := `
+resource "github_repository" "test" {
+  name       = "%s"
+  visibility = "%s"
+}
+`
+
+		resource.Test(t, resource.TestCase{
+			ProviderFactories: providerFactories,
+			Steps: []resource.TestStep{
+				{
+					Config: fmt.Sprintf(config, testRepoName, "private"),
+					ConfigPlanChecks: resource.ConfigPlanChecks{
+						PreApply: []plancheck.PlanCheck{
+							plancheck.ExpectResourceAction("github_repository.test", plancheck.ResourceActionCreate),
+						},
+					},
+				},
+				{
+					Config: fmt.Sprintf(config, testRepoName, "public"),
+					ConfigPlanChecks: resource.ConfigPlanChecks{
+						PreApply: []plancheck.PlanCheck{
+							plancheck.ExpectResourceAction("github_repository.test", plancheck.ResourceActionUpdate),
+						},
+					},
+				},
+			},
+		})
+	})
+
+	t.Run("updates_repos_to_internal_visibility", func(t *testing.T) {
+		t.Parallel()
+		skipUnlessEnterprise(t)
+		t.Skip("Skipping: the test organization automatically enables Dependabot alerts on new repositories, so vulnerability_alerts is always set; revisit once this can be configured")
+
+		randomID := acctest.RandStringFromCharSet(5, acctest.CharSetAlphaNum)
+		testRepoName := fmt.Sprintf("%sinternal-vuln-%s", testResourcePrefix, randomID)
+		config := fmt.Sprintf(`
+			resource "github_repository" "test" {
+				name       = "%s"
+				visibility = "private"
+			}
+		`, testRepoName)
+
+		resource.Test(t, resource.TestCase{
+			ProviderFactories: providerFactories,
+			Steps: []resource.TestStep{
+				{
+					Config: config,
+					Check:  resource.TestCheckNoResourceAttr("github_repository.test", "vulnerability_alerts"),
+				},
+				{
+					Config: strings.Replace(config,
+						`}`,
+						"vulnerability_alerts = true\n}", 1),
+					Check: resource.ComposeTestCheckFunc(
+						resource.TestCheckResourceAttr("github_repository.test", "vulnerability_alerts", "true"),
+						resource.TestCheckResourceAttr("github_repository.test", "visibility", "private"),
+					),
+				},
+			},
+		})
+	})
+
+	t.Run("sets_private_visibility_for_repositories_created_by_a_template", func(t *testing.T) {
+		t.Parallel()
+		skipIfEMUEnterprise(t)
+
+		randomID := acctest.RandStringFromCharSet(5, acctest.CharSetAlphaNum)
+		testRepoName := fmt.Sprintf("%stemplate-visibility-private-%s", testResourcePrefix, randomID)
+		config := fmt.Sprintf(`
+			resource "github_repository" "private" {
+				name       = "%s"
+				visibility = "private"
+				template {
+					owner      = "%s"
+					repository = "%s"
+				}
+			}
+		`, testRepoName, testAccConf.testPublicTemplateRepositoryOwner, testAccConf.testPublicTemplateRepository)
+
+		resource.Test(t, resource.TestCase{
+			ProviderFactories: providerFactories,
+			Steps: []resource.TestStep{
+				{
+					Config: config,
+					Check: resource.ComposeTestCheckFunc(
+						resource.TestCheckResourceAttr("github_repository.private", "visibility", "private"),
+						resource.TestCheckResourceAttr("github_repository.private", "private", "true"),
+					),
+				},
+			},
+		})
+	})
+
+	t.Run("create_internal_repo_from_template", func(t *testing.T) {
+		t.Parallel()
+		skipUnlessEnterprise(t)
+		skipIfEMUEnterprise(t)
+
+		randomID := acctest.RandStringFromCharSet(5, acctest.CharSetAlphaNum)
+		testRepoName := fmt.Sprintf("%s%s", testResourcePrefix, randomID)
+		config := fmt.Sprintf(`
+            resource "github_repository" "test" {
+				name       = "%s"
+				visibility = "internal"
+				template {
+					owner      = "%s"
+					repository = "%s"
+				}
+			}
+		`, testRepoName, testAccConf.testPublicTemplateRepositoryOwner, testAccConf.testPublicTemplateRepository)
+
+		resource.Test(t, resource.TestCase{
+			ProviderFactories: providerFactories,
+			Steps: []resource.TestStep{
+				{
+					Config: config,
+					Check: resource.ComposeTestCheckFunc(
+						resource.TestCheckResourceAttr("github_repository.test", "visibility", "internal"),
+						resource.TestCheckResourceAttr("github_repository.test", "private", "true"),
+					),
+				},
+			},
+		})
+	})
+
+	t.Run("check_web_commit_signoff_required_enabled", func(t *testing.T) {
+		t.Parallel()
+
+		randomID := acctest.RandStringFromCharSet(5, acctest.CharSetAlphaNum)
+		testRepoName := fmt.Sprintf("%scommit-signoff-%s", testResourcePrefix, randomID)
+		config := `
+			resource "github_repository" "test" {
+				name                        = "%s"
+				auto_init                   = true
+				web_commit_signoff_required = %s
+			}
+		`
+
+		resource.Test(t, resource.TestCase{
+			ProviderFactories: providerFactories,
+			Steps: []resource.TestStep{
+				{
+					Config: fmt.Sprintf(config, testRepoName, "true"),
+					Check:  resource.TestCheckResourceAttr("github_repository.test", "web_commit_signoff_required", "true"),
+				},
+			},
+		})
+	})
+
+	t.Run("check_web_commit_signoff_required_disabled", func(t *testing.T) {
+		t.Parallel()
+
+		randomID := acctest.RandStringFromCharSet(5, acctest.CharSetAlphaNum)
+		testRepoName := fmt.Sprintf("%scommit-signoff-%s", testResourcePrefix, randomID)
+		config := `
+			resource "github_repository" "test" {
+				name                        = "%s"
+				auto_init                   = true
+				web_commit_signoff_required = %s
+			}
+		`
+
+		resource.Test(t, resource.TestCase{
+			ProviderFactories: providerFactories,
+			Steps: []resource.TestStep{
+				{
+					Config: fmt.Sprintf(config, testRepoName, "false"),
+					Check:  resource.TestCheckResourceAttr("github_repository.test", "web_commit_signoff_required", "false"),
+				},
+			},
+		})
+	})
+
+	t.Run("check_web_commit_signoff_required_not_set", func(t *testing.T) {
+		t.Parallel()
+
+		randomID := acctest.RandStringFromCharSet(5, acctest.CharSetAlphaNum)
+		testRepoName := fmt.Sprintf("%scommit-signoff-%s", testResourcePrefix, randomID)
+		config := `
+			resource "github_repository" "test" {
+				name                        = "%s"
+				auto_init                   = true
+			}
+		`
+
+		resource.Test(t, resource.TestCase{
+			ProviderFactories: providerFactories,
+			Steps: []resource.TestStep{
+				{
+					Config: fmt.Sprintf(config, testRepoName),
+					Check:  resource.TestCheckResourceAttr("github_repository.test", "web_commit_signoff_required", "false"),
+				},
+			},
+		})
+	})
+
+	t.Run("check_web_commit_signoff_required_organization_enabled_but_not_set", func(t *testing.T) {
+		t.Parallel()
+
+		t.Skip("This test should be run manually after confirming that the test organization has 'Require contributors to sign off on web-based commits' enabled under Organizations -> Settings -> Repository -> Repository defaults.")
+
+		randomID := acctest.RandStringFromCharSet(5, acctest.CharSetAlphaNum)
+		testRepoName := fmt.Sprintf("%scommit-signoff-%s", testResourcePrefix, randomID)
+
+		config := `
+			resource "github_repository" "test" {
+				name        = "%s"
+				description = "%s"
+				visibility  = "private"
+			}
+		`
+
+		resource.Test(t, resource.TestCase{
+			ProviderFactories: providerFactories,
+			Steps: []resource.TestStep{
+				{
+					Config: fmt.Sprintf(config, testRepoName, "foo"),
+					Check:  resource.TestCheckResourceAttr("github_repository.test", "web_commit_signoff_required", "true"),
+				},
+				{
+					Config: fmt.Sprintf(config, testRepoName, "bar"),
+				},
+			},
+		})
+	})
+
+	t.Run("check_allow_forking_not_set", func(t *testing.T) {
+		t.Parallel()
+
+		t.Skip("This test should be run manually after confirming that the test organization has been correctly configured to disable setting forking at the repo level.")
+
+		randomID := acctest.RandStringFromCharSet(5, acctest.CharSetAlphaNum)
+		testRepoName := fmt.Sprintf("%s%s", testResourcePrefix, randomID)
+
+		config := `
+resource "github_repository" "private" {
+	name        = "%s"
+	description = "%s"
+	visibility  = "private"
+}
+`
+
+		resource.Test(t, resource.TestCase{
+			ProviderFactories: providerFactories,
+			Steps: []resource.TestStep{
+				{
+					Config: fmt.Sprintf(config, testRepoName, "foo"),
+					Check:  resource.TestCheckResourceAttr("github_repository.private", "allow_forking", "false"),
+				},
+				{
+					Config: fmt.Sprintf(config, testRepoName, "bar"),
+				},
+			},
+		})
+	})
+
+	t.Run("check_vulnerability_alerts_not_set", func(t *testing.T) {
+		t.Parallel()
+
+		t.Skip("This test should be run manually after confirming that the test organization has been correctly configured to disable setting vulnerability alerts at the repo level.")
+
+		randomID := acctest.RandStringFromCharSet(5, acctest.CharSetAlphaNum)
+		testRepoName := fmt.Sprintf("%s%s", testResourcePrefix, randomID)
+
+		config := `
+resource "github_repository" "private" {
+	name        = "%s"
+	description = "%s"
+	visibility  = "public"
+}
+`
+
+		resource.Test(t, resource.TestCase{
+			ProviderFactories: providerFactories,
+			Steps: []resource.TestStep{
+				{
+					Config: fmt.Sprintf(config, testRepoName, "foo"),
+					Check:  resource.TestCheckResourceAttr("github_repository.private", "vulnerability_alerts", "true"),
+				},
+				{
+					Config: fmt.Sprintf(config, testRepoName, "bar"),
+				},
+			},
+		})
+	})
+
+	t.Run("forks_a_repository_without_error", func(t *testing.T) {
+		t.Parallel()
+
+		randomID := acctest.RandStringFromCharSet(5, acctest.CharSetAlphaNum)
+		testRepoName := fmt.Sprintf("%sfork-%s", testResourcePrefix, randomID)
+		config := fmt.Sprintf(`
+				resource "github_repository" "forked" {
+					name         = "%s"
+					description  = "Terraform acceptance test - forked repository %[1]s"
+					fork         = true
+					source_owner = "integrations"
+					source_repo  = "terraform-provider-github"
+				}
+		 	`, testRepoName)
+
+		resource.Test(t, resource.TestCase{
+			ProviderFactories: providerFactories,
+			Steps: []resource.TestStep{
+				{
+					Config: config,
+					Check: resource.ComposeTestCheckFunc(
+						resource.TestCheckResourceAttr("github_repository.forked", "fork", "true"),
+						resource.TestCheckResourceAttrSet("github_repository.forked", "html_url"),
+						resource.TestCheckResourceAttrSet("github_repository.forked", "ssh_clone_url"),
+						resource.TestCheckResourceAttrSet("github_repository.forked", "git_clone_url"),
+						resource.TestCheckResourceAttrSet("github_repository.forked", "http_clone_url"),
+					),
+				},
+			},
+		})
+	})
+
+	t.Run("can_update_forked_repository_properties", func(t *testing.T) {
+		t.Parallel()
+
+		randomID := acctest.RandStringFromCharSet(5, acctest.CharSetAlphaNum)
+		testRepoName := fmt.Sprintf("%sfork-update-%s", testResourcePrefix, randomID)
+		initialConfig := fmt.Sprintf(`
+				resource "github_repository" "forked_update" {
+					name         = "%s"
+					description  = "Initial description for forked repo"
+					fork         = true
+					source_owner = "integrations"
+					source_repo  = "terraform-provider-github"
+					has_wiki     = true
+					has_issues   = false
+				}
+		 `, testRepoName)
+
+		updatedConfig := fmt.Sprintf(`
+				resource "github_repository" "forked_update" {
+					name         = "%s"
+					description  = "Updated description for forked repo"
+					fork         = true
+					source_owner = "integrations"
+					source_repo  = "terraform-provider-github"
+					has_wiki     = false
+					has_issues   = true
+				}
+		 `, testRepoName)
+
+		resource.Test(t, resource.TestCase{
+			ProviderFactories: providerFactories,
+			Steps: []resource.TestStep{
+				{
+					Config: initialConfig,
+					Check: resource.ComposeTestCheckFunc(
+						resource.TestCheckResourceAttr("github_repository.forked_update", "description", "Initial description for forked repo"),
+						resource.TestCheckResourceAttr("github_repository.forked_update", "has_wiki", "true"),
+						resource.TestCheckResourceAttr("github_repository.forked_update", "has_issues", "false"),
+					),
+				},
+				{
+					Config: updatedConfig,
+					Check: resource.ComposeTestCheckFunc(
+						resource.TestCheckResourceAttr("github_repository.forked_update", "description", "Updated description for forked repo"),
+						resource.TestCheckResourceAttr("github_repository.forked_update", "has_wiki", "false"),
+						resource.TestCheckResourceAttr("github_repository.forked_update", "has_issues", "true"),
+					),
+				},
+				{
+					ResourceName:      "github_repository.forked_update",
+					ImportState:       true,
+					ImportStateVerify: true,
+					// The organization enables secret scanning on new repositories asynchronously, so the imported value can differ from the value read straight after creation.
+					ImportStateVerifyIgnore: []string{"auto_init", "etag", "vulnerability_alerts", "ignore_vulnerability_alerts_during_read", "security_and_analysis"},
+				},
+			},
+		})
+	})
+}
+
+func Test_expandPages(t *testing.T) {
+	t.Parallel()
+
+	t.Run("expand_pages_configuration_with_workflow", func(t *testing.T) {
+		t.Parallel()
+
+		input := []any{map[string]any{
+			"build_type": "workflow",
+			"source":     []any{map[string]any{}},
+		}}
+
+		pages := expandPages(input)
+		if pages == nil {
+			t.Fatal("pages is nil")
+		}
+		if pages.GetBuildType() != "workflow" {
+			t.Errorf("got %q; want %q", pages.GetBuildType(), "workflow")
+		}
+		if pages.GetSource().GetBranch() != "main" {
+			t.Errorf("got %q; want %q", pages.GetSource().GetBranch(), "main")
+		}
+	})
+
+	t.Run("expand_pages_configuration_with_source", func(t *testing.T) {
+		t.Parallel()
+
+		input := []any{map[string]any{
+			"build_type": "legacy",
+			"source": []any{map[string]any{
+				"branch": "main",
+				"path":   "/docs",
+			}},
+		}}
+
+		pages := expandPages(input)
+		if pages == nil {
+			t.Fatal("pages is nil")
+		}
+		if pages.GetBuildType() != "legacy" {
+			t.Errorf("got %q; want %q", pages.GetBuildType(), "legacy")
+		}
+		if pages.GetSource().GetBranch() != "main" {
+			t.Errorf("got %q; want %q", pages.GetSource().GetBranch(), "main")
+		}
+		if pages.GetSource().GetPath() != "/docs" {
+			t.Errorf("got %q; want %q", pages.GetSource().GetPath(), "/docs")
+		}
+	})
+}
+
+func TestGithubRepositoryTopicPassesValidation(t *testing.T) {
+	t.Parallel()
+
+	resource := resourceGithubRepository()
+	schema := resource.Schema["topics"].Elem.(*schema.Schema)
+	diags := schema.ValidateDiagFunc("ef69e1a3-66be-40ca-bb62-4f36186aa292", cty.Path{cty.GetAttrStep{Name: "topics"}})
+	if diags.HasError() {
+		t.Error(fmt.Errorf("unexpected topics validation failure: %s", diags[0].Summary))
+	}
+}
+
+func TestGithubRepositoryTopicFailsValidationWhenOverMaxCharacters(t *testing.T) {
+	t.Parallel()
+
+	resource := resourceGithubRepository()
+	schema := resource.Schema["topics"].Elem.(*schema.Schema)
+
+	diags := schema.ValidateDiagFunc(strings.Repeat("a", 51), cty.Path{cty.GetAttrStep{Name: "topics"}})
+	if len(diags) != 1 {
+		t.Error(fmt.Errorf("unexpected number of topic validation failures; expected=1; actual=%d", len(diags)))
+	}
+	expectedFailure := "invalid value for topics (must include only lowercase alphanumeric characters or hyphens and cannot start with a hyphen and consist of 50 characters or less)"
+	actualFailure := diags[0].Summary
+	if expectedFailure != actualFailure {
+		t.Error(fmt.Errorf("unexpected topic validation failure; expected=%s; action=%s", expectedFailure, actualFailure))
+	}
+}
+
+type resourceDataLike map[string]any
+
+func (d resourceDataLike) GetOk(key string) (any, bool) {
+	v, ok := d[key]
+	return v, ok
+}
+
+func TestResourceGithubParseFullName(t *testing.T) {
+	t.Parallel()
+
+	t.Run("parses_valid_full_name", func(t *testing.T) {
+		t.Parallel()
+
+		o := "moyorg"
+		r := "myrepo"
+
+		org, repo, ok := resourceGithubParseFullName(resourceDataLike(map[string]any{"full_name": fmt.Sprintf("%s/%s", o, r)}))
+		if !ok {
+			t.Error("expected ok to be true, got false")
+		}
+		if org != o {
+			t.Errorf("unexpected org (wanted %s, got %s)", o, org)
+		}
+		if repo != r {
+			t.Errorf("unexpected repo (wanted %s, got %s)", r, repo)
+		}
+	})
+
+	t.Run("handles_missing_full_name", func(t *testing.T) {
+		t.Parallel()
+
+		_, _, ok := resourceGithubParseFullName(resourceDataLike(map[string]any{}))
+		if ok {
+			t.Fatal("expected ok to be false, got true")
+		}
+	})
+
+	t.Run("handles_malformed_full_name", func(t *testing.T) {
+		t.Parallel()
+
+		_, _, ok := resourceGithubParseFullName(resourceDataLike(map[string]any{"full_name": "malformed"}))
+		if ok {
+			t.Fatal("expected ok to be false, got true")
+		}
+	})
+}
+
+func testCheckResourceAttrContains(resourceName, attributeName, substring string) resource.TestCheckFunc {
+	return func(s *terraform.State) error {
+		rs, ok := s.RootModule().Resources[resourceName]
+		if !ok {
+			return fmt.Errorf("Resource not found: %s", resourceName)
+		}
+
+		value, ok := rs.Primary.Attributes[attributeName]
+		if !ok {
+			return fmt.Errorf("Attribute not found: %s", attributeName)
+		}
+
+		if !strings.Contains(value, substring) {
+			return fmt.Errorf("Attribute '%s' does not contain '%s'", value, substring)
+		}
+
+		return nil
+	}
+}
+
+func TestGithubRepositoryNameFailsValidationWhenOverMaxCharacters(t *testing.T) {
+	t.Parallel()
+
+	resource := resourceGithubRepository()
+	schema := resource.Schema["name"]
+
+	diags := schema.ValidateDiagFunc(strings.Repeat("a", 101), cty.GetAttrPath("name"))
+	if len(diags) != 1 {
+		t.Error(fmt.Errorf("unexpected number of name validation failures; expected=1; actual=%d", len(diags)))
+	}
+	expectedFailure := "invalid value for name (must include only alphanumeric characters, underscores or hyphens and consist of 100 characters or less)"
+	actualFailure := diags[0].Summary
+	if expectedFailure != actualFailure {
+		t.Error(fmt.Errorf("unexpected name validation failure; expected=%s; action=%s", expectedFailure, actualFailure))
+	}
+}
+
+func TestGithubRepositoryNameFailsValidationWithSpace(t *testing.T) {
+	t.Parallel()
+
+	resource := resourceGithubRepository()
+	schema := resource.Schema["name"]
+
+	diags := schema.ValidateDiagFunc("test space", cty.GetAttrPath("name"))
+	if len(diags) != 1 {
+		t.Error(fmt.Errorf("unexpected number of name validation failures; expected=1; actual=%d", len(diags)))
+	}
+	expectedFailure := "invalid value for name (must include only alphanumeric characters, underscores or hyphens and consist of 100 characters or less)"
+	actualFailure := diags[0].Summary
+	if expectedFailure != actualFailure {
+		t.Error(fmt.Errorf("unexpected name validation failure; expected=%s; action=%s", expectedFailure, actualFailure))
+	}
+}

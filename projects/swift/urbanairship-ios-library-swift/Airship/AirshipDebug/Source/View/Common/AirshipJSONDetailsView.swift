@@ -1,0 +1,50 @@
+/* Copyright Airship and Contributors */
+
+import Foundation
+import SwiftUI
+import AirshipCore
+
+struct AirshipJSONDetailsView: View {
+    let payload: AirshipJSON
+    let title: String
+
+    @State
+    private var toastMessage: AirshipToast.Message? = nil
+
+    @ViewBuilder
+    var body: some View {
+        Form {
+            Section(header: Text("Details".localized())) {
+                AirshipJSONView(json: payload)
+            }
+        }
+        .navigationTitle(title)
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Button("Copy") {
+                    copyToClipboard(value: payload.prettyString)
+                }
+            }
+        }
+        .toastable($toastMessage)
+    }
+
+    func copyToClipboard(value: String?) {
+        guard let value = value else {
+            return
+        }
+
+        value.pastleboard()
+        self.toastMessage = AirshipToast.Message(
+            id: UUID().uuidString,
+            text: "Copied to pasteboard!".localized(),
+            duration: 1.0
+        )
+    }
+}
+
+#Preview {
+    AirshipJSONDetailsView(
+        payload: ["key": "value"],
+        title: "Preview")
+}

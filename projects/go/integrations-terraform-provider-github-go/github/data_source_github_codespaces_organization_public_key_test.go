@@ -1,0 +1,33 @@
+package github
+
+import (
+	"testing"
+
+	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+)
+
+func TestAccGithubCodespacesOrganizationPublicKeyDataSource(t *testing.T) {
+	t.Parallel()
+	skipUnlessHasPaidOrgs(t)
+
+	t.Run("queries_an_organization_public_key_without_error", func(t *testing.T) {
+		t.Parallel()
+
+		config := `
+			data "github_codespaces_organization_public_key" "test" {}
+		`
+
+		resource.Test(t, resource.TestCase{
+			ProviderFactories: providerFactories,
+			Steps: []resource.TestStep{
+				{
+					Config: config,
+					Check: resource.ComposeTestCheckFunc(
+						resource.TestCheckResourceAttrSet("data.github_codespaces_organization_public_key.test", "key_id"),
+						resource.TestCheckResourceAttrSet("data.github_codespaces_organization_public_key.test", "key"),
+					),
+				},
+			},
+		})
+	})
+}
