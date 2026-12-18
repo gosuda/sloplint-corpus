@@ -1,0 +1,50 @@
+# frozen_string_literal: true
+
+# The row under an open story: its date, and buttons to keep it unread, star
+# it, refresh it from its feed, and open its permalink. The keep unread, star
+# and permalink buttons answer the m, s and b/v hotkeys for the cursor story.
+class Components::StoryActions < Components::Base
+  attr_accessor :story
+
+  def initialize(story:)
+    super()
+    self.story = story
+  end
+
+  def view_template
+    div(class: "story__footer") do
+      div { span(class: "story__published") { story.pretty_date } }
+      div(class: "story__actions") do
+        render(Components::StoryKeepUnread.new(story:))
+        render(Components::StoryStar.new(story:, placement: :actions))
+        refresh_button
+        permalink_link
+      end
+    end
+  end
+
+  private
+
+  # Submits inside the story's Turbo Frame; see Components::StoryFrame.
+  def refresh_button
+    url = "/stories/#{story.id}/refresh"
+    form_with(url:, class: "story__refresh-form") do
+      title = t("stories.refresh")
+      button(type: "submit", class: "story__refresh", title:) do
+        i(class: "fa fa-refresh")
+      end
+    end
+  end
+
+  def permalink_link
+    data = { story_target: "permalink", **hotkey("b v") }
+    href = story.permalink
+    a(class: "story__permalink", target: "_blank", href:, data:) do
+      i(class: "fa fa-external-link")
+    end
+  end
+
+  def hotkey(keys)
+    { hotkeys_target: "click", hotkey: keys }
+  end
+end
