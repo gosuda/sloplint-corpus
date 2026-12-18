@@ -1,0 +1,234 @@
+package exp
+
+import (
+	"database/sql/driver"
+	"encoding/json"
+	"reflect"
+	"regexp"
+)
+
+type boolean struct {
+	lhs Expression
+	rhs interface{}
+	op  BooleanOperation
+}
+
+func NewBooleanExpression(op BooleanOperation, lhs Expression, rhs interface{}) BooleanExpression {
+	return boolean{op: op, lhs: lhs, rhs: rhs}
+}
+
+func (b boolean) Clone() Expression {
+	return NewBooleanExpression(b.op, b.lhs.Clone(), b.rhs)
+}
+
+func (b boolean) Expression() Expression {
+	return b
+}
+
+func (b boolean) RHS() interface{} {
+	return b.rhs
+}
+
+func (b boolean) LHS() Expression {
+	return b.lhs
+}
+
+func (b boolean) Op() BooleanOperation {
+	return b.op
+}
+
+func (b boolean) As(val interface{}) AliasedExpression {
+	return NewAliasExpression(b, val)
+}
+
+// used internally to create an equality BooleanExpression
+func eq(lhs Expression, rhs interface{}) BooleanExpression {
+	return checkBoolExpType(EqOp, lhs, rhs, false)
+}
+
+// used internally to create an in-equality BooleanExpression
+func neq(lhs Expression, rhs interface{}) BooleanExpression {
+	return checkBoolExpType(EqOp, lhs, rhs, true)
+}
+
+// used internally to create an gt comparison BooleanExpression
+func gt(lhs Expression, rhs interface{}) BooleanExpression {
+	return NewBooleanExpression(GtOp, lhs, rhs)
+}
+
+// used internally to create an gte comparison BooleanExpression
+func gte(lhs Expression, rhs interface{}) BooleanExpression {
+	return NewBooleanExpression(GteOp, lhs, rhs)
+}
+
+// used internally to create an lt comparison BooleanExpression
+func lt(lhs Expression, rhs interface{}) BooleanExpression {
+	return NewBooleanExpression(LtOp, lhs, rhs)
+}
+
+// used internally to create an lte comparison BooleanExpression
+func lte(lhs Expression, rhs interface{}) BooleanExpression {
+	return NewBooleanExpression(LteOp, lhs, rhs)
+}
+
+func inNotIn(lhs Expression, op BooleanOperation, vals ...interface{}) BooleanExpression {
+	if len(vals) == 1 {
+		valType := reflect.Indirect(reflect.ValueOf(vals[0]))
+		// a single binary/JSON value is one element of the list, not the list itself
+		if valType.Kind() == reflect.Slice && !isBytesValue(vals[0]) {
+			return NewBooleanExpression(op, lhs, vals[0])
+		}
+		if _, ok := vals[0].(AppendableExpression); ok {
+			return NewBooleanExpression(op, lhs, vals[0])
+		}
+	}
+	return NewBooleanExpression(op, lhs, vals)
+}
+
+// used internally to create an IN BooleanExpression
+func in(lhs Expression, vals ...interface{}) BooleanExpression {
+	return inNotIn(lhs, InOp, vals...)
+}
+
+// used internally to create a NOT IN BooleanExpression
+func notIn(lhs Expression, vals ...interface{}) BooleanExpression {
+	return inNotIn(lhs, NotInOp, vals...)
+}
+
+// used internally to create an IS BooleanExpression
+func is(lhs Expression, val interface{}) BooleanExpression {
+	return checkBoolExpType(IsOp, lhs, val, false)
+}
+
+// used internally to create an IS NOT BooleanExpression
+func isNot(lhs Expression, val interface{}) BooleanExpression {
+	return checkBoolExpType(IsOp, lhs, val, true)
+}
+
+// used internally to create a LIKE BooleanExpression
+func like(lhs Expression, val interface{}) BooleanExpression {
+	return checkLikeExp(LikeOp, lhs, val, false)
+}
+
+// used internally to create an ILIKE BooleanExpression
+func iLike(lhs Expression, val interface{}) BooleanExpression {
+	return checkLikeExp(ILikeOp, lhs, val, false)
+}
+
+// used internally to create a NOT LIKE BooleanExpression
+func notLike(lhs Expression, val interface{}) BooleanExpression {
+	return checkLikeExp(LikeOp, lhs, val, true)
+}
+
+// used internally to create a NOT ILIKE BooleanExpression
+func notILike(lhs Expression, val interface{}) BooleanExpression {
+	return checkLikeExp(ILikeOp, lhs, val, true)
+}
+
+// used internally to create a LIKE BooleanExpression
+func regexpLike(lhs Expression, val interface{}) BooleanExpression {
+	return checkLikeExp(RegexpLikeOp, lhs, val, false)
+}
+
+// used internally to create an ILIKE BooleanExpression
+func regexpILike(lhs Expression, val interface{}) BooleanExpression {
+	return checkLikeExp(RegexpILikeOp, lhs, val, false)
+}
+
+// used internally to create a NOT LIKE BooleanExpression
+func regexpNotLike(lhs Expression, val interface{}) BooleanExpression {
+	return checkLikeExp(RegexpLikeOp, lhs, val, true)
+}
+
+// used internally to create a NOT ILIKE BooleanExpression
+func regexpNotILike(lhs Expression, val interface{}) BooleanExpression {
+	return checkLikeExp(RegexpILikeOp, lhs, val, true)
+}
+
+// checks an like rhs to create the proper like expression for strings or regexps
+func checkLikeExp(op BooleanOperation, lhs Expression, val interface{}, invert bool) BooleanExpression {
+	rhs := val
+
+	if t, ok := val.(*regexp.Regexp); ok {
+		switch op {
+		case LikeOp:
+			op = RegexpLikeOp
+		case ILikeOp:
+			op = RegexpILikeOp
+		default:
+			// Other operators stay as written.
+		}
+		rhs = t.String()
+	}
+	if invert {
+		op = operatorInversions[op]
+	}
+	return NewBooleanExpression(op, lhs, rhs)
+}
+
+// isBytesValue returns true for values that are a single binary/JSON value rather than a list of values.
+func isBytesValue(v any) bool {
+	switch v.(type) {
+	case []byte, *[]byte, json.RawMessage, *json.RawMessage:
+		return true
+	default:
+		return false
+	}
+}
+
+// checks a boolean operation normalizing the operation based on the RHS (e.g. "a" = true vs "a" IS TRUE
+func checkBoolExpType(op BooleanOperation, lhs Expression, rhs interface{}, invert bool) BooleanExpression {
+	if isNullValue(rhs) {
+		// Normalize typed nulls (nil pointers, null driver.Valuers such as sql.NullInt32{}) to an untyped nil so
+		// "a" = NULL (which never matches) becomes "a" IS NULL.
+		rhs = nil
+		op = IsOp
+	} else {
+		switch reflect.Indirect(reflect.ValueOf(rhs)).Kind() {
+		case reflect.Bool:
+			op = IsOp
+		case reflect.Slice:
+			// if its a slice of bytes (or JSON) dont treat as an IN
+			if !isBytesValue(rhs) {
+				op = InOp
+			}
+		case reflect.Struct:
+			switch rhs.(type) {
+			case SQLExpression:
+				op = InOp
+			case AppendableExpression:
+				op = InOp
+			case *regexp.Regexp:
+				return checkLikeExp(LikeOp, lhs, rhs, invert)
+			}
+		default:
+		}
+	}
+	if invert {
+		op = operatorInversions[op]
+	}
+	return NewBooleanExpression(op, lhs, rhs)
+}
+
+// returns true if the value is a SQL NULL: an untyped nil, a nil pointer, or a driver.Valuer that returns nil
+// (e.g. a sql.NullString that is not valid).
+func isNullValue(val interface{}) bool {
+	if val == nil {
+		return true
+	}
+	if rv := reflect.ValueOf(val); rv.Kind() == reflect.Ptr && rv.IsNil() {
+		return true
+	}
+	// an unset json.RawMessage is written as NULL
+	switch t := val.(type) {
+	case json.RawMessage:
+		return t == nil
+	case *json.RawMessage:
+		return *t == nil
+	}
+	if valuer, ok := val.(driver.Valuer); ok {
+		v, err := valuer.Value()
+		return err == nil && v == nil
+	}
+	return false
+}

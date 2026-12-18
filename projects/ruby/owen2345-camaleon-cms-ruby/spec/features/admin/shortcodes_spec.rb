@@ -1,0 +1,11 @@
+# frozen_string_literal: true
+
+RSpec.describe 'the Shortcodes', :js do
+  init_site
+
+  it 'Shortcodes list' do
+    admin_sign_in
+    visit "#{cama_root_relative_path}/admin/settings/shortcodes"
+    expect(page).to have_text('Short Code')
+  end
+end

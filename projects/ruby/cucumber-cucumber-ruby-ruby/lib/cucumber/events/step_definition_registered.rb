@@ -1,0 +1,21 @@
+# frozen_string_literal: true
+
+module Cucumber
+  module Events
+    # Event fired after each step definition has been registered
+    class StepDefinitionRegistered < Core::Event::Base
+      # The step definition that was just registered.
+      #   @return [RbSupport::RbStepDefinition]
+      attr_reader :step_definition
+
+      def self.event_id
+        :step_definition_registered
+      end
+
+      def initialize(step_definition)
+        @step_definition = step_definition
+        super()
+      end
+    end
+  end
+end

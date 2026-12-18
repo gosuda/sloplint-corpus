@@ -1,0 +1,54 @@
+package sttp.tapir.server.netty.sync
+
+import ox.*
+import cats.effect.{IO, Resource}
+import io.netty.channel.nio.NioEventLoopGroup
+import sttp.shared.Identity
+import sttp.tapir.server.ServerEndpoint
+import sttp.tapir.server.netty.NettyConfig
+import sttp.tapir.server.tests.TestServerInterpreter
+import sttp.tapir.tests.Port
+
+import scala.concurrent.duration.FiniteDuration
+import sttp.capabilities.WebSockets
+import scala.annotation.nowarn
+
+@nowarn
+class NettySyncTestServerInterpreter(eventLoopGroup: NioEventLoopGroup, interruptServerLogicWhenRequestCancelled: Boolean = true)
+    extends TestServerInterpreter[Identity, OxStreams & WebSockets, NettySyncServerOptions, IdRoute] {
+  override def route(es: List[ServerEndpoint[OxStreams & WebSockets, Identity]], interceptors: Interceptors): IdRoute = {
+    val serverOptions: NettySyncServerOptions = interceptors(NettySyncServerOptions.customiseInterceptors).options
+    supervised { // not a correct way, but this method is only used in a few tests which don't test anything related to scopes
+      NettySyncServerInterpreter(serverOptions).toRoute(es, inScopeRunner())
+    }
+  }
+
+  override def server(
+      route: IdRoute,
+      gracefulShutdownTimeout: Option[FiniteDuration] = None
+  ): Resource[IO, Port] = throw new UnsupportedOperationException // instead, scoped* variants are used by NettySyncCreateServerTest
+
+  def scopedServerWithRouteStop(
+      route: IdRoute,
+      gracefulShutdownTimeout: Option[FiniteDuration] = None
+  )(using Ox): NettySyncServerBinding =
+    val config =
+      NettyConfig.default.eventLoopGroup(eventLoopGroup).randomPort.withDontShutdownEventLoopGroupOnClose.noGracefulShutdown
+    val customizedConfig = gracefulShutdownTimeout.map(config.withGracefulShutdownTimeout).getOrElse(config)
+    useInScope(NettySyncServer(serverOptions, customizedConfig).addRoute(route).start())(_.stop())
+
+  def scopedServerWithInterceptorsStop(
+      endpoint: ServerEndpoint[OxStreams & WebSockets, Identity],
+      interceptors: Interceptors = identity,
+      gracefulShutdownTimeout: Option[FiniteDuration] = None
+  )(using Ox): NettySyncServerBinding =
+    val config =
+      NettyConfig.default.eventLoopGroup(eventLoopGroup).randomPort.withDontShutdownEventLoopGroupOnClose.noGracefulShutdown
+    val customizedConfig = gracefulShutdownTimeout.map(config.withGracefulShutdownTimeout).getOrElse(config)
+    val options = interceptors(NettySyncServerOptions.customiseInterceptors).options
+    val route = NettySyncServerInterpreter(options).toRoute(List(endpoint), inScopeRunner())
+    useInScope(NettySyncServer(serverOptions, customizedConfig).addRoute(route).start())(_.stop())
+
+  private def serverOptions: NettySyncServerOptions =
+    NettySyncServerOptions.default.copy(interruptServerLogicWhenRequestCancelled = interruptServerLogicWhenRequestCancelled)
+}
