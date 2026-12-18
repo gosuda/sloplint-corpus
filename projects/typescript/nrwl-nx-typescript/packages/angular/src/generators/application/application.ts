@@ -1,0 +1,154 @@
+import { logShowProjectCommand } from '@nx/devkit/internal';
+import {
+  addDependenciesToPackageJson,
+  formatFiles,
+  GeneratorCallback,
+  installPackagesTask,
+  offsetFromRoot,
+  readNxJson,
+  Tree,
+  updateNxJson,
+} from '@nx/devkit';
+import { initGenerator as jsInitGenerator } from '@nx/js';
+import { assertSupportedAngularVersion } from '../../utils/assert-supported-angular-version';
+import { convertToRspack } from '../convert-to-rspack/convert-to-rspack';
+import { angularInitGenerator } from '../init/init';
+import { setupSsr } from '../setup-ssr/setup-ssr';
+import {
+  acknowledgeAngularBuildScripts,
+  acknowledgeLessBuildScripts,
+} from '../utils/acknowledge-build-scripts';
+import { ensureAngularDependencies } from '../utils/ensure-angular-dependencies';
+import { assertNotUsingTsSolutionSetup } from '../utils/validations';
+import {
+  getInstalledAngularDevkitVersion,
+  versions,
+} from '../utils/version-utils';
+import {
+  addE2e,
+  addLinting,
+  addProxyConfig,
+  addServeStaticTarget,
+  addUnitTestRunner,
+  createFiles,
+  createProject,
+  normalizeOptions,
+  setGeneratorDefaults,
+  updateTsconfigFiles,
+  validateOptions,
+} from './lib';
+import type { Schema } from './schema';
+
+export async function applicationGenerator(
+  tree: Tree,
+  schema: Schema
+): Promise<GeneratorCallback> {
+  assertSupportedAngularVersion(tree);
+  assertNotUsingTsSolutionSetup(tree, 'application');
+  validateOptions(schema);
+
+  const isRspack = schema.bundler === 'rspack';
+  if (isRspack) {
+    schema.bundler = 'webpack';
+  }
+
+  const options = await normalizeOptions(tree, schema);
+  const rootOffset = offsetFromRoot(options.appProjectRoot);
+
+  await jsInitGenerator(tree, {
+    ...options,
+    tsConfigName: options.rootProject ? 'tsconfig.json' : 'tsconfig.base.json',
+    js: false,
+    skipFormat: true,
+  });
+  await angularInitGenerator(tree, {
+    ...options,
+    skipFormat: true,
+  });
+
+  if (!options.skipPackageJson) {
+    ensureAngularDependencies(tree, options.zoneless);
+  }
+
+  createProject(tree, options);
+
+  await createFiles(tree, options, rootOffset);
+
+  await addLinting(tree, options);
+  const unitTestRunnerTask = await addUnitTestRunner(tree, options);
+  const e2ePort = await addE2e(tree, options);
+  addServeStaticTarget(
+    tree,
+    options,
+    options.e2eTestRunner !== 'none' ? e2ePort : options.port
+  );
+  updateTsconfigFiles(tree, options);
+  setGeneratorDefaults(tree, options);
+
+  if (options.rootProject) {
+    const nxJson = readNxJson(tree);
+    if (!nxJson) {
+      throw new Error('Cannot find nx.json');
+    }
+    nxJson.defaultProject = options.name;
+    updateNxJson(tree, nxJson);
+  }
+
+  if (options.backendProject) {
+    addProxyConfig(tree, options);
+  }
+
+  if (options.ssr) {
+    await setupSsr(tree, {
+      project: options.name,
+      standalone: options.standalone,
+      skipPackageJson: options.skipPackageJson,
+      isRspack,
+    });
+  }
+
+  if (isRspack) {
+    await convertToRspack(tree, {
+      project: options.name,
+      skipInstall: options.skipPackageJson,
+      skipFormat: true,
+    });
+  }
+
+  if (!options.skipPackageJson) {
+    const devDependencies: Record<string, string> = {};
+    const packageVersions = versions(tree);
+    const angularDevkitVersion =
+      getInstalledAngularDevkitVersion(tree) ??
+      packageVersions.angularDevkitVersion;
+
+    if (options.bundler === 'esbuild') {
+      devDependencies['@angular/build'] = angularDevkitVersion;
+    } else if (isRspack) {
+      devDependencies['@angular/build'] = angularDevkitVersion;
+      devDependencies['@angular-devkit/build-angular'] = angularDevkitVersion;
+    } else {
+      devDependencies['@angular-devkit/build-angular'] = angularDevkitVersion;
+    }
+    if (options.style === 'less') {
+      devDependencies['less'] = packageVersions.lessVersion;
+      acknowledgeLessBuildScripts(tree);
+    }
+    if (Object.keys(devDependencies).length) {
+      acknowledgeAngularBuildScripts(tree);
+      addDependenciesToPackageJson(tree, {}, devDependencies, undefined, true);
+    }
+  }
+
+  if (!options.skipFormat) {
+    await formatFiles(tree);
+  }
+
+  return async () => {
+    await unitTestRunnerTask();
+    installPackagesTask(tree);
+    logShowProjectCommand(options.name);
+  };
+}
+
+export default applicationGenerator;

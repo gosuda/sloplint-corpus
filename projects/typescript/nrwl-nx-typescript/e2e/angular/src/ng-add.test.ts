@@ -1,0 +1,387 @@
+import {
+  checkFilesDoNotExist,
+  checkFilesExist,
+  cleanupProject,
+  getPublishedVersion,
+  getSelectedPackageManager,
+  packageInstall,
+  readJson,
+  runCLI,
+  runCommand,
+  runNgAdd,
+  runNgNew,
+  uniq,
+  updateFile,
+} from '@nx/e2e-utils';
+
+describe('convert Angular CLI workspace to an Nx workspace', () => {
+  let project: string;
+
+  // utility to manually add protractor since it's not generated
+  // in the latest Angular CLI versions, but older projects updated
+  // to latest versions might still have it
+  function addProtractor() {
+    updateFile('e2e/protractor.conf.js', 'exports.config = {};');
+    updateFile(
+      'e2e/tsconfig.json',
+      JSON.stringify({ extends: '../tsconfig.json' }, null, 2)
+    );
+    updateFile(
+      'e2e/src/app.e2e-spec.ts',
+      `describe('app', () => {
+        it('should pass', () => {
+          expect(true).toBe(true);
+        });
+      });`
+    );
+
+    const angularJson = readJson('angular.json');
+    angularJson.projects[project].architect.e2e = {
+      builder: '@angular-devkit/build-angular:protractor',
+      options: {
+        protractorConfig: 'e2e/protractor.conf.js',
+        devServerTarget: `${project}:serve`,
+      },
+      configurations: {
+        production: { devServerTarget: `${project}:serve:production` },
+      },
+    };
+    updateFile('angular.json', JSON.stringify(angularJson, null, 2));
+  }
+
+  function addCypress() {
+    runNgAdd('@cypress/schematic', '--e2e', 'latest');
+    // pin latest version of Cypress that's supported by Nx to avoid flakiness
+    // when a new major version is released
+    packageInstall('cypress', undefined, '^15.6.0');
+  }
+
+  function addEsLint() {
+    runNgAdd('@angular-eslint/schematics', undefined, 'latest');
+  }
+
+  beforeEach(() => {
+    project = runNgNew(getSelectedPackageManager(), undefined, {
+      nx: getPublishedVersion(),
+      '@nx/angular': getPublishedVersion(),
+    });
+  });
+
+  afterEach(() => {
+    cleanupProject();
+  });
+
+  it('should generate a workspace', () => {
+    addProtractor();
+
+    // update package.json
+    const packageJson = readJson('package.json');
+    packageJson.description = 'some description';
+    updateFile('package.json', JSON.stringify(packageJson, null, 2));
+
+    // update tsconfig.json
+    const tsConfig = readJson('tsconfig.json');
+    tsConfig.compilerOptions.paths = { a: ['./b'] };
+    updateFile('tsconfig.json', JSON.stringify(tsConfig, null, 2));
+
+    // add an extra script file
+    updateFile('src/scripts.js', 'const x = 1;');
+
+    // update angular.json
+    const angularJson = readJson('angular.json');
+    angularJson.projects[project].architect.build.options.scripts = [
+      'src/scripts.js',
+    ];
+    angularJson.projects[project].architect.test.options ??= {};
+    angularJson.projects[project].architect.test.options.tsconfig =
+      'tsconfig.spec.json';
+    updateFile('angular.json', JSON.stringify(angularJson, null, 2));
+
+    // confirm that @nx dependencies do not exist yet
+    expect(packageJson.devDependencies['@nx/workspace']).not.toBeDefined();
+
+    // run ng add
+    runCLI('g @nx/angular:ng-add --default-base main');
+
+    // check that prettier config exits and that files have been moved
+    checkFilesExist(
+      '.vscode/extensions.json',
+      '.prettierrc',
+      `apps/${project}/src/main.ts`,
+      `apps/${project}/src/app/app.config.ts`,
+      `apps/${project}/src/app/app.ts`,
+      `apps/${project}/src/app/app.routes.ts`
+    );
+
+    // check the right VSCode extensions are recommended
+    expect(readJson('.vscode/extensions.json').recommendations).toEqual([
+      'angular.ng-template',
+      'nrwl.angular-console',
+      'dbaeumer.vscode-eslint',
+      'esbenp.prettier-vscode',
+    ]);
+
+    // check package.json
+    const updatedPackageJson = readJson('package.json');
+    expect(updatedPackageJson.description).toEqual('some description');
+    expect(updatedPackageJson.scripts).toEqual({
+      ng: 'ng',
+      start: 'nx serve',
+      build: 'nx build',
+      watch: 'nx build --watch --configuration development',
+      test: 'nx test',
+    });
+    expect(updatedPackageJson.devDependencies['@nx/workspace']).toBeDefined();
+    expect(updatedPackageJson.devDependencies['@angular/cli']).toBeDefined();
+
+    // check nx.json
+    const nxJson = readJson('nx.json');
+    expect(nxJson).toEqual({
+      defaultBase: 'main',
+      namedInputs: {
+        default: ['{projectRoot}/**/*', 'sharedGlobals'],
+        production: [
+          'default',
+          '!{projectRoot}/tsconfig.spec.json',
+          '!{projectRoot}/**/*.spec.[jt]s',
+          '!{projectRoot}/karma.conf.js',
+        ],
+        sharedGlobals: [],
+      },
+      targetDefaults: {
+        build: {
+          dependsOn: ['^build'],
+          inputs: ['production', '^production'],
+          cache: true,
+        },
+        test: {
+          inputs: ['default', '^production', '{workspaceRoot}/karma.conf.js'],
+          cache: true,
+        },
+        e2e: {
+          inputs: ['default', '^production'],
+          cache: true,
+        },
+      },
+    });
+
+    // check angular.json does not exist
+    checkFilesDoNotExist('angular.json');
+
+    // check project configuration
+    const projectConfig = readJson(`apps/${project}/project.json`);
+    expect(projectConfig.sourceRoot).toEqual(`apps/${project}/src`);
+    expect(projectConfig.targets.build).toStrictEqual({
+      executor: '@angular/build:application',
+      outputs: ['{options.outputPath}'],
+      options: {
+        outputPath: `dist/${project}`,
+        browser: `apps/${project}/src/main.ts`,
+        tsConfig: `apps/${project}/tsconfig.app.json`,
+        assets: [{ glob: '**/*', input: `apps/${project}/public` }],
+        styles: [`apps/${project}/src/styles.css`],
+        scripts: [`apps/${project}/src/scripts.js`],
+      },
+      configurations: {
+        production: {
+          budgets: [
+            {
+              type: 'initial',
+              maximumWarning: '500kB',
+              maximumError: '1MB',
+            },
+            {
+              type: 'anyComponentStyle',
+              maximumWarning: '4kB',
+              maximumError: '8kB',
+            },
+          ],
+          outputHashing: 'all',
+        },
+        development: {
+          optimization: false,
+          extractLicenses: false,
+          sourceMap: true,
+        },
+      },
+      defaultConfiguration: 'production',
+    });
+    expect(projectConfig.targets.serve).toEqual({
+      executor: '@angular/build:dev-server',
+      configurations: {
+        production: { buildTarget: `${project}:build:production` },
+        development: { buildTarget: `${project}:build:development` },
+      },
+      defaultConfiguration: 'development',
+      continuous: true,
+      readyWhen: { signal: true },
+    });
+    expect(projectConfig.targets.test).toStrictEqual({
+      executor: '@angular/build:unit-test',
+      options: {
+        tsconfig: `apps/${project}/tsconfig.spec.json`,
+      },
+    });
+    expect(projectConfig.targets.e2e).toBeUndefined();
+
+    // check e2e project config
+    const e2eProjectConfig = readJson(`apps/${project}-e2e/project.json`);
+    expect(e2eProjectConfig.targets.e2e).toEqual({
+      executor: '@angular-devkit/build-angular:protractor',
+      options: {
+        protractorConfig: `apps/${project}-e2e/protractor.conf.js`,
+        devServerTarget: `${project}:serve`,
+      },
+      configurations: {
+        production: {
+          devServerTarget: `${project}:serve:production`,
+        },
+      },
+    });
+
+    runCLI(`build ${project} --configuration production --outputHashing none`);
+    checkFilesExist(`dist/${project}/browser/main.js`);
+  });
+
+  it('should handle a workspace with cypress', () => {
+    addCypress();
+
+    runCLI('g @nx/angular:ng-add --skip-install');
+
+    const e2eProject = `${project}-e2e`;
+    //check e2e project files
+    checkFilesDoNotExist(
+      'cypress.config.ts',
+      'cypress/tsconfig.json',
+      'cypress/e2e/spec.cy.ts',
+      'cypress/fixtures/example.json',
+      'cypress/support/commands.ts',
+      'cypress/support/e2e.ts'
+    );
+    checkFilesExist(
+      `apps/${e2eProject}/cypress.config.ts`,
+      `apps/${e2eProject}/tsconfig.json`,
+      `apps/${e2eProject}/src/e2e/spec.cy.ts`,
+      `apps/${e2eProject}/src/fixtures/example.json`,
+      `apps/${e2eProject}/src/support/commands.ts`,
+      `apps/${e2eProject}/src/support/e2e.ts`
+    );
+
+    const projectConfig = readJson(`apps/${project}/project.json`);
+    expect(projectConfig.targets['cypress-run']).toBeUndefined();
+    expect(projectConfig.targets['cypress-open']).toBeUndefined();
+    expect(projectConfig.targets.e2e).toBeUndefined();
+
+    // check e2e project config
+    const e2eProjectConfig = readJson(`apps/${project}-e2e/project.json`);
+    expect(e2eProjectConfig.targets['cypress-run']).toEqual({
+      command: `cypress run --e2e --config-file cypress.config.ts`,
+      options: { cwd: `apps/${e2eProject}` },
+    });
+    expect(e2eProjectConfig.targets['cypress-open']).toEqual({
+      command: `cypress open --e2e --config-file cypress.config.ts`,
+      options: { cwd: `apps/${e2eProject}` },
+    });
+    expect(e2eProjectConfig.targets.e2e).toEqual({
+      command: `cypress open --e2e --config-file cypress.config.ts`,
+      options: { cwd: `apps/${e2eProject}` },
+    });
+  });
+
+  // TODO(leo): The current Verdaccio setup fails to resolve older versions
+  // of @nx/* packages, the @angular-eslint/builder package depends on an
+  // older version of @nx/devkit so we skip this test for now.
+  it.skip('should handle a workspace with ESLint', () => {
+    addEsLint();
+
+    runCLI('g @nx/angular:ng-add');
+
+    checkFilesExist(`apps/${project}/.eslintrc.json`, `.eslintrc.json`);
+
+    const projectConfig = readJson(`apps/${project}/project.json`);
+    expect(projectConfig.targets.lint).toStrictEqual({
+      command: 'eslint',
+    });
+
+    let output = runCLI(`lint ${project}`);
+    expect(output).toContain(`> nx run ${project}:lint`);
+    expect(output).toContain('All files pass linting');
+    expect(output).toContain(
+      `Successfully ran target lint for project ${project}`
+    );
+
+    output = runCLI(`lint ${project}`);
+    expect(output).toContain(
+      `> nx run ${project}:lint  [existing outputs match the cache, left as is]`
+    );
+    expect(output).toContain('All files pass linting');
+    expect(output).toContain(
+      `Successfully ran target lint for project ${project}`
+    );
+  });
+
+  it('should support a workspace with multiple projects', () => {
+    // add other projects
+    const app1 = uniq('app1');
+    const lib1 = uniq('lib1');
+    runCommand(`ng g @schematics/angular:application ${app1} --no-interactive`);
+    runCommand(`ng g @schematics/angular:library ${lib1} --no-interactive`);
+
+    runCLI('g @nx/angular:ng-add');
+
+    // check angular.json does not exist
+    checkFilesDoNotExist('angular.json');
+
+    // check building project
+    let output = runCLI(`build ${project} --outputHashing none`);
+    expect(output).toContain(
+      `> nx run ${project}:build:production --outputHashing none`
+    );
+    expect(output).toContain(
+      `Successfully ran target build for project ${project}`
+    );
+    checkFilesExist(`dist/${project}/browser/main.js`);
+
+    output = runCLI(`build ${project} --outputHashing none`);
+    expect(output).toContain(
+      `> nx run ${project}:build:production --outputHashing none  [existing outputs match the cache, left as is]`
+    );
+    expect(output).toContain(
+      `Successfully ran target build for project ${project}`
+    );
+
+    // check building app1
+    output = runCLI(`build ${app1} --outputHashing none`);
+    expect(output).toContain(
+      `> nx run ${app1}:build:production --outputHashing none`
+    );
+    expect(output).toContain(
+      `Successfully ran target build for project ${app1}`
+    );
+    checkFilesExist(`dist/${app1}/browser/main.js`);
+
+    output = runCLI(`build ${app1} --outputHashing none`);
+    expect(output).toContain(
+      `> nx run ${app1}:build:production --outputHashing none  [existing outputs match the cache, left as is]`
+    );
+    expect(output).toContain(
+      `Successfully ran target build for project ${app1}`
+    );
+
+    // check building lib1
+    output = runCLI(`build ${lib1}`);
+    expect(output).toContain(`> nx run ${lib1}:build:production`);
+    expect(output).toContain(
+      `Successfully ran target build for project ${lib1}`
+    );
+    checkFilesExist(`dist/${lib1}/package.json`);
+
+    output = runCLI(`build ${lib1}`);
+    expect(output).toContain(
+      `> nx run ${lib1}:build:production  [existing outputs match the cache, left as is]`
+    );
+    expect(output).toContain(
+      `Successfully ran target build for project ${lib1}`
+    );
+  });
+});

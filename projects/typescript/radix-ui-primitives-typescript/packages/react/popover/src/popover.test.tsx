@@ -1,0 +1,1149 @@
+import * as React from 'react';
+import type { RenderResult } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { afterEach, describe, it, expect, vi } from 'vitest';
+import * as Popover from './popover';
+
+const TRIGGER_TEXT = 'Open';
+const CONTENT_TEXT = 'Content';
+
+const PopoverTest = (props: React.ComponentProps<typeof Popover.Root>) => (
+  <Popover.Root {...props}>
+    <Popover.Trigger>{TRIGGER_TEXT}</Popover.Trigger>
+    <Popover.Portal>
+      <Popover.Content>{CONTENT_TEXT}</Popover.Content>
+    </Popover.Portal>
+  </Popover.Root>
+);
+
+describe('aria-controls', () => {
+  let rendered: RenderResult;
+
+  afterEach(cleanup);
+
+  it('should not reference a non-existent element while closed', () => {
+    rendered = render(<PopoverTest />);
+    const trigger = rendered.getByText(TRIGGER_TEXT);
+    // Content is unmounted while closed, so the trigger must not point at it.
+    expect(rendered.queryByText(CONTENT_TEXT)).not.toBeInTheDocument();
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    expect(trigger).not.toHaveAttribute('aria-controls');
+  });
+
+  it('should reference the rendered content while open', () => {
+    rendered = render(<PopoverTest />);
+    const trigger = rendered.getByText(TRIGGER_TEXT);
+    fireEvent.click(trigger);
+    const content = rendered.getByText(CONTENT_TEXT);
+    expect(content.id).toBeTruthy();
+    expect(trigger).toHaveAttribute('aria-expanded', 'true');
+    expect(trigger).toHaveAttribute('aria-controls', content.id);
+    expect(document.getElementById(content.id)).toBe(content);
+  });
+
+  it('should not reference the content before it is open', () => {
+    rendered = render(<PopoverTest />);
+    const trigger = rendered.getByText(TRIGGER_TEXT);
+    expect(trigger).not.toHaveAttribute('aria-controls');
+  });
+
+  it('should reference the content when it is open', () => {
+    rendered = render(<PopoverTest />);
+    const trigger = rendered.getByText(TRIGGER_TEXT);
+
+    fireEvent.click(trigger);
+
+    const contentId = rendered.getByText(CONTENT_TEXT).id;
+    expect(trigger).toHaveAttribute('aria-controls', contentId);
+  });
+
+  it('should stop referencing the content once it closes', () => {
+    rendered = render(<PopoverTest defaultOpen />);
+    const trigger = rendered.getByText(TRIGGER_TEXT);
+
+    fireEvent.click(trigger);
+
+    expect(trigger).not.toHaveAttribute('aria-controls');
+  });
+});
+
+describe('Title and Description', () => {
+  afterEach(cleanup);
+
+  const TITLE_TEXT = 'Title';
+  const DESCRIPTION_TEXT = 'Description';
+
+  const openContent = (rendered: RenderResult) => {
+    fireEvent.click(rendered.getByText(TRIGGER_TEXT));
+    return rendered.getByRole('dialog');
+  };
+
+  it('should not reference a title or description when none are rendered', () => {
+    const rendered = render(<PopoverTest />);
+    const content = openContent(rendered);
+    expect(content).not.toHaveAttribute('aria-labelledby');
+    expect(content).not.toHaveAttribute('aria-describedby');
+  });
+
+  it('should label the content via aria-labelledby when a Title is rendered', () => {
+    const rendered = render(
+      <Popover.Root>
+        <Popover.Trigger>{TRIGGER_TEXT}</Popover.Trigger>
+        <Popover.Portal>
+          <Popover.Content>
+            <Popover.Title>{TITLE_TEXT}</Popover.Title>
+            {CONTENT_TEXT}
+          </Popover.Content>
+        </Popover.Portal>
+      </Popover.Root>,
+    );
+    const content = openContent(rendered);
+    const title = rendered.getByText(TITLE_TEXT);
+    expect(title.id).toBeTruthy();
+    expect(content).toHaveAttribute('aria-labelledby', title.id);
+    expect(content).not.toHaveAttribute('aria-describedby');
+  });
+
+  it('should describe the content via aria-describedby when a Description is rendered', () => {
+    const rendered = render(
+      <Popover.Root>
+        <Popover.Trigger>{TRIGGER_TEXT}</Popover.Trigger>
+        <Popover.Portal>
+          <Popover.Content>
+            <Popover.Description>{DESCRIPTION_TEXT}</Popover.Description>
+            {CONTENT_TEXT}
+          </Popover.Content>
+        </Popover.Portal>
+      </Popover.Root>,
+    );
+    const content = openContent(rendered);
+    const description = rendered.getByText(DESCRIPTION_TEXT);
+    expect(description.id).toBeTruthy();
+    expect(content).toHaveAttribute('aria-describedby', description.id);
+    expect(content).not.toHaveAttribute('aria-labelledby');
+  });
+
+  it('should reference both Title and Description when rendered together', () => {
+    const rendered = render(
+      <Popover.Root>
+        <Popover.Trigger>{TRIGGER_TEXT}</Popover.Trigger>
+        <Popover.Portal>
+          <Popover.Content>
+            <Popover.Title>{TITLE_TEXT}</Popover.Title>
+            <Popover.Description>{DESCRIPTION_TEXT}</Popover.Description>
+          </Popover.Content>
+        </Popover.Portal>
+      </Popover.Root>,
+    );
+    const content = openContent(rendered);
+    expect(content).toHaveAttribute('aria-labelledby', rendered.getByText(TITLE_TEXT).id);
+    expect(content).toHaveAttribute('aria-describedby', rendered.getByText(DESCRIPTION_TEXT).id);
+  });
+});
+
+describe('given a Popover with `asChild` on the Content', () => {
+  afterEach(cleanupModal);
+
+  // Regression test for https://github.com/radix-ui/primitives/issues/4077
+  it.each([{ modal: true }, { modal: false }])(
+    'forwards content props and the ref to the child (modal: $modal)',
+    ({ modal }) => {
+      const contentRef = React.createRef<HTMLDivElement>();
+      const onClick = vi.fn();
+
+      render(
+        <Popover.Root defaultOpen modal={modal}>
+          <Popover.Trigger>{TRIGGER_TEXT}</Popover.Trigger>
+          <Popover.Portal>
+            <Popover.Content asChild className="content" onClick={onClick} ref={contentRef}>
+              <article data-testid="content">{CONTENT_TEXT}</article>
+            </Popover.Content>
+          </Popover.Portal>
+        </Popover.Root>,
+      );
+
+      const content = screen.getByTestId('content');
+      expect(content.tagName).toBe('ARTICLE');
+      expect(content).toHaveAttribute('role', 'dialog');
+      expect(content).toHaveAttribute('data-state', 'open');
+      expect(content).toHaveClass('content');
+      expect(contentRef.current).toBe(content);
+
+      fireEvent.click(content);
+      expect(onClick).toHaveBeenCalledTimes(1);
+    },
+  );
+});
+
+describe('given a closed Popover', () => {
+  afterEach(cleanupModal);
+
+  it('positions the content against the trigger once it opens', async () => {
+    render(<PopoverTest />);
+    await act(async () => {});
+    const trigger = screen.getByText(TRIGGER_TEXT);
+    const getBoundingClientRect = vi.spyOn(trigger, 'getBoundingClientRect');
+
+    fireEvent.click(trigger);
+    await act(async () => {});
+
+    expect(screen.getByText(CONTENT_TEXT)).toBeVisible();
+    expect(getBoundingClientRect).toHaveBeenCalled();
+  });
+
+  it('positions the content against a custom anchor once it opens', async () => {
+    render(
+      <Popover.Root>
+        <Popover.Trigger>{TRIGGER_TEXT}</Popover.Trigger>
+        <Popover.Anchor>Anchor</Popover.Anchor>
+        <Popover.Portal>
+          <Popover.Content>{CONTENT_TEXT}</Popover.Content>
+        </Popover.Portal>
+      </Popover.Root>,
+    );
+    await act(async () => {});
+    const getBoundingClientRect = vi.spyOn(screen.getByText('Anchor'), 'getBoundingClientRect');
+
+    fireEvent.click(screen.getByText(TRIGGER_TEXT));
+    await act(async () => {});
+
+    expect(screen.getByText(CONTENT_TEXT)).toBeVisible();
+    expect(getBoundingClientRect).toHaveBeenCalled();
+  });
+});
+
+describe('given a modal Popover containing a nested Popover', () => {
+  afterEach(cleanupModal);
+
+  // Regression test for https://github.com/radix-ui/primitives/issues/4380
+  it('does not hide the nested Popover when both open in the same update', async () => {
+    render(
+      <Popover.Root defaultOpen modal>
+        <Popover.Trigger>outer trigger</Popover.Trigger>
+        <Popover.Portal>
+          <Popover.Content data-testid="outer-content">
+            <Popover.Root open>
+              <Popover.Anchor>inner anchor</Popover.Anchor>
+              <Popover.Portal>
+                <Popover.Content data-testid="inner-content">inner</Popover.Content>
+              </Popover.Portal>
+            </Popover.Root>
+          </Popover.Content>
+        </Popover.Portal>
+      </Popover.Root>,
+    );
+    await act(async () => {});
+
+    expect(screen.getByTestId('inner-content').closest('[aria-hidden="true"]')).toBeNull();
+    expect(screen.getByTestId('outer-content').closest('[aria-hidden="true"]')).toBeNull();
+    expect(screen.getByText('outer trigger').closest('[aria-hidden="true"]')).not.toBeNull();
+  });
+
+  it('does not warn about a nested Popover rendered into another document', async () => {
+    const consoleErrorMock = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const iframe = document.createElement('iframe');
+    document.body.append(iframe);
+    const iframeBody = iframe.contentDocument!.body;
+
+    const { unmount } = render(
+      <Popover.Root defaultOpen modal>
+        <Popover.Trigger>outer trigger</Popover.Trigger>
+        <Popover.Portal>
+          <Popover.Content>
+            <Popover.Root open>
+              <Popover.Anchor>inner anchor</Popover.Anchor>
+              <Popover.Portal container={iframeBody}>
+                <Popover.Content data-testid="inner-content">inner</Popover.Content>
+              </Popover.Portal>
+            </Popover.Root>
+          </Popover.Content>
+        </Popover.Portal>
+      </Popover.Root>,
+    );
+    await act(async () => {});
+
+    expect(iframeBody.querySelector('[data-testid="inner-content"]')).not.toBeNull();
+    expect(consoleErrorMock).not.toHaveBeenCalledWith(
+      'aria-hidden',
+      expect.anything(),
+      'in not contained inside',
+      expect.anything(),
+      '. Doing nothing',
+    );
+
+    unmount();
+
+    consoleErrorMock.mockRestore();
+    iframe.remove();
+  });
+
+  // Regression tests for https://github.com/radix-ui/primitives/issues/4383
+  it('keeps the nested Popover open and focused when both open in the same update', async () => {
+    const onInnerOpenChange = vi.fn();
+
+    function App() {
+      const [open, setOpen] = React.useState(false);
+      const [innerOpen, setInnerOpen] = React.useState(false);
+      return (
+        <>
+          <button
+            type="button"
+            onClick={() => {
+              setOpen(true);
+              setInnerOpen(true);
+            }}
+          >
+            open both
+          </button>
+          <Popover.Root open={open} onOpenChange={setOpen} modal>
+            <Popover.Anchor>outer anchor</Popover.Anchor>
+            <Popover.Portal>
+              <Popover.Content>
+                <button type="button">outer action</button>
+                <Popover.Root
+                  open={innerOpen}
+                  onOpenChange={(nextOpen) => {
+                    onInnerOpenChange(nextOpen);
+                    setInnerOpen(nextOpen);
+                  }}
+                >
+                  <Popover.Anchor>inner anchor</Popover.Anchor>
+                  <Popover.Portal>
+                    <Popover.Content>
+                      <button type="button">inner action</button>
+                    </Popover.Content>
+                  </Popover.Portal>
+                </Popover.Root>
+              </Popover.Content>
+            </Popover.Portal>
+          </Popover.Root>
+        </>
+      );
+    }
+
+    render(<App />);
+    fireEvent.click(screen.getByText('open both'));
+    await act(async () => {});
+
+    expect(onInnerOpenChange).not.toHaveBeenCalled();
+    expect(screen.getByText('inner action')).toHaveFocus();
+  });
+
+  it('traps focus in a nested modal Popover when both open in the same update', async () => {
+    render(
+      <Popover.Root defaultOpen modal>
+        <Popover.Anchor>outer anchor</Popover.Anchor>
+        <Popover.Portal>
+          <Popover.Content>
+            <button type="button">outer action</button>
+            <Popover.Root open modal>
+              <Popover.Anchor>inner anchor</Popover.Anchor>
+              <Popover.Portal>
+                <Popover.Content>
+                  <button type="button">inner action</button>
+                </Popover.Content>
+              </Popover.Portal>
+            </Popover.Root>
+          </Popover.Content>
+        </Popover.Portal>
+      </Popover.Root>,
+    );
+    await act(async () => {});
+
+    expect(screen.getByText('inner action')).toHaveFocus();
+    act(() => screen.getByText('outer action').focus());
+    expect(screen.getByText('inner action')).toHaveFocus();
+  });
+
+  it('keeps focus trapped in the modal Popover when a nested modal Popover opening with it prevents auto-focus', async () => {
+    render(
+      <>
+        <button type="button">outside</button>
+        <Popover.Root defaultOpen modal>
+          <Popover.Anchor>outer anchor</Popover.Anchor>
+          <Popover.Portal>
+            <Popover.Content>
+              <button type="button">outer first</button>
+              <button type="button">outer last</button>
+              <Popover.Root open modal>
+                <Popover.Anchor>inner anchor</Popover.Anchor>
+                <Popover.Portal>
+                  <Popover.Content onOpenAutoFocus={(event) => event.preventDefault()}>
+                    <button type="button">inner action</button>
+                  </Popover.Content>
+                </Popover.Portal>
+              </Popover.Root>
+            </Popover.Content>
+          </Popover.Portal>
+        </Popover.Root>
+      </>,
+    );
+    await act(async () => {});
+    expect(screen.getByText('outer first')).toHaveFocus();
+
+    const outerFirst = screen.getByText('outer first');
+    fireEvent.keyDown(outerFirst, { key: 'Tab', shiftKey: true });
+
+    expect(screen.getByText('outer last')).toHaveFocus();
+  });
+
+  // Regression test for https://github.com/radix-ui/primitives/issues/4384
+  it('exposes a nested Popover that opens later into an external container', async () => {
+    const portalHost = document.createElement('div');
+    document.body.append(portalHost);
+
+    render(
+      <Popover.Root defaultOpen modal>
+        <Popover.Anchor>outer anchor</Popover.Anchor>
+        <Popover.Portal>
+          <Popover.Content>
+            <Popover.Root>
+              <Popover.Trigger>inner trigger</Popover.Trigger>
+              <Popover.Portal container={portalHost}>
+                <Popover.Content data-testid="inner-content">inner</Popover.Content>
+              </Popover.Portal>
+            </Popover.Root>
+          </Popover.Content>
+        </Popover.Portal>
+      </Popover.Root>,
+    );
+    await act(async () => {});
+    expect(portalHost).toHaveAttribute('aria-hidden', 'true');
+
+    fireEvent.click(screen.getByText('inner trigger'));
+    await act(async () => {});
+
+    expect(screen.getByTestId('inner-content').closest('[aria-hidden="true"]')).toBeNull();
+
+    portalHost.remove();
+  });
+});
+
+describe('given a Popover with a custom anchor', () => {
+  afterEach(() => {
+    cleanupModal();
+    vi.restoreAllMocks();
+  });
+
+  // Regression test for https://github.com/radix-ui/primitives/issues/3659
+  it('positions the content against an anchor rendered before the trigger', async () => {
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(
+      function (this: HTMLElement) {
+        if (this.dataset.testid === 'anchor') {
+          return DOMRect.fromRect({ x: 100, y: 50, width: 40, height: 20 });
+        }
+        if (this.dataset.testid === 'trigger') {
+          return DOMRect.fromRect({ x: 300, y: 200, width: 60, height: 30 });
+        }
+        return DOMRect.fromRect();
+      },
+    );
+    render(
+      <Popover.Root>
+        <Popover.Anchor data-testid="anchor">Anchor</Popover.Anchor>
+        <Popover.Trigger data-testid="trigger">{TRIGGER_TEXT}</Popover.Trigger>
+        <Popover.Portal>
+          <Popover.Content avoidCollisions={false}>{CONTENT_TEXT}</Popover.Content>
+        </Popover.Portal>
+      </Popover.Root>,
+    );
+    await act(async () => {});
+
+    fireEvent.click(screen.getByText(TRIGGER_TEXT));
+    await act(async () => {});
+
+    const wrapper = document.querySelector<HTMLElement>('[data-radix-popper-content-wrapper]');
+    expect(wrapper?.style.transform).toBe('translate(120px, 70px)');
+  });
+
+  // Regression test for https://github.com/radix-ui/primitives/issues/3659
+  it('positions the content against an anchor rendered before the trigger when open by default', async () => {
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(
+      function (this: HTMLElement) {
+        if (this.dataset.testid === 'anchor') {
+          return DOMRect.fromRect({ x: 100, y: 50, width: 40, height: 20 });
+        }
+        if (this.dataset.testid === 'trigger') {
+          return DOMRect.fromRect({ x: 300, y: 200, width: 60, height: 30 });
+        }
+        return DOMRect.fromRect();
+      },
+    );
+    render(
+      <Popover.Root defaultOpen>
+        <Popover.Anchor data-testid="anchor">Anchor</Popover.Anchor>
+        <Popover.Trigger data-testid="trigger">{TRIGGER_TEXT}</Popover.Trigger>
+        <Popover.Portal>
+          <Popover.Content avoidCollisions={false}>{CONTENT_TEXT}</Popover.Content>
+        </Popover.Portal>
+      </Popover.Root>,
+    );
+    await act(async () => {});
+
+    const wrapper = document.querySelector<HTMLElement>('[data-radix-popper-content-wrapper]');
+    expect(wrapper?.style.transform).toBe('translate(120px, 70px)');
+  });
+
+  it('moves the content back to the trigger when the anchor unmounts', async () => {
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(
+      function (this: HTMLElement) {
+        if (this.dataset.testid === 'anchor') {
+          return DOMRect.fromRect({ x: 100, y: 50, width: 40, height: 20 });
+        }
+        if (this.dataset.testid === 'trigger') {
+          return DOMRect.fromRect({ x: 300, y: 200, width: 60, height: 30 });
+        }
+        return DOMRect.fromRect();
+      },
+    );
+    function Test() {
+      const [hasAnchor, setHasAnchor] = React.useState(true);
+      return (
+        <Popover.Root defaultOpen>
+          {hasAnchor ? <Popover.Anchor data-testid="anchor">Anchor</Popover.Anchor> : null}
+          <Popover.Trigger data-testid="trigger">{TRIGGER_TEXT}</Popover.Trigger>
+          <Popover.Portal>
+            <Popover.Content avoidCollisions={false}>
+              {CONTENT_TEXT}
+              <button onClick={() => setHasAnchor(false)}>remove anchor</button>
+            </Popover.Content>
+          </Popover.Portal>
+        </Popover.Root>
+      );
+    }
+    render(<Test />);
+    await act(async () => {});
+    const wrapper = document.querySelector<HTMLElement>('[data-radix-popper-content-wrapper]');
+    expect(wrapper?.style.transform).toBe('translate(120px, 70px)');
+
+    await act(async () => {
+      fireEvent.click(screen.getByText('remove anchor'));
+    });
+    await act(async () => {});
+
+    expect(wrapper?.style.transform).toBe('translate(330px, 230px)');
+  });
+});
+
+describe('Popover.Anchor', () => {
+  afterEach(cleanupModal);
+
+  it('spreads props it does not consume onto the element it renders', () => {
+    const ref = React.createRef<HTMLDivElement>();
+    const onClick = vi.fn();
+
+    render(
+      <Popover.Root>
+        <Popover.Anchor
+          ref={ref}
+          data-testid="anchor"
+          className="custom-class"
+          style={{ outlineColor: 'rgb(1, 2, 3)' }}
+          onClick={onClick}
+        />
+      </Popover.Root>,
+    );
+
+    const anchor = screen.getByTestId('anchor');
+    expect(anchor).toHaveClass('custom-class');
+    expect(anchor.style.outlineColor).toBe('rgb(1, 2, 3)');
+    expect(ref.current).toBe(anchor);
+
+    fireEvent.click(anchor);
+    expect(onClick).toHaveBeenCalled();
+  });
+
+  it('forwards props to the child element when `asChild` is set', () => {
+    const ref = React.createRef<HTMLDivElement>();
+    const onClick = vi.fn();
+
+    render(
+      <Popover.Root>
+        <Popover.Anchor
+          asChild
+          ref={ref}
+          data-testid="anchor"
+          className="custom-class"
+          style={{ outlineColor: 'rgb(1, 2, 3)' }}
+          onClick={onClick}
+        >
+          <article />
+        </Popover.Anchor>
+      </Popover.Root>,
+    );
+
+    const anchor = screen.getByTestId('anchor');
+    expect(anchor.tagName).toBe('ARTICLE');
+    expect(anchor).toHaveClass('custom-class');
+    expect(anchor.style.outlineColor).toBe('rgb(1, 2, 3)');
+    expect(ref.current).toBe(anchor);
+
+    fireEvent.click(anchor);
+    expect(onClick).toHaveBeenCalled();
+  });
+
+  // Regression test for https://github.com/radix-ui/primitives/issues/4331
+  it('keeps a `virtualRef` anchor after an `<Activity>` hide and show', async () => {
+    const virtualAnchor = {
+      getBoundingClientRect: () => DOMRect.fromRect({ x: 280, y: 200, width: 160, height: 40 }),
+    };
+
+    function Test({ mode }: { mode: 'visible' | 'hidden' }) {
+      const virtualRef = React.useRef(virtualAnchor);
+      return (
+        <React.Activity mode={mode}>
+          <Popover.Root>
+            <Popover.Trigger>{TRIGGER_TEXT}</Popover.Trigger>
+            <Popover.Anchor virtualRef={virtualRef} />
+            <Popover.Portal>
+              <Popover.Content>{CONTENT_TEXT}</Popover.Content>
+            </Popover.Portal>
+          </Popover.Root>
+        </React.Activity>
+      );
+    }
+
+    const rendered = render(<Test mode="visible" />);
+    rendered.rerender(<Test mode="hidden" />);
+    rendered.rerender(<Test mode="visible" />);
+
+    fireEvent.click(screen.getByText(TRIGGER_TEXT));
+
+    await waitFor(() =>
+      expect(
+        document.querySelector<HTMLElement>('[data-radix-popper-content-wrapper]')?.style.transform,
+      ).toBe('translate(280px, 200px)'),
+    );
+  });
+});
+
+describe('Popover.Trigger', () => {
+  afterEach(cleanupModal);
+
+  it('spreads props it does not consume onto the element it renders', () => {
+    const ref = React.createRef<HTMLButtonElement>();
+    const onClick = vi.fn();
+
+    render(
+      <Popover.Root>
+        <Popover.Trigger
+          ref={ref}
+          data-testid="trigger"
+          className="custom-class"
+          style={{ outlineColor: 'rgb(1, 2, 3)' }}
+          onClick={onClick}
+        >
+          Open
+        </Popover.Trigger>
+      </Popover.Root>,
+    );
+
+    const trigger = screen.getByTestId('trigger');
+    expect(trigger).toHaveClass('custom-class');
+    expect(trigger.style.outlineColor).toBe('rgb(1, 2, 3)');
+    expect(ref.current).toBe(trigger);
+
+    // Composed with the trigger's own click handler rather than replaced by it.
+    fireEvent.click(trigger);
+    expect(onClick).toHaveBeenCalled();
+  });
+
+  // With no custom anchor the trigger is also wrapped in a slotted `Popper.Anchor`, so the props
+  // have to survive two nested `Slot`s.
+  it('forwards props to the child element when `asChild` is set', () => {
+    const ref = React.createRef<HTMLButtonElement>();
+    const onClick = vi.fn();
+
+    render(
+      <Popover.Root>
+        <Popover.Trigger
+          asChild
+          ref={ref}
+          data-testid="trigger"
+          className="custom-class"
+          style={{ outlineColor: 'rgb(1, 2, 3)' }}
+          onClick={onClick}
+        >
+          <button type="button">Open</button>
+        </Popover.Trigger>
+      </Popover.Root>,
+    );
+
+    const trigger = screen.getByTestId('trigger');
+    expect(trigger.tagName).toBe('BUTTON');
+    expect(trigger).toHaveAttribute('aria-haspopup', 'dialog');
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    expect(trigger).toHaveAttribute('data-state', 'closed');
+    expect(trigger).toHaveClass('custom-class');
+    expect(trigger.style.outlineColor).toBe('rgb(1, 2, 3)');
+    expect(ref.current).toBe(trigger);
+
+    fireEvent.click(trigger);
+    expect(onClick).toHaveBeenCalled();
+  });
+});
+
+describe('Popover.Content', () => {
+  afterEach(cleanupModal);
+
+  it('spreads props it does not consume onto the element it renders', () => {
+    const ref = React.createRef<HTMLDivElement>();
+    const onClick = vi.fn();
+
+    render(
+      <Popover.Root defaultOpen>
+        <Popover.Trigger>Open</Popover.Trigger>
+        <Popover.Portal>
+          <Popover.Content
+            ref={ref}
+            data-testid="content"
+            className="custom-class"
+            style={{ outlineColor: 'rgb(1, 2, 3)' }}
+            onClick={onClick}
+          >
+            <Popover.Title>Title</Popover.Title>
+          </Popover.Content>
+        </Popover.Portal>
+      </Popover.Root>,
+    );
+
+    const content = screen.getByTestId('content');
+    expect(content).toHaveClass('custom-class');
+    expect(content.style.outlineColor).toBe('rgb(1, 2, 3)');
+    expect(ref.current).toBe(content);
+
+    fireEvent.click(content);
+    expect(onClick).toHaveBeenCalled();
+  });
+
+  it('forwards props to the child element when `asChild` is set', () => {
+    const ref = React.createRef<HTMLDivElement>();
+    const onClick = vi.fn();
+
+    render(
+      <Popover.Root defaultOpen>
+        <Popover.Trigger>Open</Popover.Trigger>
+        <Popover.Portal>
+          <Popover.Content
+            asChild
+            ref={ref}
+            data-testid="content"
+            className="custom-class"
+            style={{ outlineColor: 'rgb(1, 2, 3)' }}
+            onClick={onClick}
+          >
+            <article>
+              <Popover.Title>Title</Popover.Title>
+            </article>
+          </Popover.Content>
+        </Popover.Portal>
+      </Popover.Root>,
+    );
+
+    const content = screen.getByTestId('content');
+    expect(content.tagName).toBe('ARTICLE');
+    expect(content).toHaveAttribute('role', 'dialog');
+    expect(content).toHaveAttribute('data-state', 'open');
+    expect(content).toHaveAttribute('aria-labelledby', screen.getByText('Title').id);
+    expect(content).toHaveClass('custom-class');
+    expect(content.style.outlineColor).toBe('rgb(1, 2, 3)');
+    expect(ref.current).toBe(content);
+
+    fireEvent.click(content);
+    expect(onClick).toHaveBeenCalled();
+  });
+
+  it('spreads props it does not consume onto the element it renders on a modal popover', () => {
+    const ref = React.createRef<HTMLDivElement>();
+    const onClick = vi.fn();
+
+    render(
+      <Popover.Root defaultOpen modal>
+        <Popover.Trigger>Open</Popover.Trigger>
+        <Popover.Portal>
+          <Popover.Content
+            ref={ref}
+            data-testid="content"
+            className="custom-class"
+            style={{ outlineColor: 'rgb(1, 2, 3)' }}
+            onClick={onClick}
+          >
+            <Popover.Title>Title</Popover.Title>
+          </Popover.Content>
+        </Popover.Portal>
+      </Popover.Root>,
+    );
+
+    const content = screen.getByTestId('content');
+    expect(content).toHaveClass('custom-class');
+    expect(content.style.outlineColor).toBe('rgb(1, 2, 3)');
+    expect(ref.current).toBe(content);
+
+    fireEvent.click(content);
+    expect(onClick).toHaveBeenCalled();
+  });
+
+  it('forwards props to the child element when `asChild` is set on a modal popover', () => {
+    const ref = React.createRef<HTMLDivElement>();
+    const onClick = vi.fn();
+
+    render(
+      <Popover.Root defaultOpen modal>
+        <Popover.Trigger>Open</Popover.Trigger>
+        <Popover.Portal>
+          <Popover.Content
+            asChild
+            ref={ref}
+            data-testid="content"
+            className="custom-class"
+            style={{ outlineColor: 'rgb(1, 2, 3)' }}
+            onClick={onClick}
+          >
+            <article>
+              <Popover.Title>Title</Popover.Title>
+            </article>
+          </Popover.Content>
+        </Popover.Portal>
+      </Popover.Root>,
+    );
+
+    const content = screen.getByTestId('content');
+    expect(content.tagName).toBe('ARTICLE');
+    expect(content).toHaveAttribute('role', 'dialog');
+    expect(content).toHaveAttribute('data-state', 'open');
+    expect(content).toHaveAttribute('aria-labelledby', screen.getByText('Title').id);
+    expect(content).toHaveClass('custom-class');
+    expect(content.style.outlineColor).toBe('rgb(1, 2, 3)');
+    expect(ref.current).toBe(content);
+
+    fireEvent.click(content);
+    expect(onClick).toHaveBeenCalled();
+  });
+});
+
+describe('Popover.Title', () => {
+  afterEach(cleanupModal);
+
+  it('spreads props it does not consume onto the element it renders', () => {
+    const ref = React.createRef<HTMLHeadingElement>();
+    const onClick = vi.fn();
+
+    render(
+      <Popover.Root defaultOpen>
+        <Popover.Trigger>Open</Popover.Trigger>
+        <Popover.Portal>
+          <Popover.Content>
+            <Popover.Title
+              ref={ref}
+              data-testid="title"
+              className="custom-class"
+              style={{ outlineColor: 'rgb(1, 2, 3)' }}
+              onClick={onClick}
+            >
+              Title
+            </Popover.Title>
+          </Popover.Content>
+        </Popover.Portal>
+      </Popover.Root>,
+    );
+
+    const title = screen.getByTestId('title');
+    expect(title).toHaveClass('custom-class');
+    expect(title.style.outlineColor).toBe('rgb(1, 2, 3)');
+    expect(ref.current).toBe(title);
+
+    fireEvent.click(title);
+    expect(onClick).toHaveBeenCalled();
+  });
+
+  it('forwards props to the child element when `asChild` is set', () => {
+    const ref = React.createRef<HTMLHeadingElement>();
+    const onClick = vi.fn();
+
+    render(
+      <Popover.Root defaultOpen>
+        <Popover.Trigger>Open</Popover.Trigger>
+        <Popover.Portal>
+          <Popover.Content>
+            <Popover.Title
+              asChild
+              ref={ref}
+              data-testid="title"
+              className="custom-class"
+              style={{ outlineColor: 'rgb(1, 2, 3)' }}
+              onClick={onClick}
+            >
+              <article>Title</article>
+            </Popover.Title>
+          </Popover.Content>
+        </Popover.Portal>
+      </Popover.Root>,
+    );
+
+    const title = screen.getByTestId('title');
+    expect(title.tagName).toBe('ARTICLE');
+    expect(title).toHaveClass('custom-class');
+    expect(title.style.outlineColor).toBe('rgb(1, 2, 3)');
+    expect(ref.current).toBe(title);
+
+    fireEvent.click(title);
+    expect(onClick).toHaveBeenCalled();
+  });
+});
+
+describe('Popover.Description', () => {
+  afterEach(cleanupModal);
+
+  it('spreads props it does not consume onto the element it renders', () => {
+    const ref = React.createRef<HTMLParagraphElement>();
+    const onClick = vi.fn();
+
+    render(
+      <Popover.Root defaultOpen>
+        <Popover.Trigger>Open</Popover.Trigger>
+        <Popover.Portal>
+          <Popover.Content>
+            <Popover.Title>Title</Popover.Title>
+            <Popover.Description
+              ref={ref}
+              data-testid="description"
+              className="custom-class"
+              style={{ outlineColor: 'rgb(1, 2, 3)' }}
+              onClick={onClick}
+            >
+              Description
+            </Popover.Description>
+          </Popover.Content>
+        </Popover.Portal>
+      </Popover.Root>,
+    );
+
+    const description = screen.getByTestId('description');
+    expect(description).toHaveClass('custom-class');
+    expect(description.style.outlineColor).toBe('rgb(1, 2, 3)');
+    expect(ref.current).toBe(description);
+
+    fireEvent.click(description);
+    expect(onClick).toHaveBeenCalled();
+  });
+
+  it('forwards props to the child element when `asChild` is set', () => {
+    const ref = React.createRef<HTMLParagraphElement>();
+    const onClick = vi.fn();
+
+    render(
+      <Popover.Root defaultOpen>
+        <Popover.Trigger>Open</Popover.Trigger>
+        <Popover.Portal>
+          <Popover.Content>
+            <Popover.Title>Title</Popover.Title>
+            <Popover.Description
+              asChild
+              ref={ref}
+              data-testid="description"
+              className="custom-class"
+              style={{ outlineColor: 'rgb(1, 2, 3)' }}
+              onClick={onClick}
+            >
+              <article>Description</article>
+            </Popover.Description>
+          </Popover.Content>
+        </Popover.Portal>
+      </Popover.Root>,
+    );
+
+    const description = screen.getByTestId('description');
+    expect(description.tagName).toBe('ARTICLE');
+    expect(description).toHaveClass('custom-class');
+    expect(description.style.outlineColor).toBe('rgb(1, 2, 3)');
+    expect(ref.current).toBe(description);
+
+    fireEvent.click(description);
+    expect(onClick).toHaveBeenCalled();
+  });
+});
+
+describe('Popover.Close', () => {
+  afterEach(cleanupModal);
+
+  it('spreads props it does not consume onto the element it renders', () => {
+    const ref = React.createRef<HTMLButtonElement>();
+    const onClick = vi.fn();
+
+    render(
+      <Popover.Root defaultOpen>
+        <Popover.Trigger>Open</Popover.Trigger>
+        <Popover.Portal>
+          <Popover.Content>
+            <Popover.Title>Title</Popover.Title>
+            <Popover.Close
+              ref={ref}
+              data-testid="close"
+              className="custom-class"
+              style={{ outlineColor: 'rgb(1, 2, 3)' }}
+              onClick={onClick}
+            >
+              Close
+            </Popover.Close>
+          </Popover.Content>
+        </Popover.Portal>
+      </Popover.Root>,
+    );
+
+    const close = screen.getByTestId('close');
+    expect(close).toHaveClass('custom-class');
+    expect(close.style.outlineColor).toBe('rgb(1, 2, 3)');
+    expect(ref.current).toBe(close);
+
+    // Composed with the close behaviour rather than replaced by it.
+    fireEvent.click(close);
+    expect(onClick).toHaveBeenCalled();
+  });
+
+  it('forwards props to the child element when `asChild` is set', () => {
+    const ref = React.createRef<HTMLButtonElement>();
+    const onClick = vi.fn();
+
+    render(
+      <Popover.Root defaultOpen>
+        <Popover.Trigger>Open</Popover.Trigger>
+        <Popover.Portal>
+          <Popover.Content>
+            <Popover.Title>Title</Popover.Title>
+            <Popover.Close
+              asChild
+              ref={ref}
+              data-testid="close"
+              className="custom-class"
+              style={{ outlineColor: 'rgb(1, 2, 3)' }}
+              onClick={onClick}
+            >
+              <button type="button">Close</button>
+            </Popover.Close>
+          </Popover.Content>
+        </Popover.Portal>
+      </Popover.Root>,
+    );
+
+    const close = screen.getByTestId('close');
+    expect(close.tagName).toBe('BUTTON');
+    expect(close).toHaveClass('custom-class');
+    expect(close.style.outlineColor).toBe('rgb(1, 2, 3)');
+    expect(ref.current).toBe(close);
+
+    fireEvent.click(close);
+    expect(onClick).toHaveBeenCalled();
+  });
+});
+
+describe('Popover.Arrow', () => {
+  afterEach(cleanupModal);
+
+  it('spreads props it does not consume onto the element it renders', () => {
+    const ref = React.createRef<SVGSVGElement>();
+    const onClick = vi.fn();
+
+    render(
+      <Popover.Root defaultOpen>
+        <Popover.Trigger>Open</Popover.Trigger>
+        <Popover.Portal>
+          <Popover.Content>
+            <Popover.Title>Title</Popover.Title>
+            <Popover.Arrow
+              ref={ref}
+              data-testid="arrow"
+              className="custom-class"
+              style={{ outlineColor: 'rgb(1, 2, 3)' }}
+              onClick={onClick}
+            />
+          </Popover.Content>
+        </Popover.Portal>
+      </Popover.Root>,
+    );
+
+    const arrow = screen.getByTestId('arrow');
+    expect(arrow).toHaveClass('custom-class');
+    expect(arrow.style.outlineColor).toBe('rgb(1, 2, 3)');
+    expect(ref.current).toBe(arrow);
+
+    fireEvent.click(arrow);
+    expect(onClick).toHaveBeenCalled();
+  });
+
+  it('forwards props to the child element when `asChild` is set', () => {
+    const ref = React.createRef<SVGSVGElement>();
+    const onClick = vi.fn();
+
+    render(
+      <Popover.Root defaultOpen>
+        <Popover.Trigger>Open</Popover.Trigger>
+        <Popover.Portal>
+          <Popover.Content>
+            <Popover.Title>Title</Popover.Title>
+            <Popover.Arrow
+              asChild
+              ref={ref}
+              data-testid="arrow"
+              className="custom-class"
+              style={{ outlineColor: 'rgb(1, 2, 3)' }}
+              onClick={onClick}
+            >
+              <svg />
+            </Popover.Arrow>
+          </Popover.Content>
+        </Popover.Portal>
+      </Popover.Root>,
+    );
+
+    const arrow = screen.getByTestId('arrow');
+    // SVG elements report their tag name in lower case.
+    expect(arrow.tagName).toBe('svg');
+    expect(arrow).toHaveAttribute('viewBox', '0 0 30 10');
+    expect(arrow).toHaveClass('custom-class');
+    expect(arrow.style.outlineColor).toBe('rgb(1, 2, 3)');
+    expect(ref.current).toBe(arrow);
+
+    fireEvent.click(arrow);
+    expect(onClick).toHaveBeenCalled();
+  });
+});
+
+function cleanupModal() {
+  cleanup();
+  // A modal popover sets this on the `body` and only restores it on close.
+  document.body.style.pointerEvents = '';
+}
+
+// Regression test for https://github.com/radix-ui/primitives/issues/4197
+describe('handlers with a narrower parameter type than the prop', () => {
+  afterEach(cleanup);
+
+  it('accepts an `onOpenChange` handler typed with a narrower parameter', () => {
+    const handleOpenChange = vi.fn((open: true) => open);
+
+    render(<PopoverTest onOpenChange={handleOpenChange} />);
+    fireEvent.click(screen.getByText(TRIGGER_TEXT));
+
+    expect(handleOpenChange).toHaveBeenCalledWith(true);
+  });
+});
+
+describe('focus guards', () => {
+  afterEach(cleanupModal);
+
+  it('does not mount focus guards when non-modal', () => {
+    render(<PopoverTest />);
+    fireEvent.click(screen.getByText(TRIGGER_TEXT));
+    expect(document.querySelectorAll('[data-radix-focus-guard]')).toHaveLength(0);
+  });
+
+  it('mounts focus guards when modal and removes them on close', () => {
+    render(<PopoverTest modal />);
+    const trigger = screen.getByText(TRIGGER_TEXT);
+    fireEvent.click(trigger);
+    expect(document.querySelectorAll('[data-radix-focus-guard]')).toHaveLength(2);
+
+    fireEvent.click(trigger);
+    expect(document.querySelectorAll('[data-radix-focus-guard]')).toHaveLength(0);
+  });
+});

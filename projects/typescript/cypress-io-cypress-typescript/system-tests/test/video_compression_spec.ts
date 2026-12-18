@@ -1,0 +1,146 @@
+import ffmpeg from 'fluent-ffmpeg'
+import path from 'path'
+import fs from 'fs-extra'
+import humanInterval from 'human-interval'
+import systemTests from '../lib/system-tests'
+import { globAsync as glob } from '@packages/server/lib/util/glob'
+import Fixtures from '../lib/fixtures'
+import { getChapters, getCodecData, getMsFromDuration } from '../lib/video'
+
+import {
+  createRoutes,
+  setupStubbedServer,
+  getRequests,
+  postRunInstanceResponse,
+} from '../lib/serverStub'
+
+const NUM_TESTS = 40
+const MS_PER_TEST = 500
+
+// ffmpeg command that extracts the final frame as a jpg
+function outputFinalFrameAsJpg (inputFile, outputFile) {
+  return new Promise((resolve, reject) => {
+    return ffmpeg(inputFile)
+    .inputOption('-sseof -3')
+    .outputOptions(['-vsync 2', '-update 1'])
+    .on('end', resolve)
+    .on('error', reject)
+    .save(outputFile)
+  })
+}
+
+describe('e2e video compression', () => {
+  systemTests.setup()
+
+  beforeEach(() => {
+    // uploads happen too fast to be captured by these tests without tuning these values
+    process.env.CYPRESS_UPLOAD_ACTIVITY_INTERVAL = '1000'
+  })
+
+  return [
+    true,
+    false,
+  ].forEach((headed) => {
+    systemTests.it(`passes (head${headed ? 'ed' : 'less'})`, {
+      // videos are corrupted in firefox due to known issues
+      browser: '!firefox',
+      spec: 'video_compression.cy.js',
+      snapshot: false,
+      headed,
+      config: {
+        video: true,
+        videoCompression: 32,
+        env: {
+          MS_PER_TEST,
+        },
+        expose: {
+          NUM_TESTS,
+        },
+      },
+      async onRun (exec, browserName) {
+        if (browserName === 'webkit') {
+          // TODO(webkit): fix video recording flake in webkit
+          this.retries(15)
+        }
+
+        process.env.VIDEO_COMPRESSION_THROTTLE = '10'
+
+        const { stdout } = await exec()
+        const videosPath = Fixtures.projectPath('e2e/cypress/videos/*')
+        const files = await glob(videosPath)
+
+        expect(files).to.have.length(1, `globbed for videos and found: ${files.length}. Expected to find 1 video. Search in videosPath: ${videosPath}.`)
+
+        const lastFrameFile = path.join(path.dirname(files[0]), 'lastFrame.jpg')
+
+        await outputFinalFrameAsJpg(files[0], lastFrameFile)
+        // https://github.com/cypress-io/cypress/issues/9265
+        // if video is seekable and not just one frozen frame, this file should exist
+        await fs.stat(lastFrameFile).catch((err) => {
+          throw new Error(`Expected video to have seekable ending frame, but it did not. The video may be corrupted.`)
+        })
+
+        const { duration } = await getCodecData(files[0])
+        const durationMs = getMsFromDuration(duration)
+
+        expect(durationMs).to.be.ok
+
+        const chapters = await getChapters(files[0])
+
+        expect(chapters).to.have.length(NUM_TESTS)
+        expect(chapters[0].timeBase).to.eq('1/1000')
+        expect(chapters[0].start).to.eq(0)
+        expect(chapters[0].title).to.eq('num: 1 makes some long tests')
+
+        // The video and chapter 1 also span the runner's load before the first test, which can
+        // stall on a busy machine, so compare against where the last test ends, not a fixed duration.
+        expect(durationMs).to.be.closeTo(chapters[NUM_TESTS - 1].end, humanInterval('5 seconds'))
+
+        expect(stdout).to.match(/Compression progress:\s+\d{1,3}%/)
+      },
+    })
+  })
+})
+
+describe('video compression 0', () => {
+  systemTests.setup()
+  systemTests.it('does not compress', {
+    browser: 'chrome',
+    spec: 'video_compression.cy.js',
+    config: {
+      video: true,
+      videoCompression: 0,
+    },
+    snapshot: true,
+  })
+})
+
+const { instanceId } = postRunInstanceResponse
+
+describe('video compression true', () => {
+  // @see ./record_spec.ts for additional references
+  setupStubbedServer(createRoutes())
+
+  systemTests.it('coerces true to 32 CRF', {
+    key: 'f858a2bc-b469-4e48-be67-0876339ee7e1',
+    configFile: 'cypress-with-project-id-uploading-assets.config.js',
+    browser: 'chrome',
+    spec: 'video_compression.cy.js',
+    record: true,
+    config: {
+      // override the value in the config to set videoCompression to true
+      videoCompression: true,
+      video: true,
+    },
+    snapshot: true,
+    onStdout: (stdout) => {
+      // expect setting videoCompression=true to coerce to 32 CRF
+      expect(stdout).to.include('Compressing to 32 CRF')
+
+      const { body } = getRequests().find((reqObj) => reqObj.url === `POST /instances/${instanceId}/tests`)
+
+      // make sure we are capturing the correct config value in the cloud and not coercing it to 32 CRF to determine proper usage
+      expect(body.config.videoCompression).to.be.true
+    },
+  })
+})

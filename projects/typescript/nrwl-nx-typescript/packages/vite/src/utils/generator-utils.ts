@@ -1,0 +1,695 @@
+import { confirmationPrompt } from '@nx/devkit/internal';
+import {
+  addDependenciesToPackageJson,
+  joinPathFragments,
+  logger,
+  offsetFromRoot,
+  readJson,
+  readProjectConfiguration,
+  TargetConfiguration,
+  Tree,
+  writeJson,
+} from '@nx/devkit';
+import { isUsingTsSolutionSetup } from '@nx/js/internal';
+import { ViteConfigurationGeneratorSchema } from '../generators/configuration/schema';
+import { ensureViteConfigIsCorrect } from './vite-config-edit-utils';
+import { getInstalledViteMajorVersion } from './version-utils';
+import { viteTsconfigPathsVersion, viteStaticCopyVersion } from './versions';
+
+export type Target = 'build' | 'serve' | 'test' | 'preview';
+export type TargetFlags = Partial<Record<Target, boolean>>;
+export type UserProvidedTargetName = Partial<Record<Target, string>>;
+export type ValidFoundTargetName = Partial<Record<Target, string>>;
+
+export function findExistingJsBuildTargetInProject(
+  targets: { [targetName: string]: TargetConfiguration } | undefined
+): {
+  supported?: string;
+  unsupported?: string;
+} {
+  const output: {
+    supported?: string;
+    unsupported?: string;
+  } = {};
+
+  const supportedExecutors = {
+    build: ['@nx/js:swc'],
+  };
+  const unsupportedExecutors = [
+    '@nx/angular:ng-packagr-lite',
+    '@nx/angular:package',
+    '@nx/angular:webpack-browser',
+    '@nx/esbuild:esbuild',
+    '@nx/react-native:run-ios',
+    '@nx/react-native:start',
+    '@nx/react-native:run-android',
+    '@nx/react-native:bundle',
+    '@nx/react-native:build-android',
+    '@nx/react-native:bundle',
+    '@nx/next:build',
+    '@nx/js:tsc',
+    '@nrwl/angular:ng-packagr-lite',
+    '@nrwl/angular:package',
+    '@nrwl/angular:webpack-browser',
+    '@nrwl/esbuild:esbuild',
+    '@nrwl/react-native:run-ios',
+    '@nrwl/react-native:start',
+    '@nrwl/react-native:run-android',
+    '@nrwl/react-native:bundle',
+    '@nrwl/react-native:build-android',
+    '@nrwl/react-native:bundle',
+    '@nrwl/next:build',
+    '@nrwl/js:tsc',
+    '@angular-devkit/build-angular:browser',
+    '@angular-devkit/build-angular:browser-esbuild',
+    '@angular-devkit/build-angular:application',
+  ];
+
+  // We try to find the target that is using the supported executors
+  // for build since this is the one we will be converting
+  for (const target in targets) {
+    const executorName = targets[target].executor;
+    if (!executorName) {
+      continue;
+    }
+    if (supportedExecutors.build.includes(executorName)) {
+      output.supported = target;
+    } else if (unsupportedExecutors.includes(executorName)) {
+      output.unsupported = target;
+    }
+  }
+  return output;
+}
+
+// A leftover target on one of these can't run, and it shadows the inferred
+// target with the same name, so converting around it leaves a broken project.
+const removedConvertibleExecutors = [
+  '@nx/rollup:rollup',
+  '@nx/vite:build',
+  '@nx/vite:dev-server',
+  '@nx/vite:preview-server',
+  '@nx/webpack:dev-server',
+  '@nx/webpack:webpack',
+];
+
+export function assertNoRemovedExecutorTargets(
+  projectName: string,
+  targets: Record<string, TargetConfiguration> | undefined
+) {
+  const removedTargets = Object.entries(targets ?? {})
+    .filter(
+      ([, target]) =>
+        !!target.executor &&
+        removedConvertibleExecutors.includes(target.executor)
+    )
+    .map(([targetName, target]) => `${targetName} (${target.executor})`);
+  if (removedTargets.length) {
+    throw new Error(
+      `The project ${projectName} has targets using removed executors: ${removedTargets.join(', ')}. Convert them to inferred targets first, for example with "nx g @nx/workspace:infer-targets --project=${projectName}".`
+    );
+  }
+}
+
+export function editTsConfig(
+  tree: Tree,
+  options: ViteConfigurationGeneratorSchema
+) {
+  const projectConfig = readProjectConfiguration(tree, options.project);
+
+  let tsconfigPath = joinPathFragments(projectConfig.root, 'tsconfig.json');
+  const isTsSolutionSetup = isUsingTsSolutionSetup(tree);
+  if (isTsSolutionSetup) {
+    const solutionTsconfigPath = [
+      joinPathFragments(projectConfig.root, 'tsconfig.app.json'),
+      joinPathFragments(projectConfig.root, 'tsconfig.lib.json'),
+    ].find((p) => tree.exists(p));
+    if (!solutionTsconfigPath) {
+      throw new Error(
+        `Cannot find a tsconfig.app.json or tsconfig.lib.json file in ${projectConfig.root}.`
+      );
+    }
+    tsconfigPath = solutionTsconfigPath;
+  }
+  const config = readJson(tree, tsconfigPath);
+
+  switch (options.uiFramework) {
+    case 'react':
+      config.compilerOptions = {
+        jsx: 'react-jsx',
+        allowJs: false,
+        allowSyntheticDefaultImports: true,
+        strict: true,
+      };
+      break;
+    case 'none':
+      if (!isTsSolutionSetup) {
+        config.compilerOptions = {
+          module: 'commonjs',
+          forceConsistentCasingInFileNames: true,
+          strict: true,
+          noImplicitOverride: true,
+          noPropertyAccessFromIndexSignature: true,
+          noImplicitReturns: true,
+          noFallthroughCasesInSwitch: true,
+        };
+      }
+      break;
+    default:
+      break;
+  }
+
+  writeJson(tree, tsconfigPath, config);
+}
+
+export function deleteWebpackConfig(
+  tree: Tree,
+  projectRoot: string,
+  webpackConfigFilePath?: string
+) {
+  const webpackConfigPath =
+    webpackConfigFilePath && tree.exists(webpackConfigFilePath)
+      ? webpackConfigFilePath
+      : tree.exists(`${projectRoot}/webpack.config.js`)
+        ? `${projectRoot}/webpack.config.js`
+        : tree.exists(`${projectRoot}/webpack.config.ts`)
+          ? `${projectRoot}/webpack.config.ts`
+          : null;
+  if (webpackConfigPath) {
+    tree.delete(webpackConfigPath);
+  }
+}
+
+export function moveAndEditIndexHtml(
+  tree: Tree,
+  options: ViteConfigurationGeneratorSchema
+) {
+  const projectConfig = readProjectConfiguration(tree, options.project);
+
+  let indexHtmlPath = `${projectConfig.root}/src/index.html`;
+  let mainPath = `${projectConfig.root}/src/main.ts${
+    options.uiFramework === 'react' ? 'x' : ''
+  }`;
+
+  if (projectConfig.root !== '.') {
+    mainPath = mainPath.replace(projectConfig.root, '');
+  }
+
+  if (
+    !tree.exists(indexHtmlPath) &&
+    tree.exists(`${projectConfig.root}/index.html`)
+  ) {
+    indexHtmlPath = `${projectConfig.root}/index.html`;
+  }
+
+  if (tree.exists(indexHtmlPath)) {
+    const indexHtmlContent = tree.read(indexHtmlPath, 'utf8') ?? '';
+    if (
+      !indexHtmlContent.includes(
+        `<script type='module' src='${mainPath}'></script>`
+      )
+    ) {
+      tree.write(
+        `${projectConfig.root}/index.html`,
+        indexHtmlContent.replace(
+          '</body>',
+          `<script type='module' src='${mainPath}'></script>
+          </body>`
+        )
+      );
+
+      if (tree.exists(`${projectConfig.root}/src/index.html`)) {
+        tree.delete(`${projectConfig.root}/src/index.html`);
+      }
+    }
+  } else {
+    tree.write(
+      `${projectConfig.root}/index.html`,
+      `<!DOCTYPE html>
+      <html lang='en'>
+        <head>
+          <meta charset='UTF-8' />
+          <link rel='icon' href='/favicon.ico' />
+          <meta name='viewport' content='width=device-width, initial-scale=1.0' />
+          <title>Vite</title>
+        </head>
+        <body>
+          <div id='root'></div>
+          <script type='module' src='${mainPath}'></script>
+        </body>
+      </html>`
+    );
+  }
+}
+
+export interface ViteConfigFileOptions {
+  project: string;
+  includeLib?: boolean;
+  includeVitest?: boolean;
+  inSourceTests?: boolean;
+  testEnvironment?: 'node' | 'jsdom' | 'happy-dom' | 'edge-runtime' | string;
+  rolldownOptionsExternal?: string[];
+  imports?: string[];
+  plugins?: string[];
+  coverageProvider?: 'v8' | 'istanbul' | 'custom';
+  setupFile?: string;
+  useEsmExtension?: boolean;
+  port?: number;
+  previewPort?: number;
+}
+
+export function createOrEditViteConfig(
+  tree: Tree,
+  options: ViteConfigFileOptions,
+  onlyVitest: boolean,
+  projectAlreadyHasViteTargets?: TargetFlags,
+  vitestFileName?: boolean
+) {
+  const { root: projectRoot } = readProjectConfiguration(tree, options.project);
+
+  const extension = options.useEsmExtension ? 'mts' : 'ts';
+  const viteConfigPath = vitestFileName
+    ? `${projectRoot}/vitest.config.${extension}`
+    : `${projectRoot}/vite.config.${extension}`;
+
+  const isTsSolutionSetup = isUsingTsSolutionSetup(tree);
+  const buildOutDir = isTsSolutionSetup
+    ? './dist'
+    : projectRoot === '.'
+      ? `./dist/${options.project}`
+      : `${offsetFromRoot(projectRoot)}dist/${projectRoot}`;
+
+  const buildOption = onlyVitest
+    ? ''
+    : options.includeLib
+      ? `  // Configuration for building your library.
+  // See: https://vite.dev/guide/build.html#library-mode
+  build: {
+    outDir: '${buildOutDir}',
+    emptyOutDir: true,
+    reportCompressedSize: true,
+    commonjsOptions: {
+      transformMixedEsModules: true,
+    },
+    lib: {
+      // Could also be a dictionary or array of multiple entry points.
+      entry: 'src/index.ts',
+      name: '${options.project}',
+      fileName: 'index',
+      // Change this to the formats you want to support.
+      // Don't forget to update your package.json as well.
+      formats: ['es' as const]
+    },
+    rolldownOptions: {
+      // External packages that should not be bundled into your library.
+      external: [${options.rolldownOptionsExternal ?? ''}]
+    },
+  },`
+      : `  build: {
+    outDir: '${buildOutDir}',
+    emptyOutDir: true,
+    reportCompressedSize: true,
+    commonjsOptions: {
+      transformMixedEsModules: true,
+    },
+  },`;
+
+  const imports: string[] = options.imports ? [...options.imports] : [];
+  const plugins: string[] = options.plugins ? [...options.plugins] : [];
+  const needsPaths = !isTsSolutionSetup;
+  const useNativePaths =
+    needsPaths && (getInstalledViteMajorVersion(tree) ?? 8) >= 8;
+  const dependencies: Record<string, string> = {};
+  if (needsPaths && !useNativePaths) {
+    imports.push(`import tsconfigPaths from 'vite-tsconfig-paths'`);
+    plugins.push('tsconfigPaths({ loose: true })');
+    dependencies['vite-tsconfig-paths'] = viteTsconfigPathsVersion;
+  }
+  if (!onlyVitest && options.includeLib && !isTsSolutionSetup) {
+    plugins.push(`import('vite-plugin-static-copy').then(({ viteStaticCopy }) => viteStaticCopy({
+      targets: [
+        { src: '*.md', dest: '.' },
+        { src: 'package.json', dest: '.', overwrite: false },
+      ],
+      silent: true,
+    }))`);
+    dependencies['vite-plugin-static-copy'] = viteStaticCopyVersion;
+  }
+  if (Object.keys(dependencies).length) {
+    addDependenciesToPackageJson(tree, {}, dependencies, undefined, true);
+  }
+
+  if (!onlyVitest && options.includeLib) {
+    imports.push(
+      `import dts from 'vite-plugin-dts'`,
+      `import * as path from 'path'`
+    );
+  }
+
+  if (!onlyVitest && options.includeLib) {
+    plugins.push(
+      `dts({ entryRoot: 'src', tsconfigPath: path.join(import.meta.dirname, 'tsconfig.lib.json')${
+        !isTsSolutionSetup ? ', pathsToAliases: false' : ''
+      } })`
+    );
+  }
+
+  // Lets the inferred serve and preview targets know when the server is up
+  if (!onlyVitest && !options.includeLib) {
+    imports.push(
+      `import { nxReadySignal } from '@nx/vite/plugins/nx-ready-signal.plugin'`
+    );
+    plugins.push('nxReadySignal()');
+  }
+
+  const reportsDirectory = isTsSolutionSetup
+    ? './test-output/vitest/coverage'
+    : projectRoot === '.'
+      ? `./coverage/${options.project}`
+      : `${offsetFromRoot(projectRoot)}coverage/${projectRoot}`;
+
+  const testOption = options.includeVitest
+    ? `  test: {
+    name: '${options.project}',
+    watch: false,
+    globals: true,
+    environment: '${options.testEnvironment ?? 'jsdom'}',
+    include: ['{src,tests}/**/*.{test,spec}.{js,mjs,cjs,ts,mts,cts,jsx,tsx}'],
+${options.setupFile ? `    setupFiles: ['${options.setupFile}'],\n` : ''}\
+${
+  options.inSourceTests
+    ? `    includeSource: ['src/**/*.{js,mjs,cjs,ts,mts,cts,jsx,tsx}'],\n`
+    : ''
+}\
+    reporters: ['default'],
+    coverage: {
+      reportsDirectory: '${reportsDirectory}',
+      provider: ${
+        options.coverageProvider
+          ? `'${options.coverageProvider}' as const`
+          : `'v8' as const`
+      },
+    }
+  },`
+    : '';
+
+  const defineOption = options.inSourceTests
+    ? `  define: {
+    'import.meta.vitest': undefined
+  },`
+    : '';
+
+  const devServerOption = onlyVitest
+    ? ''
+    : options.includeLib
+      ? ''
+      : `  server:{
+    port: ${options.port ?? 4200},
+    host: 'localhost',
+  },`;
+
+  const previewServerOption = onlyVitest
+    ? ''
+    : options.includeLib
+      ? ''
+      : `  preview:{
+    port: ${options.previewPort ?? 4300},
+    host: 'localhost',
+  },`;
+
+  const workerOption = `  // Uncomment this if you are using workers.
+  // worker: {
+  //  plugins: [],
+  // },`;
+
+  // Path-based workspace libraries need Vite's native tsconfig paths
+  // resolution, which is off by default. Workspaces on project references
+  // resolve through package.json instead.
+  const resolveOption = !useNativePaths
+    ? ''
+    : `  resolve: {
+    tsconfigPaths: true,
+  },`;
+
+  const cacheDir = `cacheDir: '${normalizedJoinPaths(
+    offsetFromRoot(projectRoot),
+    'node_modules',
+    '.vite',
+    projectRoot === '.' ? options.project : projectRoot
+  )}',`;
+
+  if (tree.exists(viteConfigPath)) {
+    handleViteConfigFileExists(
+      tree,
+      viteConfigPath,
+      options,
+      buildOption,
+      buildOutDir,
+      imports,
+      plugins,
+      testOption,
+      reportsDirectory,
+      cacheDir,
+      projectAlreadyHasViteTargets,
+      useNativePaths
+    );
+    return;
+  }
+
+  const viteConfigContent = `/// <reference types='vitest' />
+import { defineConfig } from 'vite';
+${imports.join(';\n')}${imports.length ? ';' : ''}
+
+export default defineConfig(() => ({
+  root: import.meta.dirname,
+  ${printOptions(
+    cacheDir,
+    devServerOption,
+    previewServerOption,
+    resolveOption,
+    plugins.length ? `  plugins: [${plugins.join(', ')}],` : '',
+    workerOption,
+    buildOption,
+    defineOption,
+    testOption
+  )}
+}));
+`.replace(/\s+(?=(\n|$))/gm, '\n');
+
+  tree.write(viteConfigPath, viteConfigContent);
+}
+
+function printOptions(...options: string[]): string {
+  return options.filter(Boolean).join('\n');
+}
+
+export function normalizeViteConfigFilePathWithTree(
+  tree: Tree,
+  projectRoot: string,
+  configFile?: string
+): string | undefined {
+  return configFile && tree.exists(configFile)
+    ? configFile
+    : tree.exists(joinPathFragments(`${projectRoot}/vite.config.mts`))
+      ? joinPathFragments(`${projectRoot}/vite.config.mts`)
+      : tree.exists(joinPathFragments(`${projectRoot}/vite.config.ts`))
+        ? joinPathFragments(`${projectRoot}/vite.config.ts`)
+        : tree.exists(joinPathFragments(`${projectRoot}/vite.config.js`))
+          ? joinPathFragments(`${projectRoot}/vite.config.js`)
+          : undefined;
+}
+
+export function getViteConfigPathForProject(
+  tree: Tree,
+  projectName: string,
+  target?: string
+) {
+  const { targets, root } = readProjectConfiguration(tree, projectName);
+  const viteConfigPath: string | undefined = target
+    ? targets?.[target]?.options?.configFile
+    : undefined;
+
+  return normalizeViteConfigFilePathWithTree(tree, root, viteConfigPath);
+}
+
+export async function handleUnsupportedUserProvidedTargets(
+  userProvidedTargetIsUnsupported: TargetFlags,
+  userProvidedTargetName: UserProvidedTargetName,
+  validFoundTargetName: ValidFoundTargetName
+) {
+  if (userProvidedTargetIsUnsupported.build && validFoundTargetName.build) {
+    await handleUnsupportedUserProvidedTargetsErrors(
+      userProvidedTargetName.build,
+      validFoundTargetName.build,
+      'build',
+      'build'
+    );
+  }
+
+  if (userProvidedTargetIsUnsupported.serve && validFoundTargetName.serve) {
+    await handleUnsupportedUserProvidedTargetsErrors(
+      userProvidedTargetName.serve,
+      validFoundTargetName.serve,
+      'serve',
+      'dev-server'
+    );
+  }
+
+  if (userProvidedTargetIsUnsupported.test && validFoundTargetName.test) {
+    await handleUnsupportedUserProvidedTargetsErrors(
+      userProvidedTargetName.test,
+      validFoundTargetName.test,
+      'test',
+      'test'
+    );
+  }
+}
+
+async function handleUnsupportedUserProvidedTargetsErrors(
+  userProvidedTargetName: string | undefined,
+  validFoundTargetName: string,
+  target: Target,
+  executor: 'build' | 'dev-server' | 'test'
+) {
+  logger.warn(
+    `The custom ${target} target you provided (${userProvidedTargetName}) cannot be converted to use the @nx/vite:${executor} executor.
+     However, we found the following ${target} target in your project that can be converted: ${validFoundTargetName}
+
+     Please note that converting a potentially non-compatible project to use Vite may result in unexpected behavior. Always commit
+     your changes before converting a project to use Vite, and test the converted project thoroughly before deploying it.
+    `
+  );
+  const shouldConvert = await confirmationPrompt({
+    message: `Should we convert the ${validFoundTargetName} target to use the @nx/vite:${executor} executor?`,
+  });
+  if (!shouldConvert) {
+    throw new Error(
+      `The ${target} target ${userProvidedTargetName} cannot be converted to use the @nx/vite:${executor} executor.
+      Please try again, either by providing a different ${target} target or by not providing a target at all (Nx will
+        convert the first one it finds, most probably this one: ${validFoundTargetName})
+
+      Please note that converting a potentially non-compatible project to use Vite may result in unexpected behavior. Always commit
+      your changes before converting a project to use Vite, and test the converted project thoroughly before deploying it.
+      `
+    );
+  }
+}
+
+export async function handleUnknownConfiguration(projectName: string) {
+  if (process.env.NX_INTERACTIVE === 'false') {
+    return;
+  }
+
+  logger.warn(
+    `
+      We could not find any configuration in project ${projectName} that 
+      indicates whether we can definitely convert to Vite.
+      
+      If you still want to convert your project to use Vite,
+      please make sure to commit your changes before running this generator.
+      `
+  );
+
+  const shouldConvert = await confirmationPrompt({
+    message: `Should Nx convert your project to use Vite?`,
+  });
+  if (!shouldConvert) {
+    throw new Error(`
+      Nx could not verify that your project can be converted to use Vite.
+      Please try again with a different project.
+    `);
+  }
+}
+
+function handleViteConfigFileExists(
+  tree: Tree,
+  viteConfigPath: string,
+  options: ViteConfigFileOptions,
+  buildOption: string,
+  buildOutDir: string,
+  imports: string[],
+  plugins: string[],
+  testOption: string,
+  reportsDirectory: string,
+  cacheDir: string,
+  projectAlreadyHasViteTargets?: TargetFlags,
+  resolveTsconfigPaths?: boolean
+) {
+  if (
+    projectAlreadyHasViteTargets?.build &&
+    projectAlreadyHasViteTargets?.test
+  ) {
+    return;
+  }
+
+  if (process.env.NX_VERBOSE_LOGGING === 'true') {
+    logger.info(
+      `vite.config.ts already exists for project ${options.project}.`
+    );
+  }
+
+  const buildOptionObject = options.includeLib
+    ? {
+        lib: {
+          entry: 'src/index.ts',
+          name: options.project,
+          fileName: 'index',
+          formats: ['es'],
+        },
+        rolldownOptions: {
+          external: options.rolldownOptionsExternal ?? [],
+        },
+        outDir: buildOutDir,
+        reportCompressedSize: true,
+        commonjsOptions: {
+          transformMixedEsModules: true,
+        },
+      }
+    : {
+        outDir: buildOutDir,
+        reportCompressedSize: true,
+        commonjsOptions: {
+          transformMixedEsModules: true,
+        },
+      };
+
+  const testOptionObject = {
+    globals: true,
+    environment: options.testEnvironment ?? 'jsdom',
+    include: ['src/**/*.{test,spec}.{js,mjs,cjs,ts,mts,cts,jsx,tsx}'],
+    reporters: ['default'],
+    coverage: {
+      reportsDirectory: reportsDirectory,
+      provider: `'${options.coverageProvider ?? 'v8'}'`,
+    },
+  };
+
+  const changed = ensureViteConfigIsCorrect(
+    tree,
+    viteConfigPath,
+    buildOption,
+    buildOptionObject,
+    imports,
+    plugins,
+    testOption,
+    testOptionObject,
+    cacheDir,
+    projectAlreadyHasViteTargets ?? {},
+    resolveTsconfigPaths
+  );
+
+  if (!changed) {
+    logger.warn(
+      `Make sure the following setting exists in your Vite configuration file (${viteConfigPath}):
+        
+        ${buildOption}
+        
+        `
+    );
+  }
+}
+
+function normalizedJoinPaths(...paths: string[]): string {
+  const path = joinPathFragments(...paths);
+
+  return path.startsWith('.') ? path : `./${path}`;
+}

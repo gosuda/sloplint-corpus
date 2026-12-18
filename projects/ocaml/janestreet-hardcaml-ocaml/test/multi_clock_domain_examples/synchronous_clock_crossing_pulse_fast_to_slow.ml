@@ -1,0 +1,173 @@
+(** Test demonstrating a synchronous clock domain crossing from fast -> slow clock domain *)
+
+open Core
+open Hardcaml
+open Signal
+
+module Dut = struct
+  module I = struct
+    type 'a t =
+      { clock_fast : 'a (* x *)
+      ; clock_slow : 'a (* x * 2 *)
+      ; pulse_fast : 'a
+      }
+    [@@deriving hardcaml]
+  end
+
+  module O = struct
+    type 'a t =
+      { pulse_slow : 'a [@bits 1]
+      ; counter_fast : 'a [@bits 8]
+      (** A free running counter that counts in the fast clock *)
+      }
+    [@@deriving hardcaml]
+  end
+
+  let create (_ : Scope.t) { I.clock_fast; clock_slow; pulse_fast } =
+    let spec_fast = Reg_spec.create ~clock:clock_fast () in
+    let spec_slow = Reg_spec.create ~clock:clock_slow () in
+    let pulse_slow = pulse_fast |> pipeline ~n:0 spec_fast |> reg spec_slow in
+    let counter_fast = reg_fb spec_fast ~width:8 ~f:(fun fb -> fb +:. 1) in
+    { O.counter_fast; pulse_slow }
+  ;;
+end
+
+module Harness = Hardcaml_test_harness.Step_harness.Imperative.Make (Dut.I) (Dut.O)
+module Step = Harness.Step
+
+let test ?(wave_scale = 1) ~fast_period () =
+  let run aligned =
+    print_s [%message "" (aligned : bool)];
+    let slow_period = 2 * fast_period in
+    Harness.run_advanced
+      ~print_waves_after_test:
+        (Hardcaml_waveterm.Waveform.print ~display_width:80 ~wave_scale)
+      ~clock_mode:
+        (By_input_clocks
+           [ { name = Cyclesim_clock_domain.Name.of_string "clock_fast"
+             ; period = fast_period
+             }
+           ; { name = Cyclesim_clock_domain.Name.of_string "clock_slow"
+             ; period = slow_period
+             }
+           ])
+      ~create:Dut.create
+      (fun h sim ->
+        let inputs = Cyclesim.inputs sim in
+        let task_in_fast_clock =
+          Step.spawn h ~period:fast_period (fun h ->
+            Step.cycle h ~num_cycles:(if aligned then 2 else 1);
+            inputs.pulse_fast := Bits.vdd;
+            Step.cycle h ~num_cycles:2;
+            inputs.pulse_fast := Bits.gnd;
+            Step.cycle h ~num_cycles:3)
+        in
+        Step.wait_for h task_in_fast_clock)
+  in
+  List.iter Bool.all ~f:run
+;;
+
+let%expect_test "fast period 1" =
+  test ~fast_period:1 ();
+  [%expect
+    {|
+    (aligned false)
+    ┌Signals───────────┐┌Waves─────────────────────────────────────────────────────┐
+    │clock_fast        ││──┐ ┌─┐ ┌─┐ ┌─┐ ┌─┐ ┌─┐ ┌─┐ ┌─┐                           │
+    │                  ││  └─┘ └─┘ └─┘ └─┘ └─┘ └─┘ └─┘ └─                          │
+    │clock_slow        ││────┐   ┌───┐   ┌───┐   ┌───┐                             │
+    │                  ││    └───┘   └───┘   └───┘   └───                          │
+    │pulse_fast        ││    ┌───────┐                                             │
+    │                  ││────┘       └───────────────────                          │
+    │pulse_slow        ││        ┌───────┐                                         │
+    │                  ││────────┘       └───────────────                          │
+    │                  ││────┬───┬───┬───┬───┬───┬───┬───                          │
+    │counter_fast      ││ 00 │01 │02 │03 │04 │05 │06 │07                           │
+    │                  ││────┴───┴───┴───┴───┴───┴───┴───                          │
+    └──────────────────┘└──────────────────────────────────────────────────────────┘
+    (aligned true)
+    ┌Signals───────────┐┌Waves─────────────────────────────────────────────────────┐
+    │clock_fast        ││──┐ ┌─┐ ┌─┐ ┌─┐ ┌─┐ ┌─┐ ┌─┐ ┌─┐ ┌─┐                       │
+    │                  ││  └─┘ └─┘ └─┘ └─┘ └─┘ └─┘ └─┘ └─┘ └─                      │
+    │clock_slow        ││────┐   ┌───┐   ┌───┐   ┌───┐   ┌───                      │
+    │                  ││    └───┘   └───┘   └───┘   └───┘                         │
+    │pulse_fast        ││        ┌───────┐                                         │
+    │                  ││────────┘       └───────────────────                      │
+    │pulse_slow        ││                ┌───────┐                                 │
+    │                  ││────────────────┘       └───────────                      │
+    │                  ││────┬───┬───┬───┬───┬───┬───┬───┬───                      │
+    │counter_fast      ││ 00 │01 │02 │03 │04 │05 │06 │07 │08                       │
+    │                  ││────┴───┴───┴───┴───┴───┴───┴───┴───                      │
+    └──────────────────┘└──────────────────────────────────────────────────────────┘
+    |}]
+;;
+
+let%expect_test "fast period 2" =
+  test ~fast_period:2 ();
+  [%expect
+    {|
+    (aligned false)
+    ┌Signals───────────┐┌Waves─────────────────────────────────────────────────────┐
+    │clock_fast        ││──┐ ┌─┐ ┌─┐ ┌─┐ ┌─┐ ┌─┐ ┌─┐                               │
+    │                  ││  └─┘ └─┘ └─┘ └─┘ └─┘ └─┘ └─                              │
+    │clock_slow        ││────┐   ┌───┐   ┌───┐   ┌───                              │
+    │                  ││    └───┘   └───┘   └───┘                                 │
+    │pulse_fast        ││    ┌───────┐                                             │
+    │                  ││────┘       └───────────────                              │
+    │pulse_slow        ││        ┌───────┐                                         │
+    │                  ││────────┘       └───────────                              │
+    │                  ││────┬───┬───┬───┬───┬───┬───                              │
+    │counter_fast      ││ 00 │01 │02 │03 │04 │05 │06                               │
+    │                  ││────┴───┴───┴───┴───┴───┴───                              │
+    └──────────────────┘└──────────────────────────────────────────────────────────┘
+    (aligned true)
+    ┌Signals───────────┐┌Waves─────────────────────────────────────────────────────┐
+    │clock_fast        ││──┐ ┌─┐ ┌─┐ ┌─┐ ┌─┐ ┌─┐ ┌─┐ ┌─┐                           │
+    │                  ││  └─┘ └─┘ └─┘ └─┘ └─┘ └─┘ └─┘ └─                          │
+    │clock_slow        ││────┐   ┌───┐   ┌───┐   ┌───┐                             │
+    │                  ││    └───┘   └───┘   └───┘   └───                          │
+    │pulse_fast        ││        ┌───────┐                                         │
+    │                  ││────────┘       └───────────────                          │
+    │pulse_slow        ││                ┌───────┐                                 │
+    │                  ││────────────────┘       └───────                          │
+    │                  ││────┬───┬───┬───┬───┬───┬───┬───                          │
+    │counter_fast      ││ 00 │01 │02 │03 │04 │05 │06 │07                           │
+    │                  ││────┴───┴───┴───┴───┴───┴───┴───                          │
+    └──────────────────┘└──────────────────────────────────────────────────────────┘
+    |}]
+;;
+
+let%expect_test "fast period 3" =
+  test ~fast_period:3 ~wave_scale:0 ();
+  [%expect
+    {|
+    (aligned false)
+    ┌Signals───────────┐┌Waves─────────────────────────────────────────────────────┐
+    │clock_fast        ││───┐  ┌──┐  ┌──┐  ┌──┐  ┌──┐  ┌──┐  ┌──┐                  │
+    │                  ││   └──┘  └──┘  └──┘  └──┘  └──┘  └──┘  └                  │
+    │clock_slow        ││──────┐     ┌─────┐     ┌─────┐     ┌───                  │
+    │                  ││      └─────┘     └─────┘     └─────┘                     │
+    │pulse_fast        ││      ┌───────────┐                                       │
+    │                  ││──────┘           └─────────────────────                  │
+    │pulse_slow        ││            ┌───────────┐                                 │
+    │                  ││────────────┘           └───────────────                  │
+    │                  ││──────┬─────┬─────┬─────┬─────┬─────┬───                  │
+    │counter_fast      ││ 00   │01   │02   │03   │04   │05   │06                   │
+    │                  ││──────┴─────┴─────┴─────┴─────┴─────┴───                  │
+    └──────────────────┘└──────────────────────────────────────────────────────────┘
+    (aligned true)
+    ┌Signals───────────┐┌Waves─────────────────────────────────────────────────────┐
+    │clock_fast        ││───┐  ┌──┐  ┌──┐  ┌──┐  ┌──┐  ┌──┐  ┌──┐  ┌──┐            │
+    │                  ││   └──┘  └──┘  └──┘  └──┘  └──┘  └──┘  └──┘  └            │
+    │clock_slow        ││──────┐     ┌─────┐     ┌─────┐     ┌─────┐               │
+    │                  ││      └─────┘     └─────┘     └─────┘     └───            │
+    │pulse_fast        ││            ┌───────────┐                                 │
+    │                  ││────────────┘           └─────────────────────            │
+    │pulse_slow        ││                        ┌───────────┐                     │
+    │                  ││────────────────────────┘           └─────────            │
+    │                  ││──────┬─────┬─────┬─────┬─────┬─────┬─────┬───            │
+    │counter_fast      ││ 00   │01   │02   │03   │04   │05   │06   │07             │
+    │                  ││──────┴─────┴─────┴─────┴─────┴─────┴─────┴───            │
+    └──────────────────┘└──────────────────────────────────────────────────────────┘
+    |}]
+;;

@@ -1,0 +1,197 @@
+package analyze
+
+import (
+	"context"
+	"log/slog"
+	"os"
+	"sort"
+	"testing"
+
+	"github.com/dundee/gdu/v6/internal/testdir"
+	"github.com/stretchr/testify/assert"
+)
+
+func init() {
+	slog.SetLogLoggerLevel(slog.LevelWarn)
+}
+
+func TestAnalyzeDirSeq(t *testing.T) {
+	fin := testdir.CreateTestDir()
+	defer fin()
+
+	analyzer := CreateSeqAnalyzer()
+	dir := analyzer.AnalyzeDir(context.Background(), "test_dir", Options{
+		IgnoreFile: func(_ string) bool { return false },
+	}).(*Dir)
+
+	progress := analyzer.GetProgress()
+	assert.GreaterOrEqual(t, progress.TotalUsage, int64(0))
+
+	dir.UpdateStats(false)
+
+	// test dir info
+	assert.Equal(t, "test_dir", dir.Name)
+	assert.Equal(t, int64(7), dir.Size)
+	assert.Equal(t, int64(5), dir.ItemCount)
+	assert.True(t, dir.IsDir())
+
+	// test dir tree
+	assert.Equal(t, "nested", dir.Files[0].GetName())
+	assert.Equal(t, "subnested", dir.Files[0].(*Dir).Files[1].GetName())
+
+	// test file
+	assert.Equal(t, "file2", dir.Files[0].(*Dir).Files[0].GetName())
+	assert.Equal(t, int64(2), dir.Files[0].(*Dir).Files[0].GetSize())
+
+	assert.Equal(
+		t, "file", dir.Files[0].(*Dir).Files[1].(*Dir).Files[0].GetName(),
+	)
+	assert.Equal(
+		t, int64(5), dir.Files[0].(*Dir).Files[1].(*Dir).Files[0].GetSize(),
+	)
+
+	// test parent link
+	assert.Equal(
+		t,
+		"test_dir",
+		dir.Files[0].(*Dir).
+			Files[1].(*Dir).
+			Files[0].
+			GetParent().
+			GetParent().
+			GetParent().
+			GetName(),
+	)
+}
+
+func TestIgnoreDirSeq(t *testing.T) {
+	fin := testdir.CreateTestDir()
+	defer fin()
+
+	dir := CreateSeqAnalyzer().AnalyzeDir(context.Background(), "test_dir", Options{
+		IgnoreDir:  func(_, _ string) bool { return true },
+		IgnoreFile: func(_ string) bool { return false },
+	}).(*Dir)
+
+	assert.Equal(t, "test_dir", dir.Name)
+	assert.Equal(t, int64(1), dir.ItemCount)
+}
+
+func TestFlagsSeq(t *testing.T) {
+	fin := testdir.CreateTestDir()
+	defer fin()
+
+	err := os.Mkdir("test_dir/empty", 0o644)
+	assert.Nil(t, err)
+
+	err = os.Symlink("test_dir/nested/file2", "test_dir/nested/file3")
+	assert.Nil(t, err)
+
+	analyzer := CreateSeqAnalyzer()
+	dir := analyzer.AnalyzeDir(context.Background(), "test_dir", Options{
+		IgnoreFile: func(_ string) bool { return false },
+	}).(*Dir)
+	dir.UpdateStats(false)
+
+	sort.Sort(sort.Reverse(dir.Files))
+
+	assert.Equal(t, int64(28+512), dir.Size)
+	assert.Equal(t, int64(7), dir.ItemCount)
+
+	// test file3
+	assert.Equal(t, "nested", dir.Files[0].GetName())
+	assert.Equal(t, "file3", dir.Files[0].(*Dir).Files[1].GetName())
+	assert.Equal(t, int64(21), dir.Files[0].(*Dir).Files[1].GetSize())
+	assert.Equal(t, '@', dir.Files[0].(*Dir).Files[1].GetFlag())
+
+	assert.Equal(t, 'e', dir.Files[1].GetFlag())
+}
+
+func TestHardlinkSeq(t *testing.T) {
+	fin := testdir.CreateTestDir()
+	defer fin()
+
+	err := os.Link("test_dir/nested/file2", "test_dir/nested/file3")
+	assert.Nil(t, err)
+
+	analyzer := CreateSeqAnalyzer()
+	dir := analyzer.AnalyzeDir(context.Background(), "test_dir", Options{
+		IgnoreFile: func(_ string) bool { return false },
+	}).(*Dir)
+	dir.UpdateStats(false)
+
+	assert.Equal(t, int64(7), dir.Size)      // file2 and file3 are counted just once for size
+	assert.Equal(t, int64(6), dir.ItemCount) // but twice for item count
+
+	// test file3
+	assert.Equal(t, "file3", dir.Files[0].(*Dir).Files[1].GetName())
+	assert.Equal(t, int64(2), dir.Files[0].(*Dir).Files[1].GetSize())
+	assert.Equal(t, 'H', dir.Files[0].(*Dir).Files[1].GetFlag())
+}
+
+func TestFollowSymlinkSeq(t *testing.T) {
+	fin := testdir.CreateTestDir()
+	defer fin()
+
+	err := os.Mkdir("test_dir/empty", 0o644)
+	assert.Nil(t, err)
+
+	err = os.Symlink("./file2", "test_dir/nested/file3")
+	assert.Nil(t, err)
+
+	analyzer := CreateSeqAnalyzer()
+	dir := analyzer.AnalyzeDir(context.Background(), "test_dir", Options{
+		IgnoreFile:     func(_ string) bool { return false },
+		FollowSymlinks: true,
+	}).(*Dir)
+	dir.UpdateStats(false)
+
+	sort.Sort(sort.Reverse(dir.Files))
+
+	assert.Equal(t, int64(9+512), dir.Size)
+	assert.Equal(t, int64(7), dir.ItemCount)
+
+	// test file3
+	assert.Equal(t, "nested", dir.Files[0].GetName())
+	assert.Equal(t, "file3", dir.Files[0].(*Dir).Files[1].GetName())
+	assert.Equal(t, int64(2), dir.Files[0].(*Dir).Files[1].GetSize())
+	assert.Equal(t, ' ', dir.Files[0].(*Dir).Files[1].GetFlag())
+
+	assert.Equal(t, 'e', dir.Files[1].GetFlag())
+}
+
+func TestBrokenSymlinkSkippedSeq(t *testing.T) {
+	fin := testdir.CreateTestDir()
+	defer fin()
+
+	err := os.Mkdir("test_dir/empty", 0o644)
+	assert.Nil(t, err)
+
+	err = os.Symlink("xxx", "test_dir/nested/file3")
+	assert.Nil(t, err)
+
+	analyzer := CreateSeqAnalyzer()
+	dir := analyzer.AnalyzeDir(context.Background(), "test_dir", Options{
+		IgnoreFile:     func(_ string) bool { return false },
+		FollowSymlinks: true,
+	}).(*Dir)
+	dir.UpdateStats(false)
+
+	sort.Sort(sort.Reverse(dir.Files))
+
+	assert.Equal(t, int64(7+512), dir.Size)
+	assert.Equal(t, int64(6), dir.ItemCount)
+
+	assert.Equal(t, '!', dir.Files[0].GetFlag())
+}
+
+func BenchmarkAnalyzeDirSeq(b *testing.B) {
+	fin := testdir.CreateTestDir()
+	defer fin()
+
+	for b.Loop() {
+		analyzer := CreateSeqAnalyzer()
+		dir := analyzer.AnalyzeDir(b.Context(), "test_dir", Options{IgnoreFile: func(_ string) bool { return false }})
+		dir.UpdateStats(false)
+	}
+}

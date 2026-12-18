@@ -1,0 +1,29 @@
+plugins {
+    alias(libs.plugins.android.library)
+    alias(libs.plugins.kotlin.multiplatform)
+    alias(libs.plugins.kotlin.compose)
+    alias(libs.plugins.compose.multiplatform)
+    id("voyager-kmp-module")
+}
+
+android {
+    namespace = "cafe.adriel.voyager.lifecycle.kmp"
+}
+
+kotlin {
+    sourceSets {
+        commonMain.dependencies {
+            api(projects.voyagerCore)
+            api(projects.voyagerNavigator)
+            implementation(libs.androidxKmp.runtime)
+            implementation(libs.androidxKmp.runtime.saveable)
+            implementation(libs.androidxKmp.lifecycle.viewmodelCompose)
+            implementation(libs.androidxKmp.lifecycle.viewmodel)
+            implementation(libs.androidxKmp.lifecycle.runtimeCompose)
+        }
+        androidMain.dependencies {
+            implementation(libs.androidx.lifecycle.savedState)
+            implementation(libs.androidxKmp.ui)
+        }
+    }
+}

@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/bazelbuild/rules_docker
+rev: 0e9c3b068d05f20adf7ccdea486fcb27e71593f3
+retrieved: 2026-12-18
+spdx: Apache-2.0
+subset: WORKSPACE, cc/image.bzl, container/bundle.bzl, container/container.bzl, container/container.docs.bzl, container/flatten.bzl, container/import.bzl, container/layer.bzl, container/layer_tools.bzl, container/load.bzl, container/providers.bzl, container/pull.bzl, container/push.bzl, contrib/automatic_container_release/configs_test.bzl, contrib/automatic_container_release/packages_metadata.bzl, contrib/compare_ids_test.bzl, contrib/dockerfile_build.bzl, contrib/group.bzl, contrib/passwd.bzl, contrib/push-all.bzl, contrib/rename_image.bzl, contrib/repro_test.bzl, contrib/test.bzl, contrib/with-defaults.bzl, contrib/with-tag.bzl, d/image.bzl, docker/docker.bzl, docker/package_managers/apt_key.bzl, docker/package_managers/download_pkgs.bzl, docker/package_managers/install_pkgs.bzl, docker/security/security_check.bzl, docker/util/run.bzl, go/image.bzl, groovy/image.bzl, java/image.bzl, kotlin/image.bzl, nodejs/image.bzl, python/image.bzl, python3/image.bzl, repositories/deps.bzl, repositories/go_repositories.bzl, repositories/images.bzl, repositories/py_repositories.bzl, rust/image.bzl, scala/image.bzl, skylib/docker.bzl, skylib/filetype.bzl, skylib/hash.bzl, skylib/label.bzl, skylib/path.bzl, skylib/zip.bzl, stamp/BUILD.bazel, stamp/stamp.bzl, testing/custom_toolchain_auth/WORKSPACE, testing/custom_toolchain_flags/WORKSPACE, testing/default_toolchain/WORKSPACE, testing/default_toolchain/local_tool.bzl, testing/download_pkgs_at_root/WORKSPACE, testing/java_image/WORKSPACE, testing/new_pusher_tests/WORKSPACE, tests/container/apple.bzl, tests/container/empty_layers.bzl, tests/container/pull_info_validation_test.bzl, tests/contrib/compare_ids_fail_test.bzl, toolchains/docker/toolchain.bzl
+added_by: sloplint-corpus
+reason: bazelbuild/rules_docker starlark source for syntax and diagnostic coverage
+modifications: unmodified subset copy

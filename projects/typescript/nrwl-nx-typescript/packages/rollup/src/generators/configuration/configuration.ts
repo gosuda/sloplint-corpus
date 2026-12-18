@@ -1,0 +1,204 @@
+import { tsEnums, type PackageJson } from '@nx/devkit/internal';
+import {
+  formatFiles,
+  GeneratorCallback,
+  joinPathFragments,
+  offsetFromRoot,
+  readJson,
+  readProjectConfiguration,
+  runTasksInSerial,
+  Tree,
+  updateJson,
+  writeJson,
+} from '@nx/devkit';
+import { getUpdatedPackageJsonContent, readTsConfig } from '@nx/js';
+import {
+  getImportPath,
+  createTreeParseConfigHost,
+  getDefinedCustomConditionName,
+  isUsingTsSolutionSetup,
+} from '@nx/js/internal';
+import { dirname, join, relative } from 'node:path/posix';
+import { RollupWithNxPluginOptions } from '../../plugins/with-nx/with-nx-options';
+import { ensureDependencies } from '../../utils/ensure-dependencies';
+import { assertSupportedRollupVersion } from '../../utils/versions';
+import { rollupInitGenerator } from '../init/init';
+import { RollupProjectSchema } from './schema';
+
+export async function configurationGenerator(
+  tree: Tree,
+  options: RollupProjectSchema
+) {
+  assertSupportedRollupVersion(tree);
+
+  const tasks: GeneratorCallback[] = [];
+
+  tasks.push(await rollupInitGenerator(tree, { ...options, skipFormat: true }));
+
+  if (!options.skipPackageJson) {
+    tasks.push(ensureDependencies(tree, options));
+  }
+
+  const isTsSolutionSetup = isUsingTsSolutionSetup(tree);
+  const outputConfig = createRollupConfig(tree, options, isTsSolutionSetup);
+
+  updatePackageJson(tree, options, outputConfig, isTsSolutionSetup);
+  if (isTsSolutionSetup) {
+    updateTsConfig(tree, options);
+  }
+
+  if (!options.skipFormat) {
+    await formatFiles(tree);
+  }
+
+  return runTasksInSerial(...tasks);
+}
+
+type OutputConfig = {
+  main: string;
+  outputPath: string;
+};
+function createRollupConfig(
+  tree: Tree,
+  options: RollupProjectSchema,
+  isTsSolutionSetup: boolean
+): OutputConfig {
+  const project = readProjectConfiguration(tree, options.project);
+  const main = options.main
+    ? `./${relative(project.root, options.main)}`
+    : './src/index.ts';
+  const outputPath = isTsSolutionSetup
+    ? './dist'
+    : joinPathFragments(
+        offsetFromRoot(project.root),
+        'dist',
+        project.root === '.' ? (project.name ?? options.project) : project.root
+      );
+
+  const buildOptions: RollupWithNxPluginOptions = {
+    outputPath,
+    compiler: options.compiler ?? 'babel',
+    main,
+    tsConfig: options.tsConfig
+      ? `./${relative(project.root, options.tsConfig)}`
+      : './tsconfig.lib.json',
+  };
+
+  tree.write(
+    joinPathFragments(project.root, 'rollup.config.cjs'),
+    `const { withNx } = require('@nx/rollup/with-nx');
+
+module.exports = withNx(
+  {
+    main: '${buildOptions.main}',
+    outputPath: '${buildOptions.outputPath}',
+    tsConfig: '${buildOptions.tsConfig}',
+    compiler: '${buildOptions.compiler}',
+    format: ${JSON.stringify(options.format ?? ['esm'])},${
+      !isTsSolutionSetup
+        ? `
+    assets: [{ input: '{projectRoot}', output: '.', glob:'*.md' }],`
+        : ''
+    }
+  },
+  {
+    // Provide additional rollup configuration here. See: https://rollupjs.org/configuration-options
+    // e.g.
+    // output: { sourcemap: true },
+  }
+);
+`
+  );
+
+  return {
+    main: joinPathFragments(project.root, main),
+    outputPath: joinPathFragments(project.root, outputPath),
+  };
+}
+
+function updatePackageJson(
+  tree: Tree,
+  options: RollupProjectSchema,
+  outputConfig: OutputConfig,
+  isTsSolutionSetup: boolean
+) {
+  const project = readProjectConfiguration(tree, options.project);
+
+  const packageJsonPath = join(project.root, 'package.json');
+  let packageJson: PackageJson;
+  if (tree.exists(packageJsonPath)) {
+    if (!isTsSolutionSetup) {
+      return;
+    }
+
+    packageJson = readJson(tree, packageJsonPath);
+  } else {
+    packageJson = {
+      name: options.importPath || getImportPath(tree, options.project),
+      version: '0.0.1',
+    };
+  }
+
+  if (isTsSolutionSetup) {
+    const { main, outputPath } = outputConfig;
+
+    packageJson = getUpdatedPackageJsonContent(packageJson, {
+      main,
+      outputPath,
+      projectRoot: project.root,
+      rootDir: dirname(main),
+      generateExportsField: true,
+      packageJsonPath,
+      format: options.format ?? ['esm'],
+      outputFileExtensionForCjs: '.cjs.js',
+      outputFileExtensionForEsm: '.esm.js',
+      developmentConditionName: getDefinedCustomConditionName(tree),
+    });
+
+    // rollup has a specific declaration file generation not handled by the util above,
+    // adjust accordingly
+    const entryFile = packageJson.module ?? packageJson.main;
+    const rootExport =
+      typeof packageJson.exports === 'object'
+        ? packageJson.exports['.']
+        : undefined;
+    if (!entryFile || typeof rootExport !== 'object') {
+      throw new Error(
+        `Expected ${packageJsonPath} to have an entry point and an "exports['.']" object.`
+      );
+    }
+    const typingsFile = entryFile.replace(/\.js$/, '.d.ts');
+    packageJson.types = typingsFile;
+    rootExport.types = typingsFile;
+  }
+
+  writeJson(tree, packageJsonPath, packageJson);
+}
+
+function updateTsConfig(tree: Tree, options: RollupProjectSchema): void {
+  const project = readProjectConfiguration(tree, options.project);
+  const tsconfigPath =
+    options.tsConfig ?? joinPathFragments(project.root, 'tsconfig.lib.json');
+  if (!tree.exists(tsconfigPath)) {
+    throw new Error(
+      `The '${tsconfigPath}' file doesn't exist. Provide the 'tsConfig' option with the correct path pointing to the tsconfig file to use for builds.`
+    );
+  }
+
+  const parsedTsConfig = readTsConfig(
+    tsconfigPath,
+    createTreeParseConfigHost(tree)
+  );
+
+  updateJson(tree, tsconfigPath, (json) => {
+    if (parsedTsConfig.options.module === tsEnums.ModuleKind.NodeNext) {
+      json.compilerOptions ??= {};
+      json.compilerOptions.module = 'esnext';
+      json.compilerOptions.moduleResolution = 'bundler';
+    }
+
+    return json;
+  });
+}
+
+export default configurationGenerator;

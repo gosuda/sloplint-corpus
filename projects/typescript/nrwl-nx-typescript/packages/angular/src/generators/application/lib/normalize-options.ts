@@ -1,0 +1,81 @@
+import { joinPathFragments, type Tree } from '@nx/devkit';
+import {
+  determineProjectNameAndRootOptions,
+  ensureRootProjectName,
+} from '@nx/devkit/internal';
+import { normalizeLinterOption } from '@nx/js/internal';
+import { E2eTestRunner, UnitTestRunner } from '../../../utils/test-runners';
+import type { Schema } from '../schema';
+import type { NormalizedSchema } from './normalized-schema';
+
+function validateBundler(bundler: string): 'esbuild' | 'webpack' | 'rspack' {
+  if (['esbuild', 'webpack', 'rspack'].includes(bundler)) {
+    return bundler as 'esbuild' | 'webpack' | 'rspack';
+  }
+  throw new Error(
+    `Invalid bundler: ${bundler}. Please use one of the following: 'esbuild', 'webpack', 'rspack'.`
+  );
+}
+
+export async function normalizeOptions(
+  host: Tree,
+  options: Schema
+): Promise<NormalizedSchema> {
+  await ensureRootProjectName(options, 'application');
+  const { projectName: appProjectName, projectRoot: appProjectRoot } =
+    await determineProjectNameAndRootOptions(host, {
+      name: options.name,
+      projectType: 'application',
+      directory: options.directory,
+      rootProject: options.rootProject,
+    });
+  options.rootProject = appProjectRoot === '.';
+
+  const e2eProjectName = options.rootProject ? 'e2e' : `${appProjectName}-e2e`;
+  const e2eProjectRoot = options.rootProject ? 'e2e' : `${appProjectRoot}-e2e`;
+
+  const parsedTags = options.tags
+    ? options.tags.split(',').map((s) => s.trim())
+    : [];
+
+  const bundler = validateBundler(options.bundler ?? 'esbuild');
+
+  const unitTestRunner =
+    options.unitTestRunner ??
+    (bundler === 'esbuild'
+      ? UnitTestRunner.VitestAngular
+      : UnitTestRunner.VitestAnalog);
+
+  // Set defaults and then overwrite with user options
+  return {
+    style: 'css',
+    routing: true,
+    inlineStyle: false,
+    inlineTemplate: false,
+    skipTests: unitTestRunner === UnitTestRunner.None,
+    skipFormat: false,
+    e2eTestRunner: E2eTestRunner.Playwright,
+    strict: true,
+    standalone: true,
+    ...options,
+    // Resolved after the spread, so the `=== 'none'` and `!== 'eslint'` guards
+    // downstream see a concrete linter. Both read `undefined` as "some linter,
+    // but not ESLint", which sets up linting and then skips its config.
+    linter: await normalizeLinterOption(host, options.linter),
+    prefix: options.prefix || 'app',
+    name: appProjectName,
+    appProjectRoot,
+    appProjectSourceRoot: `${appProjectRoot}/src`,
+    e2eProjectRoot,
+    e2eProjectName,
+    parsedTags,
+    bundler,
+    outputPath: joinPathFragments(
+      'dist',
+      !options.rootProject ? appProjectRoot : appProjectName
+    ),
+    ssr: options.ssr ?? false,
+    unitTestRunner,
+    zoneless: options.zoneless ?? true,
+  };
+}

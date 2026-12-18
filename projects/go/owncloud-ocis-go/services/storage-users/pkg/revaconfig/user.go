@@ -1,0 +1,31 @@
+package revaconfig
+
+import "github.com/owncloud/ocis/v2/services/storage-users/pkg/config"
+
+// StorageProviderDrivers are the drivers for the storage provider
+func StorageProviderDrivers(cfg *config.Config) map[string]any {
+	return map[string]any{
+		"eos":       EOS(cfg),
+		"eoshome":   EOSHome(cfg),
+		"eosgrpc":   EOSGRPC(cfg),
+		"local":     Local(cfg),
+		"localhome": LocalHome(cfg),
+		"ocis":      OcisNoEvents(cfg),
+		"s3":        S3(cfg),
+		"s3ng":      S3NGNoEvents(cfg),
+	}
+}
+
+// DataProviderDrivers are the drivers for the storage provider
+func DataProviderDrivers(cfg *config.Config) map[string]any {
+	return map[string]any{
+		"eos":       EOS(cfg),
+		"eoshome":   EOSHome(cfg),
+		"eosgrpc":   EOSGRPC(cfg),
+		"local":     Local(cfg),
+		"localhome": LocalHome(cfg),
+		"ocis":      Ocis(cfg),
+		"s3":        S3(cfg),
+		"s3ng":      S3NG(cfg),
+	}
+}

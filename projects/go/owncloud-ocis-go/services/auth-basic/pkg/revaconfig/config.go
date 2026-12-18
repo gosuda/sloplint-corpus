@@ -1,0 +1,89 @@
+package revaconfig
+
+import (
+	"github.com/owncloud/ocis/v2/services/auth-basic/pkg/config"
+)
+
+// AuthBasicConfigFromStruct will adapt an oCIS config struct into a reva mapstructure to start a reva service.
+func AuthBasicConfigFromStruct(cfg *config.Config) map[string]any {
+	rcfg := map[string]any{
+		"shared": map[string]any{
+			"jwt_secret":                cfg.TokenManager.JWTSecret,
+			"gatewaysvc":                cfg.Reva.Address,
+			"skip_user_groups_in_token": cfg.SkipUserGroupsInToken,
+			"grpc_client_options":       cfg.Reva.GetGRPCClientConfig(),
+		},
+		"grpc": map[string]any{
+			"network": cfg.GRPC.Protocol,
+			"address": cfg.GRPC.Addr,
+			"tls_settings": map[string]any{
+				"enabled":     cfg.GRPC.TLS.Enabled,
+				"certificate": cfg.GRPC.TLS.Cert,
+				"key":         cfg.GRPC.TLS.Key,
+			},
+			// TODO build services dynamically
+			"services": map[string]any{
+				"authprovider": map[string]any{
+					"auth_manager": cfg.AuthProvider,
+					"auth_managers": map[string]any{
+						"json": map[string]any{
+							"users": cfg.AuthProviders.JSON.File,
+						},
+						"ldap": ldapConfigFromString(cfg.AuthProviders.LDAP),
+					},
+				},
+			},
+			"interceptors": map[string]any{
+				"prometheus": map[string]any{
+					"namespace": "ocis",
+					"subsystem": "auth_basic",
+				},
+			},
+		},
+	}
+	return rcfg
+}
+
+func ldapConfigFromString(cfg config.LDAPProvider) map[string]any {
+	return map[string]any{
+		"uri":                     cfg.URI,
+		"cacert":                  cfg.CACert,
+		"insecure":                cfg.Insecure,
+		"bind_username":           cfg.BindDN,
+		"bind_password":           cfg.BindPassword,
+		"retry_max_count":         cfg.RetryMaxCount,
+		"retry_base_delay":        cfg.RetryBaseDelay,
+		"retry_max_delay":         cfg.RetryMaxDelay,
+		"user_base_dn":            cfg.UserBaseDN,
+		"group_base_dn":           cfg.GroupBaseDN,
+		"user_filter":             cfg.UserFilter,
+		"group_filter":            cfg.GroupFilter,
+		"user_scope":              cfg.UserScope,
+		"group_scope":             cfg.GroupScope,
+		"user_objectclass":        cfg.UserObjectClass,
+		"group_objectclass":       cfg.GroupObjectClass,
+		"login_attributes":        cfg.LoginAttributes,
+		"user_disable_mechanism":  cfg.DisableUserMechanism,
+		"user_enabled_property":   cfg.UserSchema.Enabled,
+		"group_local_disabled_dn": cfg.LdapDisabledUsersGroupDN,
+		"idp":                     cfg.IDP,
+		"pool_enabled":            cfg.PoolEnabled,
+		"pool_size":               cfg.PoolSize,
+		"pool_checkout_timeout":   cfg.PoolCheckoutTimeout,
+		"user_schema": map[string]any{
+			"id":              cfg.UserSchema.ID,
+			"idIsOctetString": cfg.UserSchema.IDIsOctetString,
+			"mail":            cfg.UserSchema.Mail,
+			"displayName":     cfg.UserSchema.DisplayName,
+			"userName":        cfg.UserSchema.Username,
+		},
+		"group_schema": map[string]any{
+			"id":              cfg.GroupSchema.ID,
+			"idIsOctetString": cfg.GroupSchema.IDIsOctetString,
+			"mail":            cfg.GroupSchema.Mail,
+			"displayName":     cfg.GroupSchema.DisplayName,
+			"groupName":       cfg.GroupSchema.Groupname,
+			"member":          cfg.GroupSchema.Member,
+		},
+	}
+}

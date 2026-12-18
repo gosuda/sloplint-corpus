@@ -1,0 +1,125 @@
+package testanalyze
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/dundee/gdu/v6/pkg/analyze"
+	"github.com/dundee/gdu/v6/pkg/fs"
+	"github.com/stretchr/testify/assert"
+)
+
+// Compile-time check that MockedAnalyzer implements analyze.Analyzer
+var _ analyze.Analyzer = (*MockedAnalyzer)(nil)
+
+func TestAnalyzeDir(t *testing.T) {
+	a := &MockedAnalyzer{}
+	result := a.AnalyzeDir(context.Background(), ".", analyze.Options{})
+
+	assert.NotNil(t, result)
+	assert.True(t, result.IsDir())
+	assert.Equal(t, "test_dir", result.GetName())
+	assert.Equal(t, int64(1e12+1), result.GetUsage())
+	assert.Equal(t, int64(1e12+2), result.GetSize())
+	assert.Equal(t, int64(12), result.GetItemCount())
+	assert.Equal(t,
+		time.Date(2021, 8, 27, 22, 23, 24, 0, time.UTC),
+		result.GetMtime().UTC(),
+	)
+
+	dir := result.(*analyze.Dir)
+	assert.Equal(t, ".", dir.BasePath)
+	assert.Len(t, dir.Files, 4)
+
+	// Verify children names and types
+	names := make([]string, len(dir.Files))
+	for i, f := range dir.Files {
+		names[i] = f.GetName()
+	}
+	assert.Equal(t, []string{"aaa", "bbb", "ccc", "ddd"}, names)
+
+	// Verify "aaa" is a dir with TB-range size
+	aaa := dir.Files[0]
+	assert.True(t, aaa.IsDir())
+	assert.Equal(t, int64(1e12+1), aaa.GetUsage())
+	assert.Equal(t, int64(1e12+2), aaa.GetSize())
+	assert.Equal(t, result, aaa.GetParent())
+	assert.Equal(t,
+		time.Date(2021, 8, 27, 22, 23, 27, 0, time.UTC),
+		aaa.GetMtime().UTC(),
+	)
+
+	// Verify "bbb" is a dir with GB-range size
+	bbb := dir.Files[1]
+	assert.True(t, bbb.IsDir())
+	assert.Equal(t, int64(1e9+1), bbb.GetUsage())
+	assert.Equal(t, int64(1e9+2), bbb.GetSize())
+	assert.Equal(t, result, bbb.GetParent())
+
+	// Verify "ccc" is a dir with MB-range size
+	ccc := dir.Files[2]
+	assert.True(t, ccc.IsDir())
+	assert.Equal(t, int64(1e6+1), ccc.GetUsage())
+	assert.Equal(t, int64(1e6+2), ccc.GetSize())
+	assert.Equal(t, result, ccc.GetParent())
+
+	// Verify "ddd" is a file with KB-range size
+	ddd := dir.Files[3]
+	assert.False(t, ddd.IsDir())
+	assert.Equal(t, int64(1e3+1), ddd.GetUsage())
+	assert.Equal(t, int64(1e3+2), ddd.GetSize())
+	assert.Equal(t, result, ddd.GetParent())
+}
+
+func TestGetProgress(t *testing.T) {
+	a := &MockedAnalyzer{}
+	progress := a.GetProgress()
+
+	assert.Equal(t, int64(0), progress.ItemCount)
+}
+
+func TestItemFromDirWithErr(t *testing.T) {
+	err := ItemFromDirWithErr(nil, nil)
+
+	assert.NotNil(t, err)
+	assert.Equal(t, "Failed", err.Error())
+}
+
+func TestItemFromDirWithSleep(t *testing.T) {
+	// Create a minimal dir + file structure for ItemFromDirWithSleep
+	dir := &analyze.Dir{
+		File: &analyze.File{
+			Name:  "parent",
+			Usage: 5000,
+			Size:  5000,
+		},
+		BasePath: t.TempDir(),
+	}
+	file := &analyze.File{
+		Name:   "child",
+		Usage:  1000,
+		Size:   1000,
+		Parent: dir,
+	}
+	dir.Files = fs.Files{file}
+
+	start := time.Now()
+	err := ItemFromDirWithSleep(dir, file)
+	elapsed := time.Since(start)
+
+	// Should take at least 500ms due to sleep
+	assert.GreaterOrEqual(t, elapsed.Milliseconds(), int64(500))
+	// os.RemoveAll returns nil for non-existent paths
+	assert.NoError(t, err)
+}
+
+func TestItemFromDirWithSleepAndErr(t *testing.T) {
+	start := time.Now()
+	err := ItemFromDirWithSleepAndErr(nil, nil)
+	elapsed := time.Since(start)
+
+	assert.NotNil(t, err)
+	assert.Equal(t, "Failed", err.Error())
+	assert.GreaterOrEqual(t, elapsed.Milliseconds(), int64(500))
+}

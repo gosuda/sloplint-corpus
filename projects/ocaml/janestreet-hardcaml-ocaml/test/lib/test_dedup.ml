@@ -1,0 +1,187 @@
+open Core
+open Hardcaml
+open Signal
+open Signal.Unoptimized
+
+let print_circuit c =
+  Circuit.signal_graph c
+  |> Signal_graph.iter ~f:(fun signal -> Signal.to_string signal |> Stdio.print_endline)
+;;
+
+let dedup outputs = Circuit.create_exn ~name:"test" outputs |> Dedup.deduplicate
+
+let%expect_test "simple" =
+  let v = of_string "1111" +: of_string "1111" in
+  let c = dedup [ output "out" v ] in
+  print_circuit c;
+  [%expect
+    {|
+    Wire[id:4 bits:4 names:out deps:3] -> 3
+    Op[id:3 bits:4 names: deps:1,1] = add
+    Const[id:1 bits:4 names: deps:] = 1111
+    |}];
+  let v =
+    of_string "1111"
+    +: of_string "1111"
+    +: of_string "1110"
+    +: (of_string "1111" +: of_string "1111")
+  in
+  let c = dedup [ output "out" v ] in
+  print_circuit c;
+  (* First addition is deduplicated with the last one. Also all constants are
+     deduplicated. *)
+  [%expect
+    {|
+    Wire[id:10 bits:4 names:out deps:9] -> 9
+    Op[id:9 bits:4 names: deps:8,3] = add
+    Op[id:8 bits:4 names: deps:3,4] = add
+    Op[id:3 bits:4 names: deps:1,1] = add
+    Const[id:1 bits:4 names: deps:] = 1111
+    Const[id:4 bits:4 names: deps:] = 1110
+    |}]
+;;
+
+let%expect_test "register" =
+  let clock = input "clock" 1 in
+  let v =
+    reg_fb
+      (Reg_spec.create () ~clock)
+      ~f:(fun x -> x +: of_string "1111")
+      ~enable:(of_string "1")
+      ~width:4
+  in
+  let c = dedup [ output "out" (v +: of_string "1111") ] in
+  print_circuit c;
+  (* Deduplication of the constant inside the register. Additionally we see that
+     deduplication inserts additional wires between registers and combinatorial logic. (we
+     could eliminate them in most cases, but let's keep them for simplicity)
+  *)
+  [%expect
+    {|
+    Wire[id:8 bits:4 names:out deps:5] -> 5
+    Op[id:5 bits:4 names: deps:4,1] = add
+    Wire[id:4 bits:4 names: deps:9] -> 9
+    Reg[id:9 bits:4 names: deps:6,2]
+    Wire[id:6 bits:4 names: deps:5] -> 5
+    Wire[id:2 bits:1 names:clock deps:] -> ()
+    Const[id:1 bits:4 names: deps:] = 1111
+    |}]
+;;
+
+let%expect_test "wires" =
+  let v = of_string "1100" in
+  let c = dedup [ output "out" (wireof (wireof (wireof (wireof v) -- "x"))) ] in
+  print_circuit c;
+  (* Unnamed wires are collapsed. *)
+  [%expect
+    {|
+    Wire[id:6 bits:4 names:out deps:3] -> 3
+    Wire[id:3 bits:4 names:x deps:1] -> 1
+    Const[id:1 bits:4 names: deps:] = 1100
+    |}]
+;;
+
+let%expect_test "memory" =
+  let clock = input "clock" 1 in
+  let v =
+    multiport_memory
+      ~name:"memory1"
+      16
+      ~write_ports:
+        [| { Write_port.write_clock = clock
+           ; write_address = of_string "1100"
+           ; write_enable = of_string "1"
+           ; write_data = of_string "1100"
+           }
+        |]
+      ~read_addresses:[| of_string "1011"; of_string "1011" |]
+  in
+  let read_val_1 = v.(0) in
+  let read_val_2 = v.(1) in
+  let c = dedup [ output "out" (read_val_1 +: read_val_2 +: of_string "1111") ] in
+  (* Deduplication of memory_read_port. Notice that Mem_read_port directly contains
+     Multiport_mem, not a wire to it and that Mem_read_port is also deduplicated. *)
+  print_circuit c;
+  [%expect
+    {|
+    Wire[id:15 bits:4 names:out deps:14] -> 14
+    Op[id:14 bits:4 names: deps:13,1] = add
+    Op[id:13 bits:4 names: deps:5,5] = add
+    Wire[id:5 bits:4 names: deps:4] -> 4
+    Mem_read_port[id:4 bits:4 names: deps:2,16]
+    Const[id:2 bits:4 names: deps:] = 1011
+    Multiport_mem[id:16 bits:4 names:memory1 deps:6,7,7,9]
+    Wire[id:6 bits:1 names:clock deps:] -> ()
+    Const[id:7 bits:4 names: deps:] = 1100
+    Const[id:9 bits:1 names: deps:] = 1
+    Const[id:1 bits:4 names: deps:] = 1111
+    |}]
+;;
+
+let trials = 500
+
+let%test_unit "registers/memories not eliminated" =
+  let num_registers c =
+    Circuit.signal_graph c |> Signal_graph.filter ~f:Signal.Type.is_reg |> List.length
+  in
+  let num_memories c =
+    Circuit.signal_graph c |> Signal_graph.filter ~f:Signal.Type.is_mem |> List.length
+  in
+  Quickcheck.test
+    ~trials
+    (Generator.gen_circuit ~allow_inputs:true ~depth:3)
+    ~f:(fun circuit ->
+      let circuit1 = Dedup.deduplicate circuit in
+      [%test_result: int] (num_registers circuit1) ~expect:(num_registers circuit);
+      [%test_result: int] (num_memories circuit1) ~expect:(num_memories circuit))
+;;
+
+let cycle_count = 10
+
+let cyclesim_eval inputs circuit =
+  let sim = Cyclesim.create circuit in
+  Cyclesim.reset sim;
+  let results = ref [] in
+  let out_port = Cyclesim.out_port sim "out" in
+  List.iter inputs ~f:(fun input_values ->
+    List.iter input_values ~f:(fun (name, value) -> Cyclesim.in_port sim name := value);
+    Cyclesim.cycle sim;
+    results := !out_port :: !results);
+  !results |> List.rev
+;;
+
+let gen_circuit_and_inputs =
+  let open Quickcheck.Let_syntax in
+  let%bind circuit = Generator.gen_circuit ~allow_inputs:true ~depth:3 in
+  let%map inputs =
+    Quickcheck.Generator.list_with_length cycle_count (Generator.gen_input_data circuit)
+  in
+  circuit, inputs
+;;
+
+let%test_unit "sufficient portion of generated circuits is not just constant outputs." =
+  let random = Splittable_random.create (Base.Random.State.make [| 0x3eadbeef |]) in
+  let number_of_circuits = 1_000 in
+  let results =
+    List.init number_of_circuits ~f:(fun _ ->
+      let circuit, inputs =
+        Base_quickcheck.Generator.generate gen_circuit_and_inputs ~size:1000 ~random
+      in
+      let bits = cyclesim_eval inputs circuit in
+      bits)
+  in
+  let number_of_entries_that_are_not_just_constant_outputs =
+    List.count results ~f:(fun bits ->
+      let hd = List.hd_exn bits in
+      List.exists bits ~f:(fun arg -> not (Bits.equal hd arg)))
+  in
+  assert (number_of_entries_that_are_not_just_constant_outputs * 3 > number_of_circuits)
+;;
+
+let%test_unit "behaviour is preserved" =
+  Quickcheck.test ~trials gen_circuit_and_inputs ~f:(fun (circuit, inputs) ->
+    let circuit1 = Dedup.deduplicate circuit in
+    let result = cyclesim_eval inputs circuit in
+    let result1 = cyclesim_eval inputs circuit1 in
+    [%test_result: Bits.t list] result1 ~expect:result)
+;;

@@ -1,0 +1,995 @@
+const std = @import("std");
+const vaxis = @import("../main.zig");
+const uucode = @import("uucode");
+
+const testing = std.testing;
+
+const assert = std.debug.assert;
+
+const Allocator = std.mem.Allocator;
+
+pub const App = @import("App.zig");
+
+// Widgets
+pub const Border = @import("Border.zig");
+pub const Button = @import("Button.zig");
+pub const Center = @import("Center.zig");
+pub const FlexColumn = @import("FlexColumn.zig");
+pub const FlexRow = @import("FlexRow.zig");
+pub const ListView = @import("ListView.zig");
+pub const Padding = @import("Padding.zig");
+pub const RichText = @import("RichText.zig");
+pub const ScrollView = @import("ScrollView.zig");
+pub const ScrollBars = @import("ScrollBars.zig");
+pub const SizedBox = @import("SizedBox.zig");
+pub const SplitView = @import("SplitView.zig");
+pub const Spinner = @import("Spinner.zig");
+pub const Text = @import("Text.zig");
+pub const TextField = @import("TextField.zig");
+
+pub const CommandList = std.ArrayList(Command);
+
+pub const UserEvent = struct {
+    name: []const u8,
+    data: ?*const anyopaque = null,
+};
+
+pub const Event = union(enum) {
+    key_press: vaxis.Key,
+    key_release: vaxis.Key,
+    mouse: vaxis.Mouse,
+    focus_in, // window has gained focus
+    focus_out, // window has lost focus
+    paste: []const u8, // bracketed paste, valid only while the event is handled
+    clipboard: vaxis.clipboard.Contents, // the reply to a clipboard read, valid only while the event is handled
+    color_report: vaxis.Color.Report, // osc 4, 10, 11, 12 response
+    color_scheme: vaxis.Color.Scheme, // light / dark OS theme changes
+    winsize: vaxis.Winsize, // the window size has changed. This event is always sent when the loop is started
+    app: UserEvent, // A custom event from the app
+    tick, // An event from a Tick command
+    init, // sent when the application starts
+    mouse_leave, // The mouse has left the widget
+    mouse_enter, // The mouse has entered the widget
+    clipboard_write: vaxis.clipboard.WriteStatus, // the terminal's reply to a clipboard write
+};
+
+fn dupeClipboardItem(alloc: Allocator, item: vaxis.clipboard.Item) Allocator.Error!vaxis.clipboard.Item {
+    const mime = try alloc.dupe(u8, item.mime);
+    errdefer alloc.free(mime);
+    const data = try alloc.dupe(u8, item.data);
+    errdefer alloc.free(data);
+    const aliases = try alloc.alloc([]const u8, item.aliases.len);
+    var len: usize = 0;
+    errdefer {
+        for (aliases[0..len]) |alias| alloc.free(alias);
+        alloc.free(aliases);
+    }
+    for (item.aliases) |alias| {
+        aliases[len] = try alloc.dupe(u8, alias);
+        len += 1;
+    }
+    return .{ .mime = mime, .data = data, .aliases = aliases };
+}
+
+/// Frees the content of a copy_to_clipboard command
+pub fn freeClipboardCopy(alloc: Allocator, content: vaxis.clipboard.Copy) void {
+    switch (content) {
+        .text => |text| alloc.free(text),
+        .mime => |copy| {
+            for (copy.items) |item| freeClipboardItem(alloc, item);
+            alloc.free(copy.items);
+        },
+    }
+}
+
+fn freeClipboardItem(alloc: Allocator, item: vaxis.clipboard.Item) void {
+    alloc.free(item.mime);
+    alloc.free(item.data);
+    for (item.aliases) |alias| alloc.free(alias);
+    alloc.free(item.aliases);
+}
+
+pub const Tick = struct {
+    deadline: std.Io.Timestamp,
+    widget: Widget,
+
+    pub fn lessThan(_: void, lhs: Tick, rhs: Tick) bool {
+        return lhs.deadline.nanoseconds > rhs.deadline.nanoseconds;
+    }
+
+    pub fn in(io: std.Io, ms: u32, widget: Widget) Command {
+        const now: std.Io.Timestamp = .now(io, .awake);
+        const deadline = now.addDuration(.fromMilliseconds(ms));
+        return .{
+            .tick = .{
+                .deadline = deadline,
+                .widget = widget,
+            },
+        };
+    }
+};
+
+pub const Command = union(enum) {
+    /// Callback the event with a tick event at the specified deadlline
+    tick: Tick,
+    /// Change the mouse shape. This also has an implicit redraw
+    set_mouse_shape: vaxis.Mouse.Shape,
+    /// Request that this widget receives focus
+    request_focus: Widget,
+
+    /// Copy to the host clipboard with Vaxis.copyToSystemClipboard. App frees
+    /// the content with freeClipboardCopy, so build it with copyToClipboard
+    /// or copyItems.
+    copy_to_clipboard: vaxis.clipboard.Copy,
+
+    /// Set the title of the terminal
+    set_title: []const u8,
+
+    /// Queue a refresh of the entire screen. Implicitly sets redraw
+    queue_refresh,
+
+    /// Send a system notification
+    notify: struct {
+        title: ?[]const u8,
+        body: []const u8,
+    },
+
+    query_color: vaxis.Cell.Color.Kind,
+};
+
+pub const EventContext = struct {
+    phase: Phase = .at_target,
+    io: std.Io,
+    alloc: Allocator,
+    cmds: CommandList,
+
+    /// The event was handled, do not pass it on
+    consume_event: bool = false,
+    /// Tells the event loop to redraw the UI
+    redraw: bool = true,
+    /// Quit the application
+    quit: bool = false,
+
+    pub const Phase = enum {
+        capturing,
+        at_target,
+        bubbling,
+    };
+
+    pub fn addCmd(self: *EventContext, cmd: Command) Allocator.Error!void {
+        try self.cmds.append(self.alloc, cmd);
+        switch (cmd) {
+            .set_mouse_shape, .queue_refresh => self.redraw = true,
+            else => {},
+        }
+    }
+
+    pub fn tick(self: *EventContext, ms: u32, widget: Widget) Allocator.Error!void {
+        try self.addCmd(Tick.in(self.io, ms, widget));
+    }
+
+    pub fn consumeAndRedraw(self: *EventContext) void {
+        self.consume_event = true;
+        self.redraw = true;
+    }
+
+    pub fn consumeEvent(self: *EventContext) void {
+        self.consume_event = true;
+    }
+
+    pub fn setMouseShape(self: *EventContext, shape: vaxis.Mouse.Shape) Allocator.Error!void {
+        try self.addCmd(.{ .set_mouse_shape = shape });
+    }
+
+    pub fn requestFocus(self: *EventContext, widget: Widget) Allocator.Error!void {
+        try self.addCmd(.{ .request_focus = widget });
+    }
+
+    /// Copy content to clipboard as plain text, with OSC 52.
+    /// content is duplicated using self.alloc.
+    /// Caller retains ownership of their copy of content.
+    pub fn copyToClipboard(self: *EventContext, content: []const u8) Allocator.Error!void {
+        const text = try self.alloc.dupe(u8, content);
+        errdefer self.alloc.free(text);
+        try self.addCmd(.{ .copy_to_clipboard = .{ .text = text } });
+    }
+
+    /// Copy items to the clipboard, one for each MIME type. The terminal
+    /// gets all of them when it supports the kitty clipboard protocol, and
+    /// the text/plain item otherwise.
+    /// items are duplicated using self.alloc.
+    /// Caller retains ownership of their copy of items.
+    pub fn copyItems(self: *EventContext, items: []const vaxis.clipboard.Item) Allocator.Error!void {
+        const owned = try self.alloc.alloc(vaxis.clipboard.Item, items.len);
+        var len: usize = 0;
+        errdefer {
+            for (owned[0..len]) |item| freeClipboardItem(self.alloc, item);
+            self.alloc.free(owned);
+        }
+        for (items) |item| {
+            owned[len] = try dupeClipboardItem(self.alloc, item);
+            len += 1;
+        }
+        try self.addCmd(.{ .copy_to_clipboard = .{ .mime = .{ .items = owned } } });
+    }
+
+    /// Set window title.
+    /// title is duplicated using self.alloc.
+    /// Caller retains ownership of their copy of title.
+    pub fn setTitle(self: *EventContext, title: []const u8) Allocator.Error!void {
+        try self.addCmd(.{ .set_title = try self.alloc.dupe(u8, title) });
+    }
+
+    pub fn queueRefresh(self: *EventContext) Allocator.Error!void {
+        try self.addCmd(.queue_refresh);
+    }
+
+    /// Send a system notification. This function dupes title and body using it's own allocator.
+    /// They will be freed once the notification has been sent
+    pub fn sendNotification(
+        self: *EventContext,
+        maybe_title: ?[]const u8,
+        body: []const u8,
+    ) Allocator.Error!void {
+        const alloc = self.alloc;
+        if (maybe_title) |title| {
+            return self.addCmd(.{ .notify = .{
+                .title = try alloc.dupe(u8, title),
+                .body = try alloc.dupe(u8, body),
+            } });
+        }
+        return self.addCmd(.{ .notify = .{
+            .title = null,
+            .body = try alloc.dupe(u8, body),
+        } });
+    }
+
+    pub fn queryColor(self: *EventContext, kind: vaxis.Cell.Color.Kind) Allocator.Error!void {
+        try self.addCmd(.{ .query_color = kind });
+    }
+};
+
+pub const DrawContext = struct {
+    // Allocator backed by an arena. Widgets do not need to free their own resources, they will be
+    // freed after rendering
+    arena: std.mem.Allocator,
+    // Constraints
+    min: Size,
+    max: MaxSize,
+
+    // Size of a single cell, in pixels
+    cell_size: Size,
+
+    // Unicode stuff
+    var width_method: vaxis.gwidth.Method = .unicode;
+
+    pub fn init(method: vaxis.gwidth.Method) void {
+        DrawContext.width_method = method;
+    }
+
+    /// The terminal width method used by stringWidth.
+    pub fn widthMethod(_: DrawContext) vaxis.gwidth.Method {
+        return DrawContext.width_method;
+    }
+
+    pub fn stringWidth(self: DrawContext, str: []const u8) usize {
+        return vaxis.gwidth.gwidth(str, self.widthMethod());
+    }
+
+    pub fn graphemeIterator(_: DrawContext, str: []const u8) vaxis.unicode.GraphemeIterator {
+        return vaxis.unicode.graphemeIterator(str);
+    }
+
+    pub fn withConstraints(self: DrawContext, min: Size, max: MaxSize) DrawContext {
+        return .{
+            .arena = self.arena,
+            .min = min,
+            .max = max,
+            .cell_size = self.cell_size,
+        };
+    }
+};
+
+pub const Size = struct {
+    width: u16 = 0,
+    height: u16 = 0,
+};
+
+pub const MaxSize = struct {
+    width: ?u16 = null,
+    height: ?u16 = null,
+
+    /// Returns true if the row would fall outside of this height. A null height value is infinite
+    /// and always returns false
+    pub fn outsideHeight(self: MaxSize, row: u16) bool {
+        const max = self.height orelse return false;
+        return row >= max;
+    }
+
+    /// Returns true if the col would fall outside of this width. A null width value is infinite
+    /// and always returns false
+    pub fn outsideWidth(self: MaxSize, col: u16) bool {
+        const max = self.width orelse return false;
+        return col >= max;
+    }
+
+    /// Asserts that neither height nor width are null
+    pub fn size(self: MaxSize) Size {
+        assert(self.width != null);
+        assert(self.height != null);
+        return .{
+            .width = self.width.?,
+            .height = self.height.?,
+        };
+    }
+
+    pub fn fromSize(other: Size) MaxSize {
+        return .{
+            .width = other.width,
+            .height = other.height,
+        };
+    }
+};
+
+/// The Widget interface
+pub const Widget = struct {
+    userdata: *anyopaque,
+    captureHandler: ?*const fn (userdata: *anyopaque, ctx: *EventContext, event: Event) anyerror!void = null,
+    eventHandler: ?*const fn (userdata: *anyopaque, ctx: *EventContext, event: Event) anyerror!void = null,
+    drawFn: *const fn (userdata: *anyopaque, ctx: DrawContext) Allocator.Error!Surface,
+    /// Returns the size `drawFn` would return. Null means `measure` draws to find the size.
+    measureFn: ?*const fn (userdata: *anyopaque, ctx: DrawContext) Allocator.Error!Size = null,
+
+    pub fn captureEvent(self: Widget, ctx: *EventContext, event: Event) anyerror!void {
+        if (self.captureHandler) |handle| {
+            return handle(self.userdata, ctx, event);
+        }
+    }
+
+    pub fn handleEvent(self: Widget, ctx: *EventContext, event: Event) anyerror!void {
+        if (self.eventHandler) |handle| {
+            return handle(self.userdata, ctx, event);
+        }
+    }
+
+    pub fn draw(self: Widget, ctx: DrawContext) Allocator.Error!Surface {
+        return self.drawFn(self.userdata, ctx);
+    }
+
+    /// The size `draw` returns for `ctx`.
+    pub fn measure(self: Widget, ctx: DrawContext) Allocator.Error!Size {
+        if (self.measureFn) |measure_fn| return measure_fn(self.userdata, ctx);
+        return (try self.draw(ctx)).size;
+    }
+
+    /// Fails unless `measure` returns the size of the surface `draw` returns for `ctx`.
+    pub fn expectMeasureMatchesDraw(self: Widget, ctx: DrawContext) !void {
+        const drawn = try self.draw(ctx);
+        try std.testing.expectEqual(drawn.size, try self.measure(ctx));
+    }
+
+    /// Returns true if the Widgets point to the same widget instance. To be considered the same,
+    /// the userdata and drawFn fields must point to the same values in both widgets
+    pub fn eql(self: Widget, other: Widget) bool {
+        return @intFromPtr(self.userdata) == @intFromPtr(other.userdata) and
+            @intFromPtr(self.drawFn) == @intFromPtr(other.drawFn);
+    }
+};
+
+pub const FlexItem = struct {
+    widget: Widget,
+    /// A value of zero means the child will have it's inherent size. Any value greater than zero
+    /// and the remaining space will be proportioned to each item
+    flex: u8 = 1,
+
+    pub fn init(child: Widget, flex: u8) FlexItem {
+        return .{ .widget = child, .flex = flex };
+    }
+};
+
+pub const Point = struct {
+    row: u16,
+    col: u16,
+};
+
+pub const RelativePoint = struct {
+    row: i17,
+    col: i17,
+};
+
+/// Result of a hit test
+pub const HitResult = struct {
+    local: Point,
+    widget: Widget,
+};
+
+pub const CursorState = struct {
+    /// Local coordinates
+    row: u16,
+    /// Local coordinates
+    col: u16,
+    shape: vaxis.Cell.CursorShape = .default,
+};
+
+pub const Surface = struct {
+    /// Size of this surface
+    size: Size,
+    /// The widget this surface belongs to
+    widget: Widget,
+
+    /// Cursor state
+    cursor: ?CursorState = null,
+
+    /// Secondary cursors in local coordinates
+    secondary_cursors: []const vaxis.Screen.SecondaryCursor = &.{},
+
+    /// Contents of this surface. Must be len == 0 or  len == size.width * size.height
+    buffer: []vaxis.Cell,
+
+    children: []SubSurface,
+
+    pub fn empty(widget: Widget) Surface {
+        return .{
+            .size = .{},
+            .widget = widget,
+            .buffer = &.{},
+            .children = &.{},
+        };
+    }
+
+    /// Creates a slice of vaxis.Cell's equal to size.width * size.height
+    pub fn createBuffer(allocator: Allocator, size: Size) Allocator.Error![]vaxis.Cell {
+        const buffer = try allocator.alloc(vaxis.Cell, @as(usize, size.width) * size.height);
+        @memset(buffer, .{ .default = true });
+        return buffer;
+    }
+
+    pub fn init(allocator: Allocator, widget: Widget, size: Size) Allocator.Error!Surface {
+        return .{
+            .size = size,
+            .widget = widget,
+            .buffer = try Surface.createBuffer(allocator, size),
+            .children = &.{},
+        };
+    }
+
+    pub fn initWithChildren(
+        allocator: Allocator,
+        widget: Widget,
+        size: Size,
+        children: []SubSurface,
+    ) Allocator.Error!Surface {
+        return .{
+            .size = size,
+            .widget = widget,
+            .buffer = try Surface.createBuffer(allocator, size),
+            .children = children,
+        };
+    }
+
+    /// Draw directly into this surface's cells. A container without cells
+    /// yields an empty window. Cursor changes stay on the scratch screen.
+    /// To show secondary cursors, set `secondary_cursors` instead.
+    /// Keep the buffer and scratch screen alive while using the window or
+    /// its children. Do not deinit the scratch screen or free its buffer.
+    pub fn window(self: Surface, ctx: DrawContext, screen: *vaxis.Screen) vaxis.Window {
+        const count = @as(usize, self.size.width) * self.size.height;
+        assert(self.buffer.len == 0 or self.buffer.len == count);
+        const size: Size = if (self.buffer.len == count) self.size else .{};
+        screen.* = .{
+            .width = size.width,
+            .height = size.height,
+            .width_method = ctx.widthMethod(),
+            .buf = self.buffer,
+        };
+        return .{
+            .x_off = 0,
+            .y_off = 0,
+            .parent_x_off = 0,
+            .parent_y_off = 0,
+            .width = size.width,
+            .height = size.height,
+            .screen = screen,
+        };
+    }
+
+    pub fn writeCell(self: Surface, col: u16, row: u16, cell: vaxis.Cell) void {
+        if (self.size.width <= col) return;
+        if (self.size.height <= row) return;
+        const i = (@as(usize, row) * self.size.width) + col;
+        assert(i < self.buffer.len);
+        self.buffer[i] = cell;
+    }
+
+    pub fn readCell(self: Surface, col: usize, row: usize) vaxis.Cell {
+        assert(col < self.size.width and row < self.size.height);
+        const i = (row * self.size.width) + col;
+        assert(i < self.buffer.len);
+        return self.buffer[i];
+    }
+
+    /// Creates a new surface of the same width, with the buffer trimmed to a given height
+    pub fn trimHeight(self: Surface, height: u16) Surface {
+        assert(height <= self.size.height);
+        var trimmed = self;
+        trimmed.size.height = height;
+        if (self.buffer.len != 0)
+            trimmed.buffer = self.buffer[0 .. @as(usize, self.size.width) * height];
+        if (self.cursor) |cursor| {
+            if (cursor.row >= height) trimmed.cursor = null;
+        }
+        return trimmed;
+    }
+
+    /// Walks the Surface tree to produce a list of all widgets that intersect Point. Point will
+    /// always be translated to local Surface coordinates. Asserts that this Surface does contain Point
+    pub fn hitTest(self: Surface, allocator: Allocator, list: *std.ArrayList(HitResult), point: Point) Allocator.Error!void {
+        assert(point.col < self.size.width and point.row < self.size.height);
+        // Add this widget to the hit list if it has an event or capture handler
+        if (self.widget.eventHandler != null or self.widget.captureHandler != null)
+            try list.append(allocator, .{ .local = point, .widget = self.widget });
+        for (self.children) |child| {
+            if (!child.containsPoint(point)) continue;
+            const child_point: Point = .{
+                .row = @intCast(point.row - child.origin.row),
+                .col = @intCast(point.col - child.origin.col),
+            };
+            try child.surface.hitTest(allocator, list, child_point);
+        }
+    }
+
+    /// Copies all cells from Surface to Window
+    pub fn render(self: Surface, win: vaxis.Window, focused: Widget) void {
+        // render self first
+        if (self.buffer.len > 0) {
+            assert(self.buffer.len == @as(usize, self.size.width) * self.size.height);
+            // Copy the rows and columns that Window.writeCell would keep, a row at a time.
+            const screen = win.screen;
+            const x_off: i32 = win.x_off;
+            const y_off: i32 = win.y_off;
+            const first_row: i32 = @max(0, -y_off, -@as(i32, win.parent_y_off));
+            const end_row: i32 = @min(self.size.height, win.height, @as(i32, screen.height) - y_off);
+            const first_col: i32 = @max(0, -x_off, -@as(i32, win.parent_x_off));
+            const end_col: i32 = @min(self.size.width, win.width, @as(i32, screen.width) - x_off);
+            if (first_col < end_col) {
+                const cols: usize = @intCast(end_col - first_col);
+                var row = first_row;
+                while (row < end_row) : (row += 1) {
+                    const from = @as(usize, @intCast(row)) * self.size.width + @as(usize, @intCast(first_col));
+                    const to = @as(usize, @intCast(row + y_off)) * screen.width + @as(usize, @intCast(first_col + x_off));
+                    @memcpy(screen.buf[to..][0..cols], self.buffer[from..][0..cols]);
+                }
+            }
+        }
+
+        if (self.cursor) |cursor| {
+            if (self.widget.eql(focused)) {
+                win.showCursor(cursor.col, cursor.row);
+                win.setCursorShape(cursor.shape);
+            }
+        }
+
+        // Sort children by z-index. Insertion sort needs no buffer and makes one pass over children
+        // that are already in order.
+        if (self.children.len > 1)
+            std.sort.insertion(SubSurface, self.children, {}, SubSurface.lessThan);
+
+        for (self.children) |child|
+            child.surface.render(child.window(win), focused);
+    }
+
+    /// Adds the secondary cursors of this surface and its children to the window's screen.
+    /// `alloc` must be the allocator passed to `Vaxis.resize`.
+    pub fn renderSecondaryCursors(self: Surface, alloc: Allocator, win: vaxis.Window) Allocator.Error!void {
+        for (self.secondary_cursors) |cursor|
+            try win.showSecondaryCursor(alloc, cursor.col, cursor.row, cursor.shape);
+        for (self.children) |child|
+            try child.surface.renderSecondaryCursors(alloc, child.window(win));
+    }
+
+    /// Returns true if the surface satisfies a set of constraints
+    pub fn satisfiesConstraints(self: Surface, min: Size, max: Size) bool {
+        return self.size.width < max.width and
+            self.size.width > min.width and
+            self.size.height < max.height and
+            self.size.height > min.height;
+    }
+};
+
+pub const SubSurface = struct {
+    /// Origin relative to parent
+    origin: RelativePoint,
+    /// This surface
+    surface: Surface,
+    /// z-index relative to siblings
+    z_index: u8 = 0,
+
+    pub fn lessThan(_: void, lhs: SubSurface, rhs: SubSurface) bool {
+        return lhs.z_index < rhs.z_index;
+    }
+
+    /// Returns true if this SubSurface contains Point. Point must be in parent local units
+    pub fn containsPoint(self: SubSurface, point: Point) bool {
+        return point.col >= self.origin.col and
+            point.row >= self.origin.row and
+            point.col < (self.origin.col + self.surface.size.width) and
+            point.row < (self.origin.row + self.surface.size.height);
+    }
+
+    fn window(self: SubSurface, parent: vaxis.Window) vaxis.Window {
+        return parent.child(.{
+            .x_off = @intCast(self.origin.col),
+            .y_off = @intCast(self.origin.row),
+            .width = @intCast(self.surface.size.width),
+            .height = @intCast(self.surface.size.height),
+        });
+    }
+};
+
+test {
+    std.testing.refAllDecls(@This());
+}
+
+test "SubSurface: containsPoint" {
+    const surf: SubSurface = .{
+        .origin = .{ .row = 2, .col = 2 },
+        .surface = .{
+            .size = .{ .width = 10, .height = 10 },
+            .widget = undefined,
+            .children = &.{},
+            .buffer = &.{},
+        },
+        .z_index = 0,
+    };
+
+    try testing.expect(surf.containsPoint(.{ .row = 2, .col = 2 }));
+    try testing.expect(surf.containsPoint(.{ .row = 3, .col = 3 }));
+    try testing.expect(surf.containsPoint(.{ .row = 11, .col = 11 }));
+
+    try testing.expect(!surf.containsPoint(.{ .row = 1, .col = 1 }));
+    try testing.expect(!surf.containsPoint(.{ .row = 12, .col = 12 }));
+    try testing.expect(!surf.containsPoint(.{ .row = 2, .col = 12 }));
+    try testing.expect(!surf.containsPoint(.{ .row = 12, .col = 2 }));
+}
+
+test "Widget: measure matches draw" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    DrawContext.init(.unicode);
+
+    const text: Text = .{ .text = "a few words\tto wrap, with 世界" };
+    const rich: RichText = .{ .text = &.{ .{ .text = "rich text " }, .{ .text = "in two spans" } } };
+    const padding: Padding = .{ .child = text.widget(), .padding = .{ .left = 1, .right = 2, .top = 1, .bottom = 1 } };
+    const sized: SizedBox = .{ .child = rich.widget(), .size = .{ .width = 6, .height = 3 } };
+    const center: Center = .{ .child = text.widget() };
+    const border: Border = .{ .child = padding.widget() };
+    const framed: Border = .{ .child = rich.widget() };
+    const column: FlexColumn = .{ .children = &.{ .{ .widget = text.widget() }, .{ .widget = framed.widget(), .flex = 1 } } };
+    const row: FlexRow = .{ .children = &.{ .{ .widget = text.widget() }, .{ .widget = rich.widget(), .flex = 1 } } };
+    var drawn_only = padding.widget();
+    drawn_only.measureFn = null;
+
+    const bounded = [_]Widget{
+        text.widget(),
+        rich.widget(),
+        padding.widget(),
+        sized.widget(),
+        center.widget(),
+        border.widget(),
+        column.widget(),
+        row.widget(),
+        drawn_only,
+    };
+    for ([_]u16{ 1, 5, 12, 40 }) |width| {
+        for ([_]u16{ 1, 4, 20 }) |height| {
+            for (bounded) |widget| try widget.expectMeasureMatchesDraw(.{
+                .arena = arena.allocator(),
+                .min = .{},
+                .max = .{ .width = width, .height = height },
+                .cell_size = .{ .width = 10, .height = 20 },
+            });
+        }
+        for ([_]Widget{ text.widget(), rich.widget(), sized.widget(), framed.widget() }) |widget| {
+            try widget.expectMeasureMatchesDraw(.{
+                .arena = arena.allocator(),
+                .min = .{ .width = 2, .height = 2 },
+                .max = .{ .width = width, .height = null },
+                .cell_size = .{ .width = 10, .height = 20 },
+            });
+        }
+    }
+}
+
+test "refAllDecls" {
+    std.testing.refAllDecls(@This());
+}
+
+test "trimHeight keeps visible cursors and supports surfaces without cells" {
+    var surface = Surface.empty(undefined);
+    surface.size = .{ .width = 2, .height = 3 };
+    surface.cursor = .{ .row = 1, .col = 0 };
+    try testing.expectEqual(surface.cursor, surface.trimHeight(2).cursor);
+    try testing.expectEqual(null, surface.trimHeight(1).cursor);
+    try testing.expectEqual(0, surface.trimHeight(1).buffer.len);
+}
+
+test "Surface.window borrows cells and clips child writes" {
+    var cells: [6]vaxis.Cell = @splat(.{});
+    var surface: Surface = .{
+        .size = .{ .width = 3, .height = 2 },
+        .widget = undefined,
+        .buffer = &cells,
+        .children = &.{},
+    };
+    surface.writeCell(0, 0, .{ .char = .{ .grapheme = "a" } });
+    var screen: vaxis.Screen = undefined;
+
+    const ctx: DrawContext = .{ .arena = testing.allocator, .min = .{}, .max = .{}, .cell_size = .{} };
+
+    const previous = ctx.widthMethod();
+    defer DrawContext.init(previous);
+
+    DrawContext.init(.unicode);
+    const win = surface.window(ctx, &screen);
+    try testing.expectEqualStrings("a", win.readCell(0, 0).?.char.grapheme);
+    try testing.expectEqual(vaxis.gwidth.Method.unicode, win.screen.width_method);
+    const child = win.child(.{ .x_off = 1, .y_off = 1, .width = 1 });
+    child.writeCell(0, 0, .{ .char = .{ .grapheme = "b" } });
+    child.writeCell(1, 0, .{ .char = .{ .grapheme = "c" } });
+    try testing.expectEqualStrings("b", surface.readCell(1, 1).char.grapheme);
+    try testing.expectEqualDeep(vaxis.Cell{}, surface.readCell(2, 1));
+
+    surface.buffer = &.{};
+
+    DrawContext.init(.wcwidth);
+    const empty = surface.window(ctx, &screen);
+    empty.writeCell(0, 0, .{});
+    try testing.expect(empty.readCell(0, 0) == null);
+
+    surface.size.height = 0;
+    DrawContext.init(.unicode);
+    const flat = surface.window(ctx, &screen);
+    try testing.expectEqual(surface.size.width, flat.width);
+    try testing.expectEqual(0, flat.height);
+}
+
+test "Surface: satisfiesConstraints" {
+    const surf: Surface = .{
+        .size = .{ .width = 10, .height = 10 },
+        .widget = undefined,
+        .children = &.{},
+        .buffer = &.{},
+    };
+
+    try testing.expect(surf.satisfiesConstraints(.{ .width = 1, .height = 1 }, .{ .width = 20, .height = 20 }));
+    try testing.expect(!surf.satisfiesConstraints(.{ .width = 10, .height = 10 }, .{ .width = 20, .height = 20 }));
+    try testing.expect(!surf.satisfiesConstraints(.{ .width = 1, .height = 1 }, .{ .width = 10, .height = 10 }));
+}
+
+test "All widgets have a doctest and refAllDecls test" {
+    const io = std.testing.io;
+    // This test goes through every file in src/ and checks that it has a doctest (the filename
+    // stripped of ".zig" matches a test name) and a test called "refAllDecls". It makes no
+    // guarantees about the quality of the test, but it does ensure it exists which at least makes
+    // it easy to fail CI early, or spot bad tests vs non-existant tests
+    const excludes = &[_][]const u8{ "vxfw.zig", "App.zig" };
+
+    var cwd = try std.Io.Dir.cwd().openDir(io, "./src/vxfw", .{ .iterate = true });
+    var iter = cwd.iterate();
+    defer cwd.close(io);
+    outer: while (try iter.next(io)) |file| {
+        if (file.kind != .file) continue;
+        for (excludes) |ex| if (std.mem.eql(u8, ex, file.name)) continue :outer;
+
+        const container_name = if (std.mem.lastIndexOf(u8, file.name, ".zig")) |idx|
+            file.name[0..idx]
+        else
+            continue;
+        const data = try cwd.readFileAllocOptions(io, file.name, std.testing.allocator, .limited(10_000_000), .of(u8), 0x00);
+        defer std.testing.allocator.free(data);
+        var ast = try std.zig.Ast.parse(std.testing.allocator, data, .{});
+        defer ast.deinit(std.testing.allocator);
+
+        var has_doctest: bool = false;
+        var has_refAllDecls: bool = false;
+        for (ast.rootDecls()) |root_decl| {
+            const decl = ast.nodes.get(@backingInt(root_decl));
+            switch (decl.tag) {
+                .test_decl => {
+                    const test_name = ast.tokenSlice(decl.main_token + 1);
+                    if (std.mem.eql(u8, "\"refAllDecls\"", test_name))
+                        has_refAllDecls = true
+                    else if (std.mem.eql(u8, container_name, test_name))
+                        has_doctest = true;
+                },
+                else => continue,
+            }
+        }
+        if (!has_doctest) {
+            std.log.err("file {s} has no doctest", .{file.name});
+            return error.TestExpectedDoctest;
+        }
+        if (!has_refAllDecls) {
+            std.log.err("file {s} has no 'refAllDecls' test", .{file.name});
+            return error.TestExpectedRefAllDecls;
+        }
+    }
+}
+
+test "Surface: render draws children in z-index order" {
+    var env_map = try std.testing.environ.createMap(testing.allocator);
+    defer env_map.deinit();
+    var vx = try vaxis.init(testing.io, testing.allocator, &env_map, .{});
+    var writer: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer writer.deinit();
+    defer vx.deinit(testing.allocator, &writer.writer);
+    try vx.resize(testing.allocator, &writer.writer, .{ .rows = 1, .cols = 1, .x_pixel = 0, .y_pixel = 0 });
+
+    var top = [_]vaxis.Cell{.{ .char = .{ .grapheme = "a", .width = 1 } }};
+    var bottom = [_]vaxis.Cell{.{ .char = .{ .grapheme = "b", .width = 1 } }};
+    const size: Size = .{ .width = 1, .height = 1 };
+    var children = [_]SubSurface{
+        .{ .origin = .{ .row = 0, .col = 0 }, .z_index = 1, .surface = .{ .size = size, .widget = undefined, .buffer = &top, .children = &.{} } },
+        .{ .origin = .{ .row = 0, .col = 0 }, .surface = .{ .size = size, .widget = undefined, .buffer = &bottom, .children = &.{} } },
+    };
+    const root: Surface = .{ .size = size, .widget = undefined, .buffer = &.{}, .children = &children };
+    root.render(vx.window(), .{ .userdata = undefined, .drawFn = undefined });
+    try testing.expectEqualStrings("a", vx.window().readCell(0, 0).?.char.grapheme);
+}
+
+test "Surface: render clips to the window like writeCell" {
+    const graphemes = [_][]const u8{ "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l" };
+    var cells: [12]vaxis.Cell = undefined;
+    for (&cells, graphemes, 0..) |*cell, grapheme, i| cell.* = .{
+        .char = .{ .grapheme = grapheme, .width = 1 },
+        .style = .{ .fg = .{ .index = @intCast(i) }, .bold = i % 2 == 0 },
+        .link = .{ .uri = if (i % 3 == 0) "https://example.com" else "" },
+    };
+    const surface: Surface = .{ .size = .{ .width = 4, .height = 3 }, .widget = undefined, .buffer = &cells, .children = &.{} };
+    const winsize: vaxis.Winsize = .{ .rows = 5, .cols = 6, .x_pixel = 0, .y_pixel = 0 };
+    var screen = try vaxis.Screen.init(testing.allocator, winsize);
+    defer screen.deinit(testing.allocator);
+    var want = try vaxis.Screen.init(testing.allocator, winsize);
+    defer want.deinit(testing.allocator);
+    const root: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = 6, .height = 5, .screen = &screen };
+
+    var wins: std.ArrayList(vaxis.Window) = .empty;
+    defer wins.deinit(testing.allocator);
+    var parent_off: i17 = -3;
+    while (parent_off <= 3) : (parent_off += 1) {
+        var x_off: i17 = -5;
+        while (x_off <= 7) : (x_off += 1) {
+            var y_off: i17 = -4;
+            while (y_off <= 6) : (y_off += 1) {
+                for ([_]?u16{ null, 2 }) |size| {
+                    const parent = root.child(.{ .x_off = parent_off, .y_off = -parent_off });
+                    try wins.append(testing.allocator, parent.child(.{ .x_off = x_off, .y_off = y_off, .width = size, .height = size }));
+                }
+            }
+        }
+    }
+    for ([_]i17{ std.math.minInt(i17), std.math.maxInt(i17) - 8 }) |far| {
+        var win = root;
+        win.x_off = far;
+        win.y_off = far;
+        win.parent_x_off = @min(far, 0);
+        win.parent_y_off = @min(far, 0);
+        try wins.append(testing.allocator, win);
+    }
+
+    for (wins.items) |win| {
+        screen.clear();
+        want.clear();
+        surface.render(win, .{ .userdata = undefined, .drawFn = undefined });
+        var want_win = win;
+        want_win.screen = &want;
+        for (cells, 0..) |cell, i| want_win.writeCell(@intCast(i % 4), @intCast(i / 4), cell);
+        try testing.expectEqualDeep(want.buf, screen.buf);
+    }
+}
+
+test "Surface: secondary cursors in screen coordinates" {
+    var env_map = try std.testing.environ.createMap(testing.allocator);
+    defer env_map.deinit();
+    var vx = try vaxis.init(testing.io, testing.allocator, &env_map, .{});
+    var writer: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer writer.deinit();
+    defer vx.deinit(testing.allocator, &writer.writer);
+    try vx.resize(testing.allocator, &writer.writer, .{ .rows = 4, .cols = 4, .x_pixel = 0, .y_pixel = 0 });
+
+    const cursors = [_]vaxis.Screen.SecondaryCursor{
+        .{ .row = 0, .col = 1, .shape = .beam },
+        .{ .row = 2, .col = 0 },
+    };
+    var children = [_]SubSurface{.{
+        .origin = .{ .row = 1, .col = 2 },
+        .surface = .{
+            .size = .{ .width = 2, .height = 2 },
+            .widget = undefined,
+            .buffer = &.{},
+            .children = &.{},
+            .secondary_cursors = &cursors,
+        },
+    }};
+    const root: Surface = .{ .size = .{ .width = 4, .height = 4 }, .widget = undefined, .buffer = &.{}, .children = &children };
+    try root.renderSecondaryCursors(testing.allocator, vx.window());
+    try testing.expectEqualSlices(
+        vaxis.Screen.SecondaryCursor,
+        &.{.{ .row = 1, .col = 3, .shape = .beam }},
+        vx.screen.cursor_secondary.items,
+    );
+}
+
+test "EventContext: commands with an implicit redraw" {
+    var ctx: EventContext = .{ .io = testing.io, .alloc = testing.allocator, .cmds = .empty, .redraw = false };
+    defer ctx.cmds.deinit(testing.allocator);
+    try ctx.addCmd(.{ .set_mouse_shape = .pointer });
+    try testing.expect(ctx.redraw);
+
+    ctx.redraw = false;
+    try ctx.addCmd(.queue_refresh);
+    try testing.expect(ctx.redraw);
+
+    ctx.redraw = false;
+    try ctx.addCmd(.{ .query_color = .fg });
+    try testing.expect(!ctx.redraw);
+}
+
+test "EventContext: copy commands own their content" {
+    var ctx: EventContext = .{ .io = testing.io, .alloc = testing.allocator, .cmds = .empty };
+    defer ctx.cmds.deinit(testing.allocator);
+    var data = "md".*;
+    try ctx.copyItems(&.{
+        .{ .mime = "text/html", .data = "<b>md</b>" },
+        .{ .mime = "text/markdown", .data = &data, .aliases = &.{"text/plain"} },
+    });
+    try ctx.copyToClipboard("plain");
+    defer for (ctx.cmds.items) |cmd| freeClipboardCopy(testing.allocator, cmd.copy_to_clipboard);
+    data[0] = 'x';
+
+    const items = ctx.cmds.items[0].copy_to_clipboard.mime.items;
+    try testing.expectEqual(2, items.len);
+    try testing.expectEqualStrings("text/markdown", items[1].mime);
+    try testing.expectEqualStrings("md", items[1].data);
+    try testing.expectEqualStrings("text/plain", items[1].aliases[0]);
+
+    try testing.expectEqualStrings("plain", ctx.cmds.items[1].copy_to_clipboard.text);
+
+    // A failed allocation frees what was copied so far.
+    const Copy = struct {
+        fn run(alloc: Allocator) !void {
+            var c: EventContext = .{ .io = testing.io, .alloc = alloc, .cmds = .empty };
+            defer c.cmds.deinit(alloc);
+            defer for (c.cmds.items) |cmd| freeClipboardCopy(alloc, cmd.copy_to_clipboard);
+            try c.copyToClipboard("text");
+            try c.copyItems(&.{
+                .{ .mime = "text/html", .data = "<b>md</b>" },
+                .{ .mime = "text/markdown", .data = "md", .aliases = &.{ "text/plain", "text/x-markdown" } },
+            });
+        }
+    };
+    try testing.checkAllAllocationFailures(testing.allocator, Copy.run, .{});
+}
+
+test "Surface: buffer over 65535 cells" {
+    const surf = try Surface.init(testing.allocator, undefined, .{ .width = 2, .height = 40000 });
+    defer testing.allocator.free(surf.buffer);
+    try testing.expectEqual(80000, surf.buffer.len);
+
+    const cell: vaxis.Cell = .{ .char = .{ .grapheme = "x", .width = 1 } };
+    surf.writeCell(1, 39999, cell);
+    try testing.expectEqualStrings("x", surf.readCell(1, 39999).char.grapheme);
+    try testing.expectEqual(79998, surf.trimHeight(39999).buffer.len);
+}
+
+test "DrawContext keeps the terminal width method under child constraints" {
+    const ctx: DrawContext = .{ .arena = testing.allocator, .min = .{}, .max = .{}, .cell_size = .{} };
+    const previous = ctx.widthMethod();
+    defer DrawContext.init(previous);
+    for (std.enums.values(vaxis.gwidth.Method)) |method| {
+        DrawContext.init(method);
+        const child = ctx.withConstraints(.{}, .{ .width = 10 });
+        try testing.expectEqual(method, child.widthMethod());
+        try testing.expectEqual(@as(usize, vaxis.gwidth.gwidth("👩‍🚀", method)), child.stringWidth("👩‍🚀"));
+    }
+}

@@ -1,0 +1,649 @@
+import { confirmationPrompt } from '@nx/devkit/internal';
+import {
+  joinPathFragments,
+  logger,
+  offsetFromRoot,
+  type ProjectConfiguration,
+  readProjectConfiguration,
+  TargetConfiguration,
+  Tree,
+} from '@nx/devkit';
+import { ensureTypescript } from '@nx/js/internal';
+import { type RspackExecutorSchema } from '../executors/rspack/schema';
+import { type ConfigurationSchema } from '../generators/configuration/schema';
+import { type Framework } from '../generators/init/schema';
+
+export type Target = 'build' | 'serve';
+export type TargetFlags = Partial<Record<Target, boolean>>;
+export type UserProvidedTargetName = Partial<Record<Target, string>>;
+export type ValidFoundTargetName = Partial<Record<Target, string>>;
+type ConfigurationWithStylePreprocessorOptions = ConfigurationSchema & {
+  stylePreprocessorOptions?: { includePaths?: string[] };
+};
+
+function usesExecutor(executors: string[], executor: string | undefined) {
+  return executor !== undefined && executors.includes(executor);
+}
+
+export function findExistingTargetsInProject(
+  targets: {
+    [targetName: string]: TargetConfiguration;
+  },
+  userProvidedTargets?: UserProvidedTargetName
+): {
+  validFoundTargetName: ValidFoundTargetName;
+  projectContainsUnsupportedExecutor: boolean;
+  userProvidedTargetIsUnsupported: TargetFlags;
+  alreadyHasNxRspackTargets: TargetFlags;
+} {
+  const output: ReturnType<typeof findExistingTargetsInProject> = {
+    validFoundTargetName: {},
+    projectContainsUnsupportedExecutor: false,
+    userProvidedTargetIsUnsupported: {},
+    alreadyHasNxRspackTargets: {},
+  };
+
+  const supportedExecutors = {
+    build: ['@nxext/vite:build'],
+    serve: ['@nxext/vite:dev'],
+  };
+
+  const unsupportedExecutors = [
+    '@nx/js:babel',
+    '@nx/js:node',
+    '@nx/js:swc',
+    '@nx/react-native:run-ios',
+    '@nx/react-native:start',
+    '@nx/react-native:run-android',
+    '@nx/react-native:bundle',
+    '@nx/react-native:build-android',
+    '@nx/react-native:bundle',
+    '@nx/next:build',
+    '@nx/next:server',
+    '@nx/js:tsc',
+    '@nx/angular:ng-packagr-lite',
+    '@nx/angular:package',
+    '@nx/angular:webpack-browser',
+    '@nx/esbuild:esbuild',
+    '@nrwl/js:babel',
+    '@nrwl/js:node',
+    '@nrwl/js:swc',
+    '@nrwl/react-native:run-ios',
+    '@nrwl/react-native:start',
+    '@nrwl/react-native:run-android',
+    '@nrwl/react-native:bundle',
+    '@nrwl/react-native:build-android',
+    '@nrwl/react-native:bundle',
+    '@nrwl/next:build',
+    '@nrwl/next:server',
+    '@nrwl/js:tsc',
+    '@nrwl/angular:ng-packagr-lite',
+    '@nrwl/angular:package',
+    '@nrwl/angular:webpack-browser',
+    '@nrwl/esbuild:esbuild',
+    '@angular-devkit/build-angular:browser',
+    '@angular-devkit/build-angular:dev-server',
+  ];
+
+  // First, we check if the user has provided a target
+  // If they have, we check if the executor the target is using is supported
+  // If it's not supported, then we set the unsupported flag to true for that target
+
+  function checkUserProvidedTarget(target: Target) {
+    if (userProvidedTargets?.[target]) {
+      if (
+        usesExecutor(
+          supportedExecutors[target],
+          targets[userProvidedTargets[target]]?.executor
+        )
+      ) {
+        output.validFoundTargetName[target] = userProvidedTargets[target];
+      } else {
+        output.userProvidedTargetIsUnsupported[target] = true;
+      }
+    }
+  }
+
+  checkUserProvidedTarget('build');
+  checkUserProvidedTarget('serve');
+
+  // Returns early when we have a build, serve, and test targets.
+  if (output.validFoundTargetName.build && output.validFoundTargetName.serve) {
+    return output;
+  }
+
+  // We try to find the targets that are using the supported executors
+  // for build, serve and test, since these are the ones we will be converting
+  for (const target in targets) {
+    const executorName = targets[target].executor;
+
+    const hasRspackTargets = output.alreadyHasNxRspackTargets;
+    hasRspackTargets.build ||= executorName === '@nx/rspack:rspack';
+    hasRspackTargets.serve ||= executorName === '@nx/rspack:dev-server';
+
+    const foundTargets = output.validFoundTargetName;
+    if (
+      !foundTargets.build &&
+      usesExecutor(supportedExecutors.build, executorName)
+    ) {
+      foundTargets.build = target;
+    }
+    if (
+      !foundTargets.serve &&
+      usesExecutor(supportedExecutors.serve, executorName)
+    ) {
+      foundTargets.serve = target;
+    }
+
+    output.projectContainsUnsupportedExecutor ||= usesExecutor(
+      unsupportedExecutors,
+      executorName
+    );
+  }
+
+  return output;
+}
+
+// A leftover target on one of these can't run, and it shadows the inferred
+// target with the same name, so converting around it leaves a broken project.
+const removedConvertibleExecutors = [
+  '@nrwl/rollup:rollup',
+  '@nrwl/vite:build',
+  '@nrwl/vite:dev-server',
+  '@nrwl/webpack:dev-server',
+  '@nrwl/webpack:webpack',
+  '@nx/rollup:rollup',
+  '@nx/vite:build',
+  '@nx/vite:dev-server',
+  '@nx/webpack:dev-server',
+  '@nx/webpack:webpack',
+];
+
+export function assertNoRemovedExecutorTargets(
+  projectName: string,
+  targets: Record<string, TargetConfiguration> | undefined
+) {
+  const removedTargets = Object.entries(targets ?? {})
+    .filter(([, target]) =>
+      usesExecutor(removedConvertibleExecutors, target.executor)
+    )
+    .map(([targetName, target]) => `${targetName} (${target.executor})`);
+  if (removedTargets.length) {
+    throw new Error(
+      `The project ${projectName} has targets using removed executors: ${removedTargets.join(', ')}. Convert them to inferred targets first, for example with "nx g @nx/workspace:infer-targets --project=${projectName}".`
+    );
+  }
+}
+
+export function writeRspackConfigFile(
+  tree: Tree,
+  options: ConfigurationSchema,
+  stylePreprocessorOptions?: { includePaths?: string[] }
+) {
+  const project = readProjectConfiguration(tree, options.project);
+
+  tree.write(
+    joinPathFragments(project.root, 'rspack.config.js'),
+    createConfig(tree, { ...options, stylePreprocessorOptions })
+  );
+}
+
+function createConfig(
+  tree: Tree,
+  options: ConfigurationWithStylePreprocessorOptions
+) {
+  const project = readProjectConfiguration(tree, options.project);
+  const buildOptions = createBuildOptions(tree, options, project);
+
+  const defaultConfig = generateDefaultConfig(project, buildOptions);
+
+  if (options.framework === 'react') {
+    return generateReactConfig(tree, options, project, buildOptions);
+  } else if (options.framework === 'nest' && !isWebFramework(options)) {
+    return generateNestConfig(project, buildOptions);
+  }
+
+  return defaultConfig;
+}
+
+function createBuildOptions(
+  tree: Tree,
+  options: ConfigurationWithStylePreprocessorOptions,
+  project: ProjectConfiguration
+): RspackExecutorSchema {
+  return {
+    target: options.target ?? 'web',
+    outputPath: joinPathFragments(
+      'dist',
+      project.root === '.' ? options.project : project.root
+    ),
+    main: determineMain(tree, options),
+    tsConfig: determineTsConfig(tree, options),
+    rspackConfig: joinPathFragments(project.root, 'rspack.config.js'),
+  };
+}
+
+function generateDefaultConfig(
+  project: ProjectConfiguration,
+  buildOptions: RspackExecutorSchema
+): string {
+  return `
+const { NxAppRspackPlugin } = require('@nx/rspack/app-plugin');
+const { join } = require('path');
+
+module.exports = {
+  output: {
+    path: join(__dirname, '${offsetFromRoot(project.root)}${
+      buildOptions.outputPath
+    }'),
+  },
+  plugins: [
+    new NxAppRspackPlugin({
+      target: '${buildOptions.target}',
+      tsConfig: '${buildOptions.tsConfig}',
+      main: '${buildOptions.main}',
+      outputHashing: '${buildOptions.target !== 'web' ? 'none' : 'all'}',
+    })
+  ]
+}`;
+}
+
+function isWebFramework(
+  options: ConfigurationWithStylePreprocessorOptions
+): boolean {
+  return options.framework === 'web' || options.target === 'web';
+}
+
+function generateReactConfig(
+  tree: Tree,
+  options: ConfigurationWithStylePreprocessorOptions,
+  project: ProjectConfiguration,
+  buildOptions: RspackExecutorSchema
+) {
+  const assets = ['src/favicon.ico', 'src/assets']
+    .map((asset) => joinPathFragments(project.root, asset))
+    .filter((asset) => tree.exists(asset));
+
+  return `
+const { NxAppRspackPlugin } = require('@nx/rspack/app-plugin');
+const { NxReactRspackPlugin } = require('@nx/rspack/react-plugin');
+const { join } = require('path');
+
+module.exports = {
+  output: {
+    path: join(__dirname, '${offsetFromRoot(project.root)}${
+      buildOptions.outputPath
+    }'),
+  },
+  plugins: [
+    new NxAppRspackPlugin({
+      tsConfig: '${buildOptions.tsConfig}',
+      main: '${buildOptions.main}',
+      index: '${joinPathFragments(project.root, 'src/index.html')}',
+      assets: ${JSON.stringify(assets)},${
+        options.stylePreprocessorOptions
+          ? `
+      stylePreprocessorOptions: ${JSON.stringify(
+        options.stylePreprocessorOptions
+      )},`
+          : ''
+      }
+      outputHashing: process.env['NODE_ENV'] === 'production' ? 'all' : 'none',
+      optimization: process.env['NODE_ENV'] === 'production',
+    }),
+    new NxReactRspackPlugin(),
+  ],
+};
+`;
+}
+
+function generateNestConfig(
+  project: ProjectConfiguration,
+  buildOptions: RspackExecutorSchema
+): string {
+  return `
+const { NxAppRspackPlugin } = require('@nx/rspack/app-plugin');
+const rspack = require('@rspack/core');
+const { join } = require('path');
+
+module.exports = {
+  output: {
+    path: join(__dirname, '${offsetFromRoot(project.root)}${
+      buildOptions.outputPath
+    }'),
+  },
+  optimization: {
+    minimizer: [
+      new rspack.SwcJsMinimizerRspackPlugin({
+        minimizerOptions: {
+          compress: {
+            keep_classnames: true,
+            keep_fnames: true,
+          },
+          mangle: {
+            keep_classnames: true,
+            keep_fnames: true,
+          },
+        },
+      }),
+    ],
+  },
+  plugins: [
+    new NxAppRspackPlugin({
+      target: '${buildOptions.target}',
+      tsConfig: '${buildOptions.tsConfig}',
+      main: '${buildOptions.main}',
+      outputHashing: '${buildOptions.target !== 'web' ? 'none' : 'all'}',
+    })
+  ]
+}`;
+}
+
+export function deleteWebpackConfig(
+  tree: Tree,
+  projectRoot: string,
+  webpackConfigFilePath?: string
+) {
+  const webpackConfigPath =
+    webpackConfigFilePath && tree.exists(webpackConfigFilePath)
+      ? webpackConfigFilePath
+      : tree.exists(`${projectRoot}/webpack.config.js`)
+        ? `${projectRoot}/webpack.config.js`
+        : tree.exists(`${projectRoot}/webpack.config.ts`)
+          ? `${projectRoot}/webpack.config.ts`
+          : null;
+  if (webpackConfigPath) {
+    tree.delete(webpackConfigPath);
+  }
+}
+
+// Maybe add delete vite config?
+
+export function moveAndEditIndexHtml(
+  tree: Tree,
+  options: ConfigurationSchema,
+  buildTarget: string
+) {
+  const projectConfig = readProjectConfiguration(tree, options.project);
+
+  let indexHtmlPath =
+    projectConfig.targets?.[buildTarget]?.options?.index ??
+    `${projectConfig.root}/src/index.html`;
+  let mainPath =
+    projectConfig.targets?.[buildTarget]?.options?.main ??
+    `${projectConfig.root}/src/main.ts${
+      options.framework === 'react' ? 'x' : ''
+    }`;
+
+  if (projectConfig.root !== '.') {
+    mainPath = mainPath.replace(projectConfig.root, '');
+  }
+
+  if (
+    !tree.exists(indexHtmlPath) &&
+    tree.exists(`${projectConfig.root}/index.html`)
+  ) {
+    indexHtmlPath = `${projectConfig.root}/index.html`;
+  }
+
+  const indexHtmlContent = tree.exists(indexHtmlPath)
+    ? tree.read(indexHtmlPath, 'utf8')
+    : null;
+  if (indexHtmlContent !== null) {
+    if (
+      !indexHtmlContent.includes(
+        `<script type="module" src="${mainPath}"></script>`
+      )
+    ) {
+      tree.write(
+        `${projectConfig.root}/index.html`,
+        indexHtmlContent.replace(
+          '</body>',
+          `<script type="module" src="${mainPath}"></script>
+          </body>`
+        )
+      );
+
+      if (tree.exists(`${projectConfig.root}/src/index.html`)) {
+        tree.delete(`${projectConfig.root}/src/index.html`);
+      }
+    }
+  } else {
+    tree.write(
+      `${projectConfig.root}/index.html`,
+      `<!DOCTYPE html>
+      <html lang="en">
+        <head>
+          <meta charset="UTF-8" />
+          <link rel="icon" href="/favicon.ico" />
+          <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+          <title>Vite</title>
+        </head>
+        <body>
+          <div id="root"></div>
+          <script type="module" src="${mainPath}"></script>
+        </body>
+      </html>`
+    );
+  }
+}
+
+export function normalizeViteConfigFilePathWithTree(
+  tree: Tree,
+  projectRoot: string,
+  configFile?: string
+): string | undefined {
+  return configFile && tree.exists(configFile)
+    ? configFile
+    : tree.exists(joinPathFragments(`${projectRoot}/rspack.config.ts`))
+      ? joinPathFragments(`${projectRoot}/rspack.config.ts`)
+      : tree.exists(joinPathFragments(`${projectRoot}/rspack.config.js`))
+        ? joinPathFragments(`${projectRoot}/rspack.config.js`)
+        : undefined;
+}
+
+export function getViteConfigPathForProject(
+  tree: Tree,
+  projectName: string,
+  target?: string
+) {
+  let viteConfigPath: string | undefined;
+  const { targets, root } = readProjectConfiguration(tree, projectName);
+  if (target) {
+    viteConfigPath = targets?.[target]?.options?.configFile;
+  } else {
+    const config = Object.values(targets ?? {}).find(
+      (config) => config.executor === '@nx/rspack:build'
+    );
+    viteConfigPath = config?.options?.configFile;
+  }
+
+  return normalizeViteConfigFilePathWithTree(tree, root, viteConfigPath);
+}
+
+export async function handleUnsupportedUserProvidedTargets(
+  userProvidedTargetIsUnsupported: TargetFlags,
+  userProvidedTargetName: UserProvidedTargetName,
+  validFoundTargetName: ValidFoundTargetName,
+  framework: Framework | undefined
+) {
+  if (userProvidedTargetIsUnsupported.build && validFoundTargetName.build) {
+    await handleUnsupportedUserProvidedTargetsErrors(
+      userProvidedTargetName.build,
+      validFoundTargetName.build,
+      'build'
+    );
+  }
+
+  if (
+    framework !== 'nest' &&
+    userProvidedTargetIsUnsupported.serve &&
+    validFoundTargetName.serve
+  ) {
+    await handleUnsupportedUserProvidedTargetsErrors(
+      userProvidedTargetName.serve,
+      validFoundTargetName.serve,
+      'serve'
+    );
+  }
+}
+
+async function handleUnsupportedUserProvidedTargetsErrors(
+  userProvidedTargetName: string | undefined,
+  validFoundTargetName: string,
+  target: Target
+) {
+  logger.warn(
+    `The custom ${target} target you provided (${userProvidedTargetName}) cannot be converted to use Rspack.
+     However, we found the following ${target} target in your project that can be converted: ${validFoundTargetName}
+
+     Please note that converting a potentially non-compatible project to use Rspack may result in unexpected behavior. Always commit
+     your changes before converting a project to use Rspack, and test the converted project thoroughly before deploying it.
+    `
+  );
+
+  const shouldConvert = await confirmationPrompt({
+    message: `Should we convert the ${validFoundTargetName} target to use Rspack?`,
+  });
+  if (!shouldConvert) {
+    throw new Error(
+      `The ${target} target ${userProvidedTargetName} cannot be converted to use Rspack.
+      Please try again, either by providing a different ${target} target or by not providing a target at all (Nx will
+        convert the first one it finds, most probably this one: ${validFoundTargetName})
+
+      Please note that converting a potentially non-compatible project to use Rspack may result in unexpected behavior. Always commit
+      your changes before converting a project to use Rspack, and test the converted project thoroughly before deploying it.
+      `
+    );
+  }
+}
+
+export async function handleUnknownExecutors(projectName: string) {
+  logger.warn(
+    `
+      We could not find any targets in project ${projectName} that use executors which
+      can be converted to Rspack.
+
+      This either means that your project may not have a target
+      for building, serving, or testing at all, or that your targets are
+      using executors that are not known to Nx.
+
+      If you still want to convert your project to use Rspack,
+      please make sure to commit your changes before running this generator.
+      `
+  );
+
+  const shouldConvert = await confirmationPrompt({
+    message: `Should Nx convert your project to use Rspack?`,
+  });
+  if (!shouldConvert) {
+    throw new Error(`
+      Nx could not verify that the executors you are using can be converted to Rspack.
+      Please try again with a different project.
+    `);
+  }
+}
+
+export function determineFrameworkAndTarget(
+  tree: Tree,
+  options: ConfigurationSchema,
+  projectRoot: string,
+  targets:
+    | {
+        [targetName: string]: TargetConfiguration<any>;
+      }
+    | undefined
+): { target?: 'node' | 'web'; framework?: Framework } {
+  ensureTypescript();
+
+  const { tsquery } = require('@nx/devkit/internal');
+
+  // First try to infer if the target is node
+  if (options.target !== 'node') {
+    // Try to infer from jest config if the env is node
+    let jestConfigPath: string;
+    if (targets?.test?.options?.jestConfig) {
+      jestConfigPath = targets?.test?.options?.jestConfig;
+    } else {
+      jestConfigPath = joinPathFragments(projectRoot, 'jest.config.ts');
+    }
+
+    if (!tree.exists(jestConfigPath)) {
+      return { target: options.target, framework: options.framework };
+    }
+    const appFileContent = tree.read(jestConfigPath, 'utf-8');
+    const file = tsquery.ast(appFileContent);
+    // find testEnvironment: 'node' in jest config
+    const testEnvironment = tsquery.query(
+      file,
+      `PropertyAssignment:has(Identifier[name="testEnvironment"]) > StringLiteral[value="node"]`
+    );
+    if (testEnvironment.length > 0) {
+      return { target: 'node', framework: options.framework };
+    }
+
+    if (tree.exists(joinPathFragments(projectRoot, 'src/main.ts'))) {
+      const appFileContent = tree.read(
+        joinPathFragments(projectRoot, 'src/main.ts'),
+        'utf-8'
+      );
+      const file = tsquery.ast(appFileContent);
+      const hasNestJsDependency = tsquery.query(
+        file,
+        `ImportDeclaration:has(StringLiteral[value="@nestjs/common"])`
+      );
+      if (hasNestJsDependency?.length > 0) {
+        return { target: 'node', framework: 'nest' };
+      }
+    }
+  }
+
+  if (options.framework === 'nest') {
+    return { target: 'node', framework: 'nest' };
+  }
+
+  if (options.framework !== 'react' && options.target === 'web') {
+    // Look if React is used in the project
+    let tsConfigPath = joinPathFragments(projectRoot, 'tsconfig.json');
+    if (!tree.exists(tsConfigPath)) {
+      tsConfigPath = determineTsConfig(tree, options);
+    }
+    const tsConfigContent = tree.read(tsConfigPath);
+    if (!tsConfigContent) {
+      throw new Error(`Cannot read ${tsConfigPath}`);
+    }
+    const tsConfig = JSON.parse(tsConfigContent.toString());
+    if (tsConfig?.compilerOptions?.jsx?.includes('react')) {
+      return { target: 'web', framework: 'react' };
+    } else {
+      return { target: options.target, framework: options.framework };
+    }
+  }
+
+  return { target: options.target, framework: options.framework };
+}
+
+export function determineMain(tree: Tree, options: ConfigurationSchema) {
+  if (options.main) return options.main;
+
+  const project = readProjectConfiguration(tree, options.project);
+
+  const mainTsx = joinPathFragments(project.root, 'src/main.tsx');
+  if (tree.exists(mainTsx)) return mainTsx;
+
+  return joinPathFragments(project.root, 'src/main.ts');
+}
+
+export function determineTsConfig(tree: Tree, options: ConfigurationSchema) {
+  if (options.tsConfig) return options.tsConfig;
+
+  const project = readProjectConfiguration(tree, options.project);
+
+  const appJson = joinPathFragments(project.root, 'tsconfig.app.json');
+  if (tree.exists(appJson)) return appJson;
+
+  const libJson = joinPathFragments(project.root, 'tsconfig.lib.json');
+  if (tree.exists(libJson)) return libJson;
+
+  return joinPathFragments(project.root, 'tsconfig.json');
+}

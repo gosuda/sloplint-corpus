@@ -1,0 +1,71 @@
+import { getServerAndReactClient } from './__reactHelpers';
+import { useIsMutating, useQueryClient } from '@tanstack/react-query';
+import { render } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { initTRPC } from '@trpc/server';
+import React from 'react';
+
+function setup() {
+  const t = initTRPC.create();
+
+  const appRouter = t.router({
+    post: t.router({
+      create: t.procedure.mutation(() => 'ok' as const),
+    }),
+  });
+
+  return getServerAndReactClient(appRouter);
+}
+
+describe('mutation keys', () => {
+  test('can grab from cache using correct key', async () => {
+    await using ctx = setup();
+    const { client, App } = ctx;
+    const mutationKey = [['post', 'create']];
+
+    function MyComponent() {
+      const postCreate = client.post.create.useMutation();
+
+      const isMutating = useIsMutating({ mutationKey });
+
+      return (
+        <div>
+          <button
+            onClick={() => {
+              postCreate.mutate();
+            }}
+            data-testid="mutate"
+          />
+          <pre data-testid="status">{isMutating}</pre>
+        </div>
+      );
+    }
+
+    const utils = render(
+      <App>
+        <MyComponent />
+      </App>,
+    );
+
+    expect(
+      ctx.queryClient.getMutationCache().find({ mutationKey }),
+    ).toBeUndefined();
+
+    await vi.waitFor(() => {
+      expect(utils.getByTestId('status')).toHaveTextContent('0');
+    });
+
+    // should be mutating after button press
+    await userEvent.click(utils.getByTestId('mutate'));
+    expect(utils.getByTestId('status')).toHaveTextContent('1');
+
+    expect(
+      ctx.queryClient.getMutationCache().find({ mutationKey }),
+    ).not.toBeUndefined();
+
+    // should be mutating due to effect
+    await vi.waitFor(() => {
+      expect(utils.getByTestId('status')).toHaveTextContent('0');
+    });
+  });
+});

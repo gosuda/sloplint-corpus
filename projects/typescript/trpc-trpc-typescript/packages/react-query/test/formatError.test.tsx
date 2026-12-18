@@ -1,0 +1,48 @@
+import { createAppRouter } from './__testHelpers';
+import { render } from '@testing-library/react';
+import type { DefaultErrorShape } from '@trpc/server/unstable-core-do-not-import';
+import React, { useEffect } from 'react';
+
+test('react types test', async () => {
+  await using factory = createAppRouter();
+  const { trpc, App } = factory;
+  function MyComponent() {
+    const mutation = trpc.addPost.useMutation();
+
+    useEffect(() => {
+      mutation.mutate({ title: 123 as any });
+      // oxlint-disable-next-line react/exhaustive-deps
+    }, []);
+
+    if (mutation.error?.shape) {
+      expectTypeOf(mutation.error.shape).toMatchTypeOf<
+        DefaultErrorShape & {
+          $test: string;
+        }
+      >();
+      expectTypeOf(mutation.error.shape).toMatchTypeOf<
+        DefaultErrorShape & {
+          $test: string;
+        }
+      >();
+      return (
+        <pre data-testid="err">
+          {JSON.stringify(mutation.error.shape.zodError, null, 2)}
+        </pre>
+      );
+    }
+    return <></>;
+  }
+
+  const utils = render(
+    <App>
+      <MyComponent />
+    </App>,
+  );
+  await vi.waitFor(() => {
+    expect(utils.container).toHaveTextContent('fieldErrors');
+    expect(utils.getByTestId('err').innerText).toMatchInlineSnapshot(
+      `undefined`,
+    );
+  });
+});

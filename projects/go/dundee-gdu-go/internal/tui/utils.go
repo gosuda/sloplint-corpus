@@ -1,0 +1,183 @@
+package tui
+
+import (
+	"path/filepath"
+	"slices"
+	"strings"
+
+	"github.com/dundee/gdu/v6/pkg/analyze"
+	"github.com/dundee/gdu/v6/pkg/device"
+	"github.com/dundee/gdu/v6/pkg/fs"
+	"github.com/rivo/tview"
+)
+
+var (
+	barFullRune  = "\u2588"
+	barPartRunes = map[int]string{
+		0: " ",
+		1: "\u258F",
+		2: "\u258E",
+		3: "\u258D",
+		4: "\u258C",
+		5: "\u258B",
+		6: "\u258A",
+		7: "\u2589",
+	}
+)
+
+func getDeviceUsagePart(item *device.Device, useOld bool) string {
+	var part int
+	if item.Size > 0 {
+		part = int(float64(item.Size-item.Free) / float64(item.Size) * 100.0)
+	}
+	if useOld {
+		return getUsageGraphOld(part)
+	}
+	return getUsageGraph(part)
+}
+
+func getUsageGraph(part int) string {
+	var b strings.Builder
+	b.Grow(34)
+	b.WriteByte(' ')
+	whole := part / 10
+	for range whole {
+		b.WriteString(barFullRune)
+	}
+	partWidth := (part % 10) * 8 / 10
+	if part < 100 {
+		b.WriteString(barPartRunes[partWidth])
+	}
+
+	for range 10 - whole - 1 {
+		b.WriteByte(' ')
+	}
+
+	b.WriteString("\u258F")
+	return b.String()
+}
+
+func getUsageGraphOld(part int) string {
+	part /= 10
+	var b strings.Builder
+	b.Grow(12)
+	b.WriteByte('[')
+	for i := range 10 {
+		if part > i {
+			b.WriteByte('#')
+		} else {
+			b.WriteByte(' ')
+		}
+	}
+	b.WriteByte(']')
+	return b.String()
+}
+
+func modal(p tview.Primitive, width, height int) tview.Primitive {
+	return tview.NewFlex().
+		AddItem(nil, 0, 1, false).
+		AddItem(tview.NewFlex().SetDirection(tview.FlexRow).
+			AddItem(nil, 0, 1, false).
+			AddItem(p, height, 1, true).
+			AddItem(nil, 0, 1, false), width, 1, true).
+		AddItem(nil, 0, 1, false)
+}
+
+// CollapsedPath represents a directory chain that can be collapsed into a single display entry.
+// For example, if directory "a" contains only directory "b", and "b" contains only "c",
+// this represents the collapsed path "a/b/c" that allows direct navigation to the deepest directory.
+type CollapsedPath struct {
+	DisplayName string   // The display name shown in the UI (e.g., "a/b/c")
+	DeepestDir  fs.Item  // The actual deepest directory item
+	Segments    []string // Individual path segments of the collapsed chain
+}
+
+// findCollapsiblePath checks if the given directory item has a single subdirectory chain
+// and returns a CollapsedPath if it can be collapsed
+func findCollapsiblePath(item fs.Item) *CollapsedPath {
+	if item == nil || !item.IsDir() {
+		return nil
+	}
+
+	var segments []string
+	current := item
+
+	for {
+		var onlySubdir fs.Item
+		for file := range current.GetFiles(fs.SortByName, fs.SortAsc) {
+			if !file.IsDir() || onlySubdir != nil {
+				onlySubdir = nil
+				break
+			}
+			onlySubdir = file
+		}
+
+		if onlySubdir == nil {
+			break
+		}
+
+		segments = append(segments, onlySubdir.GetName())
+		current = onlySubdir
+	}
+
+	// Only create collapsed path if we have at least one collapsible segment
+	if len(segments) == 0 {
+		return nil
+	}
+
+	// a collapsed chain starting at a scanned root is labelled from its
+	// absolute path, as an uncollapsed root would be
+	base := analyze.ItemDisplayName(item.GetParent(), item)
+
+	return &CollapsedPath{
+		DisplayName: filepath.Join(slices.Concat([]string{base}, segments)...),
+		DeepestDir:  current,
+		Segments:    segments,
+	}
+}
+
+// findCollapsedParent checks if the current directory is the deepest directory
+// in a collapsed path, and returns the appropriate parent to navigate to
+func findCollapsedParent(currentDir fs.Item) fs.Item {
+	if currentDir == nil {
+		return nil
+	}
+	if currentDir.GetParent() == nil {
+		return nil
+	}
+
+	// Check if current directory is part of a single-child chain going up
+	current := currentDir
+	var chainParent fs.Item
+
+	// Walk up the parent chain
+	for current.GetParent() != nil {
+		parent := current.GetParent()
+
+		// Count files in parent
+		fileCount := 0
+		for range parent.GetFiles(fs.SortByName, fs.SortAsc) {
+			fileCount++
+			if fileCount > 1 {
+				break
+			}
+		}
+
+		// If parent has more than one item, this is where the collapsed chain starts
+		if fileCount > 1 {
+			chainParent = parent
+			break
+		}
+
+		// Move up the chain
+		current = parent
+	}
+
+	// If we found a chain parent (meaning current dir is part of a collapsed path),
+	// return it, otherwise return the normal parent
+	if chainParent != nil {
+		return chainParent
+	}
+
+	return currentDir.GetParent()
+}

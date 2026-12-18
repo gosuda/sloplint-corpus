@@ -1,0 +1,116 @@
+package analyze
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"slices"
+	"testing"
+
+	"github.com/dundee/gdu/v6/internal/testdir"
+	"github.com/dundee/gdu/v6/pkg/fs"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestStoredAnalyzer(t *testing.T) {
+	fin := testdir.CreateTestDir()
+	defer fin()
+
+	// disk usage depends on the filesystem block size, take it from stat
+	info, err := os.Lstat("test_dir/nested/file2")
+	assert.NoError(t, err)
+	wantUsage, _ := fileStats(info, "test_dir/nested/file2")
+
+	a := createStoredAnalyzer(t.TempDir())
+	t.Cleanup(func() { _ = a.Close() })
+	dir := a.AnalyzeDir(context.Background(), "test_dir", Options{IgnoreFile: func(_ string) bool { return false }}).(*StoredDir)
+
+	dir.UpdateStats(true)
+
+	// test dir info; must match the parallel analyzer on the same fixture
+	// (see TestAnalyzeDir in dir_test.go)
+	assert.Equal(t, "test_dir", dir.Name)
+	assert.Equal(t, int64(7), dir.Size)
+	assert.Equal(t, int64(5), dir.ItemCount)
+	assert.True(t, dir.IsDir())
+
+	// test dir tree
+	files := slices.Collect(dir.GetFiles(fs.SortByName, fs.SortAsc))
+	assert.Equal(t, "nested", files[0].GetName())
+
+	nested := files[0].(*StoredDir)
+	nestedFiles := slices.Collect(nested.GetFiles(fs.SortByName, fs.SortAsc))
+	assert.Equal(t, "subnested", nestedFiles[1].GetName())
+
+	// test file
+	assert.Equal(t, "file2", nestedFiles[0].GetName())
+	assert.Equal(t, int64(2), nestedFiles[0].GetSize())
+	assert.Equal(t, wantUsage, nestedFiles[0].GetUsage())
+
+	subnested := nestedFiles[1].(*StoredDir)
+	subnestedFiles := slices.Collect(subnested.GetFiles(fs.SortByName, fs.SortAsc))
+	assert.Equal(t, "file", subnestedFiles[0].GetName())
+	assert.Equal(t, int64(5), subnestedFiles[0].GetSize())
+}
+
+func TestStoredAnalyzerLoadAnalysis(t *testing.T) {
+	fin := testdir.CreateTestDir()
+	defer fin()
+
+	storagePath := filepath.Join(t.TempDir(), "db.badger")
+	scanned := createStoredAnalyzer(storagePath).AnalyzeDir(context.Background(), "test_dir", Options{
+		IgnoreFile: func(_ string) bool { return false },
+	})
+	// computing the totals is what stores them
+	scanned.UpdateStats(false)
+
+	// changes made since the scan are not in the stored analysis
+	require.NoError(t, os.WriteFile("test_dir/nested/added", []byte("new"), 0o600))
+
+	loaded, err := createStoredAnalyzer(storagePath).LoadAnalysis("test_dir")
+	require.NoError(t, err)
+	assert.Equal(t, "test_dir", loaded.GetName())
+	assert.Equal(t, int64(5), loaded.GetItemCount())
+
+	_, err = createStoredAnalyzer(storagePath).LoadAnalysis("other_dir")
+	assert.ErrorContains(t, err, "holds no analysis of other_dir")
+}
+
+func TestRemoveStoredFile(t *testing.T) {
+	fin := testdir.CreateTestDir()
+	defer fin()
+
+	a := createStoredAnalyzer(t.TempDir())
+	t.Cleanup(func() { _ = a.Close() })
+	dir := a.AnalyzeDir(context.Background(), "test_dir", Options{IgnoreFile: func(_ string) bool { return false }}).(*StoredDir)
+
+	dir.UpdateStats(false)
+
+	// test dir info
+	assert.Equal(t, "test_dir", dir.Name)
+	assert.Equal(t, int64(7), dir.Size)
+	assert.Equal(t, int64(5), dir.ItemCount)
+	assert.True(t, dir.IsDir())
+
+	dirFiles := slices.Collect(dir.GetFiles(fs.SortByName, fs.SortAsc))
+	subdir := dirFiles[0].(*StoredDir)
+	subdirFiles := slices.Collect(subdir.GetFiles(fs.SortByName, fs.SortAsc))
+	subdir.RemoveFile(subdirFiles[0])
+
+	stored, err := a.storage.dirForPath("test_dir")
+	assert.NoError(t, err)
+
+	assert.Equal(t, int64(4), stored.GetItemCount())
+	assert.Equal(t, int64(5), stored.GetSize())
+
+	storedFiles := slices.Collect(stored.GetFiles(fs.SortByName, fs.SortAsc))
+	storedNested := storedFiles[0].(*StoredDir)
+	storedNestedFiles := slices.Collect(storedNested.GetFiles(fs.SortByName, fs.SortAsc))
+	storedSubnested := storedNestedFiles[0].(*StoredDir)
+	storedSubnestedFiles := slices.Collect(storedSubnested.GetFiles(fs.SortByName, fs.SortAsc))
+	file := storedSubnestedFiles[0]
+	assert.Equal(t, false, file.IsDir())
+	assert.Equal(t, "file", file.GetName())
+	assert.Equal(t, "test_dir/nested/subnested", file.GetParent().GetPath())
+}

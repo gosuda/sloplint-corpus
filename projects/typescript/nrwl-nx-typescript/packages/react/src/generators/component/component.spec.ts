@@ -1,0 +1,282 @@
+import type { Mock } from 'vitest';
+import '@nx/devkit/internal-testing-utils/mock-project-graph';
+
+import { getInstalledCypressMajorVersion } from '@nx/cypress/internal';
+import {
+  logger,
+  readJson,
+  readProjectConfiguration,
+  Tree,
+  updateProjectConfiguration,
+} from '@nx/devkit';
+import { createTreeWithEmptyWorkspace } from '@nx/devkit/testing';
+import { createApp, createLib } from '../../utils/testing-generators';
+import { componentGenerator } from './component';
+
+// need to mock cypress otherwise it'll use the nx installed version from package.json
+//  which is v9 while we are testing for the new v10 version
+vi.mock('@nx/cypress/internal', async () => ({
+  ...(await vi.importActual<any>('@nx/cypress/internal')),
+  getInstalledCypressMajorVersion: vi.fn(),
+}));
+
+describe('component', () => {
+  let appTree: Tree;
+  let projectName: string;
+  let mockedInstalledCypressVersion: Mock<
+    ReturnType<typeof getInstalledCypressMajorVersion>
+  > = getInstalledCypressMajorVersion as never;
+
+  beforeEach(async () => {
+    mockedInstalledCypressVersion.mockReturnValue(10);
+    projectName = 'my-lib';
+    appTree = createTreeWithEmptyWorkspace();
+    await createApp(appTree, 'my-app');
+    await createLib(appTree, projectName);
+    vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    vi.spyOn(logger, 'debug').mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('should generate files', async () => {
+    await componentGenerator(appTree, {
+      name: 'hello',
+      style: 'css',
+      path: `${projectName}/src/lib/hello/hello`,
+    });
+
+    expect(appTree.exists('my-lib/src/lib/hello/hello.tsx')).toBeTruthy();
+    expect(appTree.exists('my-lib/src/lib/hello/hello.spec.tsx')).toBeTruthy();
+    expect(
+      appTree.exists('my-lib/src/lib/hello/hello.module.css')
+    ).toBeTruthy();
+    expect(appTree.read('my-lib/src/lib/hello/hello.tsx').toString()).toMatch(
+      /import styles from '.\/hello.module.css'/
+    );
+    expect(appTree.read('my-lib/src/lib/hello/hello.tsx').toString()).toMatch(
+      /<div className={styles\['container']}>/
+    );
+  });
+
+  it('should handle path with file extension', async () => {
+    await componentGenerator(appTree, {
+      name: 'hello',
+      style: 'css',
+      path: `${projectName}/src/lib/hello/hello.tsx`,
+    });
+
+    expect(appTree.exists('my-lib/src/lib/hello/hello.tsx')).toBeTruthy();
+    expect(appTree.exists('my-lib/src/lib/hello/hello.spec.tsx')).toBeTruthy();
+    expect(
+      appTree.exists('my-lib/src/lib/hello/hello.module.css')
+    ).toBeTruthy();
+    expect(appTree.read('my-lib/src/lib/hello/hello.tsx').toString()).toMatch(
+      /import styles from '.\/hello.module.css'/
+    );
+    expect(appTree.read('my-lib/src/lib/hello/hello.tsx').toString()).toMatch(
+      /<div className={styles\['container']}>/
+    );
+  });
+
+  it('should generate jsx when path has .jsx extension', async () => {
+    await componentGenerator(appTree, {
+      name: 'hello',
+      style: 'css',
+      path: `${projectName}/src/lib/hello/hello.jsx`,
+    });
+
+    expect(appTree.exists('my-lib/src/lib/hello/hello.jsx')).toBeTruthy();
+    expect(appTree.exists('my-lib/src/lib/hello/hello.spec.jsx')).toBeTruthy();
+    expect(appTree.exists('my-lib/src/lib/hello/hello.tsx')).toBeFalsy();
+  });
+
+  it('should generate files with global CSS', async () => {
+    await componentGenerator(appTree, {
+      name: 'hello',
+      style: 'css',
+      path: `${projectName}/src/lib/hello/hello`,
+      globalCss: true,
+    });
+
+    expect(appTree.exists('my-lib/src/lib/hello/hello.tsx')).toBeTruthy();
+    expect(appTree.exists('my-lib/src/lib/hello/hello.spec.tsx')).toBeTruthy();
+    expect(appTree.exists('my-lib/src/lib/hello/hello.css')).toBeTruthy();
+    expect(appTree.exists('my-lib/src/lib/hello/hello.module.css')).toBeFalsy();
+    expect(appTree.read('my-lib/src/lib/hello/hello.tsx').toString()).toMatch(
+      /import '.\/hello.css'/
+    );
+    expect(appTree.read('my-lib/src/lib/hello/hello.tsx').toString()).toMatch(
+      /<div>/
+    );
+  });
+
+  it('should generate files for an app', async () => {
+    await componentGenerator(appTree, {
+      name: 'hello',
+      style: 'css',
+      path: 'my-app/src/app/hello/hello',
+    });
+
+    expect(appTree.exists('my-app/src/app/hello/hello.tsx')).toBeTruthy();
+    expect(appTree.exists('my-app/src/app/hello/hello.spec.tsx')).toBeTruthy();
+    expect(
+      appTree.exists('my-app/src/app/hello/hello.module.css')
+    ).toBeTruthy();
+  });
+
+  it('should generate files for an app with global CSS', async () => {
+    await componentGenerator(appTree, {
+      name: 'hello',
+      style: 'css',
+      path: 'my-app/src/app/hello/hello',
+      globalCss: true,
+    });
+
+    expect(appTree.exists('my-app/src/app/hello/hello.tsx')).toBeTruthy();
+    expect(appTree.exists('my-app/src/app/hello/hello.spec.tsx')).toBeTruthy();
+    expect(appTree.exists('my-app/src/app/hello/hello.css')).toBeTruthy();
+    expect(appTree.exists('my-app/src/app/hello/hello.module.css')).toBeFalsy();
+  });
+
+  describe('--classComponent', () => {
+    it('should add the override keyword to the render() method', async () => {
+      await componentGenerator(appTree, {
+        name: 'hello',
+        style: 'css',
+        path: `${projectName}/src/lib/hello/hello`,
+        classComponent: true,
+      });
+
+      const tsxFileContent = appTree.read(
+        `my-lib/src/lib/hello/hello.tsx/`,
+        'utf-8'
+      );
+      expect(tsxFileContent).toMatch(/override\srender\(\)/);
+    });
+  });
+
+  describe('--export', () => {
+    it('should add to index.ts barrel', async () => {
+      await componentGenerator(appTree, {
+        name: 'hello',
+        style: 'css',
+        path: `${projectName}/src/lib/hello`,
+        export: true,
+      });
+
+      const indexContent = appTree.read('my-lib/src/index.ts', 'utf-8');
+
+      expect(indexContent).toMatch(/lib\/hello/);
+    });
+
+    it('should not export from an app', async () => {
+      await componentGenerator(appTree, {
+        name: 'hello',
+        style: 'css',
+        path: 'my-lib/src/app/hello',
+        export: true,
+      });
+
+      const indexContent = appTree.read('my-lib/src/index.ts', 'utf-8');
+
+      expect(indexContent).not.toMatch(/lib\/hello/);
+    });
+
+    it('should work for projects without sourceRoot', async () => {
+      const projectConfig = readProjectConfiguration(appTree, 'my-lib');
+      delete projectConfig.sourceRoot;
+      updateProjectConfiguration(appTree, 'my-lib', projectConfig);
+
+      await componentGenerator(appTree, {
+        path: 'my-lib/src/lib/hello',
+        style: 'css',
+        export: true,
+      });
+
+      const indexContent = appTree.read('my-lib/src/index.ts', 'utf-8');
+
+      expect(indexContent).toMatch(/lib\/hello/);
+    });
+  });
+
+  describe('--style none', () => {
+    it('should generate component files without styles', async () => {
+      await componentGenerator(appTree, {
+        name: 'hello',
+        path: `${projectName}/src/lib/hello/hello`,
+        style: 'none',
+      });
+      expect(appTree.exists('my-lib/src/lib/hello/hello.tsx')).toBeTruthy();
+      expect(
+        appTree.exists('my-lib/src/lib/hello/hello.spec.tsx')
+      ).toBeTruthy();
+      expect(appTree.exists('my-lib/src/lib/hello/hello.css')).toBeFalsy();
+      expect(appTree.exists('my-lib/src/lib/hello/hello.scss')).toBeFalsy();
+      expect(
+        appTree.exists('my-lib/src/lib/hello/hello.module.css')
+      ).toBeFalsy();
+      expect(
+        appTree.exists('my-lib/src/lib/hello/hello.module.scss')
+      ).toBeFalsy();
+
+      const content = appTree.read('my-lib/src/lib/hello/hello.tsx').toString();
+      expect(content).not.toContain('styled-components');
+      expect(content).not.toContain('<StyledHello>');
+      expect(content).not.toContain('@emotion/styled');
+      expect(content).not.toContain('<StyledHello>');
+
+      //for imports
+      expect(content).not.toContain('hello.css');
+      expect(content).not.toContain('hello.scss');
+      expect(content).not.toContain('hello.module.css');
+      expect(content).not.toContain('hello.module.scss');
+      expect(content).toMatchSnapshot();
+    });
+  });
+
+  describe('--routing', () => {
+    it('should add routes to the component', async () => {
+      await componentGenerator(appTree, {
+        name: 'hello',
+        style: 'css',
+        path: `${projectName}/src/lib/hello/hello`,
+        routing: true,
+      });
+
+      const content = appTree.read('my-lib/src/lib/hello/hello.tsx').toString();
+      expect(content).toContain('react-router-dom');
+      expect(content).toMatch(/<Route\s*path="\/"/);
+      expect(content).toMatch(/<Link\s*to="\/"/);
+
+      const packageJSON = readJson(appTree, 'package.json');
+      expect(packageJSON.dependencies['react-router-dom']).toBeDefined();
+    });
+  });
+
+  describe('--path', () => {
+    it('should name the file after the path and the component after the name option', async () => {
+      await componentGenerator(appTree, {
+        name: 'greeting',
+        style: 'css',
+        path: `${projectName}/src/lib/foo/hello-world`,
+      });
+
+      expect(appTree.exists('my-lib/src/lib/foo/hello-world.tsx')).toBeTruthy();
+      expect(
+        appTree.read('my-lib/src/lib/foo/hello-world.tsx', 'utf-8')
+      ).toContain('export function Greeting(');
+    });
+
+    it('should create directory when the path is provided', async () => {
+      await componentGenerator(appTree, {
+        path: `my-lib/src/btn/btn`,
+        style: 'css',
+      });
+
+      expect(appTree.exists('my-lib/src/btn/btn.tsx')).toBeTruthy();
+    });
+  });
+});
