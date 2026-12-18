@@ -1,0 +1,14 @@
+(** The Game Corner coins read off the Coin Case's message in the bag
+    (["Your COINS:\n<coins>"], pokefirered item_use.c [FieldUseFunc_CoinCase]),
+    digit by digit ({!Frlg_text.Number_reading},
+    {!Frlg_text.Text_lines.bag_message_digit}). New for the end checks: the fork
+    buys coins (Programs/MailGlitch/PokemonFRLG_MailGlitchActions.cpp) without
+    reading them. *)
+
+val max_digits : int
+(** 4: coins stop at 9,999. *)
+
+val read : log:(string -> unit) -> int option
+(** From the overworld to the overworld: the coins the COIN CASE's USE shows;
+    [None] when no count read in {!Trainer_card_money.read_timeout_ms}. Fails as
+    [no_bag], [no_pocket], [not_in_bag], [no_item_menu] or [not_closed]. *)

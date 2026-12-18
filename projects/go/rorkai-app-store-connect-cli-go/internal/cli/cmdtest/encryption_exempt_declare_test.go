@@ -1,0 +1,42 @@
+package cmdtest
+
+import (
+	"strings"
+	"testing"
+
+	cmd "github.com/rudrankriyam/App-Store-Connect-CLI/cmd"
+)
+
+func TestEncryptionDeclarationsExemptDeclare_RejectsPositionalArgs(t *testing.T) {
+	stdout, stderr, code := runWithDeps(t, nil, "encryption", "declarations", "exempt-declare", "extra")
+	if code != cmd.ExitUsage {
+		t.Fatalf("expected exit code %d, got %d", cmd.ExitUsage, code)
+	}
+
+	if stdout != "" {
+		t.Fatalf("expected empty stdout, got %q", stdout)
+	}
+	if !strings.Contains(stderr, `unexpected argument "extra"`) {
+		t.Fatalf("expected positional-args error, got %q", stderr)
+	}
+}
+
+func TestEncryptionDeclarationsExemptDeclare_ShowsLocalWorkflowGuidance(t *testing.T) {
+	stdout, stderr, code := runWithDeps(t, nil, "encryption", "declarations", "exempt-declare")
+	if code != cmd.ExitSuccess {
+		t.Fatalf("expected exit code %d, got %d", cmd.ExitSuccess, code)
+	}
+
+	if stdout != "" {
+		t.Fatalf("expected empty stdout, got %q", stdout)
+	}
+	if !strings.Contains(stderr, "This command only updates local project metadata.") {
+		t.Fatalf("expected local-only guidance, got %q", stderr)
+	}
+	if !strings.Contains(stderr, `asc validate --app "APP_ID" --version "1.0"`) {
+		t.Fatalf("expected validate guidance, got %q", stderr)
+	}
+	if !strings.Contains(stderr, `asc builds update --build-id "BUILD_ID" --uses-non-exempt-encryption=false`) {
+		t.Fatalf("expected build update guidance, got %q", stderr)
+	}
+}

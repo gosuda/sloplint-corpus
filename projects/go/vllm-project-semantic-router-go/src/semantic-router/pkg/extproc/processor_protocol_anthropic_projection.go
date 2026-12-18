@@ -1,0 +1,278 @@
+package extproc
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"time"
+
+	"github.com/vllm-project/semantic-router/src/semantic-router/pkg/config"
+	"github.com/vllm-project/semantic-router/src/semantic-router/pkg/llmprotocol"
+	"github.com/vllm-project/semantic-router/src/semantic-router/pkg/protocolcodec"
+)
+
+// projectAnthropicRequestForBackend keeps the public request intact while
+// deriving the controls that a different backend wire format can honor. The
+// same projection is used for selection, final qualification, and encoding.
+func (r *OpenAIRouter) projectAnthropicRequestForBackend(
+	request llmprotocol.Request,
+	model string,
+	target llmprotocol.WireFormat,
+) (llmprotocol.Request, error) {
+	projected, _, err := r.projectAnthropicRequestForBackendWithDiagnostics(request, model, target)
+	return projected, err
+}
+
+func (r *OpenAIRouter) projectAnthropicRequestForBackendWithDiagnostics(
+	request llmprotocol.Request,
+	model string,
+	target llmprotocol.WireFormat,
+) (llmprotocol.Request, llmprotocol.Diagnostics, error) {
+	if request.Trusted.SourceFormat != llmprotocol.AnthropicMessagesV1 ||
+		(target != llmprotocol.OpenAIChatV1 && target != llmprotocol.OpenAIResponsesV1) {
+		return request, nil, nil
+	}
+	projected := request
+	changed := false
+	if len(request.ContextManagement) > 0 {
+		if !noopAnthropicContextManagement(request.ContextManagement) {
+			return request, nil, llmprotocol.NewError(llmprotocol.ErrorUnsupportedFeature, "lossy_translation",
+				"the selected backend cannot apply Anthropic context_management edits", nil)
+		}
+		projected.ContextManagement = nil
+		changed = true
+	}
+	switch request.ReasoningMode {
+	case llmprotocol.ReasoningModeAdaptive:
+		// Adaptive means the model decides. An OpenAI-compatible backend's
+		// default is the only portable representation; effort still translates.
+		projected.ReasoningMode = ""
+		changed = true
+	case llmprotocol.ReasoningModeDisabled:
+		// A generic Chat or Responses endpoint has no portable off switch.
+		// Its configured family must provide a provider-specific one.
+		if !anthropicBackendCanDisableReasoning(r.getModelReasoningFamily(model)) {
+			return request, nil, llmprotocol.NewError(llmprotocol.ErrorUnsupportedFeature, "unsupported_capability",
+				fmt.Sprintf("model %q has no configured reasoning-off control", model), nil)
+		}
+		projected.ReasoningMode = ""
+		changed = true
+	}
+	if request.ReasoningDisplay != "" {
+		// Neither format has a display control. The Router enforces omitted
+		// on the client response, buffered and streaming, and cannot
+		// summarize, so summarized and updates return the backend's reasoning
+		// as it is (see reportApproximatedReasoningDisplay).
+		projected.ReasoningDisplay = ""
+		changed = true
+	}
+	if changed {
+		projected.Generation++ // The source envelope no longer describes this request.
+	}
+	projected, cacheDiagnostics := llmprotocol.ProjectAnthropicCacheDirectives(projected, target)
+	return projected, cacheDiagnostics, nil
+}
+
+func anthropicBackendCanDisableReasoning(family *config.ReasoningFamilyConfig) bool {
+	if !reasoningFamilyCanDisable(family) ||
+		(len(family.Modes) > 0 && !reasoningFamilySupportsMode(family, string(llmprotocol.ReasoningModeDisabled))) {
+		return false
+	}
+	// A top-level effort with no disabled sentinel cannot express off even if
+	// the family metadata advertises the mode.
+	return family.Type != config.ReasoningFamilyTypeTopLevelReasoningEffort || family.Disabled != ""
+}
+
+// Only keep:all has no effect. Restrict the accepted shape so a future edit
+// option cannot be silently lost by an OpenAI-compatible backend.
+func noopAnthropicContextManagement(raw json.RawMessage) bool {
+	var object map[string]json.RawMessage
+	if json.Unmarshal(raw, &object) != nil || len(object) != 1 {
+		return false
+	}
+	rawEdits, found := object["edits"]
+	rawEdits = bytes.TrimSpace(rawEdits)
+	if !found || len(rawEdits) == 0 || rawEdits[0] != '[' {
+		return false
+	}
+	var edits []map[string]json.RawMessage
+	if json.Unmarshal(rawEdits, &edits) != nil {
+		return false
+	}
+	for _, edit := range edits {
+		if len(edit) != 2 {
+			return false
+		}
+		var kind, keep string
+		if json.Unmarshal(edit["type"], &kind) != nil ||
+			json.Unmarshal(edit["keep"], &keep) != nil ||
+			kind != "clear_thinking_20251015" || keep != "all" {
+			return false
+		}
+	}
+	return true
+}
+
+func omitCrossFormatReasoning(ctx *RequestContext, backend llmprotocol.WireFormat) bool {
+	return ctx != nil && ctx.SemanticRequest != nil &&
+		ctx.SourceFormat == llmprotocol.AnthropicMessagesV1 &&
+		backend != "" && backend != llmprotocol.AnthropicMessagesV1 &&
+		ctx.SemanticRequest.ReasoningDisplay == "omitted"
+}
+
+func explicitAnthropicReasoningDisabled(ctx *RequestContext, dispatch *providerDispatch) bool {
+	return ctx != nil && dispatch != nil && ctx.SemanticRequest != nil &&
+		ctx.SourceFormat == llmprotocol.AnthropicMessagesV1 &&
+		ctx.SemanticRequest.ReasoningMode == llmprotocol.ReasoningModeDisabled &&
+		dispatch.targetFormat != llmprotocol.AnthropicMessagesV1
+}
+
+// preserveExplicitAnthropicReasoningOff keeps an Anthropic client's explicit
+// thinking-off on a Chat or Responses backend, as the Chat path does. Adaptive
+// thinking leaves the choice to the decision on every backend format.
+func preserveExplicitAnthropicReasoningOff(request *llmprotocol.Request, target llmprotocol.WireFormat) bool {
+	return request != nil && request.Trusted.SourceFormat == llmprotocol.AnthropicMessagesV1 &&
+		target != llmprotocol.AnthropicMessagesV1 &&
+		request.ReasoningMode == llmprotocol.ReasoningModeDisabled
+}
+
+// requestToolNamespaces reads the tools this request dispatched, whose flat names
+// are the only ones a backend can answer with.
+func requestToolNamespaces(ctx *RequestContext) llmprotocol.ToolNamespaces {
+	if ctx == nil || ctx.SemanticRequest == nil {
+		return nil
+	}
+	return llmprotocol.RequestToolNamespaces(ctx.SemanticRequest.Tools)
+}
+
+func clientResponseMutation(ctx *RequestContext, backend llmprotocol.WireFormat) protocolcodec.ResponseMutation {
+	return clientResponseMutationWithIDs(ctx, backend, nil)
+}
+
+// clientResponseMutationWithIDs also gives the reply's tool calls the ids
+// shorten returns (toolCallIDShortener). A reply it leaves as decoded reports
+// ErrResponseUnchanged, so a same-format client keeps the provider's bytes.
+func clientResponseMutationWithIDs(ctx *RequestContext, backend llmprotocol.WireFormat, shorten func(string) string) protocolcodec.ResponseMutation {
+	responseID := responseObjectPublicID(ctx)
+	omitReasoning := omitCrossFormatReasoning(ctx, backend)
+	namespaces := requestToolNamespaces(ctx)
+	rewrites := responseID != "" || omitReasoning || len(namespaces) > 0
+	if !rewrites && shorten == nil {
+		return nil
+	}
+	return func(response *llmprotocol.Response) error {
+		if responseID != "" {
+			// The Router owns the Responses object: its ID, and its creation
+			// time when the backend reports none, as Messages backends don't.
+			response.ID = responseID
+			if response.CreatedAt.IsZero() {
+				response.CreatedAt = time.Now().UTC()
+			}
+		}
+		namespaces.RestoreResponse(response)
+		if omitReasoning {
+			omitResponseReasoning(response)
+		}
+		shortened := shortenResponseToolCallIDs(response, shorten)
+		if !rewrites && !shortened {
+			return protocolcodec.ErrResponseUnchanged
+		}
+		return nil
+	}
+}
+
+func clientStreamMutation(ctx *RequestContext, backend llmprotocol.WireFormat) protocolcodec.StreamEventMutation {
+	return clientStreamMutationWithIDs(ctx, backend, nil)
+}
+
+// clientStreamMutationWithIDs also gives each streamed tool call the id
+// shorten returns (toolCallIDShortener).
+func clientStreamMutationWithIDs(ctx *RequestContext, backend llmprotocol.WireFormat, shorten func(string) string) protocolcodec.StreamEventMutation {
+	responseID := responseObjectPublicID(ctx)
+	omitReasoning := omitCrossFormatReasoning(ctx, backend)
+	namespaces := requestToolNamespaces(ctx)
+	if responseID == "" && !omitReasoning && len(namespaces) == 0 && shorten == nil {
+		return nil
+	}
+	hiddenItems := make(map[int]struct{})
+	return func(event *llmprotocol.Event) error {
+		if responseID != "" {
+			event.ResponseID = responseID
+			if event.CreatedAt.IsZero() && (event.Type == llmprotocol.EventResponseStarted || event.Type == llmprotocol.EventResponseFailed) {
+				event.CreatedAt = time.Now().UTC()
+			}
+		}
+		event.ToolCall = shortenToolCallID(namespaces.RestoreCall(event.ToolCall), shorten)
+		if event.Content != nil && event.Content.ToolCall != nil && shorten != nil {
+			content := *event.Content
+			content.ToolCall = shortenToolCallID(content.ToolCall, shorten)
+			event.Content = &content
+		}
+		if !omitReasoning {
+			return nil
+		}
+		switch event.Type {
+		case llmprotocol.EventOutputItemStarted:
+			if event.Content != nil && event.Content.Kind == llmprotocol.ContentReasoning {
+				hiddenItems[event.ItemIndex] = struct{}{}
+				return protocolcodec.ErrOmitStreamEvent
+			}
+		case llmprotocol.EventReasoningDelta:
+			return protocolcodec.ErrOmitStreamEvent
+		case llmprotocol.EventOutputItemCompleted:
+			if _, hidden := hiddenItems[event.ItemIndex]; hidden {
+				delete(hiddenItems, event.ItemIndex)
+				return protocolcodec.ErrOmitStreamEvent
+			}
+		}
+		return nil
+	}
+}
+
+func omitResponseReasoning(response *llmprotocol.Response) {
+	if response == nil {
+		return
+	}
+	response.Output = withoutReasoningOutputItems(response.Output)
+	for alternative := range response.Alternatives {
+		response.Alternatives[alternative] = withoutReasoningOutputItems(response.Alternatives[alternative])
+	}
+}
+
+func withoutReasoningOutputItems(items []llmprotocol.OutputItem) []llmprotocol.OutputItem {
+	kept := make([]llmprotocol.OutputItem, 0, len(items))
+	for _, item := range items {
+		content := withoutReasoningContent(item.Content)
+		if len(item.Content) > 0 && len(content) == 0 {
+			continue
+		}
+		item.Content = content
+		kept = append(kept, item)
+	}
+	return kept
+}
+
+func withoutReasoningContent(content []llmprotocol.Content) []llmprotocol.Content {
+	kept := make([]llmprotocol.Content, 0, len(content))
+	for _, block := range content {
+		if block.Kind != llmprotocol.ContentReasoning {
+			kept = append(kept, block)
+		}
+	}
+	return kept
+}
+
+// shortenToolCallID returns call with the id shorten gives it, as a copy when
+// the id changes.
+func shortenToolCallID(call *llmprotocol.ToolCall, shorten func(string) string) *llmprotocol.ToolCall {
+	if call == nil || call.ID == "" || shorten == nil {
+		return call
+	}
+	short := shorten(call.ID)
+	if short == call.ID {
+		return call
+	}
+	renamed := *call
+	renamed.ID = short
+	return &renamed
+}

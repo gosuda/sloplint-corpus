@@ -1,0 +1,1 @@
+let path = {|/home/baggabom/prog2/prog2-projet-2025/prog2-projet-2025/_opam/lib/ocaml|}

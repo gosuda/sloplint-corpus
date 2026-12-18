@@ -1,0 +1,40 @@
+(* gamepilot ctl [--port N] [--owner LABEL] delete-save GAME | delete-save --confirm
+
+   Deletes one game's save data from System Settings in two steps
+   (Switch.Delete_save): [delete-save GAME] stops on the Caution screen with
+   the red button selected, deleting nothing; after a look, [--confirm]
+   presses it. Runs through a daemon under the input lease that shows the
+   whole frame (--viewport native). GAME is a key of a game's
+   delete_save_icons (Program_registry). *)
+
+let icons =
+  List.concat_map
+    (fun (g : Program_registry.game) -> g.delete_save_icons)
+    Program_registry.games
+
+let keys = String.concat ", " (List.map fst icons)
+
+let usage_line =
+  "      | delete-save GAME | delete-save --confirm  (the Switch: close the\n\
+  \        game and stop on its red Delete Save Data button; then press it.\n\
+  \        GAME: " ^ keys ^ ")\n"
+
+let read_icon key =
+  match List.assoc_opt key icons with
+  | None -> Error (Printf.sprintf "delete-save: no icon for %s (%s)" key keys)
+  | Some path ->
+      Result.map_error (( ^ ) "delete-save: ")
+        (Repo_io.Repo_files.read_bytes path)
+
+let to_caution ~port ~owner key =
+  Result.map
+    (fun icon_png ->
+      Console_park_command.on_port ~port ~owner
+        (`Delete_save { Switch.Delete_save.key; icon_png }))
+    (read_icon key)
+
+let main ~port ~owner = function
+  | [ "--confirm" ] ->
+      Ok (Console_park_command.on_port ~port ~owner `Delete_save_confirm)
+  | [ key ] -> to_caution ~port ~owner key
+  | _ -> Error ("ctl: delete-save takes GAME or --confirm (GAME: " ^ keys ^ ")")

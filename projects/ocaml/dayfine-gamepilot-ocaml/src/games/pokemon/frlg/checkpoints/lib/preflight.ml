@@ -1,0 +1,59 @@
+module P = Pokemon_engine.Plan
+module Postconditions = Pokemon_engine.Postconditions
+
+type need = Need.t
+
+let ( let* ) = Result.bind
+
+(* The declared preconditions first: the save's state the plan's goal implies,
+   before what its events' args need. *)
+let needs ?(options = Run_options.none) stocks ~before plan =
+  let* declared = Plan_preconditions.needs plan in
+  let* derived = Plan_needs.needs ~options stocks ~before plan in
+  let* catchers = Catcher_needs.of_plans [ plan ] in
+  Ok (declared @ derived @ catchers)
+
+let catchers = Catcher_needs.of_plans
+
+type read = Need_check.read = {
+  observed : Pokemon_engine.Postcondition_check.observed;
+  place : Frlg_readers.Start_frame.difference option;
+  members : Room_policy.member list option;
+  card : Frlg_readers.Trainer_card_front.t option;
+}
+
+type verdict = Need_check.verdict = Ok | Mismatch | Not_read
+type row = Need_check.row = { need : string; read : string; verdict : verdict }
+
+let describe = Need.describe
+let asks_something = Need.asks_something
+let compare needs read = List.map (Need_check.row read) needs
+
+let room need read =
+  let need_text, read_text, ok =
+    Party_room.report need ~members:read.members read.observed.party
+  in
+  let verdict =
+    match ok with Some true -> Ok | Some false -> Mismatch | None -> Not_read
+  in
+  { need = need_text; read = read_text; verdict }
+
+let passed rows = List.for_all (fun r -> r.verdict = Ok) rows
+
+let verdict_text = function
+  | Ok -> "ok"
+  | Mismatch -> "MISMATCH"
+  | Not_read -> "NOT READ"
+
+let table rows =
+  let width f =
+    List.fold_left (fun w r -> max w (String.length (f r))) 4 rows
+  in
+  let wn = width (fun r -> r.need) and wr = width (fun r -> r.read) in
+  let line a b c = Printf.sprintf "%-*s  %-*s  %s" wn a wr b c in
+  String.concat "\n"
+    (line "NEED" "READ" "VERDICT"
+    :: List.map (fun r -> line r.need r.read (verdict_text r.verdict)) rows)
+
+let reads_card = Need_reads.reads_card
+let to_read = Need_reads.to_read

@@ -1,0 +1,801 @@
+package nominations
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/peterbourgon/ff/v3/ffcli"
+
+	"github.com/rudrankriyam/App-Store-Connect-CLI/internal/asc"
+	"github.com/rudrankriyam/App-Store-Connect-CLI/internal/cli/shared"
+)
+
+// NewNominationsCommand returns the nominations command with subcommands.
+func NewNominationsCommand(d *shared.Deps) *ffcli.Command {
+	return shared.NewGroupCommand(d, shared.GroupHelp{
+		Name:       "nominations",
+		ShortUsage: "asc nominations <subcommand> [flags]",
+		ShortHelp:  "Manage featuring nominations.",
+		LongHelp: `Manage featuring nominations.
+
+Examples:
+  asc nominations list --status DRAFT
+  asc nominations view --id "NOMINATION_ID"
+  asc nominations create --app "APP_ID" --name "Launch" --type APP_LAUNCH --description "New launch" --submitted=false --publish-start-date "2026-02-01T08:00:00Z"
+  asc nominations update --id "NOMINATION_ID" --submitted=false --notes "Updated notes"
+  asc nominations delete --id "NOMINATION_ID" --confirm`,
+	},
+		newNominationsListCommand(d),
+		newNominationsGetCommand(d),
+		newNominationsCreateCommand(d),
+		newNominationsUpdateCommand(d),
+		newNominationsDeleteCommand(d),
+	)
+}
+
+// newNominationsListCommand returns the nominations list subcommand.
+func newNominationsListCommand(d *shared.Deps) *ffcli.Command {
+	var (
+		appIDs, sort                                                  *string
+		inAppEventsLimit, relatedAppsLimit, supportedTerritoriesLimit *int
+		statusValues, typeValues, fieldsValue, includeValues          []string
+		included                                                      asc.IncludedFields
+	)
+
+	return shared.BuildPaginatedListCommand(shared.PaginatedListCommandConfig{
+		FlagSetName: "nominations list",
+		Name:        "list",
+		ShortUsage:  "asc nominations list --status STATE [flags]",
+		ShortHelp:   "List featuring nominations.",
+		LongHelp: `List featuring nominations.
+
+Examples:
+  asc nominations list --status DRAFT
+  asc nominations list --status DRAFT --type APP_LAUNCH
+  asc nominations list --app "APP_ID" --status SUBMITTED --output table
+  asc nominations list --status DRAFT --include relatedApps --related-apps-limit 10`,
+		TopLevel:             true,
+		PaginateIgnoresLimit: true,
+		NoSpinner:            true,
+		NextConflicts:        []string{"app", "status", "type", "sort", "fields", "include", "in-app-events-limit", "related-apps-limit", "supported-territories-limit"},
+		Deps:                 d,
+		Flags: func(fs *flag.FlagSet) func() error {
+			next := fs.Lookup("next").Value
+			appIDs = fs.String("app", "", "Filter by related app(s), comma-separated: app ID, exact bundle ID, or exact app name")
+			status := fs.String("status", "", "Filter by status/state(s), comma-separated: "+strings.Join(nominationStateList(), ", "))
+			nomType := fs.String("type", "", "Filter by type(s), comma-separated: "+strings.Join(nominationTypeList(), ", "))
+			sort = fs.String("sort", "", "Sort by: "+strings.Join(nominationSortList(), ", "))
+			fields := fs.String("fields", "", "Fields to include: "+strings.Join(nominationFieldsList(), ", "))
+			include := fs.String("include", "", "Include related resources: "+strings.Join(nominationIncludeList(), ", "))
+			includedFields := shared.BindIncludedFieldFlags(fs, nominationIncludedResources)
+			inAppEventsLimit = fs.Int("in-app-events-limit", 0, "Maximum included in-app events (1-50)")
+			relatedAppsLimit = fs.Int("related-apps-limit", 0, "Maximum included related apps (1-50)")
+			supportedTerritoriesLimit = fs.Int("supported-territories-limit", 0, "Maximum included supported territories (1-200)")
+			return func() error {
+				statusInput := shared.SplitCSVUpper(*status)
+				if len(statusInput) == 0 && strings.TrimSpace(next.String()) == "" {
+					fmt.Fprintf(d.IO.ErrOut, "Error: --status is required; pass one or more of %s, comma-separated (for example --status DRAFT,SUBMITTED)\n", strings.Join(nominationStateList(), ", "))
+					return shared.MissingRequiredUsageError("--status")
+				}
+				if err := shared.ValidateSort(*sort, nominationSortList()...); err != nil {
+					return d.UsageErr(fmt.Errorf("nominations list: %w", err))
+				}
+				if *inAppEventsLimit != 0 && (*inAppEventsLimit < 1 || *inAppEventsLimit > 50) {
+					return d.InvalidUsageError("nominations list: --in-app-events-limit must be between 1 and 50")
+				}
+				if *relatedAppsLimit != 0 && (*relatedAppsLimit < 1 || *relatedAppsLimit > 50) {
+					return d.InvalidUsageError("nominations list: --related-apps-limit must be between 1 and 50")
+				}
+				if *supportedTerritoriesLimit != 0 && (*supportedTerritoriesLimit < 1 || *supportedTerritoriesLimit > 200) {
+					return d.InvalidUsageError("nominations list: --supported-territories-limit must be between 1 and 200")
+				}
+
+				var err error
+				statusValues, err = shared.NormalizeSelection(strings.ToUpper(*status), nominationStateList(), "--status")
+				if err != nil {
+					return d.UsageErr(fmt.Errorf("nominations list: %w", err))
+				}
+
+				typeValues, err = shared.NormalizeSelection(strings.ToUpper(*nomType), nominationTypeList(), "--type")
+				if err != nil {
+					return d.UsageErr(fmt.Errorf("nominations list: %w", err))
+				}
+
+				fieldsValue, err = shared.NormalizeSelection(*fields, nominationFieldsList(), "--fields")
+				if err != nil {
+					return d.UsageErr(fmt.Errorf("nominations list: %w", err))
+				}
+
+				includeValues, err = shared.NormalizeSelection(*include, nominationIncludeList(), "--include")
+				if err != nil {
+					return d.UsageErr(fmt.Errorf("nominations list: %w", err))
+				}
+				included, err = includedFields.ResolveWith(d, "nominations list", next.String(), includeValues)
+				if err != nil {
+					return err
+				}
+
+				if *inAppEventsLimit != 0 && !shared.HasInclude(includeValues, "inAppEvents") {
+					fmt.Fprintf(d.IO.ErrOut, "Error: --in-app-events-limit requires --include inAppEvents\n\n")
+					return flag.ErrHelp
+				}
+				if *relatedAppsLimit != 0 && !shared.HasInclude(includeValues, "relatedApps") {
+					fmt.Fprintf(d.IO.ErrOut, "Error: --related-apps-limit requires --include relatedApps\n\n")
+					return flag.ErrHelp
+				}
+				if *supportedTerritoriesLimit != 0 && !shared.HasInclude(includeValues, "supportedTerritories") {
+					fmt.Fprintf(d.IO.ErrOut, "Error: --supported-territories-limit requires --include supportedTerritories\n\n")
+					return flag.ErrHelp
+				}
+				return nil
+			}
+		},
+		FetchPage: func(ctx context.Context, client *asc.Client, _ string, limit int, next string) (asc.PaginatedResponse, error) {
+			relatedApps := shared.SplitCSV(*appIDs)
+			if strings.TrimSpace(next) == "" {
+				for i, app := range relatedApps {
+					appID, err := shared.ResolveAppIDWithLookup(ctx, client, app)
+					if err != nil {
+						return nil, err
+					}
+					relatedApps[i] = appID
+				}
+			}
+			opts := []asc.NominationsOption{
+				asc.WithNominationsTypes(typeValues),
+				asc.WithNominationsStates(statusValues),
+				asc.WithNominationsRelatedApps(relatedApps),
+				asc.Limit[asc.NominationsOption](limit),
+				asc.NextURL[asc.NominationsOption](next),
+				asc.WithIncludedFields[asc.NominationsOption](included),
+			}
+			if strings.TrimSpace(*sort) != "" {
+				opts = append(opts, asc.WithNominationsSort(*sort))
+			}
+			if len(fieldsValue) > 0 {
+				opts = append(opts, asc.WithNominationsFields(fieldsValue))
+			}
+			if len(includeValues) > 0 {
+				opts = append(opts, asc.WithNominationsInclude(includeValues))
+			}
+			if *inAppEventsLimit > 0 {
+				opts = append(opts, asc.WithNominationsInAppEventsLimit(*inAppEventsLimit))
+			}
+			if *relatedAppsLimit > 0 {
+				opts = append(opts, asc.WithNominationsRelatedAppsLimit(*relatedAppsLimit))
+			}
+			if *supportedTerritoriesLimit > 0 {
+				opts = append(opts, asc.WithNominationsSupportedTerritoriesLimit(*supportedTerritoriesLimit))
+			}
+			return client.GetNominations(ctx, opts...)
+		},
+	})
+}
+
+// newNominationsGetCommand returns the nominations view subcommand.
+func newNominationsGetCommand(d *shared.Deps) *ffcli.Command {
+	var (
+		inAppEventsLimit, relatedAppsLimit, supportedTerritoriesLimit *int
+		fieldsValue, includeValues                                    []string
+		included                                                      asc.IncludedFields
+	)
+
+	return shared.BuildIDGetCommand(shared.IDGetCommandConfig{
+		Deps:        d,
+		FlagSetName: "nominations view",
+		Name:        "view",
+		ShortUsage:  "asc nominations view --id NOMINATION_ID [flags]",
+		ShortHelp:   "View a featuring nomination by ID.",
+		LongHelp: `View a featuring nomination by ID.
+
+Examples:
+  asc nominations view --id "NOMINATION_ID"
+  asc nominations view --id "NOMINATION_ID" --include relatedApps`,
+		IDUsage: "Nomination ID (required)",
+		IDType:  "nominations",
+		Flags: func(fs *flag.FlagSet) func() error {
+			fields := fs.String("fields", "", "Fields to include: "+strings.Join(nominationFieldsList(), ", "))
+			include := fs.String("include", "", "Include related resources: "+strings.Join(nominationIncludeList(), ", "))
+			includedFields := shared.BindIncludedFieldFlags(fs, nominationIncludedResources)
+			inAppEventsLimit = fs.Int("in-app-events-limit", 0, "Maximum included in-app events (1-50)")
+			relatedAppsLimit = fs.Int("related-apps-limit", 0, "Maximum included related apps (1-50)")
+			supportedTerritoriesLimit = fs.Int("supported-territories-limit", 0, "Maximum included supported territories (1-200)")
+			return func() (err error) {
+				if *inAppEventsLimit != 0 && (*inAppEventsLimit < 1 || *inAppEventsLimit > 50) {
+					return d.InvalidUsageError("nominations view: --in-app-events-limit must be between 1 and 50")
+				}
+				if *relatedAppsLimit != 0 && (*relatedAppsLimit < 1 || *relatedAppsLimit > 50) {
+					return d.InvalidUsageError("nominations view: --related-apps-limit must be between 1 and 50")
+				}
+				if *supportedTerritoriesLimit != 0 && (*supportedTerritoriesLimit < 1 || *supportedTerritoriesLimit > 200) {
+					return d.InvalidUsageError("nominations view: --supported-territories-limit must be between 1 and 200")
+				}
+				if fieldsValue, err = shared.NormalizeSelection(*fields, nominationFieldsList(), "--fields"); err != nil {
+					return d.UsageErr(fmt.Errorf("nominations view: %w", err))
+				}
+				if includeValues, err = shared.NormalizeSelection(*include, nominationIncludeList(), "--include"); err != nil {
+					return d.UsageErr(fmt.Errorf("nominations view: %w", err))
+				}
+				if included, err = includedFields.ResolveWith(d, "nominations view", "", includeValues); err != nil {
+					return err
+				}
+				if *inAppEventsLimit != 0 && !shared.HasInclude(includeValues, "inAppEvents") {
+					fmt.Fprintf(d.IO.ErrOut, "Error: --in-app-events-limit requires --include inAppEvents\n\n")
+					return flag.ErrHelp
+				}
+				if *relatedAppsLimit != 0 && !shared.HasInclude(includeValues, "relatedApps") {
+					fmt.Fprintf(d.IO.ErrOut, "Error: --related-apps-limit requires --include relatedApps\n\n")
+					return flag.ErrHelp
+				}
+				if *supportedTerritoriesLimit != 0 && !shared.HasInclude(includeValues, "supportedTerritories") {
+					fmt.Fprintf(d.IO.ErrOut, "Error: --supported-territories-limit requires --include supportedTerritories\n\n")
+					return flag.ErrHelp
+				}
+				return nil
+			}
+		},
+		Fetch: func(ctx context.Context, client *asc.Client, id string) (any, error) {
+			opts := []asc.NominationsOption{asc.WithIncludedFields[asc.NominationsOption](included)}
+			if len(fieldsValue) > 0 {
+				opts = append(opts, asc.WithNominationsFields(fieldsValue))
+			}
+			if len(includeValues) > 0 {
+				opts = append(opts, asc.WithNominationsInclude(includeValues))
+			}
+			if *inAppEventsLimit > 0 {
+				opts = append(opts, asc.WithNominationsInAppEventsLimit(*inAppEventsLimit))
+			}
+			if *relatedAppsLimit > 0 {
+				opts = append(opts, asc.WithNominationsRelatedAppsLimit(*relatedAppsLimit))
+			}
+			if *supportedTerritoriesLimit > 0 {
+				opts = append(opts, asc.WithNominationsSupportedTerritoriesLimit(*supportedTerritoriesLimit))
+			}
+			return client.GetNomination(ctx, id, opts...)
+		},
+	})
+}
+
+const nominationNameMaxLength = 60
+
+func validateNominationName(d *shared.Deps, name string) error {
+	if length := utf8.RuneCountInString(name); length > nominationNameMaxLength {
+		err := d.InvalidUsageErrorf("--name must be at most %d characters (got %d)", nominationNameMaxLength, length)
+		return shared.WithMaxLengthDiagnostic(err, "--name", nominationNameMaxLength)
+	}
+	return nil
+}
+
+// newNominationsCreateCommand returns the nominations create subcommand.
+func newNominationsCreateCommand(d *shared.Deps) *ffcli.Command {
+	fs := d.NewFlagSet("nominations create", flag.ExitOnError)
+
+	appID := shared.BindOnceCSVFlag(fs, "app", "Related app ID(s), comma-separated (or ASC_APP_ID)")
+	name := fs.String("name", "", "Nomination name, up to 60 characters (required)")
+	nomType := fs.String("type", "", "Nomination type (required): "+strings.Join(nominationTypeList(), ", "))
+	description := fs.String("description", "", "Nomination description (required)")
+	submitted := fs.Bool("submitted", false, "Submit nomination now (true/false)")
+	publishStartDate := fs.String("publish-start-date", "", "Publish start date (RFC3339, required)")
+	publishEndDate := fs.String("publish-end-date", "", "Publish end date (RFC3339)")
+	deviceFamilies := shared.BindOnceCSVFlag(fs, "device-families", "Device families, comma-separated: "+strings.Join(nominationDeviceFamilyList(), ", "))
+	locales := shared.BindOnceCSVFlag(fs, "locales", "Locales, comma-separated")
+	supplementalMaterialsURIs := shared.BindOnceCSVFlag(fs, "supplemental-materials-uris", "Supplemental material URIs, comma-separated")
+	hasInAppEvents := fs.Bool("has-in-app-events", false, "Indicate in-app events are included")
+	launchInSelectMarketsFirst := fs.Bool("launch-in-select-markets-first", false, "Launch in select markets first")
+	notes := fs.String("notes", "", "Internal notes")
+	preOrderEnabled := fs.Bool("pre-order-enabled", false, "Enable pre-order")
+	inAppEvents := shared.BindOnceCSVFlag(fs, "in-app-events", "In-app event IDs, comma-separated")
+	supportedTerritories := shared.BindOnceCSVFlag(fs, "supported-territories", "Supported territory IDs, comma-separated")
+	output := d.BindOutputFlags(fs)
+
+	return &ffcli.Command{
+		Name:       "create",
+		ShortUsage: "asc nominations create --app APP_ID --name NAME --type TYPE --description DESC --submitted [true|false] --publish-start-date RFC3339 [flags]",
+		ShortHelp:  "Create a featuring nomination.",
+		LongHelp: `Create a featuring nomination.
+
+Examples:
+  asc nominations create --app "APP_ID" --name "Launch" --type APP_LAUNCH --description "New launch" --submitted=false --publish-start-date "2026-02-01T08:00:00Z"
+  asc nominations create --app "APP_ID" --name "Update" --type APP_ENHANCEMENTS --description "Major update" --submitted=true --publish-start-date "2026-03-01T08:00:00Z" --publish-end-date "2026-04-01T08:00:00Z"`,
+		FlagSet:   fs,
+		UsageFunc: d.DefaultUsageFunc,
+		Exec: func(ctx context.Context, args []string) error {
+			visited := map[string]bool{}
+			fs.Visit(func(f *flag.Flag) {
+				visited[f.Name] = true
+			})
+
+			relatedApps := shared.SplitCSV(d.ResolveAppID(appID.String()))
+			if len(relatedApps) == 0 {
+				fmt.Fprintln(d.IO.ErrOut, "Error: --app is required (or set ASC_APP_ID)")
+				return shared.MissingRequiredUsageError("--app")
+			}
+
+			trimmedName := strings.TrimSpace(*name)
+			if trimmedName == "" {
+				return d.RequiredFlag("--name")
+			}
+			if err := validateNominationName(d, trimmedName); err != nil {
+				return err
+			}
+
+			trimmedDescription := strings.TrimSpace(*description)
+			if trimmedDescription == "" {
+				return d.RequiredFlag("--description")
+			}
+
+			if !visited["submitted"] {
+				return d.RequiredFlag("--submitted")
+			}
+
+			if strings.TrimSpace(*nomType) == "" {
+				return d.RequiredFlag("--type")
+			}
+
+			normalizedType, err := normalizeNominationType(*nomType)
+			if err != nil {
+				fmt.Fprintln(d.IO.ErrOut, "Error:", err)
+				return shared.HelpErrorFor(err)
+			}
+
+			normalizedPublishStart, err := normalizeNominationPublishDate("--publish-start-date", *publishStartDate, true)
+			if err != nil {
+				fmt.Fprintln(d.IO.ErrOut, "Error:", err)
+				return shared.HelpErrorFor(err)
+			}
+
+			deviceFamilyValues, err := shared.NormalizeSelection(strings.ToUpper(deviceFamilies.String()), nominationDeviceFamilyList(), "--device-families")
+			if err != nil {
+				fmt.Fprintln(d.IO.ErrOut, "Error:", err)
+				return flag.ErrHelp
+			}
+
+			normalizedPublishEnd, err := normalizeNominationPublishDate("--publish-end-date", *publishEndDate, false)
+			if err != nil {
+				fmt.Fprintln(d.IO.ErrOut, "Error:", err)
+				return shared.HelpErrorFor(err)
+			}
+			if err := shared.ValidateEndNotBeforeStart("--publish-start-date", normalizedPublishStart, "--publish-end-date", normalizedPublishEnd); err != nil {
+				return d.UsageErr(err)
+			}
+
+			client, err := d.Client()
+			if err != nil {
+				return fmt.Errorf("nominations create: %w", err)
+			}
+
+			requestCtx, cancel := d.Timeout(ctx)
+			defer cancel()
+
+			attrs := asc.NominationCreateAttributes{
+				Name:             trimmedName,
+				Type:             asc.NominationType(normalizedType),
+				Description:      trimmedDescription,
+				Submitted:        *submitted,
+				PublishStartDate: normalizedPublishStart,
+			}
+			if normalizedPublishEnd != "" {
+				attrs.PublishEndDate = &normalizedPublishEnd
+			}
+			if len(deviceFamilyValues) > 0 {
+				attrs.DeviceFamilies = normalizeNominationDeviceFamilyAttributes(deviceFamilyValues)
+			}
+			if localesValue := shared.SplitCSV(locales.String()); len(localesValue) > 0 {
+				attrs.Locales = localesValue
+			}
+			if supplementalValue := shared.SplitCSV(supplementalMaterialsURIs.String()); len(supplementalValue) > 0 {
+				attrs.SupplementalMaterialsURIs = supplementalValue
+			}
+			if visited["has-in-app-events"] {
+				value := *hasInAppEvents
+				attrs.HasInAppEvents = &value
+			}
+			if visited["launch-in-select-markets-first"] {
+				value := *launchInSelectMarketsFirst
+				attrs.LaunchInSelectMarketsFirst = &value
+			}
+			if visited["notes"] {
+				value := strings.TrimSpace(*notes)
+				attrs.Notes = &value
+			}
+			if visited["pre-order-enabled"] {
+				value := *preOrderEnabled
+				attrs.PreOrderEnabled = &value
+			}
+
+			relationships := asc.NominationRelationships{
+				RelatedApps: buildNominationRelationshipList(asc.ResourceTypeApps, relatedApps),
+			}
+			if inAppEventIDs := shared.SplitCSV(inAppEvents.String()); len(inAppEventIDs) > 0 {
+				relationships.InAppEvents = buildNominationRelationshipList(asc.ResourceTypeAppEvents, inAppEventIDs)
+			}
+			if territoryIDs := shared.SplitCSV(supportedTerritories.String()); len(territoryIDs) > 0 {
+				relationships.SupportedTerritories = buildNominationRelationshipList(asc.ResourceTypeTerritories, territoryIDs)
+			}
+
+			resp, err := client.CreateNomination(requestCtx, attrs, relationships)
+			if err != nil {
+				return fmt.Errorf("nominations create: failed to create: %w", err)
+			}
+
+			return d.PrintOutput(resp, *output.Output, *output.Pretty)
+		},
+	}
+}
+
+// newNominationsUpdateCommand returns the nominations update subcommand.
+func newNominationsUpdateCommand(d *shared.Deps) *ffcli.Command {
+	fs := d.NewFlagSet("nominations update", flag.ExitOnError)
+
+	nominationID := shared.BindResourceIDFlag(fs, "id", "nominations", "Nomination ID (required)")
+	name := fs.String("name", "", "Nomination name, up to 60 characters")
+	nomType := fs.String("type", "", "Nomination type: "+strings.Join(nominationTypeList(), ", "))
+	description := fs.String("description", "", "Nomination description")
+	submitted := fs.Bool("submitted", false, "Submit nomination now (true/false)")
+	archived := fs.Bool("archived", false, "Archive nomination (true/false)")
+	publishStartDate := fs.String("publish-start-date", "", "Publish start date (RFC3339)")
+	publishEndDate := fs.String("publish-end-date", "", "Publish end date (RFC3339)")
+	deviceFamilies := shared.BindOnceCSVFlag(fs, "device-families", "Device families, comma-separated: "+strings.Join(nominationDeviceFamilyList(), ", "))
+	locales := shared.BindOnceCSVFlag(fs, "locales", "Locales, comma-separated")
+	supplementalMaterialsURIs := shared.BindOnceCSVFlag(fs, "supplemental-materials-uris", "Supplemental material URIs, comma-separated")
+	hasInAppEvents := fs.Bool("has-in-app-events", false, "Indicate in-app events are included")
+	launchInSelectMarketsFirst := fs.Bool("launch-in-select-markets-first", false, "Launch in select markets first")
+	notes := fs.String("notes", "", "Internal notes")
+	preOrderEnabled := fs.Bool("pre-order-enabled", false, "Enable pre-order")
+	appIDs := shared.BindOnceCSVFlag(fs, "app", "Replace related app ID(s), comma-separated")
+	inAppEvents := shared.BindOnceCSVFlag(fs, "in-app-events", "Replace in-app event IDs, comma-separated")
+	supportedTerritories := shared.BindOnceCSVFlag(fs, "supported-territories", "Replace supported territory IDs, comma-separated")
+	output := d.BindOutputFlags(fs)
+
+	return &ffcli.Command{
+		Name:       "update",
+		ShortUsage: "asc nominations update --id NOMINATION_ID --submitted [true|false] [flags]",
+		ShortHelp:  "Update a featuring nomination.",
+		LongHelp: `Update a featuring nomination.
+
+Apple's live API requires --submitted or --archived even though its OpenAPI schema does not.
+
+Examples:
+  asc nominations update --id "NOMINATION_ID" --submitted=false --notes "Updated notes"
+  asc nominations update --id "NOMINATION_ID" --submitted=false --type NEW_CONTENT --publish-start-date "2026-03-01T08:00:00Z"
+  asc nominations update --id "NOMINATION_ID" --archived=true`,
+		FlagSet:   fs,
+		UsageFunc: d.DefaultUsageFunc,
+		Exec: func(ctx context.Context, args []string) error {
+			trimmedID := strings.TrimSpace(*nominationID)
+			if trimmedID == "" {
+				return d.RequiredFlag("--id")
+			}
+
+			visited := map[string]bool{}
+			fs.Visit(func(f *flag.Flag) {
+				visited[f.Name] = true
+			})
+
+			hasAttributeUpdates := visited["name"] ||
+				visited["type"] ||
+				visited["description"] ||
+				visited["submitted"] ||
+				visited["archived"] ||
+				visited["publish-start-date"] ||
+				visited["publish-end-date"] ||
+				visited["device-families"] ||
+				visited["locales"] ||
+				visited["supplemental-materials-uris"] ||
+				visited["has-in-app-events"] ||
+				visited["launch-in-select-markets-first"] ||
+				visited["notes"] ||
+				visited["pre-order-enabled"]
+			hasRelationshipUpdates := visited["app"] || visited["in-app-events"] || visited["supported-territories"]
+
+			if !hasAttributeUpdates && !hasRelationshipUpdates {
+				return d.UpdateFlagRequired(fs, name, nomType, description, submitted, archived, publishStartDate, publishEndDate, deviceFamilies, locales, supplementalMaterialsURIs, hasInAppEvents, launchInSelectMarketsFirst, notes, preOrderEnabled, appIDs, inAppEvents, supportedTerritories)
+			}
+			if !visited["submitted"] && !visited["archived"] {
+				fmt.Fprintln(d.IO.ErrOut, "Error: --submitted or --archived is required by Apple's live API")
+				return shared.MissingRequiredUsageError("")
+			}
+
+			var attrs *asc.NominationUpdateAttributes
+			if hasAttributeUpdates {
+				attrsValue := asc.NominationUpdateAttributes{}
+				if visited["name"] {
+					value := strings.TrimSpace(*name)
+					if err := validateNominationName(d, value); err != nil {
+						return err
+					}
+					attrsValue.Name = &value
+				}
+				if visited["type"] {
+					if strings.TrimSpace(*nomType) == "" {
+						return d.RequiredFlag("--type")
+					}
+					normalized, err := normalizeNominationType(*nomType)
+					if err != nil {
+						fmt.Fprintln(d.IO.ErrOut, "Error:", err)
+						return shared.HelpErrorFor(err)
+					}
+					nomTypeValue := asc.NominationType(normalized)
+					attrsValue.Type = &nomTypeValue
+				}
+				if visited["description"] {
+					value := strings.TrimSpace(*description)
+					attrsValue.Description = &value
+				}
+				if visited["submitted"] {
+					value := *submitted
+					attrsValue.Submitted = &value
+				}
+				if visited["archived"] {
+					value := *archived
+					attrsValue.Archived = &value
+				}
+				if visited["publish-start-date"] {
+					normalized, err := normalizeNominationPublishDate("--publish-start-date", *publishStartDate, true)
+					if err != nil {
+						fmt.Fprintln(d.IO.ErrOut, "Error:", err)
+						return shared.HelpErrorFor(err)
+					}
+					attrsValue.PublishStartDate = &normalized
+				}
+				if visited["publish-end-date"] {
+					normalized, err := normalizeNominationPublishDate("--publish-end-date", *publishEndDate, true)
+					if err != nil {
+						fmt.Fprintln(d.IO.ErrOut, "Error:", err)
+						return shared.HelpErrorFor(err)
+					}
+					attrsValue.PublishEndDate = &normalized
+				}
+				if visited["device-families"] {
+					deviceFamilyValues, err := shared.NormalizeSelection(strings.ToUpper(deviceFamilies.String()), nominationDeviceFamilyList(), "--device-families")
+					if err != nil {
+						fmt.Fprintln(d.IO.ErrOut, "Error:", err)
+						return flag.ErrHelp
+					}
+					if len(deviceFamilyValues) == 0 {
+						return d.RequiredFlagError("--device-families", "nominations update: --device-families is required")
+					}
+					attrsValue.DeviceFamilies = normalizeNominationDeviceFamilyAttributes(deviceFamilyValues)
+				}
+				if visited["locales"] {
+					localesValue := shared.SplitCSV(locales.String())
+					if len(localesValue) == 0 {
+						return d.RequiredFlagError("--locales", "nominations update: --locales is required")
+					}
+					attrsValue.Locales = localesValue
+				}
+				if visited["supplemental-materials-uris"] {
+					supplementalValue := shared.SplitCSV(supplementalMaterialsURIs.String())
+					if len(supplementalValue) == 0 {
+						return d.RequiredFlagError("--supplemental-materials-uris", "nominations update: --supplemental-materials-uris is required")
+					}
+					attrsValue.SupplementalMaterialsURIs = supplementalValue
+				}
+				if visited["has-in-app-events"] {
+					value := *hasInAppEvents
+					attrsValue.HasInAppEvents = &value
+				}
+				if visited["launch-in-select-markets-first"] {
+					value := *launchInSelectMarketsFirst
+					attrsValue.LaunchInSelectMarketsFirst = &value
+				}
+				if visited["notes"] {
+					value := strings.TrimSpace(*notes)
+					attrsValue.Notes = &value
+				}
+				if visited["pre-order-enabled"] {
+					value := *preOrderEnabled
+					attrsValue.PreOrderEnabled = &value
+				}
+				if attrsValue.PublishStartDate != nil && attrsValue.PublishEndDate != nil {
+					if err := shared.ValidateEndNotBeforeStart("--publish-start-date", *attrsValue.PublishStartDate, "--publish-end-date", *attrsValue.PublishEndDate); err != nil {
+						return d.UsageErr(err)
+					}
+				}
+				attrs = &attrsValue
+			}
+
+			var relationships *asc.NominationRelationships
+			if hasRelationshipUpdates {
+				relationshipValue := asc.NominationRelationships{}
+				if visited["app"] {
+					appValues := shared.SplitCSV(appIDs.String())
+					if len(appValues) == 0 {
+						return d.RequiredFlagError("--app", "nominations update: --app is required")
+					}
+					relationshipValue.RelatedApps = buildNominationRelationshipList(asc.ResourceTypeApps, appValues)
+				}
+				if visited["in-app-events"] {
+					eventValues := shared.SplitCSV(inAppEvents.String())
+					if len(eventValues) == 0 {
+						return d.RequiredFlagError("--in-app-events", "nominations update: --in-app-events is required")
+					}
+					relationshipValue.InAppEvents = buildNominationRelationshipList(asc.ResourceTypeAppEvents, eventValues)
+				}
+				if visited["supported-territories"] {
+					territoryValues := shared.SplitCSV(supportedTerritories.String())
+					if len(territoryValues) == 0 {
+						return d.RequiredFlagError("--supported-territories", "nominations update: --supported-territories is required")
+					}
+					relationshipValue.SupportedTerritories = buildNominationRelationshipList(asc.ResourceTypeTerritories, territoryValues)
+				}
+				relationships = &relationshipValue
+			}
+
+			client, err := d.Client()
+			if err != nil {
+				return fmt.Errorf("nominations update: %w", err)
+			}
+
+			requestCtx, cancel := d.Timeout(ctx)
+			defer cancel()
+
+			resp, err := client.UpdateNomination(requestCtx, trimmedID, attrs, relationships)
+			if err != nil {
+				return fmt.Errorf("nominations update: failed to update: %w", err)
+			}
+
+			return d.PrintOutput(resp, *output.Output, *output.Pretty)
+		},
+	}
+}
+
+// newNominationsDeleteCommand returns the nominations delete subcommand.
+func newNominationsDeleteCommand(d *shared.Deps) *ffcli.Command {
+	return shared.BuildConfirmDeleteCommand(shared.ConfirmDeleteCommandConfig{
+		Deps:        d,
+		FlagSetName: "nominations delete",
+		Name:        "delete",
+		ShortUsage:  "asc nominations delete --id NOMINATION_ID --confirm",
+		ShortHelp:   "Delete a featuring nomination.",
+		LongHelp: `Delete a featuring nomination.
+
+Examples:
+  asc nominations delete --id "NOMINATION_ID" --confirm`,
+		IDFlag:  "id",
+		IDUsage: "Nomination ID (required)",
+		IDType:  "nominations",
+		Delete: func(ctx context.Context, client *asc.Client, id string) error {
+			return client.DeleteNomination(ctx, id)
+		},
+		Result: func(id string) any {
+			return &asc.DeleteResult{ID: id, Deleted: true}
+		},
+	})
+}
+
+func normalizeNominationType(value string) (string, error) {
+	trimmed := strings.ToUpper(strings.TrimSpace(value))
+	if trimmed == "" {
+		return "", &shared.MissingFlagError{Flag: "--type"}
+	}
+	if _, ok := nominationTypes[trimmed]; !ok {
+		return "", fmt.Errorf("--type must be one of: %s", strings.Join(nominationTypeList(), ", "))
+	}
+	return trimmed, nil
+}
+
+func normalizeNominationPublishDate(flagName, value string, required bool) (string, error) {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		if required {
+			return "", &shared.MissingFlagError{Flag: flagName}
+		}
+		return "", nil
+	}
+	if parsed, err := time.Parse(time.RFC3339, trimmed); err == nil {
+		return parsed.Format(time.RFC3339), nil
+	}
+	if parsed, err := time.Parse(time.RFC3339Nano, trimmed); err == nil {
+		return parsed.Format(time.RFC3339Nano), nil
+	}
+	return "", fmt.Errorf("%s must be in RFC3339 format (e.g., 2026-02-01T08:00:00Z)", flagName)
+}
+
+func normalizeNominationDeviceFamilyAttributes(values []string) []asc.DeviceFamily {
+	families := make([]asc.DeviceFamily, 0, len(values))
+	for _, value := range values {
+		families = append(families, asc.DeviceFamily(value))
+	}
+	return families
+}
+
+func buildNominationRelationshipList(resourceType asc.ResourceType, ids []string) *asc.RelationshipList {
+	if len(ids) == 0 {
+		return nil
+	}
+	data := make([]asc.ResourceData, 0, len(ids))
+	for _, id := range ids {
+		data = append(data, asc.ResourceData{
+			Type: resourceType,
+			ID:   id,
+		})
+	}
+	return &asc.RelationshipList{Data: data}
+}
+
+var nominationTypes = map[string]struct{}{
+	"APP_LAUNCH":       {},
+	"APP_ENHANCEMENTS": {},
+	"NEW_CONTENT":      {},
+}
+
+func nominationTypeList() []string {
+	return []string{"APP_LAUNCH", "APP_ENHANCEMENTS", "NEW_CONTENT"}
+}
+
+func nominationStateList() []string {
+	return []string{"DRAFT", "SUBMITTED", "ARCHIVED"}
+}
+
+func nominationSortList() []string {
+	return []string{
+		"lastModifiedDate",
+		"-lastModifiedDate",
+		"publishStartDate",
+		"-publishStartDate",
+		"publishEndDate",
+		"-publishEndDate",
+		"name",
+		"-name",
+		"type",
+		"-type",
+	}
+}
+
+func nominationFieldsList() []string {
+	return []string{
+		"name",
+		"type",
+		"description",
+		"createdDate",
+		"lastModifiedDate",
+		"submittedDate",
+		"state",
+		"publishStartDate",
+		"publishEndDate",
+		"deviceFamilies",
+		"locales",
+		"supplementalMaterialsUris",
+		"hasInAppEvents",
+		"launchInSelectMarketsFirst",
+		"notes",
+		"preOrderEnabled",
+		"relatedApps",
+		"createdByActor",
+		"lastModifiedByActor",
+		"submittedByActor",
+		"inAppEvents",
+		"supportedTerritories",
+	}
+}
+
+// nominationIncludedResources maps each --include value to the resource it
+// returns. inAppEvents and supportedTerritories get no field flag: Apple
+// rejects every spec fields[appEvents] and fields[territories] value here with
+// 400 "is not a valid field name".
+var nominationIncludedResources = map[string]string{
+	"relatedApps":         "apps",
+	"createdByActor":      "actors",
+	"lastModifiedByActor": "actors",
+	"submittedByActor":    "actors",
+}
+
+func nominationIncludeList() []string {
+	return []string{
+		"relatedApps",
+		"createdByActor",
+		"lastModifiedByActor",
+		"submittedByActor",
+		"inAppEvents",
+		"supportedTerritories",
+	}
+}
+
+func nominationDeviceFamilyList() []string {
+	return []string{"IPHONE", "IPAD", "APPLE_TV", "APPLE_WATCH", "MAC", "VISION"}
+}

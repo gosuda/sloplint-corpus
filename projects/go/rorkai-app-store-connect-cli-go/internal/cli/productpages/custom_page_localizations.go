@@ -1,0 +1,203 @@
+package productpages
+
+import (
+	"context"
+	"flag"
+
+	"github.com/peterbourgon/ff/v3/ffcli"
+
+	"github.com/rudrankriyam/App-Store-Connect-CLI/internal/asc"
+	"github.com/rudrankriyam/App-Store-Connect-CLI/internal/cli/shared"
+)
+
+// newCustomPageLocalizationsCommand returns the custom page localizations command group.
+func newCustomPageLocalizationsCommand(d *shared.Deps) *ffcli.Command {
+	return shared.NewVisibleGroupCommand(d, shared.GroupHelp{
+		Name:       "localizations",
+		ShortUsage: "asc product-pages custom-pages localizations <subcommand> [flags]",
+		ShortHelp:  "Manage custom product page localizations.",
+		LongHelp: `Manage custom product page localizations.
+
+Examples:
+  asc product-pages custom-pages localizations list --custom-page-version-id "VERSION_ID"
+  asc product-pages custom-pages localizations create --custom-page-version-id "VERSION_ID" --locale "en-US"
+  asc product-pages custom-pages localizations delete --localization-id "LOCALIZATION_ID" --confirm
+  asc product-pages custom-pages localizations search-keywords list --localization-id "LOCALIZATION_ID"
+  asc product-pages custom-pages localizations preview-sets list --localization-id "LOCALIZATION_ID"`,
+	},
+		newCustomPageLocalizationsListCommand(d),
+		newCustomPageLocalizationsGetCommand(d),
+		newCustomPageLocalizationsCreateCommand(d),
+		newCustomPageLocalizationsUpdateCommand(d),
+		newCustomPageLocalizationsDeleteCommand(d),
+		newCustomPageLocalizationsSearchKeywordsCommand(d),
+		newCustomPageLocalizationsPreviewSetsCommand(d),
+		newCustomPageLocalizationsScreenshotSetsCommand(d),
+		d.CreativePlacementsCommand("appCustomProductPageLocalizations", "product-pages custom-pages localizations", "a custom product page localization"),
+	)
+}
+
+func customPageLocalizationIncludeList() []string {
+	return []string{"appCustomProductPageVersion", "appScreenshotSets", "appPreviewSets", "searchKeywords", "placements"}
+}
+
+// newCustomPageLocalizationsListCommand returns the custom page localizations list subcommand.
+func newCustomPageLocalizationsListCommand(d *shared.Deps) *ffcli.Command {
+	var (
+		includeValues   []string
+		placementsLimit int
+	)
+
+	return shared.BuildPaginatedListCommand(shared.PaginatedListCommandConfig{
+		FlagSetName: "custom-page-localizations list",
+		Name:        "list",
+		ShortUsage:  "asc product-pages custom-pages localizations list --custom-page-version-id \"VERSION_ID\" [flags]",
+		ShortHelp:   "List custom product page localizations.",
+		LongHelp: `List custom product page localizations.
+
+Examples:
+  asc product-pages custom-pages localizations list --custom-page-version-id "VERSION_ID"
+  asc product-pages custom-pages localizations list --custom-page-version-id "VERSION_ID" --include placements --placements-limit 50
+  asc product-pages custom-pages localizations list --custom-page-version-id "VERSION_ID" --paginate`,
+		ParentFlag:           "custom-page-version-id",
+		ParentUsage:          "Custom product page version ID",
+		ParentType:           "appCustomProductPageVersions",
+		LimitMax:             productPagesMaxLimit,
+		PaginateIgnoresLimit: true,
+		NoSpinner:            true,
+		NextConflicts:        []string{"include", "placements-limit"},
+		ErrorPrefix:          "custom-pages localizations list",
+		Deps:                 d,
+		Flags: func(fs *flag.FlagSet) func() error {
+			shared.BindFlagAlias(fs, "version-id", "custom-page-version-id")
+			include := shared.BindLocalizationIncludeFlags(fs, "Include related resources", customPageLocalizationIncludeList())
+			return func() error {
+				var err error
+				includeValues, placementsLimit, err = include.Resolve()
+				return err
+			}
+		},
+		FetchPage: func(ctx context.Context, client *asc.Client, versionID string, limit int, next string) (asc.PaginatedResponse, error) {
+			return client.GetAppCustomProductPageLocalizations(ctx, versionID,
+				asc.Limit[asc.AppCustomProductPageLocalizationsOption](limit),
+				asc.NextURL[asc.AppCustomProductPageLocalizationsOption](next),
+				asc.WithAppCustomProductPageLocalizationsInclude(includeValues),
+				asc.WithAppCustomProductPageLocalizationsPlacementsLimit(placementsLimit),
+			)
+		},
+	})
+}
+
+// newCustomPageLocalizationsGetCommand returns the custom page localizations get subcommand.
+func newCustomPageLocalizationsGetCommand(d *shared.Deps) *ffcli.Command {
+	var (
+		includeValues   []string
+		placementsLimit int
+	)
+
+	return shared.BuildIDGetCommand(shared.IDGetCommandConfig{
+		FlagSetName: "custom-page-localizations view",
+		Name:        "view",
+		ShortUsage:  "asc product-pages custom-pages localizations view --localization-id \"LOCALIZATION_ID\"",
+		ShortHelp:   "View a custom product page localization by ID.",
+		LongHelp: `View a custom product page localization by ID.
+
+Examples:
+  asc product-pages custom-pages localizations view --localization-id "LOCALIZATION_ID"
+  asc product-pages custom-pages localizations view --localization-id "LOCALIZATION_ID" --include placements --placements-limit 50`,
+		IDFlag:      "localization-id",
+		IDUsage:     "Custom product page localization ID",
+		IDType:      "appCustomProductPageLocalizations",
+		ErrorPrefix: "custom-pages localizations view",
+		Deps:        d,
+		Flags: func(fs *flag.FlagSet) func() error {
+			include := shared.BindLocalizationIncludeFlags(fs, "Include related resources", customPageLocalizationIncludeList())
+			return func() (err error) {
+				includeValues, placementsLimit, err = include.Resolve()
+				return err
+			}
+		},
+		Fetch: func(ctx context.Context, client *asc.Client, id string) (any, error) {
+			return client.GetAppCustomProductPageLocalization(ctx, id, asc.WithLocalizationReadInclude(includeValues), asc.WithLocalizationReadPlacementsLimit(placementsLimit))
+		},
+	})
+}
+
+// newCustomPageLocalizationsCreateCommand returns the custom page localizations create subcommand.
+func newCustomPageLocalizationsCreateCommand(d *shared.Deps) *ffcli.Command {
+	var locale, promotionalText string
+	return shared.BuildCreateCommand(shared.WriteCommandConfig{
+		FlagSetName: "custom-page-localizations create",
+		Name:        "create",
+		ShortUsage:  "asc product-pages custom-pages localizations create --custom-page-version-id \"VERSION_ID\" --locale \"en-US\"",
+		ShortHelp:   "Create a custom product page localization.",
+		LongHelp: `Create a custom product page localization.
+
+Examples:
+  asc product-pages custom-pages localizations create --custom-page-version-id "VERSION_ID" --locale "en-US"
+  asc product-pages custom-pages localizations create --custom-page-version-id "VERSION_ID" --locale "en-US" --promotional-text "Promo copy"`,
+		ErrorPrefix: "custom-pages localizations create",
+		IDFlag:      "custom-page-version-id",
+		IDUsage:     "Custom product page version ID",
+		IDType:      "appCustomProductPageVersions",
+		Fields: []shared.AttributeFlag{
+			shared.RequiredStringFlag(&locale, "locale", "Localization locale (e.g., en-US)"),
+			shared.StringFlag(&promotionalText, "promotional-text", "Promotional text"),
+		},
+		Deps: d,
+		Send: func(ctx context.Context, client *asc.Client, id string) (any, error) {
+			return client.CreateAppCustomProductPageLocalization(ctx, id, locale, promotionalText)
+		},
+	})
+}
+
+// newCustomPageLocalizationsUpdateCommand returns the custom page localizations update subcommand.
+func newCustomPageLocalizationsUpdateCommand(d *shared.Deps) *ffcli.Command {
+	var promotionalText string
+	return shared.BuildUpdateCommand(shared.WriteCommandConfig{
+		FlagSetName: "custom-page-localizations update",
+		Name:        "update",
+		ShortUsage:  "asc product-pages custom-pages localizations update --localization-id \"LOCALIZATION_ID\" --promotional-text \"TEXT\"",
+		ShortHelp:   "Update a custom product page localization.",
+		LongHelp: `Update a custom product page localization.
+
+Examples:
+  asc product-pages custom-pages localizations update --localization-id "LOCALIZATION_ID" --promotional-text "Updated copy"`,
+		ErrorPrefix: "custom-pages localizations update",
+		IDFlag:      "localization-id",
+		IDUsage:     "Custom product page localization ID",
+		IDType:      "appCustomProductPageLocalizations",
+		Fields: []shared.AttributeFlag{
+			shared.RequiredStringFlag(&promotionalText, "promotional-text", "Update promotional text"),
+		},
+		Deps: d,
+		Send: func(ctx context.Context, client *asc.Client, id string) (any, error) {
+			return client.UpdateAppCustomProductPageLocalization(ctx, id, asc.AppCustomProductPageLocalizationUpdateAttributes{PromotionalText: &promotionalText})
+		},
+	})
+}
+
+// newCustomPageLocalizationsDeleteCommand returns the custom page localizations delete subcommand.
+func newCustomPageLocalizationsDeleteCommand(d *shared.Deps) *ffcli.Command {
+	return shared.BuildConfirmDeleteCommand(shared.ConfirmDeleteCommandConfig{
+		Deps:        d,
+		FlagSetName: "custom-page-localizations delete",
+		Name:        "delete",
+		ShortUsage:  "asc product-pages custom-pages localizations delete --localization-id \"LOCALIZATION_ID\" --confirm",
+		ShortHelp:   "Delete a custom product page localization.",
+		LongHelp: `Delete a custom product page localization.
+
+Examples:
+  asc product-pages custom-pages localizations delete --localization-id "LOCALIZATION_ID" --confirm`,
+		IDFlag:      "localization-id",
+		IDUsage:     "Custom product page localization ID",
+		IDType:      "appCustomProductPageLocalizations",
+		ErrorPrefix: "custom-pages localizations delete",
+		Delete: func(ctx context.Context, client *asc.Client, id string) error {
+			return client.DeleteAppCustomProductPageLocalization(ctx, id)
+		},
+		Result: func(id string) any {
+			return &asc.DeleteResult{ID: id, Deleted: true}
+		},
+	})
+}

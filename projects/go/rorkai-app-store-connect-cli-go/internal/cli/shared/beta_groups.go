@@ -1,0 +1,370 @@
+package shared
+
+import (
+	"context"
+	"fmt"
+	"net/url"
+	"slices"
+	"strings"
+
+	"github.com/rudrankriyam/App-Store-Connect-CLI/internal/asc"
+	"github.com/rudrankriyam/App-Store-Connect-CLI/internal/inputerror"
+)
+
+type betaGroupsClient interface {
+	scopedContinuationClient
+	GetBetaGroups(ctx context.Context, appID string, opts ...asc.BetaGroupsOption) (*asc.BetaGroupsResponse, error)
+}
+
+type buildBetaGroupsMutationClient interface {
+	AddBetaGroupsToBuildWithNotify(ctx context.Context, buildID string, groupIDs []string, notify bool) (asc.BuildBetaGroupsNotificationAction, error)
+}
+
+// ResolvedBetaGroup captures the canonical ID and metadata for a beta group.
+type ResolvedBetaGroup struct {
+	ID                   string
+	Name                 string
+	IsInternalGroup      bool
+	HasAccessToAllBuilds bool
+}
+
+func (g ResolvedBetaGroup) NameForDisplay() string {
+	name := strings.TrimSpace(g.Name)
+	if name != "" {
+		return name
+	}
+	return g.ID
+}
+
+// ResolveBetaGroupsOptions controls beta-group name resolution behavior.
+type ResolveBetaGroupsOptions struct {
+	SkipInternal            bool
+	IncludeSkipInternalHint bool
+}
+
+// AddBuildBetaGroupsOptions controls how resolved groups are assigned to a build.
+type AddBuildBetaGroupsOptions struct {
+	SkipInternal              bool
+	SkipInternalWithAllBuilds bool
+	Notify                    bool
+}
+
+// AddBuildBetaGroupsResult reports the final add/skipped group sets.
+type AddBuildBetaGroupsResult struct {
+	AddedGroupIDs                  []string
+	SkippedInternalGroups          []ResolvedBetaGroup
+	SkippedInternalAllBuildsGroups []ResolvedBetaGroup
+	NotificationAction             asc.BuildBetaGroupsNotificationAction
+}
+
+// ResolveBetaGroups lists an app's beta groups and resolves a raw --group
+// value. A value that exactly matches one group ID or name is used as-is, even
+// when it contains commas; otherwise the value is treated as a comma-separated
+// list of group names or IDs.
+func ResolveBetaGroups(ctx context.Context, client betaGroupsClient, appID, rawGroups string, opts ResolveBetaGroupsOptions) ([]ResolvedBetaGroup, error) {
+	groups := SplitCSV(rawGroups)
+	page, err := client.GetBetaGroups(ctx, appID, asc.Limit[asc.BetaGroupsOption](200))
+	if err == nil {
+		err = validateBetaGroupPage(page)
+	}
+	if err == nil && !betaGroupPageContainsAllIDs(page, groups) {
+		page, err = paginateBetaGroups(ctx, client, appID, page)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to list beta groups: %w", err)
+	}
+	if len(groups) > 1 {
+		resolved, err := resolveBetaGroupsFromList([]string{strings.TrimSpace(rawGroups)}, page, opts, appID)
+		if diagnostic, ok := DiagnosticFromError(err); !ok || diagnostic.Code != DiagnosticResourceNotFound {
+			return resolved, err
+		}
+	}
+	return resolveBetaGroupsFromList(groups, page, opts, appID)
+}
+
+// maxListedBetaGroups bounds how many of the app's groups a not-found error
+// lists.
+const maxListedBetaGroups = 10
+
+// betaGroupNotFoundError says which app was searched and which groups it has,
+// so a name typo, a group of another app, or a group that does not exist yet
+// can be told apart from the message alone.
+func betaGroupNotFoundError(group, appID string, groups []asc.Resource[asc.BetaGroupAttributes]) error {
+	appID = strings.TrimSpace(appID)
+	if appID == "" {
+		return fmt.Errorf("beta group %q not found", group)
+	}
+	if len(groups) == 0 {
+		return fmt.Errorf("beta group %q not found: app %s has no beta groups. Create one with: asc testflight groups create --app %q --name \"NAME\"", group, appID, appID)
+	}
+	listed := make([]string, 0, min(len(groups), maxListedBetaGroups))
+	for _, item := range groups[:min(len(groups), maxListedBetaGroups)] {
+		kind := "external"
+		if item.Attributes.IsInternalGroup {
+			kind = "internal"
+		}
+		listed = append(listed, fmt.Sprintf("%q (%s, %s)", strings.TrimSpace(item.Attributes.Name), strings.TrimSpace(item.ID), kind))
+	}
+	more := ""
+	if len(groups) > maxListedBetaGroups {
+		more = fmt.Sprintf(", and %d more (asc testflight groups list --app %q)", len(groups)-maxListedBetaGroups, appID)
+	}
+	return fmt.Errorf("beta group %q not found in app %s. Its groups: %s%s. Pass one of those names or IDs, or create the group with: asc testflight groups create --app %q --name \"NAME\"", group, appID, strings.Join(listed, ", "), more, appID)
+}
+
+// A name must still be checked against the full list for ambiguity.
+func betaGroupPageContainsAllIDs(page *asc.BetaGroupsResponse, selectors []string) bool {
+	if page == nil {
+		return false
+	}
+	ids := make(map[string]struct{}, len(page.Data))
+	for _, group := range page.Data {
+		ids[strings.TrimSpace(group.ID)] = struct{}{}
+	}
+	for _, selector := range selectors {
+		if id := strings.TrimSpace(selector); id != "" {
+			if _, found := ids[id]; !found {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// NormalizeBetaGroupName collapses every Unicode space run to one ASCII space.
+// App Store Connect names each app's default internal group with a
+// non-breaking space, which users cannot type. Resolvers try exact names first
+// and fall back to normalized names.
+func NormalizeBetaGroupName(name string) string {
+	return strings.Join(strings.Fields(name), " ")
+}
+
+// ResolveBetaGroupsFromList resolves IDs or names against a provided beta-groups payload.
+func ResolveBetaGroupsFromList(inputGroups []string, groups *asc.BetaGroupsResponse, opts ResolveBetaGroupsOptions) ([]ResolvedBetaGroup, error) {
+	return resolveBetaGroupsFromList(inputGroups, groups, opts, "")
+}
+
+// resolveBetaGroupsFromList is ResolveBetaGroupsFromList with the ID of the
+// app whose groups were listed; a not-found error then names that app and its
+// groups.
+func resolveBetaGroupsFromList(inputGroups []string, groups *asc.BetaGroupsResponse, opts ResolveBetaGroupsOptions, appID string) ([]ResolvedBetaGroup, error) {
+	if groups == nil {
+		return nil, fmt.Errorf("no beta groups returned for app")
+	}
+
+	groupIDs := make(map[string]struct{}, len(groups.Data))
+	groupNameToIDs := make(map[string][]string)
+	normalizedNameToIDs := make(map[string][]string)
+	groupInternal := make(map[string]bool, len(groups.Data))
+	groupsByID := make(map[string]asc.Resource[asc.BetaGroupAttributes], len(groups.Data))
+	for _, item := range groups.Data {
+		id := strings.TrimSpace(item.ID)
+		if id == "" {
+			continue
+		}
+		groupIDs[id] = struct{}{}
+		groupInternal[id] = item.Attributes.IsInternalGroup
+		groupsByID[id] = item
+
+		name := strings.TrimSpace(item.Attributes.Name)
+		if name == "" {
+			continue
+		}
+		key := strings.ToLower(name)
+		if !slices.Contains(groupNameToIDs[key], id) {
+			groupNameToIDs[key] = append(groupNameToIDs[key], id)
+		}
+		normalizedKey := strings.ToLower(NormalizeBetaGroupName(name))
+		if !slices.Contains(normalizedNameToIDs[normalizedKey], id) {
+			normalizedNameToIDs[normalizedKey] = append(normalizedNameToIDs[normalizedKey], id)
+		}
+	}
+
+	resolvedIDs := make([]string, 0, len(inputGroups))
+	seen := make(map[string]struct{}, len(inputGroups))
+	for _, raw := range inputGroups {
+		group := strings.TrimSpace(raw)
+		if group == "" {
+			continue
+		}
+
+		resolvedID := ""
+		if _, ok := groupIDs[group]; ok {
+			resolvedID = group
+		} else {
+			matches := groupNameToIDs[strings.ToLower(group)]
+			if len(matches) == 0 {
+				matches = normalizedNameToIDs[strings.ToLower(NormalizeBetaGroupName(group))]
+			}
+			switch len(matches) {
+			case 0:
+				return nil, WithDiagnostic(NewValidationError(NewErrorWithCause(betaGroupNotFoundError(group, appID, groups.Data), asc.ErrNotFound)), DiagnosticResourceNotFound, "--group")
+			case 1:
+				resolvedID = matches[0]
+			default:
+				externalMatches := filterExternalGroupIDs(matches, groupInternal)
+				if opts.SkipInternal && len(externalMatches) == 1 {
+					resolvedID = externalMatches[0]
+					break
+				}
+
+				hint := ""
+				if opts.IncludeSkipInternalHint && !opts.SkipInternal && len(externalMatches) == 1 && len(externalMatches) < len(matches) {
+					hint = "Or pass --skip-internal to exclude internal groups."
+				}
+				return nil, ambiguousBetaGroupError(group, matches, groupsByID, hint)
+			}
+		}
+
+		if _, ok := seen[resolvedID]; ok {
+			continue
+		}
+		seen[resolvedID] = struct{}{}
+		resolvedIDs = append(resolvedIDs, resolvedID)
+	}
+
+	if len(resolvedIDs) == 0 {
+		return nil, fmt.Errorf("at least one beta group is %w", inputerror.ErrRequired)
+	}
+
+	resolvedGroups := make([]ResolvedBetaGroup, 0, len(resolvedIDs))
+	for _, resolvedID := range resolvedIDs {
+		group, ok := groupsByID[resolvedID]
+		if !ok {
+			return nil, fmt.Errorf("resolved beta group %q not found in app group list", resolvedID)
+		}
+		resolvedGroups = append(resolvedGroups, ResolvedBetaGroup{
+			ID:                   resolvedID,
+			Name:                 strings.TrimSpace(group.Attributes.Name),
+			IsInternalGroup:      group.Attributes.IsInternalGroup,
+			HasAccessToAllBuilds: group.Attributes.HasAccessToAllBuilds,
+		})
+	}
+
+	return resolvedGroups, nil
+}
+
+// AddBuildBetaGroups applies resolved beta groups to a build, optionally skipping internal groups.
+func AddBuildBetaGroups(ctx context.Context, client buildBetaGroupsMutationClient, buildID string, groups []ResolvedBetaGroup, opts AddBuildBetaGroupsOptions) (*AddBuildBetaGroupsResult, error) {
+	plan := PlanBuildBetaGroupAssignment(groups, opts)
+	groupIDsToAdd := plan.GroupIDsToAdd()
+
+	if len(groupIDsToAdd) == 0 {
+		return &AddBuildBetaGroupsResult{
+			AddedGroupIDs:                  []string{},
+			SkippedInternalGroups:          plan.SkippedInternalGroups,
+			SkippedInternalAllBuildsGroups: plan.SkippedInternalAllBuildsGroups,
+			NotificationAction:             asc.BuildBetaGroupsNotificationActionNone,
+		}, nil
+	}
+
+	for _, groupID := range groupIDsToAdd {
+		if err := ValidateBetaGroupRequestID(groupID); err != nil {
+			return nil, err
+		}
+	}
+
+	notificationAction, err := client.AddBetaGroupsToBuildWithNotify(ctx, buildID, groupIDsToAdd, opts.Notify)
+	if err != nil {
+		return nil, err
+	}
+
+	return &AddBuildBetaGroupsResult{
+		AddedGroupIDs:                  groupIDsToAdd,
+		SkippedInternalGroups:          plan.SkippedInternalGroups,
+		SkippedInternalAllBuildsGroups: plan.SkippedInternalAllBuildsGroups,
+		NotificationAction:             notificationAction,
+	}, nil
+}
+
+// ListAllBetaGroups fetches and paginates all beta groups for an app.
+func ListAllBetaGroups(ctx context.Context, client betaGroupsClient, appID string) (*asc.BetaGroupsResponse, error) {
+	firstPage, err := client.GetBetaGroups(ctx, appID, asc.Limit[asc.BetaGroupsOption](200))
+	if err != nil {
+		return nil, err
+	}
+	return paginateBetaGroups(ctx, client, appID, firstPage)
+}
+
+func paginateBetaGroups(ctx context.Context, client betaGroupsClient, appID string, firstPage *asc.BetaGroupsResponse) (*asc.BetaGroupsResponse, error) {
+	if err := validateBetaGroupPage(firstPage); err != nil {
+		return nil, err
+	}
+	if firstPage == nil || firstPage.Links.Next == "" {
+		return firstPage, nil
+	}
+
+	paginated, err := asc.PaginateAll(ctx, firstPage, func(ctx context.Context, nextURL string) (asc.PaginatedResponse, error) {
+		boundNext, err := BindCollectionNextURL(ctx, client, nextURL, "/v1/apps/"+appID+"/betaGroups", nil)
+		if err != nil {
+			return nil, err
+		}
+		page, err := client.GetBetaGroups(ctx, appID, asc.NextURL[asc.BetaGroupsOption](boundNext))
+		if err == nil {
+			err = validateBetaGroupPage(page)
+		}
+		return page, err
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	allGroups, ok := paginated.(*asc.BetaGroupsResponse)
+	if !ok {
+		return nil, fmt.Errorf("unexpected beta groups pagination type %T", paginated)
+	}
+	return allGroups, nil
+}
+
+func filterExternalGroupIDs(matchIDs []string, internalByID map[string]bool) []string {
+	external := make([]string, 0, len(matchIDs))
+	for _, id := range matchIDs {
+		if !internalByID[id] {
+			external = append(external, id)
+		}
+	}
+	return external
+}
+
+func ambiguousBetaGroupError(name string, matchIDs []string, groupsByID map[string]asc.Resource[asc.BetaGroupAttributes], hint string) error {
+	candidates := make([]AmbiguousCandidate, 0, len(matchIDs))
+	for _, id := range matchIDs {
+		group := groupsByID[id]
+		kind := "external"
+		if group.Attributes.IsInternalGroup {
+			kind = "internal"
+		}
+		candidates = append(candidates, AmbiguousCandidate{
+			ID:    id,
+			Label: strings.TrimSpace(group.Attributes.Name),
+			Extra: kind,
+		})
+	}
+	return &AmbiguousSelectionError{
+		Kind:        "beta group",
+		Description: fmt.Sprintf("%q", name),
+		Flag:        "--group",
+		Candidates:  candidates,
+		Hint:        hint,
+	}
+}
+
+func validateBetaGroupPage(page *asc.BetaGroupsResponse) error {
+	if page == nil || page.Data == nil {
+		return fmt.Errorf("missing beta groups response data")
+	}
+	for _, group := range page.Data {
+		if group.Type != "betaGroups" || strings.TrimSpace(group.ID) == "" {
+			return fmt.Errorf("invalid beta group resource identity")
+		}
+	}
+	return nil
+}
+
+// ValidateBetaGroupRequestID checks a selected beta group ID before a scoped request.
+func ValidateBetaGroupRequestID(id string) error {
+	if id == "" || id != strings.TrimSpace(id) || id == "." || id == ".." || url.PathEscape(id) != id {
+		return fmt.Errorf("invalid beta group ID for request")
+	}
+	return nil
+}

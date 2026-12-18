@@ -1,0 +1,140 @@
+package services
+
+import (
+	"context"
+	"errors"
+	"strings"
+
+	"github.com/shellhub-io/shellhub/pkg/api/requests"
+	"github.com/shellhub-io/shellhub/pkg/cache"
+	"github.com/shellhub-io/shellhub/pkg/models"
+	"github.com/shellhub-io/shellhub/pkg/uuid"
+	"github.com/shellhub-io/shellhub/server/api/store"
+	log "github.com/sirupsen/logrus"
+)
+
+// devNamespace / devTenantID are the well-known fixtures used across the development stack (e.g.
+// the built-in dev agent connects to the "dev" namespace on this tenant). In development, a setup
+// that keeps the default "dev" name binds to this tenant so those fixtures keep working; renaming
+// the namespace opts out and a fresh tenant is generated (to exercise the normal flow).
+const (
+	devNamespace = "dev"
+	devTenantID  = "00000000-0000-4000-0000-000000000000"
+)
+
+// SetupService creates the first user and namespace on a fresh instance. It refuses once an
+// instance is set up, so it cannot be used to add a second administrator.
+type SetupService interface {
+	// Setup creates the first user, as the instance's administrator, with their namespace, binds
+	// the instance to that namespace and signs the user in. Concurrent calls are serialized, so
+	// only the first one sets the instance up. It returns ErrSetupCompleted once the instance is
+	// set up; ErrUserInvalid or ErrUserPasswordInvalid for a request that fails validation;
+	// ErrUserDuplicated, naming the taken field when the store reports one, when the user
+	// conflicts with an existing one; ErrNamespaceDuplicated or ErrNamespaceCreateStore when the namespace cannot be
+	// created; and the store's error when the transaction cannot begin or commit, the lock
+	// cannot be taken, the system row cannot be read or written or the user cannot be stored.
+	// Any failure leaves nothing written. When no token can be issued for the new user, it
+	// returns an empty response and no error.
+	Setup(ctx context.Context, req requests.Setup) (*models.UserAuthResponse, error)
+}
+
+func (s *service) Setup(ctx context.Context, req requests.Setup) (*models.UserAuthResponse, error) {
+	var userID string
+	if err := s.store.WithTransaction(ctx, func(ctx context.Context) error {
+		var err error
+		userID, err = s.setupInTransaction(ctx, req)
+
+		return err
+	}); err != nil {
+		return nil, err
+	}
+
+	if err := s.cache.Delete(ctx, cache.SystemKey); err != nil {
+		log.WithError(err).Warn("failed to evict the cached system row after setup")
+	}
+
+	res, err := s.SignIn(ctx, userID, models.UserAuthMethodLocal)
+	if err != nil {
+		log.WithError(err).Warn("setup completed but failed to issue an auto-login token")
+
+		return &models.UserAuthResponse{}, nil
+	}
+
+	return res, nil
+}
+
+func (s *service) setupInTransaction(ctx context.Context, req requests.Setup) (string, error) {
+	if err := s.store.SystemLock(ctx); err != nil {
+		return "", err
+	}
+
+	system, err := s.store.SystemGet(ctx)
+	if err != nil {
+		return "", err
+	}
+
+	if system.Setup {
+		return "", NewErrSetupCompleted()
+	}
+
+	data := models.UserData{
+		Name:          req.Name,
+		Email:         req.Email,
+		Username:      req.Username,
+		RecoveryEmail: "",
+	}
+
+	if err := s.validator.Struct(data); err != nil {
+		return "", NewErrUserInvalid(nil, err)
+	}
+
+	password, err := models.HashUserPassword(req.Password)
+	if err != nil {
+		return "", NewErrUserPasswordInvalid(err)
+	}
+
+	if err := s.validator.Struct(password); err != nil {
+		return "", NewErrUserPasswordInvalid(err)
+	}
+
+	user := models.NewLocalUser(data, password, models.UserStatusConfirmed, s.clock.Now())
+	user.MaxNamespaces = -1
+	user.Admin = true
+
+	insertedID, err := s.store.UserCreate(ctx, user)
+	if err != nil {
+		if _, conflict := UserConflict(err); conflict != nil {
+			return "", conflict
+		}
+
+		return "", err
+	}
+
+	namespaceName := strings.ToLower(req.Namespace)
+
+	tenantID := uuid.Generate()
+	if s.development && namespaceName == devNamespace {
+		tenantID = devTenantID
+	}
+
+	namespace := s.namespacePolicy().New(namespaceName, insertedID, models.TypePersonal, s.clock.Now())
+	namespace.TenantID = tenantID
+	namespace.MaxDevices = models.NamespaceUnlimitedDevices
+	namespace.Settings.SessionRecord = false
+
+	if _, err = s.store.NamespaceCreate(ctx, namespace); err != nil {
+		if errors.Is(err, store.ErrDuplicate) {
+			return "", NewErrNamespaceDuplicated(err)
+		}
+
+		return "", NewErrNamespaceCreateStore(err)
+	}
+
+	system.Setup = true
+	system.InstanceTenantID = namespace.TenantID
+	if err := s.store.SystemSet(ctx, system); err != nil {
+		return "", err
+	}
+
+	return insertedID, nil
+}

@@ -1,0 +1,124 @@
+package asc
+
+import (
+	"context"
+	"fmt"
+	"strings"
+)
+
+// EndUserLicenseAgreementRelationships describes EULA relationships.
+type EndUserLicenseAgreementRelationships struct {
+	App         *Relationship     `json:"app,omitempty"`
+	Territories *RelationshipList `json:"territories,omitempty"`
+}
+
+// EndUserLicenseAgreementResource represents an EULA resource.
+type EndUserLicenseAgreementResource struct {
+	Type          ResourceType                          `json:"type"`
+	ID            string                                `json:"id"`
+	Attributes    EndUserLicenseAgreementAttributes     `json:"attributes"`
+	Relationships *EndUserLicenseAgreementRelationships `json:"relationships,omitempty"`
+}
+
+// EndUserLicenseAgreementResponse is the response from EULA endpoints.
+type EndUserLicenseAgreementResponse struct {
+	Data  EndUserLicenseAgreementResource `json:"data"`
+	Links Links                           `json:"links"`
+}
+
+func buildTerritoryRelationship(ids []string) *RelationshipList {
+	normalized := normalizeList(ids)
+	if len(normalized) == 0 {
+		return nil
+	}
+	data := make([]ResourceData, 0, len(normalized))
+	for _, id := range normalized {
+		data = append(data, ResourceData{
+			Type: ResourceTypeTerritories,
+			ID:   id,
+		})
+	}
+	return &RelationshipList{Data: data}
+}
+
+// CreateEndUserLicenseAgreement creates an EULA for an app.
+func (c *Client) CreateEndUserLicenseAgreement(ctx context.Context, appID, agreementText string, territoryIDs []string) (*EndUserLicenseAgreementResponse, error) {
+	appID = strings.TrimSpace(appID)
+	agreementText = strings.TrimSpace(agreementText)
+	territoryIDs = normalizeList(territoryIDs)
+
+	if appID == "" {
+		return nil, fmt.Errorf("appID is required")
+	}
+	if agreementText == "" {
+		return nil, fmt.Errorf("agreementText is required")
+	}
+	if len(territoryIDs) == 0 {
+		return nil, fmt.Errorf("territoryIDs is required")
+	}
+	territories := buildTerritoryRelationship(territoryIDs)
+	if territories == nil {
+		return nil, fmt.Errorf("territoryIDs is required")
+	}
+
+	payload := EndUserLicenseAgreementCreateRequest{
+		Data: EndUserLicenseAgreementCreateData{
+			Type: ResourceTypeEndUserLicenseAgreements,
+			Attributes: EndUserLicenseAgreementCreateAttributes{
+				AgreementText: agreementText,
+			},
+			Relationships: EndUserLicenseAgreementCreateRelationships{
+				App: Relationship{
+					Data: ResourceData{
+						Type: ResourceTypeApps,
+						ID:   appID,
+					},
+				},
+				Territories: *territories,
+			},
+		},
+	}
+
+	return sendJSON[EndUserLicenseAgreementResponse](ctx, c, writeRequest{Method: "POST", Path: "/v1/endUserLicenseAgreements", Payload: payload})
+}
+
+// UpdateEndUserLicenseAgreement updates an EULA by ID.
+func (c *Client) UpdateEndUserLicenseAgreement(ctx context.Context, id string, agreementText *string, territoryIDs []string) (*EndUserLicenseAgreementResponse, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return nil, fmt.Errorf("id is required")
+	}
+
+	var attrs *EndUserLicenseAgreementUpdateAttributes
+	if agreementText != nil {
+		trimmed := strings.TrimSpace(*agreementText)
+		if trimmed == "" {
+			return nil, fmt.Errorf("agreementText is required")
+		}
+		attrs = &EndUserLicenseAgreementUpdateAttributes{
+			AgreementText: &trimmed,
+		}
+	}
+
+	var relationships *EndUserLicenseAgreementUpdateRelationships
+	if rel := buildTerritoryRelationship(territoryIDs); rel != nil {
+		relationships = &EndUserLicenseAgreementUpdateRelationships{
+			Territories: rel,
+		}
+	}
+
+	if attrs == nil && relationships == nil {
+		return nil, fmt.Errorf("at least one update field is required")
+	}
+
+	payload := EndUserLicenseAgreementUpdateRequest{
+		Data: EndUserLicenseAgreementUpdateData{
+			Type:          ResourceTypeEndUserLicenseAgreements,
+			ID:            id,
+			Attributes:    attrs,
+			Relationships: relationships,
+		},
+	}
+
+	return sendJSON[EndUserLicenseAgreementResponse](ctx, c, writeRequest{Method: "PATCH", Path: fmt.Sprintf("/v1/endUserLicenseAgreements/%s", id), Payload: payload})
+}

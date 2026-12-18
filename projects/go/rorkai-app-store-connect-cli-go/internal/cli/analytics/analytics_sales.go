@@ -1,0 +1,285 @@
+package analytics
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"net/http"
+	"strings"
+
+	"github.com/peterbourgon/ff/v3/ffcli"
+
+	"github.com/rudrankriyam/App-Store-Connect-CLI/internal/asc"
+	"github.com/rudrankriyam/App-Store-Connect-CLI/internal/cli/shared"
+)
+
+type salesReportVersionError struct {
+	error
+	allowed []asc.SalesReportVersion
+}
+
+func (e salesReportVersionError) Unwrap() error { return e.error }
+
+// SalesReportVersionHint returns recovery guidance using the supported versions for the selected report.
+func SalesReportVersionHint(err error) string {
+	if failure, ok := errors.AsType[salesReportVersionError](err); ok {
+		return fmt.Sprintf("Omit --version to use the report's default, or pass an allowed version (%s).", joinSalesReportVersions(failure.allowed))
+	}
+	return ""
+}
+
+// newAnalyticsSalesCommand downloads sales and trends reports.
+func newAnalyticsSalesCommand(d *shared.Deps) *ffcli.Command {
+	fs := d.NewFlagSet("sales", flag.ExitOnError)
+
+	vendor := fs.String("vendor", "", "Vendor number (or ASC_VENDOR_NUMBER/ASC_ANALYTICS_VENDOR_NUMBER env)")
+	reportType := fs.String("type", "", "Report type: SALES, PRE_ORDER, NEWSSTAND, SUBSCRIPTION, SUBSCRIPTION_EVENT, SUBSCRIBER, SUBSCRIPTION_OFFER_CODE_REDEMPTION, INSTALLS (deprecated), FIRST_ANNUAL, WIN_BACK_ELIGIBILITY")
+	reportSubType := fs.String("subtype", "", "Report subtype: SUMMARY, DETAILED, SUMMARY_INSTALL_TYPE, SUMMARY_TERRITORY, SUMMARY_CHANNEL")
+	frequency := fs.String("frequency", "", "Frequency: DAILY, WEEKLY, MONTHLY, YEARLY")
+	date := fs.String("date", "", "Report date: daily/weekly YYYY-MM-DD, monthly YYYY-MM or YYYY-MM-DD, yearly YYYY or YYYY-MM-DD (optional for DAILY)")
+	version := fs.String("version", "", "Report format version allowed for the selected type, subtype, and frequency")
+	output := fs.String("output", "", "Output file path (default: sales_report_{date|latest}_{type}.tsv.gz)")
+	shared.BindFlagAlias(fs, "output-file", "output")
+	shared.BindFlagAlias(fs, "output-path", "output")
+	decompress := fs.Bool("decompress", false, "Decompress gzip output to .tsv")
+	allowMissing := fs.Bool("allow-missing", false, "Return available=false (exit 0) when Apple says the report is unavailable or the period had no sales; use it when looping over dates")
+	outputFlags := shared.BindMetadataOutputFlags(fs)
+
+	return &ffcli.Command{
+		Name:       "sales",
+		ShortUsage: "asc analytics sales [flags]",
+		ShortHelp:  "Download sales and trends reports.",
+		LongHelp: `Download sales and trends reports.
+
+Examples:
+  asc analytics sales --vendor "12345678" --type SALES --subtype SUMMARY --frequency DAILY --date "2024-01-20"
+  asc analytics sales --vendor "12345678" --type SALES --subtype SUMMARY --frequency DAILY
+  asc analytics sales --vendor "12345678" --type SALES --subtype SUMMARY --frequency WEEKLY --date "2024-01-15" # Monday start accepted
+  asc analytics sales --vendor "12345678" --type SUBSCRIBER --subtype DETAILED --frequency DAILY
+  asc analytics sales --vendor "12345678" --type SALES --subtype SUMMARY --frequency DAILY --date "2024-01-20" --allow-missing
+  asc analytics sales --vendor "12345678" --type SALES --subtype SUMMARY --frequency DAILY --date "2024-01-20" --decompress
+  asc analytics sales --vendor "12345678" --type SALES --subtype SUMMARY --frequency DAILY --date "2024-01-20" --output "reports/daily_sales.tsv.gz"
+
+` + salesReportCombinationsHelp(),
+		FlagSet:   fs,
+		UsageFunc: d.DefaultUsageFunc,
+		Exec: func(ctx context.Context, args []string) error {
+			if err := d.RejectOutputFormatAsPath(*output, "--output-format"); err != nil {
+				return err
+			}
+			vendorNumber := d.ResolveVendorNumber(*vendor)
+			if vendorNumber == "" {
+				return d.VendorNumberRequired()
+			}
+			if strings.TrimSpace(*reportType) == "" {
+				return d.RequiredFlag("--type")
+			}
+			if strings.TrimSpace(*reportSubType) == "" {
+				return d.RequiredFlag("--subtype")
+			}
+			if strings.TrimSpace(*frequency) == "" {
+				return d.RequiredFlag("--frequency")
+			}
+			salesType, err := normalizeSalesReportType(*reportType)
+			if err != nil {
+				return salesUsageError(
+					d,
+					shared.DiagnosticInvalidInput,
+					"--type",
+					err,
+					shared.JSONHint(err.Error()+". Run asc analytics sales --help for combinations."),
+				)
+			}
+			subType, err := normalizeSalesReportSubType(*reportSubType)
+			if err != nil {
+				return salesUsageError(
+					d,
+					shared.DiagnosticInvalidInput,
+					"--subtype",
+					err,
+					shared.JSONHint(err.Error()+". Run asc analytics sales --help for combinations."),
+				)
+			}
+			freq, err := normalizeSalesReportFrequency(*frequency)
+			if err != nil {
+				return salesUsageError(
+					d,
+					shared.DiagnosticInvalidInput,
+					"--frequency",
+					err,
+					shared.JSONHint(err.Error()+". Run asc analytics sales --help for combinations."),
+				)
+			}
+			reportDate, err := normalizeReportDate(*date, freq)
+			if err != nil {
+				dateCode := shared.DiagnosticInvalidInput
+				var dateHint shared.JSONHint = "Pass --date formatted for --frequency: YYYY-MM-DD for DAILY or WEEKLY (WEEKLY dates must fall on Monday or Sunday), YYYY-MM or YYYY-MM-DD for MONTHLY, or YYYY or YYYY-MM-DD for YEARLY."
+				if strings.TrimSpace(*date) == "" {
+					dateCode = shared.DiagnosticRequiredInputMissing
+					dateHint = "Pass --date matching --frequency (required for WEEKLY, MONTHLY, and YEARLY reports)."
+				}
+				return salesUsageError(d, dateCode, "--date", err, dateHint)
+			}
+			reportVersion, err := normalizeSalesReportVersion(*version, salesType, subType, freq)
+			if err != nil {
+				if SalesReportVersionHint(err) == "" {
+					return salesUsageError(
+						d,
+						shared.DiagnosticInvalidInput,
+						unsupportedSalesReportFlag(salesType, subType),
+						err,
+						shared.JSONHint("This --type supports --subtype (--frequency): "+salesReportTypeCombinations(salesType)+"."),
+					)
+				}
+				return shared.NewErrorWithCause(d.UsageErr(fmt.Errorf("analytics sales: %w", err)), err)
+			}
+			if salesType == asc.SalesReportTypeInstalls {
+				fmt.Fprintln(d.IO.ErrOut, "Warning: the INSTALLS report type is deprecated. Apple stopped generating new INSTALLS reports on November 4, 2026; reports generated before then can still be downloaded.")
+			}
+
+			outputDate := reportDate
+			if outputDate == "" {
+				outputDate = "latest"
+			}
+			defaultOutput := fmt.Sprintf("sales_report_%s_%s.tsv.gz", outputDate, string(salesType))
+			compressedPath, decompressedPath := shared.ResolveReportOutputPaths(*output, defaultOutput, ".tsv", *decompress)
+			if !*allowMissing {
+				if err := d.CheckReportOutputsAvailable(compressedPath, decompressedPath); err != nil {
+					return fmt.Errorf("analytics sales: %w", err)
+				}
+			}
+
+			var outputErr error
+			compressedSize, err := d.DownloadReportToFile(ctx, compressedPath, func(requestCtx context.Context, client *asc.Client) (*asc.ReportDownload, error) {
+				report, err := client.GetSalesReport(requestCtx, asc.SalesReportParams{
+					VendorNumber:  vendorNumber,
+					ReportType:    salesType,
+					ReportSubType: subType,
+					Frequency:     freq,
+					ReportDate:    reportDate,
+					Version:       reportVersion,
+				})
+				if err != nil || !*allowMissing {
+					return report, err
+				}
+				if outputErr = d.CheckReportOutputsAvailable(compressedPath, decompressedPath); outputErr != nil {
+					_ = report.Body.Close()
+					return nil, outputErr
+				}
+				return report, nil
+			})
+			if outputErr != nil {
+				return fmt.Errorf("analytics sales: %w", outputErr)
+			}
+			if err != nil {
+				if *allowMissing && isMissingSalesReportError(err) {
+					available := false
+					return d.PrintOutput(&asc.SalesReportResult{
+						VendorNumber:  vendorNumber,
+						ReportType:    string(salesType),
+						ReportSubType: string(subType),
+						Frequency:     string(freq),
+						ReportDate:    reportDate,
+						Version:       string(reportVersion),
+						Available:     &available,
+					}, *outputFlags.OutputFormat, *outputFlags.Pretty)
+				}
+				err = fmt.Errorf("analytics sales: %w", err)
+				if isMissingSalesReportError(err) {
+					retry := salesReportRetry{
+						vendor:     strings.TrimSpace(*vendor),
+						reportType: salesType,
+						subType:    subType,
+						frequency:  freq,
+						decompress: *decompress,
+					}
+					if strings.TrimSpace(*version) != "" {
+						retry.version = reportVersion
+					}
+					now := d.Now()
+					_, publishedAt := salesReportPeriod(freq, reportDate, now)
+					noSales := !now.Before(publishedAt) && isNoSalesAPIError(err)
+					dateParam := ""
+					if !noSales && strings.TrimSpace(*date) != "" {
+						dateParam = "--date"
+					}
+					return shared.WithDiagnostic(
+						&shared.HintedError{
+							Err: salesReportUnavailableError{
+								error:   err,
+								noSales: noSales,
+							},
+							Hint: missingSalesReportHint(err, retry, reportDate, now),
+						},
+						shared.DiagnosticResourceNotFound,
+						dateParam,
+					)
+				}
+				return err
+			}
+
+			var decompressedSize int64
+			if *decompress {
+				decompressedSize, err = d.DecompressGzipFile(compressedPath, decompressedPath)
+				if err != nil {
+					return fmt.Errorf("analytics sales: %w", err)
+				}
+			}
+
+			result := &asc.SalesReportResult{
+				VendorNumber:     vendorNumber,
+				ReportType:       string(salesType),
+				ReportSubType:    string(subType),
+				Frequency:        string(freq),
+				ReportDate:       reportDate,
+				Version:          string(reportVersion),
+				FilePath:         compressedPath,
+				FileSize:         compressedSize,
+				Decompressed:     *decompress,
+				DecompressedPath: decompressedPath,
+				DecompressedSize: decompressedSize,
+			}
+
+			return d.PrintOutput(result, *outputFlags.OutputFormat, *outputFlags.Pretty)
+		},
+	}
+}
+
+func salesUsageError(d *shared.Deps, code shared.DiagnosticCode, param string, err error, hint shared.JSONHint) error {
+	return shared.WithDiagnostic(
+		shared.WithJSONRecoveryHint(
+			d.UsageErr(fmt.Errorf("analytics sales: %w", err)),
+			hint,
+		),
+		code,
+		param,
+	)
+}
+
+func isNoSalesAPIError(err error) bool {
+	var apiErr *asc.APIError
+	return errors.As(err, &apiErr) && apiErr != nil && isNoSalesDetail(apiErr)
+}
+
+func isMissingSalesReportError(err error) bool {
+	if !errors.Is(err, asc.ErrNotFound) {
+		return false
+	}
+
+	var apiErr *asc.APIError
+	if !errors.As(err, &apiErr) || apiErr == nil {
+		return false
+	}
+
+	return isNoSalesDetail(apiErr) ||
+		(apiErr.StatusCode == http.StatusNotFound && strings.HasPrefix(normalizedSalesDetail(apiErr), "report is not available yet."))
+}
+
+func isNoSalesDetail(apiErr *asc.APIError) bool {
+	return strings.Contains(normalizedSalesDetail(apiErr), "no sales for the date specified")
+}
+
+func normalizedSalesDetail(apiErr *asc.APIError) string {
+	return strings.ToLower(strings.TrimSpace(apiErr.Detail))
+}

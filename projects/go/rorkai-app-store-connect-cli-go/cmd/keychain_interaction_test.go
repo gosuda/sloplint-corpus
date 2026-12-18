@@ -1,0 +1,126 @@
+package cmd
+
+import (
+	"bytes"
+	"testing"
+	"time"
+
+	"github.com/rudrankriyam/App-Store-Connect-CLI/internal/cli/shared"
+)
+
+func TestRunWithDepsKeychainInteractionSuppression(t *testing.T) {
+	prev, prevSerialize, prevVisible := suppressKeychainInteractionFn, serializeKeychainInteractionFn, keychainPromptVisibleFn
+	t.Cleanup(func() {
+		suppressKeychainInteractionFn = prev
+		serializeKeychainInteractionFn = prevSerialize
+		keychainPromptVisibleFn = prevVisible
+	})
+
+	tests := []struct {
+		name           string
+		args           []string
+		stdinTTY       bool
+		stderrTTY      bool
+		env            map[string]string
+		noDialog       bool
+		wantSuppressed int
+		wantSerialized int
+		wantRestored   int
+	}{
+		{
+			name:           "help skips interaction suppression",
+			args:           []string{"auth", "--help"},
+			stdinTTY:       false,
+			stderrTTY:      false,
+			wantSuppressed: 0,
+			wantRestored:   0,
+		},
+		{
+			name:           "non-tty local command serializes prompts and restores",
+			args:           []string{"auth", "status", "--output", "json"},
+			wantSerialized: 1,
+			wantRestored:   1,
+		},
+		{
+			name:           "non-tty CI command suppresses and restores",
+			args:           []string{"auth", "status", "--output", "json"},
+			env:            map[string]string{"CI": "true"},
+			wantSuppressed: 1,
+			wantRestored:   1,
+		},
+		{
+			name:           "non-tty SSH command suppresses and restores",
+			args:           []string{"auth", "status", "--output", "json"},
+			env:            map[string]string{"SSH_CONNECTION": "10.0.0.1 50000 10.0.0.2 22"},
+			wantSuppressed: 1,
+			wantRestored:   1,
+		},
+		{
+			name:           "non-tty command without a desktop session suppresses and restores",
+			args:           []string{"auth", "status", "--output", "json"},
+			noDialog:       true,
+			wantSuppressed: 1,
+			wantRestored:   1,
+		},
+		{
+			name:           "piped output from tty stdin stays interactive",
+			args:           []string{"auth", "status", "--output", "json"},
+			stdinTTY:       true,
+			stderrTTY:      false,
+			wantSuppressed: 0,
+			wantRestored:   0,
+		},
+		{
+			name:           "piped input with tty stderr stays interactive",
+			args:           []string{"auth", "status", "--output", "json"},
+			stdinTTY:       false,
+			stderrTTY:      true,
+			wantSuppressed: 0,
+			wantRestored:   0,
+		},
+		{
+			name:           "full tty stays interactive",
+			args:           []string{"auth", "status", "--output", "json"},
+			stdinTTY:       true,
+			stderrTTY:      true,
+			wantSuppressed: 0,
+			wantRestored:   0,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, key := range []string{"CI", "GITHUB_ACTIONS", "GITLAB_CI", "CIRCLECI", "BUILDKITE", "BITRISE_IO", "TF_BUILD", "TRAVIS", "APPVEYOR", "TEAMCITY_VERSION", "JENKINS_URL", "SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"} {
+				t.Setenv(key, "")
+			}
+			for key, value := range tc.env {
+				t.Setenv(key, value)
+			}
+			keychainPromptVisibleFn = func() bool { return !tc.noDialog }
+			suppressed, serialized, restored := 0, 0, 0
+			suppressKeychainInteractionFn = func() func() {
+				suppressed++
+				return func() { restored++ }
+			}
+			serializeKeychainInteractionFn = func(string, time.Duration) func() {
+				serialized++
+				return func() { restored++ }
+			}
+
+			d := shared.DefaultDeps()
+			d.IO = &shared.IO{
+				In:        &bytes.Buffer{},
+				Out:       &bytes.Buffer{},
+				ErrOut:    &bytes.Buffer{},
+				StdinTTY:  tc.stdinTTY,
+				StderrTTY: tc.stderrTTY,
+			}
+
+			_ = RunWithDeps(tc.args, "test", d)
+			if suppressed != tc.wantSuppressed || serialized != tc.wantSerialized || restored != tc.wantRestored {
+				t.Fatalf("suppressed=%d serialized=%d restored=%d, want %d/%d/%d",
+					suppressed, serialized, restored, tc.wantSuppressed, tc.wantSerialized, tc.wantRestored)
+			}
+		})
+	}
+}

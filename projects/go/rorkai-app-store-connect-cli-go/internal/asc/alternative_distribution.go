@@ -1,0 +1,28 @@
+package asc
+
+// AlternativeDistributionPackageVersionState represents a package version state.
+type AlternativeDistributionPackageVersionState string
+
+// AlternativeDistributionPackageVersionAttributes describes a package version.
+type AlternativeDistributionPackageVersionAttributes struct {
+	URL               string                                     `json:"url,omitempty"`
+	URLExpirationDate string                                     `json:"urlExpirationDate,omitempty"`
+	Version           string                                     `json:"version,omitempty"`
+	FileChecksum      string                                     `json:"fileChecksum,omitempty"`
+	State             AlternativeDistributionPackageVersionState `json:"state,omitempty"`
+}
+
+// AlternativeDistributionPackageVersionsResponse is the response from package versions list endpoints.
+type AlternativeDistributionPackageVersionsResponse = Response[AlternativeDistributionPackageVersionAttributes]
+
+// AlternativeDistributionPackageVariantsResponse is the response from package variant list endpoints.
+type AlternativeDistributionPackageVariantsResponse = Response[AlternativeDistributionPackageVariantAttributes]
+
+// AlternativeDistributionPackageDeltasResponse is the response from package delta list endpoints.
+type AlternativeDistributionPackageDeltasResponse = Response[AlternativeDistributionPackageDeltaAttributes]
+
+// AppStoreVersionAlternativeDistributionPackageLinkageResponse is the response for app store version package relationships.
+type AppStoreVersionAlternativeDistributionPackageLinkageResponse struct {
+	Data  ResourceData `json:"data"`
+	Links Links        `json:"links"`
+}

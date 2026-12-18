@@ -1,0 +1,501 @@
+package lsp
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/kubescape/kubescape/v4/core/cautils"
+	"github.com/kubescape/kubescape/v4/core/core"
+	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/locationresolver"
+	apisv1 "github.com/kubescape/opa-utils/httpserver/apis/v1"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"go.lsp.dev/protocol"
+)
+
+func TestSeverityOf(t *testing.T) {
+	tests := []struct {
+		factor float32
+		want   protocol.DiagnosticSeverity
+	}{
+		{10, protocol.DiagnosticSeverityError}, // critical
+		{9, protocol.DiagnosticSeverityError},
+		{8, protocol.DiagnosticSeverityError}, // high
+		{7, protocol.DiagnosticSeverityError},
+		{6, protocol.DiagnosticSeverityWarning}, // medium
+		{4, protocol.DiagnosticSeverityWarning},
+		{3, protocol.DiagnosticSeverityInformation}, // low
+		{1, protocol.DiagnosticSeverityInformation},
+		{0, protocol.DiagnosticSeverityInformation}, // unknown
+	}
+	for _, tt := range tests {
+		assert.Equal(t, tt.want, severityOf(tt.factor), "score factor %v", tt.factor)
+	}
+}
+
+func TestToPositionConvertsToZeroBasedUTF16(t *testing.T) {
+	m := &manifest{lines: splitLines("kind: Pod\n  name: nginx\n\tname: tab\nname: héllo wörld\nname: 😀 emoji\n")}
+	tests := []struct {
+		name string
+		loc  locationresolver.Location
+		want protocol.Position
+	}{
+		{"first column of the first line", locationresolver.Location{Line: 1, Column: 1}, protocol.Position{Line: 0, Character: 0}},
+		{"1-based column becomes 0-based", locationresolver.Location{Line: 2, Column: 3}, protocol.Position{Line: 1, Character: 2}},
+		{"a tab is one character", locationresolver.Location{Line: 3, Column: 2}, protocol.Position{Line: 2, Character: 1}},
+		{"a two-byte rune is one UTF-16 unit", locationresolver.Location{Line: 4, Column: 12}, protocol.Position{Line: 3, Character: 11}},
+		{"a character outside the BMP is two units", locationresolver.Location{Line: 5, Column: 8}, protocol.Position{Line: 4, Character: 8}},
+		{"the column after an emoji counts it as two units", locationresolver.Location{Line: 5, Column: 9}, protocol.Position{Line: 4, Character: 9}},
+		{"a column past the end is clamped to the line", locationresolver.Location{Line: 1, Column: 99}, protocol.Position{Line: 0, Character: 9}},
+		{"a line past the end is clamped to the last", locationresolver.Location{Line: 99, Column: 1}, protocol.Position{Line: 5, Character: 0}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, m.toPosition(tt.loc))
+		})
+	}
+}
+
+func TestToPosition_EmptyLinesDoesNotPanic(t *testing.T) {
+	m := &manifest{lines: []string{}}
+	pos := m.toPosition(locationresolver.Location{Line: 1, Column: 1})
+	assert.Equal(t, protocol.Position{}, pos)
+}
+
+func TestFindingsOf_NilReportDoesNotPanic(t *testing.T) {
+	session := &cautils.OPASessionObj{}
+	findings := findingsOf(session, cautils.ScanCoverage{})
+	assert.Empty(t, findings.byFile)
+	assert.Empty(t, findings.unreliable)
+}
+
+func TestUTF16Offset(t *testing.T) {
+	assert.Equal(t, uint32(0), utf16Offset("abc", 0))
+	assert.Equal(t, uint32(2), utf16Offset("abc", 2))
+	assert.Equal(t, uint32(3), utf16Offset("abc", 10), "past the end is the end")
+	assert.Equal(t, uint32(3), utf16Offset("a😀b", 2), "an emoji is two units")
+	assert.Equal(t, uint32(2), utf16Offset("éé", 2), "é is one unit though two bytes")
+	assert.Equal(t, uint32(4), utf16Len("a😀b"))
+}
+
+func TestSplitLines(t *testing.T) {
+	assert.Equal(t, []string{"a", "b", "c", "d", ""}, splitLines("a\nb\r\nc\rd\n"))
+}
+
+func TestSortDiagnosticsIsStable(t *testing.T) {
+	d := func(line, ch uint32, code, msg string) protocol.Diagnostic {
+		return protocol.Diagnostic{
+			Range:   protocol.Range{Start: protocol.Position{Line: line, Character: ch}},
+			Code:    protocol.String(code),
+			Message: protocol.String(msg),
+		}
+	}
+	got := []protocol.Diagnostic{d(5, 0, "C-2", "b"), d(1, 4, "C-9", "z"), d(1, 4, "C-1", "z"), d(1, 0, "C-5", "a"), d(1, 4, "C-1", "a")}
+	sortDiagnostics(got)
+	var order []string
+	for _, x := range got {
+		order = append(order, codeString(x)+messageString(x))
+	}
+	assert.Equal(t, []string{"C-5a", "C-1a", "C-1z", "C-9z", "C-2b"}, order)
+}
+
+func TestDocumentIndex(t *testing.T) {
+	assert.Equal(t, 0, mustIndex(t, fakeWorkload{"/repo/pod.yaml:0"}))
+	assert.Equal(t, 3, mustIndex(t, fakeWorkload{"/repo/pod.yaml:3"}))
+	_, ok := documentIndex(fakeWorkload{"/repo/pod.yaml"})
+	assert.False(t, ok)
+	_, ok = documentIndex(fakeWorkload{"/repo/pod.yaml:abc"})
+	assert.False(t, ok)
+	_, ok = documentIndex(nil)
+	assert.False(t, ok)
+}
+
+func mustIndex(t *testing.T, w fakeWorkload) int {
+	t.Helper()
+	i, ok := documentIndex(w)
+	require.True(t, ok)
+	return i
+}
+
+// The scanner's real output, converted: where a finding is, how severe, and
+// what it says.
+func TestFindingsOfARealScan(t *testing.T) {
+	dir := t.TempDir()
+	manifestPath := filepath.Join(dir, "pod.yaml")
+	require.NoError(t, os.WriteFile(manifestPath, []byte(podManifest("web", false)), 0o600))
+
+	findings := scanForTest(t, dir)
+	require.True(t, findings.complete)
+	diagnostics := findings.byFile[manifestPath]
+	require.Len(t, diagnostics, 1, "the one control that was asked for fails once")
+	d := diagnostics[0]
+
+	assert.Equal(t, protocol.String("C-0017"), d.Code)
+	assert.Equal(t, protocol.NewOptional("kubescape"), d.Source)
+	assert.Equal(t, protocol.DiagnosticSeverityInformation, d.Severity, "C-0017 has a low score factor (3) in the test policies")
+	assert.Contains(t, messageString(d), "Immutable container filesystem")
+	assert.Contains(t, messageString(d), "Pod/web")
+	assert.NotContains(t, messageString(d), dir, "no filesystem path in a message")
+	assert.Equal(t, d.Range.Start, d.Range.End, "the resolver gives a start and no end, so the range is zero-width")
+
+	// The position is the container that fails the control: line 8 of the
+	// manifest, "  - name: c", which is zero-based line 7.
+	lines := splitLines(podManifest("web", false))
+	require.Less(t, int(d.Range.Start.Line), len(lines))
+	assert.Equal(t, "  - name: c", lines[d.Range.Start.Line])
+}
+
+func TestFindingsOfAScanWithNothingToReport(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "pod.yaml"), []byte(podManifest("web", true)), 0o600))
+	findings := scanForTest(t, dir)
+	assert.True(t, findings.complete)
+	assert.Empty(t, findings.byFile, "a clean manifest has no diagnostics, and the scan is complete")
+}
+
+func TestFindingsOfAMalformedManifestAreUnreliableNotResolved(t *testing.T) {
+	dir := t.TempDir()
+	good := filepath.Join(dir, "pod.yaml")
+	bad := filepath.Join(dir, "broken.yaml")
+	require.NoError(t, os.WriteFile(good, []byte(podManifest("web", false)), 0o600))
+	require.NoError(t, os.WriteFile(bad, []byte("kind: Pod\n  : : not yaml [\n"), 0o600))
+
+	findings := scanForTest(t, dir)
+	assert.Contains(t, findings.unreliable, pathKey(bad), "a manifest the scan could not load is not a clean one")
+	assert.Len(t, findings.byFile[good], 1, "the other manifests are still reported")
+	assert.True(t, findings.complete, "a skipped manifest is unreliable on its own; it doesn't make the rest of the scan incomplete")
+}
+
+// podManifest is a pod that fails C-0017 unless it sets a read-only root filesystem.
+func podManifest(name string, readOnly bool) string {
+	manifest := "apiVersion: v1\nkind: Pod\nmetadata:\n  name: " + name + "\n  namespace: default\nspec:\n  containers:\n  - name: c\n    image: nginx\n"
+	if readOnly {
+		manifest += "    securityContext:\n      readOnlyRootFilesystem: true\n"
+	}
+	return manifest
+}
+
+// realScanner is the real scanner, with one control and the policies in the
+// repository's testdata, so that no network is needed.
+func realScanner(t *testing.T) *core.LocalScanner {
+	t.Helper()
+	abs := func(parts ...string) string {
+		p, err := filepath.Abs(filepath.Join(parts...))
+		require.NoError(t, err)
+		return p
+	}
+	info := &cautils.ScanInfo{
+		UseFrom:         []string{abs("..", "..", "cautils", "getter", "testdata", "NSA.json")},
+		UseExceptions:   abs("..", "..", "core", "testdata", "empty_exceptions.json"),
+		ControlsInputs:  abs("..", "..", "cautils", "getter", "testdata", "controls-inputs.json"),
+		Local:           true,
+		NoClusterAccess: true,
+	}
+	info.SetScanType(cautils.ScanTypeControl)
+	scanner, err := (&core.Kubescape{Ctx: context.Background()}).NewLocalScanner(info, cautils.BuildPolicyIdentifiers([]string{"C-0017"}, apisv1.KindControl))
+	require.NoError(t, err)
+	return scanner
+}
+
+func scanForTest(t *testing.T, dir string) scanFindings {
+	t.Helper()
+	findings, err := scanWith(realScanner(t))(context.Background(), []string{dir})
+	require.NoError(t, err)
+	return findings
+}
+
+// A finding after an empty or comment-only document in the same file is put on
+// its own resource, not on the one before it.
+func TestAFindingAfterAnEmptyDocumentIsOnItsOwnResource(t *testing.T) {
+	for name, between := range map[string]string{
+		"an empty document":       "---\n---\n",
+		"a comment-only document": "---\n# disabled\n---\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "pods.yaml")
+			content := podManifest("a", true) + between + podManifest("b", true) + "---\n" + podManifest("c", false)
+			require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
+			podC := strings.Count(content[:strings.LastIndex(content, "apiVersion: v1")], "\n") // Pod/c's first line
+
+			ds := scanForTest(t, dir).byFile[path]
+
+			require.Len(t, ds, 1)
+			assert.Contains(t, ds[0].Message, "(Pod/c)")
+			assert.GreaterOrEqual(t, int(ds[0].Range.Start.Line), podC, "the finding is on Pod/c's lines")
+		})
+	}
+}
+
+type externalScannerFunc func(context.Context, core.LocalInput) (*core.ScanResult, error)
+
+func (f externalScannerFunc) Scan(ctx context.Context, in core.LocalInput) (*core.ScanResult, error) {
+	return f(ctx, in)
+}
+
+func TestScanWith_ExternalScannerWithoutFinalizerRetainsDiagnostics(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "pod.yaml")
+	require.NoError(t, os.WriteFile(path, []byte(podManifest("a", false)), 0o600))
+
+	realRes, err := realScanner(t).Scan(context.Background(), core.LocalInput{Paths: []string{dir}})
+	require.NoError(t, err)
+
+	// Simulate an external Scanner implementation that returns a ScanResult
+	// with populated Session/Coverage without setting the unexported finalize.
+	custom := externalScannerFunc(func(context.Context, core.LocalInput) (*core.ScanResult, error) {
+		return &core.ScanResult{
+			Session:  realRes.Session,
+			Coverage: realRes.Coverage,
+		}, nil
+	})
+
+	out, err := scanWith(custom)(context.Background(), []string{dir})
+	require.NoError(t, err)
+	assert.NotEmpty(t, out.byFile[path], "diagnostics must be retained")
+	assert.NotEmpty(t, out.findings[path], "hover findings must be retained")
+	assert.Nil(t, out.reportBytes, "quick-fix report bytes must be omitted when serialization fails")
+	require.ErrorContains(t, out.reportErr, "missing finalizer")
+
+	_, jsonErr := (&core.ScanResult{Session: realRes.Session}).JSON()
+	require.ErrorContains(t, jsonErr, "missing finalizer")
+}
+
+func TestSession_ExternalScannerWithoutFinalizer_SurfacesWarningAndSkipsCodeActions(t *testing.T) {
+	scanner := realScanner(t)
+	custom := externalScannerFunc(func(ctx context.Context, in core.LocalInput) (*core.ScanResult, error) {
+		res, scanErr := scanner.Scan(ctx, in)
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		return &core.ScanResult{
+			Session:  res.Session,
+			Coverage: res.Coverage,
+		}, nil
+	})
+
+	s := startSessionWith(t, scanWith(custom), nil)
+	s.start()
+	path, docURI := s.manifest("pod.yaml")
+	content := podManifest("a", false)
+	require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
+	s.openWith(docURI, 1, content)
+	s.notify("textDocument/didSave", map[string]any{"textDocument": map[string]any{"uri": docURI}})
+
+	var gotDiags, gotWarning bool
+	for !gotDiags || !gotWarning {
+		m := s.next()
+		switch m["method"] {
+		case "textDocument/publishDiagnostics":
+			params := m["params"].(map[string]any)
+			if params["uri"] == docURI {
+				diags := params["diagnostics"].([]any)
+				assert.NotEmpty(t, diags)
+				gotDiags = true
+			}
+		case "window/showMessage":
+			params := m["params"].(map[string]any)
+			assert.EqualValues(t, protocol.MessageTypeWarning, params["type"])
+			assert.Contains(t, params["message"], "quick fixes are unavailable")
+			assert.Contains(t, params["message"], "missing finalizer")
+			gotWarning = true
+		}
+	}
+
+	resp := s.call("textDocument/codeAction", map[string]any{
+		"textDocument": map[string]any{"uri": docURI},
+		"range": map[string]any{
+			"start": map[string]any{"line": 0, "character": 0},
+			"end":   map[string]any{"line": 0, "character": 0},
+		},
+		"context": map[string]any{"diagnostics": []any{}},
+	})
+	assert.Nil(t, resp["error"])
+	assert.Empty(t, resp["result"])
+}
+
+func TestSession_ExternalScannerWithoutFinalizer_WarnsOnceAcrossRepeatedScans(t *testing.T) {
+	scanner := realScanner(t)
+	custom := externalScannerFunc(func(ctx context.Context, in core.LocalInput) (*core.ScanResult, error) {
+		res, scanErr := scanner.Scan(ctx, in)
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		return &core.ScanResult{
+			Session:  res.Session,
+			Coverage: res.Coverage,
+		}, nil
+	})
+	baseScan := scanWith(custom)
+
+	// Scans 1 and 2 return the same "missing finalizer" serialization error.
+	// Scan 3 returns a distinct serialization error; because the coordinator
+	// runs scans sequentially on one goroutine and notifications arrive FIFO,
+	// receiving scan 3's warning guarantees scan 2's warning decision has
+	// already completed and flushed before we assert.
+	var scanCount atomic.Int32
+	scanFn := func(ctx context.Context, paths []string) (scanFindings, error) {
+		out, err := baseScan(ctx, paths)
+		if err != nil {
+			return out, err
+		}
+		if scanCount.Add(1) >= 3 {
+			out.reportErr = errors.New("distinct serialization failure")
+		}
+		return out, nil
+	}
+
+	s := startSessionWith(t, scanFn, nil)
+	s.start()
+	path, docURI := s.manifest("pod.yaml")
+	content := podManifest("a", false)
+	require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
+	s.openWith(docURI, 1, content)
+
+	// First save produces diagnostics and one "missing finalizer" warning.
+	s.notify("textDocument/didSave", map[string]any{"textDocument": map[string]any{"uri": docURI}})
+	missingFinalizerWarnings := 0
+	var gotFirstDiags bool
+	for !gotFirstDiags || missingFinalizerWarnings == 0 {
+		m := s.next()
+		switch m["method"] {
+		case "textDocument/publishDiagnostics":
+			params := m["params"].(map[string]any)
+			if params["uri"] == docURI {
+				assert.NotEmpty(t, params["diagnostics"].([]any))
+				gotFirstDiags = true
+			}
+		case "window/showMessage":
+			params := m["params"].(map[string]any)
+			assert.EqualValues(t, protocol.MessageTypeWarning, params["type"])
+			assert.Contains(t, params["message"], "missing finalizer")
+			missingFinalizerWarnings++
+		}
+	}
+	require.Equal(t, 1, missingFinalizerWarnings)
+
+	// Second save hits the same "missing finalizer" error: diagnostics are
+	// republished, and no duplicate warning should be emitted.
+	s.notify("textDocument/didSave", map[string]any{"textDocument": map[string]any{"uri": docURI}})
+	var gotSecondDiags bool
+	for !gotSecondDiags {
+		m := s.next()
+		switch m["method"] {
+		case "textDocument/publishDiagnostics":
+			params := m["params"].(map[string]any)
+			if params["uri"] == docURI {
+				assert.NotEmpty(t, params["diagnostics"].([]any))
+				gotSecondDiags = true
+			}
+		case "window/showMessage":
+			params := m["params"].(map[string]any)
+			if strings.Contains(params["message"].(string), "missing finalizer") {
+				missingFinalizerWarnings++
+			}
+		}
+	}
+
+	// Third save triggers a distinct serialization error to fence completion of
+	// scan 2's reportSerializationFailure before checking warning counts.
+	s.notify("textDocument/didSave", map[string]any{"textDocument": map[string]any{"uri": docURI}})
+	var gotFenceWarning bool
+	for !gotFenceWarning {
+		m := s.next()
+		if m["method"] != "window/showMessage" {
+			continue
+		}
+		params := m["params"].(map[string]any)
+		msg := params["message"].(string)
+		switch {
+		case strings.Contains(msg, "missing finalizer"):
+			missingFinalizerWarnings++
+		case strings.Contains(msg, "distinct serialization failure"):
+			assert.EqualValues(t, protocol.MessageTypeWarning, params["type"])
+			gotFenceWarning = true
+		}
+	}
+	assert.Equal(t, 1, missingFinalizerWarnings, "repeated identical serialization errors must produce only one client warning")
+}
+
+func TestCoordinator_SerializationWarningDeduplicatedAndResetsAfterSuccess(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pod.yaml")
+	require.NoError(t, os.WriteFile(path, []byte("kind: Pod\n"), 0o600))
+	docs := newDocumentStore()
+	docs.open(uriFromPath(path), path, 1, false)
+
+	diag := protocol.Diagnostic{
+		Range: protocol.Range{Start: protocol.Position{Line: 0, Character: 0}},
+		Code:  protocol.String("C-0017"),
+	}
+	steps := []scanFindings{
+		{
+			complete:  true,
+			byFile:    map[string][]protocol.Diagnostic{path: {diag}},
+			findings:  map[string][]fileFinding{path: {{Diagnostic: diag, ControlID: "C-0017"}}},
+			reportErr: errors.New("missing finalizer"),
+		},
+		{
+			complete:  true,
+			byFile:    map[string][]protocol.Diagnostic{path: {diag}},
+			findings:  map[string][]fileFinding{path: {{Diagnostic: diag, ControlID: "C-0017"}}},
+			reportErr: errors.New("missing finalizer"), // identical error: suppressed
+		},
+		{
+			complete:  true,
+			byFile:    map[string][]protocol.Diagnostic{path: {diag}},
+			findings:  map[string][]fileFinding{path: {{Diagnostic: diag, ControlID: "C-0017"}}},
+			reportErr: errors.New("marshal failed"), // distinct error: shown
+		},
+		{
+			complete:    true,
+			byFile:      map[string][]protocol.Diagnostic{path: {diag}},
+			findings:    map[string][]fileFinding{path: {{Diagnostic: diag, ControlID: "C-0017"}}},
+			reportBytes: []byte(`{}`), // finalized report succeeds: resets deduplication
+		},
+		{
+			complete:  true,
+			byFile:    map[string][]protocol.Diagnostic{path: {diag}},
+			findings:  map[string][]fileFinding{path: {{Diagnostic: diag, ControlID: "C-0017"}}},
+			reportErr: errors.New("marshal failed"), // recurs after success: shown again
+		},
+	}
+
+	var shown []*protocol.ShowMessageParams
+	idx := 0
+	coord := newCoordinator(docs, []string{filepath.Dir(path)}, func(context.Context, []string) (scanFindings, error) {
+		f := steps[idx]
+		idx++
+		return f, nil
+	}, func(context.Context, *protocol.PublishDiagnosticsParams) error { return nil })
+	coord.notify = func(_ context.Context, p *protocol.ShowMessageParams) error {
+		shown = append(shown, p)
+		return nil
+	}
+
+	want := []struct {
+		shown   bool
+		message string
+	}{
+		{true, "missing finalizer"},
+		{false, ""},
+		{true, "marshal failed"},
+		{false, ""},
+		{true, "marshal failed"},
+	}
+	for i, w := range want {
+		before := len(shown)
+		coord.scanOnce(context.Background())
+		if !w.shown {
+			assert.Len(t, shown, before, "scan %d: no duplicate warning should be shown", i)
+			continue
+		}
+		require.Len(t, shown, before+1, "scan %d: one warning should be shown", i)
+		assert.Equal(t, protocol.MessageTypeWarning, shown[before].Type, "scan %d", i)
+		assert.Contains(t, shown[before].Message, w.message, "scan %d", i)
+	}
+}

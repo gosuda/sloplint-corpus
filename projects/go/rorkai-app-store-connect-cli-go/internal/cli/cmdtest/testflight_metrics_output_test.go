@@ -1,0 +1,317 @@
+package cmdtest
+
+import (
+	"encoding/json"
+	"net/http"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/rudrankriyam/App-Store-Connect-CLI/internal/asctest"
+)
+
+const groupTesterMetricsFixture = `{
+	"data":[
+		{
+			"type":"appsBetaTesterUsages",
+			"dataPoints":[{
+				"start":"2026-08-01T00:00:00Z",
+				"end":"2026-08-02T00:00:00Z",
+				"values":{"sessionCount":12,"crashCount":1,"feedbackCount":2}
+			}],
+			"dimensions":{"betaTesters":{"data":{"type":"betaTesters","id":"tester-1"}}}
+		},
+		{
+			"type":"appsBetaTesterUsages",
+			"dataPoints":[{
+				"start":"2026-08-02T00:00:00Z",
+				"end":"2026-08-03T00:00:00Z",
+				"values":{"sessionCount":3,"crashCount":0,"feedbackCount":1}
+			}],
+			"dimensions":{"betaTesters":{"data":{"type":"betaTesters","id":"tester-2"}}}
+		}
+	],
+	"links":{"self":"https://api.example.test/v1/betaGroups/group-1/metrics/betaTesterUsages?groupBy=betaTesters"}
+}`
+
+const publicLinkMetricsFixture = `{
+	"data":[
+		{
+			"dataPoints":[
+				{
+					"start":"2026-08-01T00:00:00Z",
+					"end":"2026-08-02T00:00:00Z",
+					"values":{
+						"viewCount":120,
+						"acceptedCount":45,
+						"didNotAcceptCount":30,
+						"didNotMeetCriteriaCount":9,
+						"notRelevantRatio":0.25,
+						"notClearRatio":0.5,
+						"notInterestingRatio":0.125
+					}
+				},
+				{
+					"start":"2026-08-02T00:00:00Z",
+					"end":"2026-08-03T00:00:00Z",
+					"values":{"viewCount":0}
+				}
+			]
+		}
+	],
+	"links":{"self":"https://api.example.test/v1/betaGroups/group-1/metrics/publicLinkUsages"},
+	"meta":{"paging":{"total":1,"limit":50}}
+}`
+
+func runPublicLinkMetrics(t *testing.T, extraArgs ...string) string {
+	t.Helper()
+	t.Setenv("ASC_CONFIG_PATH", filepath.Join(t.TempDir(), "nonexistent.json"))
+
+	reg := asctest.NewRegistry(t)
+	reg.Register(asctest.GET("/v1/betaGroups/group-1/metrics/publicLinkUsages"),
+		asctest.JSON(http.StatusOK, publicLinkMetricsFixture))
+
+	stdout, stderr, err := runRootWithDeps(t, stubClient(t, reg), append([]string{"testflight", "metrics", "public-link", "--group", "group-1"}, extraArgs...)...)
+	if err != nil {
+		t.Fatalf("run error: %v", err)
+	}
+
+	if stderr != "" {
+		t.Fatalf("expected empty stderr, got %q", stderr)
+	}
+	return stdout
+}
+
+func TestTestFlightMetricsPublicLinkOutput(t *testing.T) {
+	stdout := runPublicLinkMetrics(t)
+
+	var got, want map[string]any
+	if err := json.Unmarshal([]byte(stdout), &got); err != nil {
+		t.Fatalf("unmarshal output: %v\nstdout: %s", err, stdout)
+	}
+	if err := json.Unmarshal([]byte(publicLinkMetricsFixture), &want); err != nil {
+		t.Fatalf("unmarshal fixture: %v", err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("expected Apple's envelope unmodified\n got: %s\nwant: %s", stdout, publicLinkMetricsFixture)
+	}
+}
+
+func TestTestFlightMetricsPublicLinkTableOutput(t *testing.T) {
+	stdout := runPublicLinkMetrics(t, "--output", "table")
+
+	for _, want := range []string{
+		"Start", "End", "Views", "Accepted", "Did Not Accept", "Did Not Meet Criteria",
+		"Not Relevant", "Not Clear", "Not Interesting",
+		"2026-08-01T00:00:00Z", "120", "45", "30", "9", "0.25", "0.5", "0.125", "2026-08-02T00:00:00Z",
+	} {
+		if !strings.Contains(stdout, want) {
+			t.Fatalf("expected table output to contain %q, got %q", want, stdout)
+		}
+	}
+}
+
+func TestTestFlightMetricsTestersOutput(t *testing.T) {
+	t.Setenv("ASC_CONFIG_PATH", filepath.Join(t.TempDir(), "nonexistent.json"))
+
+	reg := asctest.NewRegistry(t)
+	reg.Register(asctest.GET("/v1/betaGroups/group-1/metrics/betaTesterUsages", "groupBy=betaTesters"),
+		asctest.JSON(http.StatusOK, groupTesterMetricsFixture))
+
+	stdout, stderr, err := runRootWithDeps(t, stubClient(t, reg), "testflight", "metrics", "group-testers", "--group", "group-1")
+	if err != nil {
+		t.Fatalf("run error: %v", err)
+	}
+
+	if stderr != "" {
+		t.Fatalf("expected empty stderr, got %q", stderr)
+	}
+
+	var out struct {
+		Data []struct {
+			Type       string `json:"type"`
+			DataPoints []struct {
+				Start  string `json:"start"`
+				End    string `json:"end"`
+				Values struct {
+					SessionCount  int `json:"sessionCount"`
+					CrashCount    int `json:"crashCount"`
+					FeedbackCount int `json:"feedbackCount"`
+				} `json:"values"`
+			} `json:"dataPoints"`
+			Dimensions struct {
+				BetaTesters struct {
+					Data struct {
+						Type string `json:"type"`
+						ID   string `json:"id"`
+					} `json:"data"`
+				} `json:"betaTesters"`
+			} `json:"dimensions"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &out); err != nil {
+		t.Fatalf("unmarshal output: %v\nstdout: %s", err, stdout)
+	}
+	if len(out.Data) != 2 {
+		t.Fatalf("unexpected output data length: %+v", out)
+	}
+	first := out.Data[0]
+	if first.Type != "appsBetaTesterUsages" || len(first.DataPoints) != 1 || first.Dimensions.BetaTesters.Data.Type != "betaTesters" || first.Dimensions.BetaTesters.Data.ID != "tester-1" {
+		t.Fatalf("unexpected first metric: %+v", first)
+	}
+	point := first.DataPoints[0]
+	if point.Start != "2026-08-01T00:00:00Z" || point.End != "2026-08-02T00:00:00Z" || point.Values.SessionCount != 12 || point.Values.CrashCount != 1 || point.Values.FeedbackCount != 2 {
+		t.Fatalf("unexpected first metric data point: %+v", point)
+	}
+	if out.Data[1].Dimensions.BetaTesters.Data.ID != "tester-2" {
+		t.Fatalf("unexpected output: %+v", out)
+	}
+}
+
+func TestTestFlightMetricsTestersTableOutput(t *testing.T) {
+	t.Setenv("ASC_CONFIG_PATH", filepath.Join(t.TempDir(), "nonexistent.json"))
+
+	reg := asctest.NewRegistry(t)
+	reg.Register(asctest.GET("/v1/betaGroups/group-1/metrics/betaTesterUsages", "groupBy=betaTesters"),
+		asctest.JSON(http.StatusOK, groupTesterMetricsFixture))
+
+	stdout, stderr, err := runRootWithDeps(t, stubClient(t, reg), "testflight", "metrics", "group-testers", "--group", "group-1", "--output", "table")
+	if err != nil {
+		t.Fatalf("run error: %v", err)
+	}
+
+	if stderr != "" {
+		t.Fatalf("expected empty stderr, got %q", stderr)
+	}
+	for _, want := range []string{"Tester ID", "Start", "End", "Sessions", "Crashes", "Feedback", "tester-1", "2026-08-01T00:00:00Z", "12", "1", "2", "tester-2", "3", "0"} {
+		if !strings.Contains(stdout, want) {
+			t.Fatalf("expected table output to contain %q, got %q", want, stdout)
+		}
+	}
+}
+
+func TestTestFlightMetricsTestersMarkdownOutput(t *testing.T) {
+	t.Setenv("ASC_CONFIG_PATH", filepath.Join(t.TempDir(), "nonexistent.json"))
+
+	reg := asctest.NewRegistry(t)
+	reg.Register(asctest.GET("/v1/betaGroups/group-1/metrics/betaTesterUsages", "groupBy=betaTesters"),
+		asctest.JSON(http.StatusOK, groupTesterMetricsFixture))
+
+	stdout, stderr, err := runRootWithDeps(t, stubClient(t, reg), "testflight", "metrics", "group-testers", "--group", "group-1", "--output", "markdown")
+	if err != nil {
+		t.Fatalf("run error: %v", err)
+	}
+
+	if stderr != "" {
+		t.Fatalf("expected empty stderr, got %q", stderr)
+	}
+	for _, want := range []string{"| Tester ID", "| Start", "| Sessions", "| tester-1", "| 12", "| tester-2", "| 3"} {
+		if !strings.Contains(stdout, want) {
+			t.Fatalf("expected Markdown output to contain %q, got %q", want, stdout)
+		}
+	}
+}
+
+func TestTestFlightMetricsTestersEmptyResponse(t *testing.T) {
+	t.Setenv("ASC_CONFIG_PATH", filepath.Join(t.TempDir(), "nonexistent.json"))
+
+	reg := asctest.NewRegistry(t)
+	reg.Register(asctest.GET("/v1/betaGroups/group-1/metrics/betaTesterUsages", "groupBy=betaTesters"),
+		asctest.JSON(http.StatusOK, `{"data":[],"links":{"self":"https://api.example.test/metrics"}}`))
+
+	stdout, stderr, err := runRootWithDeps(t, stubClient(t, reg), "testflight", "metrics", "group-testers", "--group", "group-1")
+	if err != nil {
+		t.Fatalf("run error: %v", err)
+	}
+	if stderr != "" {
+		t.Fatalf("expected empty stderr, got %q", stderr)
+	}
+	var out struct {
+		Data []json.RawMessage `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &out); err != nil {
+		t.Fatalf("unmarshal output: %v\nstdout: %s", err, stdout)
+	}
+	if len(out.Data) != 0 {
+		t.Fatalf("expected empty data, got %+v", out.Data)
+	}
+}
+
+func TestTestFlightMetricsTestersMalformedResponse(t *testing.T) {
+	t.Setenv("ASC_CONFIG_PATH", filepath.Join(t.TempDir(), "nonexistent.json"))
+
+	reg := asctest.NewRegistry(t)
+	reg.Register(asctest.GET("/v1/betaGroups/group-1/metrics/betaTesterUsages", "groupBy=betaTesters"),
+		asctest.JSON(http.StatusOK, `{"data":[{"type":"appsBetaTesterUsages","dimensions":{"betaTesters":{"data":42}}}],"links":{"self":"https://api.example.test/metrics"}}`))
+
+	stdout, stderr, runErr := runRootWithDeps(t, stubClient(t, reg), "testflight", "metrics", "group-testers", "--group", "group-1")
+	if runErr == nil {
+		t.Fatal("expected malformed response error")
+	}
+	if !strings.Contains(runErr.Error(), "testflight metrics group-testers: failed to fetch") || !strings.Contains(runErr.Error(), "betaTesters.data") {
+		t.Fatalf("unexpected malformed response error: %v", runErr)
+	}
+	if stdout != "" || stderr != "" {
+		t.Fatalf("expected no output for malformed response, stdout=%q stderr=%q", stdout, stderr)
+	}
+}
+
+func TestTestFlightMetricsPublicLinkReturnsFetchFailure(t *testing.T) {
+	t.Setenv("ASC_CONFIG_PATH", filepath.Join(t.TempDir(), "nonexistent.json"))
+
+	reg := asctest.NewRegistry(t)
+	reg.Register(asctest.GET("/v1/betaGroups/group-1/metrics/publicLinkUsages"),
+		asctest.JSON(http.StatusInternalServerError, `{"errors":[{"status":"500","title":"Server Error","detail":"metrics unavailable"}]}`))
+
+	stdout, _, runErr := runRootWithDeps(t, stubClient(t, reg), "testflight", "metrics", "public-link", "--group", "group-1")
+
+	if runErr == nil {
+		t.Fatal("expected error, got nil")
+	}
+	if !strings.Contains(runErr.Error(), "testflight metrics public-link: failed to fetch") {
+		t.Fatalf("expected public-link fetch failure, got %v", runErr)
+	}
+	if stdout != "" {
+		t.Fatalf("expected empty stdout, got %q", stdout)
+	}
+}
+
+func TestTestFlightMetricsAppTestersPaginateRejectsRepeatedNextURL(t *testing.T) {
+	t.Setenv("ASC_CONFIG_PATH", filepath.Join(t.TempDir(), "nonexistent.json"))
+	t.Setenv("ASC_APP_ID", "")
+
+	const firstURL = "https://api.appstoreconnect.apple.com/v1/apps/app-1/metrics/betaTesterUsages?limit=2"
+	const repeatedNextURL = "https://api.appstoreconnect.apple.com/v1/apps/app-1/metrics/betaTesterUsages?cursor=AQ"
+
+	reg := asctest.NewRegistry(t)
+	reg.Register(asctest.GET("/v1/apps/app-1/metrics/betaTesterUsages", "limit=2"),
+		asctest.JSON(http.StatusOK, `{
+				"data":[{"id":"usage-1"}],
+				"links":{"next":"`+repeatedNextURL+`"}
+			}`))
+	reg.Register(asctest.GET("/v1/apps/app-1/metrics/betaTesterUsages", "cursor=AQ"),
+		asctest.JSON(http.StatusOK, `{
+				"data":[{"id":"usage-2"}],
+				"links":{"next":"`+repeatedNextURL+`"}
+			}`))
+
+	stdout, _, runErr := runRootWithDeps(t, stubClient(t, reg),
+		"testflight", "metrics", "app-testers",
+		"--paginate",
+		"--next", firstURL,
+	)
+
+	if runErr == nil {
+		t.Fatal("expected error, got nil")
+	}
+	if !strings.Contains(runErr.Error(), "detected repeated pagination URL") {
+		t.Fatalf("expected repeated pagination URL error, got %v", runErr)
+	}
+	if !strings.Contains(runErr.Error(), "testflight metrics app-testers:") {
+		t.Fatalf("expected command context, got %v", runErr)
+	}
+	if stdout != "" {
+		t.Fatalf("expected empty stdout, got %q", stdout)
+	}
+}

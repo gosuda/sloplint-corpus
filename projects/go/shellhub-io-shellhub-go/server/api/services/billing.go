@@ -1,0 +1,154 @@
+package services
+
+import (
+	"context"
+
+	"github.com/shellhub-io/shellhub/pkg/models"
+	log "github.com/sirupsen/logrus"
+)
+
+// BillingProvider defines the interface for enterprise/cloud billing integrations.
+//
+// The provider is injected into the core service using the WithBilling() option.
+// When present, billing validation and reporting are performed in-process rather
+// than via HTTP calls to external services.
+//
+// Implementations should be thin adapters that:
+//   - Translate between core types and billing service types
+//   - Map billing errors to core service error types
+//   - Handle billing-specific business logic (quotas, subscriptions, etc.)
+//
+// The provider is optional - when nil, billing features are disabled (Community Edition).
+//
+// Example usage:
+//
+//	cloudBilling := billingAdapter.NewCoreBillingAdapter(cloudBillingService)
+//	coreService := services.NewService(store, privKey, pubKey, cache,
+//	    services.WithBilling(cloudBilling))
+type BillingProvider interface {
+	// Evaluate checks if a namespace can accept or connect more devices based on
+	// its billing status, subscription state, and quota limits.
+	//
+	// Returns:
+	//   - BillingEvaluation with CanAccept and CanConnect flags
+	//   - Error if evaluation fails (network error, invalid subscription, etc.)
+	Evaluate(ctx context.Context, tenant string) (*models.BillingEvaluation, error)
+
+	// Report notifies the billing system of namespace usage for quota tracking and billing.
+	//
+	// Common actions:
+	//   - BillingActionDeviceAccept: Report new device acceptance
+	//   - BillingActionNamespaceDelete: Report namespace deletion
+	//
+	// Returns error if:
+	//   - Namespace has no active subscription (ErrPaymentRequired)
+	//   - Quota exceeded (ErrPaymentRequired)
+	//   - Network/gateway error (ErrReport)
+	Report(ctx context.Context, tenant string, action BillingAction) error
+}
+
+// BillingAction represents an action to report to the billing system.
+type BillingAction string
+
+// The namespace actions that are reported to the billing system because they change what is
+// billed.
+const (
+	BillingActionDeviceAccept    BillingAction = "device_accept"
+	BillingActionNamespaceDelete BillingAction = "namespace_delete"
+)
+
+// BillingService gates and reports the actions billing cares about. In the community edition
+// it is a no-op; the cloud edition supplies a real implementation.
+type BillingService interface {
+	// EvaluateBilling reports whether billing lets an SSH connection to the
+	// namespace through, returning ErrBillingBlocked when it does not.
+	EvaluateBilling(ctx context.Context, tenant string) error
+
+	// ReportBilling notifies the billing system of a namespace action. It
+	// returns ErrPaymentRequired when the namespace's subscription forbids it —
+	// deleting a namespace that still has an active subscription, for one.
+	ReportBilling(ctx context.Context, tenant string, action BillingAction) error
+}
+
+// EvaluateBilling reports whether the namespace's billing state lets a connection to an
+// already accepted device through. It reads CanConnect, not CanAccept: at the exact plan
+// limit a namespace stops accepting new devices but keeps SSH working on the ones it
+// already has.
+//
+// A missing provider allows the connection. Device acceptance guards on
+// `IsCloud() && s.billing != nil` and so is never reached without a provider, but the
+// SSH path guards on IsCloud() alone — blocking here would take down every connection on
+// a cloud whose billing failed to initialize.
+func (s *service) EvaluateBilling(ctx context.Context, tenant string) error {
+	if s.billing == nil {
+		return nil
+	}
+
+	evaluation, err := s.billing.Evaluate(ctx, tenant)
+	if err != nil {
+		return NewErrBillingEvaluate(err)
+	}
+
+	if !evaluation.CanConnect {
+		log.WithFields(log.Fields{
+			"tenant":  tenant,
+			"blocked": evaluation.Blocked,
+		}).Error("billing blocked the connection")
+
+		return ErrBillingBlocked
+	}
+
+	return nil
+}
+
+func (s *service) evaluateBilling(ctx context.Context, tenant string) (*models.BillingEvaluation, error) {
+	if s.billing == nil {
+		return nil, ErrBillingNotAvailable
+	}
+
+	evaluation, err := s.billing.Evaluate(ctx, tenant)
+	if err != nil {
+		return nil, NewErrBillingEvaluate(err)
+	}
+
+	return evaluation, nil
+}
+
+func (s *service) ReportBilling(ctx context.Context, tenant string, action BillingAction) error {
+	return s.reportBilling(ctx, tenant, action)
+}
+
+func (s *service) reportBilling(ctx context.Context, tenant string, action BillingAction) error {
+	if s.billing == nil {
+		return ErrBillingNotAvailable
+	}
+
+	if err := s.billing.Report(ctx, tenant, action); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+func (s *service) validateBillingForDeviceAcceptance(ctx context.Context, namespace *models.Namespace) error {
+	if namespace.Billing.IsActive() {
+		if err := s.reportBilling(ctx, namespace.TenantID, BillingActionDeviceAccept); err != nil {
+			return NewErrBillingReportNamespaceDelete(err)
+		}
+	} else {
+		evaluation, err := s.evaluateBilling(ctx, namespace.TenantID)
+		if err != nil {
+			return NewErrBillingEvaluate(err)
+		}
+
+		if !evaluation.CanAccept {
+			if evaluation.Blocked == models.BillingBlockedSubscription {
+				return ErrDeviceBillingBlocked
+			}
+
+			return ErrDeviceLimit
+		}
+	}
+
+	return nil
+}

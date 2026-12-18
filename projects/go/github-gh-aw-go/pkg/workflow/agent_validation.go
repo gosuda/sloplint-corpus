@@ -1,0 +1,486 @@
+// This file provides agent file and feature support validation.
+//
+// # Agent Validation
+//
+// This file validates agent-specific configuration and feature compatibility
+// for agentic workflows. It ensures that:
+//   - Custom agent files exist when specified
+//   - Engine features are supported (HTTP transport, max-turns, web-search, bare mode)
+//   - Workflow triggers have appropriate security constraints
+//
+// # Validation Functions
+//
+//   - validateAgentFile() - Validates custom agent file exists
+//   - validateMaxTurnsConfig() - Validates max-turns feature support
+//   - validateMaxContinuationsSupport() - Validates max-continuations feature support
+//   - validateMaxToolDenialsConfig() - Validates max-tool-denials support for Copilot SDK mode
+//   - validateWebSearchSupport() - Validates web-search feature support (warning)
+//   - validateBareModeSupport() - Validates bare mode feature support (warning)
+//   - validateBashCommandAllowlistSupport() - Errors when restricted bash allowlist is unsupported
+//   - validateWorkflowRunBranches() - Validates workflow_run has branch restrictions
+//
+// # Validation Patterns
+//
+// This file uses several patterns:
+//   - File existence validation: Agent files
+//   - Feature compatibility checks: Engine capabilities
+//   - Security validation: workflow_run branch restrictions
+//   - The context-window, web-search and bare mode capability checks warn once
+//     per unsupported option and continue. Required capabilities such as
+//     max-turns and restrictions on Copilot's native web tools are errors instead.
+//
+// # Security Considerations
+//
+// The validateWorkflowRunBranches function enforces security best practices:
+//   - In strict mode: Errors when workflow_run lacks branch restrictions
+//   - In normal mode: Warns when workflow_run lacks branch restrictions
+//
+// # When to Add Validation Here
+//
+// Add validation to this file when:
+//   - It validates custom agent file configuration
+//   - It checks engine feature compatibility
+//   - It validates agent-specific requirements
+//   - It enforces security constraints on triggers
+//
+// For general validation, see validation.go.
+// For detailed documentation, see scratchpad/validation-architecture.md
+
+package workflow
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/github/gh-aw/pkg/console"
+	"github.com/github/gh-aw/pkg/constants"
+	"github.com/github/gh-aw/pkg/logger"
+	"github.com/github/gh-aw/pkg/workflow/feature/budgets"
+	"github.com/goccy/go-yaml"
+)
+
+var agentValidationLog = logger.New("workflow:agent_validation")
+
+// validateAgentFile validates that the custom agent file specified in imports exists
+func (c *compilerInputs) validateAgentFile(workflowData *WorkflowData, markdownPath string) error {
+	// Check if agent file is specified in imports
+	if workflowData.AgentFile == "" {
+		return nil // No agent file specified, no validation needed
+	}
+
+	agentPath := workflowData.AgentFile
+	agentValidationLog.Printf("Validating agent file exists: %s", agentPath)
+
+	// Validate path characters to prevent shell injection via crafted filenames.
+	// Only alphanumeric characters, dots, underscores, hyphens, forward slashes,
+	// and spaces are permitted. Shell metacharacters are rejected.
+	if !agentFilePathRegex.MatchString(agentPath) {
+		return formatCompilerError(markdownPath, "error",
+			fmt.Sprintf("agent file path '%s' contains invalid characters. Only alphanumeric characters, dots, underscores, hyphens, forward slashes, and spaces are allowed.", agentPath), nil)
+	}
+
+	var fullAgentPath string
+
+	// Check if agentPath is already absolute
+	if filepath.IsAbs(agentPath) {
+		// Use the path as-is (for backward compatibility with tests)
+		fullAgentPath = agentPath
+	} else {
+		// Agent file path is relative to repository root (e.g., ".github/agents/file.md")
+		// Need to resolve it relative to the markdown file's directory
+		markdownDir := filepath.Dir(markdownPath)
+		// Navigate up from .github/workflows to repository root
+		repoRoot := filepath.Join(markdownDir, "..", "..")
+		fullAgentPath = filepath.Join(repoRoot, agentPath)
+	}
+
+	// Check if the file exists
+	if _, err := os.Stat(fullAgentPath); err != nil {
+		if os.IsNotExist(err) {
+			return formatCompilerError(markdownPath, "error",
+				fmt.Sprintf("agent file '%s' does not exist. Ensure the file exists in the repository and is properly imported.", agentPath), nil)
+		}
+		// Other error (permissions, etc.)
+		return formatCompilerError(markdownPath, "error",
+			fmt.Sprintf("failed to access agent file '%s': %v", agentPath, err), err)
+	}
+
+	if c.verbose {
+		c.emitDiagnostic(console.FormatSuccessMessage(
+			"Agent file exists: " + agentPath))
+	}
+
+	return nil
+}
+
+// validateCapabilitySupport is a shared helper that checks whether an engine supports a
+// required capability. It returns an error with a standard "not supported" message when
+// the feature is requested but the engine capability is missing.
+// Returns nil when featureSet is false (feature not requested) or when the engine supports it.
+func validateCapabilitySupport(featureName string, featureSet bool, capabilitySupported bool, engineID string) error {
+	if !featureSet {
+		return nil
+	}
+	if !capabilitySupported {
+		return fmt.Errorf("%s not supported: engine '%s' does not support the %s feature", featureName, engineID, featureName)
+	}
+	return nil
+}
+
+// validateMaxTurnsConfig validates that max-turns is only used with engines that support this feature.
+func validateMaxTurnsConfig(budgetsCfg budgets.Config, engine CodingAgentEngine) error {
+	hasMaxTurns := budgetsCfg.MaxTurns != ""
+	if hasMaxTurns {
+		agentValidationLog.Printf("Validating max-turns support: engine=%s", engine.GetID())
+	}
+	return validateCapabilitySupport("max-turns", hasMaxTurns, engine.GetCapabilities().MaxTurns, engine.GetID())
+}
+
+// emitContextWindowSupportWarning warns when the resolved engine configuration,
+// including imported engine settings, sets context-window for an unsupported engine.
+func (c *compilerInputs) emitContextWindowSupportWarning(engines engineBinding, workflowData *WorkflowData) {
+	if workflowData == nil || workflowData.Engine == nil || workflowData.Engine.ContextWindow == 0 {
+		return
+	}
+	engine, err := engines.getAgenticEngine(ResolveEngineID(workflowData))
+	if err != nil {
+		return
+	}
+	c.validateContextWindowSupport(workflowData.Engine, engine)
+}
+
+// validateContextWindowSupport warns when context-window is used with an engine that cannot consume it.
+func (c *compilerInputs) validateContextWindowSupport(engineConfig *EngineConfig, engine CodingAgentEngine) {
+	if engineConfig == nil || engineConfig.ContextWindow == 0 || engine.GetCapabilities().ContextWindow {
+		return
+	}
+
+	agentValidationLog.Printf("Engine %s does not support context-window, emitting warning", engine.GetID())
+	c.emitCountedWarning(console.FormatWarningMessageStderr(fmt.Sprintf(
+		"Engine '%s' does not support context-window (engine.context-window). The setting will be ignored.",
+		engine.GetID())))
+}
+
+// validateMaxContinuationsSupport validates that max-continuations is only used with engines that support this feature
+func (c *Compiler) validateMaxContinuationsSupport(engineConfig *EngineConfig, engine CodingAgentEngine) error {
+	hasMaxContinuations := engineConfig != nil && engineConfig.MaxContinuations != 0
+
+	if hasMaxContinuations {
+		agentValidationLog.Printf("Validating max-continuations support: engine=%s", engine.GetID())
+	}
+	return validateCapabilitySupport("max-continuations", hasMaxContinuations, engine.GetCapabilities().MaxContinuations, engine.GetID())
+}
+
+// validateMaxToolDenialsConfig validates that max-tool-denials is only used with
+// the Copilot engine in Copilot SDK mode or supported built-in Pi drivers.
+func validateMaxToolDenialsConfig(engineConfig *EngineConfig, budgetsCfg budgets.Config, engine CodingAgentEngine) error {
+	if budgetsCfg.MaxToolDenials == "" {
+		return nil
+	}
+
+	var driver string
+	var copilotSDK bool
+	if engineConfig != nil {
+		driver = engineConfig.Driver
+		copilotSDK = engineConfig.CopilotSDK
+	}
+
+	agentValidationLog.Printf("Validating max-tool-denials support: engine=%s, maxToolDenials=%s, copilotSDK=%v",
+		engine.GetID(), budgetsCfg.MaxToolDenials, copilotSDK)
+
+	if engine.GetID() == string(constants.PiEngine) && (driver == "" || driver == "pi_agent_core_driver.cjs" || driver == "pi_rpc_driver.cjs") {
+		return nil
+	}
+	if engine.GetID() != string(constants.CopilotEngine) {
+		return fmt.Errorf("max-tool-denials not supported: engine '%s' does not support max-tool-denials (supported only with engine 'copilot' and engine.copilot-sdk: true)", engine.GetID())
+	}
+
+	if !copilotSDK {
+		return errors.New("max-tool-denials requires Copilot SDK mode: set engine.copilot-sdk: true when using max-tool-denials")
+	}
+
+	return nil
+}
+
+// validateMaxToolCallsConfig limits aggregate tool-call enforcement to the built-in
+// Copilot SDK driver and built-in Pi drivers.
+func validateMaxToolCallsConfig(engineConfig *EngineConfig, budgetsCfg budgets.Config, engine CodingAgentEngine) error {
+	if budgetsCfg.MaxToolCalls == "" {
+		return nil
+	}
+	var driver, harnessScript string
+	var copilotSDK bool
+	if engineConfig != nil {
+		driver = engineConfig.Driver
+		harnessScript = engineConfig.HarnessScript
+		copilotSDK = engineConfig.CopilotSDK
+	}
+	if engine.GetID() == string(constants.PiEngine) {
+		if driver != "" && driver != "pi_agent_core_driver.cjs" && driver != "pi_rpc_driver.cjs" {
+			return errors.New("max-tool-calls requires the built-in Pi CLI, SDK, or RPC driver; custom Pi drivers cannot enforce the aggregate budget")
+		}
+		return nil
+	}
+	if engine.GetID() != string(constants.CopilotEngine) || !copilotSDK {
+		return errors.New("max-tool-calls requires engine 'copilot' with engine.copilot-sdk: true; other engines do not currently expose an enforceable tool-dispatch hook")
+	}
+	if driver != "" || harnessScript != "" {
+		return errors.New("max-tool-calls requires the built-in Copilot SDK driver and harness; custom engine.driver or engine.harness overrides cannot enforce the aggregate budget")
+	}
+	return nil
+}
+
+// validateUniversalLLMConsumerModel validates that universal consumer engines
+// (behavior-defined engines using the universal-llm-consumer secret strategy)
+// declare a provider-qualified engine.model.
+func (c *Compiler) validateUniversalLLMConsumerModel(frontmatter map[string]any, engine CodingAgentEngine) error {
+	_, engineConfig, model := c.ExtractEngineConfig(frontmatter)
+	return c.validateUniversalLLMConsumerModelConfig(engineConfig, model, engine)
+}
+
+func (c *Compiler) validateUniversalLLMConsumerModelConfig(engineConfig *EngineConfig, model string, engine CodingAgentEngine) error {
+	behaviorEngine, ok := engine.(*BehaviorDefinedEngine)
+	if !ok || !behaviorEngine.usesUniversalLLMConsumer() {
+		return nil
+	}
+
+	if engineConfig == nil || strings.TrimSpace(model) == "" {
+		return fmt.Errorf("engine.model is required for engine '%s' and must use provider/model format (for example: copilot/gpt-5, anthropic/claude-sonnet-4, openai/gpt-4.1)", engine.GetID())
+	}
+
+	if _, err := resolveUniversalLLMBackendFromModel(model); err != nil {
+		return fmt.Errorf("invalid engine.model for engine '%s': %w", engine.GetID(), err)
+	}
+
+	return nil
+}
+
+// validateCopilotWebToolsSupport uses the resolved engine configuration so imported
+// SDK settings are honored. Native web tools are unavailable in offline BYOK mode.
+func (c *Compiler) validateCopilotWebToolsSupport(engine CodingAgentEngine, data *WorkflowData) error {
+	claudeOnCopilot := engine.GetID() == string(constants.ClaudeEngine) && claudeUsesCopilotInference(data)
+	if engine.GetID() != string(constants.CopilotEngine) && !claudeOnCopilot {
+		return nil
+	}
+
+	if data.EffectiveTools().WebSearch == nil {
+		return nil
+	}
+	message := "Copilot's native 'web-search' tool is unavailable because offline BYOK mode disables web tools (COPILOT_OFFLINE=true)"
+	suggestion := "Remove tools.web-search and configure an MCP server instead, or use a supported engine, for example:\n\nengine: codex"
+	if claudeOnCopilot {
+		message = "Claude's native 'web-search' tool is unavailable on GitHub Copilot inference because offline BYOK mode disables web tools (COPILOT_OFFLINE=true)"
+		suggestion = "Remove tools.web-search and configure an MCP search server instead, or use engine.model-provider: anthropic"
+	}
+	return NewValidationError("tools.web-search", "web-search", message, suggestion)
+}
+
+// validateWebSearchSupport validates that web-search tool is only used with engines that support this feature
+func (c *Compiler) validateWebSearchSupport(tools *Tools, engine CodingAgentEngine) {
+	if tools.WebSearch == nil && !tools.IsDisabled("web-search") {
+		return
+	}
+	if engine.GetID() == string(constants.CopilotEngine) {
+		// Copilot's unavailable native tools are rejected after engine imports resolve.
+		return
+	}
+
+	agentValidationLog.Printf("Validating web-search support for engine: %s", engine.GetID())
+
+	// web-search is specified, check if the engine supports it
+	if !engine.GetCapabilities().WebSearch {
+		agentValidationLog.Printf("Engine %s does not natively support web-search tool, emitting warning", engine.GetID())
+		c.emitCountedWarning(console.FormatWarningMessageStderr(fmt.Sprintf("Engine '%s' does not support the web-search tool. See https://github.github.com/gh-aw/guides/web-search/ for alternatives.", engine.GetID())))
+	}
+}
+
+// validateBareModeSupport validates that bare mode is only used with engines that support this feature.
+// Emits a warning and has no effect on engines that do not support bare mode.
+func (c *Compiler) validateBareModeSupport(engineConfig *EngineConfig, engine CodingAgentEngine) {
+	if engineConfig == nil || !engineConfig.Bare {
+		// bare mode not requested, no validation needed
+		return
+	}
+
+	agentValidationLog.Printf("Validating bare mode support for engine: %s", engine.GetID())
+
+	if !engine.GetCapabilities().BareMode {
+		agentValidationLog.Printf("Engine %s does not support bare mode, emitting warning", engine.GetID())
+		c.emitCountedWarning(console.FormatWarningMessageStderr(fmt.Sprintf("Engine '%s' does not support bare mode (engine.bare: true). Bare mode is only supported for the 'copilot' and 'claude' engines. The setting will be ignored.", engine.GetID())))
+	}
+}
+
+// validateBashCommandAllowlistSupport errors when an explicit bash restriction is used
+// with an engine that cannot enforce it. An explicit restriction is any of:
+//   - bash: false  (disabling bash — silently ignored at runtime)
+//   - bash: []     (empty allowlist — silently ignored at runtime)
+//   - bash: [cmd1, cmd2, ...]  (non-wildcard list — silently ignored at runtime)
+//
+// Engines that do not map these configurations to their own CLI syntax silently ignore them,
+// creating the dangerous illusion of restriction where none exists.
+func (c *Compiler) validateBashCommandAllowlistSupport(tools *Tools, engine CodingAgentEngine) error {
+	capabilities := engine.GetCapabilities()
+	if capabilities.BashCommandAllowlist {
+		return nil
+	}
+	if !tools.Bash.Restricted() {
+		return nil
+	}
+	if capabilities.BashDisable && tools.BashRefused() {
+		// The engine cannot enforce a per-command allowlist, but tools.bash here requests a
+		// complete refusal of all bash commands (bash: false, or bash: []), which the engine
+		// can honor directly (e.g. Codex's features.shell_tool=false), so this is safe to allow.
+		agentValidationLog.Printf("Engine %s fully disables bash instead of enforcing an allowlist", engine.GetID())
+		return nil
+	}
+	if tools.BashRefused() {
+		return fmt.Errorf("engine '%s' cannot disable bash: tools.bash: false and tools.bash: [] cannot be enforced. "+
+			"Remove the tools.bash restriction or switch to an engine that supports disabling bash (copilot, claude, gemini, or codex)", engine.GetID())
+	}
+	agentValidationLog.Printf("Engine %s does not support bash command allowlist, emitting error", engine.GetID())
+	disableAdvice := ""
+	if capabilities.BashDisable {
+		disableAdvice = "'bash: false' to fully disable bash, "
+	}
+	return fmt.Errorf("engine '%s' does not support bash command allow-listing: tools.bash with specific commands is silently ignored at runtime for this engine. "+
+		"Use 'bash: [\"*\"]' to allow all commands, %sor remove the tools.bash entry. "+
+		"To restrict bash commands to a specific allowlist, switch to an engine that supports this feature (copilot, claude, or gemini)",
+		engine.GetID(), disableAdvice)
+}
+
+// HasBashExplicitRestriction reports true when the tools map contains a bash configuration
+// that represents an explicit restriction: bash: false, bash: [], or a non-wildcard command list.
+// Only absent/nil bash, bash: true, and wildcard lists (["*"], [":*"]) return false.
+// This function is used for compile-time validation and by the `gh aw fix` codemods.
+// See hasBashRestrictedAllowlist for the variant used in MCP CLI command injection.
+func HasBashExplicitRestriction(tools map[string]any) bool {
+	return tools["bash"] != nil && parseBashTool(tools["bash"]).Restricted()
+}
+
+// hasBashFullyDisabled reports true when the tools map's bash configuration represents a
+// complete refusal of all bash commands: bash: false, or bash: [] (empty allowlist). Unlike
+// hasBashExplicitRestriction, this excludes non-empty, non-wildcard command lists, which require
+// per-command allowlist support (EngineCapabilities.BashCommandAllowlist) to enforce safely.
+func hasBashFullyDisabled(tools map[string]any) bool {
+	return isBashExplicitlyRefused(tools)
+}
+
+// validateWorkflowRunBranches validates workflow_run trigger requirements.
+// It enforces required workflows and branch restrictions guidance.
+func (c *compilerInputs) validateWorkflowRunBranches(workflowData *WorkflowData, markdownPath string) error {
+	if !strings.Contains(workflowData.Triggers.YAML, "workflow_run") {
+		return nil
+	}
+	agentValidationLog.Print("Validating workflow_run trigger requirements")
+	workflowRunMap, ok := parseWorkflowRunTrigger(workflowData.Triggers.YAML)
+	if !ok {
+		return nil
+	}
+	if err := validateWorkflowRunHasWorkflows(workflowRunMap, markdownPath); err != nil {
+		return err
+	}
+	if _, hasBranches := workflowRunMap["branches"]; hasBranches {
+		if c.verbose {
+			c.emitDiagnostic(console.FormatSuccessMessage("workflow_run trigger has branch restrictions"))
+		}
+		return nil
+	}
+	return c.emitWorkflowRunMissingBranches(markdownPath)
+}
+
+func parseWorkflowRunTrigger(onYAML string) (map[string]any, bool) {
+	var parsedData map[string]any
+	if err := yaml.Unmarshal([]byte(onYAML), &parsedData); err != nil {
+		agentValidationLog.Printf("Could not parse On field as YAML: %v", err)
+		return nil, false
+	}
+	onData, hasOn := parsedData["on"]
+	if !hasOn {
+		return nil, false
+	}
+	onMap, isMap := onData.(map[string]any)
+	if !isMap {
+		return nil, false
+	}
+	workflowRunVal, hasWorkflowRun := onMap["workflow_run"]
+	if !hasWorkflowRun {
+		return nil, false
+	}
+	workflowRunMap, ok := workflowRunVal.(map[string]any)
+	return workflowRunMap, ok
+}
+
+func validateWorkflowRunHasWorkflows(workflowRunMap map[string]any, markdownPath string) error {
+	workflowsVal, hasWorkflows := workflowRunMap["workflows"]
+	if hasWorkflows && hasNonEmptyWorkflowRunWorkflows(workflowsVal) {
+		return nil
+	}
+	message := `workflow_run trigger must include a non-empty workflows field.
+
+GitHub Actions requires on.workflow_run.workflows to reference at least one workflow.
+Without it, the compiled workflow is invalid and will be rejected.
+
+Suggested fix:
+on:
+  workflow_run:
+    workflows: ["your-workflow"]
+    types: [completed]`
+	return formatCompilerError(markdownPath, "error", message, nil)
+}
+
+func (c *compilerInputs) emitWorkflowRunMissingBranches(markdownPath string) error {
+	message := "workflow_run trigger should include branch restrictions for security and performance.\n\n" +
+		"Without branch restrictions, the workflow will run for workflow runs on ALL branches,\n" +
+		"which can cause unexpected behavior and security issues.\n\n" +
+		"Suggested fix: Add branch restrictions to your workflow_run trigger:\n" +
+		"on:\n" +
+		"  workflow_run:\n" +
+		"    workflows: [\"your-workflow\"]\n" +
+		"    types: [completed]\n" +
+		"    branches:\n" +
+		"      - main\n" +
+		"      - develop"
+
+	if c.effectiveStrictMode() {
+		return formatCompilerError(markdownPath, "error", message, nil)
+	}
+	formattedWarning := formatCompilerMessage(markdownPath, "warning", message)
+	c.emitCountedWarning(formattedWarning)
+	return nil
+}
+
+// hasNonEmptyWorkflowRunWorkflows returns true when workflow_run.workflows
+// includes at least one non-empty workflow name.
+//
+// Supported types:
+//   - string: valid when non-empty after trimming whitespace
+//   - []string: valid when any item is non-empty after trimming whitespace
+//   - []any: valid when any string item is non-empty after trimming whitespace
+//
+// For all other types, it returns false.
+func hasNonEmptyWorkflowRunWorkflows(v any) bool {
+	switch workflows := v.(type) {
+	case string:
+		return strings.TrimSpace(workflows) != ""
+	case []string:
+		for _, workflow := range workflows {
+			if strings.TrimSpace(workflow) != "" {
+				return true
+			}
+		}
+		return false
+	case []any:
+		for _, workflow := range workflows {
+			s, ok := workflow.(string)
+			if ok && strings.TrimSpace(s) != "" {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}

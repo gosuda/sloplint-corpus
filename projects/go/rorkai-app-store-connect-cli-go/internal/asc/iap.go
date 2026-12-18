@@ -1,0 +1,222 @@
+package asc
+
+import (
+	"net/url"
+	"strconv"
+)
+
+// InAppPurchaseType represents an App Store Connect in-app purchase type.
+type InAppPurchaseType string
+
+const (
+	InAppPurchaseTypeConsumable              InAppPurchaseType = "CONSUMABLE"
+	InAppPurchaseTypeNonConsumable           InAppPurchaseType = "NON_CONSUMABLE"
+	InAppPurchaseTypeNonRenewingSubscription InAppPurchaseType = "NON_RENEWING_SUBSCRIPTION"
+)
+
+// ValidIAPTypes lists supported in-app purchase types.
+var ValidIAPTypes = []string{
+	string(InAppPurchaseTypeConsumable),
+	string(InAppPurchaseTypeNonConsumable),
+	string(InAppPurchaseTypeNonRenewingSubscription),
+}
+
+// InAppPurchaseV2Attributes represents an in-app purchase resource.
+type InAppPurchaseV2Attributes struct {
+	Name                      string `json:"name"`
+	ProductID                 string `json:"productId"`
+	InAppPurchaseType         string `json:"inAppPurchaseType"`
+	State                     string `json:"state,omitempty"`
+	ReviewNote                string `json:"reviewNote,omitempty"`
+	FamilySharable            bool   `json:"familySharable,omitempty"`
+	ContentHosting            bool   `json:"contentHosting,omitempty"`
+	AvailableInAllTerritories bool   `json:"availableInAllTerritories,omitempty"`
+
+	api apiAttributes
+}
+
+// InAppPurchaseAttributes represents a legacy in-app purchase resource.
+type InAppPurchaseAttributes struct {
+	ReferenceName     string `json:"referenceName"`
+	ProductID         string `json:"productId"`
+	InAppPurchaseType string `json:"inAppPurchaseType"`
+	State             string `json:"state,omitempty"`
+}
+
+// InAppPurchaseV2CreateAttributes describes attributes for creating an IAP.
+type InAppPurchaseV2CreateAttributes struct {
+	Name                      string `json:"name"`
+	ProductID                 string `json:"productId"`
+	InAppPurchaseType         string `json:"inAppPurchaseType"`
+	ReviewNote                string `json:"reviewNote,omitempty"`
+	FamilySharable            bool   `json:"familySharable,omitempty"`
+	ContentHosting            bool   `json:"contentHosting,omitempty"`
+	AvailableInAllTerritories bool   `json:"availableInAllTerritories,omitempty"`
+}
+
+// InAppPurchaseV2UpdateAttributes describes attributes for updating an IAP.
+type InAppPurchaseV2UpdateAttributes struct {
+	Name                      *string `json:"name,omitempty"`
+	ReviewNote                *string `json:"reviewNote,omitempty"`
+	FamilySharable            *bool   `json:"familySharable,omitempty"`
+	ContentHosting            *bool   `json:"contentHosting,omitempty"`
+	AvailableInAllTerritories *bool   `json:"availableInAllTerritories,omitempty"`
+}
+
+// InAppPurchaseLocalizationAttributes describes an IAP localization.
+type InAppPurchaseLocalizationAttributes struct {
+	Name        string `json:"name"`
+	Locale      string `json:"locale"`
+	Description string `json:"description,omitempty"`
+	State       string `json:"state,omitempty"`
+}
+
+// InAppPurchasesV2Response is the response from in-app purchase list endpoints.
+type InAppPurchasesV2Response = Response[InAppPurchaseV2Attributes]
+
+// InAppPurchaseLocalizationsResponse is the response from localization endpoints.
+type InAppPurchaseLocalizationsResponse = Response[InAppPurchaseLocalizationAttributes]
+
+// InAppPurchasesResponse is the response from legacy in-app purchase list endpoints.
+type InAppPurchasesResponse = Response[InAppPurchaseAttributes]
+
+// IAPOption is a functional option for GetInAppPurchasesV2.
+type IAPOption func(*inAppPurchasesQuery)
+
+// IAPGetOption is a functional option for GetInAppPurchaseV2.
+type IAPGetOption func(*inAppPurchaseGetQuery)
+
+type inAppPurchasesQuery struct {
+	listQuery
+	includedFieldsQuery
+	productIDs          []string
+	names               []string
+	states              []string
+	types               []string
+	sort                []string
+	fields              []string
+	include             []string
+	versionFields       []string
+	nestedVersionsLimit int
+}
+
+type inAppPurchaseGetQuery struct {
+	includedFieldsQuery
+	fields              []string
+	include             []string
+	versionFields       []string
+	nestedVersionsLimit int
+}
+
+// WithIAPProductIDs filters in-app purchases by product ID.
+func WithIAPProductIDs(productIDs []string) IAPOption {
+	return func(q *inAppPurchasesQuery) {
+		q.productIDs = normalizeUniqueList(productIDs)
+	}
+}
+
+// WithIAPNames filters in-app purchases by current name.
+func WithIAPNames(names []string) IAPOption {
+	return func(q *inAppPurchasesQuery) {
+		q.names = normalizeUniqueList(names)
+	}
+}
+
+// WithIAPStates filters in-app purchases by state.
+func WithIAPStates(states []string) IAPOption {
+	return func(q *inAppPurchasesQuery) {
+		q.states = normalizeUniqueList(states)
+	}
+}
+
+// WithIAPTypes filters in-app purchases by type.
+func WithIAPTypes(types []string) IAPOption {
+	return func(q *inAppPurchasesQuery) {
+		q.types = normalizeUniqueList(types)
+	}
+}
+
+// WithIAPSort sets the in-app purchase sort expressions.
+func WithIAPSort(sort []string) IAPOption {
+	return func(q *inAppPurchasesQuery) {
+		q.sort = normalizeUniqueList(sort)
+	}
+}
+
+// WithIAPFields sets fields for returned in-app purchases.
+func WithIAPFields(fields []string) IAPOption {
+	return func(q *inAppPurchasesQuery) { q.fields = normalizeUniqueList(fields) }
+}
+
+// WithIAPInclude sets related resources to include for IAP list requests.
+func WithIAPInclude(include []string) IAPOption {
+	return func(q *inAppPurchasesQuery) { q.include = normalizeUniqueList(include) }
+}
+
+// WithIAPVersionFields sets fields for included in-app purchase versions.
+func WithIAPVersionFields(fields []string) IAPOption {
+	return func(q *inAppPurchasesQuery) { q.versionFields = normalizeUniqueList(fields) }
+}
+
+// WithIAPNestedVersionsLimit limits included versions.
+func WithIAPNestedVersionsLimit(limit int) IAPOption {
+	return func(q *inAppPurchasesQuery) {
+		if limit > 0 {
+			q.nestedVersionsLimit = limit
+		}
+	}
+}
+
+// WithIAPGetFields sets fields for a returned in-app purchase.
+func WithIAPGetFields(fields []string) IAPGetOption {
+	return func(q *inAppPurchaseGetQuery) { q.fields = normalizeUniqueList(fields) }
+}
+
+// WithIAPGetInclude sets related resources to include for an IAP detail request.
+func WithIAPGetInclude(include []string) IAPGetOption {
+	return func(q *inAppPurchaseGetQuery) { q.include = normalizeUniqueList(include) }
+}
+
+// WithIAPGetVersionFields sets fields for included versions on an IAP detail request.
+func WithIAPGetVersionFields(fields []string) IAPGetOption {
+	return func(q *inAppPurchaseGetQuery) { q.versionFields = normalizeUniqueList(fields) }
+}
+
+// WithIAPGetNestedVersionsLimit limits included versions on an IAP detail request.
+func WithIAPGetNestedVersionsLimit(limit int) IAPGetOption {
+	return func(q *inAppPurchaseGetQuery) {
+		if limit > 0 {
+			q.nestedVersionsLimit = limit
+		}
+	}
+}
+
+func buildInAppPurchasesQuery(query *inAppPurchasesQuery) string {
+	values := url.Values{}
+	addLimit(values, query.limit)
+	addCSV(values, "filter[productId]", query.productIDs)
+	addCSV(values, "filter[name]", query.names)
+	addCSV(values, "filter[state]", query.states)
+	addCSV(values, "filter[inAppPurchaseType]", query.types)
+	addCSV(values, "sort", query.sort)
+	addCSV(values, "fields[inAppPurchases]", query.fields)
+	addCSV(values, "include", query.include)
+	addCSV(values, "fields[inAppPurchaseVersions]", query.versionFields)
+	if query.nestedVersionsLimit > 0 {
+		values.Set("limit[versions]", strconv.Itoa(query.nestedVersionsLimit))
+	}
+	query.includedFields.AddTo(values)
+	return values.Encode()
+}
+
+func buildInAppPurchaseGetQuery(query *inAppPurchaseGetQuery) string {
+	values := url.Values{}
+	addCSV(values, "fields[inAppPurchases]", query.fields)
+	addCSV(values, "include", query.include)
+	addCSV(values, "fields[inAppPurchaseVersions]", query.versionFields)
+	if query.nestedVersionsLimit > 0 {
+		values.Set("limit[versions]", strconv.Itoa(query.nestedVersionsLimit))
+	}
+	query.includedFields.AddTo(values)
+	return values.Encode()
+}

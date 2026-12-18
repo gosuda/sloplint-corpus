@@ -1,0 +1,133 @@
+//go:build !js && !wasm
+
+package workflow
+
+import (
+	"strings"
+
+	"github.com/github/gh-aw/pkg/logger"
+)
+
+var dependabotEnginesLog = logger.New("workflow:dependabot_engines")
+
+// extractEnginePackages is manifest-only: engine installations must not change the
+// general npx validation surface. Existing command dependencies retain precedence.
+func (c *Compiler) extractEnginePackages(data *WorkflowData, ecosystem string) []string {
+	var packages []string
+	c.forEachManifestEngine(data, func(config *EngineConfig, def *EngineDefinition) {
+		packages = append(packages, c.extractMainEnginePackages(config, def, ecosystem)...)
+	})
+	return packages
+}
+
+func (c *Compiler) forEachManifestEngine(data *WorkflowData, visit func(*EngineConfig, *EngineDefinition)) {
+	if data == nil {
+		return
+	}
+	if data.Engine != nil {
+		visit(data.Engine, data.SelectedEngine())
+	}
+	if IsDetectionJobEnabled(data.SafeOutputs) && !data.SafeOutputs.ThreatDetection.EngineDisabled {
+		// Manifests are collected after the batch, outside any compile run.
+		engineID := c.getThreatDetectionEngineID(data)
+		dependabotEnginesLog.Printf("Including detection engine for manifest: engineID=%s", engineID)
+		config := bundledDetectorConfig(data, engineID)
+		c.resolveDetectorVersion(data, config)
+		visit(config, data.EngineDefinitions.ByID[engineID])
+	}
+}
+
+func (c *Compiler) resolveManifestEngine(engineID string, def *EngineDefinition) (string, *EngineDefinition) {
+	if engineID == "" {
+		return "", nil
+	}
+	if def == nil {
+		def = c.engineCatalog.Get(engineID)
+	}
+	runtimeID := engineID
+	if def != nil && def.RuntimeID != "" {
+		runtimeID = def.RuntimeID
+	} else if engine, err := c.engineRegistry.GetEngineByPrefix(engineID); err == nil {
+		runtimeID = engine.GetID()
+	}
+	dependabotEnginesLog.Printf("Resolved manifest runtime for engine: engineID=%s runtimeID=%s", engineID, runtimeID)
+	return runtimeID, def
+}
+
+func (c *Compiler) extractMainEnginePackages(config *EngineConfig, def *EngineDefinition, ecosystem string) []string {
+	runtimeID, def := c.resolveManifestEngine(config.ID, def)
+	var packages []string
+	if config.Command == "" {
+		install := c.engineInstallationForManifest(def, runtimeID)
+		if pkg := enginePackageForManifest(install, config, ecosystem); pkg != "" {
+			packages = append(packages, pkg)
+		}
+	}
+	// The frozen npm projects are inventoried separately, not re-resolved here.
+	if runtimeID == "copilot" && ecosystem != "npm" {
+		packages = append(packages, extractCopilotSDKPackages(config, ecosystem)...)
+	}
+	return packages
+}
+
+func (c *Compiler) engineInstallationForManifest(def *EngineDefinition, runtimeID string) *EngineInstallationDefinition {
+	if def != nil && def.Behaviors != nil {
+		return def.Behaviors.Installation
+	}
+	// Copilot is downloaded as a release binary, but its npm package
+	// represents the same CLI release for dependency alerts.
+	name := builtinEngineNpmPackage(runtimeID)
+	if name == "" {
+		return nil
+	}
+	return &EngineInstallationDefinition{
+		PackageManager: "npm", PackageName: name,
+		Version: engineInstallVersion(runtimeID, nil, c.engineRegistry),
+	}
+}
+
+func enginePackageForManifest(install *EngineInstallationDefinition, config *EngineConfig, ecosystem string) string {
+	if install == nil || install.PackageManager != ecosystem || install.PackageName == "" {
+		return ""
+	}
+	version := install.Version
+	if config != nil && config.Version != "" {
+		version = config.Version
+	}
+	if strings.Contains(install.PackageName+version, "${{") {
+		return ""
+	}
+	separator := "@"
+	switch ecosystem {
+	case "npm", "go":
+	case "pip":
+		separator = "=="
+	default:
+		return ""
+	}
+	if version == "" {
+		return install.PackageName
+	}
+	return install.PackageName + separator + version
+}
+
+func extractCopilotSDKPackages(data *EngineConfig, ecosystem string) []string {
+	// Reuse SDK installation selection (including inline/language drivers).
+	// engine.version controls the CLI, not the independently pinned SDK.
+	spec := selectCopilotSDKInstallSpec(data)
+	switch ecosystem {
+	case "pip":
+		// The SDK command has a --target argument, which the general
+		// pip extractor does not distinguish from a package.
+		var packages []string
+		for token := range strings.FieldsSeq(spec.command) {
+			if strings.HasPrefix(token, "github-copilot-sdk==") {
+				packages = append(packages, token)
+			}
+		}
+		return packages
+	case "go":
+		return extractGoFromCommands(spec.command)
+	}
+	return nil
+}

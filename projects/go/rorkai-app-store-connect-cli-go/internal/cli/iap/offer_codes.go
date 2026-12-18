@@ -1,0 +1,273 @@
+package iap
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"strings"
+
+	"github.com/peterbourgon/ff/v3/ffcli"
+
+	"github.com/rudrankriyam/App-Store-Connect-CLI/internal/asc"
+	"github.com/rudrankriyam/App-Store-Connect-CLI/internal/cli/shared"
+)
+
+var defaultOfferCodeEligibilities = []string{
+	"NON_SPENDER",
+	"ACTIVE_SPENDER",
+	"CHURNED_SPENDER",
+}
+
+// newIAPOfferCodesCommand returns the offer codes command group.
+func newIAPOfferCodesCommand(d *shared.Deps) *ffcli.Command {
+	return shared.NewGroupCommand(d, shared.GroupHelp{
+		Name:       "offer-codes",
+		ShortUsage: "asc iap offer-codes <subcommand> [flags]",
+		ShortHelp:  "Manage in-app purchase offer codes.",
+		LongHelp: `Manage in-app purchase offer codes.
+
+Examples:
+  asc iap offer-codes list --iap-id "IAP_ID"
+  asc iap offer-codes view --offer-code-id "CODE_ID"
+  asc iap offer-codes create --iap-id "IAP_ID" --name "SPRING" --prices "USA:PRICE_POINT_ID"
+  asc iap offer-codes update --offer-code-id "CODE_ID" --active true`,
+	},
+		newIAPOfferCodesListCommand(d),
+		newIAPOfferCodesGetCommand(d),
+		newIAPOfferCodesCreateCommand(d),
+		newIAPOfferCodesUpdateCommand(d),
+		newIAPOfferCodesCustomCodesCommand(d),
+		newIAPOfferCodesOneTimeCodesCommand(d),
+		newIAPOfferCodesPricesCommand(d),
+	)
+}
+
+// newIAPOfferCodesListCommand returns the offer codes list subcommand.
+func newIAPOfferCodesListCommand(d *shared.Deps) *ffcli.Command {
+	fs := d.NewFlagSet("offer-codes list", flag.ExitOnError)
+
+	appID := addIAPLookupAppFlag(fs)
+	iapID := shared.BindResourceIDFlag(fs, "iap-id", "inAppPurchases", "In-app purchase ID, product ID, or exact current name")
+	limit := fs.Int("limit", 0, shared.LimitFlagUsage(200))
+	next := fs.String("next", "", shared.NextFlagUsage)
+	paginate := fs.Bool("paginate", false, shared.PaginateFlagUsage)
+	output := d.BindOutputFlags(fs)
+
+	return &ffcli.Command{
+		Name:       "list",
+		ShortUsage: "asc iap offer-codes list --iap-id \"IAP_ID\"",
+		ShortHelp:  "List offer codes for an in-app purchase.",
+		LongHelp: `List offer codes for an in-app purchase.
+
+Examples:
+  asc iap offer-codes list --iap-id "IAP_ID"
+  asc iap offer-codes list --iap-id "IAP_ID" --paginate`,
+		FlagSet:   fs,
+		UsageFunc: d.DefaultUsageFunc,
+		Exec: func(ctx context.Context, args []string) error {
+			if err := d.ValidatePaginationFlags(ctx, fs, "iap offer-codes list", 200); err != nil {
+				return err
+			}
+
+			iapValue := strings.TrimSpace(*iapID)
+			if iapValue == "" && strings.TrimSpace(*next) == "" {
+				return d.RequiredFlag("--iap-id")
+			}
+
+			client, err := d.Client()
+			if err != nil {
+				return fmt.Errorf("iap offer-codes list: %w", err)
+			}
+
+			if iapValue != "" && strings.TrimSpace(*next) == "" {
+				iapValue, err = resolveIAPLookupIDWithTimeout(ctx, d, client, *appID, iapValue)
+				if err != nil {
+					return err
+				}
+			}
+
+			requestCtx, cancel := d.Timeout(ctx)
+			defer cancel()
+
+			opts := []asc.IAPOfferCodesOption{
+				asc.Limit[asc.IAPOfferCodesOption](*limit),
+				asc.NextURL[asc.IAPOfferCodesOption](*next),
+			}
+
+			if *paginate {
+				paginateOpts := append(opts, asc.Limit[asc.IAPOfferCodesOption](200))
+				firstPage, err := client.GetInAppPurchaseOfferCodes(requestCtx, iapValue, paginateOpts...)
+				if err != nil {
+					return fmt.Errorf("iap offer-codes list: failed to fetch: %w", err)
+				}
+
+				resp, err := asc.PaginateAll(requestCtx, firstPage, func(ctx context.Context, nextURL string) (asc.PaginatedResponse, error) {
+					return client.GetInAppPurchaseOfferCodes(ctx, iapValue, asc.NextURL[asc.IAPOfferCodesOption](nextURL))
+				})
+				if err != nil {
+					return fmt.Errorf("iap offer-codes list: %w", err)
+				}
+
+				return d.PrintOutput(resp, *output.Output, *output.Pretty)
+			}
+
+			resp, err := client.GetInAppPurchaseOfferCodes(requestCtx, iapValue, opts...)
+			if err != nil {
+				return fmt.Errorf("iap offer-codes list: failed to fetch: %w", err)
+			}
+
+			return d.PrintOutput(resp, *output.Output, *output.Pretty)
+		},
+	}
+}
+
+// newIAPOfferCodesGetCommand returns the offer codes get subcommand.
+func newIAPOfferCodesGetCommand(d *shared.Deps) *ffcli.Command {
+	return shared.BuildIDGetCommand(shared.IDGetCommandConfig{
+		Deps:        d,
+		FlagSetName: "offer-codes view",
+		Name:        "view",
+		ShortUsage:  "asc iap offer-codes view --offer-code-id \"CODE_ID\"",
+		ShortHelp:   "View an offer code by ID.",
+		LongHelp: `View an offer code by ID.
+
+Examples:
+  asc iap offer-codes view --offer-code-id "CODE_ID"`,
+		IDFlag:       "offer-code-id",
+		IDUsage:      "Offer code ID",
+		IDType:       "inAppPurchaseOfferCodes",
+		NotFoundHint: "List the in-app purchase's offer codes with asc iap offer-codes list --iap-id IAP_ID --paginate --output json and use a data[].id.",
+		Fetch: func(ctx context.Context, client *asc.Client, id string) (any, error) {
+			return client.GetInAppPurchaseOfferCode(ctx, id)
+		},
+	})
+}
+
+// newIAPOfferCodesCreateCommand returns the offer codes create subcommand.
+func newIAPOfferCodesCreateCommand(d *shared.Deps) *ffcli.Command {
+	fs := d.NewFlagSet("offer-codes create", flag.ExitOnError)
+
+	appID := addIAPLookupAppFlag(fs)
+	iapID := shared.BindResourceIDFlag(fs, "iap-id", "inAppPurchases", "In-app purchase ID, product ID, or exact current name")
+	name := fs.String("name", "", "Offer code name")
+	eligibilities := fs.String("eligibilities", "", "Customer eligibilities (comma-separated)")
+	prices := fs.String("prices", "", "Prices: TERRITORY:PRICE_POINT_ID or TERRITORY:FREE entries (territory accepts alpha-2, alpha-3, or exact English country name)")
+	output := d.BindOutputFlags(fs)
+
+	return &ffcli.Command{
+		Name:       "create",
+		ShortUsage: "asc iap offer-codes create --iap-id \"IAP_ID\" --name \"SPRING\" --prices \"US:PRICE_POINT_ID\"",
+		ShortHelp:  "Create an offer code.",
+		LongHelp: `Create an offer code.
+
+Examples:
+  asc iap offer-codes create --iap-id "IAP_ID" --name "SPRING" --prices "US:PRICE_POINT_ID"
+  asc iap offer-codes create --iap-id "IAP_ID" --name "GIFT" --prices "US:FREE,CA:FREE"
+  asc iap offer-codes create --iap-id "IAP_ID" --name "SPRING" --eligibilities "NON_SPENDER" --prices "France:PRICE_POINT_ID"`,
+		FlagSet:   fs,
+		UsageFunc: d.DefaultUsageFunc,
+		Exec: func(ctx context.Context, args []string) error {
+			iapValue := strings.TrimSpace(*iapID)
+			if iapValue == "" {
+				return d.RequiredFlag("--iap-id")
+			}
+
+			nameValue := strings.TrimSpace(*name)
+			if nameValue == "" {
+				return d.RequiredFlag("--name")
+			}
+
+			parsedEligibilities, err := parseOfferCodeEligibilities(*eligibilities)
+			if err != nil {
+				fmt.Fprintln(d.IO.ErrOut, "Error:", err.Error())
+				return flag.ErrHelp
+			}
+			if len(parsedEligibilities) == 0 {
+				parsedEligibilities = defaultOfferCodeEligibilities
+			}
+
+			priceEntries, err := parseOfferCodePrices(*prices)
+			if err != nil {
+				fmt.Fprintln(d.IO.ErrOut, "Error:", err.Error())
+				return flag.ErrHelp
+			}
+			if len(priceEntries) == 0 {
+				return d.RequiredFlag("--prices")
+			}
+
+			client, err := d.Client()
+			if err != nil {
+				return fmt.Errorf("iap offer-codes create: %w", err)
+			}
+
+			iapValue, err = resolveIAPLookupIDWithTimeout(ctx, d, client, *appID, iapValue)
+			if err != nil {
+				return err
+			}
+
+			requestCtx, cancel := d.Timeout(ctx)
+			defer cancel()
+
+			resp, err := client.CreateInAppPurchaseOfferCode(requestCtx, iapValue, asc.InAppPurchaseOfferCodeCreateAttributes{
+				Name:                  nameValue,
+				CustomerEligibilities: parsedEligibilities,
+				Prices:                priceEntries,
+			})
+			if err != nil {
+				return fmt.Errorf("iap offer-codes create: failed to create: %w", err)
+			}
+
+			return d.PrintOutput(resp, *output.Output, *output.Pretty)
+		},
+	}
+}
+
+// newIAPOfferCodesUpdateCommand returns the offer codes update subcommand.
+func newIAPOfferCodesUpdateCommand(d *shared.Deps) *ffcli.Command {
+	fs := d.NewFlagSet("offer-codes update", flag.ExitOnError)
+
+	offerCodeID := shared.BindResourceIDFlag(fs, "offer-code-id", "inAppPurchaseOfferCodes", "Offer code ID")
+	var active shared.OptionalBool
+	fs.Var(&active, "active", "Set active status: true or false")
+	output := d.BindOutputFlags(fs)
+
+	return &ffcli.Command{
+		Name:       "update",
+		ShortUsage: "asc iap offer-codes update --offer-code-id \"CODE_ID\" --active true",
+		ShortHelp:  "Update an offer code.",
+		LongHelp: `Update an offer code.
+
+Examples:
+  asc iap offer-codes update --offer-code-id "CODE_ID" --active true`,
+		FlagSet:   fs,
+		UsageFunc: d.DefaultUsageFunc,
+		Exec: func(ctx context.Context, args []string) error {
+			offerCodeValue := strings.TrimSpace(*offerCodeID)
+			if offerCodeValue == "" {
+				return d.RequiredFlag("--offer-code-id")
+			}
+			if !active.IsSet() {
+				fmt.Fprintln(d.IO.ErrOut, "Error: --active is required (true or false)")
+				return shared.MissingRequiredUsageError("--active")
+			}
+
+			client, err := d.Client()
+			if err != nil {
+				return fmt.Errorf("iap offer-codes update: %w", err)
+			}
+
+			requestCtx, cancel := d.Timeout(ctx)
+			defer cancel()
+
+			value := active.Value()
+			resp, err := client.UpdateInAppPurchaseOfferCode(requestCtx, offerCodeValue, asc.InAppPurchaseOfferCodeUpdateAttributes{
+				Active: &value,
+			})
+			if err != nil {
+				return fmt.Errorf("iap offer-codes update: failed to update: %w", err)
+			}
+
+			return d.PrintOutput(resp, *output.Output, *output.Pretty)
+		},
+	}
+}

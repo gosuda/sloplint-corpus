@@ -1,0 +1,320 @@
+// Package workflow provides MCP gateway configuration management for agentic workflows.
+//
+// # MCP Gateway Configuration
+//
+// The MCP gateway acts as a proxy between AI engines and MCP servers, providing
+// protocol translation, connection management, and security features. This file
+// handles the configuration and setup of the MCP gateway for workflow execution.
+//
+// Key responsibilities:
+//   - Setting default MCP gateway container and version
+//   - Ensuring gateway configuration exists with sensible defaults
+//   - Building gateway configuration for MCP config files
+//   - Managing gateway port, domain, and agent ID settings
+//
+// The gateway configuration includes:
+//   - Container image and version (defaults to github/gh-aw-mcpg)
+//   - Network port (default: 8080)
+//   - Domain for gateway access (localhost or host.docker.internal)
+//   - Agent/session identifier for authentication
+//   - Volume mounts for workspace and temporary directories
+//
+// Configuration flow:
+//  1. ensureDefaultMCPGatewayConfig: Sets defaults if not provided
+//  2. buildMCPGatewayConfig: Builds gateway config for MCP files
+//  3. isSandboxDisabled: Checks if sandbox features are disabled
+//
+// When sandbox is disabled (sandbox: false), the gateway is skipped entirely
+// and MCP servers communicate directly without the gateway proxy.
+//
+// Related files:
+//   - mcp_gateway_constants.go: Gateway version and container constants
+//   - mcp_setup_generator.go: Setup step generation with gateway startup
+//   - mcp_renderer.go: YAML rendering for MCP configurations
+//
+// Example gateway configuration:
+//
+//	sandbox:
+//	  mcp:
+//	    container: github/gh-aw-mcpg
+//	    version: v0.0.12
+//	    port: 8080
+//	    domain: host.docker.internal
+//	    mounts:
+//	      - /opt:/opt:ro
+//	      - /tmp:/tmp:rw
+package workflow
+
+import (
+	"slices"
+	"time"
+
+	"github.com/github/gh-aw/pkg/constants"
+	"github.com/github/gh-aw/pkg/logger"
+	"github.com/github/gh-aw/pkg/workflow/feature/sandbox"
+)
+
+var mcpGatewayConfigLog = logger.New("workflow:mcp_gateway_config")
+
+const safeOutputsMount = "${RUNNER_TEMP}/gh-aw/safeoutputs:${RUNNER_TEMP}/gh-aw/safeoutputs:rw"
+
+func defaultMCPGatewayVersionForWorkflow(workflowData engineInput) string {
+	defaultVersion := string(constants.DefaultMCPGatewayVersion)
+	if enclaveDynamicRepositoryPolicyEnabled(workflowData) &&
+		!versionAtLeast(defaultVersion, defaultVersion, string(constants.MCPGDynamicRepositoryDelegationMinVersion)) {
+		return string(constants.MCPGDynamicRepositoryDelegationMinVersion)
+	}
+	return defaultVersion
+}
+
+func effectiveMCPGatewayVersion(input engineInput) string {
+	workflowData := engineSettings(input)
+	if workflowData != nil &&
+		workflowData.Sandbox().MCP != nil &&
+		workflowData.Sandbox().MCP.Version != "" {
+		return workflowData.Sandbox().MCP.Version
+	}
+	return defaultMCPGatewayVersionForWorkflow(workflowData)
+}
+
+func primaryGitHubMCPEnabled(workflowData *WorkflowData) bool {
+	if workflowData == nil {
+		return false
+	}
+	return workflowData.EffectiveTools().GitHub != nil && !isGitHubCLIModeEnabled(workflowData)
+}
+
+func githubBackendIsDynamicDelegationOnly(workflowData *WorkflowData) bool {
+	return enclaveDynamicRepositoryPolicyEnabled(workflowData) && !primaryGitHubMCPEnabled(workflowData)
+}
+
+// resolvedMCPGatewaySandbox returns workflowData's sandbox configuration with
+// mandatory MCP gateway defaults filled in, without mutating workflowData.
+func resolvedMCPGatewaySandbox(workflowData *WorkflowData) SandboxConfig {
+	if workflowData == nil {
+		return SandboxConfig{}
+	}
+
+	if workflowData.Sandbox.MCP == nil {
+		mcpGatewayConfigLog.Print("No MCP gateway configuration found, setting default configuration")
+	} else if len(workflowData.Sandbox.MCP.Mounts) == 0 {
+		mcpGatewayConfigLog.Print("Setting default gateway mounts")
+	}
+	if workflowData.Sandbox.MCP == nil || workflowData.Sandbox.MCP.PayloadDir == "" {
+		mcpGatewayConfigLog.Print("Setting default gateway payloadDir")
+	}
+
+	var extraMounts []string
+	if workflowData.SafeOutputs != nil && workflowData.SafeOutputs.UploadAssets != nil {
+		extraMounts = append(extraMounts, safeOutputsMount)
+	}
+	if usesArcDindSafeOutputsExchange(workflowData) {
+		// Make the daemon-shared source visible at the same path to the gateway.
+		// The gateway uses its configured mounts to build the host-path allowlist.
+		extraMounts = append(extraMounts, arcDindSafeOutputsExchangeDir+":"+arcDindSafeOutputsExchangeDir+":rw")
+	}
+	return sandboxWithGatewayDefaults(workflowEngineSettings(workflowData), extraMounts...)
+}
+
+// ensureDefaultMCPGatewayConfig ensures MCP gateway has default configuration if not provided
+// The MCP gateway is mandatory and defaults to github/gh-aw-mcpg
+func ensureDefaultMCPGatewayConfig(workflowData *WorkflowData) {
+	if workflowData == nil {
+		return
+	}
+	workflowData.Sandbox = resolvedMCPGatewaySandbox(workflowData)
+}
+
+func sandboxWithGatewayDefaults(workflowData *EngineRun, extraMounts ...string) SandboxConfig {
+	defaults := sandbox.MCPConfig{
+		Container: constants.DefaultMCPGatewayContainer,
+		Version:   defaultMCPGatewayVersionForWorkflow(workflowData),
+		Port:      int(DefaultMCPGatewayPort),
+		Mounts: []string{
+			"/opt:/opt:ro",
+			"/tmp:/tmp:rw",
+			"${GITHUB_WORKSPACE}:${GITHUB_WORKSPACE}:rw",
+			safeOutputsMount,
+		},
+		PayloadDir: constants.DefaultMCPGatewayPayloadDir,
+	}
+
+	return workflowData.Sandbox().WithMCPDefaults(defaults, extraMounts...)
+}
+
+// buildMCPGatewayConfig builds the gateway configuration for inclusion in MCP config files
+// Per MCP Gateway Specification v1.0.0 section 4.1.3, the gateway section is required with port and domain
+// Returns nil if sandbox is disabled (sandbox: false) to skip gateway completely
+func buildMCPGatewayConfig(workflowData *WorkflowData) *MCPGatewayRuntimeConfig { //nolint:largefunc // Existing gateway config assembly keeps related defaults in one place.
+	if workflowData == nil {
+		return nil
+	}
+
+	// If sandbox is disabled, skip gateway configuration entirely
+	if isSandboxDisabled(workflowData) {
+		mcpGatewayConfigLog.Print("Sandbox disabled, skipping MCP gateway configuration")
+		return nil
+	}
+	mcpGatewayConfigLog.Print("Building MCP gateway configuration")
+
+	run := workflowEngineSettings(workflowData).WithGatewaySandbox(resolvedMCPGatewaySandbox(workflowData))
+	return gatewayRuntimeConfig(run, workflowData)
+}
+
+func gatewayRuntimeConfig(run *EngineRun, workflowData *WorkflowData) *MCPGatewayRuntimeConfig {
+	mcpCfg := run.Sandbox().MCP
+
+	// Get payload size threshold (use default if not configured)
+	payloadSizeThreshold := mcpCfg.PayloadSizeThreshold
+	if payloadSizeThreshold == 0 {
+		payloadSizeThreshold = constants.DefaultMCPGatewayPayloadSizeThreshold
+	}
+
+	// Return gateway config with required fields populated
+	// Use ${...} syntax for environment variable references that will be resolved by the gateway at runtime
+	// Per MCP Gateway Specification v1.0.0 section 4.2, variable expressions use "${VARIABLE_NAME}" syntax
+	//
+	// OTLPEndpoint and OTLPHeaders are read from the observability slice adapter.
+	// These compile-time values (including GitHub Actions expressions such as ${{ secrets.X }})
+	// are written directly into the gateway config JSON.
+	//
+	// SessionTimeout comes from engine.mcp.session-timeout in frontmatter (via EngineConfig).
+	// ToolTimeout comes from engine.mcp.tool-timeout in frontmatter (via EngineConfig).
+	var sessionTimeout, toolTimeout string
+	if run.EngineConfig() != nil {
+		sessionTimeout = run.EngineConfig().MCPSessionTimeout
+		toolTimeout = run.EngineConfig().MCPToolTimeout
+	}
+
+	// Compute startupTimeout from tools.startup-timeout (integer seconds) or fall back to
+	// constants.DefaultMCPStartupTimeout (120s). Always emitted so that MCP Gateway's
+	// built-in 30-second default cannot silently evict a safeoutputs backend that starts
+	// slightly late. GitHub Actions expressions (non-numeric strings) fall back to the default.
+	startupTimeout := int(constants.DefaultMCPStartupTimeout / time.Second)
+	if run.ToolsStartupTimeout() != "" {
+		if n := templatableIntValue(new(run.ToolsStartupTimeout())); n > 0 {
+			startupTimeout = n
+		}
+	}
+
+	// Derive ForcePublicRepos and SinkVisibilityExemptServers from tools.github.private-to-public-flows.
+	var forcePublicRepos *bool
+	var sinkVisibilityExemptServers []string
+	if github := run.EffectiveTools().GitHub; github != nil {
+		switch v := github.PrivateToPublicFlows.(type) {
+		case string:
+			if v == "allow" {
+				// Blanket opt-out: disable the runtime public-repos override.
+				falseVal := false
+				forcePublicRepos = &falseVal
+			}
+		case []string:
+			if len(v) > 0 {
+				sinkVisibilityExemptServers = v
+			}
+		}
+	}
+
+	// A static GitHub agent enclave is the mechanism that makes private-to-public
+	// disclosure safe: reads happen inside an isolated executor and are bounded by the
+	// sensitivity ledger, max-output-bytes and max-invocations. When the GitHub MCP
+	// server is rendered solely to serve that enclave identity, the gateway's runtime
+	// forcePublicRepos override would rewrite the enclave's allow-only scope to
+	// repos="public" in a public repository, silently discarding the configured
+	// allowed-repos and leaving the enclave with nothing to read. Disable the override
+	// for that case: the primary agent has no GitHub read path at all here, and every
+	// write-sink guard policy emitted for this configuration carries an explicit
+	// sink-visibility, so safe-outputs enforcement is unaffected.
+	if forcePublicRepos == nil && githubBackendIsStaticEnclaveDelegationOnly(workflowData) {
+		falseVal := false
+		forcePublicRepos = &falseVal
+	}
+
+	primaryOTLP := observabilityPrimaryEndpoint(workflowData)
+
+	config := &MCPGatewayRuntimeConfig{
+		Port:                        int(DefaultMCPGatewayPort),   // Will be formatted as "${MCP_GATEWAY_PORT}" in renderer
+		Domain:                      "${MCP_GATEWAY_DOMAIN}",      // Gateway variable expression
+		AgentID:                     "${MCP_GATEWAY_AGENT_ID}",    // Gateway variable expression
+		PayloadDir:                  "${MCP_GATEWAY_PAYLOAD_DIR}", // Gateway variable expression for payload directory
+		PayloadPathPrefix:           mcpCfg.PayloadPathPrefix,     // Optional path prefix for agent containers
+		PayloadSizeThreshold:        payloadSizeThreshold,         // Size threshold in bytes
+		TrustedBots:                 mcpCfg.TrustedBots,           // Additional trusted bot identities from frontmatter
+		KeepaliveInterval:           mcpCfg.KeepaliveInterval,     // Keepalive interval from frontmatter (0=default, -1=disabled, >0=custom)
+		SessionTimeout:              sessionTimeout,               // Session timeout from engine.mcp.session-timeout (empty = gateway default 6h)
+		ToolTimeout:                 toolTimeout,                  // Tool timeout from engine.mcp.tool-timeout (empty = gateway built-in default 60s)
+		StartupTimeout:              startupTimeout,               // Startup timeout in seconds; always set (default: 120s to override gateway's built-in 30s)
+		ForcePublicRepos:            forcePublicRepos,             // nil = default (true); &false = disable runtime public-repos override
+		SinkVisibilityExemptServers: sinkVisibilityExemptServers,  // Server IDs exempt from default sink-visibility enforcement
+		// OTLPEndpoint and OTLPHeaders come from the resolved observability slice
+		// (including imports and enterprise defaults) through its compiler adapter.
+		OTLPEndpoint: primaryOTLP.URL,
+		OTLPHeaders:  primaryOTLP.Headers,
+	}
+	if enclaveGitHubDelegationEnabled(workflowData) {
+		manifestServers := manifestInventory(workflowData)
+		primaryServers := make([]string, 0, len(manifestServers))
+		for _, server := range manifestServers {
+			primaryServers = append(primaryServers, server.Name)
+		}
+		primaryGitHubEnabled := primaryGitHubMCPEnabled(workflowData)
+		// Dynamic repository delegation keeps the GitHub backend registered so
+		// mcpg-issued delegated identities can reach it, but the primary agent
+		// identity must not gain GitHub MCP access merely because a dynamic
+		// enclave is configured; it requires a separate top-level tools.github.
+		if !primaryGitHubEnabled {
+			for i, server := range primaryServers {
+				if server == "github" {
+					primaryServers = append(primaryServers[:i], primaryServers[i+1:]...)
+					break
+				}
+			}
+		}
+		slices.Sort(primaryServers)
+		config.AgentID = ""
+		config.AgentIDs = []string{"${MCP_GATEWAY_AGENT_ID}"}
+		config.AgentPolicies = map[string]MCPGatewayAgentPolicy{
+			"${MCP_GATEWAY_AGENT_ID}": {Servers: primaryServers},
+		}
+		if enclaveGitHubIssuesEnabled(workflowData) {
+			config.AgentIDs = append(config.AgentIDs, "${AWF_ENCLAVE_GITHUB_MCP_AGENT_ID}")
+			config.AgentPolicies["${AWF_ENCLAVE_GITHUB_MCP_AGENT_ID}"] = enclaveGitHubMCPAgentPolicy(workflowData)
+		}
+		if primaryGitHubEnabled {
+			tools, _ := collectGitHubMCPManifestTools(workflowData.EffectiveTools().GitHub.ToMap())
+			config.AgentPolicies["${MCP_GATEWAY_AGENT_ID}"] = MCPGatewayAgentPolicy{
+				Servers: primaryServers,
+				Tools:   map[string][]string{"github": tools},
+			}
+		}
+		// Dynamic repository delegation is bootstrapped entirely through the five
+		// MCP_GATEWAY_DELEGATION_* environment variables set up in
+		// generateMCPGatewaySetup and forwarded via appendMCPGatewayConditionalEnvFlags.
+		// The gateway's strict-stdin config schema does not accept a
+		// "delegationControllers" field, so no value is emitted here.
+	}
+	return config
+}
+
+// isSandboxDisabled checks if sandbox features are completely disabled (sandbox: false)
+// This function is DEPRECATED and will return false now since top-level sandbox: false is no longer supported.
+// Use isAgentSandboxDisabled() to check if the agent sandbox is disabled.
+func isSandboxDisabled(workflowData *WorkflowData) bool {
+	// Top-level sandbox: false is no longer supported, so this always returns false
+	// The MCP gateway is always enabled
+	return false
+}
+
+// isAgentSandboxDisabled checks if the agent sandbox (firewall) is explicitly disabled
+// via sandbox.agent: false. This disables the agent firewall but keeps the MCP gateway enabled.
+func isAgentSandboxDisabled(workflowData *WorkflowData) bool {
+	if workflowData == nil {
+		return false
+	}
+	// Check if agent sandbox was explicitly disabled via sandbox.agent: false
+	disabled := workflowData.Sandbox.AgentDisabled()
+	if disabled {
+		mcpGatewayConfigLog.Print("Agent sandbox (firewall) is explicitly disabled via sandbox.agent: false")
+	}
+	return disabled
+}

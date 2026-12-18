@@ -1,0 +1,170 @@
+(** Shared catch, Summary check, and live rolling auto-calibration builder for
+    {!Wild_rng} and {!Static_rng}.
+
+    Recomputes targets on subsequent attempts, reads Summary Page 1 & Page 2 on
+    Switch misses (including fast throw-only catch with [cal_ball_row] on visual
+    misses), updates rolling offsets via {!Frlg_rng.Rolling_calibrator}, and
+    skips parity-locked [(seed, advance)] targets. *)
+
+val capture_steps :
+  log:(string -> unit) ->
+  ?show_counters:(Wire.Watch.counter list -> unit) ->
+  find_encounter:(unit -> bool) ->
+  Capture_plan.t ->
+  Capture.game_steps
+(** {!Capture_steps} wired with [find_encounter], [watch.counters], and no flee.
+*)
+
+val legacy_catch :
+  log:(string -> unit) ->
+  ?show_counters:(Wire.Watch.counter list -> unit) ->
+  find_encounter:(unit -> bool) ->
+  Capture_plan.t ->
+  party:int ->
+  Capture.result
+(** Runs {!Capture.run} under {!Frlg_battle.Battle_look.probes} with
+    [find_encounter] and no flee. *)
+
+val keep_shiny_frame : log:(string -> unit) -> species:string -> string -> unit
+(** [keep_shiny_frame ~log ~species moment] keeps the frame now for good as the
+    run folder's [kept-shiny-<species>-<moment>-<n>.png]
+    ({!Effects.keep_run_frame}: run.json lists it, the disk cleanup keeps the
+    folder) and logs its path; nothing outside a run folder. *)
+
+val keep_if_shiny :
+  log:(string -> unit) ->
+  species:string ->
+  Frlg_readers.Shiny_encounter_reader.reading ->
+  Frlg_readers.Shiny_encounter_reader.reading
+(** The battle intro's reading, as it is, after keeping the frame of a [Shiny]
+    verdict ({!keep_shiny_frame}, moment ["encounter"]). *)
+
+type policy = Pokemon_catch.Catch_state.policy
+(** A catch policy. *)
+
+val make_policy_catch :
+  log:(string -> unit) ->
+  reset_mode:Rng_reset.mode ->
+  species:string ->
+  find_encounter:(unit -> bool) ->
+  visual_shiny_check:bool ->
+  on_miss:(party:int -> unit) ->
+  config:Battle_catch_steps.config ->
+  adapt:(unit -> policy -> policy) ->
+  policy:policy ->
+  Wild_rng.policy_catch_steps
+(** {!Wild_rng.policy_catch_steps} from a battle starter, an optional shiny
+    detector ({!keep_if_shiny}) and the policy as [adapt ()] makes it at each
+    battle; a shiny stuck in the dialogs is handed over
+    ({!Rng_reset.hand_over}). *)
+
+val ball_row_catch :
+  ball_row:int ->
+  Battle_catch_steps.config * policy ->
+  Battle_catch_steps.config * policy
+(** The catch with its balls thrown from [ball_row] of the Poké Balls pocket,
+    whatever they are, and named ["row N's ball"] in the log. *)
+
+val policy_catch_for :
+  log:(string -> unit) ->
+  ?reset_mode:Rng_reset.mode ->
+  find_encounter:(unit -> bool) ->
+  ?on_miss:(party:int -> unit) ->
+  ?adapt:(unit -> policy -> policy) ->
+  ?shiny_ball_row:int ->
+  catch_mode:Wild_rng_plan.catch_mode ->
+  visual_shiny_check:bool ->
+  Capture_plan.t ->
+  Wild_rng.policy_catch_steps option
+(** Selects {!Wild_rng.policy_catch_steps} or [None] (legacy throw-only) from
+    [catch_mode] and [visual_shiny_check]; [adapt] as {!make_policy_catch}. With
+    [shiny_ball_row], the catch of an intro that may be shiny throws from that
+    row ({!ball_row_catch}). *)
+
+val check_summary :
+  log:(string -> unit) ->
+  species:string ->
+  slot:int ->
+  read_miss:bool ->
+  [ `Shiny | `Not_shiny of Rng_miss_calibration.summary_miss option ]
+(** From the overworld: opens [slot]'s Summary Page 1, checks the shiny star
+    (keeping the frame of a shown star, {!keep_shiny_frame}, moment ["summary"],
+    named for [species]), and optionally reads Page 1 & Page 2 stats on a miss.
+*)
+
+type rng_target = {
+  seed : int;  (** Target 16-bit initial seed. *)
+  table_delay_ms : int;  (** Seed table delay in ms for [seed]. *)
+  advance : int;  (** Target RNG advance. *)
+  timings : Frlg_rng.Rng_timings.t;  (** Computed waits for this target. *)
+  description : string;  (** Human-readable target description for logs. *)
+  adapt_policy : policy -> policy;
+      (** How this target's foe changes the catch policy (its chip plan, when
+          the foe's stats are known); [Fun.id] otherwise. *)
+}
+(** Common target projection shared by wild and static RNG auto-calibration. *)
+
+type spec = {
+  prefix : string;  (** Log prefix, e.g. ["Wild RNG"] or ["Static RNG"]. *)
+  is_switch : bool;
+      (** When [true], enables the calibration catch of a visual miss, Summary
+          miss reading, and parity-lock target skipping. *)
+  total_attempts : int;  (** Total attempt budget shown in attempt logs. *)
+  cal_ball_row : int;
+      (** 0-based Poké Balls pocket row thrown on visual miss calibration. *)
+  capture : Capture_plan.t;  (** Capture target, ball, and ball budget. *)
+  catch_mode : Wild_rng_plan.catch_mode;  (** Catch strategy. *)
+  visual_shiny_check : bool;  (** Whether battle-intro shiny detection runs. *)
+  initial_boot_offset_ms : int;  (** Starting boot timing offset in ms. *)
+  initial_ingame_offset : int;
+      (** Starting in-game advance offset; on the Switch its odd parity is the
+          starting CSF offset (one frame), which the calibrator's half-frame
+          bumps then move. *)
+  calibration_catch :
+    species:(unit -> string option) -> Pokemon_catch.Catch_state.policy option;
+      (** How a visual miss is caught for its Summary ([species] reads the foe):
+          throw-only, or Spore first with a Spore user. [None] leaves it
+          uncaught and sets its target aside, unlike the fork (which keeps one
+          target): an unchanged aim lands on the same uncaught state again. *)
+  initial_target : rng_target;  (** Target for attempt 1. *)
+  find_target :
+    boot_offset_ms:int ->
+    ingame_offset:int ->
+    csf_offset:float ->
+    exclude_targets:(int * int) list ->
+    (rng_target, string) result;
+      (** Recomputes the next target after an offset update or parity skip. *)
+  find_encounter : Frlg_rng.Rng_timings.t -> unit -> bool;
+      (** Hard-resets, submits blind presses, and waits for battle. *)
+  reset_mode : Rng_reset.mode;
+      (** How the game resets, and where a caught shiny stuck in its dialogs is
+          handed over ({!Rng_reset.hand_over}). *)
+  calibrate_miss :
+    label:string ->
+    slot:int ->
+    target:rng_target ->
+    calibrator:Frlg_rng.Rolling_calibrator.t ->
+    used_boot_offset_ms:int ->
+    used_ingame_offset:int ->
+    used_csf_offset:float ->
+    Rng_miss_calibration.summary_miss ->
+    Frlg_rng.Rolling_calibrator.t * Frlg_rng.Rolling_calibrator.estimate option;
+      (** Calibrates on [slot]'s Summary miss with the offsets the attempt used.
+      *)
+}
+(** Encounter-specific hooks supplied to {!make}. *)
+
+val make :
+  log:(string -> unit) ->
+  ?show_counters:(Wire.Watch.counter list -> unit) ->
+  ?initial_csf_offset:float ->
+  ?calibrator:Frlg_rng.Rolling_calibrator.t ->
+  ?shiny_ball_row:int ->
+  ?excluded:(int * int) list ->
+  ?on_exclude:(int * int -> unit) ->
+  spec ->
+  Wild_rng.game_steps
+(** Builds live {!Wild_rng.game_steps} with rolling Switch auto-calibration from
+    [calibrator] (default empty; {!Rng_miss_calibration.carried_calibrator} on a
+    Switch run), avoiding [excluded] and telling [on_exclude] each target a miss
+    adds; [shiny_ball_row] as {!policy_catch_for}'s. *)

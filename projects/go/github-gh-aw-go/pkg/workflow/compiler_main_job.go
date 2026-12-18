@@ -1,0 +1,119 @@
+package workflow
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/github/gh-aw/pkg/constants"
+	"github.com/github/gh-aw/pkg/logger"
+)
+
+var compilerMainJobLog = logger.New("workflow:compiler_main_job")
+
+func isBuiltinJobName(jobName string) bool {
+	_, isBuiltIn := constants.KnownBuiltInJobNames[jobName]
+	return isBuiltIn
+}
+
+// buildMainJob creates the main agent job that runs the AI agent with the configured engine and tools.
+// This job depends on the activation job if it exists, and handles the main workflow logic.
+// Later jobs, final checks and lock metadata use the returned post-installation
+// settings. Activation and the caller's resolved workflow retain the declaration.
+func (in jobInputs) buildMainJob(c *compilation, order *StepOrderTracker, data *WorkflowData, activation activationResult) (*Job, *WorkflowData, error) {
+	workflowLog.Printf("Building main job for workflow: %s", data.DisplayName)
+	hasDependencyCaches := false
+	if data.Cache != "" {
+		caches, err := parseCacheStepConfigs(data.Cache)
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed to parse cache configuration: %w", err)
+		}
+		hasDependencyCaches = len(caches) > 0
+	}
+	var steps []string
+
+	setupActionRef := c.resolveActionReference("./actions/setup", data)
+	if setupActionRef != "" || c.GetActionMode().IsScript() {
+		compilerMainJobLog.Printf("Adding actions-folder checkout and setup steps (ref=%q, scriptMode=%v)", setupActionRef, c.GetActionMode().IsScript())
+		// A queue agent job installs (dev mode: builds from the gh-aw sources of the
+		// actions-folder checkout) the CLI right here, before the workspace checkout.
+		workQueueCLI := isWorkQueueEnabled(data)
+		steps = append(steps, c.generateCheckoutActionsFolderForJob(data, workQueueCLI)...)
+		agentTraceID := fmt.Sprintf("${{ needs.%s.outputs.setup-trace-id }}", constants.ActivationJobName)
+		agentParentSpanID := setupParentSpanNeedsExpr(constants.ActivationJobName)
+		steps = append(steps, c.generateBoundSetupStep(in.engineBinding, "agent", data, setupActionRef, SetupActionDestination, false, agentTraceID, agentParentSpanID, "")...)
+		if workQueueCLI {
+			steps = append(steps, c.generateAgentWorkQueueCLIInstallSteps(data)...)
+		}
+	}
+	// Set runtime paths that depend on RUNNER_TEMP via $GITHUB_ENV.
+	// These cannot be set in job-level env: because the runner context is not
+	// available there (only in step-level env: and run: blocks).
+	if data.SafeOutputs != nil {
+		compilerMainJobLog.Print("Adding runtime-paths step for safe-outputs")
+		steps = append(steps, c.generateSetRuntimePathsStep()...)
+	}
+	jobCondition := c.buildMainJobCondition(data, activation.hasActivation)
+	depends, engineEnvContent := c.buildMainJobDependencies(data, activation.hasActivation)
+	c.warnBuiltinJobEnvReferences(depends, engineEnvContent)
+
+	// Build agent step content (checkout app tokens minted here to avoid masked-value drops).
+	var stepBuilder strings.Builder
+	var checkoutStarts []stepFragmentPosition
+	data, err := c.generateMainJobSteps(in, order, &stepBuilder, data, depends, activation.bindings, &checkoutStarts)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to generate main job steps: %w", err)
+	}
+	if stepsContent := stepBuilder.String(); stepsContent != "" {
+		for i := range checkoutStarts {
+			checkoutStarts[i].fragment = len(steps)
+		}
+		steps = append(steps, stepsContent)
+	}
+
+	outputs := c.buildMainJobOutputs(in.engineBinding, data)
+	env := c.buildMainJobEnv(data)
+	agentConcurrency := GenerateJobConcurrencyConfig(data)
+	permissions, err := c.buildMainJobPermissions(data)
+	if err != nil {
+		return nil, nil, err
+	}
+	layout := standardPermissions
+	if usesTokenBrokerGitHubTool(data) {
+		permissions.Set(PermissionIdToken, PermissionWrite)
+		layout = wideAgentPermissions
+		steps = append(steps, c.buildBrokerInvalidationStep(data)...)
+	}
+
+	if c.GetActionMode().IsScript() {
+		compilerMainJobLog.Print("Adding script-mode cleanup step")
+		steps = append(steps, c.generateScriptModeCleanupStep(data))
+	}
+
+	cacheMode := ""
+	if !c.ghesArtifactCompat && (c.dryRunEffects().ReadOnlyCacheMode || (IsDetectionJobEnabled(data.SafeOutputs) && !hasDependencyCaches)) {
+		// Restore-only actions alone do not restrict the job's scoped cache token.
+		// Dependency caches use the runner's trigger-scoped default instead:
+		// trusted events can save, while low-trust events retain read-only access.
+		cacheMode = "read"
+	}
+
+	compilerMainJobLog.Printf("Built main job: steps=%d, needs=%v, outputs=%d", len(steps), depends, len(outputs))
+	return &Job{
+		Name:                     string(constants.AgentJobName),
+		If:                       jobCondition,
+		RunsOn:                   c.indentYAMLLines(data.RunsOn, "    "),
+		Environment:              c.indentYAMLLines(data.Environment, "    "),
+		Container:                c.indentYAMLLines(data.Container, "    "),
+		Services:                 c.indentYAMLLines(data.Services, "    "),
+		Permissions:              permissions,
+		permissionLayout:         layout,
+		CacheMode:                cacheMode,
+		Concurrency:              c.indentYAMLLines(agentConcurrency, "    "),
+		Env:                      env,
+		Steps:                    steps,
+		checkoutStepStarts:       checkoutStarts,
+		Needs:                    depends,
+		Outputs:                  outputs,
+		TimeoutMinutesExpression: resolveAgentJobTimeoutValue(data, c.effectiveUseSamples(data)),
+	}, data, nil
+}

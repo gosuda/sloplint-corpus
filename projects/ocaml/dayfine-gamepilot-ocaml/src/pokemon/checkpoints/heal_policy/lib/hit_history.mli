@@ -1,0 +1,31 @@
+(** The lead's turns in a battle as {!Heal_guard} reads them: what it did, the
+    HP it lost to the foe's last hit, and what each healing rule's medicine
+    healed, measured from the lead's HP at consecutive action menus. A heal
+    measured at 0 or less is no measurement: the rule keeps its last heal over
+    0, or has none. Pure and game-agnostic; GamePilot's own (the fork reads hits
+    from move data). *)
+
+type t
+(** The turns so far, since the lead came in. *)
+
+(** What the lead did at an action menu. *)
+type action =
+  | Heal of int  (** rule [i]'s medicine was used *)
+  | Attack  (** a move was chosen *)
+
+val start : t
+(** No turn yet, no HP read. *)
+
+val acted : t -> action -> t
+(** The lead did [action] this turn; measured at the next {!menu}. *)
+
+val menu : t -> hp:float option -> t
+(** An action menu with the lead's HP when read: measures the turn since the
+    last menu. A menu with no action since the last measures nothing; an unread
+    or non-positive HP measures nothing and clears the saved HP. *)
+
+val lead_changed : t -> t
+(** Another battler is out (sent in, switched): {!start} again. *)
+
+val view : t -> rule:int -> hp:float -> max_hp:float -> Heal_guard.view
+(** What {!Heal_guard.decide} reads for rule [rule]'s heal now. *)

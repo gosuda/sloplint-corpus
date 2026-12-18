@@ -1,0 +1,84 @@
+package asc
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+)
+
+// BuildBetaNotificationResource represents a build beta notification resource.
+type BuildBetaNotificationResource struct {
+	Type ResourceType `json:"type"`
+	ID   string       `json:"id"`
+}
+
+// BuildBetaNotificationResponse is the response from build beta notification endpoints.
+type BuildBetaNotificationResponse struct {
+	Data               BuildBetaNotificationResource     `json:"data"`
+	Links              Links                             `json:"links"`
+	NotificationAction BuildBetaGroupsNotificationAction `json:"notificationAction,omitempty"`
+}
+
+// MarshalJSON keeps idempotent action results focused on the action instead of
+// emitting zero-valued API resource fields when no notification was created.
+func (r BuildBetaNotificationResponse) MarshalJSON() ([]byte, error) {
+	if r.NotificationAction != BuildBetaGroupsNotificationActionNone {
+		return json.Marshal(struct {
+			NotificationAction BuildBetaGroupsNotificationAction `json:"notificationAction"`
+		}{NotificationAction: r.NotificationAction})
+	}
+
+	type responseAlias BuildBetaNotificationResponse
+	return json.Marshal(responseAlias(r))
+}
+
+// CreateBuildBetaNotification creates a build beta notification for a build.
+func (c *Client) CreateBuildBetaNotification(ctx context.Context, buildID string) (*BuildBetaNotificationResponse, error) {
+	buildID = strings.TrimSpace(buildID)
+	if buildID == "" {
+		return nil, fmt.Errorf("buildID is required")
+	}
+
+	payload := BuildBetaNotificationCreateRequest{
+		Data: BuildBetaNotificationCreateData{
+			Type: ResourceTypeBuildBetaNotifications,
+			Relationships: BuildBetaNotificationRelationships{
+				Build: Relationship{
+					Data: ResourceData{
+						Type: ResourceTypeBuilds,
+						ID:   buildID,
+					},
+				},
+			},
+		},
+	}
+
+	body, err := BuildRequestBody(payload)
+	if err != nil {
+		return nil, err
+	}
+
+	data, err := c.do(ctx, "POST", "/v1/buildBetaNotifications", body)
+	if err != nil {
+		// The preflight detail can become stale before the create reaches Apple.
+		// Treat only Apple's known redundant auto-notify conflict as the same
+		// successful idempotent outcome.
+		if isAutoNotifyAlreadyEnabledNotificationError(err) {
+			return &BuildBetaNotificationResponse{
+				NotificationAction: BuildBetaGroupsNotificationActionAutoNotifyEnabled,
+			}, nil
+		}
+		return nil, err
+	}
+
+	var response struct {
+		Data  BuildBetaNotificationResource `json:"data"`
+		Links Links                         `json:"links"`
+	}
+	if err := decodeWriteResponseInto(data, "failed to parse response", &response); err != nil {
+		return nil, err
+	}
+
+	return &BuildBetaNotificationResponse{Data: response.Data, Links: response.Links}, nil
+}

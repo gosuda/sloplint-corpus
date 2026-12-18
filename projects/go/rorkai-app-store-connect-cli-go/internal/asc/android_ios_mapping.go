@@ -1,0 +1,44 @@
+package asc
+
+import "encoding/json"
+
+// NullableStringSlice represents a nullable string array for update requests.
+type NullableStringSlice struct {
+	Value []string
+}
+
+// MarshalJSON outputs a JSON array or null.
+func (n NullableStringSlice) MarshalJSON() ([]byte, error) {
+	if n.Value == nil {
+		return []byte("null"), nil
+	}
+	return json.Marshal(n.Value)
+}
+
+// UnmarshalJSON parses a JSON array or null.
+func (n *NullableStringSlice) UnmarshalJSON(data []byte) error {
+	if string(data) == "null" {
+		n.Value = nil
+		return nil
+	}
+	var value []string
+	if err := json.Unmarshal(data, &value); err != nil {
+		return err
+	}
+	n.Value = value
+	return nil
+}
+
+// AndroidToIosAppMappingDetailUpdateAttributes describes attributes for updating a mapping.
+type AndroidToIosAppMappingDetailUpdateAttributes struct {
+	PackageName                                      *NullableString      `json:"packageName,omitempty"`
+	AppSigningKeyPublicCertificateSHA256Fingerprints *NullableStringSlice `json:"appSigningKeyPublicCertificateSha256Fingerprints,omitempty"`
+}
+
+// AndroidToIosAppMappingDetailCreateRelationships describes relationships for creating a mapping.
+type AndroidToIosAppMappingDetailCreateRelationships struct {
+	App Relationship `json:"app"`
+}
+
+// AndroidToIosAppMappingDetailsResponse is the response from the mapping list endpoint.
+type AndroidToIosAppMappingDetailsResponse = Response[AndroidToIosAppMappingDetailAttributes]

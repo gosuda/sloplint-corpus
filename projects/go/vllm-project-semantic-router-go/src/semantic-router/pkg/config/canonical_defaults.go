@@ -1,0 +1,162 @@
+package config
+
+// DefaultCanonicalGlobal returns the router-owned runtime defaults used when
+// canonical config omits all or part of the global block.
+func DefaultCanonicalGlobal() CanonicalGlobal {
+	defaults := CanonicalGlobal{
+		Router:       defaultCanonicalRouterGlobal(),
+		Services:     defaultCanonicalServiceGlobal(),
+		Stores:       defaultCanonicalStoreGlobal(),
+		Integrations: defaultCanonicalIntegrationGlobal(),
+		ModelCatalog: defaultCanonicalModelCatalog(),
+	}
+	return defaults
+}
+
+func defaultCanonicalRouterGlobal() CanonicalRouterGlobal {
+	return CanonicalRouterGlobal{
+		ConfigSource:      ConfigSourceFile,
+		ListBackendModels: false,
+		ClearRouteCache:   true,
+		ModelSelection: ModelSelectionConfig{
+			Enabled: true,
+		},
+	}
+}
+
+func defaultCanonicalServiceGlobal() CanonicalServiceGlobal {
+	return CanonicalServiceGlobal{
+		API: APIConfig{RoutingPreview: RoutingPreviewConfig{
+			RequestTimeoutSeconds: canonicalIntPtr(DefaultRoutingPreviewTimeoutSeconds),
+			MaxConcurrency:        canonicalIntPtr(DefaultRoutingPreviewMaxConcurrency),
+		}},
+		// StoreBackend is left out: an omitted one resolves once the
+		// configuration is applied (see ResponseAPIConfig).
+		ResponseAPI: ResponseAPIConfig{
+			Enabled:      true,
+			TTLSeconds:   86400,
+			MaxResponses: 1000,
+		},
+		RouterReplay: RouterReplayConfig{
+			StoreBackend: "file",
+			TTLSeconds:   2592000,
+			AsyncWrites:  false,
+		},
+		StartupStatus: StartupStatusConfig{
+			StoreBackend: "file",
+		},
+		ManagementAPI: DefaultManagementAPIConfig(),
+		Observability: ObservabilityConfig{
+			Metrics: MetricsConfig{
+				Enabled: canonicalBoolPtr(true),
+			},
+			Profiling: ProfilingConfig{
+				Enabled: false,
+				Port:    DefaultProfilingPort,
+				Bind:    DefaultProfilingBind,
+			},
+			Tracing: TracingConfig{
+				Enabled:  true,
+				Provider: "opentelemetry",
+				Exporter: TracingExporterConfig{
+					Type:     "otlp",
+					Endpoint: "vllm-sr-jaeger:4317",
+					Insecure: true,
+				},
+				Sampling: TracingSamplingConfig{
+					Type: "always_on",
+					Rate: 1.0,
+				},
+				Resource: TracingResourceConfig{
+					ServiceName:           "vllm-sr",
+					ServiceVersion:        "v0.3.0",
+					DeploymentEnvironment: "development",
+				},
+			},
+		},
+	}
+}
+
+func defaultCanonicalStoreGlobal() CanonicalStoreGlobal {
+	return CanonicalStoreGlobal{
+		Memory: MemoryConfig{
+			AutoStore:                  false,
+			Milvus:                     MemoryMilvusConfig{Collection: "agentic_memory"},
+			DefaultRetrievalLimit:      5,
+			DefaultSimilarityThreshold: DefaultMemorySimilarityThreshold,
+			Persistence: MemoryPersistenceConfig{
+				TimeoutSeconds:       30,
+				Concurrency:          8,
+				Queue:                64,
+				ShutdownGraceSeconds: 5,
+			},
+		},
+		ResponseCache: SemanticCache{
+			BackendType:    "memory",
+			MaxEntries:     1000,
+			TTLSeconds:     3600,
+			EvictionPolicy: "fifo",
+		},
+	}
+}
+
+func defaultCanonicalIntegrationGlobal() CanonicalIntegrationGlobal {
+	return CanonicalIntegrationGlobal{
+		Looper: LooperConfig{
+			TimeoutSeconds: 1200,
+			Headers:        map[string]string{},
+			Flow: FlowRuntimeConfig{
+				State: WorkflowStateRuntimeConfig{
+					StoreBackend: WorkflowStateBackendFile,
+					TTLSeconds:   DefaultWorkflowStateTTLSeconds,
+				},
+			},
+		},
+	}
+}
+
+// The deployments every configuration declares. Declaring one does not start
+// it: a deployment runs only when a consumer resolves to it.
+const EmbeddingDefaultDeployment = "vela-embedding"
+
+func defaultCanonicalModelCatalog() CanonicalModelCatalog {
+	return CanonicalModelCatalog{
+		Deployments: DefaultModelDeployments(),
+		Embeddings:  CanonicalEmbeddingModels{Default: EmbeddingModelBinding{Deployment: EmbeddingDefaultDeployment}},
+		System:      CanonicalSystemModels{DecisionModel: DecisionModelBinding{Deployment: DefaultDecisionDeployment}},
+	}
+}
+
+// DefaultModelDeployments are the pre-declared deployments: primary, the
+// default decision model (vela3-fast), and vela-embedding, the embedding
+// model of recall. Embeddings longer than its input budget are truncated.
+func DefaultModelDeployments() map[string]ModelDeployment {
+	deployments := make(map[string]ModelDeployment)
+	if primary, err := ImplicitModelRuntimeDeployment(Vela3SignalModel, true); err == nil {
+		deployments[DefaultDecisionDeployment] = primary
+	}
+	if embedding, err := ImplicitModelRuntimeDeployment(VelaEmbeddingModel, true); err == nil {
+		embedding.Input.Overflow = "truncate"
+		deployments[EmbeddingDefaultDeployment] = embedding
+	}
+	return deployments
+}
+
+// DefaultGlobalConfig materializes canonical global defaults into the runtime RouterConfig.
+func DefaultGlobalConfig() RouterConfig {
+	global := DefaultCanonicalGlobal()
+	cfg := RouterConfig{}
+	_ = applyCanonicalGlobal(&cfg, &global)
+	if cfg.VectorStore != nil {
+		cfg.VectorStore.ApplyDefaults()
+	}
+	return cfg
+}
+
+func canonicalBoolPtr(value bool) *bool {
+	return &value
+}
+
+func canonicalIntPtr(value int) *int {
+	return &value
+}

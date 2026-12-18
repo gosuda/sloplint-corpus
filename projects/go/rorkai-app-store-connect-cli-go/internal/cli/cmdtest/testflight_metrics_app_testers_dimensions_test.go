@@ -1,0 +1,151 @@
+package cmdtest
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/rudrankriyam/App-Store-Connect-CLI/internal/asctest"
+)
+
+const (
+	appTesterMetricsObjectFormBody        = `{"data":[{"type":"appsBetaTesterUsages","dataPoints":[{"start":"2026-08-01T00:00:00Z","end":"2026-08-02T00:00:00Z","values":{"sessionCount":12,"crashCount":1,"feedbackCount":2}}],"dimensions":{"betaTesters":{"data":{"type":"betaTesters","id":"tester-1"}}}}],"links":{"self":"https://api.example.test/v1/apps/app-123/metrics/betaTesterUsages"}}`
+	appTesterMetricsStringFormBody        = `{"data":[{"type":"appsBetaTesterUsages","dataPoints":[{"start":"2026-08-01T00:00:00Z","end":"2026-08-02T00:00:00Z","values":{"sessionCount":12,"crashCount":1,"feedbackCount":2}}],"dimensions":{"betaTesters":{"data":"tester-1"}}}],"links":{"self":"https://api.example.test/v1/apps/app-123/metrics/betaTesterUsages"}}`
+	appTesterMetricsObjectFormResolveBody = `{
+  "data": [
+    {
+      "dataPoints": [{"start": "2026-08-01", "end": "2026-08-07", "values": {"crashCount": 0, "sessionCount": 3, "feedbackCount": 1}}],
+      "dimensions": {"betaTesters": {"data": {"type": "betaTesters", "id": "tester-1"}}}
+    }
+  ],
+  "included": [
+    {"type": "betaTesters", "id": "tester-1", "attributes": {"firstName": "Ada", "lastName": "Lovelace", "email": "ada@example.com", "inviteType": "EMAIL", "state": "INSTALLED"}}
+  ],
+  "links": {"next": ""}
+}`
+)
+
+func stubAppTesterUsages(t *testing.T, body string) *asctest.Registry {
+	t.Helper()
+	t.Setenv("ASC_CONFIG_PATH", filepath.Join(t.TempDir(), "nonexistent.json"))
+
+	reg := asctest.NewRegistry(t)
+	reg.Register(asctest.GET("/v1/apps/app-123/metrics/betaTesterUsages", "groupBy=betaTesters"),
+		asctest.JSON(http.StatusOK, body))
+	return reg
+}
+
+func runAppTesters(t *testing.T, reg *asctest.Registry, args ...string) (stdout, stderr string, err error) {
+	t.Helper()
+	return runRootWithDeps(t, stubClient(t, reg), args...)
+}
+
+func TestTestFlightMetricsAppTestersTableRendersRowsForBothDimensionShapes(t *testing.T) {
+	for name, body := range map[string]string{"object form": appTesterMetricsObjectFormBody, "string form": appTesterMetricsStringFormBody} {
+		t.Run(name, func(t *testing.T) {
+			reg := stubAppTesterUsages(t, body)
+
+			stdout, stderr, err := runAppTesters(t, reg, "testflight", "metrics", "app-testers", "--app", "app-123", "--output", "table")
+			if err != nil {
+				t.Fatalf("run error: %v", err)
+			}
+			if stderr != "" {
+				t.Fatalf("expected empty stderr, got %q", stderr)
+			}
+			for _, want := range []string{"Tester ID", "Start", "End", "Sessions", "Crashes", "Feedback", "tester-1", "2026-08-01T00:00:00Z", "12", "1", "2"} {
+				if !strings.Contains(stdout, want) {
+					t.Fatalf("expected table output to contain %q, got %q", want, stdout)
+				}
+			}
+		})
+	}
+}
+
+func TestTestFlightMetricsAppTestersJSONMatchesStubForBothDimensionShapes(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+	}{
+		{name: "object form", body: appTesterMetricsObjectFormBody},
+		{name: "string form", body: appTesterMetricsStringFormBody},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			reg := stubAppTesterUsages(t, test.body)
+
+			stdout, stderr, err := runAppTesters(t, reg, "testflight", "metrics", "app-testers", "--app", "app-123", "--output", "json")
+			if err != nil {
+				t.Fatalf("run error: %v", err)
+			}
+			if stderr != "" {
+				t.Fatalf("expected empty stderr, got %q", stderr)
+			}
+			want := test.body + "\n"
+			if !bytes.Equal([]byte(stdout), []byte(want)) {
+				t.Fatalf("JSON output drifted from Apple envelope\n got: %q\nwant: %q", stdout, want)
+			}
+		})
+	}
+}
+
+func TestTestFlightMetricsAppTestersObjectFormResolveTesters(t *testing.T) {
+	reg := stubAppTesterUsages(t, appTesterMetricsObjectFormResolveBody)
+
+	stdout, stderr, err := runAppTesters(t, reg, "testflight", "metrics", "app-testers", "--app", "app-123", "--resolve-testers")
+	if err != nil {
+		t.Fatalf("run error: %v", err)
+	}
+	if stderr != "" {
+		t.Fatalf("expected empty stderr, got %q", stderr)
+	}
+
+	var printed struct {
+		Data    []json.RawMessage `json:"data"`
+		Testers map[string]struct {
+			ID         string `json:"id"`
+			Email      string `json:"email"`
+			FirstName  string `json:"firstName"`
+			LastName   string `json:"lastName"`
+			State      string `json:"state"`
+			InviteType string `json:"inviteType"`
+		} `json:"testers"`
+	}
+	if unmarshalErr := json.Unmarshal([]byte(stdout), &printed); unmarshalErr != nil {
+		t.Fatalf("failed to parse printed JSON: %v\noutput: %q", unmarshalErr, stdout)
+	}
+	if len(printed.Data) != 1 {
+		t.Fatalf("expected 1 data row, got %d", len(printed.Data))
+	}
+	tester, ok := printed.Testers["tester-1"]
+	if !ok {
+		t.Fatalf("expected tester-1 in testers sidecar, got %q", stdout)
+	}
+	if tester.ID != "tester-1" || tester.Email != "ada@example.com" || tester.FirstName != "Ada" || tester.LastName != "Lovelace" || tester.State != "INSTALLED" || tester.InviteType != "EMAIL" {
+		t.Fatalf("unexpected tester-1 sidecar entry: %+v", tester)
+	}
+}
+
+func TestTestFlightTestersMetricsTableDoesNotUseAppTestersRenderer(t *testing.T) {
+	t.Setenv("ASC_CONFIG_PATH", filepath.Join(t.TempDir(), "nonexistent.json"))
+
+	reg := asctest.NewRegistry(t)
+	reg.Register(asctest.GET("/v1/betaTesters/tester-1/metrics/betaTesterUsages", "filter[apps]=app-123"),
+		asctest.JSON(http.StatusOK, `{"data":[{"type":"betaTesterUsages","dataPoints":[{"start":"2026-08-01T00:00:00Z","end":"2026-08-02T00:00:00Z","values":{"sessionCount":9}}],"dimensions":{"apps":{"data":{"type":"apps","id":"app-1"}}}}],"links":{}}`))
+
+	stdout, stderr, err := runRootWithDeps(t, stubClient(t, reg), "testflight", "testers", "metrics", "--tester-id", "tester-1", "--app", "app-123", "--output", "table")
+	if err != nil {
+		t.Fatalf("run error: %v", err)
+	}
+	if stderr != "" {
+		t.Fatalf("expected empty stderr, got %q", stderr)
+	}
+	if strings.Contains(stdout, "Tester ID") {
+		t.Fatalf("per-tester metrics table must not use the app-testers renderer, got %q", stdout)
+	}
+	if !strings.Contains(stdout, "App ID") || !strings.Contains(stdout, "app-1") || strings.Contains(stdout, `"apps"`) {
+		t.Fatalf("expected per-tester table keyed by app, got %q", stdout)
+	}
+}

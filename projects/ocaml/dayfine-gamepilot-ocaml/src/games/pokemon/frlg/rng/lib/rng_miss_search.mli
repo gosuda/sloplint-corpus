@@ -1,0 +1,128 @@
+(** Method 1 and wild-encounter RNG miss-distance search and calibration delta
+    calculation.
+
+    Port of
+    [PokemonFRLG/Programs/RngManipulation/PokemonFRLG_RngCalibration.cpp]: from
+    a missed Pokémon's Summary data, finds the seed and advance that landed near
+    the target and the [(boot_delta_ms, ingame_delta)] correction. Unlike the
+    fork, which clamps the seed window at the table's edge
+    ([PokemonFRLG_SeedsDatabase.cpp]), the window here is centred. *)
+
+(** Observed gender from Summary page 1. *)
+type gender =
+  | Male  (** Blue male icon observed. *)
+  | Female  (** Red/orange female icon observed. *)
+  | Genderless
+      (** No gender icon observed (genderless species, Nidoran♂/♀, or an unread
+          icon); matches any gender, as in [PokemonFRLG_RngNavigation.cpp]. *)
+  | Unknown  (** Gender was not read; matches any gender. *)
+
+type stats = Base_stats.stats = {
+  hp : int;  (** Hit Points (max HP). *)
+  atk : int;  (** Attack. *)
+  def : int;  (** Defense. *)
+  spa : int;  (** Special Attack. *)
+  spd : int;  (** Special Defense. *)
+  spe : int;  (** Speed. *)
+}
+(** Six observed stats from Summary page 2. *)
+
+type observation = {
+  nature : int option;  (** Observed Gen 3 nature index [0..24], if read. *)
+  gender : gender;  (** Observed gender, or {!Unknown} if not read. *)
+  level : int;  (** Observed level ([2..100]). *)
+  stats : stats option;  (** Observed 6 stats from page 2, if read. *)
+}
+(** Summary observation of a caught or claimed Pokémon. *)
+
+type hit = {
+  seed_index : int;  (** Index in [delays]/[seeds] that produced this match. *)
+  seed : int;  (** 16-bit initial seed at [seed_index]. *)
+  delay_ms : int;  (** Seed-table delay in ms at [seed_index]. *)
+  advance : int;  (** Method 1 RNG advance that produced this match. *)
+  pid : int32;  (** 32-bit PID generated at [(seed, advance)]. *)
+  seed_delta_frames : int;
+      (** [seed_index - target_seed_index] (positive = landed later). *)
+  delay_delta_ms : int;
+      (** [delay_ms - delays.(target_seed_index)] (positive = landed later). *)
+  advance_delta : int;
+      (** [advance - target_advance] (positive = landed late). *)
+}
+(** One candidate Method 1 RNG match near the target. *)
+
+val default_seed_radius : int
+(** Default seed-table row search radius ([15]). *)
+
+val default_advances_radius : int
+(** Default initial advance search radius ([256]). *)
+
+val max_advances_radius : int
+(** Maximum advance search radius when doubling after zero hits ([1024]). *)
+
+val find_seed_index :
+  delays:int array ->
+  seeds:int array ->
+  seed:int ->
+  table_delay_ms:int ->
+  int option
+(** Finds the row index in [(delays, seeds)] matching [(seed, table_delay_ms)],
+    falling back to the first row with [seeds.(i) = seed]. *)
+
+val search_method1 :
+  ?roaming:bool ->
+  base_stats:Base_stats.entry ->
+  delays:int array ->
+  seeds:int array ->
+  target_seed_index:int ->
+  target_advance:int ->
+  ?seed_radius:int ->
+  ?advances_radius:int ->
+  observation ->
+  hit list
+(** Method 1 Pokémon within [seed_radius] rows each side (fewer by the table's
+    edge, alike on both) and [advances_radius] advances, widened up to
+    {!max_advances_radius} while nothing matches; nearest first. [roaming]: a
+    roaming legendary's IVs (HP and 3 Attack bits). *)
+
+val search_wild :
+  slots:Wild_encounter.slot array ->
+  super_rod:bool ->
+  species:string ->
+  base_stats:Base_stats.entry ->
+  delays:int array ->
+  seeds:int array ->
+  target_seed_index:int ->
+  target_advance:int ->
+  ?seed_radius:int ->
+  ?advances_radius:int ->
+  ?max_advances_radius:int ->
+  observation ->
+  hit list
+(** {!search_method1} for wild encounters ({!Wild_encounter.pokemon_of_state}
+    over Methods 1, 2 and 4), matching species, level, nature, gender and stats;
+    at most one hit per [(seed_index, advance)]. The advances double up to
+    [max_advances_radius] (default {!max_advances_radius}). *)
+
+val matches_observation :
+  base_stats:Base_stats.entry ->
+  observation ->
+  Pokemon_generation.result ->
+  bool
+(** The generated Pokémon shows [observation]: its nature, gender and, when
+    read, stats at the observed level. *)
+
+val gender_matches : obs:gender -> Base_stats.gender -> bool
+(** The observed gender shows the actual one ({!Genderless} and {!Unknown} match
+    any gender). *)
+
+val format_observation : observation -> string
+(** Formats an {!observation} as a single log line (e.g.
+    ["Calm Female Lv16 (45/21/29/25/33/23)"]). *)
+
+val format_miss_report :
+  target_seed:int ->
+  target_delay_ms:int ->
+  target_advance:int ->
+  hit list ->
+  string
+(** Single-line summary of the closest miss distance (or no-match notice). *)

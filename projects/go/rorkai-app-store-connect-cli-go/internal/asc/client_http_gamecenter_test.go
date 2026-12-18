@@ -1,0 +1,439 @@
+package asc
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"testing"
+)
+
+func TestCreateGameCenterAchievement(t *testing.T) {
+	response := jsonResponse(http.StatusCreated, `{"data":{"type":"gameCenterAchievements","id":"ach-1","attributes":{"referenceName":"First Win","vendorIdentifier":"com.example.firstwin","points":10,"showBeforeEarned":true,"repeatable":false}}}`)
+	client := newTestClient(t, func(req *http.Request) {
+		if req.Method != http.MethodPost {
+			t.Fatalf("expected POST, got %s", req.Method)
+		}
+		if req.URL.Path != "/v1/gameCenterAchievements" {
+			t.Fatalf("expected path /v1/gameCenterAchievements, got %s", req.URL.Path)
+		}
+		var payload GameCenterAchievementCreateRequest
+		if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
+			t.Fatalf("failed to decode request: %v", err)
+		}
+		if payload.Data.Type != ResourceTypeGameCenterAchievements {
+			t.Fatalf("expected type gameCenterAchievements, got %q", payload.Data.Type)
+		}
+		if payload.Data.Attributes.ReferenceName != "First Win" || payload.Data.Attributes.VendorIdentifier != "com.example.firstwin" {
+			t.Fatalf("unexpected attributes: %+v", payload.Data.Attributes)
+		}
+		if payload.Data.Relationships == nil || payload.Data.Relationships.GameCenterDetail == nil {
+			t.Fatalf("expected gameCenterDetail relationship")
+		}
+		if payload.Data.Relationships.GameCenterDetail.Data.Type != ResourceTypeGameCenterDetails || payload.Data.Relationships.GameCenterDetail.Data.ID != "gc-detail-1" {
+			t.Fatalf("unexpected relationship: %+v", payload.Data.Relationships.GameCenterDetail.Data)
+		}
+		assertAuthorized(t, req)
+	}, response)
+
+	attrs := GameCenterAchievementCreateAttributes{
+		ReferenceName:    "First Win",
+		VendorIdentifier: "com.example.firstwin",
+		Points:           10,
+		ShowBeforeEarned: true,
+		Repeatable:       false,
+	}
+	if _, err := client.CreateGameCenterAchievement(context.Background(), "gc-detail-1", attrs); err != nil {
+		t.Fatalf("CreateGameCenterAchievement() error: %v", err)
+	}
+}
+
+func TestCreateGameCenterAchievementV2_WithDetail(t *testing.T) {
+	response := jsonResponse(http.StatusCreated, `{"data":{"type":"gameCenterAchievements","id":"ach-1","attributes":{"referenceName":"First Win","vendorIdentifier":"com.example.firstwin","points":10,"showBeforeEarned":true,"repeatable":false}}}`)
+	client := newTestClient(t, func(req *http.Request) {
+		if req.Method != http.MethodPost {
+			t.Fatalf("expected POST, got %s", req.Method)
+		}
+		if req.URL.Path != "/v2/gameCenterAchievements" {
+			t.Fatalf("expected path /v2/gameCenterAchievements, got %s", req.URL.Path)
+		}
+		var payload GameCenterAchievementV2CreateRequest
+		if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
+			t.Fatalf("failed to decode request: %v", err)
+		}
+		if payload.Data.Relationships == nil || payload.Data.Relationships.GameCenterDetail == nil {
+			t.Fatalf("expected gameCenterDetail relationship")
+		}
+		if payload.Data.Relationships.GameCenterDetail.Data.ID != "gc-detail-1" {
+			t.Fatalf("expected gc-detail-1, got %s", payload.Data.Relationships.GameCenterDetail.Data.ID)
+		}
+		if payload.Data.Relationships.GameCenterGroup != nil {
+			t.Fatalf("expected no group relationship, got %+v", payload.Data.Relationships.GameCenterGroup)
+		}
+		if payload.Data.Relationships.Versions == nil || len(payload.Data.Relationships.Versions.Data) != 1 {
+			t.Fatalf("expected one initial version relationship, got %+v", payload.Data.Relationships.Versions)
+		}
+		if got := payload.Data.Relationships.Versions.Data[0]; got.Type != ResourceTypeGameCenterAchievementVersions || got.ID != "${achVer1}" {
+			t.Fatalf("unexpected initial version relationship: %+v", got)
+		}
+		if len(payload.Included) != 1 || payload.Included[0].Type != ResourceTypeGameCenterAchievementVersions || payload.Included[0].ID != "${achVer1}" {
+			t.Fatalf("unexpected included initial version: %+v", payload.Included)
+		}
+		assertAuthorized(t, req)
+	}, response)
+
+	attrs := GameCenterAchievementCreateAttributes{
+		ReferenceName:    "First Win",
+		VendorIdentifier: "com.example.firstwin",
+		Points:           10,
+		ShowBeforeEarned: true,
+		Repeatable:       false,
+	}
+	if _, err := client.CreateGameCenterAchievementV2(context.Background(), "gc-detail-1", "", attrs); err != nil {
+		t.Fatalf("CreateGameCenterAchievementV2() error: %v", err)
+	}
+}
+
+func TestCreateGameCenterAchievementV2_WithGroup(t *testing.T) {
+	response := jsonResponse(http.StatusCreated, `{"data":{"type":"gameCenterAchievements","id":"ach-1","attributes":{"referenceName":"Group Win","vendorIdentifier":"grp.example.win","points":10,"showBeforeEarned":true,"repeatable":false}}}`)
+	client := newTestClient(t, func(req *http.Request) {
+		if req.Method != http.MethodPost {
+			t.Fatalf("expected POST, got %s", req.Method)
+		}
+		if req.URL.Path != "/v2/gameCenterAchievements" {
+			t.Fatalf("expected path /v2/gameCenterAchievements, got %s", req.URL.Path)
+		}
+		var payload GameCenterAchievementV2CreateRequest
+		if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
+			t.Fatalf("failed to decode request: %v", err)
+		}
+		if payload.Data.Relationships == nil || payload.Data.Relationships.GameCenterGroup == nil {
+			t.Fatalf("expected gameCenterGroup relationship")
+		}
+		if payload.Data.Relationships.GameCenterGroup.Data.ID != "group-1" {
+			t.Fatalf("expected group-1, got %s", payload.Data.Relationships.GameCenterGroup.Data.ID)
+		}
+		if payload.Data.Relationships.GameCenterDetail != nil {
+			t.Fatalf("expected no gameCenterDetail relationship, got %+v", payload.Data.Relationships.GameCenterDetail)
+		}
+		if payload.Data.Relationships.Versions == nil || len(payload.Data.Relationships.Versions.Data) != 1 {
+			t.Fatalf("expected one initial version relationship, got %+v", payload.Data.Relationships.Versions)
+		}
+		if got := payload.Data.Relationships.Versions.Data[0]; got.Type != ResourceTypeGameCenterAchievementVersions || got.ID != "${achVer1}" {
+			t.Fatalf("unexpected initial version relationship: %+v", got)
+		}
+		if len(payload.Included) != 1 || payload.Included[0].Type != ResourceTypeGameCenterAchievementVersions || payload.Included[0].ID != "${achVer1}" {
+			t.Fatalf("unexpected included initial version: %+v", payload.Included)
+		}
+		assertAuthorized(t, req)
+	}, response)
+
+	attrs := GameCenterAchievementCreateAttributes{
+		ReferenceName:    "Group Win",
+		VendorIdentifier: "grp.example.win",
+		Points:           10,
+		ShowBeforeEarned: true,
+		Repeatable:       false,
+	}
+	if _, err := client.CreateGameCenterAchievementV2(context.Background(), "", "group-1", attrs); err != nil {
+		t.Fatalf("CreateGameCenterAchievementV2() error: %v", err)
+	}
+}
+
+func TestUpdateGameCenterAchievementV2(t *testing.T) {
+	response := jsonResponse(http.StatusOK, `{"data":{"type":"gameCenterAchievements","id":"ach-1","attributes":{"referenceName":"Updated Name","vendorIdentifier":"com.example.firstwin","points":20,"showBeforeEarned":true,"repeatable":false}}}`)
+	client := newTestClient(t, func(req *http.Request) {
+		if req.Method != http.MethodPatch {
+			t.Fatalf("expected PATCH, got %s", req.Method)
+		}
+		if req.URL.Path != "/v2/gameCenterAchievements/ach-1" {
+			t.Fatalf("expected path /v2/gameCenterAchievements/ach-1, got %s", req.URL.Path)
+		}
+		var payload GameCenterAchievementUpdateRequest
+		if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
+			t.Fatalf("failed to decode request: %v", err)
+		}
+		if payload.Data.ID != "ach-1" || payload.Data.Type != ResourceTypeGameCenterAchievements {
+			t.Fatalf("unexpected payload: %+v", payload.Data)
+		}
+		assertAuthorized(t, req)
+	}, response)
+
+	points := 20
+	attrs := GameCenterAchievementUpdateAttributes{Points: &points}
+	if _, err := client.UpdateGameCenterAchievementV2(context.Background(), "ach-1", attrs); err != nil {
+		t.Fatalf("UpdateGameCenterAchievementV2() error: %v", err)
+	}
+}
+
+func TestCreateGameCenterLeaderboard(t *testing.T) {
+	response := jsonResponse(http.StatusCreated, `{"data":{"type":"gameCenterLeaderboards","id":"lb-1","attributes":{"referenceName":"High Score","vendorIdentifier":"com.example.highscore","defaultFormatter":"INTEGER","scoreSortType":"DESC","submissionType":"BEST_SCORE"}}}`)
+	client := newTestClient(t, func(req *http.Request) {
+		if req.Method != http.MethodPost {
+			t.Fatalf("expected POST, got %s", req.Method)
+		}
+		if req.URL.Path != "/v1/gameCenterLeaderboards" {
+			t.Fatalf("expected path /v1/gameCenterLeaderboards, got %s", req.URL.Path)
+		}
+		var payload GameCenterLeaderboardCreateRequest
+		if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
+			t.Fatalf("failed to decode request: %v", err)
+		}
+		if payload.Data.Type != ResourceTypeGameCenterLeaderboards {
+			t.Fatalf("expected type gameCenterLeaderboards, got %q", payload.Data.Type)
+		}
+		if payload.Data.Attributes.ReferenceName != "High Score" || payload.Data.Attributes.VendorIdentifier != "com.example.highscore" {
+			t.Fatalf("unexpected attributes: %+v", payload.Data.Attributes)
+		}
+		if payload.Data.Relationships == nil || payload.Data.Relationships.GameCenterDetail == nil {
+			t.Fatalf("expected gameCenterDetail relationship")
+		}
+		if payload.Data.Relationships.GameCenterDetail.Data.Type != ResourceTypeGameCenterDetails || payload.Data.Relationships.GameCenterDetail.Data.ID != "gc-detail-1" {
+			t.Fatalf("unexpected relationship: %+v", payload.Data.Relationships.GameCenterDetail.Data)
+		}
+		assertAuthorized(t, req)
+	}, response)
+
+	attrs := GameCenterLeaderboardCreateAttributes{
+		ReferenceName:    "High Score",
+		VendorIdentifier: "com.example.highscore",
+		DefaultFormatter: "INTEGER",
+		ScoreSortType:    "DESC",
+		SubmissionType:   "BEST_SCORE",
+	}
+	if _, err := client.CreateGameCenterLeaderboard(context.Background(), "gc-detail-1", attrs, nil); err != nil {
+		t.Fatalf("CreateGameCenterLeaderboard() error: %v", err)
+	}
+}
+
+func TestCreateGameCenterLeaderboardV2_WithDetail(t *testing.T) {
+	response := jsonResponse(http.StatusCreated, `{"data":{"type":"gameCenterLeaderboards","id":"lb-1","attributes":{"referenceName":"High Score","vendorIdentifier":"com.example.highscore","defaultFormatter":"INTEGER","scoreSortType":"DESC","submissionType":"BEST_SCORE"}}}`)
+	client := newTestClient(t, func(req *http.Request) {
+		if req.Method != http.MethodPost {
+			t.Fatalf("expected POST, got %s", req.Method)
+		}
+		if req.URL.Path != "/v2/gameCenterLeaderboards" {
+			t.Fatalf("expected path /v2/gameCenterLeaderboards, got %s", req.URL.Path)
+		}
+		var payload GameCenterLeaderboardV2CreateRequest
+		if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
+			t.Fatalf("failed to decode request: %v", err)
+		}
+		if payload.Data.Relationships == nil || payload.Data.Relationships.GameCenterDetail == nil {
+			t.Fatalf("expected gameCenterDetail relationship")
+		}
+		if payload.Data.Relationships.GameCenterDetail.Data.ID != "gc-detail-1" {
+			t.Fatalf("expected gc-detail-1, got %s", payload.Data.Relationships.GameCenterDetail.Data.ID)
+		}
+		if payload.Data.Relationships.GameCenterGroup != nil {
+			t.Fatalf("expected no gameCenterGroup relationship, got %+v", payload.Data.Relationships.GameCenterGroup)
+		}
+		if payload.Data.Relationships.Versions == nil || len(payload.Data.Relationships.Versions.Data) != 1 {
+			t.Fatalf("expected one initial version relationship, got %+v", payload.Data.Relationships.Versions)
+		}
+		if got := payload.Data.Relationships.Versions.Data[0]; got.Type != ResourceTypeGameCenterLeaderboardVersions || got.ID != "${lbVer1}" {
+			t.Fatalf("unexpected initial version relationship: %+v", got)
+		}
+		if len(payload.Included) != 1 || payload.Included[0].Type != ResourceTypeGameCenterLeaderboardVersions || payload.Included[0].ID != "${lbVer1}" {
+			t.Fatalf("unexpected included initial version: %+v", payload.Included)
+		}
+		assertAuthorized(t, req)
+	}, response)
+
+	attrs := GameCenterLeaderboardCreateAttributes{
+		ReferenceName:    "High Score",
+		VendorIdentifier: "com.example.highscore",
+		DefaultFormatter: "INTEGER",
+		ScoreSortType:    "DESC",
+		SubmissionType:   "BEST_SCORE",
+	}
+	if _, err := client.CreateGameCenterLeaderboardV2(context.Background(), "gc-detail-1", "", attrs, nil); err != nil {
+		t.Fatalf("CreateGameCenterLeaderboardV2() error: %v", err)
+	}
+}
+
+func TestCreateGameCenterLeaderboardV2_WithGroup(t *testing.T) {
+	response := jsonResponse(http.StatusCreated, `{"data":{"type":"gameCenterLeaderboards","id":"lb-1","attributes":{"referenceName":"Group Score","vendorIdentifier":"grp.example.groupscore","defaultFormatter":"INTEGER","scoreSortType":"DESC","submissionType":"BEST_SCORE"}}}`)
+	client := newTestClient(t, func(req *http.Request) {
+		if req.Method != http.MethodPost {
+			t.Fatalf("expected POST, got %s", req.Method)
+		}
+		if req.URL.Path != "/v2/gameCenterLeaderboards" {
+			t.Fatalf("expected path /v2/gameCenterLeaderboards, got %s", req.URL.Path)
+		}
+		var payload GameCenterLeaderboardV2CreateRequest
+		if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
+			t.Fatalf("failed to decode request: %v", err)
+		}
+		if payload.Data.Relationships == nil || payload.Data.Relationships.GameCenterGroup == nil {
+			t.Fatalf("expected gameCenterGroup relationship")
+		}
+		if payload.Data.Relationships.GameCenterGroup.Data.ID != "group-1" {
+			t.Fatalf("expected group-1, got %s", payload.Data.Relationships.GameCenterGroup.Data.ID)
+		}
+		if payload.Data.Relationships.GameCenterDetail != nil {
+			t.Fatalf("expected no gameCenterDetail relationship, got %+v", payload.Data.Relationships.GameCenterDetail)
+		}
+		if payload.Data.Relationships.Versions == nil || len(payload.Data.Relationships.Versions.Data) != 1 {
+			t.Fatalf("expected one initial version relationship, got %+v", payload.Data.Relationships.Versions)
+		}
+		if got := payload.Data.Relationships.Versions.Data[0]; got.Type != ResourceTypeGameCenterLeaderboardVersions || got.ID != "${lbVer1}" {
+			t.Fatalf("unexpected initial version relationship: %+v", got)
+		}
+		if len(payload.Included) != 1 || payload.Included[0].Type != ResourceTypeGameCenterLeaderboardVersions || payload.Included[0].ID != "${lbVer1}" {
+			t.Fatalf("unexpected included initial version: %+v", payload.Included)
+		}
+		assertAuthorized(t, req)
+	}, response)
+
+	attrs := GameCenterLeaderboardCreateAttributes{
+		ReferenceName:    "Group Score",
+		VendorIdentifier: "grp.example.groupscore",
+		DefaultFormatter: "INTEGER",
+		ScoreSortType:    "DESC",
+		SubmissionType:   "BEST_SCORE",
+	}
+	if _, err := client.CreateGameCenterLeaderboardV2(context.Background(), "", "group-1", attrs, nil); err != nil {
+		t.Fatalf("CreateGameCenterLeaderboardV2() error: %v", err)
+	}
+}
+
+func TestUpdateGameCenterLeaderboardV2(t *testing.T) {
+	response := jsonResponse(http.StatusOK, `{"data":{"type":"gameCenterLeaderboards","id":"lb-1","attributes":{"referenceName":"Updated Name","vendorIdentifier":"com.example.highscore","defaultFormatter":"INTEGER","scoreSortType":"DESC","submissionType":"BEST_SCORE"}}}`)
+	client := newTestClient(t, func(req *http.Request) {
+		if req.Method != http.MethodPatch {
+			t.Fatalf("expected PATCH, got %s", req.Method)
+		}
+		if req.URL.Path != "/v2/gameCenterLeaderboards/lb-1" {
+			t.Fatalf("expected path /v2/gameCenterLeaderboards/lb-1, got %s", req.URL.Path)
+		}
+		var payload GameCenterLeaderboardUpdateRequest
+		if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
+			t.Fatalf("failed to decode request: %v", err)
+		}
+		if payload.Data.ID != "lb-1" || payload.Data.Type != ResourceTypeGameCenterLeaderboards {
+			t.Fatalf("unexpected payload: %+v", payload.Data)
+		}
+		assertAuthorized(t, req)
+	}, response)
+
+	name := "Updated Name"
+	attrs := GameCenterLeaderboardUpdateAttributes{ReferenceName: &name}
+	if _, err := client.UpdateGameCenterLeaderboardV2(context.Background(), "lb-1", attrs); err != nil {
+		t.Fatalf("UpdateGameCenterLeaderboardV2() error: %v", err)
+	}
+}
+
+func TestCreateGameCenterAchievementLocalization(t *testing.T) {
+	response := jsonResponse(http.StatusCreated, `{"data":{"type":"gameCenterAchievementLocalizations","id":"loc-1","attributes":{"locale":"en-US","name":"First Win","beforeEarnedDescription":"Win your first game","afterEarnedDescription":"You won!"}}}`)
+	client := newTestClient(t, func(req *http.Request) {
+		if req.Method != http.MethodPost {
+			t.Fatalf("expected POST, got %s", req.Method)
+		}
+		if req.URL.Path != "/v1/gameCenterAchievementLocalizations" {
+			t.Fatalf("expected path /v1/gameCenterAchievementLocalizations, got %s", req.URL.Path)
+		}
+		var payload GameCenterAchievementLocalizationCreateRequest
+		if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
+			t.Fatalf("failed to decode request: %v", err)
+		}
+		if payload.Data.Type != ResourceTypeGameCenterAchievementLocalizations {
+			t.Fatalf("unexpected type: %s", payload.Data.Type)
+		}
+		if payload.Data.Attributes.Locale != "en-US" {
+			t.Fatalf("unexpected locale: %s", payload.Data.Attributes.Locale)
+		}
+		if payload.Data.Attributes.Name != "First Win" {
+			t.Fatalf("unexpected name: %s", payload.Data.Attributes.Name)
+		}
+		if payload.Data.Relationships == nil || payload.Data.Relationships.GameCenterAchievement.Data.ID != "ach-1" {
+			t.Fatalf("unexpected relationships: %+v", payload.Data.Relationships)
+		}
+		assertAuthorized(t, req)
+	}, response)
+
+	attrs := GameCenterAchievementLocalizationCreateAttributes{
+		Locale:                  "en-US",
+		Name:                    "First Win",
+		BeforeEarnedDescription: "Win your first game",
+		AfterEarnedDescription:  "You won!",
+	}
+	if _, err := client.CreateGameCenterAchievementLocalization(context.Background(), "ach-1", attrs); err != nil {
+		t.Fatalf("CreateGameCenterAchievementLocalization() error: %v", err)
+	}
+}
+
+func TestCreateGameCenterLeaderboardEntrySubmission(t *testing.T) {
+	response := jsonResponse(http.StatusCreated, `{"data":{"type":"gameCenterLeaderboardEntrySubmissions","id":"sub-1"}}`)
+	client := newTestClient(t, func(req *http.Request) {
+		if req.Method != http.MethodPost {
+			t.Fatalf("expected POST, got %s", req.Method)
+		}
+		if req.URL.Path != "/v1/gameCenterLeaderboardEntrySubmissions" {
+			t.Fatalf("expected path /v1/gameCenterLeaderboardEntrySubmissions, got %s", req.URL.Path)
+		}
+		var payload GameCenterLeaderboardEntrySubmissionCreateRequest
+		if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
+			t.Fatalf("failed to decode request: %v", err)
+		}
+		if payload.Data.Type != ResourceTypeGameCenterLeaderboardEntrySubmissions {
+			t.Fatalf("expected type gameCenterLeaderboardEntrySubmissions, got %q", payload.Data.Type)
+		}
+		if payload.Data.Attributes.VendorIdentifier != "com.example.leaderboard" || payload.Data.Attributes.Score != "100" {
+			t.Fatalf("unexpected attributes: %+v", payload.Data.Attributes)
+		}
+		if payload.Data.Attributes.PreReleased == nil || !*payload.Data.Attributes.PreReleased {
+			t.Fatalf("expected preReleased=true, got %+v", payload.Data.Attributes.PreReleased)
+		}
+		assertAuthorized(t, req)
+	}, response)
+
+	preReleased := true
+	attrs := GameCenterLeaderboardEntrySubmissionAttributes{
+		VendorIdentifier: "com.example.leaderboard",
+		Score:            "100",
+		BundleID:         "com.example.app",
+		ScopedPlayerID:   "player-1",
+		PreReleased:      &preReleased,
+	}
+	if _, err := client.CreateGameCenterLeaderboardEntrySubmission(context.Background(), attrs); err != nil {
+		t.Fatalf("CreateGameCenterLeaderboardEntrySubmission() error: %v", err)
+	}
+}
+
+func TestCreateGameCenterPlayerAchievementSubmission(t *testing.T) {
+	response := jsonResponse(http.StatusCreated, `{"data":{"type":"gameCenterPlayerAchievementSubmissions","id":"sub-1"}}`)
+	client := newTestClient(t, func(req *http.Request) {
+		if req.Method != http.MethodPost {
+			t.Fatalf("expected POST, got %s", req.Method)
+		}
+		if req.URL.Path != "/v1/gameCenterPlayerAchievementSubmissions" {
+			t.Fatalf("expected path /v1/gameCenterPlayerAchievementSubmissions, got %s", req.URL.Path)
+		}
+		var payload GameCenterPlayerAchievementSubmissionCreateRequest
+		if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
+			t.Fatalf("failed to decode request: %v", err)
+		}
+		if payload.Data.Type != ResourceTypeGameCenterPlayerAchievementSubmissions {
+			t.Fatalf("expected type gameCenterPlayerAchievementSubmissions, got %q", payload.Data.Type)
+		}
+		if payload.Data.Attributes.VendorIdentifier != "com.example.achievement" || payload.Data.Attributes.PercentageAchieved != 100 {
+			t.Fatalf("unexpected attributes: %+v", payload.Data.Attributes)
+		}
+		if payload.Data.Attributes.PreReleased == nil || !*payload.Data.Attributes.PreReleased {
+			t.Fatalf("expected preReleased=true, got %+v", payload.Data.Attributes.PreReleased)
+		}
+		assertAuthorized(t, req)
+	}, response)
+
+	preReleased := true
+	attrs := GameCenterPlayerAchievementSubmissionAttributes{
+		VendorIdentifier:   "com.example.achievement",
+		PercentageAchieved: 100,
+		BundleID:           "com.example.app",
+		ScopedPlayerID:     "player-1",
+		PreReleased:        &preReleased,
+	}
+	if _, err := client.CreateGameCenterPlayerAchievementSubmission(context.Background(), attrs); err != nil {
+		t.Fatalf("CreateGameCenterPlayerAchievementSubmission() error: %v", err)
+	}
+}

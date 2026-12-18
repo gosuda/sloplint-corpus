@@ -1,0 +1,187 @@
+package iap
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"strconv"
+	"strings"
+
+	"github.com/peterbourgon/ff/v3/ffcli"
+	"github.com/rudrankriyam/App-Store-Connect-CLI/internal/asc"
+	"github.com/rudrankriyam/App-Store-Connect-CLI/internal/cli/shared"
+)
+
+// newIAPAvailabilityCommand returns the canonical pricing availability command group.
+func newIAPAvailabilityCommand(d *shared.Deps) *ffcli.Command {
+	return shared.NewGroupCommand(d, shared.GroupHelp{
+		Name:       "availability",
+		ShortUsage: "asc iap pricing availability <subcommand> [flags]",
+		ShortHelp:  "Manage in-app purchase availability.",
+		LongHelp: `Manage in-app purchase availability.
+
+Examples:
+  asc iap pricing availability view --iap-id "IAP_ID"
+  asc iap pricing availability set --iap-id "IAP_ID" --territories "US,Canada"
+  asc iap pricing availability set --iap-id "IAP_ID" --all-territories`,
+	},
+		newIAPAvailabilityGetCommand(d),
+		newIAPAvailabilitySetCommand(d),
+	)
+}
+
+// newIAPAvailabilityGetCommand returns the availability get subcommand.
+func newIAPAvailabilityGetCommand(d *shared.Deps) *ffcli.Command {
+	fs := d.NewFlagSet("pricing availability view", flag.ExitOnError)
+
+	appID := addIAPLookupAppFlag(fs)
+	iapID := shared.BindResourceIDFlag(fs, "iap-id", "inAppPurchases", "In-app purchase ID, product ID, or exact current name")
+	include := fs.String("include", "", "Include related resources in JSON: availableTerritories")
+	output := d.BindOutputFlags(fs)
+
+	return &ffcli.Command{
+		Name:       "view",
+		ShortUsage: "asc iap pricing availability view --iap-id \"IAP_ID\"",
+		ShortHelp:  "View in-app purchase availability.",
+		LongHelp: `View in-app purchase availability.
+
+Use --include availableTerritories --output json to see the territories Apple
+includes with the availability. For the complete list, pass the availability
+ID from data.id to asc iap pricing availabilities available-territories with
+--paginate.
+
+Examples:
+  asc iap pricing availability view --iap-id "IAP_ID"
+  asc iap pricing availability view --iap-id "IAP_ID" --include availableTerritories --output json`,
+		FlagSet:   fs,
+		UsageFunc: d.DefaultUsageFunc,
+		Exec: func(ctx context.Context, args []string) error {
+			iapValue := strings.TrimSpace(*iapID)
+			if iapValue == "" {
+				return d.RequiredFlag("--iap-id")
+			}
+			if err := shared.ValidateInclude(*include, "availableTerritories"); err != nil {
+				return d.UsageErr(err)
+			}
+
+			client, err := d.Client()
+			if err != nil {
+				return fmt.Errorf("iap pricing availability view: %w", err)
+			}
+
+			iapValue, err = resolveIAPLookupIDWithTimeout(ctx, d, client, *appID, iapValue)
+			if err != nil {
+				return err
+			}
+
+			requestCtx, cancel := d.Timeout(ctx)
+			defer cancel()
+
+			resp, err := client.GetInAppPurchaseAvailability(requestCtx, iapValue,
+				asc.WithIAPAvailabilityInclude(shared.SplitUniqueCSV(*include)),
+			)
+			if err != nil {
+				if asc.IsMissingResourceOfType(err, "inAppPurchaseAvailabilities") {
+					safeIAPID := asc.SanitizeTerminalText(iapValue)
+					appArg := ""
+					if appValue := strings.TrimSpace(d.ResolveAppID(*appID)); appValue != "" {
+						if !shared.IsNumericAppID(appValue) {
+							appValue = strconv.Quote(appValue)
+						}
+						appArg = "--app " + asc.SanitizeTerminalText(appValue) + " "
+					}
+					fmt.Fprintf(d.IO.ErrOut, "In-app purchase %s has no availability configured yet; create it with: asc iap pricing availability set %s--iap-id %s --all-territories, or choose territories with --territories \"USA\"\n", safeIAPID, appArg, safeIAPID)
+					return shared.NewNotConfiguredReportedError(
+						fmt.Errorf("iap pricing availability view: in-app purchase %q has no availability configured", iapValue),
+						"This in-app purchase has no availability yet. Create it with asc iap pricing availability set --iap-id IAP_ID --all-territories, or choose territories with --territories USA.",
+					)
+				}
+				return shared.WithNotFoundRecovery(fmt.Errorf("iap pricing availability view: failed to fetch: %w", err), "--iap-id", iapIDNotFoundHint)
+			}
+
+			return d.PrintOutput(resp, *output.Output, *output.Pretty)
+		},
+	}
+}
+
+// newIAPAvailabilitySetCommand returns the availability set subcommand.
+func newIAPAvailabilitySetCommand(d *shared.Deps) *ffcli.Command {
+	fs := d.NewFlagSet("pricing availability set", flag.ExitOnError)
+
+	appID := addIAPLookupAppFlag(fs)
+	iapID := shared.BindResourceIDFlag(fs, "iap-id", "inAppPurchases", "In-app purchase ID, product ID, or exact current name")
+	territories := shared.BindOnceCSVFlag(fs, "territories", "Territory inputs (comma-separated; accepts alpha-2, alpha-3, or exact English country names; required unless --all-territories)")
+	allTerritories := fs.Bool("all-territories", false, "Make the in-app purchase available in every territory in Apple's current territory catalog (mutually exclusive with --territories)")
+	availableInNew := fs.Bool("available-in-new-territories", false, "Include new territories automatically")
+	output := d.BindOutputFlags(fs)
+
+	return &ffcli.Command{
+		Name:       "set",
+		ShortUsage: "asc iap pricing availability set --iap-id \"IAP_ID\" (--territories \"US,Canada\" | --all-territories)",
+		ShortHelp:  "Set in-app purchase availability in territories.",
+		LongHelp: `Set in-app purchase availability in territories.
+
+--all-territories selects every territory in Apple's current territory catalog
+instead of a --territories list.
+
+Examples:
+  asc iap pricing availability set --iap-id "IAP_ID" --territories "US,Canada"
+  asc iap pricing availability set --iap-id "IAP_ID" --all-territories --available-in-new-territories`,
+		FlagSet:   fs,
+		UsageFunc: d.DefaultUsageFunc,
+		Exec: func(ctx context.Context, args []string) error {
+			if err := d.RecoverBoolFlagTailArgs(fs, args, availableInNew); err != nil {
+				return err
+			}
+
+			iapValue := strings.TrimSpace(*iapID)
+			if iapValue == "" {
+				return d.RequiredFlag("--iap-id")
+			}
+
+			if territories.Provided() && *allTerritories {
+				fmt.Fprintln(d.IO.ErrOut, "Error: --territories and --all-territories are mutually exclusive")
+				return shared.WithDiagnostic(shared.InvalidValueUsageError("--all-territories"), shared.DiagnosticConflictingInput, "--all-territories")
+			}
+			var territoryIDs []string
+			if !*allTerritories {
+				normalized, err := shared.NormalizeASCTerritoryCSV(territories.String())
+				if err != nil {
+					return d.UsageErr(err)
+				}
+				if len(normalized) == 0 {
+					fmt.Fprintln(d.IO.ErrOut, "Error: --territories or --all-territories is required")
+					return shared.MissingRequiredUsageError("--territories")
+				}
+				territoryIDs = normalized
+			}
+
+			client, err := d.Client()
+			if err != nil {
+				return fmt.Errorf("iap availability set: %w", err)
+			}
+
+			iapValue, err = resolveIAPLookupIDWithTimeout(ctx, d, client, *appID, iapValue)
+			if err != nil {
+				return err
+			}
+
+			requestCtx, cancel := d.Timeout(ctx)
+			defer cancel()
+
+			if *allTerritories {
+				territoryIDs, err = shared.FetchTerritoryCatalogIDs(requestCtx, client)
+				if err != nil {
+					return fmt.Errorf("iap availability set: %w", err)
+				}
+			}
+
+			resp, err := client.CreateInAppPurchaseAvailability(requestCtx, iapValue, *availableInNew, territoryIDs)
+			if err != nil {
+				return fmt.Errorf("iap availability set: failed to set: %w", err)
+			}
+
+			return d.PrintOutput(resp, *output.Output, *output.Pretty)
+		},
+	}
+}

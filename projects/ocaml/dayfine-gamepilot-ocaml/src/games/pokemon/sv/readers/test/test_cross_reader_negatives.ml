@@ -1,0 +1,201 @@
+(* SV's readers on the whole frames among each other's test images
+   (scenes/*/* probed into fixtures/scenes.probes.jsonl and cross_sample.txt
+   probed into fixtures/cross.probes.jsonl): a reader reads nothing on another
+   reader's frame, but for the true overlaps listed here. The known defects are
+   readers that do read their target where it is not; the test prints them and
+   holds each to its count, so the list only shrinks. *)
+open OUnit2
+module C = Cross_reader_negatives
+open C
+
+let sample =
+  Image_probe_fixtures.read_image_probes "fixtures/scenes.probes.jsonl"
+  @ Image_probe_fixtures.read_image_probes "fixtures/cross.probes.jsonl"
+
+let overlap reader shows folder images : overlap =
+  { reader; folder; images; shows }
+
+(* Overworld frames with no minimap: indoor/early-game frames, a black frame, a
+   fall and overworld close-ups. *)
+let overworld_without_minimap =
+  [
+    "bedroom";
+    "bedroom-dressed";
+    "none-black";
+    "none-falling";
+    "none-run-azumarill";
+    "none-run-nemona";
+    "none-run-pack-arm-up";
+    "none-run-pack-at-edge";
+    "overworld-after-swap";
+    "overworld-battle-prompt";
+    "stairs-walking";
+    "upstairs-walking";
+  ]
+
+(* The same, and the battle's red flash that recolours the minimap. *)
+let overworld_without_radar =
+  "none-run-battle-flash" :: overworld_without_minimap
+
+let orthworm_frames =
+  [
+    "scarlet-end-1";
+    "scarlet-end-2";
+    "scarlet-end-3";
+    "scarlet-end-4";
+    "scarlet-sunlit-ground";
+    "violet-chase-field";
+    "violet-missed-look";
+    "violet-missed-rain-on-foot";
+    "violet-missed-wall-riding";
+    "violet-sunlit-sand";
+  ]
+
+let stairs = [ "stairs-below"; "stairs-climbing"; "stairs-top" ]
+let path = [ "overworld-mailbox"; "overworld-path" ]
+
+let minimap_overlaps =
+  let ball = overlap "Overworld" "the minimap's yellow ball" in
+  let north = overlap "Radar_north" "the minimap's N" in
+  let arrow = overlap "Player_arrow" "the minimap's player arrow" in
+  let flag = overlap "Minimap_destination_marker" "a destination flag" in
+  let objective = overlap "Minimap_objective_marker" "an objective's hexagon" in
+  let orthworm_arrows =
+    List.filter (fun n -> n <> "violet-missed-look") orthworm_frames
+  in
+  let non_flag_overworld =
+    overworld_without_radar
+    @ List.filter
+        (fun n -> n <> "scarlet-end-4" && n <> "scarlet-sunlit-ground")
+        orthworm_frames
+    @ stairs @ path
+  in
+  [
+    ball "overworld" (All_but overworld_without_minimap);
+    ball "remember-moves"
+      (Only
+         [
+           "evolution-forget-or-keep";
+           "evolution-forget-or-keep-2";
+           "evolution-learn-message";
+         ]);
+    north "overworld" (All_but overworld_without_radar);
+    arrow "overworld" (Only (orthworm_arrows @ stairs @ path));
+    flag "overworld" (All_but non_flag_overworld);
+    objective "overworld" (Only ("stairs-below" :: orthworm_frames));
+  ]
+
+let menu_overlaps =
+  let fly_prompt = Only [ "kitakami-fly-prompt-mossui" ] in
+  [
+    overlap "Tutorial_card" "the auto-heal tutorial's card over the open menu"
+      "main_menu"
+      (Only [ "auto-heal-card-page-2"; "auto-heal-card-page-3" ]);
+    overlap "Yes_no" "the save prompt's Yes and No" "main_menu"
+      (Only [ "save-prompt-on-yes"; "save-yes-no" ]);
+    overlap "Tutorial_card" "a page of the map's tutorial, a cream card"
+      "map_app"
+      (Only
+         [ "map-switch-tutorial"; "map-tutorial-page-1"; "map-tutorial-page-4" ]);
+    overlap "Dialog_box" "the fly prompt's box" "map_app" fly_prompt;
+    overlap "Yes_no" "the fly prompt's Yes and No" "map_app" fly_prompt;
+  ]
+
+let defect reader cause wrong : defect = { reader; cause; wrong }
+
+(* Not fixed here: each is its reader's own follow-up. *)
+let known_defects =
+  [
+    defect "Map_region"
+      "reads a region off the map app: the Options list, grass, snow"
+      [
+        ("main_menu", 2);
+        ("map-tutorial", 1);
+        ("new-game", 3);
+        ("options", 32);
+        ("overworld", 9);
+        ("remember-moves", 4);
+        ("starter", 1);
+        ("summary", 1);
+      ];
+    defect "Orthworm_in_sight"
+      "steel-grey that is no Orthworm: a wall, a look's portrait, the alert's \
+       burst"
+      [
+        ("main_menu", 2); ("new-game", 4); ("remember-moves", 1); ("starter", 1);
+      ];
+    defect "Lock_plate" "a pale pill-sized patch reads as the level pill"
+      [
+        ("map_app", 2); ("overworld", 4); ("remember-moves", 1); ("summary", 3);
+      ];
+    defect "Battle_party_menu"
+      "the main menu's party column and a move list's rows read as the list"
+      [ ("main_menu", 2); ("summary", 2) ];
+    defect "Battle_intro_arrow"
+      "any white in its box reads as the arrow: the map app, move lists, a \
+       keyboard"
+      [
+        ("map_app", 28);
+        ("new-game", 1);
+        ("overworld", 1);
+        ("remember-moves", 1);
+        ("starter", 1);
+        ("summary", 9);
+      ];
+    defect "Battle_bag"
+      "the Options list's and the summary's headers read as the Bag's"
+      [ ("options", 33); ("overworld", 1); ("summary", 14) ];
+    defect "Move_learn_choice"
+      "any Yes/No prompt's two rows read as the choice's"
+      [ ("main_menu", 2); ("map_app", 1); ("options", 2) ];
+    defect "Ride_indicator"
+      "a dark strip with no main menu reads as on foot: the map app, a new \
+       game's screens"
+      [ ("map_app", 14); ("new-game", 8); ("overworld", 3) ];
+    defect "White_triangle"
+      "a white shape on a snow slope reads as the triangle"
+      [ ("remember-moves", 1) ];
+    defect "Options_menu"
+      "the summary's and move lists' header and footer read as the Options \
+       list's"
+      [ ("summary", 13) ];
+    defect "Esp_training_screen"
+      "a black frame reads as the bubble's white edges"
+      [ ("overworld", 1) ];
+    defect "Box_screen"
+      "dark flat bars read as the box screen: the map app, a new game's \
+       screens, black"
+      [ ("main_menu", 1); ("map_app", 19); ("new-game", 7); ("overworld", 2) ];
+    defect "Bag_menu"
+      "the Options list's and the summary's headers read as the Bag's"
+      [ ("options", 33); ("summary", 14) ];
+  ]
+
+(* Readers a program reads in one scene only, so what they read elsewhere is
+   printed and not held to the bar (R40 says who may join). *)
+let one_scene_readers : one_scene list =
+  [
+    {
+      reader = "Olive_detector";
+      read_in =
+        "the olive_roll step of 02.07-olive-roll \
+         (Live_walk_and_talk.olive_roll subscribes its probe for that step \
+         alone)";
+      reason = "used in a single scene of the game, a single step of the plan";
+    };
+  ]
+
+let lists : C.lists =
+  {
+    true_overlaps = minimap_overlaps @ menu_overlaps;
+    known_defects;
+    one_scene_readers;
+  }
+
+let () =
+  List.iter
+    (fun (reader, why) -> Printf.printf "not run: %s (%s)\n" reader why)
+    Sv_cross_readers.not_run;
+  run_test_tt_main
+    (C.suite "sv cross-reader negatives" ~readers:Sv_cross_readers.readers
+       ~sample lists)

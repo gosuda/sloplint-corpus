@@ -1,0 +1,88 @@
+package asc
+
+import (
+	"context"
+	"fmt"
+)
+
+// AgeRatingDeclarationAttributes describes the age rating declaration attributes.
+type AgeRatingDeclarationAttributes struct {
+	// Boolean content descriptors
+	DatingAndRelationships   *bool         `json:"datingAndRelationships,omitempty"`
+	SharedLocation           *bool         `json:"sharedLocation,omitempty"`
+	Advertising              *bool         `json:"advertising,omitempty"`
+	Gambling                 *bool         `json:"gambling,omitempty"`
+	HealthOrWellnessTopics   *bool         `json:"healthOrWellnessTopics,omitempty"`
+	LootBox                  *bool         `json:"lootBox,omitempty"`
+	MessagingAndChat         *bool         `json:"messagingAndChat,omitempty"`
+	ParentalControls         *bool         `json:"parentalControls,omitempty"`
+	AgeAssurance             *bool         `json:"ageAssurance,omitempty"`
+	SocialMedia              *NullableBool `json:"socialMedia,omitempty"`
+	SocialMediaAgeRestricted *NullableBool `json:"socialMediaAgeRestricted,omitempty"`
+	UnrestrictedWebAccess    *bool         `json:"unrestrictedWebAccess,omitempty"`
+	UserGeneratedContent     *bool         `json:"userGeneratedContent,omitempty"`
+
+	// Enum content descriptors (NONE, INFREQUENT_OR_MILD, FREQUENT_OR_INTENSE)
+	AlcoholTobaccoOrDrugUseOrReferences         *string `json:"alcoholTobaccoOrDrugUseOrReferences,omitempty"`
+	Contests                                    *string `json:"contests,omitempty"`
+	GamblingSimulated                           *string `json:"gamblingSimulated,omitempty"`
+	GunsOrOtherWeapons                          *string `json:"gunsOrOtherWeapons,omitempty"`
+	MedicalOrTreatmentInformation               *string `json:"medicalOrTreatmentInformation,omitempty"`
+	ProfanityOrCrudeHumor                       *string `json:"profanityOrCrudeHumor,omitempty"`
+	SexualContentGraphicAndNudity               *string `json:"sexualContentGraphicAndNudity,omitempty"`
+	SexualContentOrNudity                       *string `json:"sexualContentOrNudity,omitempty"`
+	HorrorOrFearThemes                          *string `json:"horrorOrFearThemes,omitempty"`
+	MatureOrSuggestiveThemes                    *string `json:"matureOrSuggestiveThemes,omitempty"`
+	ViolenceCartoonOrFantasy                    *string `json:"violenceCartoonOrFantasy,omitempty"`
+	ViolenceRealistic                           *string `json:"violenceRealistic,omitempty"`
+	ViolenceRealisticProlongedGraphicOrSadistic *string `json:"violenceRealisticProlongedGraphicOrSadistic,omitempty"`
+
+	// Age rating overrides and metadata
+	KidsAgeBand                    *string         `json:"kidsAgeBand,omitempty"`
+	AgeRatingOverride              *string         `json:"ageRatingOverride,omitempty"`
+	AgeRatingOverrideV2            *string         `json:"ageRatingOverrideV2,omitempty"`
+	GracRatingClassificationNumber *NullableString `json:"gracRatingClassificationNumber,omitempty"`
+	KoreaAgeRatingOverride         *string         `json:"koreaAgeRatingOverride,omitempty"`
+	DeveloperAgeRatingInfoURL      *string         `json:"developerAgeRatingInfoUrl,omitempty"`
+
+	// Deprecated fields (kept for backward compatibility with older API responses)
+	SeventeenPlus *bool `json:"seventeenPlus,omitempty"`
+
+	api apiAttributes
+}
+
+// AppStoreAgeRating represents an App Store age rating value.
+type AppStoreAgeRating string
+
+// AgeRatingDeclarationUpdateData is the data portion of an update request.
+type AgeRatingDeclarationUpdateData struct {
+	Type       ResourceType                   `json:"type"`
+	ID         string                         `json:"id"`
+	Attributes AgeRatingDeclarationAttributes `json:"attributes"`
+}
+
+// GetAgeRatingDeclarationForAppStoreVersion retrieves the age rating declaration for a version.
+//
+// Apple removed the version-scoped endpoint in API 4.3, so this now resolves the
+// backing app info and retrieves the declaration from the supported app-info path.
+func (c *Client) GetAgeRatingDeclarationForAppStoreVersion(ctx context.Context, versionID string, opts ...AgeRatingDeclarationOption) (*AgeRatingDeclarationResponse, error) {
+	appInfoID, err := c.ResolveAppInfoIDForAppStoreVersion(ctx, versionID)
+	if err != nil {
+		return nil, err
+	}
+	return c.GetAgeRatingDeclarationForAppInfo(ctx, appInfoID, opts...)
+}
+
+// UpdateAgeRatingDeclaration updates an age rating declaration by ID.
+func (c *Client) UpdateAgeRatingDeclaration(ctx context.Context, declarationID string, attributes AgeRatingDeclarationAttributes) (*AgeRatingDeclarationResponse, error) {
+	attributes.api = apiAttributes{}
+	request := AgeRatingDeclarationUpdateRequest{
+		Data: AgeRatingDeclarationUpdateData{
+			Type:       ResourceTypeAgeRatingDeclarations,
+			ID:         declarationID,
+			Attributes: attributes,
+		},
+	}
+
+	return sendJSON[AgeRatingDeclarationResponse](ctx, c, writeRequest{Method: "PATCH", Path: fmt.Sprintf("/v1/ageRatingDeclarations/%s", declarationID), Payload: request})
+}

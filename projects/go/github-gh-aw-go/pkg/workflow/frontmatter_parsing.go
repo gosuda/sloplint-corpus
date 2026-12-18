@@ -1,0 +1,354 @@
+package workflow
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"reflect"
+	"slices"
+	"strings"
+
+	"github.com/github/gh-aw/pkg/parser"
+	"github.com/github/gh-aw/pkg/workflow/feature/network"
+	"github.com/github/gh-aw/pkg/workflow/feature/runtimes"
+)
+
+type frontmatterConfigError struct {
+	field string
+	msg   string
+	cause error
+}
+
+func (e *frontmatterConfigError) Error() string {
+	if e.msg != "" {
+		return e.msg
+	}
+	return e.cause.Error()
+}
+
+func (e *frontmatterConfigError) Unwrap() error {
+	return e.cause
+}
+
+// ParseFrontmatterConfig creates a FrontmatterConfig from a raw frontmatter map
+// This provides a single entry point for converting untyped frontmatter into
+// a structured configuration with better error handling.
+func ParseFrontmatterConfig(frontmatter map[string]any) (*FrontmatterConfig, error) {
+	frontmatterTypesLog.Printf("Parsing frontmatter config with %d fields", len(frontmatter))
+	if value, exists := frontmatter["tracker-id"]; exists {
+		if _, ok := value.(string); !ok {
+			frontmatterTypesLog.Printf("Invalid tracker-id type: %T", value)
+			return nil, &frontmatterConfigError{
+				field: "tracker-id",
+				cause: fmt.Errorf("tracker-id must be a string, got %T. Example: tracker-id: \"my-tracker-123\"", value),
+			}
+		}
+	}
+	normalized := normalizeFrontmatterConfig(frontmatter)
+	delete(normalized, network.FieldName)
+	delete(normalized, runtimes.FieldName)
+	config, err := decodeFrontmatterConfig(normalized)
+	if err != nil {
+		return nil, err
+	}
+	config.Description = strings.TrimSpace(config.Description)
+	config.Intent = strings.TrimSpace(config.Intent)
+	config.Source = strings.TrimSpace(config.Source)
+	config.Redirect = strings.TrimSpace(config.Redirect)
+	if err := validateParsedFrontmatterConfig(config, frontmatter); err != nil {
+		return nil, err
+	}
+	frontmatterTypesLog.Printf("Successfully parsed frontmatter config: name=%s", config.Name)
+	return config, nil
+}
+
+func decodePromptConfig(raw any) (PromptConfig, error) {
+	inlined, ok := raw.(bool)
+	if raw != nil && !ok {
+		return PromptConfig{}, &frontmatterConfigError{field: "inlined-imports", cause: fmt.Errorf("inlined-imports must be a boolean, got %T", raw)}
+	}
+	return PromptConfig{InlinedImports: inlined}, nil
+}
+
+func resolveWorkflowMetadata(raw any, imports []parser.ImportedFrontmatter) (WorkflowMetadata, error) {
+	docs, err := decodeMetadataDocs(raw)
+	if err != nil {
+		return WorkflowMetadata{}, err
+	}
+	for _, imp := range imports {
+		if docs != "" {
+			break
+		}
+		// Non-workflow Markdown may use metadata for unrelated content.
+		if imported, err := decodeMetadataDocs(imp.Frontmatter["metadata"]); err == nil {
+			docs = imported
+		}
+	}
+	return WorkflowMetadata{Docs: docs}, nil
+}
+
+func decodeMetadataDocs(raw any) (string, error) {
+	if raw == nil {
+		return "", nil
+	}
+	switch meta := raw.(type) {
+	case map[string]any:
+		rawDocs, exists := meta["docs"]
+		if !exists || rawDocs == nil {
+			return "", nil
+		}
+		docs, ok := rawDocs.(string)
+		if !ok {
+			return "", &frontmatterConfigError{field: "metadata.docs", cause: fmt.Errorf("metadata.docs must be a string, got %T", rawDocs)}
+		}
+		return strings.TrimSpace(docs), nil
+	case map[string]string:
+		return strings.TrimSpace(meta["docs"]), nil
+	default:
+		return "", &frontmatterConfigError{field: "metadata", cause: fmt.Errorf("metadata must be an object, got %T", raw)}
+	}
+}
+
+// decodeFrontmatterRedirect decodes and trims only the redirect field for
+// redirect-only placeholder detection before full workflow validation.
+func decodeFrontmatterRedirect(frontmatter map[string]any) string {
+	redirect, ok := frontmatter["redirect"].(string)
+	if !ok {
+		return ""
+	}
+	return strings.TrimSpace(redirect)
+}
+
+func decodeFrontmatterConfig(frontmatter map[string]any) (*FrontmatterConfig, error) {
+	// Use JSON marshaling so TemplatableInt32 accepts integers and GitHub Actions expressions.
+	jsonBytes, err := json.Marshal(frontmatter)
+	if err != nil {
+		frontmatterTypesLog.Printf("Failed to marshal frontmatter: %v", err)
+		return nil, &frontmatterConfigError{cause: fmt.Errorf("failed to marshal frontmatter to JSON: %w", err)}
+	}
+	var config FrontmatterConfig
+	if err := json.Unmarshal(jsonBytes, &config); err != nil {
+		frontmatterTypesLog.Printf("Failed to unmarshal frontmatter: %v", err)
+		return nil, formatFrontmatterDecodeError(frontmatter, err)
+	}
+	return &config, nil
+}
+
+func formatFrontmatterDecodeError(frontmatter map[string]any, err error) error {
+	var typeErr *json.UnmarshalTypeError
+	if errors.As(err, &typeErr) {
+		fieldPath := normalizeDecodeErrorFieldPath(frontmatter, typeErr.Field)
+		if fieldPath != "" {
+			return &frontmatterConfigError{
+				field: fieldPath,
+				msg:   fmt.Sprintf("'%s': expected %s, got %s", fieldPath, describeExpectedJSONType(typeErr.Type), typeErr.Value),
+				cause: err,
+			}
+		}
+	}
+
+	if field, fieldErr := findFailingFrontmatterField(frontmatter); field != "" {
+		msg := err.Error()
+		if fieldErr != nil {
+			msg = fieldErr.Error()
+		}
+		msg = strings.ReplaceAll(msg, "<field>", field)
+		if !messageStartsWithField(msg, field) {
+			msg = fmt.Sprintf("'%s': %s", field, msg)
+		}
+		return &frontmatterConfigError{field: field, msg: msg, cause: err}
+	}
+
+	return &frontmatterConfigError{cause: fmt.Errorf("failed to decode frontmatter settings: %w", err)}
+}
+
+func normalizeDecodeErrorFieldPath(frontmatter map[string]any, rawField string) string {
+	topField, rest, hasDot := strings.Cut(rawField, ".")
+	if topField == "" {
+		failingKey, _ := findFailingFrontmatterField(frontmatter)
+		return failingKey
+	}
+	if _, exists := frontmatter[topField]; exists {
+		return rawField
+	}
+	failingKey, _ := findFailingFrontmatterField(frontmatter)
+	if failingKey == "" {
+		return rawField
+	}
+	if strings.EqualFold(topField, failingKey) {
+		if hasDot {
+			return failingKey + "." + rest
+		}
+		return failingKey
+	}
+	return failingKey + "." + rawField
+}
+
+func messageStartsWithField(msg, field string) bool {
+	if strings.HasPrefix(msg, "'"+field+"'") {
+		return true
+	}
+	if !strings.HasPrefix(msg, field) {
+		return false
+	}
+	if len(msg) == len(field) {
+		return true
+	}
+	switch msg[len(field)] {
+	case '.', ':', ' ', '[':
+		return true
+	default:
+		return false
+	}
+}
+
+func findFailingFrontmatterField(frontmatter map[string]any) (string, error) {
+	for _, key := range slices.Sorted(maps.Keys(frontmatter)) {
+		single, err := json.Marshal(map[string]any{key: frontmatter[key]})
+		if err != nil {
+			return key, err
+		}
+		var config FrontmatterConfig
+		if err := json.Unmarshal(single, &config); err != nil {
+			return key, err
+		}
+	}
+	return "", nil
+}
+
+func describeExpectedJSONType(t reflect.Type) string {
+	if t == nil {
+		return "a valid value"
+	}
+	for t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	switch t.Kind() {
+	case reflect.Bool:
+		return "boolean"
+	case reflect.String:
+		return "string"
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		return "integer"
+	case reflect.Float32, reflect.Float64:
+		return "number"
+	case reflect.Slice, reflect.Array:
+		if t.Elem().Kind() == reflect.String {
+			return "array of strings"
+		}
+		return "array"
+	case reflect.Map, reflect.Struct:
+		return "object"
+	default:
+		return "a valid value"
+	}
+}
+
+func validateParsedFrontmatterConfig(config *FrontmatterConfig, frontmatter map[string]any) error {
+	if _, exists := frontmatter["tracker-id"]; exists {
+		trackerID, err := validateTrackerID(config.TrackerID)
+		if err != nil {
+			return &frontmatterConfigError{field: "tracker-id", cause: err}
+		}
+		config.TrackerID = trackerID
+	}
+	if err := validateFrontmatterCacheShape(frontmatter["cache"]); err != nil {
+		return &frontmatterConfigError{field: "cache", cause: err}
+	}
+	if err := validateThreatDetectionSuppressions(config.ThreatDetectionSuppressions); err != nil {
+		return &frontmatterConfigError{field: "threat-detection-suppress", cause: err}
+	}
+	if err := validateRunsOnValue(frontmatter["runs-on"]); err != nil {
+		return &frontmatterConfigError{field: "runs-on", cause: err}
+	}
+	if err := validateRunsOnValue(frontmatter["runs-on-slim"]); err != nil {
+		return wrapFrontmatterFieldError("runs-on-slim", err)
+	}
+	return validateSafeOutputRunsOn(frontmatter["safe-outputs"])
+}
+
+func validateTrackerID(raw string) (string, error) {
+	trackerID := strings.TrimSpace(raw)
+	if len(trackerID) < 8 {
+		frontmatterTypesLog.Printf("tracker-id too short: %d characters", len(trackerID))
+		return "", fmt.Errorf("tracker-id is %d characters long, expected at least 8 characters. Example: tracker-id: \"my-tracker-123\"", len(trackerID))
+	}
+	if len(trackerID) > 128 {
+		frontmatterTypesLog.Printf("tracker-id too long: %d characters", len(trackerID))
+		return "", fmt.Errorf("tracker-id is %d characters long, expected at most 128 characters. Example: tracker-id: \"my-tracker-123\"", len(trackerID))
+	}
+	for i, char := range trackerID {
+		if (char < 'a' || char > 'z') && (char < 'A' || char > 'Z') &&
+			(char < '0' || char > '9') && char != '-' && char != '_' {
+			frontmatterTypesLog.Printf("Invalid character in tracker-id at position %d", i+1)
+			return "", fmt.Errorf("tracker-id has unsupported character '%c' at position %d, expected only alphanumeric characters, hyphens, and underscores. Example: tracker-id: \"my-tracker-123\"", char, i+1)
+		}
+	}
+	frontmatterTypesLog.Printf("Successfully validated tracker-id: %s", trackerID)
+	return trackerID, nil
+}
+
+func wrapFrontmatterFieldError(field string, err error) error {
+	return &frontmatterConfigError{
+		field: field,
+		msg:   fmt.Sprintf("'%s': %s", field, err.Error()),
+		cause: err,
+	}
+}
+
+func validateFrontmatterCacheShape(cache any) error {
+	if cache == nil {
+		return nil
+	}
+	if _, ok := cache.(map[string]any); ok {
+		return nil
+	}
+	raw, err := json.Marshal(cache)
+	if err != nil {
+		return fmt.Errorf("invalid cache: expected a cache object or array of cache objects, got %T", cache)
+	}
+	var normalized any
+	if err := json.Unmarshal(raw, &normalized); err != nil {
+		return fmt.Errorf("invalid cache: expected a cache object or array of cache objects, got %T", cache)
+	}
+	switch value := normalized.(type) {
+	case nil, map[string]any:
+		return nil
+	case []any:
+		for i, entry := range value {
+			if _, ok := entry.(map[string]any); !ok {
+				return fmt.Errorf("invalid cache entry at index %d: expected a cache object, got %T", i, entry)
+			}
+		}
+		return nil
+	default:
+		return fmt.Errorf("invalid cache: expected a cache object or array of cache objects, got %T", cache)
+	}
+}
+
+func validateSafeOutputRunsOn(value any) error {
+	safeOutputs, ok := value.(map[string]any)
+	if !ok {
+		return nil
+	}
+	if err := validateRunsOnValue(safeOutputs["runs-on"]); err != nil {
+		return wrapFrontmatterFieldError("safe-outputs.runs-on", err)
+	}
+	if threat, ok := safeOutputs["threat-detection"].(map[string]any); ok {
+		if err := validateRunsOnValue(threat["runs-on"]); err != nil {
+			return wrapFrontmatterFieldError("safe-outputs.threat-detection.runs-on", err)
+		}
+	}
+	if jobs, ok := safeOutputs["jobs"].(map[string]any); ok {
+		for _, jobName := range slices.Sorted(maps.Keys(jobs)) {
+			if job, ok := jobs[jobName].(map[string]any); ok {
+				if err := validateRunsOnValue(job["runs-on"]); err != nil {
+					return wrapFrontmatterFieldError(fmt.Sprintf("safe-outputs.jobs.%s.runs-on", jobName), err)
+				}
+			}
+		}
+	}
+	return nil
+}

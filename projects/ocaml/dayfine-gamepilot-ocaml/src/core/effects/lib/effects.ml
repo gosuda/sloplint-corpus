@@ -1,0 +1,196 @@
+type measurements = Wire.frame
+type template_hash = string
+type awaited = Holds of measurements | Timeout
+type raced = Finished of Wire.batch_done | Stopped of measurements
+
+exception Rpc_error of Wire.error
+exception Disconnected of string
+exception Stop_requested of string
+
+let () =
+  Printexc.register_printer (function
+    | Stop_requested reason -> Some reason
+    | _ -> None)
+
+type _ Effect.t +=
+  | Submit : Wire.command list -> Wire.batch_done Effect.t
+  | Submit_at : float * Wire.command list -> Wire.batch_done Effect.t
+  | Await : (measurements -> bool) * int -> awaited Effect.t
+  | Race : Wire.command list * (measurements -> bool) -> raced Effect.t
+  | Race_held : Wire.command list * (measurements -> bool) -> raced Effect.t
+  | Replace : Wire.command list -> Wire.batch_done Effect.t
+  | Queue : Wire.command list -> unit Effect.t
+  | Now : float Effect.t
+  | Read : measurements option Effect.t
+  | Take_gaps : Wire.gap list Effect.t
+  | Renew_lease : int option -> unit Effect.t
+  | Load_state : string -> int Effect.t
+  | Reset : int Effect.t
+  | Save_state : string -> int Effect.t
+  | Save_frame : string -> int Effect.t
+  | Upload_template : string -> template_hash Effect.t
+  | Subscribe : Wire.probe_spec list -> string list Effect.t
+  | Unsubscribe : string list -> string list Effect.t
+  | Show_plan : Wire.Watch.plan -> unit Effect.t
+  | Show_log : string -> unit Effect.t
+  | Show_run : Wire.Watch_run.t -> unit Effect.t
+  | Show_counters : Wire.Watch.counter list -> unit Effect.t
+
+let submit commands = Effect.perform (Submit commands)
+
+let submit_at ~start_at_t_ms commands =
+  Effect.perform (Submit_at (start_at_t_ms, commands))
+
+let await ~timeout_ms pred = Effect.perform (Await (pred, timeout_ms))
+let race commands ~stop = Effect.perform (Race (commands, stop))
+
+(* Two effects: [Race_held] stops and leaves the batch running, then [Replace]
+   sends [then_ m] ([cancel] with [then]). *)
+let race_then commands ~stop ~then_ =
+  match Effect.perform (Race_held (commands, stop)) with
+  | Finished _ as raced -> raced
+  | Stopped m as raced ->
+      (* [then_] runs here, in the program, not in a handler: it may log or
+         read. *)
+      ignore (Effect.perform (Replace (then_ m)) : Wire.batch_done);
+      raced
+
+let queue commands = Effect.perform (Queue commands)
+let now () = Effect.perform Now
+let read () = Effect.perform Read
+let take_gaps () = Effect.perform Take_gaps
+let renew_lease ?ttl_ms () = Effect.perform (Renew_lease ttl_ms)
+let load_state path = Effect.perform (Load_state path)
+let reset () = Effect.perform Reset
+let save_state path = Effect.perform (Save_state path)
+let save_frame path = Effect.perform (Save_frame path)
+let upload_template png = Effect.perform (Upload_template png)
+let subscribe probes = Effect.perform (Subscribe probes)
+let unsubscribe ids = Effect.perform (Unsubscribe ids)
+let show_plan plan = Effect.perform (Show_plan plan)
+let show_log line = Effect.perform (Show_log line)
+let show_run run = Effect.perform (Show_run run)
+let show_counters items = Effect.perform (Show_counters items)
+let probe (m : measurements) id = List.assoc_opt id m.probes
+
+(* The folder of the run on this domain, if it keeps one, and how many frames
+   it kept under each stem ([keep_run_frame]). *)
+type run_folder = { dir : string; mutable kept : (string * int) list }
+
+let run_folder = Domain.DLS.new_key (fun () -> None)
+
+let with_run_folder dir f =
+  let outer = Domain.DLS.get run_folder in
+  Domain.DLS.set run_folder (Some { dir; kept = [] });
+  Fun.protect ~finally:(fun () -> Domain.DLS.set run_folder outer) f
+
+let saved path =
+  match save_frame path with
+  | (_ : int) -> true
+  | exception Rpc_error _ -> false
+
+let save_run_frame name =
+  match Domain.DLS.get run_folder with
+  | None -> ()
+  | Some folder -> ignore (saved (Filename.concat folder.dir name) : bool)
+
+let kept_frame_prefix = "kept-"
+
+(* Lower-case letters and digits; anything else a dash. *)
+let frame_stem stem =
+  String.map
+    (fun c ->
+      match Char.lowercase_ascii c with
+      | ('a' .. 'z' | '0' .. '9') as c -> c
+      | _ -> '-')
+    stem
+
+let keep_run_frame stem =
+  match Domain.DLS.get run_folder with
+  | None -> None
+  | Some folder ->
+      let stem = frame_stem stem in
+      let n = 1 + Option.value ~default:0 (List.assoc_opt stem folder.kept) in
+      folder.kept <- (stem, n) :: List.remove_assoc stem folder.kept;
+      let name = Printf.sprintf "%s%s-%d.png" kept_frame_prefix stem n in
+      let path = Filename.concat folder.dir name in
+      if saved path then Some path else None
+
+(* The probe ids the [with_probes] calls running on this domain subscribed:
+   an inner call subscribes and unsubscribes only the ones no outer call
+   holds. *)
+let held_ids = Domain.DLS.new_key (fun () -> [])
+
+let first_of_each_id probes =
+  List.fold_left
+    (fun kept (p : Wire.probe_spec) ->
+      if List.exists (fun (k : Wire.probe_spec) -> k.id = p.id) kept then kept
+      else kept @ [ p ])
+    [] probes
+
+(* The probes of [probes] no running [with_probes] holds, each id once. *)
+let not_held probes =
+  let held = Domain.DLS.get held_ids in
+  List.filter
+    (fun (p : Wire.probe_spec) -> not (List.mem p.id held))
+    (first_of_each_id probes)
+
+let with_probes probes f =
+  let fresh = not_held probes in
+  let ids = List.map (fun (p : Wire.probe_spec) -> p.id) fresh in
+  let outer = Domain.DLS.get held_ids in
+  if ids <> [] then ignore (subscribe fresh : string list);
+  Domain.DLS.set held_ids (ids @ outer);
+  let release () =
+    Domain.DLS.set held_ids outer;
+    if ids <> [] then ignore (unsubscribe ids : string list)
+  in
+  match f () with
+  | result ->
+      release ();
+      result
+  | exception (Disconnected _ as e) ->
+      Domain.DLS.set held_ids outer;
+      raise e
+  | exception e ->
+      release ();
+      raise e
+
+(* A wait on the game, where a program over its time is stopped. Replace is
+   not: it ends a race the program already started. A press already queued
+   runs out, and a wait started before the limit runs to its end. *)
+let waits_on_game : type a. a Effect.t -> bool = function
+  | Submit _ | Submit_at _ | Await _ | Race _ | Race_held _ -> true
+  | _ -> false
+
+let within_time ~limit_ms f =
+  (* The cut: raised at [f]'s wait past the limit, and caught by this call
+     alone, so a [within_time] nested in [f] cannot take it for its own. *)
+  let exception Past_time_limit in
+  (* The clock starts at [f]'s first wait on the game, so a handler that never
+     waits reads no clock. *)
+  let deadline = ref None and cut = ref false in
+  let past_deadline () =
+    let t = now () in
+    match !deadline with
+    | Some d -> t >= d
+    | None ->
+        deadline := Some (t +. float_of_int limit_ms);
+        false
+  in
+  let effc : type b. b Effect.t -> ((b, _) Effect.Deep.continuation -> _) option
+      =
+   fun eff ->
+    if (not !cut) && waits_on_game eff && past_deadline () then
+      Some
+        (fun k ->
+          cut := true;
+          Effect.Deep.discontinue k Past_time_limit)
+    else None
+  in
+  Effect.Deep.match_with f ()
+    {
+      retc = Option.some;
+      exnc = (function Past_time_limit -> None | e -> raise e);
+      effc;
+    }

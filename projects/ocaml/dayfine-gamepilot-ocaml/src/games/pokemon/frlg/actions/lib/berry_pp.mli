@@ -1,0 +1,50 @@
+(** The ["prepare_berry_pp"] game action: use up a lead's move in wild battles,
+    so that a Leppa Berry held later restores the move's PP at the end of a
+    battle's first turn. Ported from the fork's
+    Programs/MailGlitch/PokemonFRLG_MailGlitchBattle.cpp, its step that drains
+    the move's PP: the lead must be [species]; each wild battle is fought with
+    [move] while it has PP, then with [backup_move]. Where it differs, for want
+    of facing, PP, HP, status and shiny readers: see the steps in the [.ml]. *)
+
+type plan = {
+  species : string;
+  move : string;
+  backup_move : string;
+  pace : Grid_geometry.Direction.t;
+      (** The way the battles are paced for: one step from the start tile and
+          back ({!Pacing}). *)
+}
+
+val decode : Json_field.obj -> (plan, Pokemon_engine.Failure.cause) result
+(** Args ["species"], ["move"] and ["backup_move"] (slugs), and ["pace"] (a
+    direction). *)
+
+val apply_options : Run_options.t -> plan -> plan
+(** Applies [--options sweeper=SPECIES] and [--options depleted-move=MOVE] over
+    the plan's defaults when given. *)
+
+val script :
+  move_slot:int ->
+  backup_slot:int ->
+  Frlg_readers.Bag_screen.pocket Pokemon_battle.Battle_script.t
+(** A wild battle: [move_slot] until the game refuses it, then [backup_slot]. *)
+
+val max_battles : int
+(** 64: a move's PP is at most 64 (PP Max on a 40 PP move) and every battle uses
+    at least one. *)
+
+type game_steps = {
+  lead : unit -> string option;  (** the species in party slot 1 *)
+  known_moves : slot:int -> string list;  (** read on the summary *)
+  find_battle : unit -> unit;  (** paced until a wild battle *)
+  battle :
+    Frlg_readers.Bag_screen.pocket Pokemon_battle.Battle_script.t ->
+    Pokemon_battle.Scripted_battle.outcome;
+  log : string -> unit;
+}
+(** The steps that press, so the loop runs on a fake in tests. Each raises
+    {!Menu_input.Action_failed} when it fails. *)
+
+val run : game_steps -> plan -> unit
+(** Fails as [berry_pp_wrong_lead], [berry_pp_missing_move],
+    [berry_pp_battle_failed] or [berry_pp_out_of_battles]. *)

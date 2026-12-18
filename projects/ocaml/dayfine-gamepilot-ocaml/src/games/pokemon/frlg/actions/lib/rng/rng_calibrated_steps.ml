@@ -1,0 +1,303 @@
+module T = Frlg_rng.Rng_timings
+module P = Wild_rng_plan
+module RC = Frlg_rng.Rolling_calibrator
+
+let capture_steps ~log ?(show_counters = ignore) ~find_encounter
+    (plan : Capture_plan.t) =
+  let spot = ref (Pacing.on_patch None) in
+  let base = Capture_steps.make ~log ~spot plan in
+  let total = plan.max_encounters and attempt = ref 0 in
+  let report phase =
+    show_counters
+      (Wild_rng.watch_counters ~attempt:(max 1 !attempt) ~total ~phase)
+  in
+  let reporting phase f () =
+    report phase;
+    f ()
+  in
+  {
+    base with
+    find_encounter =
+      (fun () ->
+        incr attempt;
+        report "reset";
+        find_encounter ());
+    read_encounter = reporting "encounter" base.read_encounter;
+    throw_ball = reporting "catch" base.throw_ball;
+    flee = (fun () -> true);
+  }
+
+let legacy_catch ~log ?show_counters ~find_encounter capture ~party =
+  Effects.with_probes Frlg_battle.Battle_look.probes (fun () ->
+      Capture.run
+        (capture_steps ~log ?show_counters ~find_encounter capture)
+        capture ~party)
+
+let keep_shiny_frame = Summary_shiny_check.keep_shiny_frame
+
+let keep_if_shiny ~log ~species
+    (reading : Frlg_readers.Shiny_encounter_reader.reading) =
+  if reading.verdict = Shiny then keep_shiny_frame ~log ~species "encounter";
+  reading
+
+let make_policy_catch ~log ~reset_mode ~species ~find_encounter
+    ~visual_shiny_check ~on_miss ~config ~adapt ~policy :
+    Wild_rng.policy_catch_steps =
+  let detect () =
+    keep_if_shiny ~log ~species
+      (Frlg_readers.Shiny_encounter_detector.detect ())
+  in
+  let detect_shiny = if visual_shiny_check then Some detect else None in
+  {
+    find_encounter;
+    detect_shiny;
+    on_miss;
+    catch_battle =
+      (fun () ->
+        Pokemon_catch.Catch_runner.run ~log
+          (Battle_catch_steps.make ~log config)
+          (adapt () policy));
+    finish_catch = Capture_steps.finish_catch ~log;
+    hand_over = Rng_reset.hand_over ~log reset_mode;
+  }
+
+let ball_row_catch ~ball_row ((config : Battle_catch_steps.config), policy) =
+  let ball_name = Printf.sprintf "row %d's ball" ball_row in
+  ( { config with bag = { Battle_catch_steps.ball_row } },
+    { policy with Pokemon_catch.Catch_state.ball_name } )
+
+let policy_catch_for ~log ?(reset_mode = Rng_reset.Mgba) ~find_encounter
+    ?(on_miss = fun ~party:_ -> ()) ?(adapt = fun () -> Fun.id) ?shiny_ball_row
+    ~catch_mode ~visual_shiny_check capture =
+  let species = Capture_plan.target_name capture.Capture_plan.target in
+  let mk ~visual_shiny_check (config, policy) =
+    let config, policy =
+      match shiny_ball_row with
+      | Some ball_row -> ball_row_catch ~ball_row (config, policy)
+      | None -> (config, policy)
+    in
+    make_policy_catch ~log ~reset_mode ~species ~find_encounter ~on_miss ~adapt
+      ~visual_shiny_check ~config ~policy
+  in
+  match (catch_mode, visual_shiny_check) with
+  | P.Throw_only, false -> None
+  | P.Throw_only, true ->
+      Some
+        (mk ~visual_shiny_check:true
+           (P.default_catch_config, P.throw_only_policy capture))
+  | P.Catch_policy { policy; config }, visual_shiny_check ->
+      Some (mk ~visual_shiny_check (config, policy))
+
+let check_summary = Summary_shiny_check.check_summary
+
+type policy = Pokemon_catch.Catch_state.policy
+
+type rng_target = {
+  seed : int;
+  table_delay_ms : int;
+  advance : int;
+  timings : T.t;
+  description : string;
+  adapt_policy : policy -> policy;
+}
+
+type spec = {
+  prefix : string;
+  is_switch : bool;
+  total_attempts : int;
+  cal_ball_row : int;
+  capture : Capture_plan.t;
+  catch_mode : P.catch_mode;
+  visual_shiny_check : bool;
+  initial_boot_offset_ms : int;
+  initial_ingame_offset : int;
+  calibration_catch :
+    species:(unit -> string option) -> Pokemon_catch.Catch_state.policy option;
+  initial_target : rng_target;
+  find_target :
+    boot_offset_ms:int ->
+    ingame_offset:int ->
+    csf_offset:float ->
+    exclude_targets:(int * int) list ->
+    (rng_target, string) result;
+  find_encounter : T.t -> unit -> bool;
+  reset_mode : Rng_reset.mode;
+  calibrate_miss :
+    label:string ->
+    slot:int ->
+    target:rng_target ->
+    calibrator:RC.t ->
+    used_boot_offset_ms:int ->
+    used_ingame_offset:int ->
+    used_csf_offset:float ->
+    Rng_miss_calibration.summary_miss ->
+    RC.t * RC.estimate option;
+}
+
+type live_state = {
+  spec : spec;
+  boot_offset_ms : int ref;
+  ingame_offset : int ref;
+  csf_offset : float ref;
+  target : rng_target ref;
+  calibrator : RC.t ref;
+  excluded : (int * int) list ref;
+  on_exclude : int * int -> unit;
+  attempt : int ref;
+  label : unit -> string;
+}
+
+let next_target st =
+  incr st.attempt;
+  if !(st.attempt) = 1 then Ok !(st.target)
+  else
+    st.spec.find_target ~boot_offset_ms:!(st.boot_offset_ms)
+      ~ingame_offset:!(st.ingame_offset) ~csf_offset:!(st.csf_offset)
+      ~exclude_targets:!(st.excluded)
+
+let prepare_target ~log st () =
+  match next_target st with
+  | Error e ->
+      log (st.label () ^ ": failed to recompute target: " ^ e);
+      Error e
+  | Ok tgt ->
+      st.target := tgt;
+      log (st.label () ^ ": " ^ tgt.description ^ ".");
+      Ok tgt
+
+let skip_parity_locked ~log st (tgt : rng_target) next_cal =
+  log
+    (Printf.sprintf
+       "%s: parity lock detected on seed %04X advance %d — skipping target and \
+        resetting advance history."
+       (st.label ()) tgt.seed tgt.advance);
+  st.excluded := (tgt.seed, tgt.advance) :: !(st.excluded);
+  st.on_exclude (tgt.seed, tgt.advance);
+  st.calibrator := RC.reset next_cal
+
+let apply_rolling_update ~log st tgt (next_cal, (est : RC.estimate)) =
+  st.boot_offset_ms := est.boot_offset_ms;
+  st.ingame_offset := est.ingame_offset;
+  st.csf_offset := est.csf_offset;
+  if st.spec.is_switch && RC.parity_locked next_cal then
+    skip_parity_locked ~log st tgt next_cal
+  else st.calibrator := next_cal
+
+(* An aim a miss left unchanged tends to land on the same state again: time
+   another target ({!RC.exclusions_after_miss}). *)
+let keep_aim_moving ~log st (tgt : rng_target) est =
+  let before = !(st.excluded) in
+  st.excluded :=
+    RC.exclusions_after_miss ~excluded:before ~target:(tgt.seed, tgt.advance)
+      ~used_boot_offset_ms:!(st.boot_offset_ms)
+      ~used_ingame_offset:!(st.ingame_offset) est;
+  if List.length !(st.excluded) > List.length before then (
+    st.on_exclude (tgt.seed, tgt.advance);
+    log
+      (Printf.sprintf "%s: aim unchanged; next, a target other than %04X / %d."
+         (st.label ()) tgt.seed tgt.advance))
+
+let calibrated_shiny_at ~log st slot =
+  let species = Capture_plan.target_name st.spec.capture.target in
+  let read_miss = st.spec.is_switch in
+  match Summary_shiny_check.check_caught ~log ~species ~slot ~read_miss with
+  | `Shiny caught -> Some caught
+  | `Not_shiny None -> None
+  | `Not_shiny (Some miss) ->
+      let tgt = !(st.target) in
+      ( st.spec.calibrate_miss ~label:(st.label ()) ~slot ~target:tgt
+          ~calibrator:!(st.calibrator) ~used_boot_offset_ms:!(st.boot_offset_ms)
+          ~used_ingame_offset:!(st.ingame_offset)
+          ~used_csf_offset:!(st.csf_offset) miss
+      |> fun (next_cal, est) ->
+        keep_aim_moving ~log st tgt est;
+        match est with
+        | Some est -> apply_rolling_update ~log st tgt (next_cal, est)
+        | None -> st.calibrator := next_cal );
+      None
+
+(* A visual miss caught with row cal_ball_row's balls, its Summary read. *)
+let calibration_catch ~log st ~shiny_at ~party policy =
+  log (st.label () ^ ": visual miss — catching it for calibration.");
+  let config, policy =
+    ball_row_catch ~ball_row:st.spec.cal_ball_row
+      (P.default_catch_config, policy)
+  in
+  let steps = Battle_catch_steps.make ~log config in
+  match Pokemon_catch.Catch_runner.run ~log steps policy with
+  | Pokemon_catch.Catch_runner.Caught _ ->
+      if Capture_steps.finish_catch ~log Party then
+        ignore (shiny_at (party + 1) : string option)
+      else log (st.label () ^ ": calibration catch did not return to overworld.")
+  | _ -> log (st.label () ^ ": calibration catch ended without catching.")
+
+(* Uncaught: no sample, so time another target (the fork keeps its own). *)
+let fast_calibration_on_miss ~log st ~shiny_at ~party =
+  match st.spec.calibration_catch ~species:Capture_steps.read_foe_species with
+  | None ->
+      log (st.label () ^ ": visual miss left uncaught: no sample.");
+      keep_aim_moving ~log st !(st.target) None
+  | Some policy -> calibration_catch ~log st ~shiny_at ~party policy
+
+let calibrated_catch ~log ~show_counters ~find_encounter ~prepare capture ~party
+    =
+  match prepare () with
+  | Error e ->
+      { Capture.end_ = Failed e; encounters = 0; balls_thrown = 0; caught = [] }
+  | Ok (tgt : rng_target) ->
+      legacy_catch ~log ~show_counters
+        ~find_encounter:(find_encounter tgt.timings)
+        capture ~party
+
+(* The CSF a run starts from: the saved one, else the in-game offset's odd
+   parity as one frame on the Switch (2 advances a frame). *)
+let initial_csf_offset ?saved spec =
+  match saved with
+  | Some csf -> csf
+  | None when spec.is_switch -> float_of_int (spec.initial_ingame_offset land 1)
+  | None -> 0.0
+
+let make ~log ?(show_counters = Watch_report.counters) ?initial_csf_offset:saved
+    ?(calibrator = RC.empty) ?shiny_ball_row ?(excluded = [])
+    ?(on_exclude = ignore) (spec : spec) : Wild_rng.game_steps =
+  let attempt = ref 0 and total = max 1 spec.total_attempts in
+  let st =
+    {
+      spec;
+      boot_offset_ms = ref spec.initial_boot_offset_ms;
+      ingame_offset = ref spec.initial_ingame_offset;
+      csf_offset = ref (initial_csf_offset ?saved spec);
+      target = ref spec.initial_target;
+      calibrator = ref calibrator;
+      excluded = ref excluded;
+      on_exclude;
+      attempt;
+      label =
+        (fun () ->
+          Printf.sprintf "%s (attempt %d/%d)" spec.prefix !attempt total);
+    }
+  in
+  let prepare = prepare_target ~log st in
+  let shiny_at = calibrated_shiny_at ~log st in
+  let on_miss =
+    if spec.is_switch then fast_calibration_on_miss ~log st ~shiny_at
+    else fun ~party:_ -> ()
+  in
+  let find_encounter () =
+    match prepare () with
+    | Error _ -> false
+    | Ok tgt -> spec.find_encounter tgt.timings ()
+  in
+  {
+    catch =
+      calibrated_catch ~log ~show_counters ~find_encounter:spec.find_encounter
+        ~prepare;
+    policy_catch =
+      policy_catch_for ~log ~reset_mode:spec.reset_mode ~find_encounter ~on_miss
+        ~adapt:(fun () -> !(st.target).adapt_policy)
+        ?shiny_ball_row ~catch_mode:spec.catch_mode
+        ~visual_shiny_check:spec.visual_shiny_check spec.capture;
+    shiny_at;
+    log;
+    show_counters;
+  }

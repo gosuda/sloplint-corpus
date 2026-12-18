@@ -1,0 +1,207 @@
+package cmdtest
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"io"
+	"net/http"
+	"strings"
+	"testing"
+
+	"github.com/rudrankriyam/App-Store-Connect-CLI/internal/asctest"
+)
+
+func TestTerritoryAvailabilitiesListPagination(t *testing.T) {
+	const baseURL = "https://api.appstoreconnect.apple.com/v2/appAvailabilities/availability-1/territoryAvailabilities?fields%5BterritoryAvailabilities%5D=available%2CreleaseDate%2CpreOrderEnabled%2CpreOrderPublishDate%2CcontentStatuses%2Cterritory&include=territory"
+	const nextURL = baseURL + "&cursor=Mg"
+	const path = "/v2/appAvailabilities/availability-1/territoryAvailabilities"
+
+	for _, command := range [][]string{
+		{"pricing", "availability", "territory-availabilities"},
+		{"pre-orders", "list"},
+	} {
+		commandName := strings.Join(command, " ")
+		withArgs := func(args ...string) []string {
+			return append(append([]string{}, command...), args...)
+		}
+
+		tests := []struct {
+			name       string
+			args       []string
+			queries    [][]string
+			bodies     []string
+			wantOutIDs []string
+		}{
+			{
+				name:       "paginate",
+				args:       withArgs("--availability", "availability-1", "--paginate"),
+				queries:    [][]string{{territoryAvailabilitiesFields, "include=territory", "limit=200"}, {territoryAvailabilitiesFields, "include=territory", "cursor=Mg"}},
+				bodies:     []string{`{"data":[{"type":"territoryAvailabilities","id":"ta-1"}],"links":{"next":"` + nextURL + `"}}`, `{"data":[{"type":"territoryAvailabilities","id":"ta-2"}],"links":{"next":""}}`},
+				wantOutIDs: []string{"ta-1", "ta-2"},
+			},
+			{
+				name:       "limit",
+				args:       withArgs("--availability", "availability-1", "--limit", "175"),
+				queries:    [][]string{{territoryAvailabilitiesFields, "include=territory", "limit=175"}},
+				bodies:     []string{`{"data":[{"type":"territoryAvailabilities","id":"ta-175"}],"links":{"next":""}}`},
+				wantOutIDs: []string{"ta-175"},
+			},
+			{
+				name:       "next",
+				args:       withArgs("--next", nextURL),
+				queries:    [][]string{{territoryAvailabilitiesFields, "include=territory", "cursor=Mg"}},
+				bodies:     []string{`{"data":[{"type":"territoryAvailabilities","id":"ta-next"}],"links":{"next":""}}`},
+				wantOutIDs: []string{"ta-next"},
+			},
+		}
+
+		for _, test := range tests {
+			t.Run(commandName+"/"+test.name, func(t *testing.T) {
+				reg := asctest.NewRegistry(t)
+				for i, query := range test.queries {
+					reg.Register(asctest.GET(path, query...), asctest.JSON(http.StatusOK, test.bodies[i]))
+				}
+
+				stdout, stderr, err := runRootWithDeps(t, stubClient(t, reg), test.args...)
+				if err != nil {
+					t.Fatalf("run error: %v", err)
+				}
+
+				if stderr != "" {
+					t.Fatalf("expected empty stderr, got %q", stderr)
+				}
+				if requestCount := len(reg.Requests()); requestCount != len(test.bodies) {
+					t.Fatalf("requests = %d, want %d", requestCount, len(test.bodies))
+				}
+				for _, id := range test.wantOutIDs {
+					if !strings.Contains(stdout, `"id":"`+id+`"`) {
+						t.Fatalf("expected %s in output, got %q", id, stdout)
+					}
+				}
+			})
+		}
+
+		runUsageExitCases(t, []usageExitCase{
+			{
+				name:    commandName + "/RejectsInvalidLimit",
+				args:    withArgs("--availability", "availability-1", "--limit", "201"),
+				wantErr: "Error: " + commandName + ": --limit must be between 1 and 200",
+				deps:    true,
+			},
+			{
+				name:    commandName + "/RejectsInvalidNextURL",
+				args:    withArgs("--next", "http://api.appstoreconnect.apple.com/v2/appAvailabilities/availability-1/territoryAvailabilities?cursor=AQ"),
+				wantErr: "Error: " + commandName + ": --next must be an App Store Connect URL",
+				deps:    true,
+			},
+		})
+	}
+}
+
+func TestPricingAvailabilityTerritoryAvailabilitiesByAppOrAvailability(t *testing.T) {
+	const territoryURL = "https://api.appstoreconnect.apple.com/v2/appAvailabilities/availability-1/territoryAvailabilities?fields%5BterritoryAvailabilities%5D=available%2CreleaseDate%2CpreOrderEnabled%2CpreOrderPublishDate%2CcontentStatuses%2Cterritory&include=territory"
+
+	tests := []struct {
+		name         string
+		args         []string
+		wantRequests []string
+	}{
+		{
+			name:         "availability",
+			args:         []string{"--availability", "availability-1"},
+			wantRequests: []string{territoryURL},
+		},
+		{
+			name: "app",
+			args: []string{"--app", "app-1"},
+			wantRequests: []string{
+				"https://api.appstoreconnect.apple.com/v1/apps/app-1/appAvailabilityV2",
+				territoryURL,
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			setupAuth(t)
+			t.Setenv("ASC_APP_ID", "")
+
+			reg := asctest.NewRegistry(t)
+			reg.Install()
+			if tt.name == "app" {
+				reg.Register(asctest.GET("/v1/apps/app-1/appAvailabilityV2"),
+					asctest.JSON(http.StatusOK, `{"data":{"type":"appAvailabilities","id":"availability-1","attributes":{"availableInNewTerritories":true}}}`))
+			}
+			reg.Register(asctest.GET("/v2/appAvailabilities/availability-1/territoryAvailabilities", territoryAvailabilitiesFields, "include=territory"),
+				asctest.JSON(http.StatusOK, `{"data":[{"type":"territoryAvailabilities","id":"ta-1","attributes":{"available":true,"preOrderEnabled":true,"preOrderPublishDate":"2026-11-01"}}],"links":{"next":""}}`))
+
+			stdout, stderr, err := runCommand(t, append([]string{"pricing", "availability", "territory-availabilities"}, tt.args...))
+			if err != nil {
+				t.Fatalf("run error: %v", err)
+			}
+
+			if stderr != "" {
+				t.Fatalf("expected empty stderr, got %q", stderr)
+			}
+			var requests []string
+			for _, req := range reg.Requests() {
+				requests = append(requests, req.URL.String())
+			}
+			if strings.Join(requests, "\n") != strings.Join(tt.wantRequests, "\n") {
+				t.Fatalf("requests = %q, want %q", requests, tt.wantRequests)
+			}
+			if !strings.Contains(stdout, `"preOrderPublishDate":"2026-11-01"`) {
+				t.Fatalf("expected preOrderPublishDate in output, got %q", stdout)
+			}
+		})
+	}
+}
+
+func TestPricingAvailabilityTerritoryAvailabilitiesRejectsAppUsageBeforeLookup(t *testing.T) {
+	tests := []struct {
+		name       string
+		args       []string
+		wantStderr string
+	}{
+		{
+			name:       "availability",
+			args:       []string{"--app", "app-1", "--availability", "availability-1"},
+			wantStderr: "Error: --app and --availability are mutually exclusive",
+		},
+		{
+			name:       "limit",
+			args:       []string{"--app", "app-1", "--limit", "201"},
+			wantStderr: "Error: pricing availability territory-availabilities: --limit must be between 1 and 200",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			setupAuth(t)
+			asctest.NewRegistry(t).Install()
+
+			root := RootCommand("1.2.3")
+			root.FlagSet.SetOutput(io.Discard)
+
+			var runErr error
+			stdout, stderr := captureOutput(t, func() {
+				args := append([]string{"pricing", "availability", "territory-availabilities"}, tt.args...)
+				if err := root.Parse(args); err != nil {
+					t.Fatalf("parse error: %v", err)
+				}
+				runErr = root.Run(context.Background())
+			})
+
+			if !errors.Is(runErr, flag.ErrHelp) {
+				t.Fatalf("expected flag.ErrHelp, got %v", runErr)
+			}
+			if stdout != "" {
+				t.Fatalf("expected empty stdout, got %q", stdout)
+			}
+			if !strings.Contains(stderr, tt.wantStderr) {
+				t.Fatalf("expected %q in stderr, got %q", tt.wantStderr, stderr)
+			}
+		})
+	}
+}

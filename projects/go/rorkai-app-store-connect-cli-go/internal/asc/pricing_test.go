@@ -1,0 +1,536 @@
+package asc
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"slices"
+	"sync/atomic"
+	"testing"
+)
+
+func TestGetAppPricePoint(t *testing.T) {
+	body := `{"data":{"type":"appPricePoints","id":"pp-1","attributes":{"customerPrice":"0.99","proceeds":"0.70"}},"included":[{"type":"territories","id":"USA","attributes":{"currency":"USD"}}],"links":{"self":"https://api.appstoreconnect.apple.com/v3/appPricePoints/pp-1"}}`
+
+	client := newTestClient(t, func(req *http.Request) {
+		assertAuthorized(t, req)
+		if req.Method != http.MethodGet {
+			t.Fatalf("expected GET, got %s", req.Method)
+		}
+		if req.URL.Path != "/v3/appPricePoints/pp-1" {
+			t.Fatalf("expected path /v3/appPricePoints/pp-1, got %s", req.URL.Path)
+		}
+	}, jsonResponse(http.StatusOK, body))
+
+	result, err := client.GetAppPricePoint(context.Background(), "pp-1")
+	if err != nil {
+		t.Fatalf("GetAppPricePoint() error: %v", err)
+	}
+	encoded, err := json.Marshal(result)
+	if err != nil {
+		t.Fatalf("marshal app price point response: %v", err)
+	}
+	var envelope map[string]json.RawMessage
+	if err := json.Unmarshal(encoded, &envelope); err != nil {
+		t.Fatalf("unmarshal app price point envelope: %v", err)
+	}
+	var data []map[string]any
+	if err := json.Unmarshal(envelope["data"], &data); err != nil {
+		t.Fatalf("expected one-element data array, got %s: %v", envelope["data"], err)
+	}
+	if len(data) != 1 || data[0]["id"] != "pp-1" {
+		t.Fatalf("expected price point pp-1, got %#v", data)
+	}
+	if len(envelope["included"]) == 0 {
+		t.Fatal("expected included resources to be preserved")
+	}
+	var links Links
+	if err := json.Unmarshal(envelope["links"], &links); err != nil {
+		t.Fatalf("decode links: %v", err)
+	}
+	if links.Self != "https://api.appstoreconnect.apple.com/v3/appPricePoints/pp-1" {
+		t.Fatalf("unexpected self link: %q", links.Self)
+	}
+}
+
+func TestGetAppPricePointEqualizations_WithQueryOptions(t *testing.T) {
+	resp := AppPricePointsV3Response{
+		Data: []Resource[AppPricePointV3Attributes]{
+			{Type: ResourceTypeAppPricePoints, ID: "pp-eq-1"},
+		},
+	}
+	body, _ := json.Marshal(resp)
+
+	t.Run("missing price point ID without next URL", func(t *testing.T) {
+		client := newTestClient(t, func(req *http.Request) {
+			t.Fatalf("unexpected request: %s %s", req.Method, req.URL.String())
+		}, jsonResponse(http.StatusOK, string(body)))
+
+		_, err := client.GetAppPricePointEqualizations(context.Background(), "")
+		if err == nil || err.Error() != "pricePointID is required" {
+			t.Fatalf("expected missing price point ID error, got %v", err)
+		}
+	})
+
+	t.Run("limit", func(t *testing.T) {
+		client := newTestClient(t, func(req *http.Request) {
+			assertAuthorized(t, req)
+			if req.Method != http.MethodGet {
+				t.Fatalf("expected GET, got %s", req.Method)
+			}
+			if req.URL.Path != "/v3/appPricePoints/pp-1/equalizations" {
+				t.Fatalf("expected path /v3/appPricePoints/pp-1/equalizations, got %s", req.URL.Path)
+			}
+			if got := req.URL.Query().Get("limit"); got != "175" {
+				t.Fatalf("expected limit=175, got %q", got)
+			}
+		}, jsonResponse(http.StatusOK, string(body)))
+
+		if _, err := client.GetAppPricePointEqualizations(context.Background(), "pp-1", Limit[PricePointsOption](175)); err != nil {
+			t.Fatalf("GetAppPricePointEqualizations() error: %v", err)
+		}
+	})
+
+	t.Run("next", func(t *testing.T) {
+		nextURL := "https://api.appstoreconnect.apple.com/v3/appPricePoints/pp-1/equalizations?cursor=AQ&limit=175"
+
+		client := newTestClient(t, func(req *http.Request) {
+			assertAuthorized(t, req)
+			if req.Method != http.MethodGet {
+				t.Fatalf("expected GET, got %s", req.Method)
+			}
+			if req.URL.String() != nextURL {
+				t.Fatalf("expected next URL %s, got %s", nextURL, req.URL.String())
+			}
+		}, jsonResponse(http.StatusOK, string(body)))
+
+		if _, err := client.GetAppPricePointEqualizations(context.Background(), "pp-1", NextURL[PricePointsOption](nextURL)); err != nil {
+			t.Fatalf("GetAppPricePointEqualizations() error: %v", err)
+		}
+	})
+}
+
+func TestGetAppPriceScheduleByID_RequiresID(t *testing.T) {
+	client := newTestClient(t, nil, nil)
+
+	_, err := client.GetAppPriceScheduleByID(context.Background(), " ")
+	if err == nil {
+		t.Fatal("expected error, got nil")
+	}
+}
+
+func TestCreateAppPriceSchedule(t *testing.T) {
+	resp := AppPriceScheduleResponse{
+		Data: Resource[AppPriceScheduleAttributes]{
+			Type: ResourceTypeAppPriceSchedules,
+			ID:   "schedule-1",
+		},
+	}
+	body, _ := json.Marshal(resp)
+
+	client := newTestClient(t, func(req *http.Request) {
+		assertAuthorized(t, req)
+		if req.Method != http.MethodPost {
+			t.Fatalf("expected POST, got %s", req.Method)
+		}
+		if req.URL.Path != "/v1/appPriceSchedules" {
+			t.Fatalf("expected path /v1/appPriceSchedules, got %s", req.URL.Path)
+		}
+
+		var createReq AppPriceScheduleCreateRequest
+		if err := json.NewDecoder(req.Body).Decode(&createReq); err != nil {
+			t.Fatalf("failed to decode request: %v", err)
+		}
+
+		if createReq.Data.Type != ResourceTypeAppPriceSchedules {
+			t.Fatalf("expected type appPriceSchedules, got %v", createReq.Data.Type)
+		}
+		if createReq.Data.Relationships.App.Data.ID != "app-1" {
+			t.Fatalf("expected app ID app-1, got %q", createReq.Data.Relationships.App.Data.ID)
+		}
+		if createReq.Data.Relationships.BaseTerritory.Data.ID != "USA" {
+			t.Fatalf("expected base territory USA, got %q", createReq.Data.Relationships.BaseTerritory.Data.ID)
+		}
+		if len(createReq.Data.Relationships.ManualPrices.Data) != 1 {
+			t.Fatalf("expected 1 manual price, got %d", len(createReq.Data.Relationships.ManualPrices.Data))
+		}
+		if len(createReq.Included) != 1 {
+			t.Fatalf("expected 1 included price, got %d", len(createReq.Included))
+		}
+		if createReq.Included[0].Attributes.StartDate != "2024-03-01" {
+			t.Fatalf("expected start date 2024-03-01, got %q", createReq.Included[0].Attributes.StartDate)
+		}
+		if createReq.Included[0].Relationships.AppPricePoint.Data.ID != "pp-1" {
+			t.Fatalf("expected price point pp-1, got %q", createReq.Included[0].Relationships.AppPricePoint.Data.ID)
+		}
+		if createReq.Data.Relationships.ManualPrices.Data[0].ID != createReq.Included[0].ID {
+			t.Fatalf("expected manual price relationship to match included id")
+		}
+	}, jsonResponse(http.StatusCreated, string(body)))
+
+	_, err := client.CreateAppPriceSchedule(context.Background(), "app-1", AppPriceScheduleCreateAttributes{
+		PricePointID:    "pp-1",
+		StartDate:       "2024-03-01",
+		BaseTerritoryID: "USA",
+	})
+	if err != nil {
+		t.Fatalf("CreateAppPriceSchedule() error: %v", err)
+	}
+}
+
+func TestGetAppAvailabilityV2ByID_RequiresID(t *testing.T) {
+	client := newTestClient(t, nil, nil)
+
+	_, err := client.GetAppAvailabilityV2ByID(context.Background(), " ")
+	if err == nil {
+		t.Fatal("expected error, got nil")
+	}
+}
+
+func TestGetTerritoryAvailabilities(t *testing.T) {
+	resp := TerritoryAvailabilitiesResponse{
+		Data: []Resource[TerritoryAvailabilityAttributes]{
+			{
+				Type: ResourceTypeTerritoryAvailabilities,
+				ID:   "ta-1",
+				Attributes: TerritoryAvailabilityAttributes{
+					ContentStatuses: []string{"BRAZIL_GAMBLING_NOT_VERIFIED"},
+				},
+			},
+		},
+	}
+	body, _ := json.Marshal(resp)
+
+	client := newTestClient(t, func(req *http.Request) {
+		assertAuthorized(t, req)
+		if req.URL.Path != "/v2/appAvailabilities/availability-1/territoryAvailabilities" {
+			t.Fatalf("expected path /v2/appAvailabilities/availability-1/territoryAvailabilities, got %s", req.URL.Path)
+		}
+		query := req.URL.Query()
+		if query.Get("include") != "territory" {
+			t.Fatalf("expected include=territory, got %q", query.Get("include"))
+		}
+		if query.Get("fields[territoryAvailabilities]") != "available,releaseDate,preOrderEnabled,preOrderPublishDate,contentStatuses,territory" {
+			t.Fatalf("expected territory availability fields, got %q", query.Get("fields[territoryAvailabilities]"))
+		}
+	}, jsonResponse(http.StatusOK, string(body)))
+
+	got, err := client.GetTerritoryAvailabilities(context.Background(), "availability-1")
+	if err != nil {
+		t.Fatalf("GetTerritoryAvailabilities() error: %v", err)
+	}
+	if len(got.Data) != 1 || !slices.Contains(got.Data[0].Attributes.ContentStatuses, "BRAZIL_GAMBLING_NOT_VERIFIED") {
+		t.Fatalf("expected Brazil gambling status in response, got %#v", got.Data)
+	}
+}
+
+func TestCreateAppAvailabilityV2(t *testing.T) {
+	resp := AppAvailabilityV2Response{
+		Data: Resource[AppAvailabilityV2Attributes]{
+			Type: ResourceTypeAppAvailabilities,
+			ID:   "availability-1",
+		},
+	}
+	body, _ := json.Marshal(resp)
+
+	client := newTestClient(t, func(req *http.Request) {
+		assertAuthorized(t, req)
+		if req.Method != http.MethodPost {
+			t.Fatalf("expected POST, got %s", req.Method)
+		}
+		if req.URL.Path != "/v2/appAvailabilities" {
+			t.Fatalf("expected path /v2/appAvailabilities, got %s", req.URL.Path)
+		}
+
+		var createReq AppAvailabilityV2CreateRequest
+		if err := json.NewDecoder(req.Body).Decode(&createReq); err != nil {
+			t.Fatalf("failed to decode request: %v", err)
+		}
+		if createReq.Data.Relationships.App.Data.ID != "app-1" {
+			t.Fatalf("expected app ID app-1, got %q", createReq.Data.Relationships.App.Data.ID)
+		}
+		if createReq.Data.Relationships.TerritoryAvailabilities == nil {
+			t.Fatal("expected territory availabilities relationship to be set")
+		}
+		if len(createReq.Data.Relationships.TerritoryAvailabilities.Data) != 2 {
+			t.Fatalf("expected 2 territory availabilities, got %d", len(createReq.Data.Relationships.TerritoryAvailabilities.Data))
+		}
+		if createReq.Data.Relationships.TerritoryAvailabilities.Data[0].ID != "${local-usa}" {
+			t.Fatalf("expected first local id ${local-usa}, got %q", createReq.Data.Relationships.TerritoryAvailabilities.Data[0].ID)
+		}
+		if len(createReq.Included) != 2 {
+			t.Fatalf("expected 2 included items (2 territory availabilities), got %d", len(createReq.Included))
+		}
+		if createReq.Included[0].Relationships == nil || createReq.Included[0].Relationships.Territory.Data.ID == "" {
+			t.Fatalf("expected territory relationship to be set")
+		}
+		availabilityIncludes := make([]AppAvailabilityV2IncludedResource, 0, 2)
+		for _, included := range createReq.Included {
+			if included.Type == ResourceTypeTerritoryAvailabilities {
+				availabilityIncludes = append(availabilityIncludes, included)
+			}
+		}
+		if len(availabilityIncludes) != 2 {
+			t.Fatalf("expected 2 included territory availability resources, got %d", len(availabilityIncludes))
+		}
+		if availabilityIncludes[0].Attributes == nil || availabilityIncludes[1].Attributes == nil {
+			t.Fatal("expected included territory availability attributes to be set")
+		}
+		if availabilityIncludes[0].Attributes.Available == availabilityIncludes[1].Attributes.Available {
+			t.Fatalf("expected available values to differ for test coverage")
+		}
+	}, jsonResponse(http.StatusCreated, string(body)))
+
+	_, err := client.CreateAppAvailabilityV2(context.Background(), "app-1", AppAvailabilityV2CreateAttributes{
+		TerritoryAvailabilities: []TerritoryAvailabilityCreate{
+			{TerritoryID: "usa", Available: true},
+			{TerritoryID: "gbr", Available: false},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateAppAvailabilityV2() error: %v", err)
+	}
+}
+
+func TestCreateAppAvailabilityV2_WithTerritoryAvailabilityIDs(t *testing.T) {
+	resp := AppAvailabilityV2Response{
+		Data: Resource[AppAvailabilityV2Attributes]{
+			Type: ResourceTypeAppAvailabilities,
+			ID:   "availability-1",
+		},
+	}
+	body, _ := json.Marshal(resp)
+
+	client := newTestClient(t, func(req *http.Request) {
+		assertAuthorized(t, req)
+		if req.Method != http.MethodPost {
+			t.Fatalf("expected POST, got %s", req.Method)
+		}
+		if req.URL.Path != "/v2/appAvailabilities" {
+			t.Fatalf("expected path /v2/appAvailabilities, got %s", req.URL.Path)
+		}
+
+		var createReq AppAvailabilityV2CreateRequest
+		if err := json.NewDecoder(req.Body).Decode(&createReq); err != nil {
+			t.Fatalf("failed to decode request: %v", err)
+		}
+		if createReq.Data.Relationships.App.Data.ID != "app-1" {
+			t.Fatalf("expected app ID app-1, got %q", createReq.Data.Relationships.App.Data.ID)
+		}
+		if createReq.Data.Relationships.TerritoryAvailabilities == nil {
+			t.Fatal("expected territory availabilities relationship to be set")
+		}
+		if len(createReq.Data.Relationships.TerritoryAvailabilities.Data) != 2 {
+			t.Fatalf("expected 2 territory availability ids, got %d", len(createReq.Data.Relationships.TerritoryAvailabilities.Data))
+		}
+		if createReq.Data.Relationships.TerritoryAvailabilities.Data[0].ID != "ta-1" {
+			t.Fatalf("expected first territory availability id ta-1, got %q", createReq.Data.Relationships.TerritoryAvailabilities.Data[0].ID)
+		}
+		if len(createReq.Included) != 2 {
+			t.Fatalf("expected 2 included resources, got %d", len(createReq.Included))
+		}
+		if createReq.Included[0].Type != ResourceTypeTerritoryAvailabilities || createReq.Included[0].ID != "ta-1" {
+			t.Fatalf("expected first included resource id ta-1, got type=%q id=%q", createReq.Included[0].Type, createReq.Included[0].ID)
+		}
+		if createReq.Included[0].Attributes != nil || createReq.Included[0].Relationships != nil {
+			t.Fatal("expected inline include without attributes/relationships for territory availability IDs path")
+		}
+	}, jsonResponse(http.StatusCreated, string(body)))
+
+	availableInNewTerritories := true
+	_, err := client.CreateAppAvailabilityV2(context.Background(), "app-1", AppAvailabilityV2CreateAttributes{
+		AvailableInNewTerritories: &availableInNewTerritories,
+		TerritoryAvailabilityIDs:  []string{"ta-1", "ta-2"},
+	})
+	if err != nil {
+		t.Fatalf("CreateAppAvailabilityV2() error: %v", err)
+	}
+}
+
+func TestUpdateTerritoryAvailability(t *testing.T) {
+	resp := TerritoryAvailabilityResponse{
+		Data: Resource[TerritoryAvailabilityAttributes]{
+			Type: ResourceTypeTerritoryAvailabilities,
+			ID:   "ta-1",
+		},
+	}
+	body, _ := json.Marshal(resp)
+
+	available := true
+	releaseDate := "2026-01-20"
+	preOrderEnabled := true
+
+	client := newTestClient(t, func(req *http.Request) {
+		assertAuthorized(t, req)
+		if req.Method != http.MethodPatch {
+			t.Fatalf("expected PATCH, got %s", req.Method)
+		}
+		if req.URL.Path != "/v1/territoryAvailabilities/ta-1" {
+			t.Fatalf("expected path /v1/territoryAvailabilities/ta-1, got %s", req.URL.Path)
+		}
+
+		var updateReq TerritoryAvailabilityUpdateRequest
+		if err := json.NewDecoder(req.Body).Decode(&updateReq); err != nil {
+			t.Fatalf("failed to decode request: %v", err)
+		}
+		if updateReq.Data.ID != "ta-1" {
+			t.Fatalf("expected id ta-1, got %q", updateReq.Data.ID)
+		}
+		if updateReq.Data.Type != ResourceTypeTerritoryAvailabilities {
+			t.Fatalf("expected type territoryAvailabilities, got %q", updateReq.Data.Type)
+		}
+		if updateReq.Data.Attributes == nil {
+			t.Fatal("expected attributes to be set")
+		}
+		if updateReq.Data.Attributes.ReleaseDate == nil || *updateReq.Data.Attributes.ReleaseDate != releaseDate {
+			t.Fatalf("expected release date %q, got %v", releaseDate, updateReq.Data.Attributes.ReleaseDate)
+		}
+		if updateReq.Data.Attributes.Available == nil || *updateReq.Data.Attributes.Available != available {
+			t.Fatalf("expected available %t, got %v", available, updateReq.Data.Attributes.Available)
+		}
+		if updateReq.Data.Attributes.PreOrderEnabled == nil || *updateReq.Data.Attributes.PreOrderEnabled != preOrderEnabled {
+			t.Fatalf("expected preorder enabled %t, got %v", preOrderEnabled, updateReq.Data.Attributes.PreOrderEnabled)
+		}
+	}, jsonResponse(http.StatusOK, string(body)))
+
+	if _, err := client.UpdateTerritoryAvailability(context.Background(), "ta-1", TerritoryAvailabilityUpdateAttributes{
+		Available:       &available,
+		ReleaseDate:     &releaseDate,
+		PreOrderEnabled: &preOrderEnabled,
+	}); err != nil {
+		t.Fatalf("UpdateTerritoryAvailability() error: %v", err)
+	}
+}
+
+func TestUpdateTerritoryAvailability_RetriesTransientFailure(t *testing.T) {
+	t.Setenv("ASC_MAX_RETRIES", "1")
+	t.Setenv("ASC_BASE_DELAY", "1ns")
+	t.Setenv("ASC_MAX_DELAY", "1ns")
+
+	resp := TerritoryAvailabilityResponse{
+		Data: Resource[TerritoryAvailabilityAttributes]{
+			Type: ResourceTypeTerritoryAvailabilities,
+			ID:   "ta-1",
+		},
+	}
+	body, _ := json.Marshal(resp)
+
+	var requests atomic.Int32
+	client := newTestClient(
+		t, func(req *http.Request) {
+			requests.Add(1)
+			if req.Method != http.MethodPatch {
+				t.Fatalf("expected PATCH, got %s", req.Method)
+			}
+			var updateReq TerritoryAvailabilityUpdateRequest
+			if err := json.NewDecoder(req.Body).Decode(&updateReq); err != nil {
+				t.Fatalf("failed to decode retry request: %v", err)
+			}
+			if updateReq.Data.Attributes == nil || updateReq.Data.Attributes.Available == nil || !*updateReq.Data.Attributes.Available {
+				t.Fatalf("expected available=true on every attempt, got %#v", updateReq.Data.Attributes)
+			}
+		},
+		jsonResponse(http.StatusInternalServerError, `{"errors":[{"status":"500","code":"INTERNAL_ERROR","title":"Internal Error"}]}`),
+		jsonResponse(http.StatusOK, string(body)),
+	)
+
+	available := true
+	if _, err := client.UpdateTerritoryAvailability(context.Background(), "ta-1", TerritoryAvailabilityUpdateAttributes{
+		Available: &available,
+	}); err != nil {
+		t.Fatalf("UpdateTerritoryAvailability() error: %v", err)
+	}
+	if got := requests.Load(); got != 2 {
+		t.Fatalf("expected transient PATCH to be retried once, got %d requests", got)
+	}
+}
+
+func TestUpdateTerritoryAvailability_ClearReleaseDate(t *testing.T) {
+	resp := TerritoryAvailabilityResponse{
+		Data: Resource[TerritoryAvailabilityAttributes]{
+			Type: ResourceTypeTerritoryAvailabilities,
+			ID:   "ta-1",
+		},
+	}
+	body, _ := json.Marshal(resp)
+
+	preOrderEnabled := false
+
+	client := newTestClient(t, func(req *http.Request) {
+		assertAuthorized(t, req)
+
+		var raw map[string]json.RawMessage
+		if err := json.NewDecoder(req.Body).Decode(&raw); err != nil {
+			t.Fatalf("failed to decode request: %v", err)
+		}
+		var data map[string]json.RawMessage
+		if err := json.Unmarshal(raw["data"], &data); err != nil {
+			t.Fatalf("failed to decode data: %v", err)
+		}
+		var attrs map[string]json.RawMessage
+		if err := json.Unmarshal(data["attributes"], &attrs); err != nil {
+			t.Fatalf("failed to decode attributes: %v", err)
+		}
+
+		releaseDateRaw, exists := attrs["releaseDate"]
+		if !exists {
+			t.Fatal("expected releaseDate key in attributes")
+		}
+		if string(releaseDateRaw) != "null" {
+			t.Fatalf("expected releaseDate to be null, got %s", string(releaseDateRaw))
+		}
+
+		var preOrder bool
+		if err := json.Unmarshal(attrs["preOrderEnabled"], &preOrder); err != nil {
+			t.Fatalf("failed to decode preOrderEnabled: %v", err)
+		}
+		if preOrder {
+			t.Fatal("expected preOrderEnabled to be false")
+		}
+	}, jsonResponse(http.StatusOK, string(body)))
+
+	if _, err := client.UpdateTerritoryAvailability(context.Background(), "ta-1", TerritoryAvailabilityUpdateAttributes{
+		PreOrderEnabled:  &preOrderEnabled,
+		ClearReleaseDate: true,
+	}); err != nil {
+		t.Fatalf("UpdateTerritoryAvailability() error: %v", err)
+	}
+}
+
+func TestEndAppAvailabilityPreOrders(t *testing.T) {
+	resp := EndAppAvailabilityPreOrderResponse{
+		Data: Resource[EndAppAvailabilityPreOrderAttributes]{
+			Type: ResourceTypeEndAppAvailabilityPreOrders,
+			ID:   "end-1",
+		},
+	}
+	body, _ := json.Marshal(resp)
+
+	client := newTestClient(t, func(req *http.Request) {
+		assertAuthorized(t, req)
+		if req.Method != http.MethodPost {
+			t.Fatalf("expected POST, got %s", req.Method)
+		}
+		if req.URL.Path != "/v1/endAppAvailabilityPreOrders" {
+			t.Fatalf("expected path /v1/endAppAvailabilityPreOrders, got %s", req.URL.Path)
+		}
+
+		var createReq EndAppAvailabilityPreOrderCreateRequest
+		if err := json.NewDecoder(req.Body).Decode(&createReq); err != nil {
+			t.Fatalf("failed to decode request: %v", err)
+		}
+		if createReq.Data.Type != ResourceTypeEndAppAvailabilityPreOrders {
+			t.Fatalf("expected type endAppAvailabilityPreOrders, got %q", createReq.Data.Type)
+		}
+		if len(createReq.Data.Relationships.TerritoryAvailabilities.Data) != 2 {
+			t.Fatalf("expected 2 territory availabilities, got %d", len(createReq.Data.Relationships.TerritoryAvailabilities.Data))
+		}
+		if createReq.Data.Relationships.TerritoryAvailabilities.Data[0].Type != ResourceTypeTerritoryAvailabilities {
+			t.Fatalf("expected territory availability type, got %q", createReq.Data.Relationships.TerritoryAvailabilities.Data[0].Type)
+		}
+	}, jsonResponse(http.StatusCreated, string(body)))
+
+	if _, err := client.EndAppAvailabilityPreOrders(context.Background(), []string{"ta-1", "ta-2"}); err != nil {
+		t.Fatalf("EndAppAvailabilityPreOrders() error: %v", err)
+	}
+}

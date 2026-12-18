@@ -1,0 +1,143 @@
+// Package parser provides functions for parsing and processing workflow markdown files.
+// import_processor.go defines the public API and core types for the import processing system.
+// The import system is implemented across multiple focused modules:
+//   - import_bfs.go: BFS traversal core
+//   - import_extract_frontmatter.go: Markdown import preparation and validation
+//   - import_accumulator.go: Import result assembly
+//   - import_remote.go: Remote origin types and workflowspec parsing
+//   - import_cycle.go: Cycle detection
+//   - import_topological.go: Topological ordering
+package parser
+
+import (
+	"cmp"
+	"slices"
+
+	"github.com/github/gh-aw/pkg/logger"
+	"github.com/github/gh-aw/pkg/types"
+)
+
+var importLog = logger.New("parser:import_processor")
+
+// PromptImportEntry describes one import contribution to prompt assembly, preserving
+// import declaration order across runtime-import and compile-time inlined markdown.
+type PromptImportEntry struct {
+	ImportPath string // Non-empty when this import should be emitted as {{#runtime-import ...}}
+	Markdown   string // Non-empty when this import should be inlined into the prompt at compile time
+	BodyImport bool   // Tracked for analysis; emitted at its position in the workflow body
+}
+
+// ConnectorImport retains registrations after normal import-schema/with substitution.
+type ConnectorImport struct {
+	Source        string
+	Registrations map[string]any
+}
+
+// ImportedFrontmatter holds one imported workflow's frontmatter after
+// import-schema defaults and with: substitution, in breadth-first extraction order.
+type ImportedFrontmatter struct {
+	Path        string
+	Frontmatter map[string]any
+	// RelaxedValidation keeps MCP servers on the separate last-wins path.
+	RelaxedValidation bool
+	// RelaxedRuntimeValidation applies to non-workflow Markdown even after import rewrites.
+	RelaxedRuntimeValidation bool
+	// Sequence records the shared breadth-first encounter order across Markdown
+	// and YAML workflow imports.
+	Sequence int
+	// DependencyOrder records the 1-based topological (dependency-first) order
+	// of this Markdown import so step sections preserve setup/teardown order.
+	DependencyOrder int
+}
+
+// ImportedYAMLWorkflow holds one imported GitHub Actions .yml/.yaml workflow's
+// extracted payload in shared breadth-first encounter order with Markdown imports.
+type ImportedYAMLWorkflow struct {
+	Path                string
+	Sequence            int
+	IsCopilotSetupSteps bool
+	Jobs                map[string]any
+	SetupSteps          []any
+	Services            map[string]any
+}
+
+// EnginePrerequisites are the job prerequisites declared alongside an imported
+// engine definition, before unrelated workflow and import fields are merged.
+type EnginePrerequisites struct {
+	FrontmatterIndex int // Index of the definition in ImportsResult.Frontmatters.
+	PreAgentSteps    string
+}
+
+// ImportsResult holds the result of processing imports from frontmatter
+type ImportsResult struct {
+	EnginePrerequisites     map[string]EnginePrerequisites
+	Connectors              []ConnectorImport
+	MergedMarkdown          string                 // Only contains imports WITH inputs (for compile-time substitution)
+	ImportPaths             []string               // List of import file paths for runtime-import macro generation (replaces MergedMarkdown)
+	PromptImports           []PromptImportEntry    // Ordered import prompt contributions (runtime-import and inlined markdown interleaved)
+	ActionPinSourceVersions map[string]string      // Inline labels for imported SHA-pinned action references
+	ImportedFiles           []string               // List of imported file paths (for manifest)
+	Frontmatters            []ImportedFrontmatter  // Ordered imported workflow frontmatters after defaults and with: substitution (BFS extraction order)
+	YAMLWorkflowImports     []ImportedYAMLWorkflow // Ordered imported .yml/.yaml workflow payloads (shared BFS encounter order with Frontmatters)
+	MetadataDocuments       map[string]string      // Raw selected Markdown imports, keyed by compiler-resolved path
+	AgentFile               string                 // Path to custom agent file (if imported)
+	SubAgentModels          []SubAgentModel        // models declared by imported inline agents and agent files
+	SubAgents               []InlineSubAgent       // imported inline definitions for engine-specific validation
+	AgentImportSpec         string                 // Original import specification for agent file (e.g., "owner/repo/path@ref")
+	RepositoryImports       []string               // List of repository imports (format: "owner/repo@ref") for .github folder merging
+	// RoutingHashImports contains Markdown imports in compiler traversal order.
+	RoutingHashImports []RoutingHashImport
+	// ImportInputs uses map[string]any because input values can be different types (string, number, boolean).
+	// This is parsed from YAML frontmatter where the structure is dynamic and not known at compile time.
+	// This is an appropriate use of 'any' for dynamic YAML/JSON data.
+	// See scratchpad/go-type-patterns.md for guidance on when to use map[string]any.
+	ImportInputs map[string]any // Aggregated input values from all imports (key = input name, value = input value)
+	// Warnings contains best-effort advisory messages collected while processing imports
+	// (e.g. unknown frontmatter fields in inline sub-agent blocks). Callers should surface
+	// these to the user but must not treat them as compilation failures.
+	Warnings []string
+}
+
+// FrontmattersInDependencyOrder returns imported Markdown frontmatters sorted
+// so dependencies precede the files that import them. When DependencyOrder is
+// unset (all zero, as in minimal unit tests), entries keep their slice order.
+func (r *ImportsResult) FrontmattersInDependencyOrder() []ImportedFrontmatter {
+	if r == nil || len(r.Frontmatters) == 0 {
+		return nil
+	}
+	ordered := slices.Clone(r.Frontmatters)
+	slices.SortStableFunc(ordered, func(a, b ImportedFrontmatter) int {
+		return cmp.Compare(a.DependencyOrder, b.DependencyOrder)
+	})
+	return ordered
+}
+
+// ImportInputDefinition defines an input parameter for a shared workflow import.
+// Uses the same schema as workflow_dispatch inputs.
+// NOTE: The parser package still uses map[string]any for actual parsing to avoid prematurely
+// constraining dynamic YAML/JSON payloads during frontmatter extraction.
+type ImportInputDefinition = types.InputDefinition
+
+// ImportSpec represents a single import specification (either a string path or an object with path and inputs)
+type ImportSpec struct {
+	Path string // Import path (required)
+	// Inputs uses map[string]any because input values can be different types (string, number, boolean).
+	// This is parsed from YAML frontmatter and validated against the imported workflow's input definitions.
+	// This is an appropriate use of 'any' for dynamic YAML data. See scratchpad/go-type-patterns.md.
+	Inputs map[string]any // Optional input values to pass to the imported workflow (values are string, number, or boolean)
+}
+
+// ProcessImportsFromFrontmatterWithSource processes imports field from frontmatter with source tracking
+// This version includes the workflow file path and YAML content for better error reporting
+func ProcessImportsFromFrontmatterWithSource(frontmatter map[string]any, baseDir string, cache *ImportCache, workflowFilePath string, yamlContent string) (*ImportsResult, error) {
+	importLog.Printf("Processing imports: workflowFile=%s, baseDir=%s", workflowFilePath, baseDir)
+	result, err := processImportsFromFrontmatterWithManifestAndSource(frontmatter, baseDir, cache, workflowFilePath, yamlContent)
+	if err != nil {
+		importLog.Printf("Import processing failed for %s: %v", workflowFilePath, err)
+		return result, err
+	}
+	if result != nil {
+		importLog.Printf("Import processing complete: importedFiles=%d, frontmatters=%d", len(result.ImportedFiles), len(result.Frontmatters))
+	}
+	return result, nil
+}

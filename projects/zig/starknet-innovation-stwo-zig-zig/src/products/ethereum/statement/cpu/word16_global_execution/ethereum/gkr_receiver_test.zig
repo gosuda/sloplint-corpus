@@ -1,0 +1,86 @@
+const std = @import("std");
+const F = @import("terminal_fixture.zig");
+const Program = @import("stwo_riscv_cpu_integration").rv64_program.Program;
+const Native = @import("stwo_riscv_cpu_integration").rv64_execution.word16.prepared.Prepared;
+const Memory = @import("stwo_riscv_cpu_integration").rv64_execution.memory.statement;
+const Driver = @import("../../word16_execution/driver.zig");
+const Collector = @import("stwo_riscv_cpu_integration").rv64_services_collector;
+const Coordinator = @import("stwo_riscv_cpu_integration").rv64_gkr_coordinator;
+const Config = @import("stwo_riscv_cpu_integration").rv64_execution.testing.coordinator.config;
+const P = @import("stwo_riscv_cpu_integration").rv64_execution.services.protocol;
+const Keys = @import("keys.zig");
+const Receiver = @import("gkr_receiver.zig");
+const Admission = @import("receiver.zig");
+const a = std.testing.allocator;
+test "wide GKR Ethereum receiver authenticates terminal RAM and never promotes prefix completion" {
+    const CPU = @import("stwo_riscv_cpu_integration");
+    const FixedAuthority = CPU.rv64_gkr_fixed_authority;
+    const Fixed = FixedAuthority.Fixed;
+    const Setup = CPU.rv64_services_roster.CpuSetup;
+    const FixedSet = @import("stwo_riscv_cpu_integration").rv64_gkr_fixed_authority_set.Set;
+    const Candidate = @import("stwo_riscv_cpu_integration").rv64_om31_security_candidate;
+    for ([_]bool{ false, true }) |candidate| {
+        const config = if (candidate) Candidate.config() else try Config();
+        for ([_]F.Mode{ .honest, .wrong_halt, .wrong_length, .wrong_output, .early }) |mode| {
+            var f = try F.Fixture.init(a, mode);
+            defer f.deinit();
+            var program = try Program.initWithAuthority(a, &f.image.authority);
+            defer program.deinit();
+            var native = try Native.captureForCombinedServicesLEv2(a, &program, f.boundary, 1, 5, &f.tape, .{});
+            defer native.deinit();
+            var advice = try Collector.collect(a, &.{&native}, &.{&f.tape}, Memory.fromOwner(&f.image));
+            defer advice.deinit();
+            const declarations = &.{@import("stwo_riscv_cpu_integration").rv64_gkr_bundle_wire.CpuDeclaration{ .geometry = .{ .cpu_log = 5 }, .bridges = .{} }};
+            var keys = try Keys.Owner.init(a, &f.image, declarations, &.{});
+            defer keys.deinit();
+            var cache: ?Fixed.Cache = if (candidate) try Fixed.Cache.init(a, 1 << 30) else null;
+            defer if (cache) |*owner| owner.deinit();
+            var candidate_setup: ?Setup = if (candidate) try Setup.initCandidateWithAuthority(a, &f.image.authority, declarations[0].geometry, declarations[0].bridges, keys.cpus[0].key.suite, null) else null;
+            defer if (candidate_setup) |*setup| setup.deinit();
+            const cpus: []const *const Setup = if (candidate_setup) |*setup| &.{setup} else keys.cpus;
+            var authority: ?FixedSet = if (cache) |*owner| blk: {
+                var prepared = try FixedAuthority.Binding.acquire(owner, &cpus[0].key, config);
+                defer prepared.deinit();
+                var legacy = try FixedAuthority.Binding.acquire(owner, &keys.cpus[0].key, config);
+                defer legacy.deinit();
+                try std.testing.expect(cpus[0].key.root_only);
+                try std.testing.expectEqualDeep(legacy.fixed_identity, prepared.fixed_identity);
+                try std.testing.expectEqualDeep(legacy.fixed_root, prepared.fixed_root);
+                try std.testing.expectError(error.FixedSetupIdentityMismatch, FixedSet.initWithPreparedCpus(a, owner, keys.cpus, &.{&prepared}, &.{}, config));
+                var retained = try FixedSet.initWithPreparedCpus(a, owner, cpus, &.{&prepared}, &.{}, config);
+                errdefer retained.deinit();
+                try std.testing.expectEqual(@as(usize, 0), retained.source_validations);
+                break :blk retained;
+            } else null;
+            defer if (authority) |*owner| owner.deinit();
+            const expected = P.Expected{ .admission = Driver.admission(&f.image), .program_identity = program.identity, .total_steps = f.boundary.steps, .max_total_steps = 32, .final_pc = f.boundary.final_pc, .final_registers = f.boundary.final_registers };
+            var bundle = try Coordinator.produceWithAuthority(a, cpus, keys.truths, &.{&native}, &advice, expected, config, .{ .gkr_budget = 2 << 30 }, if (authority) |*owner| owner else null);
+            defer bundle.deinit(a);
+            // Rebuild trusted image-based setup; neither the producer's admitted key
+            // nor its claimed final endpoint supplies receiver authority.
+            var fresh = try Keys.Owner.init(a, &f.image, declarations, &.{});
+            defer fresh.deinit();
+            var fresh_cache: ?Fixed.Cache = if (candidate) try Fixed.Cache.init(a, 1 << 30) else null;
+            defer if (fresh_cache) |*owner| owner.deinit();
+            var fresh_authority: ?FixedSet = if (fresh_cache) |*owner| try FixedSet.init(a, owner, fresh.cpus, fresh.truths, config) else null;
+            defer if (fresh_authority) |*owner| owner.deinit();
+            try std.testing.expectEqual(@as(?[43]u8, null), try Receiver.verifyWithAuthority(a, &f.image, &fresh, &bundle, 32, 32, false, config, if (fresh_authority) |*owner| owner else null));
+            const result = Receiver.verifyWithAuthority(a, &f.image, &fresh, &bundle, 32, 32, true, config, if (fresh_authority) |*owner| owner else null);
+            switch (mode) {
+                .honest => {
+                    try std.testing.expectEqualSlices(u8, &f.image.expected_output, &(try result).?);
+                    bundle.requests[0].base.cpu.initial_pc += 4;
+                    try std.testing.expectError(error.UntrustedEthereumGenesis, Admission.expectedFromRequests(&f.image, program.identity, bundle.requests, 32, 32, true));
+                    bundle.requests[0].base.cpu.initial_pc -= 4;
+                    bundle.cpus[0].bytes[0] ^= 1;
+                    if (Receiver.verifyWithAuthority(a, &f.image, &fresh, &bundle, 32, 32, true, config, if (fresh_authority) |*owner| owner else null)) |_| return error.AcceptedCorruptWidePhysicalProof else |_| {}
+                    bundle.cpus[0].bytes[0] ^= 1;
+                },
+                .wrong_halt => try std.testing.expectError(error.EthereumHaltNotSet, result),
+                .wrong_length => try std.testing.expectError(error.EthereumOutputLengthMismatch, result),
+                .wrong_output => try std.testing.expectError(error.EthereumOutputMismatch, result),
+                .early => try std.testing.expectError(error.EthereumTerminalPcMismatch, result),
+            }
+        }
+    }
+}

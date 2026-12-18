@@ -1,0 +1,227 @@
+package shared
+
+import (
+	"compress/gzip"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/rudrankriyam/App-Store-Connect-CLI/internal/asc"
+	"github.com/rudrankriyam/App-Store-Connect-CLI/internal/config"
+	"github.com/rudrankriyam/App-Store-Connect-CLI/internal/rootfs"
+)
+
+// ResolveVendorNumber resolves the vendor number for reports: value, then
+// ASC_VENDOR_NUMBER or ASC_ANALYTICS_VENDOR_NUMBER read through d, then the
+// config file.
+func (d *Deps) ResolveVendorNumber(value string) string {
+	if strings.TrimSpace(value) != "" {
+		return strings.TrimSpace(value)
+	}
+	vendorEnv, vendorSet := d.lookupEnv("ASC_VENDOR_NUMBER")
+	analyticsEnv, analyticsSet := d.lookupEnv("ASC_ANALYTICS_VENDOR_NUMBER")
+	if vendorSet || analyticsSet {
+		if env := strings.TrimSpace(vendorEnv); env != "" {
+			return env
+		}
+		if env := strings.TrimSpace(analyticsEnv); env != "" {
+			return env
+		}
+		return ""
+	}
+	cfg, err := config.Load()
+	if err != nil {
+		return ""
+	}
+	if value := strings.TrimSpace(cfg.VendorNumber); value != "" {
+		return value
+	}
+	return strings.TrimSpace(cfg.AnalyticsVendorNumber)
+}
+
+// VendorNumberSourcesHint lists every source ResolveVendorNumber reads.
+const VendorNumberSourcesHint = `Pass --vendor VENDOR_NUMBER, set ASC_VENDOR_NUMBER (or ASC_ANALYTICS_VENDOR_NUMBER), or add "vendor_number": "VENDOR_NUMBER" (or "analytics_vendor_number") to the config file asc reads (ASC_CONFIG_PATH, else .asc/config.json in this or a parent directory, else ~/.asc/config.json). The App Store Connect API cannot look it up: find it below the legal entity name in the Reports section of App Store Connect.`
+
+// VendorNumberRequired prints the missing vendor number error with every
+// source it can come from and returns MissingRequiredUsageError("--vendor").
+func (d *Deps) VendorNumberRequired() error {
+	fmt.Fprintln(d.IO.ErrOut, "Error: --vendor is required. "+VendorNumberSourcesHint)
+	return MissingRequiredUsageError("--vendor")
+}
+
+// ResolveReportOutputPaths returns compressed/decompressed paths for reports.
+func ResolveReportOutputPaths(outputPath, defaultCompressed, decompressedExt string, decompress bool) (string, string) {
+	compressed := strings.TrimSpace(outputPath)
+	if compressed == "" {
+		compressed = defaultCompressed
+	}
+	if !decompress {
+		return compressed, ""
+	}
+	if before, ok := strings.CutSuffix(compressed, ".gz"); ok {
+		return compressed, before
+	}
+	if strings.HasSuffix(compressed, decompressedExt) {
+		return compressed + ".gz", compressed
+	}
+	return compressed, compressed + decompressedExt
+}
+
+func WithDownloadTimeoutHint(parent, download context.Context, err error) error {
+	if errors.Is(err, context.DeadlineExceeded) && errors.Is(download.Err(), context.DeadlineExceeded) && parent.Err() == nil {
+		const hint = "Increase ASC_UPLOAD_TIMEOUT to allow more time for the download."
+		return WithRecoveryHints(err, hint, hint)
+	}
+	return err
+}
+
+// CheckReportOutputsAvailable refuses a report download before any request
+// when one of paths already exists, so a rerun does not fetch the report again
+// only to fail on the file it left behind. Empty paths are skipped.
+func (d *Deps) CheckReportOutputsAvailable(paths ...string) error {
+	for _, path := range paths {
+		if path == "" {
+			continue
+		}
+		absolute, err := d.Abs(path)
+		if err != nil {
+			return fmt.Errorf("resolve output path: %w", err)
+		}
+		if _, err := os.Lstat(absolute); err != nil {
+			continue
+		}
+		const hint = "The report was not downloaded again. Pass a new file path to --output, or move the existing file away and rerun."
+		err = &HintedError{
+			Err:  NewValidationError(fmt.Errorf("output file already exists: %q", path)),
+			Hint: hint,
+		}
+		return WithDiagnostic(WithJSONRecoveryHint(err, hint), DiagnosticResourceConflict, "--output")
+	}
+	return nil
+}
+
+func (d *Deps) DownloadReportToFile(ctx context.Context, path string, fetch func(context.Context, *asc.Client) (*asc.ReportDownload, error)) (int64, error) {
+	downloadTimeout := d.ResolveTimeout(UploadTimeoutSetting, asc.DefaultUploadTimeout)
+	headerTimeout := d.ResolveTimeout(RequestTimeoutSetting, downloadTimeout)
+	client, err := d.ClientWithTimeout(headerTimeout)
+	if err != nil {
+		return 0, err
+	}
+
+	requestCtx, cancel := ContextWithTimeoutDuration(ctx, downloadTimeout)
+	defer cancel()
+
+	download, err := fetch(requestCtx, client)
+	if err != nil {
+		return 0, WithDownloadTimeoutHint(ctx, requestCtx, fmt.Errorf("failed to download report: %w", err))
+	}
+	defer download.Body.Close()
+
+	size, err := d.WriteStreamToFile(path, download.Body)
+	if err != nil {
+		return 0, WithDownloadTimeoutHint(ctx, requestCtx, MarkDownloadDeadline(fmt.Errorf("failed to write report: %w", err)))
+	}
+	return size, nil
+}
+
+// WriteStreamToFile writes a reader to a file securely.
+func WriteStreamToFile(path string, reader io.Reader) (int64, error) {
+	return createNewOutputFile(filepath.Abs, os.Getwd, path, reader)
+}
+
+// WriteStreamToFile is WriteStreamToFile with a relative path resolved against
+// d's working directory.
+func (d *Deps) WriteStreamToFile(path string, reader io.Reader) (int64, error) {
+	return createNewOutputFile(d.Abs, d.Getwd, path, reader)
+}
+
+// DecompressGzipFile inflates a gzip file to the destination path, with
+// relative paths resolved against d's working directory.
+func (d *Deps) DecompressGzipFile(sourcePath, destPath string) (int64, error) {
+	workingDir, _ := d.Getwd()
+	in, err := rootfs.OpenFileIn(workingDir, d.OSPath(sourcePath))
+	if err != nil {
+		return 0, err
+	}
+	defer in.Close()
+	return decompressGzipTo(d.Abs, d.Getwd, in, destPath)
+}
+
+func decompressGzipTo(abs func(string) (string, error), getwd func() (string, error), in io.Reader, destPath string) (int64, error) {
+	reader, err := gzip.NewReader(in)
+	if err != nil {
+		return 0, err
+	}
+	defer reader.Close()
+
+	return createNewOutputFile(abs, getwd, destPath, reader)
+}
+
+// createNewOutputFile writes a complete stream below the filesystem root. The
+// rooted traversal rejects symlinks in every parent component, and atomic
+// no-replace publication keeps a failed stream from leaving a partial output.
+func createNewOutputFile(abs func(string) (string, error), getwd func() (string, error), path string, reader io.Reader) (int64, error) {
+	absolute, err := abs(path)
+	if err != nil {
+		return 0, fmt.Errorf("resolve output path %q: %w", path, err)
+	}
+	rootPath := filepath.VolumeName(absolute) + string(filepath.Separator)
+	workingDir, _ := getwd()
+	for _, candidate := range []string{workingDir, os.TempDir()} {
+		candidate, err := abs(candidate)
+		if err != nil {
+			continue
+		}
+		candidate = filepath.Clean(candidate)
+		if !pathWithinOutputRoot(candidate, absolute) {
+			continue
+		}
+		if len(candidate) > len(rootPath) {
+			rootPath = candidate
+		}
+	}
+	root, err := rootfs.New(rootPath)
+	if err != nil {
+		return 0, err
+	}
+	defer root.Close()
+
+	relative, err := filepath.Rel(root.Path(), absolute)
+	if err != nil {
+		return 0, fmt.Errorf("resolve output path %q: %w", path, err)
+	}
+	written, err := root.CreateNewFrom(relative, reader, 0o600)
+	if errors.Is(err, os.ErrExist) {
+		return 0, &OutputFileExistsError{err: err}
+	}
+	return written, err
+}
+
+// OutputFileExistsError reports that a command refused to replace an existing
+// output file. Choosing another path or removing the file is the fix, so it is
+// a validation outcome rather than an asc defect.
+type OutputFileExistsError struct {
+	err error
+}
+
+func (e *OutputFileExistsError) Error() string { return "output file already exists: " + e.err.Error() }
+
+func (e *OutputFileExistsError) Unwrap() error { return e.err }
+
+func (e *OutputFileExistsError) ValidationFailure() bool { return true }
+
+func (e *OutputFileExistsError) Diagnostic() Diagnostic {
+	return Diagnostic{Code: DiagnosticResourceConflict}
+}
+
+func pathWithinOutputRoot(root, path string) bool {
+	relative, err := filepath.Rel(root, path)
+	if err != nil {
+		return false
+	}
+	return relative == "." || (relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator)))
+}

@@ -1,0 +1,120 @@
+//go:build !integration
+
+package workflow
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// configRenderingEngine is a minimal test runtime adapter that overrides RenderConfig
+// to emit a sentinel step. Used only in tests to validate that the orchestrator
+// correctly prepends config steps before execution steps.
+type configRenderingEngine struct {
+	BaseEngine
+	steps []map[string]any
+}
+
+func newConfigRenderingEngine(steps []map[string]any) *configRenderingEngine {
+	return &configRenderingEngine{
+		BaseEngine: BaseEngine{
+			id:          "config-renderer",
+			displayName: "Config Renderer (test)",
+			description: "Test engine that emits config steps via RenderConfig",
+		},
+		steps: steps,
+	}
+}
+
+// RenderConfig returns the pre-configured steps, overriding the BaseEngine no-op.
+func (e *configRenderingEngine) RenderConfig(_ *ResolvedEngineTarget) ([]map[string]any, error) {
+	return e.steps, nil
+}
+
+// GetInstallationSteps returns no installation steps for this test engine.
+func (e *configRenderingEngine) GetInstallationSteps(_ *EngineRun) []GitHubActionStep {
+	return nil
+}
+
+// GetExecutionSteps returns a minimal sentinel execution step so tests can verify ordering.
+func (e *configRenderingEngine) GetExecutionSteps(_ *EngineRun, _ string) []GitHubActionStep {
+	return []GitHubActionStep{{"      - name: config-renderer-exec"}}
+}
+
+// TestRenderConfig_BuiltinEnginesReturnNil verifies that all four built-in engines
+// return nil, nil from RenderConfig (backward-compatible no-op behaviour).
+func TestRenderConfig_BuiltinEnginesReturnNil(t *testing.T) {
+	registry := NewEngineRegistry()
+	catalog := NewEngineCatalog(registry)
+
+	engineIDs := []string{"claude", "codex", "copilot", "gemini"}
+	for _, id := range engineIDs {
+		t.Run(id, func(t *testing.T) {
+			resolved, err := catalog.Resolve(id, &EngineConfig{ID: id})
+			require.NoError(t, err, "should resolve %s without error", id)
+
+			steps, err := resolved.Runtime.RenderConfig(resolved)
+			require.NoError(t, err, "RenderConfig should not return an error for %s", id)
+			assert.Nil(t, steps, "RenderConfig should return nil steps for built-in engine %s", id)
+		})
+	}
+}
+
+// TestGenerateMainJobSteps_ConfigStepsBeforeExecution verifies that steps returned
+// by RenderConfig are emitted before the AI execution steps in the compiled YAML.
+func TestGenerateMainJobSteps_ConfigStepsBeforeExecution(t *testing.T) {
+	compiler := newJobBuilderCompiler()
+
+	const configStepName = "Write engine config"
+
+	data := &WorkflowData{
+		DisplayName: "Test Workflow",
+		Prompt:      PromptConfig{MarkdownContent: "Test prompt"},
+		Engine:      &EngineConfig{ID: "copilot"},
+		Tools:       &ToolsConfig{},
+	}
+	engine := newConfigRenderingEngine([]map[string]any{{"name": configStepName, "run": "echo config"}})
+	require.NoError(t, compiler.engineRegistry.Register(engine))
+	data.Engine.ID = engine.GetID()
+
+	var yaml strings.Builder
+	_, err := compiler.generateMainJobSteps(compiler.builderInputs(), compiler.stepOrderTracker, &yaml, data, nil, nil, nil)
+	require.NoError(t, err, "generateMainJobSteps should not error with config steps")
+
+	result := yaml.String()
+
+	// Verify the config step is present in the output.
+	assert.Contains(t, result, configStepName, "config step name should appear in YAML output")
+
+	// The config step must appear before the execution step.
+	configIdx := strings.Index(result, configStepName)
+	execIdx := strings.Index(result, "config-renderer-exec")
+	require.GreaterOrEqual(t, configIdx, 0, "config step should be present in output")
+	require.GreaterOrEqual(t, execIdx, 0, "execution step should be present in output")
+	assert.Less(t, configIdx, execIdx,
+		"engine config step must appear before the AI execution step")
+}
+
+// TestGenerateMainJobSteps_NoConfigSteps verifies that when config steps are nil
+// the YAML output is unaffected (no spurious steps or errors).
+func TestGenerateMainJobSteps_NoConfigSteps(t *testing.T) {
+	compiler := newJobBuilderCompiler()
+
+	data := &WorkflowData{
+		DisplayName: "Test Workflow",
+		Prompt:      PromptConfig{MarkdownContent: "Test prompt"},
+		Engine:      &EngineConfig{ID: "copilot"},
+		Tools:       &ToolsConfig{},
+	}
+
+	var yaml strings.Builder
+	_, err := compiler.generateMainJobSteps(compiler.builderInputs(), compiler.stepOrderTracker, &yaml, data, nil, nil, nil)
+	require.NoError(t, err, "generateMainJobSteps should not error without config steps")
+
+	result := yaml.String()
+	assert.Contains(t, result, "Execute GitHub Copilot CLI",
+		"execution step should still be present when no config steps are present")
+}

@@ -1,0 +1,395 @@
+package analytics
+
+import (
+	"compress/gzip"
+	"context"
+	"crypto/md5"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"flag"
+	"fmt"
+	"hash"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+
+	"github.com/rudrankriyam/App-Store-Connect-CLI/internal/asc"
+	"github.com/rudrankriyam/App-Store-Connect-CLI/internal/cli/shared"
+	"github.com/rudrankriyam/App-Store-Connect-CLI/internal/rootfs"
+	"github.com/rudrankriyam/App-Store-Connect-CLI/internal/secureopen"
+)
+
+func validateAnalyticsSegmentDownloadFlags(d *shared.Deps, fs *flag.FlagSet, allSegments bool, outputDir string) error {
+	provided := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) { provided[f.Name] = true })
+	if !allSegments {
+		if provided["output-dir"] {
+			return shared.WithDiagnostic(
+				shared.WithJSONRecoveryHint(
+					d.UsageError("--output-dir requires --all-segments"),
+					"Pass --all-segments with --output-dir, or replace --output-dir with --output and pick one segment with --segment-id.",
+				),
+				shared.DiagnosticConflictingInput,
+				"--output-dir",
+			)
+		}
+		return nil
+	}
+	for _, name := range []string{"segment-id", "output"} {
+		if provided[name] {
+			return shared.WithDiagnostic(d.InvalidUsageErrorf("--all-segments cannot be combined with --%s", name), shared.DiagnosticConflictingInput, "--"+name)
+		}
+	}
+	if outputDir == "" {
+		return d.RequiredFlag("--output-dir")
+	}
+	return nil
+}
+
+func analyticsDownloadSegments(ctx context.Context, d *shared.Deps, client *asc.Client, instanceID, segmentID string) ([]asc.Resource[asc.AnalyticsReportSegmentAttributes], error) {
+	segments, err := fetchAnalyticsReportSegmentsUntilMatch(ctx, d, client, instanceID, segmentID)
+	if asc.IsNotFound(err) {
+		return nil, analyticsNotFoundError(fmt.Errorf("instance %q not found", instanceID), "--instance-id")
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to fetch segments: %w", err)
+	}
+	if len(segments) == 0 {
+		return nil, analyticsNotReadyError(fmt.Errorf("no segments available for instance %q", instanceID))
+	}
+	return segments, nil
+}
+
+// openAnalyticsOutputParent opens the parent of a new --output-dir and checks
+// that the directory itself does not exist yet. The caller closes both roots.
+func openAnalyticsOutputParent(d *shared.Deps, outputDir string) (rootfs.Root, *os.Root, string, string, error) {
+	absolute, err := d.Abs(outputDir)
+	if err != nil {
+		return rootfs.Root{}, nil, "", "", fmt.Errorf("resolve output directory: %w", err)
+	}
+	parentPath, destination := filepath.Dir(absolute), filepath.Base(absolute)
+	if absolute == parentPath {
+		return rootfs.Root{}, nil, "", "", analyticsOutputDirExists(outputDir)
+	}
+	root, err := rootfs.New(parentPath)
+	if err != nil {
+		return rootfs.Root{}, nil, "", "", shared.ClassifyLocalFileError(fmt.Errorf("open output directory parent: %w", err), "--output-dir", "")
+	}
+	parent, err := root.OpenRoot()
+	if err != nil {
+		root.Close()
+		if _, statErr := os.Lstat(parentPath); errors.Is(statErr, os.ErrNotExist) {
+			missing := fmt.Errorf("parent directory of --output-dir does not exist: %q", filepath.Dir(outputDir))
+			return rootfs.Root{}, nil, "", "", shared.WithJSONRecoveryHint(
+				shared.ClassifyLocalFileError(shared.NewErrorWithCause(missing, statErr), "--output-dir", ""),
+				"Create the parent directory before retrying, or pass an existing parent path to --output-dir.",
+			)
+		}
+		return rootfs.Root{}, nil, "", "", shared.ClassifyLocalFileError(fmt.Errorf("open output directory parent: %w", err), "--output-dir", "")
+	}
+	if _, err = parent.Lstat(destination); err == nil {
+		err = analyticsOutputDirExists(outputDir)
+	} else if errors.Is(err, os.ErrNotExist) {
+		return root, parent, parentPath, destination, nil
+	} else {
+		err = fmt.Errorf("inspect output directory %q: %w", outputDir, err)
+	}
+	parent.Close()
+	root.Close()
+	return rootfs.Root{}, nil, "", "", err
+}
+
+const analyticsDownloadConcurrency = 4
+
+func acquireAnalyticsDownloadSlot(ctx context.Context, sem chan struct{}) error {
+	select {
+	case sem <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			<-sem
+			return err
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// runAnalyticsDownloads runs fn for indices 0..n-1 in order, with at most
+// cap(sem) calls in flight. A failure cancels only later indices, so the
+// returned error is the one a sequential loop would have hit first.
+func runAnalyticsDownloads(ctx context.Context, n int, sem chan struct{}, fn func(context.Context, int) error) error {
+	ctxs := make([]context.Context, n)
+	cancels := make([]context.CancelFunc, n)
+	for i := range n {
+		ctxs[i], cancels[i] = context.WithCancel(ctx)
+	}
+	defer func() {
+		for _, cancel := range cancels {
+			cancel()
+		}
+	}()
+	errs := make([]error, n)
+	var mu sync.Mutex
+	failed := n
+	record := func(i int, err error) {
+		errs[i] = err
+		mu.Lock()
+		defer mu.Unlock()
+		if i < failed {
+			for _, cancel := range cancels[i+1 : failed] {
+				cancel()
+			}
+			failed = i
+		}
+	}
+	var wg sync.WaitGroup
+	for i := range n {
+		if err := acquireAnalyticsDownloadSlot(ctxs[i], sem); err != nil {
+			record(i, err)
+			break
+		}
+		wg.Go(func() {
+			defer func() { <-sem }()
+			if err := fn(ctxs[i], i); err != nil {
+				record(i, err)
+			}
+		})
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func downloadAnalyticsInstance(ctx context.Context, d *shared.Deps, requestID, instanceID, outputDir string, decompress bool) (*asc.AnalyticsReportInstanceDownloadResult, error) {
+	return downloadAnalyticsInstanceWithClient(ctx, d, nil, requestID, instanceID, outputDir, decompress, nil)
+}
+
+func downloadAnalyticsInstanceWithClient(ctx context.Context, d *shared.Deps, client *asc.Client, requestID, instanceID, outputDir string, decompress bool, segmentSem chan struct{}) (_ *asc.AnalyticsReportInstanceDownloadResult, resultErr error) {
+	outputDir = filepath.Clean(outputDir)
+	root, parent, parentPath, destination, err := openAnalyticsOutputParent(d, outputDir)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	defer parent.Close()
+
+	if client == nil {
+		client, err = d.Client()
+		if err != nil {
+			return nil, err
+		}
+	}
+	if segmentSem == nil {
+		segmentSem = make(chan struct{}, analyticsDownloadConcurrency)
+	}
+	if err := acquireAnalyticsDownloadSlot(ctx, segmentSem); err != nil {
+		return nil, err
+	}
+	segments, err := analyticsDownloadSegments(ctx, d, client, instanceID, "")
+	<-segmentSem
+	if err != nil {
+		return nil, err
+	}
+	if err := validateAnalyticsInstanceSegments(segments); err != nil {
+		return nil, err
+	}
+
+	stagingName := ".asc-analytics-" + rand.Text() + ".tmp"
+	if err := parent.Mkdir(stagingName, 0o700); err != nil {
+		return nil, fmt.Errorf("create staging directory: %w", err)
+	}
+	stagingInfo, err := parent.Lstat(stagingName)
+	if err != nil {
+		return nil, fmt.Errorf("inspect staging directory: %w", err)
+	}
+	if !stagingInfo.IsDir() {
+		return nil, errors.New("staging directory changed during creation")
+	}
+	published := false
+	defer func() {
+		if published {
+			return
+		}
+		err := checkAnalyticsStagingDirectory(parent, stagingName, stagingInfo)
+		if err == nil {
+			err = parent.RemoveAll(stagingName)
+		}
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			resultErr = errors.Join(resultErr, fmt.Errorf("remove staging directory %q: %w", filepath.Join(filepath.Dir(outputDir), stagingName), err))
+		}
+	}()
+	staging, err := parent.OpenRoot(stagingName)
+	if err != nil {
+		return nil, fmt.Errorf("open staging directory: %w", err)
+	}
+	defer staging.Close()
+	opened, err := staging.Stat(".")
+	if err != nil {
+		return nil, fmt.Errorf("inspect opened staging directory: %w", err)
+	}
+	if !os.SameFile(stagingInfo, opened) {
+		return nil, errors.New("staging directory changed during creation")
+	}
+
+	result := &asc.AnalyticsReportInstanceDownloadResult{
+		RequestID: requestID, InstanceID: instanceID, OutputDir: outputDir,
+		Segments: make([]asc.AnalyticsReportSegmentDownload, len(segments)),
+	}
+	if err := runAnalyticsDownloads(ctx, len(segments), segmentSem, func(ctx context.Context, i int) error {
+		segment := segments[i]
+		file, err := stageAnalyticsSegment(ctx, d, client, staging, outputDir, fmt.Sprintf("segment-%03d.txt", i+1), segment, decompress)
+		if err != nil {
+			return fmt.Errorf("segment %q: %w", segment.ID, err)
+		}
+		result.Segments[i] = file
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := staging.Close(); err != nil {
+		return nil, fmt.Errorf("close staging directory: %w", err)
+	}
+	anchored, err := root.ContainsAnchoredPath(parentPath, parent)
+	if err != nil {
+		return nil, fmt.Errorf("verify output directory parent: %w", err)
+	}
+	if !anchored {
+		return nil, errors.New("output directory parent changed during download")
+	}
+	if err := checkAnalyticsStagingDirectory(parent, stagingName, stagingInfo); err != nil {
+		return nil, err
+	}
+	if err := renameNoReplaceInRoot(parent, stagingName, destination); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return nil, analyticsOutputDirExists(outputDir)
+		}
+		if errors.Is(err, secureopen.ErrRenameNoReplaceUnsupported) {
+			unsupported := fmt.Errorf("publish output directory %q: this filesystem has no atomic no-replace rename, which --all-segments needs; nothing was saved", outputDir)
+			const hint = "Choose an --output-dir on a local filesystem, or download one segment at a time with --segment-id SEGMENT_ID."
+			return nil, shared.WithRecoveryHints(shared.NewErrorWithCause(unsupported, err), hint, hint)
+		}
+		return nil, fmt.Errorf("publish output directory %q: %w", outputDir, err)
+	}
+	published = true
+	return result, nil
+}
+
+var renameNoReplaceInRoot = secureopen.RenameNoReplaceInRoot
+
+func checkAnalyticsStagingDirectory(parent *os.Root, name string, expected os.FileInfo) error {
+	current, err := parent.Lstat(name)
+	if err != nil {
+		return fmt.Errorf("inspect staging directory: %w", err)
+	}
+	if !os.SameFile(expected, current) {
+		return errors.New("staging directory changed during download")
+	}
+	return nil
+}
+
+func analyticsOutputDirExists(path string) error {
+	const hint = "Pass a new directory path that does not exist yet to --output-dir."
+	err := &shared.HintedError{
+		Err:  shared.NewValidationError(fmt.Errorf("output directory already exists: %q", path)),
+		Hint: hint,
+	}
+	return shared.WithDiagnostic(shared.WithJSONRecoveryHint(err, hint), shared.DiagnosticResourceConflict, "--output-dir")
+}
+
+func validateAnalyticsInstanceSegments(segments []asc.Resource[asc.AnalyticsReportSegmentAttributes]) error {
+	seen := make(map[string]bool, len(segments))
+	for _, segment := range segments {
+		id, attributes := segment.ID, segment.Attributes
+		if strings.TrimSpace(id) == "" {
+			return errors.New("segment ID is empty")
+		}
+		if seen[id] {
+			return fmt.Errorf("segment %q is listed more than once", id)
+		}
+		seen[id] = true
+		if strings.TrimSpace(attributes.URL) == "" {
+			return analyticsNotReadyError(fmt.Errorf("segment %q download URL is empty", id))
+		}
+		if attributes.SizeInBytes < 0 {
+			return fmt.Errorf("segment %q has an invalid size", id)
+		}
+		if expected := strings.TrimSpace(attributes.Checksum); expected != "" {
+			decoded, err := hex.DecodeString(expected)
+			if err != nil || len(decoded) != md5.Size {
+				return fmt.Errorf("segment %q has an invalid MD5 checksum", id)
+			}
+		}
+	}
+	return nil
+}
+
+func stageAnalyticsSegment(ctx context.Context, d *shared.Deps, client *asc.Client, staging *os.Root, outputDir, name string, segment asc.Resource[asc.AnalyticsReportSegmentAttributes], decompress bool) (asc.AnalyticsReportSegmentDownload, error) {
+	compressed := name + ".gz"
+	expected := strings.TrimSpace(segment.Attributes.Checksum)
+	var checksum hash.Hash
+	if expected != "" {
+		checksum = md5.New()
+	}
+	size, err := streamAnalyticsReport(ctx, d, client, strings.TrimSpace(segment.Attributes.URL), func(reader io.Reader) (int64, error) {
+		if checksum != nil {
+			checksum.Reset()
+			reader = io.TeeReader(reader, checksum)
+		}
+		return writeStagedAnalyticsFile(staging, compressed, reader)
+	})
+	if err != nil {
+		return asc.AnalyticsReportSegmentDownload{}, err
+	}
+	if expectedSize := segment.Attributes.SizeInBytes; expectedSize > 0 && size != expectedSize {
+		return asc.AnalyticsReportSegmentDownload{}, fmt.Errorf("size mismatch: downloaded %d bytes, expected %d", size, expectedSize)
+	}
+	if checksum != nil && !strings.EqualFold(hex.EncodeToString(checksum.Sum(nil)), expected) {
+		return asc.AnalyticsReportSegmentDownload{}, errors.New("MD5 checksum mismatch")
+	}
+	result := asc.AnalyticsReportSegmentDownload{SegmentID: segment.ID, FilePath: filepath.Join(outputDir, compressed), FileSize: size}
+	if !decompress {
+		return result, nil
+	}
+	source, err := secureopen.OpenExistingNoFollowInRoot(staging, compressed)
+	if err != nil {
+		return asc.AnalyticsReportSegmentDownload{}, fmt.Errorf("open gzip file: %w", err)
+	}
+	defer source.Close()
+	gzipReader, err := gzip.NewReader(source)
+	if err != nil {
+		return asc.AnalyticsReportSegmentDownload{}, fmt.Errorf("decompress file: %w", err)
+	}
+	defer gzipReader.Close()
+	result.DecompressedSize, err = writeStagedAnalyticsFile(staging, name, gzipReader)
+	if err != nil {
+		return asc.AnalyticsReportSegmentDownload{}, fmt.Errorf("decompress file: %w", err)
+	}
+	result.DecompressedPath = filepath.Join(outputDir, name)
+	return result, nil
+}
+
+func writeStagedAnalyticsFile(staging *os.Root, name string, reader io.Reader) (int64, error) {
+	file, err := secureopen.OpenNewPrivateFileNoFollowInRoot(staging, name, 0o600)
+	if err != nil {
+		return 0, err
+	}
+	size, err := io.Copy(file, reader)
+	if err == nil {
+		err = file.Sync()
+	}
+	err = errors.Join(err, file.Close())
+	if err != nil {
+		err = errors.Join(err, staging.Remove(name))
+	}
+	return size, err
+}

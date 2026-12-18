@@ -1,0 +1,210 @@
+package workflow
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/goccy/go-yaml"
+	"github.com/stretchr/testify/require"
+)
+
+func TestWorkQueueIssuesProjectorAppTokensStayInConclusion(t *testing.T) {
+	compiler := newJobBuilderCompiler()
+	data := &WorkflowData{SafeOutputs: &SafeOutputsConfig{GitHubApp: &GitHubAppConfig{
+		AppID: "${{ secrets.PROJECTOR_APP_ID }}", PrivateKey: "${{ secrets.PROJECTOR_APP_KEY }}",
+	}}}
+	steps := compiler.workQueueProjectorTokenSteps(data, "conclusion")
+	var document map[string]any
+	require.NoError(t, yaml.Unmarshal([]byte("steps:\n"+strings.Join(steps, "")), &document))
+	minted := document["steps"].([]any)[0].(map[string]any)
+	require.Equal(t, "write", minted["with"].(map[string]any)["permission-issues"])
+	require.Equal(t, "always()", minted["if"])
+	result := strings.Join(steps, "")
+	require.Contains(t, result, "id: work-queue-projector-token")
+	require.Contains(t, result, "permission-contents: write")
+	require.Contains(t, result, "permission-issues: write")
+	require.Contains(t, result, "permission-actions: read")
+	require.Equal(t, "${{ steps.work-queue-projector-token.outputs.token }}", compiler.workQueueProjectorToken(data, "conclusion"))
+	require.NotContains(t, result, "steps.safe-outputs-app-token.outputs.token")
+	require.Contains(t, result, "if: always()")
+}
+
+func TestWorkQueueIssuesBrokerProjectorUsesJobLocalCredential(t *testing.T) {
+	compiler := newJobBuilderCompiler()
+	wq, err := decodeWorkQueue(nil, map[string]any{"work-queue": map[string]any{"worker": true, "issues": true}})
+	require.NoError(t, err)
+	data := &WorkflowData{
+		Tools:       &ToolsConfig{WorkQueue: wq},
+		SafeOutputs: &SafeOutputsConfig{TokenBroker: true},
+	}
+	require.NoError(t, validateWorkQueueConfiguration(data))
+	ctx := &activationJobBuildContext{data: data, outputs: map[string]string{}}
+	compiler.addWorkQueueSnapshotStep(ctx)
+	var activation []struct {
+		ID   string            `yaml:"id"`
+		If   string            `yaml:"if"`
+		Env  map[string]string `yaml:"env"`
+		With map[string]string `yaml:"with"`
+	}
+	require.NoError(t, yaml.Unmarshal([]byte(strings.Join(ctx.steps, "")), &activation))
+	require.Len(t, activation, 3)
+	require.Equal(t, "work-queue-activation-broker-token", activation[0].ID)
+	require.Contains(t, activation[0].With["script"], "getBrokerToken('github-app'")
+	require.Equal(t, "work_queue_snapshot", activation[1].ID)
+	require.Equal(t, "${{ steps.work-queue-activation-broker-token.outputs.token }}", activation[1].Env["GH_AW_WORK_QUEUE_TOKEN"])
+	require.Equal(t, "always()", activation[2].If)
+	require.Contains(t, activation[2].With["script"], "invalidateBrokerTokens")
+
+	conclusion := strings.Join(compiler.buildWorkQueueTerminationStep(data), "")
+	require.Contains(t, conclusion, "GH_AW_WORK_QUEUE_TOKEN: ${{ steps.safe-outputs-app-token.outputs.token }}")
+	require.NotContains(t, conclusion, "secrets.GITHUB_TOKEN")
+	require.NotContains(t, conclusion, "work-queue-projector-token")
+}
+
+func TestWorkQueueIssuesConfiguration(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		value any
+		valid bool
+		label string
+	}{
+		{"true", true, true, "work"},
+		{"false", false, true, ""},
+		{"object", map[string]any{"label": "cookie"}, true, "cookie"},
+		{"custom-title", map[string]any{"title_prefix": "[cookie queue]"}, true, "work"},
+		{"orphaned-age", map[string]any{"orphaned_after_days": float64(7)}, true, "work"},
+		{"maximum-label-prefix", map[string]any{"label": strings.Repeat("x", 33)}, true, strings.Repeat("x", 33)},
+		{"empty-object", map[string]any{}, true, "work"},
+		{"blank-label", map[string]any{"label": " "}, false, ""},
+		{"label-prefix-too-long", map[string]any{"label": strings.Repeat("x", 34)}, false, ""},
+		{"status-field", map[string]any{"status-field": "CustomStatus"}, false, ""},
+		{"unknown", map[string]any{"storage": "issues"}, false, ""},
+		{"invalid-orphaned-age", map[string]any{"orphaned_after_days": float64(3651)}, false, ""},
+		{"null", nil, false, ""},
+		{"expression", map[string]any{"label": "${{ inputs.label }}"}, false, ""},
+		{"blank-title", map[string]any{"title_prefix": " "}, false, ""},
+		{"title-too-long", map[string]any{"title_prefix": strings.Repeat("x", 81)}, false, ""},
+		{"title-expression", map[string]any{"title_prefix": "${{ inputs.title }}"}, false, ""},
+		{"title-control", map[string]any{"title_prefix": "queue\n"}, false, ""},
+		{"title-c1-control", map[string]any{"title_prefix": "queue\u0085"}, false, ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			wq, err := decodeWorkQueue(nil, map[string]any{"work-queue": map[string]any{"worker": true, "issues": test.value}})
+			if !test.valid {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			config := workQueueIssuesConfig(&WorkflowData{Tools: &ToolsConfig{WorkQueue: wq}})
+			if test.label == "" {
+				require.Nil(t, config)
+				return
+			}
+			require.Equal(t, test.label, config.Label)
+			if test.name == "orphaned-age" {
+				require.Equal(t, 7, config.OrphanedAfterDays)
+			} else {
+				require.Equal(t, 30, config.OrphanedAfterDays)
+			}
+			if test.name == "custom-title" {
+				require.Equal(t, "[cookie queue]", config.TitlePrefix)
+			} else {
+				require.Equal(t, "[WQ]", config.TitlePrefix)
+			}
+		})
+	}
+}
+
+func TestWorkQueueIssuesImportedOrphanedAge(t *testing.T) {
+	dir := t.TempDir()
+	main := filepath.Join(dir, "worker.md")
+	require.NoError(t, os.WriteFile(main, []byte("---\non: workflow_dispatch\nengine: claude\ntracker-id: queue-worker\nimports: [queue.md]\nsafe-outputs:\n  noop:\n---\nProcess claims.\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "queue.md"), []byte("---\ntools:\n  work-queue:\n    worker: true\n    issues:\n      orphaned_after_days: 7\n---\n"), 0o600))
+
+	data, err := NewCompiler().ParseWorkflowFile(main)
+	require.NoError(t, err)
+	require.NoError(t, data.EffectiveTools().WorkQueue.DecodeError())
+	config := workQueueIssuesConfig(data)
+	require.NotNil(t, config)
+	require.Equal(t, 7, config.OrphanedAfterDays)
+}
+
+func TestWorkQueueIssuesCompilationUsesExistingJobs(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "worker.md")
+	compile := func(issues string, trial bool) map[string]any {
+		source := "---\non: workflow_dispatch\nengine: claude\ntracker-id: queue-worker\ntools:\n  work-queue:\n    worker: true\nsafe-outputs:\n  noop:\n---\nProcess Claims.\n"
+		require.NoError(t, os.WriteFile(file, []byte(source), 0o600))
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, ".github", "workflows"), 0o755))
+		config := "{}"
+		if issues != "" {
+			config = `{"work_queue":{"issues":` + issues + `}}`
+		}
+		require.NoError(t, os.WriteFile(filepath.Join(dir, RepoConfigFileName), []byte(config), 0o600))
+		compiler := NewCompiler(WithVersion("integration"))
+		compiler.gitRoot = dir
+		compiler.approve = true
+		compiler.trialMode = trial
+		require.NoError(t, compiler.CompileWorkflow(file))
+		data, err := os.ReadFile(filepath.Join(dir, "worker.lock.yml"))
+		require.NoError(t, err)
+		var compiled map[string]any
+		require.NoError(t, yaml.Unmarshal(data, &compiled))
+		return compiled
+	}
+	baseline := compile("", false)
+	enabled := compile(`{"label":"cookie","title_prefix":"[cookie queue]"}`, false)
+	baseJobs := baseline["jobs"].(map[string]any)
+	jobs := enabled["jobs"].(map[string]any)
+	require.Len(t, jobs, len(baseJobs))
+	for name := range baseJobs {
+		require.Contains(t, jobs, name)
+	}
+	require.Equal(t, baseline["on"], enabled["on"])
+	activation := jobs["activation"].(map[string]any)
+	conclusion := jobs["conclusion"].(map[string]any)
+	require.Equal(t, "always()", conclusion["if"])
+	activationPerms := activation["permissions"].(map[string]any)
+	require.Equal(t, "write", activationPerms["contents"])
+	require.NotContains(t, activationPerms, "issues")
+	conclusionPerms := conclusion["permissions"].(map[string]any)
+	require.Equal(t, "write", conclusionPerms["contents"])
+	require.Equal(t, "write", conclusionPerms["issues"])
+	require.Equal(t, "read", conclusionPerms["actions"])
+	agent := jobs["agent"].(map[string]any)
+	perms := agent["permissions"].(map[string]any)
+	require.NotEqual(t, "write", perms["issues"])
+	require.NotEqual(t, "write", perms["contents"])
+	conclusionYAML, err := yaml.Marshal(conclusion["steps"])
+	require.NoError(t, err)
+	require.NotContains(t, string(conclusionYAML), "work_queue_issues.cjs")
+	require.NotContains(t, string(conclusionYAML), "GH_AW_WORK_QUEUE_CHECKED_TRANSPORT")
+	var termination map[string]any
+	for _, value := range conclusion["steps"].([]any) {
+		if step := value.(map[string]any); step["id"] == "worker_termination" {
+			termination = step
+		}
+	}
+	require.NotNil(t, termination)
+	require.Equal(t, "always()", termination["if"])
+	require.Equal(t, "queue-worker", termination["env"].(map[string]any)["GH_AW_TRACKER_ID"])
+	require.Equal(t, "${{ job.check_run_id }}", termination["env"].(map[string]any)["GH_AW_JOB_CHECK_RUN_ID"])
+	require.Equal(t, "worker", termination["env"].(map[string]any)["GH_AW_WORKFLOW_ID"])
+	var policy struct {
+		Issues map[string]any `json:"issues"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(termination["env"].(map[string]any)["GH_AW_WORK_QUEUE_POLICY"].(string)), &policy))
+	require.Equal(t, map[string]any{"label": "cookie", "title_prefix": "[cookie queue]", "orphaned_after_days": float64(30)}, policy.Issues)
+	trial := compile("true", true)
+	for _, name := range []string{"activation", "conclusion"} {
+		for _, value := range trial["jobs"].(map[string]any)[name].(map[string]any)["steps"].([]any) {
+			step := value.(map[string]any)
+			if step["id"] == "work_queue_snapshot" || step["id"] == "worker_termination" {
+				require.Equal(t, "true", step["env"].(map[string]any)["GH_AW_SAFE_OUTPUTS_STAGED"])
+			}
+		}
+	}
+}

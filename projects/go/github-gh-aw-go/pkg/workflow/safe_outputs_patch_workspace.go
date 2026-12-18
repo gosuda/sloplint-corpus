@@ -1,0 +1,121 @@
+package workflow
+
+import (
+	"path/filepath"
+	"strings"
+
+	"github.com/github/gh-aw/pkg/logger"
+)
+
+var patchWorkspaceLog = logger.New("workflow:safe_outputs_patch_workspace")
+
+func injectCurrentCheckoutPatchWorkspacePath(handlerName string, handlerCfg map[string]any, data *WorkflowData) {
+	if handlerCfg == nil || data == nil {
+		return
+	}
+	if handlerName != "create_pull_request" && handlerName != "push_to_pull_request_branch" {
+		return
+	}
+
+	checkoutManager := NewCheckoutManager(data.Checkout.Entries)
+	currentPath := normalizeCurrentCheckoutPatchPath(checkoutManager.GetCurrentCheckoutPath())
+	if currentPath == "" {
+		patchWorkspaceLog.Printf("No current checkout path resolved for handler=%s; skipping workspace patch injection", handlerName)
+		return
+	}
+	currentRepo := strings.TrimSpace(checkoutManager.GetCurrentRepository())
+
+	targetRepo := ""
+	if value, ok := handlerCfg["target-repo"].(string); ok {
+		targetRepo = strings.TrimSpace(value)
+	}
+	// Skip for wildcard and explicitly different repositories.
+	if targetRepo == "*" {
+		patchWorkspaceLog.Printf("Skipping workspace patch injection for handler=%s: target-repo is wildcard", handlerName)
+		return
+	}
+	// If handler targets an explicit repository but current checkout resolved to
+	// workflow repo (empty repository slug), do not inject a workspace override.
+	if targetRepo != "" && currentRepo == "" {
+		patchWorkspaceLog.Printf("Skipping workspace patch injection for handler=%s: target-repo=%q but current checkout has no repository slug", handlerName, targetRepo)
+		return
+	}
+	if targetRepo != "" && currentRepo != "" && targetRepo != currentRepo {
+		patchWorkspaceLog.Printf("Skipping workspace patch injection for handler=%s: target-repo=%q does not match current=%q", handlerName, targetRepo, currentRepo)
+		return
+	}
+
+	handlerCfg["patch_workspace_path"] = currentPath
+	if currentRepo != "" {
+		handlerCfg["current_checkout_repo"] = currentRepo
+	}
+	patchWorkspaceLog.Printf("Injected workspace patch for handler=%s: path=%q repo=%q", handlerName, currentPath, currentRepo)
+}
+
+func normalizeCurrentCheckoutPatchPath(path string) string {
+	path = strings.TrimSpace(path)
+	if path == "" || path == "." {
+		return ""
+	}
+	path = strings.TrimPrefix(path, "./")
+	path = filepath.Clean(path)
+	if path == "." || path == "" || filepath.IsAbs(path) {
+		return ""
+	}
+	if path == ".." || strings.HasPrefix(path, ".."+string(filepath.Separator)) {
+		return ""
+	}
+	return filepath.ToSlash(path)
+}
+
+// injectCheckoutMapping adds ordinary wildcard and scoped unsigned push mappings
+// to create_pull_request and push_to_pull_request_branch handler configs.
+// The mapping tells the JS handler where each repository is checked out on disk,
+// enabling it to operate on multiple repositories without dynamic git remote switching.
+//
+// The mapping is keyed by lowercase repo slug and values are relative paths within
+// GITHUB_WORKSPACE for cross-repo checkouts (entries with repository + path).
+func injectCheckoutMapping(handlerName string, handlerCfg map[string]any, data *WorkflowData) {
+	if handlerCfg == nil || data == nil {
+		return
+	}
+	if handlerName != "create_pull_request" && handlerName != "push_to_pull_request_branch" {
+		return
+	}
+
+	targetRepo := ""
+	if value, ok := handlerCfg["target-repo"].(string); ok {
+		targetRepo = strings.TrimSpace(value)
+	}
+	// Build the checkout mapping from checkout: configs
+	mapping := make(map[string]string)
+	if targetRepo == "*" {
+		for _, cfg := range data.Checkout.Entries {
+			if cfg == nil || cfg.Repository == "" || cfg.Path == "" || cfg.Wiki {
+				continue
+			}
+			// Normalize repo slug to lowercase for consistent lookup
+			repoKey := strings.ToLower(strings.TrimSpace(cfg.Repository))
+			normalizedPath := normalizeCurrentCheckoutPatchPath(cfg.Path)
+			if normalizedPath != "" {
+				mapping[repoKey] = normalizedPath
+			}
+		}
+	}
+	// Use the very same checkout selected for the scoped write credential,
+	// including when multiple paths contain the destination repository.
+	checkouts := NewCheckoutManager(data.Checkout.Entries)
+	checkouts.resolveUnsignedCheckoutPushes(data.SafeOutputs)
+	scopedMapping := make(map[string]string)
+	for index, repo := range checkouts.unsignedPushRepositories {
+		scopedMapping[repo] = checkouts.unsignedPushCheckoutPath(index)
+	}
+
+	if len(mapping) > 0 {
+		handlerCfg["checkout_mapping"] = mapping
+	}
+	if len(scopedMapping) > 0 {
+		handlerCfg["scoped_checkout_mapping"] = scopedMapping
+	}
+	patchWorkspaceLog.Printf("Checkout mappings for handler=%s: ordinary=%d scoped=%d entries", handlerName, len(mapping), len(scopedMapping))
+}

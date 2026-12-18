@@ -1,0 +1,82 @@
+//go:build integration
+
+package audiofloor
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"log/slog"
+	"os"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/GetStream/Vision-Agents/acceleration/internal/harness"
+	"github.com/GetStream/Vision-Agents/acceleration/internal/llm"
+)
+
+// recording is the server ROUTER_CHORUS_ASR_URL names and CHORUS_ASR_WAV's audio, a 16 kHz
+// mono 16-bit WAV of a caller asking something.
+func recording(t *testing.T) (string, []int16) {
+	url, wav := os.Getenv("ROUTER_CHORUS_ASR_URL"), os.Getenv("CHORUS_ASR_WAV")
+	if url == "" || wav == "" {
+		t.Skip("needs ROUTER_CHORUS_ASR_URL and CHORUS_ASR_WAV")
+	}
+	raw, err := os.ReadFile(wav)
+	require.NoError(t, err)
+	at := bytes.Index(raw, []byte("data"))
+	require.Positive(t, at, "not a WAV")
+	pcm := make([]int16, binary.LittleEndian.Uint32(raw[at+4:])/2)
+	require.NoError(t, binary.Read(bytes.NewReader(raw[at+8:]), binary.LittleEndian, pcm))
+	return url, pcm
+}
+
+// streamed is pcm as a stream of format sends its last 16 s.
+func streamed(t *testing.T, format Format, pcm []int16) harness.Audio {
+	stream, err := newStream(format, Window)
+	require.NoError(t, err)
+	for frame := range slices.Chunk(pcm, frameSamples) {
+		require.NoError(t, stream.Write(frame))
+	}
+	return stream.Last(Window)
+}
+
+// A real chorus-asr server rules on a caller's question, in Opus as in PCM.
+func TestARealServerRules(t *testing.T) {
+	url, pcm := recording(t)
+	// The caller has been quiet a while when the turn is put.
+	pcm = append(pcm, make([]int16, SampleRate*6/10)...)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	client := New(url, Opus, nil).WithAPIKey(os.Getenv("ROUTER_CHORUS_ASR_API_KEY"))
+	hearer := NewHearer(client, EndOfTurn{}, slog.New(slog.DiscardHandler))
+	for _, format := range []Format{PCM, Opus} {
+		turn := harness.FlowTurn{
+			Instructions: "You answer the phone for a weather service.",
+			Tools:        []llm.Tool{{Name: "get_weather", Description: "Get the forecast for a city.", Parameters: map[string]any{"required": []any{"city"}}}},
+			Audio:        streamed(t, format, pcm),
+			Paused:       600 * time.Millisecond,
+			FirstPause:   true,
+		}
+		_, err := hearer.Check(ctx, turn) // registers the agent and evaluates its prompt
+		require.NoError(t, err)
+		var took []time.Duration
+		var check Check
+		for range 5 {
+			start := time.Now()
+			check, err = hearer.Check(ctx, turn)
+			require.NoError(t, err)
+			took = append(took, time.Since(start))
+		}
+		slices.Sort(took)
+		body, _, err := decisionBody(turnOf(turn), turn.Audio, nil)
+		require.NoError(t, err)
+		t.Logf("%s decision: median %v over %d, server %.0f ms, %d bytes; answer %s %.3f, p_eot %.4f, bar %.3f, ruling %+v",
+			format, took[len(took)/2], len(took), check.Answer.DecideMs, len(body), check.Answer.Answer, check.Answer.AnswerProbability,
+			*check.Answer.PEOT, check.Bar, check.Ruling)
+	}
+}

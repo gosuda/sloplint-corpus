@@ -1,0 +1,251 @@
+package analytics
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/rudrankriyam/App-Store-Connect-CLI/internal/asc"
+	"github.com/rudrankriyam/App-Store-Connect-CLI/internal/cli/shared"
+)
+
+var (
+	analyticsResolveFlags = []string{"report", "app", "category", "granularity", "since", "create-request"}
+	analyticsInstanceIDs  = []string{"request-id", "instance-id", "segment-id", "all-segments", "output"}
+)
+
+type analyticsResolvedDownload struct {
+	app, report, category, granularity, since, outputDir string
+	createRequest, decompress                            bool
+	outputFormat                                         string
+	pretty                                               bool
+}
+
+// analyticsResolveRequested reports whether a resolving flag was set, and
+// rejects mixing them with the flags that name a request and instance.
+func analyticsResolveRequested(d *shared.Deps, fs *flag.FlagSet) (bool, error) {
+	provided := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) { provided[f.Name] = true })
+	resolving := slices.IndexFunc(analyticsResolveFlags, func(name string) bool { return provided[name] })
+	if resolving < 0 {
+		return false, nil
+	}
+	for _, name := range analyticsInstanceIDs {
+		if provided[name] {
+			err := d.InvalidUsageErrorf("--%s cannot be combined with --%s", analyticsResolveFlags[resolving], name)
+			parameter := name
+			if name == "output" {
+				parameter = analyticsResolveFlags[resolving]
+			}
+			return true, shared.WithDiagnostic(err, shared.DiagnosticConflictingInput, "--"+parameter)
+		}
+	}
+	return true, nil
+}
+
+func runAnalyticsResolvedDownload(ctx context.Context, d *shared.Deps, opts analyticsResolvedDownload) (resultErr error) {
+	report := strings.TrimSpace(opts.report)
+	if report == "" {
+		return d.RequiredFlag("--report")
+	}
+	appID := d.ResolveAppID(opts.app)
+	if appID == "" {
+		return d.RequiredFlag("--app")
+	}
+	if strings.TrimSpace(opts.since) == "" {
+		return d.RequiredFlag("--since")
+	}
+	since, err := parseAnalyticsSince(opts.since, d.Now())
+	if err != nil {
+		return d.UsageErr(err)
+	}
+	outputDir := strings.TrimSpace(opts.outputDir)
+	if outputDir == "" {
+		return d.RequiredFlag("--output-dir")
+	}
+	granularity := strings.ToUpper(strings.TrimSpace(opts.granularity))
+	if !slices.Contains([]string{"DAILY", "WEEKLY", "MONTHLY"}, granularity) {
+		return d.InvalidUsageError("--granularity must be one of: DAILY, WEEKLY, MONTHLY")
+	}
+	category := strings.ToUpper(strings.TrimSpace(opts.category))
+	if category != "" && !slices.Contains(analyticsReportCategories, category) {
+		return d.InvalidUsageErrorf("--category must be one of: %s", strings.Join(analyticsReportCategories, ", "))
+	}
+	if _, err := shared.ValidateOutputFormat(opts.outputFormat, opts.pretty); err != nil {
+		return d.UsageErr(err)
+	}
+
+	outputDir = filepath.Clean(outputDir)
+	root, parent, _, destination, err := openAnalyticsOutputParent(d, outputDir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	defer parent.Close()
+
+	client, err := d.Client()
+	if err != nil {
+		return err
+	}
+	result := &asc.AnalyticsReportResolvedDownloadResult{AppID: appID, Granularity: granularity, Since: since, OutputDir: outputDir}
+	created, err := resolveAnalyticsDownloadRequest(ctx, d, client, appID, opts.createRequest, result)
+	if err != nil {
+		return err
+	}
+	selected, err := resolveAnalyticsDownloadReport(ctx, d, client, result.RequestID, report, category, created)
+	if err != nil {
+		return err
+	}
+	result.ReportID, result.ReportName, result.Category = selected.ID, selected.Attributes.Name, selected.Attributes.Category
+
+	instances, err := fetchAnalyticsReportInstances(ctx, d, client, selected.ID, asc.WithAnalyticsReportInstancesGranularities([]string{granularity}))
+	if err != nil {
+		return fmt.Errorf("failed to fetch instances: %w", err)
+	}
+	instances = slices.DeleteFunc(instances, func(instance asc.Resource[asc.AnalyticsReportInstanceAttributes]) bool {
+		return instance.Attributes.ProcessingDate < since
+	})
+	if len(instances) == 0 {
+		err := analyticsNotReadyError(fmt.Errorf("report %q has no %s instances processed on or after %s", selected.ID, granularity, since))
+		return shared.WithRecoveryTemplate(err, "List the processing dates Apple has produced with asc analytics instances list --report-id REPORT_ID --granularity GRANULARITY --paginate.",
+			"REPORT_ID", strconv.Quote(selected.ID), "GRANULARITY", granularity)
+	}
+	sort.Slice(instances, func(i, j int) bool {
+		a, b := &instances[i], &instances[j]
+		return cmp.Or(cmp.Compare(a.Attributes.ProcessingDate, b.Attributes.ProcessingDate), cmp.Compare(a.ID, b.ID)) < 0
+	})
+
+	if err := parent.Mkdir(destination, 0o700); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return analyticsOutputDirExists(outputDir)
+		}
+		return fmt.Errorf("create output directory: %w", err)
+	}
+	info, err := parent.Lstat(destination)
+	if err != nil {
+		return fmt.Errorf("inspect output directory: %w", err)
+	}
+	defer func() {
+		if resultErr == nil {
+			return
+		}
+		err := checkAnalyticsStagingDirectory(parent, destination, info)
+		if err == nil {
+			err = parent.RemoveAll(destination)
+		}
+		if err != nil {
+			resultErr = errors.Join(resultErr, fmt.Errorf("remove output directory %q: %w", outputDir, err))
+		}
+	}()
+	result.Instances = make([]asc.AnalyticsReportInstanceDownload, len(instances))
+	segmentSem := make(chan struct{}, analyticsDownloadConcurrency)
+	if err := runAnalyticsDownloads(ctx, len(instances), make(chan struct{}, analyticsDownloadConcurrency), func(ctx context.Context, i int) error {
+		instance := instances[i]
+		name := sanitizeAnalyticsFilenameComponent(instance.Attributes.ProcessingDate + "_" + instance.ID)
+		saved, err := downloadAnalyticsInstanceWithClient(ctx, d, client, result.RequestID, instance.ID, filepath.Join(outputDir, name), opts.decompress, segmentSem)
+		if err != nil {
+			return fmt.Errorf("instance %q: %w", instance.ID, err)
+		}
+		result.Instances[i] = asc.AnalyticsReportInstanceDownload{
+			InstanceID: instance.ID, ProcessingDate: instance.Attributes.ProcessingDate, OutputDir: saved.OutputDir, Segments: saved.Segments,
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	if err := checkAnalyticsStagingDirectory(parent, destination, info); err != nil {
+		return err
+	}
+	if err := d.PrintOutput(result, opts.outputFormat, opts.pretty); err != nil {
+		return errors.Join(errors.New("failed to print receipt"), err)
+	}
+	return nil
+}
+
+func resolveAnalyticsDownloadRequest(ctx context.Context, d *shared.Deps, client *asc.Client, appID string, create bool, result *asc.AnalyticsReportResolvedDownloadResult) (bool, error) {
+	requestCtx, cancel := d.Timeout(ctx)
+	defer cancel()
+	requests, err := listAnalyticsReportRequestsForReuse(requestCtx, client, appID)
+	if err != nil {
+		return false, err
+	}
+	for _, accessType := range []asc.AnalyticsAccessType{asc.AnalyticsAccessTypeOngoing, asc.AnalyticsAccessTypeOneTimeSnapshot} {
+		if request, ok := findReusableAnalyticsReportRequest(requests, accessType); ok {
+			result.RequestID, result.AccessType = request.ID, string(accessType)
+			return false, nil
+		}
+	}
+	if !create {
+		err := analyticsNotFoundError(fmt.Errorf("no active analytics report request for app %q", appID), "--app")
+		return false, shared.WithRecoveryTemplate(err, "Create one with asc analytics request --app APP_ID --access-type ONGOING --reuse-existing, or add --create-request. Apple then needs up to 48 hours to produce the first reports.",
+			"APP_ID", strconv.Quote(appID))
+	}
+	request, err := createOrReuseAnalyticsReportRequest(requestCtx, d, client, appID, asc.AnalyticsAccessTypeOngoing)
+	if err != nil {
+		return false, err
+	}
+	result.RequestID, result.AccessType = request.RequestID, request.AccessType
+	return request.Created, nil
+}
+
+func resolveAnalyticsDownloadReport(ctx context.Context, d *shared.Deps, client *asc.Client, requestID, report, category string, created bool) (asc.Resource[asc.AnalyticsReportAttributes], error) {
+	reports, _, err := fetchAnalyticsReports(ctx, d, client, requestID, analyticsMaxLimit, "", true)
+	if err != nil {
+		return asc.Resource[asc.AnalyticsReportAttributes]{}, err
+	}
+	if len(reports) == 0 {
+		message := fmt.Sprintf("analytics report request %q has no reports yet", requestID)
+		var hint shared.JSONHint = "Apple needs up to 48 hours to produce the first reports for a new request; rerun the same command later."
+		if created {
+			message = fmt.Sprintf("created analytics report request %q; Apple has not produced its reports yet", requestID)
+			hint = "Apple needs up to 48 hours to produce the first reports; rerun the same command later without --create-request."
+		}
+		return asc.Resource[asc.AnalyticsReportAttributes]{}, shared.WithRecoveryTemplate(analyticsNotReadyError(errors.New(message)), hint)
+	}
+	var matches []asc.Resource[asc.AnalyticsReportAttributes]
+	for _, candidate := range reports {
+		if (candidate.ID == report || strings.EqualFold(strings.TrimSpace(candidate.Attributes.Name), report)) &&
+			(category == "" || candidate.Attributes.Category == category) {
+			matches = append(matches, candidate)
+		}
+	}
+	switch len(matches) {
+	case 1:
+		return matches[0], nil
+	case 0:
+		err := analyticsNotFoundError(fmt.Errorf("report %q not found for request %q", report, requestID), "--report")
+		return asc.Resource[asc.AnalyticsReportAttributes]{}, shared.WithRecoveryTemplate(err, "List the report names with asc analytics reports list --request-id REQUEST_ID --paginate.",
+			"REQUEST_ID", strconv.Quote(requestID))
+	}
+	candidates := make([]shared.AmbiguousCandidate, 0, len(matches))
+	for _, match := range matches {
+		candidates = append(candidates, shared.AmbiguousCandidate{ID: match.ID, Label: match.Attributes.Name, Extra: match.Attributes.Category})
+	}
+	return asc.Resource[asc.AnalyticsReportAttributes]{}, &shared.AmbiguousSelectionError{
+		Kind: "report", Description: strconv.Quote(report), Flag: "--report", Candidates: candidates,
+		Hint: "Pass the report ID to --report, or narrow the match with --category.",
+	}
+}
+
+// parseAnalyticsSince accepts a number of days before now, such as 30d, or a
+// YYYY-MM-DD date, and returns the UTC date it names.
+func parseAnalyticsSince(value string, now time.Time) (string, error) {
+	value = strings.TrimSpace(value)
+	if days, ok := strings.CutSuffix(value, "d"); ok {
+		if count, err := strconv.Atoi(days); err == nil && count > 0 {
+			return now.UTC().AddDate(0, 0, -count).Format(time.DateOnly), nil
+		}
+	} else if date, err := time.Parse(time.DateOnly, value); err == nil {
+		return date.Format(time.DateOnly), nil
+	}
+	return "", errors.New("--since must be a number of days such as 30d, or a YYYY-MM-DD date")
+}

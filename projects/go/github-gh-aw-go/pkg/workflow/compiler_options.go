@@ -1,0 +1,161 @@
+package workflow
+
+import (
+	"context"
+	"io"
+	"maps"
+)
+
+// CompilerOption is a functional option for configuring a Compiler
+type CompilerOption func(*CompilerOptions)
+
+// WithDiagnosticSink redirects formatted compiler messages, including their
+// trailing newlines. A nil writer uses the current standard error stream.
+func WithDiagnosticSink(w io.Writer) CompilerOption {
+	return func(c *CompilerOptions) { c.DiagnosticSink = w }
+}
+
+// WithVerbose sets the verbose logging flag
+func WithVerbose(verbose bool) CompilerOption {
+	return func(c *CompilerOptions) { c.Verbose = verbose }
+}
+
+// WithEngineOverride sets the AI engine override
+func WithEngineOverride(engine string) CompilerOption {
+	return func(c *CompilerOptions) { c.EngineOverride = engine }
+}
+
+// WithSkipValidation configures whether to skip schema validation
+func WithSkipValidation(skip bool) CompilerOption {
+	return func(c *CompilerOptions) { c.Validate = !skip }
+}
+
+// WithLint enables built-in AST linting without changing compiler validation.
+func WithLint(enabled bool) CompilerOption {
+	return func(c *CompilerOptions) { c.Lint = enabled }
+}
+
+// WithNoEmit configures whether to validate without generating lock files
+func WithNoEmit(noEmit bool) CompilerOption {
+	return func(c *CompilerOptions) { c.NoEmit = noEmit }
+}
+
+// WithFailFast configures whether to stop at first validation error
+func WithFailFast(failFast bool) CompilerOption {
+	return func(c *CompilerOptions) { c.FailFast = failFast }
+}
+
+// WithWorkflowIdentifier sets the identifier for the current workflow being compiled
+func WithWorkflowIdentifier(identifier string) CompilerOption {
+	return func(c *CompilerOptions) { c.WorkflowIdentifier = identifier }
+}
+
+// WithVersion sets the compiler version, used to determine action mode and version-specific behavior
+func WithVersion(version string) CompilerOption {
+	return func(c *CompilerOptions) { c.Version = version }
+}
+
+// WithDefaultGHHost supplies the repository host when GH_HOST is unset.
+func WithDefaultGHHost(host string) CompilerOption {
+	return func(c *CompilerOptions) { c.DefaultGHHost = &host }
+}
+
+// WithEngineCatalog snapshots the base registrations for each workflow.
+// Registered engines and definitions must be immutable after construction.
+func WithEngineCatalog(catalog *EngineCatalog) CompilerOption {
+	return func(c *CompilerOptions) { c.EngineCatalog = catalog }
+}
+
+// CompilerOptions is copied at construction. Services are shared, not owned by the compiler.
+type CompilerOptions struct {
+	Verbose, Quiet, BatchMode                                            bool
+	EngineOverride, WorkflowIdentifier, Version                          string
+	Validate, Lint, NoEmit, ReadOnly, FailFast                           bool
+	StrictMode, AllowActionRefs, RequireDocker, RequireSelfHostedRunners bool
+	Approve, ForceStaged, DryRun, TrialMode, UseSamples                  bool
+	EnvironmentOverride, TrialLogicalRepoSlug                            string
+	RefreshStopTime, ForceRefreshActionPins, NoLogo, GHESCompat          bool
+	ActionMode                                                           ActionMode
+	ActionTag, ActionsRepo                                               string
+	RepositorySlug                                                       string
+	RepositorySlugLocked                                                 bool
+	PriorManifests                                                       map[string]*GHAWManifest
+	FileTracker                                                          FileCreationTracker
+	ActionAdvisoryChecker                                                *ActionAdvisoryChecker
+	ConfiguredModelValidator                                             func(*WorkflowData) []string
+	DefaultGHHost                                                        *string        // Nil uses the CLI default; empty selects the public host.
+	EngineCatalog                                                        *EngineCatalog // Registrations are copied at construction.
+	DiagnosticSink                                                       io.Writer      // nil uses the current standard error stream
+}
+
+// NewCompiler keeps the functional constructor for callers with a few overrides.
+func NewCompiler(opts ...CompilerOption) *Compiler {
+	var options CompilerOptions
+	for _, opt := range opts {
+		opt(&options)
+	}
+	return NewFileCompiler(options)
+}
+
+// NewFileCompiler creates the file host used by CLI compilation.
+func NewFileCompiler(o CompilerOptions) *Compiler {
+	build := defaultCompilerBuild()
+	if o.Version != "" {
+		build.version = o.Version
+	}
+	if o.ActionMode == "" {
+		o.ActionMode = build.detectActionMode(lookupProcessEnv)
+	}
+	defaultHost := getDefaultGHHost()
+	if o.DefaultGHHost != nil {
+		defaultHost = *o.DefaultGHHost
+	}
+	var baseCatalog *EngineCatalog
+	if o.EngineCatalog != nil {
+		baseCatalog = o.EngineCatalog.clone()
+	} else {
+		baseCatalog = NewEngineCatalog(NewEngineRegistry())
+	}
+	baseCatalog.version = build.version
+	baseCatalog.offline = false
+	c := &Compiler{
+		fileTracker: o.FileTracker, configuredModelValidator: o.ConfiguredModelValidator,
+		compilerInputs: compilerInputs{
+			engineBinding:  engineBinding{engineRegistry: baseCatalog.registry, engineCatalog: baseCatalog},
+			diagnosticSink: diagnosticSink{writer: o.DiagnosticSink},
+			ctx:            context.Background(), gitRoot: findGitRoot(),
+			compilerBuild: build, defaultGHHost: defaultHost,
+			ownerTypeCache: &ownerTypeCache{entries: make(map[string]string)},
+			verbose:        o.Verbose, quiet: o.Quiet, batchMode: o.BatchMode,
+			engineOverride: o.EngineOverride, workflowIdentifier: o.WorkflowIdentifier,
+			skipValidation: !o.Validate, lint: o.Lint, noEmit: o.NoEmit, readOnly: o.ReadOnly, failFast: o.FailFast,
+			strictMode: o.StrictMode, allowActionRefs: o.AllowActionRefs, requireDocker: o.RequireDocker,
+			requireSelfHosted: o.RequireSelfHostedRunners, approve: o.Approve, forceStaged: o.ForceStaged,
+			dryRun: o.DryRun, trialMode: o.TrialMode, useSamples: o.UseSamples, environmentOverride: o.EnvironmentOverride,
+			trialLogicalRepoSlug: o.TrialLogicalRepoSlug, refreshStopTime: o.RefreshStopTime,
+			forceRefreshActionPins: o.ForceRefreshActionPins, noLogo: o.NoLogo, ghesCompatFromCLI: o.GHESCompat,
+			actionMode: o.ActionMode, actionTag: o.ActionTag, actionsRepo: o.ActionsRepo,
+			repositorySlug: o.RepositorySlug, repositorySlugLocked: o.RepositorySlugLocked,
+			actionAdvisories: o.ActionAdvisoryChecker,
+		},
+	}
+	c.initLocalState(o.PriorManifests)
+	return c
+}
+
+// Hosts and workers own their bookkeeping, even when they share lookup services.
+func (c *Compiler) initLocalState(prior map[string]*GHAWManifest) {
+	c.batchState = newBatchState()
+	c.actionPinWarnings = make(map[string]bool)
+	c.permissionWarningShown = make(map[string]string)
+	c.allowedDomainsCache = make(map[string]allowedDomain)
+	c.priorManifests = make(map[string]*GHAWManifest, len(prior))
+	maps.Copy(c.priorManifests, prior)
+}
+
+// NewStringCompiler creates the non-publishing editor and Wasm host.
+func NewStringCompiler(identifier string) *Compiler {
+	c := NewFileCompiler(CompilerOptions{NoEmit: true, WorkflowIdentifier: identifier})
+	c.stringInput = true
+	return c
+}

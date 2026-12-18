@@ -1,0 +1,237 @@
+package asc
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+)
+
+type IAPVersionsOption func(*iapVersionsQuery)
+
+type IAPVersionImageOption func(*iapImageFieldsQuery)
+
+type IAPVersionImagesOption func(*iapVersionImagesQuery)
+
+type IAPVersionLocalizationsOption func(*iapVersionLocalizationsQuery)
+
+type IAPImageV2Option func(*iapImageFieldsQuery)
+
+type iapVersionsQuery struct {
+	listQuery
+	states             []string
+	include            []string
+	versionFields      []string
+	iapFields          []string
+	imageFields        []string
+	localizationFields []string
+	imagesLimit        int
+	localizationsLimit int
+}
+
+type iapImageFieldsQuery struct {
+	fields []string
+}
+
+type iapVersionImagesQuery struct {
+	listQuery
+	fields []string
+}
+
+type iapVersionLocalizationsQuery struct {
+	listQuery
+	localizationFields []string
+	versionFields      []string
+	include            []string
+}
+
+func WithIAPVersionsNextURL(next string) IAPVersionsOption {
+	return func(q *iapVersionsQuery) { q.nextURL = strings.TrimSpace(next) }
+}
+
+func WithIAPVersionsStates(states []string) IAPVersionsOption {
+	return func(q *iapVersionsQuery) { q.states = normalizeUniqueList(states) }
+}
+
+func WithIAPVersionsInclude(include []string) IAPVersionsOption {
+	return func(q *iapVersionsQuery) { q.include = normalizeUniqueList(include) }
+}
+
+func WithIAPVersionsFields(fields []string) IAPVersionsOption {
+	return func(q *iapVersionsQuery) { q.versionFields = normalizeUniqueList(fields) }
+}
+
+func WithIAPVersionsIAPFields(fields []string) IAPVersionsOption {
+	return func(q *iapVersionsQuery) { q.iapFields = normalizeUniqueList(fields) }
+}
+
+func WithIAPVersionsImageFields(fields []string) IAPVersionsOption {
+	return func(q *iapVersionsQuery) { q.imageFields = normalizeUniqueList(fields) }
+}
+
+func WithIAPVersionsLocalizationFields(fields []string) IAPVersionsOption {
+	return func(q *iapVersionsQuery) { q.localizationFields = normalizeUniqueList(fields) }
+}
+
+func WithIAPVersionsImagesLimit(limit int) IAPVersionsOption {
+	return func(q *iapVersionsQuery) {
+		if limit > 0 {
+			q.imagesLimit = limit
+		}
+	}
+}
+
+func WithIAPVersionsLocalizationsLimit(limit int) IAPVersionsOption {
+	return func(q *iapVersionsQuery) {
+		if limit > 0 {
+			q.localizationsLimit = limit
+		}
+	}
+}
+
+func WithIAPVersionImageFields(fields []string) IAPVersionImageOption {
+	return func(q *iapImageFieldsQuery) { q.fields = normalizeUniqueList(fields) }
+}
+
+func WithIAPVersionImagesNextURL(next string) IAPVersionImagesOption {
+	return func(q *iapVersionImagesQuery) { q.nextURL = strings.TrimSpace(next) }
+}
+
+func WithIAPVersionImagesFields(fields []string) IAPVersionImagesOption {
+	return func(q *iapVersionImagesQuery) { q.fields = normalizeUniqueList(fields) }
+}
+
+func WithIAPVersionLocalizationsNextURL(next string) IAPVersionLocalizationsOption {
+	return func(q *iapVersionLocalizationsQuery) { q.nextURL = strings.TrimSpace(next) }
+}
+
+func WithIAPVersionLocalizationsFields(fields []string) IAPVersionLocalizationsOption {
+	return func(q *iapVersionLocalizationsQuery) { q.localizationFields = normalizeUniqueList(fields) }
+}
+
+func WithIAPVersionLocalizationsVersionFields(fields []string) IAPVersionLocalizationsOption {
+	return func(q *iapVersionLocalizationsQuery) { q.versionFields = normalizeUniqueList(fields) }
+}
+
+func WithIAPVersionLocalizationsInclude(include []string) IAPVersionLocalizationsOption {
+	return func(q *iapVersionLocalizationsQuery) { q.include = normalizeUniqueList(include) }
+}
+
+func WithIAPImageV2Fields(fields []string) IAPImageV2Option {
+	return func(q *iapImageFieldsQuery) { q.fields = normalizeUniqueList(fields) }
+}
+
+func buildIAPVersionsQuery(q *iapVersionsQuery) string {
+	values := url.Values{}
+	addLimit(values, q.limit)
+	addCSV(values, "filter[state]", q.states)
+	addCSV(values, "fields[inAppPurchaseVersions]", q.versionFields)
+	addCSV(values, "fields[inAppPurchases]", q.iapFields)
+	addCSV(values, "fields[inAppPurchaseImages]", q.imageFields)
+	addCSV(values, "fields[inAppPurchaseLocalizations]", q.localizationFields)
+	addCSV(values, "include", q.include)
+	if q.imagesLimit > 0 {
+		values.Set("limit[images]", strconv.Itoa(q.imagesLimit))
+	}
+	if q.localizationsLimit > 0 {
+		values.Set("limit[localizations]", strconv.Itoa(q.localizationsLimit))
+	}
+	return values.Encode()
+}
+
+func buildIAPImageFieldsQuery(q *iapImageFieldsQuery) string {
+	values := url.Values{}
+	addCSV(values, "fields[inAppPurchaseImages]", q.fields)
+	return values.Encode()
+}
+
+func buildIAPVersionImagesQuery(q *iapVersionImagesQuery) string {
+	values := url.Values{}
+	addLimit(values, q.limit)
+	addCSV(values, "fields[inAppPurchaseImages]", q.fields)
+	return values.Encode()
+}
+
+func buildIAPVersionLocalizationsQuery(q *iapVersionLocalizationsQuery) string {
+	values := url.Values{}
+	addLimit(values, q.limit)
+	addCSV(values, "fields[inAppPurchaseLocalizations]", q.localizationFields)
+	addCSV(values, "fields[inAppPurchaseVersions]", q.versionFields)
+	addCSV(values, "include", q.include)
+	return values.Encode()
+}
+
+func (c *Client) GetInAppPurchaseVersions(ctx context.Context, iapID string, opts ...IAPVersionsOption) (*InAppPurchaseVersionsResponse, error) {
+	return c.getInAppPurchaseVersions(ctx, iapID, false, opts...)
+}
+
+// GetInAppPurchaseVersionsStrict validates collection envelopes before using them as evidence.
+func (c *Client) GetInAppPurchaseVersionsStrict(ctx context.Context, iapID string, opts ...IAPVersionsOption) (*InAppPurchaseVersionsResponse, error) {
+	return c.getInAppPurchaseVersions(ctx, iapID, true, opts...)
+}
+
+func (c *Client) getInAppPurchaseVersions(ctx context.Context, iapID string, strict bool, opts ...IAPVersionsOption) (*InAppPurchaseVersionsResponse, error) {
+	q := &iapVersionsQuery{}
+	for _, opt := range opts {
+		opt(q)
+	}
+	iapID = strings.TrimSpace(iapID)
+	if q.nextURL == "" && iapID == "" {
+		return nil, fmt.Errorf("iapID is required")
+	}
+	path := fmt.Sprintf("/v2/inAppPurchases/%s/versions", iapID)
+	if q.nextURL != "" {
+		if err := validateNextURL(q.nextURL); err != nil {
+			return nil, fmt.Errorf("in-app-purchase-versions: %w", err)
+		}
+		path = q.nextURL
+	} else if query := buildIAPVersionsQuery(q); query != "" {
+		path += "?" + query
+	}
+	data, err := c.do(ctx, http.MethodGet, path, nil)
+	if err != nil {
+		return nil, err
+	}
+	if strict {
+		if err := validateReviewSubmissionCollectionEnvelope(data, "in-app purchases", reviewCollectionResourceSpec{resourceType: ResourceTypeInAppPurchaseVersions}); err != nil {
+			return nil, err
+		}
+	}
+	var response InAppPurchaseVersionsResponse
+	if err := json.Unmarshal(data, &response); err != nil {
+		return nil, fmt.Errorf("failed to parse response: %w", err)
+	}
+	return &response, nil
+}
+
+func (c *Client) CreateInAppPurchaseLocalizationV2(ctx context.Context, versionID string, attrs InAppPurchaseLocalizationV2CreateAttributes) (*InAppPurchaseLocalizationResponse, error) {
+	versionID = strings.TrimSpace(versionID)
+	if versionID == "" {
+		return nil, fmt.Errorf("versionID is required")
+	}
+	attrs.Name = strings.TrimSpace(attrs.Name)
+	attrs.Locale = strings.TrimSpace(attrs.Locale)
+	if attrs.Name == "" {
+		return nil, fmt.Errorf("name is required")
+	}
+	if attrs.Locale == "" {
+		return nil, fmt.Errorf("locale is required")
+	}
+	payload := InAppPurchaseLocalizationV2CreateRequest{Data: InAppPurchaseLocalizationV2CreateData{Type: ResourceTypeInAppPurchaseLocalizations, Attributes: attrs, Relationships: InAppPurchaseLocalizationV2CreateRelationships{Version: Relationship{Data: ResourceData{Type: ResourceTypeInAppPurchaseVersions, ID: versionID}}}}}
+	return sendJSON[InAppPurchaseLocalizationResponse](ctx, c, writeRequest{Method: http.MethodPost, Path: "/v2/inAppPurchaseLocalizations", Payload: payload})
+}
+
+func (c *Client) UpdateInAppPurchaseLocalizationV2(ctx context.Context, localizationID string, attrs InAppPurchaseLocalizationUpdateAttributes) (*InAppPurchaseLocalizationResponse, error) {
+	localizationID = strings.TrimSpace(localizationID)
+	if localizationID == "" {
+		return nil, fmt.Errorf("localizationID is required")
+	}
+	payload := InAppPurchaseLocalizationV2UpdateRequest{Data: InAppPurchaseLocalizationV2UpdateData{Type: ResourceTypeInAppPurchaseLocalizations, ID: localizationID}}
+	if attrs.Name != nil || attrs.Description != nil {
+		payload.Data.Attributes = &attrs
+	}
+	return sendJSON[InAppPurchaseLocalizationResponse](ctx, c, writeRequest{Method: http.MethodPatch, Path: fmt.Sprintf("/v2/inAppPurchaseLocalizations/%s", localizationID), Payload: payload})
+}

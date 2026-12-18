@@ -1,0 +1,64 @@
+package asc
+
+import (
+	"context"
+	"strings"
+)
+
+// AppEncryptionDeclarationState represents the state of an encryption declaration.
+type AppEncryptionDeclarationState string
+
+// AppEncryptionDeclarationAttributes describes encryption declaration attributes.
+type AppEncryptionDeclarationAttributes struct {
+	AppDescription                  string                        `json:"appDescription,omitempty"`
+	CreatedDate                     string                        `json:"createdDate,omitempty"`
+	UsesEncryption                  *bool                         `json:"usesEncryption,omitempty"`
+	Exempt                          *bool                         `json:"exempt,omitempty"`
+	ContainsProprietaryCryptography *bool                         `json:"containsProprietaryCryptography,omitempty"`
+	ContainsThirdPartyCryptography  *bool                         `json:"containsThirdPartyCryptography,omitempty"`
+	AvailableOnFrenchStore          *bool                         `json:"availableOnFrenchStore,omitempty"`
+	Platform                        Platform                      `json:"platform,omitempty"`
+	UploadedDate                    string                        `json:"uploadedDate,omitempty"`
+	DocumentURL                     string                        `json:"documentUrl,omitempty"`
+	DocumentName                    string                        `json:"documentName,omitempty"`
+	DocumentType                    string                        `json:"documentType,omitempty"`
+	AppEncryptionDeclarationState   AppEncryptionDeclarationState `json:"appEncryptionDeclarationState,omitempty"`
+	CodeValue                       string                        `json:"codeValue,omitempty"`
+}
+
+// AppEncryptionDeclarationBuildsUpdateResult represents CLI output for build assignments.
+type AppEncryptionDeclarationBuildsUpdateResult struct {
+	DeclarationID string   `json:"declarationId"`
+	BuildIDs      []string `json:"buildIds"`
+	Action        string   `json:"action"`
+	Verified      bool     `json:"verified"`
+}
+
+// AppEncryptionDeclarationDocumentAttributes describes document attributes.
+type AppEncryptionDeclarationDocumentAttributes struct {
+	FileSize           int64               `json:"fileSize,omitempty"`
+	FileName           string              `json:"fileName,omitempty"`
+	AssetToken         string              `json:"assetToken,omitempty"`
+	DownloadURL        string              `json:"downloadUrl,omitempty"`
+	SourceFileChecksum string              `json:"sourceFileChecksum,omitempty"`
+	UploadOperations   []UploadOperation   `json:"uploadOperations,omitempty"`
+	AssetDeliveryState *AppMediaAssetState `json:"assetDeliveryState,omitempty"`
+}
+
+// AppEncryptionDeclarationDocumentCreateAttributes describes create attributes.
+type AppEncryptionDeclarationDocumentCreateAttributes struct {
+	FileSize int64  `json:"fileSize"`
+	FileName string `json:"fileName"`
+}
+
+// GetAppEncryptionDeclarations retrieves encryption declarations for an app.
+func (c *Client) GetAppEncryptionDeclarations(ctx context.Context, appID string, opts ...AppEncryptionDeclarationsOption) (*AppEncryptionDeclarationsResponse, error) {
+	query := applyOptions(opts)
+	query.appID = strings.TrimSpace(appID)
+	return getJSON[AppEncryptionDeclarationsResponse](ctx, c, readRequest{
+		Path:        "/v1/appEncryptionDeclarations",
+		Query:       buildAppEncryptionDeclarationsQuery(query),
+		Next:        query.nextURL,
+		NextContext: "app-encryption-declarations",
+	})
+}

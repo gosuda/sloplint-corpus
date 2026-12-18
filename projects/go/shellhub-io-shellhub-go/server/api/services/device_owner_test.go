@@ -1,0 +1,76 @@
+package services
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/shellhub-io/shellhub/pkg/api/scope"
+	cachemock "github.com/shellhub-io/shellhub/pkg/cache/mocks"
+	"github.com/shellhub-io/shellhub/pkg/clock"
+	"github.com/shellhub-io/shellhub/pkg/models"
+	"github.com/shellhub-io/shellhub/server/api/store"
+	storemock "github.com/shellhub-io/shellhub/server/api/store/mocks"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+type removedDevice struct {
+	tenantID string
+	uid      string
+}
+
+func recordDeviceRemovals() (*[]removedDevice, DeviceRemovedHookFn) {
+	removed := &[]removedDevice{}
+
+	return removed, func(_ context.Context, tenantID, uid string) {
+		*removed = append(*removed, removedDevice{tenantID: tenantID, uid: uid})
+	}
+}
+
+func TestDeleteDeviceEndsTheDevice(t *testing.T) {
+	at := time.Date(2025, 1, 15, 12, 0, 0, 0, time.UTC)
+	clk := clock.NewFixed(at)
+
+	ctx := context.Background()
+	sc := scope.MustBounded("tenant")
+
+	cases := []struct {
+		description string
+		device      *models.Device
+		mocks       func(storeMock *storemock.MockStore, device *models.Device)
+	}{
+		{
+			description: "an owned accepted device is removed as a team device",
+			device:      &models.Device{UID: "uid", TenantID: "tenant", Status: models.DeviceStatusAccepted, OwnerID: "member"},
+			mocks: func(storeMock *storemock.MockStore, _ *models.Device) {
+				storeMock.On("DeviceMarkRemoved", ctx, sc, "uid").Return(nil).Once()
+			},
+		},
+		{
+			description: "a pending device is deleted",
+			device:      &models.Device{UID: "uid", TenantID: "tenant", Status: models.DeviceStatusPending},
+			mocks: func(storeMock *storemock.MockStore, device *models.Device) {
+				storeMock.On("DeviceDelete", ctx, scope.MustBounded("tenant"), device).Return(nil).Once()
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.description, func(t *testing.T) {
+			removals, onRemoved := recordDeviceRemovals()
+
+			storeMock := storemock.NewMockStore(t)
+			storeMock.On("DeviceResolve", ctx, sc, store.DeviceUIDResolver, "uid").Return(tc.device, nil).Once()
+			tc.mocks(storeMock, tc.device)
+
+			cacheMock := cachemock.NewMockCache(t)
+			cacheMock.On("Delete", ctx, "auth_device/uid").Return(nil).Once()
+
+			service := NewService(store.Store(storeMock), privateKey, publicKey, cacheMock, WithClock(clk), WithHooks(Hooks{DeviceRemoved: []DeviceRemovedHookFn{onRemoved}}))
+			require.NoError(t, service.DeleteDevice(ctx, "uid", "tenant"))
+
+			assert.Equal(t, []removedDevice{{tenantID: "tenant", uid: "uid"}}, *removals)
+		})
+	}
+}

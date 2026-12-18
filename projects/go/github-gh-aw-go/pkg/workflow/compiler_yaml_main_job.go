@@ -1,0 +1,103 @@
+package workflow
+
+import (
+	"strings"
+)
+
+// Unlike late-bound jobStepSlot entries, these slots must be written into the
+// agent fragment in order: redaction scans the preceding YAML before upload.
+type agentStepSlots struct {
+	afterEngineInstall agentSteps
+	afterPlugins       agentSteps
+	beforeMCPSetup     agentSteps
+	afterAgent         agentSteps
+	afterGatewayStop   agentSteps
+	beforeRedaction    agentSteps
+}
+
+type executionStepPair struct {
+	before string
+	after  string
+}
+
+type agentSteps []GitHubActionStep
+
+func (steps agentSteps) writeTo(yaml *strings.Builder) {
+	for _, step := range steps {
+		for _, line := range step {
+			yaml.WriteString(line)
+			yaml.WriteByte('\n')
+		}
+	}
+}
+
+// preparedAgent belongs to one main job. Its read-only data includes any version
+// selected at installation, before durable planning and MCP setup. Earlier steps
+// see only the declared version. The plan stays local through checkpoint upload.
+type preparedAgent struct {
+	data             *WorkflowData
+	engine           CodingAgentEngine
+	durablePlan      *DurableExecutionPlan
+	safeOutputInputs map[string]string
+	afterAgent       agentSteps
+	afterGatewayStop agentSteps
+}
+
+// generateMainJobSteps returns the post-installation inputs for the rest of the main job.
+func (c *compilation) generateMainJobSteps(in jobInputs, order *StepOrderTracker, yaml *strings.Builder, data *WorkflowData, agentJobNeeds []string, bindings []*ExpressionMapping, origins *[]stepFragmentPosition) (*WorkflowData, error) {
+	compilerYamlLog.Printf("Generating main job steps for workflow: %s", data.DisplayName)
+	stepSections, err := prepareDetectionCheckoutStepSections(data)
+	if err != nil {
+		return nil, err
+	}
+
+	// Phase 1: Initial setup, checkout, and repository imports
+	checkoutMgr, needsCheckout, err := c.generateInitialAndCheckoutSteps(yaml, data, stepSections.preSteps, origins)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.generateLedgerProjectionStep(yaml, data); err != nil {
+		return nil, err
+	}
+	compilerYamlLog.Printf("Initial and checkout steps generated (needsCheckout=%v)", needsCheckout)
+
+	for _, line := range generateComponentExecutionEvidenceStep("agent", "not_started", agentExecutionEvidencePath, "") {
+		yaml.WriteString(line)
+	}
+
+	// Phase 2: Runtime detection, custom steps, and workspace setup
+	effectiveCustomSteps, customStepsContainCheckout, err := c.generateRuntimeAndWorkspaceSetupSteps(in.engineBinding, yaml, data, stepSections.customSteps, needsCheckout, bindings)
+	if err != nil {
+		return nil, err
+	}
+	needsGitConfig := needsCheckout || customStepsContainCheckout
+
+	// Phase 3: Engine installation, MCP setup, and pre-agent preparation
+	agent, err := c.generateEngineInstallAndPreAgentSteps(in, yaml, data, effectiveCustomSteps, stepSections.preAgentSteps, needsGitConfig, agentJobNeeds)
+	if err != nil {
+		return nil, err
+	}
+	data = agent.data
+
+	// Pre-warm the allowed domains cache so that engine execution steps (GetExecutionSteps)
+	// can reuse the pre-computed value instead of re-running the expensive map+sort
+	// operation inside each engine's domain helper.  The result is stored in per-compile state
+	// and is also used later by generateOutputCollectionStep.
+	if _, err := c.computeAllowedDomainsForFirewall(data); err != nil {
+		return nil, err
+	}
+
+	// Phase 4: Agent execution and immediate post-agent steps
+	yaml.WriteString(c.buildCaptureDetectionCheckoutStateStep(data))
+	artifactPaths, logFileFull, err := c.generateAgentRunSteps(in.engineBinding, order, yaml, agent, needsGitConfig)
+	if err != nil {
+		return nil, err
+	}
+
+	// Phase 5: Artifact collection, log parsing, upload, and cleanup
+	compilerYamlLog.Printf("Main job steps generation complete for workflow: %s", data.DisplayName)
+	if err := c.generatePostAgentCollectionAndUpload(order, yaml, data, agent.engine, artifactPaths, logFileFull, checkoutMgr); err != nil {
+		return nil, err
+	}
+	return data, nil
+}

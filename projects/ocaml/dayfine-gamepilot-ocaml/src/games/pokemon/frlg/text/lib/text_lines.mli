@@ -1,0 +1,170 @@
+(** Where a line of text sits on an FRLG screen, in game pixels (240x160).
+    Measured on Switch captures by matching drawn words (the fork's
+    CommandLineTests images); the game draws the same pixels on every backend.
+*)
+
+type t = {
+  id : string;  (** names the line in probe ids, e.g. ["bag.2"] *)
+  left : int;  (** x of the first glyph's left edge *)
+  glyph_top : int;  (** y of the glyphs' top row (row 0 of the font cell) *)
+  indent : int;
+      (** blank columns the template keeps left of the text: on a row that shows
+          other text there (the TM case's CLOSE), nothing matches *)
+  width : int;
+      (** the template's width from [left - indent]: the name column, blank
+          included, so a short word does not match a longer one's start *)
+}
+
+val bag_row : int -> t
+(** Row [i] (0..5) of a bag pocket's list: item names and CANCEL. *)
+
+val tm_case_row : int -> t
+(** Row [i] (0..4) of the TM case list: the move name after "No03 ". The CLOSE
+    row starts further left and matches nothing here. *)
+
+val summary_move : int -> t
+(** Move [i] (0..3) on the summary's KNOWN MOVES page; row 4 is the move offered
+    on the list a battle opens to forget a move from (the same 28-pixel pitch,
+    pokefirered pokemon_summary_screen.c). *)
+
+val battle_message : int -> t
+(** Line [i] (0..1) of a battle's message box, white on teal ("Wild SPEAROW
+    appeared!"; read with {!Line_reading.light_ink}), as wide as the box. *)
+
+val battle_foe_name : t
+(** The active foe's species name on the foe HP box, in the small font. *)
+
+val start_menu_row : int -> t
+(** Row [i] (0..6) of the Start menu's names (POKéDEX, POKéMON, BAG, the
+    player's, SAVE, OPTION, EXIT on the full menu). *)
+
+val summary_species : t
+(** The species on the summary's POKéMON INFO page (page 1), right of NAME
+    (pokefirered pokemon_summary_screen.c, [PrintInfoPage]). *)
+
+val digit_width : int
+(** Every digit of the normal font is 6 pixels wide. *)
+
+val trainer_card_money_digit : int -> t
+(** Digit [k] of the money on the Trainer Card's front, counted from the right
+    (0: ones) (pokefirered trainer_card.c, [PrintMoneyOnCard]). *)
+
+val trainer_card_dex_digit : int -> t
+(** Digit [k] of the Pokédex count on the Trainer Card's front, counted from the
+    right (0: ones), below the money: the Kanto Pokédex's species caught until
+    the National Pokédex is enabled, then the National one's; 3 digits at most.
+*)
+
+val bag_message_digit : int -> t
+(** Digit [k] (from the left) of the bag message's second line, where the Coin
+    Case's ["Your COINS:\n<coins>"] prints its count (pokefirered item_use.c
+    [FieldUseFunc_CoinCase]). *)
+
+val summary_level_digit : int -> t
+(** Digit [k] (from the left) of the level in the summary's top left, shown on
+    every page, inside the fork's PokemonFRLG_StatsReader [m_box_level]. White
+    with a dark shadow: read with {!Summary_level.ink}. *)
+
+val small_digit_width : int
+(** Every digit (and the space) of the small font is 5 pixels wide. *)
+
+val bag_count_digit : int -> int -> t
+(** [bag_count_digit row k]: digit [k], counted from the right (0: ones), of the
+    ["×<count>"] on list row [row] of a bag pocket (0..5) or the Berry Pouch
+    (0..6), in the small font (pokefirered [BagListMenuItemPrintFunc],
+    [BerryPouchItemPrintFunc]). *)
+
+val berry_pouch_number_digit : int -> int -> t
+(** [berry_pouch_number_digit row k]: digit [k] (0: tens) of the berry's number
+    on Berry Pouch row [row] (0..6), the ["06"] of ["No06 LEPPA BERRY"], in the
+    small font (pokefirered [GetBerryNameAndIndexForMenu]). *)
+
+val mail_field_one : width:int -> t
+(** The first word field of the Easy Chat mail editor, [width] pixels wide
+    (pokefirered easy_chat_3.c: each word follows a 17-pixel [CLEAR 17]). *)
+
+val mail_field : row:int -> left:int -> width:int -> t
+(** A word field on row [row] (0..4) of the mail editor, starting [left] pixels
+    into the picture: a row's first field where {!mail_field_one}'s starts, the
+    next after the word and a 17-pixel gap. *)
+
+val easy_chat_rows : int
+(** Rows the Easy Chat lower panel shows at once: 4. *)
+
+val easy_chat_word_cell : row:int -> col:int -> width:int -> t
+(** A word on shown row [row] (0..3) and column [col] (0..1) of the Easy Chat
+    word list (pokefirered easy_chat_3.c). *)
+
+val easy_chat_group_cell : row:int -> col:int -> width:int -> t
+(** A group's name on shown row [row] (0..3) and column [col] (0..1) of the Easy
+    Chat group grid: easy_chat_3.c prints column [x] at x [84 x + 10] of window
+    2, so x 18 and 102, on the word list's rows. Measured on mGBA. *)
+
+val pc_data_level : t
+(** The level's digits in the box screen's PKMN DATA panel, after the "Lv"
+    glyph: white with a dark shadow (read with {!Line_reading.light_ink}), the
+    digits' cell top at y 117 from x 34. Measured on mGBA. *)
+
+val pokedex_list_rows : int
+(** Rows the Pokédex's numerical list shows at once: 9. *)
+
+val pokedex_list_name : int -> t
+(** The name on shown row [row] (0..8) of the Pokédex's numerical list: the
+    species' name, or ["-----"] for one not seen (pokefirered pokedex_screen.c).
+    Placed for the English game; another language needs its positions checked.
+*)
+
+val pokedex_list_number_digit : int -> int -> t
+(** [pokedex_list_number_digit row k]: digit [k] (0: hundreds) of the number on
+    shown row [row] (0..8) of the Pokédex's numerical list, the ["129"] of
+    ["No129"], in the small font. Placed for the English game: another
+    language's No symbol may be wider. *)
+
+(** {1 Template rows and the probe box} *)
+
+val template_top : int
+(** The first glyph row a template keeps: row 0 is blank in every glyph. *)
+
+val template_height : int
+(** Rows kept: down to the shadow under descenders, above the next line's window
+    decorations (the bag's dashed separators). *)
+
+val slack : int
+(** Game pixels the probe box extends past the template on each side, for a
+    capture that is off by a pixel. *)
+
+val box : t -> Wire.box
+(** The probe box, normalized to the game picture. *)
+
+val pc_menu_row : int -> t
+(** Row [i] of the PC list ("BILL'S PC" on top) and of the storage menu
+    (WITHDRAW POKéMON, DEPOSIT POKéMON, ...): pokefirered's menus, measured on
+    Switch captures (the CommandLineTests of the fork's
+    Inference/Box/PokemonFRLG_PcScreenReader.cpp) and mGBA frames. *)
+
+val pc_mon_menu_row : int -> t
+(** Row [i] (0-4) of a Pokémon's menu on the box screen: STORE, SUMMARY, MARK,
+    RELEASE, CANCEL. *)
+
+val pc_withdraw_menu_row : int -> t
+(** Row [i] (0-4) of a box Pokémon's menu under WITHDRAW POKéMON: WITHDRAW,
+    SUMMARY, MARK, RELEASE, CANCEL, {!Frlg_readers.Pc_screen.withdraw_shift}
+    pixels left of {!pc_mon_menu_row}'s (English: another language's labels have
+    other widths). *)
+
+val pc_data_species : t
+(** The box screen's PKMN DATA species line, ["/ODDISH"]: window 0 at (0, 88)
+    prints it at (6, 14) (pokefirered [PrintDisplayMonInfo]), white with a dark
+    shadow: read with {!Line_reading.light_ink}. *)
+
+val pc_message : t
+(** The box screen's message ("Deposit in which BOX?", "The BOX is full.",
+    "Please remove the MAIL."): window 1 at (88, 136) prints at (0, 2)
+    ([PrintStorageMessage]). The messages are matched in English: another
+    language's game needs its own text. *)
+
+val naming_entry_cell : max_chars:int -> int -> t
+(** Character [i] (from 0) of the naming screen's text entry, on a screen that
+    takes [max_chars] (a box's name 8, the player's 7, a Pokémon's 10): each
+    character alone in an 8-pixel cell, the entry centred (pokefirered
+    naming_screen.c, [DrawTextEntry]). *)

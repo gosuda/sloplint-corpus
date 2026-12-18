@@ -1,0 +1,373 @@
+package asc
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestCreateGameCenterChallenge_WithDetail(t *testing.T) {
+	response := jsonResponse(http.StatusCreated, `{"data":{"type":"gameCenterChallenges","id":"ch-1","attributes":{"referenceName":"Weekly","vendorIdentifier":"com.test.weekly","challengeType":"LEADERBOARD"}}}`)
+	client := newTestClient(t, func(req *http.Request) {
+		if req.Method != http.MethodPost {
+			t.Fatalf("expected POST, got %s", req.Method)
+		}
+		if req.URL.Path != "/v1/gameCenterChallenges" {
+			t.Fatalf("expected path /v1/gameCenterChallenges, got %s", req.URL.Path)
+		}
+		var payload GameCenterChallengeCreateRequest
+		if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
+			t.Fatalf("failed to decode request: %v", err)
+		}
+		if payload.Data.Type != ResourceTypeGameCenterChallenges {
+			t.Fatalf("expected type gameCenterChallenges, got %q", payload.Data.Type)
+		}
+		if payload.Data.Attributes.ReferenceName != "Weekly" || payload.Data.Attributes.VendorIdentifier != "com.test.weekly" {
+			t.Fatalf("unexpected attributes: %+v", payload.Data.Attributes)
+		}
+		if payload.Data.Relationships == nil || payload.Data.Relationships.GameCenterDetail == nil {
+			t.Fatalf("expected gameCenterDetail relationship")
+		}
+		if payload.Data.Relationships.GameCenterDetail.Data.ID != "gc-detail-1" {
+			t.Fatalf("expected gc-detail-1, got %s", payload.Data.Relationships.GameCenterDetail.Data.ID)
+		}
+		if payload.Data.Relationships.Leaderboard == nil || payload.Data.Relationships.Leaderboard.Data.ID != "lb-1" {
+			t.Fatalf("expected leaderboard relationship lb-1")
+		}
+		if payload.Data.Relationships.GameCenterGroup != nil {
+			t.Fatalf("expected no group relationship, got %+v", payload.Data.Relationships.GameCenterGroup)
+		}
+		assertAuthorized(t, req)
+	}, response)
+
+	repeatable := true
+	attrs := GameCenterChallengeCreateAttributes{
+		ReferenceName:    "Weekly",
+		VendorIdentifier: "com.test.weekly",
+		ChallengeType:    "LEADERBOARD",
+		Repeatable:       &repeatable,
+	}
+	if _, err := client.CreateGameCenterChallenge(context.Background(), "gc-detail-1", attrs, "lb-1", "", false); err != nil {
+		t.Fatalf("CreateGameCenterChallenge() error: %v", err)
+	}
+}
+
+func TestCreateGameCenterChallenge_WithGroup(t *testing.T) {
+	response := jsonResponse(http.StatusCreated, `{"data":{"type":"gameCenterChallenges","id":"ch-1","attributes":{"referenceName":"Weekly","vendorIdentifier":"com.test.weekly","challengeType":"LEADERBOARD"}}}`)
+	client := newTestClient(t, func(req *http.Request) {
+		if req.Method != http.MethodPost {
+			t.Fatalf("expected POST, got %s", req.Method)
+		}
+		if req.URL.Path != "/v1/gameCenterChallenges" {
+			t.Fatalf("expected path /v1/gameCenterChallenges, got %s", req.URL.Path)
+		}
+		var payload GameCenterChallengeCreateRequest
+		if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
+			t.Fatalf("failed to decode request: %v", err)
+		}
+		if payload.Data.Type != ResourceTypeGameCenterChallenges {
+			t.Fatalf("expected type gameCenterChallenges, got %q", payload.Data.Type)
+		}
+		if payload.Data.Relationships == nil || payload.Data.Relationships.GameCenterGroup == nil {
+			t.Fatalf("expected gameCenterGroup relationship")
+		}
+		if payload.Data.Relationships.GameCenterGroup.Data.ID != "group-1" {
+			t.Fatalf("expected group-1, got %s", payload.Data.Relationships.GameCenterGroup.Data.ID)
+		}
+		if payload.Data.Relationships.GameCenterDetail != nil {
+			t.Fatalf("expected no gameCenterDetail relationship, got %+v", payload.Data.Relationships.GameCenterDetail)
+		}
+		if payload.Data.Relationships.Leaderboard == nil || payload.Data.Relationships.Leaderboard.Data.ID != "lb-1" {
+			t.Fatalf("expected leaderboard relationship lb-1")
+		}
+		assertAuthorized(t, req)
+	}, response)
+
+	attrs := GameCenterChallengeCreateAttributes{
+		ReferenceName:    "Weekly",
+		VendorIdentifier: "com.test.weekly",
+		ChallengeType:    "LEADERBOARD",
+	}
+	if _, err := client.CreateGameCenterChallenge(context.Background(), "", attrs, "lb-1", "group-1", false); err != nil {
+		t.Fatalf("CreateGameCenterChallenge() error: %v", err)
+	}
+}
+
+func TestCreateGameCenterChallenge_WithInitialVersion(t *testing.T) {
+	response := jsonResponse(http.StatusCreated, `{"data":{"type":"gameCenterChallenges","id":"ch-1","attributes":{"referenceName":"Weekly","vendorIdentifier":"com.test.weekly","challengeType":"LEADERBOARD"}}}`)
+	client := newTestClient(t, func(req *http.Request) {
+		if req.Method != http.MethodPost {
+			t.Fatalf("expected POST, got %s", req.Method)
+		}
+		if req.URL.Path != "/v1/gameCenterChallenges" {
+			t.Fatalf("expected path /v1/gameCenterChallenges, got %s", req.URL.Path)
+		}
+		var payload GameCenterChallengeCreateRequest
+		if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
+			t.Fatalf("failed to decode request: %v", err)
+		}
+		if payload.Data.Relationships == nil || payload.Data.Relationships.Versions == nil {
+			t.Fatalf("expected versions relationship")
+		}
+		if len(payload.Data.Relationships.Versions.Data) != 1 {
+			t.Fatalf("expected one version relationship, got %+v", payload.Data.Relationships.Versions.Data)
+		}
+		if payload.Data.Relationships.Versions.Data[0].Type != ResourceTypeGameCenterChallengeVersions || payload.Data.Relationships.Versions.Data[0].ID != "${challengeVer1}" {
+			t.Fatalf("unexpected versions relationship: %+v", payload.Data.Relationships.Versions.Data[0])
+		}
+		if len(payload.Included) != 1 {
+			t.Fatalf("expected one included resource, got %d", len(payload.Included))
+		}
+		if payload.Included[0].Type != ResourceTypeGameCenterChallengeVersions || payload.Included[0].ID != "${challengeVer1}" {
+			t.Fatalf("unexpected included version: %+v", payload.Included[0])
+		}
+		assertAuthorized(t, req)
+	}, response)
+
+	repeatable := true
+	attrs := GameCenterChallengeCreateAttributes{
+		ReferenceName:    "Weekly",
+		VendorIdentifier: "com.test.weekly",
+		ChallengeType:    "LEADERBOARD",
+		Repeatable:       &repeatable,
+	}
+	if _, err := client.CreateGameCenterChallenge(context.Background(), "gc-detail-1", attrs, "lb-1", "", true); err != nil {
+		t.Fatalf("CreateGameCenterChallenge() error: %v", err)
+	}
+}
+
+func TestUpdateGameCenterChallenge(t *testing.T) {
+	response := jsonResponse(http.StatusOK, `{"data":{"type":"gameCenterChallenges","id":"ch-1","attributes":{"referenceName":"Updated"}}}`)
+	client := newTestClient(t, func(req *http.Request) {
+		if req.Method != http.MethodPatch {
+			t.Fatalf("expected PATCH, got %s", req.Method)
+		}
+		if req.URL.Path != "/v1/gameCenterChallenges/ch-1" {
+			t.Fatalf("expected path /v1/gameCenterChallenges/ch-1, got %s", req.URL.Path)
+		}
+		var payload GameCenterChallengeUpdateRequest
+		if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
+			t.Fatalf("failed to decode request: %v", err)
+		}
+		if payload.Data.ID != "ch-1" || payload.Data.Type != ResourceTypeGameCenterChallenges {
+			t.Fatalf("unexpected payload: %+v", payload.Data)
+		}
+		if payload.Data.Attributes == nil || payload.Data.Attributes.ReferenceName == nil || *payload.Data.Attributes.ReferenceName != "Updated" {
+			t.Fatalf("expected referenceName update, got %+v", payload.Data.Attributes)
+		}
+		if payload.Data.Relationships == nil || payload.Data.Relationships.Leaderboard == nil || payload.Data.Relationships.Leaderboard.Data.ID != "lb-2" {
+			t.Fatalf("expected leaderboard relationship lb-2")
+		}
+		assertAuthorized(t, req)
+	}, response)
+
+	name := "Updated"
+	attrs := GameCenterChallengeUpdateAttributes{ReferenceName: &name}
+	if _, err := client.UpdateGameCenterChallenge(context.Background(), "ch-1", attrs, "lb-2"); err != nil {
+		t.Fatalf("UpdateGameCenterChallenge() error: %v", err)
+	}
+}
+
+func TestCreateGameCenterChallengeVersion(t *testing.T) {
+	response := jsonResponse(http.StatusCreated, `{"data":{"type":"gameCenterChallengeVersions","id":"ver-2","attributes":{"version":2}}}`)
+	client := newTestClient(t, func(req *http.Request) {
+		if req.Method != http.MethodPost {
+			t.Fatalf("expected POST, got %s", req.Method)
+		}
+		if req.URL.Path != "/v1/gameCenterChallengeVersions" {
+			t.Fatalf("expected path /v1/gameCenterChallengeVersions, got %s", req.URL.Path)
+		}
+		var payload GameCenterChallengeVersionCreateRequest
+		if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
+			t.Fatalf("failed to decode request: %v", err)
+		}
+		if payload.Data.Type != ResourceTypeGameCenterChallengeVersions {
+			t.Fatalf("expected type gameCenterChallengeVersions, got %q", payload.Data.Type)
+		}
+		if payload.Data.Relationships == nil || payload.Data.Relationships.Challenge == nil || payload.Data.Relationships.Challenge.Data.ID != "ch-1" {
+			t.Fatalf("expected challenge relationship ch-1")
+		}
+		assertAuthorized(t, req)
+	}, response)
+
+	if _, err := client.CreateGameCenterChallengeVersion(context.Background(), "ch-1"); err != nil {
+		t.Fatalf("CreateGameCenterChallengeVersion() error: %v", err)
+	}
+}
+
+func TestCreateGameCenterChallengeLocalization(t *testing.T) {
+	response := jsonResponse(http.StatusCreated, `{"data":{"type":"gameCenterChallengeLocalizations","id":"loc-2","attributes":{"locale":"en-US","name":"Weekly","description":"Desc"}}}`)
+	client := newTestClient(t, func(req *http.Request) {
+		if req.Method != http.MethodPost {
+			t.Fatalf("expected POST, got %s", req.Method)
+		}
+		if req.URL.Path != "/v1/gameCenterChallengeLocalizations" {
+			t.Fatalf("expected path /v1/gameCenterChallengeLocalizations, got %s", req.URL.Path)
+		}
+		var payload GameCenterChallengeLocalizationCreateRequest
+		if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
+			t.Fatalf("failed to decode request: %v", err)
+		}
+		if payload.Data.Type != ResourceTypeGameCenterChallengeLocalizations {
+			t.Fatalf("expected type gameCenterChallengeLocalizations, got %q", payload.Data.Type)
+		}
+		if payload.Data.Relationships == nil || payload.Data.Relationships.Version == nil || payload.Data.Relationships.Version.Data.ID != "ver-1" {
+			t.Fatalf("expected version relationship ver-1")
+		}
+		assertAuthorized(t, req)
+	}, response)
+
+	attrs := GameCenterChallengeLocalizationCreateAttributes{
+		Locale:      "en-US",
+		Name:        "Weekly",
+		Description: "Desc",
+	}
+	if _, err := client.CreateGameCenterChallengeLocalization(context.Background(), "ver-1", attrs); err != nil {
+		t.Fatalf("CreateGameCenterChallengeLocalization() error: %v", err)
+	}
+}
+
+func TestCreateGameCenterChallengeImage(t *testing.T) {
+	response := jsonResponse(http.StatusCreated, `{"data":{"type":"gameCenterChallengeImages","id":"img-1","attributes":{"fileName":"image.png","fileSize":12}}}`)
+	client := newTestClient(t, func(req *http.Request) {
+		if req.Method != http.MethodPost {
+			t.Fatalf("expected POST, got %s", req.Method)
+		}
+		if req.URL.Path != "/v1/gameCenterChallengeImages" {
+			t.Fatalf("expected path /v1/gameCenterChallengeImages, got %s", req.URL.Path)
+		}
+		var payload GameCenterChallengeImageCreateRequest
+		if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
+			t.Fatalf("failed to decode request: %v", err)
+		}
+		if payload.Data.Type != ResourceTypeGameCenterChallengeImages {
+			t.Fatalf("expected type gameCenterChallengeImages, got %q", payload.Data.Type)
+		}
+		if payload.Data.Attributes.FileName != "image.png" || payload.Data.Attributes.FileSize != 12 {
+			t.Fatalf("unexpected attributes: %+v", payload.Data.Attributes)
+		}
+		if payload.Data.Relationships == nil || payload.Data.Relationships.Localization == nil || payload.Data.Relationships.Localization.Data.ID != "loc-1" {
+			t.Fatalf("expected localization relationship loc-1")
+		}
+		assertAuthorized(t, req)
+	}, response)
+
+	if _, err := client.CreateGameCenterChallengeImage(context.Background(), "image.png", 12, "loc-1", ""); err != nil {
+		t.Fatalf("CreateGameCenterChallengeImage() error: %v", err)
+	}
+}
+
+func TestUpdateGameCenterChallengeImage(t *testing.T) {
+	response := jsonResponse(http.StatusOK, `{"data":{"type":"gameCenterChallengeImages","id":"img-1","attributes":{"uploaded":true}}}`)
+	client := newTestClient(t, func(req *http.Request) {
+		if req.Method != http.MethodPatch {
+			t.Fatalf("expected PATCH, got %s", req.Method)
+		}
+		if req.URL.Path != "/v1/gameCenterChallengeImages/img-1" {
+			t.Fatalf("expected path /v1/gameCenterChallengeImages/img-1, got %s", req.URL.Path)
+		}
+		var payload GameCenterChallengeImageUpdateRequest
+		if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
+			t.Fatalf("failed to decode request: %v", err)
+		}
+		if payload.Data.ID != "img-1" || payload.Data.Type != ResourceTypeGameCenterChallengeImages {
+			t.Fatalf("unexpected payload: %+v", payload.Data)
+		}
+		if payload.Data.Attributes == nil || payload.Data.Attributes.Uploaded == nil || !*payload.Data.Attributes.Uploaded {
+			t.Fatalf("expected uploaded true, got %+v", payload.Data.Attributes)
+		}
+		assertAuthorized(t, req)
+	}, response)
+
+	if _, err := client.UpdateGameCenterChallengeImage(context.Background(), "img-1", true); err != nil {
+		t.Fatalf("UpdateGameCenterChallengeImage() error: %v", err)
+	}
+}
+
+func TestUploadGameCenterChallengeImage(t *testing.T) {
+	dir := t.TempDir()
+	filePath := filepath.Join(dir, "challenge.png")
+	if err := os.WriteFile(filePath, []byte("challenge-image"), 0o600); err != nil {
+		t.Fatalf("write file: %v", err)
+	}
+
+	uploadCalled := false
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		uploadCalled = true
+		if r.Method != http.MethodPut {
+			t.Fatalf("expected PUT upload, got %s", r.Method)
+		}
+		_, _ = io.Copy(io.Discard, r.Body)
+		_ = r.Body.Close()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	fileInfo, err := os.Stat(filePath)
+	if err != nil {
+		t.Fatalf("stat file: %v", err)
+	}
+
+	client := newUploadTestClient(t, func(req *http.Request) (*http.Response, error) {
+		switch req.URL.Path {
+		case "/v1/gameCenterChallengeImages":
+			body := fmt.Sprintf(`{"data":{"type":"gameCenterChallengeImages","id":"img-1","attributes":{"fileName":"%s","fileSize":%d,"uploadOperations":[{"method":"PUT","url":"%s","length":%d,"offset":0}]}}}`, fileInfo.Name(), fileInfo.Size(), server.URL, fileInfo.Size())
+			return jsonResponse(http.StatusCreated, body), nil
+		case "/v1/gameCenterChallengeImages/img-1":
+			body := fmt.Sprintf(`{"data":{"type":"gameCenterChallengeImages","id":"img-1","attributes":{"fileName":"%s","fileSize":%d,"uploaded":true,"assetDeliveryState":{"state":"COMPLETE"}}}}`, fileInfo.Name(), fileInfo.Size())
+			return jsonResponse(http.StatusOK, body), nil
+		default:
+			return jsonResponse(http.StatusNotFound, `{"errors":[{"title":"not found"}]}`), nil
+		}
+	})
+
+	result, err := client.UploadGameCenterChallengeImage(context.Background(), "loc-1", "", filePath)
+	if err != nil {
+		t.Fatalf("UploadGameCenterChallengeImage() error: %v", err)
+	}
+	if !uploadCalled {
+		t.Fatalf("expected upload operation to be called")
+	}
+	if result.ID != "img-1" {
+		t.Fatalf("expected result id img-1, got %s", result.ID)
+	}
+	if result.LocalizationID != "loc-1" {
+		t.Fatalf("expected localization id loc-1, got %s", result.LocalizationID)
+	}
+	if result.AssetDeliveryState != "COMPLETE" {
+		t.Fatalf("expected state COMPLETE, got %s", result.AssetDeliveryState)
+	}
+}
+
+func TestCreateGameCenterChallengeVersionRelease(t *testing.T) {
+	response := jsonResponse(http.StatusCreated, `{"data":{"type":"gameCenterChallengeVersionReleases","id":"rel-2","attributes":{"live":false}}}`)
+	client := newTestClient(t, func(req *http.Request) {
+		if req.Method != http.MethodPost {
+			t.Fatalf("expected POST, got %s", req.Method)
+		}
+		if req.URL.Path != "/v1/gameCenterChallengeVersionReleases" {
+			t.Fatalf("expected path /v1/gameCenterChallengeVersionReleases, got %s", req.URL.Path)
+		}
+		var payload GameCenterChallengeVersionReleaseCreateRequest
+		if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
+			t.Fatalf("failed to decode request: %v", err)
+		}
+		if payload.Data.Type != ResourceTypeGameCenterChallengeVersionReleases {
+			t.Fatalf("expected type gameCenterChallengeVersionReleases, got %q", payload.Data.Type)
+		}
+		if payload.Data.Relationships == nil || payload.Data.Relationships.Version == nil || payload.Data.Relationships.Version.Data.ID != "ver-1" {
+			t.Fatalf("expected version relationship ver-1")
+		}
+		assertAuthorized(t, req)
+	}, response)
+
+	if _, err := client.CreateGameCenterChallengeVersionRelease(context.Background(), "ver-1"); err != nil {
+		t.Fatalf("CreateGameCenterChallengeVersionRelease() error: %v", err)
+	}
+}

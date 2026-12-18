@@ -1,0 +1,22 @@
+(** Throw Poké Balls in a wild battle until the Pokémon is caught and the
+    overworld returns.
+
+    Used in SwSh for the mandatory Galarian Slowpoke catch in Wedgehurst
+    Station. Uses SwSh's [X] battle shortcut to open the Poké Balls pocket and
+    presses [B] on dialogs and Pokédex screens so it never selects Fight. *)
+
+type screen = Mash_control.screen
+(** Screen state observed while catching. *)
+
+type game_steps = Mash_control.game_steps
+(** Game observations and inputs for catching a wild Pokémon. *)
+
+val run :
+  game_steps ->
+  max_balls:int ->
+  timeout_ms:int ->
+  (unit, Engine_run.Failure.cause) result
+(** [run steps ~max_balls ~timeout_ms] talks to a static encounter unless
+    already in battle, throws up to [max_balls] Poké Balls (the [X] shortcut) at
+    each battle menu, clears the catch's dialogs and Pokédex entry, and returns
+    [Ok ()] once [X] opens and closes the overworld menu. *)

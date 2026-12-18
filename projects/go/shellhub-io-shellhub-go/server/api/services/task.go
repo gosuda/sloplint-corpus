@@ -1,0 +1,345 @@
+package services
+
+import (
+	"context"
+	"time"
+
+	"github.com/shellhub-io/shellhub/pkg/api/query"
+	"github.com/shellhub-io/shellhub/pkg/api/scope"
+	"github.com/shellhub-io/shellhub/pkg/models"
+	"github.com/shellhub-io/shellhub/pkg/worker"
+	"github.com/shellhub-io/shellhub/server/api/store"
+	log "github.com/sirupsen/logrus"
+)
+
+// When the background jobs run. They are spread across the night so that a small instance
+// does not run all of them at once.
+const (
+	CronDeviceCleanup             = worker.CronSpec("0 2 * * *")
+	CronEphemeralCleanup          = worker.CronSpec("*/5 * * * *")
+	CronEnrollmentCallbackCleanup = worker.CronSpec("0 4 * * *")
+	CronSSHApprovalCleanup        = worker.CronSpec("*/10 * * * *")
+	CronSessionCleanup            = worker.CronSpec("0 1 * * *")
+	CronActiveSessionCleanup      = worker.CronSpec("* * * * *")
+	CronDevicePresenceSweep       = worker.CronSpec("2-59/5 * * * *")
+)
+
+const (
+	devicePresenceSweepGrace = 10 * time.Minute
+
+	devicePresenceSweepBatchSize = 1000
+
+	devicePresenceSweepMaxBatches = 100
+)
+
+const sessionKeepAliveMinTimeout = 2 * time.Minute
+
+const (
+	sessionCleanupBatchSize = 1000
+
+	sessionCleanupMaxBatches = 100
+
+	sessionCleanupBatchPause = 200 * time.Millisecond
+)
+
+func (s *service) DeviceCleanup() worker.CronHandler {
+	return func(ctx context.Context) error {
+		log.Info("Starting device cleanup for removed devices")
+
+		filter := &query.Filters{
+			Data: []query.Filter{
+				{
+					Type:   query.FilterTypeProperty,
+					Params: &query.FilterProperty{Name: "removed_at", Operator: "lt", Value: s.clock.Now().AddDate(0, 0, -30)},
+				},
+			},
+		}
+
+		sorter := &query.Sorter{
+			By:       "removed_at",
+			Order:    query.OrderAsc,
+			Tiebreak: "id",
+		}
+
+		sc := scope.NewUnbounded(reasonDeviceCleanup)
+
+		_, totalCount, err := s.store.DeviceList(ctx, sc, store.DeviceAcceptableAsFalse, s.store.Options().Match(filter))
+		if err != nil {
+			return err
+		}
+
+		if totalCount == 0 {
+			log.Info("No removed devices found, cleanup completed")
+
+			return nil
+		}
+
+		log.WithField("total_devices", totalCount).Info("Found removed devices to cleanup")
+
+		const pageSize = 1000
+		totalDeleted := 0
+
+		totalPages := (totalCount + pageSize - 1) / pageSize
+
+		for page := range totalPages {
+			opts := []store.QueryOption{
+				s.store.Options().Match(filter),
+				s.store.Options().Sort(sorter),
+				s.store.Options().Paginate(&query.Paginator{Page: page + 1, PerPage: pageSize}),
+			}
+
+			devices, _, err := s.store.DeviceList(ctx, sc, store.DeviceAcceptableAsFalse, opts...)
+			if err != nil {
+				return err
+			}
+
+			if len(devices) == 0 {
+				continue
+			}
+
+			log.WithFields(log.Fields{"page": page + 1, "total_pages": totalPages, "devices": len(devices)}).
+				Info("Processing page of removed devices")
+
+			uids := make([]string, len(devices))
+			for i, device := range devices {
+				uids[i] = device.UID
+			}
+
+			deleted, err := s.purgeRecordingsThenDeleteDevices(ctx, sc, uids)
+			if err != nil {
+				return err
+			}
+
+			totalDeleted += len(deleted)
+
+			log.WithFields(log.Fields{"page": page + 1, "total_pages": totalPages, "listed": len(devices), "deleted": len(deleted), "total_deleted": totalDeleted}).
+				Info("Processing page of removed devices")
+
+			if page < totalPages-1 {
+				time.Sleep(100 * time.Millisecond)
+			}
+		}
+
+		log.WithFields(log.Fields{"total_found": totalCount, "total_deleted": totalDeleted}).
+			Info("Device cleanup completed successfully")
+
+		return nil
+	}
+}
+
+// EphemeralCleanup removes devices enrolled with an ephemeral provisioning key that have stayed offline
+// past their own per-device timeout. With a recording pruner it deletes their session recordings
+// first, and a device whose recordings could not all be deleted stays for a later run. It runs on
+// its own, more frequent schedule than the daily removed-device cleanup. The handler passes its ctx
+// to every call and returns ctx's error when ctx ends, the [SessionRecordingPruner]'s error, or the
+// store error wrapping [store.ErrInternal] when listing devices or sessions, or deleting devices,
+// fails.
+func (s *service) EphemeralCleanup() worker.CronHandler {
+	return func(ctx context.Context) error {
+		log.Info("Starting cleanup for offline ephemeral devices")
+
+		sc := scope.NewUnbounded(reasonEphemeralCleanup)
+
+		devices, err := s.store.DeviceListExpiredEphemeral(ctx, sc)
+		if err != nil {
+			return err
+		}
+
+		if len(devices) == 0 {
+			log.Info("No offline ephemeral devices found, cleanup completed")
+
+			return nil
+		}
+
+		log.WithField("total_devices", len(devices)).Info("Found offline ephemeral devices to cleanup")
+
+		uids := make([]string, len(devices))
+		for i, device := range devices {
+			uids[i] = device.UID
+		}
+
+		deleted, err := s.purgeRecordingsThenDeleteDevices(ctx, sc, uids)
+		if err != nil {
+			return err
+		}
+
+		log.WithField("total_deleted", len(deleted)).Info("Ephemeral device cleanup completed successfully")
+
+		return nil
+	}
+}
+
+// DevicePresenceSweep writes the tunnel close a server process never wrote because it stopped
+// while holding the tunnel, for devices unseen for more than ten minutes. The handler sweeps in
+// batches of 1000 until a batch comes back short, at most 100 batches per run, passing its ctx to
+// every batch. It stops at the first failed batch and returns that error: ctx's error when ctx
+// ends, or the store error wrapping [store.ErrInternal] for any other database failure. Batches
+// already written stay written.
+func (s *service) DevicePresenceSweep() worker.CronHandler {
+	return func(ctx context.Context) error {
+		staleBefore := s.clock.Now().Add(-devicePresenceSweepGrace)
+		sc := scope.NewUnbounded(reasonPresenceSweep)
+
+		total := int64(0)
+		batches := 0
+
+		for batches < devicePresenceSweepMaxBatches {
+			stamped, err := s.store.DeviceSweepStalePresence(ctx, sc, staleBefore, devicePresenceSweepBatchSize)
+			if err != nil {
+				return err
+			}
+
+			total += stamped
+			batches++
+
+			if stamped < devicePresenceSweepBatchSize {
+				break
+			}
+		}
+
+		if total > 0 {
+			log.WithFields(log.Fields{"stamped": total, "stale_before": staleBefore, "capped": batches == devicePresenceSweepMaxBatches}).
+				Info("closed the presence of devices whose tunnel close was never written")
+		}
+
+		return nil
+	}
+}
+
+// SSHApprovalCleanup prunes SSH login approvals once expired. An expired row is
+// already unreadable and undecidable, so this only keeps the table from growing;
+// it runs often because the rows are short-lived and one is written per login
+// that actually needs a browser step.
+func (s *service) SSHApprovalCleanup() worker.CronHandler {
+	return func(ctx context.Context) error {
+		deleted, err := s.store.SSHApprovalCleanup(ctx, s.clock.Now())
+		if err != nil {
+			return err
+		}
+
+		if deleted > 0 {
+			log.WithField("deleted", deleted).Info("pruned expired ssh approvals")
+		}
+
+		return nil
+	}
+}
+
+// ActiveSessionCleanup retires sessions the gateway stopped keeping alive, which is what a
+// process that died mid-session leaves behind. Unlike SessionCleanup it deletes no history: the
+// session row survives, only its membership of the active set goes.
+//
+// A timeout shorter than sessionKeepAliveMinTimeout is raised to it, once, when the handler is
+// built.
+func (s *service) ActiveSessionCleanup(timeout time.Duration) worker.CronHandler {
+	if timeout < sessionKeepAliveMinTimeout {
+		log.WithFields(log.Fields{"configured": timeout, "using": sessionKeepAliveMinTimeout}).
+			Warn("session keep-alive timeout below the minimum; using the minimum")
+
+		timeout = sessionKeepAliveMinTimeout
+	}
+
+	return func(ctx context.Context) error {
+		reaped, err := s.store.ActiveSessionCleanup(ctx, s.clock.Now().Add(-timeout))
+		if err != nil {
+			return err
+		}
+
+		if reaped > 0 {
+			log.WithField("reaped", reaped).Info("retired sessions whose keep-alive stopped")
+		}
+
+		return nil
+	}
+}
+
+// SessionCleanup enforces the instance's session retention window: sessions that started longer
+// ago than retention are deleted, taking their events and recordings with them.
+//
+// A retention that is not positive means "keep forever" and prunes nothing. The guard matters
+// more than it looks: read as a window, a zero would put the cutoff at now and delete every
+// session on the instance.
+func (s *service) SessionCleanup(retention time.Duration) worker.CronHandler {
+	return func(ctx context.Context) error {
+		return s.sessionCleanup(ctx, retention, sessionCleanupBatchPause)
+	}
+}
+
+func (s *service) sessionCleanup(ctx context.Context, retention, pause time.Duration) error {
+	if retention <= 0 {
+		return nil
+	}
+
+	cutoff := s.clock.Now().Add(-retention)
+
+	total := int64(0)
+	batches := 0
+
+	for batches < sessionCleanupMaxBatches {
+		sessions, err := s.store.SessionListExpired(ctx, cutoff, sessionCleanupBatchSize)
+		if err != nil {
+			return err
+		}
+
+		if len(sessions) == 0 {
+			break
+		}
+
+		deletable, err := s.pruneRecordings(ctx, sessions)
+		if err != nil {
+			return err
+		}
+
+		if len(deletable) == 0 {
+			log.WithFields(log.Fields{"deleted": total, "blocked": len(sessions)}).
+				Warn("no expired session in the batch could be deleted; ending the run")
+
+			break
+		}
+
+		deleted, err := s.store.SessionDeleteMany(ctx, deletable)
+		if err != nil {
+			return err
+		}
+
+		total += deleted
+		batches++
+
+		if len(sessions) < sessionCleanupBatchSize {
+			break
+		}
+
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(pause):
+		}
+	}
+
+	if total > 0 {
+		log.WithFields(log.Fields{"deleted": total, "cutoff": cutoff, "capped": batches == sessionCleanupMaxBatches}).
+			Info("pruned sessions past the retention window")
+	}
+
+	return nil
+}
+
+// EnrollmentCallbackCleanup prunes single-use callback redemption records once older than the maximum
+// token TTL, past which the token has expired and can no longer gate a replay. The table only gains a
+// row per resolved deferred webhook, so this keeps its growth bounded.
+func (s *service) EnrollmentCallbackCleanup() worker.CronHandler {
+	return func(ctx context.Context) error {
+		cutoff := s.clock.Now().Add(-time.Duration(models.ProvisioningKeyWebhookMaxCallbackTTL) * time.Second)
+
+		deleted, err := s.store.EnrollmentCallbackCleanup(ctx, cutoff)
+		if err != nil {
+			return err
+		}
+
+		if deleted > 0 {
+			log.WithField("deleted", deleted).Info("pruned expired enrollment callback redemptions")
+		}
+
+		return nil
+	}
+}

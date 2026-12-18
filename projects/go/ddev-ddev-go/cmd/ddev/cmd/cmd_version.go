@@ -1,0 +1,92 @@
+package cmd
+
+import (
+	"bytes"
+	"os"
+	"sort"
+	"strings"
+
+	"github.com/ddev/ddev/pkg/amplitude"
+	"github.com/ddev/ddev/pkg/ddevapp"
+	"github.com/ddev/ddev/pkg/dockerutil"
+	"github.com/ddev/ddev/pkg/output"
+	"github.com/ddev/ddev/pkg/styles"
+	"github.com/ddev/ddev/pkg/util"
+	"github.com/ddev/ddev/pkg/version"
+	"github.com/jedib0t/go-pretty/v6/table"
+	"github.com/spf13/cobra"
+)
+
+// versionCmd represents the version command
+var versionCmd = &cobra.Command{
+	Use:         "version",
+	Annotations: map[string]string{NoDockerCommand: "true"},
+	Short:       "Print DDEV version and component versions",
+	Long:        `Display the version of this DDEV binary and its components.`,
+	Run: func(cmd *cobra.Command, args []string) {
+		if len(args) > 0 {
+			err := cmd.Usage()
+			util.CheckErr(err)
+			os.Exit(1)
+		}
+
+		_, buildxErr := dockerutil.DownloadDockerBuildxIfNeeded()
+
+		v, dockerErr := version.GetVersionInfo()
+
+		// If in a project context, show the project's actual web image instead of the default.
+		if app, err := ddevapp.GetActiveApp(""); err == nil {
+			if app.WebImage != "" {
+				v["web"] = app.WebImage
+			}
+			if app.DBImage != "" {
+				v["db"] = app.DBImage
+			}
+		}
+
+		var out bytes.Buffer
+		t := table.NewWriter()
+		t.SetOutputMirror(&out)
+		styles.SetGlobalTableStyle(t, true)
+
+		t.AppendHeader(table.Row{"Item", "Value"})
+
+		imageTagBranches := version.ImageTagBranches()
+
+		keys := make([]string, 0, len(v))
+		for k := range v {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+
+		for _, label := range keys {
+			if label != "build info" {
+				value := v[label]
+				// Once release-prep.sh stamps an image's branch to its
+				// release tag, that tag is already what resolveImageTag
+				// put in value, so the hint would just repeat it.
+				if branch, ok := imageTagBranches[label]; ok && branch != "" && !strings.HasSuffix(value, ":"+branch) {
+					value = value + " (" + branch + ")"
+				}
+				t.AppendRow(table.Row{
+					label, value,
+				})
+			}
+		}
+		t.Render()
+		output.UserOut.WithField("raw", v).Println(out.String())
+
+		util.WarnAboutMultipleGlobalDdevDirs()
+		amplitude.CheckSetUp()
+
+		if dockerErr != nil {
+			util.Failed("Docker error: %v\n\n%s", dockerErr, dockerutil.DockerConnectionHelp(dockerErr))
+		} else if buildxErr != nil {
+			util.Failed("Docker buildx error: %v", buildxErr)
+		}
+	},
+}
+
+func registerCmdVersionCmd() {
+	RootCmd.AddCommand(versionCmd)
+}

@@ -1,0 +1,120 @@
+package asc
+
+import (
+	"net/url"
+)
+
+// GameCenterLeaderboardSetAttributes represents a Game Center leaderboard set resource.
+type GameCenterLeaderboardSetAttributes struct {
+	ReferenceName    string `json:"referenceName"`
+	VendorIdentifier string `json:"vendorIdentifier"`
+}
+
+// GameCenterLeaderboardSetRelationships describes relationships for leaderboard sets.
+type GameCenterLeaderboardSetRelationships struct {
+	GameCenterDetail       *Relationship     `json:"gameCenterDetail,omitempty"`
+	GameCenterLeaderboards *RelationshipList `json:"gameCenterLeaderboards,omitempty"`
+}
+
+// GameCenterLeaderboardSetV2CreateData is the data portion of a v2 leaderboard set create request.
+type GameCenterLeaderboardSetV2CreateData struct {
+	Type          ResourceType                             `json:"type"`
+	Attributes    GameCenterLeaderboardSetCreateAttributes `json:"attributes"`
+	Relationships *GameCenterLeaderboardSetV2Relationships `json:"relationships,omitempty"`
+}
+
+// GameCenterLeaderboardSetV2CreateRequest is a request to create a v2 leaderboard set.
+type GameCenterLeaderboardSetV2CreateRequest struct {
+	Data     GameCenterLeaderboardSetV2CreateData          `json:"data"`
+	Included []GameCenterLeaderboardSetVersionInlineCreate `json:"included"`
+}
+
+// GameCenterLeaderboardSetVersionInlineCreate is an inline leaderboard set version.
+type GameCenterLeaderboardSetVersionInlineCreate struct {
+	Type ResourceType `json:"type"`
+	ID   string       `json:"id"`
+}
+
+// GameCenterLeaderboardSetsResponse is the response from leaderboard set list endpoints.
+type GameCenterLeaderboardSetsResponse = Response[GameCenterLeaderboardSetAttributes]
+
+// GCLeaderboardSetsOption is a functional option for GetGameCenterLeaderboardSets.
+type GCLeaderboardSetsOption func(*gcLeaderboardSetsQuery)
+
+type gcLeaderboardSetsQuery struct {
+	listQuery
+}
+
+func buildGCLeaderboardSetsQuery(query *gcLeaderboardSetsQuery) string {
+	values := url.Values{}
+	addLimit(values, query.limit)
+	return values.Encode()
+}
+
+// GameCenterLeaderboardSetVersionRelationships describes relationships for leaderboard set versions.
+type GameCenterLeaderboardSetVersionRelationships struct {
+	LeaderboardSet *Relationship `json:"leaderboardSet,omitempty"`
+}
+
+// GameCenterLeaderboardSetVersionsResponse is the response from leaderboard set version list endpoints.
+type GameCenterLeaderboardSetVersionsResponse = Response[GameCenterLeaderboardSetVersionV2Attributes]
+
+// GameCenterLeaderboardSetVersionResponse is the response from leaderboard set version detail endpoints.
+type GameCenterLeaderboardSetVersionResponse = SingleResponse[GameCenterLeaderboardSetVersionV2Attributes]
+
+// GameCenterLeaderboardSetLocalizationAttributes represents a Game Center leaderboard set localization resource.
+type GameCenterLeaderboardSetLocalizationAttributes struct {
+	Locale string `json:"locale"`
+	Name   string `json:"name"`
+}
+
+// GameCenterLeaderboardSetLocalizationsResponse is the response from leaderboard set localization list endpoints.
+type GameCenterLeaderboardSetLocalizationsResponse = Response[GameCenterLeaderboardSetLocalizationAttributes]
+
+// GameCenterLeaderboardSetReleaseAttributes represents a Game Center leaderboard set release resource.
+type GameCenterLeaderboardSetReleaseAttributes struct {
+	Live bool `json:"live"`
+}
+
+// GameCenterLeaderboardSetReleasesResponse is the response from leaderboard set release list endpoints.
+type GameCenterLeaderboardSetReleasesResponse = Response[GameCenterLeaderboardSetReleaseAttributes]
+
+// GameCenterLeaderboardSetMembersUpdateResult represents CLI output for member updates.
+type GameCenterLeaderboardSetMembersUpdateResult struct {
+	SetID       string   `json:"setId"`
+	MemberCount int      `json:"memberCount"`
+	MemberIDs   []string `json:"memberIds"`
+	Updated     bool     `json:"updated"`
+}
+
+// GameCenterLeaderboardSetImageAttributes represents a Game Center leaderboard set image resource.
+type GameCenterLeaderboardSetImageAttributes struct {
+	FileSize           int64               `json:"fileSize"`
+	FileName           string              `json:"fileName"`
+	ImageAsset         *ImageAsset         `json:"imageAsset,omitempty"`
+	UploadOperations   []UploadOperation   `json:"uploadOperations,omitempty"`
+	AssetDeliveryState *AssetDeliveryState `json:"assetDeliveryState,omitempty"`
+}
+
+// GameCenterLeaderboardSetImageCreateAttributes describes attributes for reserving an image upload.
+type GameCenterLeaderboardSetImageCreateAttributes struct {
+	FileSize int64  `json:"fileSize"`
+	FileName string `json:"fileName"`
+}
+
+// GameCenterLeaderboardSetImageV2CreateData is the data portion of a v2 image create (reserve) request.
+type GameCenterLeaderboardSetImageV2CreateData struct {
+	Type          ResourceType                                  `json:"type"`
+	Attributes    GameCenterLeaderboardSetImageCreateAttributes `json:"attributes"`
+	Relationships *GameCenterLeaderboardSetImageV2Relationships `json:"relationships"`
+}
+
+// GameCenterLeaderboardSetImageUploadResult represents CLI output for leaderboard set image uploads.
+type GameCenterLeaderboardSetImageUploadResult struct {
+	ID                 string `json:"id"`
+	LocalizationID     string `json:"localizationId"`
+	FileName           string `json:"fileName"`
+	FileSize           int64  `json:"fileSize"`
+	AssetDeliveryState string `json:"assetDeliveryState,omitempty"`
+	Uploaded           bool   `json:"uploaded"`
+}

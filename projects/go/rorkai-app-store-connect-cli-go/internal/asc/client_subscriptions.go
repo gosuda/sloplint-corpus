@@ -1,0 +1,272 @@
+package asc
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"slices"
+	"sort"
+	"strings"
+)
+
+// GetSubscriptionGroup retrieves a subscription group by ID.
+func (c *Client) GetSubscriptionGroup(ctx context.Context, groupID string, opts ...SubscriptionGroupsOption) (*SubscriptionGroupResponse, error) {
+	groupID = strings.TrimSpace(groupID)
+	if groupID == "" {
+		return nil, fmt.Errorf("groupID is required")
+	}
+	query := applyOptions(opts)
+	if query.limit > 0 {
+		return nil, fmt.Errorf("limit is only supported when listing subscription groups")
+	}
+	if query.nextURL != "" {
+		return nil, fmt.Errorf("next URL is only supported when listing subscription groups")
+	}
+
+	return getJSON[SubscriptionGroupResponse](ctx, c, readRequest{
+		Path:  fmt.Sprintf("/v1/subscriptionGroups/%s", groupID),
+		Query: buildSubscriptionGroupsQuery(query),
+	})
+}
+
+// SetSubscriptionPriceMatrix atomically sets an initial subscription price
+// matrix using inline SubscriptionPriceInlineCreate resources.
+func (c *Client) SetSubscriptionPriceMatrix(ctx context.Context, subID string, entries []SubscriptionInlinePrice) (*SubscriptionResponse, error) {
+	subID = strings.TrimSpace(subID)
+	if subID == "" {
+		return nil, fmt.Errorf("subscription ID is required")
+	}
+	if len(entries) == 0 {
+		return nil, fmt.Errorf("at least one subscription price is required")
+	}
+
+	normalized := make([]SubscriptionInlinePrice, 0, len(entries))
+	byTerritory := make(map[string]SubscriptionInlinePrice, len(entries))
+	for i, entry := range entries {
+		entry.PricePointID = strings.TrimSpace(entry.PricePointID)
+		entry.TerritoryID = strings.ToUpper(strings.TrimSpace(entry.TerritoryID))
+		entry.Attributes.StartDate = strings.TrimSpace(entry.Attributes.StartDate)
+		entry.Attributes.PlanType = SubscriptionPlanType(strings.TrimSpace(string(entry.Attributes.PlanType)))
+		entry.AdditionalPriceTiers = slices.Clone(entry.AdditionalPriceTiers)
+		for index := range entry.AdditionalPriceTiers {
+			entry.AdditionalPriceTiers[index].SubscriptionPricePointID = strings.TrimSpace(entry.AdditionalPriceTiers[index].SubscriptionPricePointID)
+		}
+		if err := ValidateProposedSubscriptionPriceTiers(entry.AdditionalPriceTiers); err != nil {
+			return nil, fmt.Errorf("subscription price row %d: %w", i+1, err)
+		}
+		if len(entry.AdditionalPriceTiers) > 0 && entry.Attributes.PlanType == SubscriptionPlanTypeMonthly {
+			return nil, fmt.Errorf("subscription price row %d: additional price tiers require UPFRONT plan type", i+1)
+		}
+		if entry.PricePointID == "" {
+			return nil, fmt.Errorf("subscription price row %d: price point ID is required", i+1)
+		}
+		if previous, ok := byTerritory[entry.TerritoryID]; ok {
+			if subscriptionPriceMatrixEntriesEqual(previous, entry) {
+				continue
+			}
+			return nil, fmt.Errorf("subscription price matrix has duplicate territory %q with conflicting values", entry.TerritoryID)
+		}
+		byTerritory[entry.TerritoryID] = entry
+		normalized = append(normalized, entry)
+	}
+	sort.Slice(normalized, func(i, j int) bool {
+		return normalized[i].TerritoryID < normalized[j].TerritoryID
+	})
+
+	relationshipData := make([]ResourceData, 0, len(normalized))
+	included := make([]any, 0, len(normalized))
+	for i, entry := range normalized {
+		inlinePriceID := fmt.Sprintf("${price-%d}", i+1)
+		relationshipData = append(relationshipData, ResourceData{
+			Type: ResourceTypeSubscriptionPrices,
+			ID:   inlinePriceID,
+		})
+
+		var attributes *SubscriptionPriceCreateAttributes
+		if entry.Attributes.StartDate != "" || entry.Attributes.Preserved != nil || entry.Attributes.PlanType != "" {
+			attrs := entry.Attributes
+			attributes = &attrs
+		}
+		relationships := SubscriptionPriceInlineRelationships{
+			Subscription:           Relationship{Data: ResourceData{Type: ResourceTypeSubscriptions, ID: subID}},
+			SubscriptionPricePoint: Relationship{Data: ResourceData{Type: ResourceTypeSubscriptionPricePoints, ID: entry.PricePointID}},
+		}
+		if entry.TerritoryID != "" {
+			relationships.Territory = &Relationship{
+				Data: ResourceData{
+					Type: ResourceTypeTerritories,
+					ID:   entry.TerritoryID,
+				},
+			}
+		}
+		tierLinkage, tierResources := subscriptionPriceTierResources(entry.AdditionalPriceTiers, fmt.Sprintf("price-%d-", i+1))
+		relationships.AdditionalPriceTiers = tierLinkage
+		included = append(included, SubscriptionPriceInlineCreate{
+			Type:          ResourceTypeSubscriptionPrices,
+			ID:            inlinePriceID,
+			Attributes:    attributes,
+			Relationships: relationships,
+		})
+		for _, resource := range tierResources {
+			included = append(included, resource)
+		}
+	}
+
+	payload := struct {
+		Data     SubscriptionUpdateData `json:"data"`
+		Included []any                  `json:"included"`
+	}{
+		Data: SubscriptionUpdateData{
+			Type: ResourceTypeSubscriptions,
+			ID:   subID,
+			Relationships: &SubscriptionUpdateRelationships{
+				Prices: &RelationshipList{
+					Data: relationshipData,
+				},
+			},
+		},
+		Included: included,
+	}
+
+	return sendJSON[SubscriptionResponse](ctx, c, writeRequest{
+		Method:  http.MethodPatch,
+		Path:    fmt.Sprintf("/v1/subscriptions/%s", subID),
+		Payload: payload,
+	})
+}
+
+func subscriptionPriceMatrixEntriesEqual(a, b SubscriptionInlinePrice) bool {
+	if (a.AdditionalPriceTiers == nil) != (b.AdditionalPriceTiers == nil) || !slices.Equal(a.AdditionalPriceTiers, b.AdditionalPriceTiers) {
+		return false
+	}
+	if a.PricePointID != b.PricePointID || a.TerritoryID != b.TerritoryID || a.Attributes.StartDate != b.Attributes.StartDate || a.Attributes.PlanType != b.Attributes.PlanType {
+		return false
+	}
+	if a.Attributes.Preserved == nil || b.Attributes.Preserved == nil {
+		return a.Attributes.Preserved == nil && b.Attributes.Preserved == nil
+	}
+	return *a.Attributes.Preserved == *b.Attributes.Preserved
+}
+
+// SetSubscriptionInitialPrice sets the initial base price on a subscription that
+// has no existing prices. This uses PATCH /v1/subscriptions/{id} with inline
+// SubscriptionPriceInlineCreate resources, which is the only supported method
+// for setting the first price on a new subscription. POST /v1/subscriptionPrices
+// only works for price *changes* on subscriptions that already have a price.
+func (c *Client) SetSubscriptionInitialPrice(ctx context.Context, subID, pricePointID, territoryID string, attrs SubscriptionPriceCreateAttributes, tiers ...ProposedSubscriptionPriceTier) (*SubscriptionResponse, error) {
+	return c.SetSubscriptionPriceMatrix(ctx, subID, []SubscriptionInlinePrice{{
+		PricePointID:         pricePointID,
+		TerritoryID:          territoryID,
+		Attributes:           attrs,
+		AdditionalPriceTiers: tiers,
+	}})
+}
+
+// CreateSubscriptionPrice adds a price to a subscription.
+func (c *Client) CreateSubscriptionPrice(ctx context.Context, subID, pricePointID, territoryID string, attrs SubscriptionPriceCreateAttributes, tiers ...ProposedSubscriptionPriceTier) (*SubscriptionPriceResponse, error) {
+	subID = strings.TrimSpace(subID)
+	pricePointID = strings.TrimSpace(pricePointID)
+	territoryID = strings.ToUpper(strings.TrimSpace(territoryID))
+	if subID == "" || pricePointID == "" {
+		return nil, fmt.Errorf("subscription ID and price point ID are required")
+	}
+
+	if len(tiers) > 0 && attrs.PlanType == SubscriptionPlanTypeMonthly {
+		return nil, fmt.Errorf("additional price tiers require UPFRONT plan type")
+	}
+	if err := ValidateProposedSubscriptionPriceTiers(tiers); err != nil {
+		return nil, err
+	}
+	tierLinkage, tierResources := subscriptionPriceTierResources(tiers, "")
+
+	var attributes *SubscriptionPriceCreateAttributes
+	if attrs.StartDate != "" || attrs.Preserved != nil || attrs.PlanType != "" {
+		attributes = &attrs
+	}
+
+	relationships := &SubscriptionPriceRelationships{
+		Subscription: &Relationship{
+			Data: ResourceData{
+				Type: ResourceTypeSubscriptions,
+				ID:   subID,
+			},
+		},
+		SubscriptionPricePoint: &Relationship{
+			Data: ResourceData{
+				Type: ResourceTypeSubscriptionPricePoints,
+				ID:   pricePointID,
+			},
+		},
+	}
+	if territoryID != "" {
+		relationships.Territory = &Relationship{
+			Data: ResourceData{
+				Type: ResourceTypeTerritories,
+				ID:   territoryID,
+			},
+		}
+	}
+
+	relationships.AdditionalPriceTiers = tierLinkage
+	payload := struct {
+		SubscriptionPriceCreateRequest
+		Included []SubscriptionPriceTierInlineCreate `json:"included,omitempty"`
+	}{
+		SubscriptionPriceCreateRequest: SubscriptionPriceCreateRequest{
+			Data: SubscriptionPriceCreateData{
+				Type:          ResourceTypeSubscriptionPrices,
+				Attributes:    attributes,
+				Relationships: relationships,
+			},
+		},
+		Included: tierResources,
+	}
+
+	return sendJSON[SubscriptionPriceResponse](ctx, c, writeRequest{
+		Method:  http.MethodPost,
+		Path:    "/v1/subscriptionPrices",
+		Payload: payload,
+	})
+}
+
+// CreateSubscriptionAvailability sets subscription availability in territories.
+func (c *Client) CreateSubscriptionAvailability(ctx context.Context, subID string, territoryIDs []string, attrs SubscriptionAvailabilityAttributes) (*SubscriptionAvailabilityResponse, error) {
+	subID = strings.TrimSpace(subID)
+	territoryIDs = normalizeList(territoryIDs)
+	if subID == "" {
+		return nil, fmt.Errorf("subscription ID is required")
+	}
+	if len(territoryIDs) == 0 {
+		return nil, fmt.Errorf("territory IDs are required")
+	}
+
+	relData := make([]ResourceData, 0, len(territoryIDs))
+	for _, territoryID := range territoryIDs {
+		relData = append(relData, ResourceData{
+			Type: ResourceTypeTerritories,
+			ID:   territoryID,
+		})
+	}
+
+	payload := SubscriptionAvailabilityCreateRequest{
+		Data: SubscriptionAvailabilityCreateData{
+			Type:       ResourceTypeSubscriptionAvailabilities,
+			Attributes: attrs,
+			Relationships: &SubscriptionAvailabilityRelationships{
+				Subscription: &Relationship{
+					Data: ResourceData{
+						Type: ResourceTypeSubscriptions,
+						ID:   subID,
+					},
+				},
+				AvailableTerritories: &RelationshipList{Data: relData},
+			},
+		},
+	}
+
+	return sendJSON[SubscriptionAvailabilityResponse](ctx, c, writeRequest{
+		Method:  http.MethodPost,
+		Path:    "/v1/subscriptionAvailabilities",
+		Payload: payload,
+	})
+}

@@ -1,0 +1,93 @@
+(** Reader: Pokémon HOME's box screen, a game connected: HOME's box on the left,
+    the game's on the right, each six columns by five rows: the box number
+    ({!Box_counter}), which slots are empty, and the slot under the cursor's
+    green arrow. *)
+
+(** The two boxes on the screen. *)
+type pane =
+  | Home_box  (** HOME's box, on the left *)
+  | Game_box  (** the game's box, on the right *)
+
+type slot = { pane : pane; row : int; col : int }
+(** A slot of a box, row and column 0-based from the top left. *)
+
+type rgb_bounds = {
+  min_r : int;
+  min_g : int;
+  min_b : int;
+  max_r : int;
+  max_g : int;
+  max_b : int;
+}
+(** A colour range, each channel's bounds inclusive. *)
+
+val columns : int
+(** 6. *)
+
+val slot_rows : int
+(** 5. *)
+
+type templates = Box_counter.templates = {
+  slash : Effects.template_hash;  (** "/300" *)
+  digits : (int * Effects.template_hash) list;  (** the digits with one *)
+}
+(** The box counter's uploaded templates. *)
+
+val complete : templates -> bool
+(** {!Box_counter.complete}. *)
+
+val probes : templates -> Wire.probe_spec list
+(** The counter's ({!Box_counter.probes}) and every slot's probes (the cursor's
+    are {!cursor_probes}). *)
+
+val cursor_probes : slot -> Wire.probe_spec list
+(** The arrow's probe over the slot. *)
+
+val all_slots : pane -> slot list
+(** The pane's 30 slots, row by row from the top left. *)
+
+val shown : Effects.measurements -> bool
+(** {!Box_counter.shown}. *)
+
+val number : Effects.measurements -> int option
+(** {!Box_counter.number}. *)
+
+val counter_to_string : Effects.measurements -> string
+(** {!Box_counter.counter_to_string}. *)
+
+val empty : Effects.measurements -> slot -> bool
+(** The slot reads empty. *)
+
+val occupied : Effects.measurements -> slot -> bool
+(** Neither empty nor unread. *)
+
+val pane_empty : Effects.measurements -> pane -> bool
+(** Every slot of the pane reads empty. *)
+
+val pane_occupied : Effects.measurements -> pane -> bool
+(** At least one slot of the pane reads occupied. *)
+
+val multi_select : Effects.measurements -> bool
+(** The green multi-select mode icon at the top centre is active. *)
+
+val cursor_at : Effects.measurements -> slot -> bool
+(** The cursor's arrow shows over the slot. *)
+
+val cursor_slot : Effects.measurements -> pane -> slot option
+(** The first slot of the pane, row by row, that the cursor's arrow shows over
+    (its probes subscribed, {!cursor_probes}). A strongly green Pokémon can read
+    as the arrow on the row below it, so the first match is taken. *)
+
+(** The scan orders over HOME's box: column by column, top to bottom in each. *)
+type order =
+  | Right_to_left  (** the rightmost column first *)
+  | Left_to_right  (** the leftmost column first *)
+
+val first_empty : Effects.measurements -> order -> slot option
+(** The first empty slot of HOME's box in that order. *)
+
+val slot_to_string : slot -> string
+(** "HOME's box row 4 column 4", "the game's box row 1 column 1". *)
+
+val place_to_string : slot -> string
+(** "row 4 column 4". *)

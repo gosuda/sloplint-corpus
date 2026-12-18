@@ -1,0 +1,225 @@
+(* A wild RNG miss on the Switch: which foes the calibration catch takes
+   (Wild_calibration_catch: catch rate 50 and up), and an uncaught miss
+   setting its target aside so the next attempt times another
+   (Rng_calibrated_steps). *)
+
+open OUnit2
+open Matchers
+open Frlg_actions
+
+let caught species =
+  Option.is_some
+    (Wild_calibration_catch.policy ~log:ignore ~ball:"ultra-ball"
+       ~species:(fun () -> Some species))
+
+let bool = equal_to ~printer:string_of_bool
+
+let catch_cases =
+  [
+    ( "fearow (90) is caught" >:: fun _ ->
+      assert_that (caught "fearow") (bool true) );
+    ( "persian (90) is caught" >:: fun _ ->
+      assert_that (caught "persian") (bool true) );
+    ( "marowak (75) is caught" >:: fun _ ->
+      assert_that (caught "marowak") (bool true) );
+    ( "onix (45) is left uncaught" >:: fun _ ->
+      assert_that (caught "onix") (bool false) );
+    ( "gyarados (45) is left uncaught" >:: fun _ ->
+      assert_that (caught "gyarados") (bool false) );
+  ]
+
+let obj json =
+  Result.get_ok (Json_field.as_object "" (Yojson.Safe.from_string json))
+
+let no_waits : Frlg_rng.Rng_timings.t =
+  {
+    seed_delay_ms = 0;
+    csf_delay_ms = 0;
+    recap_delay_ms = 0;
+    teachy_delay_ms = 0;
+    ingame_delay_ms = 0;
+  }
+
+let target seed advance : Rng_calibrated_steps.rng_target =
+  {
+    seed;
+    table_delay_ms = 0;
+    advance;
+    timings = no_waits;
+    description = Printf.sprintf "%04X / %d" seed advance;
+    adapt_policy = Fun.id;
+  }
+
+let first_target = target 0x1E44 1705
+
+(* A Switch spec whose misses are all left uncaught; [find_target] keeps the
+   exclusions each later attempt is timed with. *)
+let uncaught_spec ~seen_exclusions : Rng_calibrated_steps.spec =
+  let capture =
+    Result.get_ok
+      (Capture_plan.read ~where:""
+         (obj {|{"species": "onix", "ball": "ultra-ball", "balls": 10}|}))
+  in
+  {
+    prefix = "Wild RNG";
+    is_switch = true;
+    total_attempts = 5;
+    cal_ball_row = 0;
+    capture;
+    catch_mode = Throw_only;
+    visual_shiny_check = true;
+    initial_boot_offset_ms = 0;
+    initial_ingame_offset = 0;
+    calibration_catch = (fun ~species:_ -> None);
+    initial_target = first_target;
+    find_target =
+      (fun ~boot_offset_ms:_ ~ingame_offset:_ ~csf_offset:_ ~exclude_targets ->
+        seen_exclusions := exclude_targets;
+        Ok (target 0x2A01 900));
+    find_encounter = (fun _ () -> false);
+    reset_mode = Mgba;
+    calibrate_miss =
+      (fun ~label:_
+        ~slot:_
+        ~target:_
+        ~calibrator
+        ~used_boot_offset_ms:_
+        ~used_ingame_offset:_
+        ~used_csf_offset:_
+        _
+      -> (calibrator, None));
+  }
+
+(* Attempt 1 at [first_target], its miss left uncaught, then attempt 2: the
+   targets attempt 2 is timed without, and the targets [on_exclude] was told. *)
+let uncaught_miss () =
+  let seen_exclusions = ref [] and told = ref [] in
+  let steps =
+    Rng_calibrated_steps.make ~log:ignore
+      ~on_exclude:(fun t -> told := t :: !told)
+      (uncaught_spec ~seen_exclusions)
+  in
+  let catch = Option.get steps.policy_catch in
+  ignore (catch.find_encounter () : bool);
+  catch.on_miss ~party:1;
+  ignore (catch.find_encounter () : bool);
+  (!seen_exclusions, !told)
+
+let pairs =
+  equal_to ~printer:(fun l ->
+      String.concat ";"
+        (List.map (fun (s, a) -> Printf.sprintf "%04X/%d" s a) l))
+
+let uncaught_cases =
+  [
+    ( "an uncaught miss's target is excluded from the next attempt" >:: fun _ ->
+      assert_that (fst (uncaught_miss ())) (pairs [ (0x1E44, 1705) ]) );
+    ( "an uncaught miss tells on_exclude its target" >:: fun _ ->
+      assert_that (snd (uncaught_miss ())) (pairs [ (0x1E44, 1705) ]) );
+  ]
+
+let show_miss_gender : Frlg_rng.Rng_miss_search.gender -> string = function
+  | Male -> "Male"
+  | Female -> "Female"
+  | Genderless -> "Genderless"
+  | Unknown -> "Unknown"
+
+let miss_gender = equal_to ~printer:show_miss_gender
+
+let gender_cases =
+  let of_summary ~species g =
+    Rng_miss_calibration.gender_of_summary ~species g
+  in
+  [
+    ( "nidoran-m without gender icon resolves to Male" >:: fun _ ->
+      assert_that
+        (of_summary ~species:(Some "nidoran-m") (Some Genderless))
+        (miss_gender Male) );
+    ( "nidoran-f without gender icon resolves to Female" >:: fun _ ->
+      assert_that
+        (of_summary ~species:(Some "nidoran-f") (Some Genderless))
+        (miss_gender Female) );
+    ( "nidoran-m with explicit Male icon stays Male" >:: fun _ ->
+      assert_that
+        (of_summary ~species:(Some "nidoran-m") (Some Male))
+        (miss_gender Male) );
+    ( "nidoran-f with explicit Female icon stays Female" >:: fun _ ->
+      assert_that
+        (of_summary ~species:(Some "nidoran-f") (Some Female))
+        (miss_gender Female) );
+    ( "genderless species without icon stays Genderless" >:: fun _ ->
+      assert_that
+        (of_summary ~species:(Some "zapdos") (Some Genderless))
+        (miss_gender Genderless) );
+    ( "unread species without icon stays Genderless" >:: fun _ ->
+      assert_that
+        (of_summary ~species:None (Some Genderless))
+        (miss_gender Genderless) );
+    ( "pidgey keeps Male and Female icons" >:: fun _ ->
+      assert_that
+        (of_summary ~species:(Some "pidgey") (Some Male))
+        (miss_gender Male);
+      assert_that
+        (of_summary ~species:(Some "pidgey") (Some Female))
+        (miss_gender Female) );
+    ( "timed-out gender read becomes Unknown even for nidoran-m" >:: fun _ ->
+      assert_that
+        (of_summary ~species:(Some "nidoran-m") None)
+        (miss_gender Unknown) );
+  ]
+
+let route3_nidoran_search_cases =
+  let route3_slots () =
+    let plan =
+      Result.get_ok
+        (Wild_rng_plan.decode
+           ~fallback:{ tid = Some 12345; sid = Some 54321 }
+           (obj
+              {|{"species": "nidoran-m", "location": "route_3", "frame_model": "switch", "ball": "ultra-ball", "balls": 10}|}))
+    in
+    (plan, Result.get_ok (Wild_rng_plan.slots plan))
+  in
+  [
+    ( "search_miss matches iconless nidoran-m on Route 3 near seed 7E92"
+    >:: fun _ ->
+      let plan, slots = route3_slots () in
+      let target : Rng_miss_calibration.target =
+        {
+          seeds = plan.seeds;
+          seed_shift = plan.seed_shift;
+          seed = 0x7E92;
+          delay_ms = 31470;
+          advance = 1607;
+        }
+      in
+      let obs : Frlg_rng.Rng_miss_search.observation =
+        {
+          nature = Frlg_rng.Base_stats.nature_of_name "Serious";
+          gender = Genderless;
+          level = 6;
+          stats =
+            Some { hp = 22; atk = 12; def = 11; spa = 9; spd = 11; spe = 11 };
+        }
+      in
+      let _, _, hits =
+        Option.get
+          (Rng_miss_calibration.search_miss ~log:ignore ~label:"Wild RNG"
+             ~species:"nidoran-m"
+             ~encounter:(Wild { slots; super_rod = false })
+             ~target
+             ~advances_radius:Frlg_rng.Rolling_calibrator.advances_radius obs)
+      in
+      assert_that (hits <> []) (bool true);
+      let nearest = List.hd hits in
+      assert_that
+        (nearest.seed, nearest.advance)
+        (equal_to
+           ~printer:(fun (s, a) -> Printf.sprintf "%04X/%d" s a)
+           (0x7E92, 1608)) );
+  ]
+
+let () =
+  run_test_tt_main
+    ("wild miss calibration"
+    >::: catch_cases @ uncaught_cases @ gender_cases
+         @ route3_nidoran_search_cases)

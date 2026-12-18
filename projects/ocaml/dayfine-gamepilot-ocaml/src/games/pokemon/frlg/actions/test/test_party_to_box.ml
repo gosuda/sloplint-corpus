@@ -1,0 +1,235 @@
+(* Party_to_box: fake_game_steps over MOVE POKéMON's box screen and party
+   panel, laid out as pret's HandleInput_* moves the hand: the target slot
+   checked empty, the member found from the party's last slot, grabbed, the
+   party hidden, and placed; an occupied slot refused before anything is held,
+   and one PKMN DATA missed refused by SHIFT with the member put back. *)
+
+open OUnit2
+open Matchers
+open Frlg_actions
+module P = Living_dex_plan
+module S = Pc_deposit_steps
+
+type area =
+  | Title
+  | In_box of int
+  | Party_button
+  | Close_button
+  | In_party of int
+
+type fake = {
+  mutable area : area;
+  mutable cur_box : int;
+  mutable holding : string option;
+  mutable menu_open : bool;
+  mutable closed : bool;
+  party : string option array;
+  board : (int * int, string) Hashtbl.t;
+  hidden : (int * int) list;  (** Occupied, but PKMN DATA does not read. *)
+}
+
+let make ?(hidden = []) ~start_box ~party boxed =
+  let board = Hashtbl.create 32 in
+  List.iter (fun (b, p, sp) -> Hashtbl.replace board (b, p) sp) boxed;
+  let party = Array.init 6 (fun i -> List.nth_opt party i) in
+  {
+    area = In_box 0;
+    cur_box = start_box;
+    holding = None;
+    menu_open = false;
+    closed = false;
+    party;
+    board;
+    hidden;
+  }
+
+let occupant st =
+  match st.area with
+  | In_box p -> Hashtbl.find_opt st.board (st.cur_box, p)
+  | In_party p when p < 6 -> st.party.(p)
+  | _ -> None
+
+let take st =
+  let held = occupant st in
+  (match st.area with
+  | In_box p -> Hashtbl.remove st.board (st.cur_box, p)
+  | In_party p when p < 6 -> st.party.(p) <- None
+  | _ -> ());
+  held
+
+let put st sp =
+  match st.area with
+  | In_box p -> Hashtbl.replace st.board (st.cur_box, p) sp
+  | In_party p -> st.party.(p) <- Some sp
+  | _ -> ()
+
+(* pret's HidePartyMenu: CompactPartySlots closes the gaps. *)
+let compact st =
+  let members = List.filter_map Fun.id (Array.to_list st.party) in
+  Array.iteri (fun i _ -> st.party.(i) <- List.nth_opt members i) st.party
+
+let turn st d = st.cur_box <- ((st.cur_box - 1 + d + 14) mod 14) + 1
+
+let spot = function
+  | Title -> Some Box_hand.Title
+  | In_box p -> Some (Box_hand.Slot p)
+  | Party_button -> Some (Box_hand.Button 0)
+  | Close_button -> Some (Box_hand.Button 1)
+  | In_party _ -> None
+
+let area_of : Box_hand.spot -> area = function
+  | Title -> Title
+  | Slot p -> In_box p
+  | Button 0 -> Party_button
+  | Button _ -> Close_button
+
+(* The box screen as Box_hand moves the hand; the party panel as pret's
+   HandleInput_InParty. *)
+let move st (b : Wire.button) =
+  match (st.area, b) with
+  | Title, (Left | Right) -> turn st (if b = Left then -1 else 1)
+  | In_party p, Up -> st.area <- In_party (if p = 0 then 6 else p - 1)
+  | In_party p, Down -> st.area <- In_party (if p = 6 then 0 else p + 1)
+  | In_party p, Right when p > 0 -> st.area <- In_box 0
+  | In_party _, _ -> ()
+  | area, b ->
+      Option.iter
+        (fun s ->
+          Option.iter (fun n -> st.area <- area_of n) (Box_hand.step s b))
+        (spot area)
+
+let a st =
+  match (st.area, st.menu_open) with
+  | Party_button, _ -> st.area <- In_party 0
+  | _, false -> st.menu_open <- true
+  | _, true -> (
+      st.menu_open <- false;
+      match st.holding with
+      | None -> st.holding <- take st
+      | Some sp ->
+          put st sp;
+          st.holding <- None)
+
+let press st = function
+  | (Wire.Up | Wire.Down | Wire.Left | Wire.Right | Wire.Start) as b ->
+      move st b
+  | Wire.A -> a st
+  | Wire.B -> (
+      if st.menu_open then st.menu_open <- false
+      else
+        match st.area with
+        | In_party _ ->
+            compact st;
+            st.area <- In_box 0
+        | _ -> ())
+  | _ -> ()
+
+(* While a member is held, PKMN DATA shows it (pret TrySetDisplayMonData). *)
+let read_species st () =
+  match (st.holding, st.area) with
+  | Some _, _ -> st.holding
+  | None, In_box p when List.mem (st.cur_box, p) st.hidden -> None
+  | None, _ -> occupant st
+
+let read_menu_row0 st () =
+  let occupied =
+    match st.area with
+    | In_box p -> Hashtbl.mem st.board (st.cur_box, p)
+    | _ -> occupant st <> None
+  in
+  if not st.menu_open then None
+  else
+    match (st.holding, occupied) with
+    | None, true -> Some "MOVE"
+    | Some _, false -> Some "PLACE"
+    | Some _, true -> Some "SHIFT"
+    | None, false -> Some "CANCEL"
+
+let steps st : Move_pokemon.game_steps =
+  {
+    open_move_pokemon = (fun () -> st.area <- In_box 0);
+    press = press st;
+    is_stars = (fun () -> st.area = Title && st.cur_box = 1);
+    read_species = read_species st;
+    read_menu_row0 = read_menu_row0 st;
+    close = (fun () -> st.closed <- st.area = Title && st.holding = None);
+  }
+
+let run st target to_ = Party_to_box.run ~log:ignore (steps st) target to_
+let target : P.slot = { box = 9; pos = 13 }
+let party = [ "squirtle"; "ekans"; "pidgey"; "ekans" ]
+let opt = Option.fold ~none:"None" ~some:Fun.id
+let flag = string_of_bool
+
+let fails code result =
+  match result with
+  | Error (f : Pokemon_engine.Failure.cause) ->
+      assert_that f.code (equal_to ~printer:Fun.id code)
+  | Ok slot -> assert_failure (Printf.sprintf "expected %s, got %d" code slot)
+
+let party_text st =
+  String.concat ", " (List.filter_map Fun.id (Array.to_list st.party))
+
+let placed ~slot ~left st result =
+  (match result with
+  | Ok s -> assert_that s (equal_to ~printer:string_of_int slot)
+  | Error c -> assert_failure (Pokemon_engine.Failure.cause_to_string c));
+  assert_that
+    (Hashtbl.find_opt st.board (9, 13))
+    (equal_to ~printer:opt (Some "ekans"));
+  assert_that (party_text st) (equal_to ~printer:Fun.id left);
+  assert_that st.closed (equal_to ~printer:flag true)
+
+let cases =
+  [
+    ( "by species: the last ekans, from the box the PC opened on" >:: fun _ ->
+      let st = make ~start_box:13 ~party [] in
+      placed ~slot:4 ~left:"squirtle, ekans, pidgey" st
+        (run st (S.by_species "ekans") target) );
+    ( "by slot: that member" >:: fun _ ->
+      let st = make ~start_box:4 ~party [] in
+      placed ~slot:2 ~left:"squirtle, pidgey, ekans" st
+        (run st (S.in_slot ~slot:2 "ekans") target) );
+    ( "occupied slot read: refused before anything is held" >:: fun _ ->
+      let st = make ~start_box:1 ~party [ (9, 13, "rattata") ] in
+      fails "deposit_slot_occupied" (run st (S.by_species "ekans") target);
+      assert_that st.holding (equal_to ~printer:opt None);
+      assert_that st.party.(3) (equal_to ~printer:opt (Some "ekans"));
+      assert_that st.closed (equal_to ~printer:flag true) );
+    ( "occupied slot not read: SHIFT refused, nothing overwritten" >:: fun _ ->
+      let st =
+        make ~hidden:[ (9, 13) ] ~start_box:1 ~party [ (9, 13, "rattata") ]
+      in
+      fails "move_slot_occupied" (run st (S.by_species "ekans") target);
+      assert_that
+        (Hashtbl.find_opt st.board (9, 13))
+        (equal_to ~printer:opt (Some "rattata")) );
+    ( "SHIFT refused: the member back in the party as its last, PC closed"
+    >:: fun _ ->
+      let st =
+        make ~hidden:[ (9, 13) ] ~start_box:1 ~party [ (9, 13, "rattata") ]
+      in
+      fails "move_slot_occupied" (run st (S.in_slot ~slot:2 "ekans") target);
+      assert_that st.holding (equal_to ~printer:opt None);
+      assert_that (party_text st)
+        (equal_to ~printer:Fun.id "squirtle, pidgey, ekans, ekans");
+      assert_that st.closed (equal_to ~printer:flag true) );
+    ( "SHIFT refused, a full party: the member back in slot 6" >:: fun _ ->
+      let party = [ "squirtle"; "ekans"; "pidgey"; "ekans"; "abra"; "zubat" ] in
+      let st =
+        make ~hidden:[ (9, 13) ] ~start_box:1 ~party [ (9, 13, "rattata") ]
+      in
+      fails "move_slot_occupied" (run st (S.in_slot ~slot:2 "ekans") target);
+      assert_that st.party.(5) (equal_to ~printer:opt (Some "ekans"));
+      assert_that st.closed (equal_to ~printer:flag true) );
+    ( "species not in the party: no_member, back out" >:: fun _ ->
+      let st = make ~start_box:1 ~party [] in
+      fails "no_member" (run st (S.by_species "voltorb") target);
+      assert_that st.closed (equal_to ~printer:flag true) );
+    ( "slot shows another species: refused before grabbing" >:: fun _ ->
+      let st = make ~start_box:1 ~party [] in
+      fails "move_species_mismatch" (run st (S.in_slot ~slot:3 "ekans") target);
+      assert_that st.holding (equal_to ~printer:opt None) );
+  ]
+
+let () = run_test_tt_main ("party to box" >::: cases)

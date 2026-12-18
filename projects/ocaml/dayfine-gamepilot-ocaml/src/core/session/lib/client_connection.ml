@@ -1,0 +1,184 @@
+type event = Message of Wire.message | Idle | Closed of string
+
+type transport = {
+  send : Wire.message -> unit;
+  recv : unit -> event;
+  wall_ms : unit -> float;
+}
+
+exception Protocol_error of string
+
+type t = {
+  transport : transport;
+  mutable next_id : int;
+  mutable next_batch : int;
+  mutable latest : Wire.frame option;
+  mutable frame_wall_ms : float option;
+  mutable load : int;
+  mutable now : float option;
+  mutable stop : string option;
+  responses : (int, (Wire.json, Wire.error) result) Hashtbl.t;
+  dones : (string, Wire.batch_done) Hashtbl.t;
+  templates : (Digest.t, Effects.template_hash) Hashtbl.t;
+  mutable held : string option;
+  queued : (string, unit) Hashtbl.t;
+  gaps : Wire.gap Queue.t;
+  mutable lease_owner : string;
+  mutable lease_ttl_ms : int option;
+  mutable lease_take_over : bool;
+}
+
+let create transport =
+  {
+    transport;
+    next_id = 1;
+    next_batch = 1;
+    latest = None;
+    frame_wall_ms = None;
+    load = 0;
+    now = None;
+    stop = None;
+    responses = Hashtbl.create 8;
+    dones = Hashtbl.create 8;
+    templates = Hashtbl.create 8;
+    held = None;
+    queued = Hashtbl.create 8;
+    gaps = Queue.create ();
+    lease_owner = "";
+    lease_ttl_ms = None;
+    lease_take_over = false;
+  }
+
+let protocol_error fmt = Printf.ksprintf (fun s -> raise (Protocol_error s)) fmt
+let decoded = function Ok v -> v | Error e -> raise (Protocol_error e)
+
+(* A frame carries only the results that changed since the previous one
+   (contract v1.4; all of them after a subscribe or a load); the others are
+   still the held ones. Held probes keep their place, new ones go last. *)
+let with_held_results (held : Wire.frame option) (f : Wire.frame) =
+  match held with
+  | None -> f
+  | Some held ->
+      let latest (id, r) =
+        (id, Option.value (List.assoc_opt id f.probes) ~default:r)
+      in
+      let is_new (id, _) = not (List.mem_assoc id held.probes) in
+      {
+        f with
+        probes = List.map latest held.probes @ List.filter is_new f.probes;
+      }
+
+let take_frame t (frame : Wire.frame) =
+  let f = with_held_results t.latest frame in
+  t.latest <- Some f;
+  t.frame_wall_ms <- Some (t.transport.wall_ms ());
+  t.now <- Some f.t_ms;
+  Some f
+
+let take_notification t = function
+  | Wire.Frame { load; _ } when load < t.load -> None
+  | Wire.Frame { frame; _ } -> take_frame t frame
+  | Wire.Gap g ->
+      Queue.push g t.gaps;
+      t.now <- Some g.to_t_ms;
+      None
+  | Wire.Batch_done d ->
+      if Hashtbl.mem t.queued d.batch_id then Hashtbl.remove t.queued d.batch_id
+      else Hashtbl.replace t.dones d.batch_id d;
+      t.now <- Some d.t_ms;
+      None
+  | Wire.Stop reason ->
+      if t.stop = None then t.stop <- Some reason;
+      None
+  | Wire.Watch_plan _ | Wire.Watch_log _ | Wire.Watch_run _
+  | Wire.Watch_counters _ ->
+      protocol_error "daemon sent a program's watch notification"
+  | Wire.Keepawake _ -> protocol_error "daemon sent its own wire log line"
+
+(* A frame taken before the last load shows another state and is dropped. *)
+let pump t =
+  match t.transport.recv () with
+  | Message (Wire.Response { id; outcome }) ->
+      Hashtbl.replace t.responses id outcome;
+      None
+  | Message (Wire.Notification n) -> take_notification t n
+  | Message (Wire.Request { call; _ }) ->
+      protocol_error "daemon sent a %s request" (Wire.method_name call)
+  | Idle -> None
+  | Closed why -> raise (Effects.Disconnected why)
+
+let capture_stall_ms = 10_000.
+let ms_per_s = 1000.
+
+(* While a probe is subscribed the daemon sends a frame for every captured one
+   (server.cpp, send_probe_results). A replay's clock is infinite where the
+   recorded wait ended: that is the log's end, not a stall. *)
+let stalled t =
+  let now = t.transport.wall_ms () in
+  match t.frame_wall_ms with
+  | Some since -> Float.is_finite now && now -. since > capture_stall_ms
+  | None -> false
+
+let stall_message t =
+  let last =
+    Option.fold ~none:"none" t.latest ~some:(fun (f : Wire.frame) ->
+        string_of_int f.seq)
+  in
+  Printf.sprintf "capture stalled: no new frame for %.0f s (last seq %s)"
+    (capture_stall_ms /. ms_per_s)
+    last
+
+let pump_watched t =
+  match pump t with
+  | Some _ as f -> f
+  | None when stalled t -> raise (Effects.Disconnected (stall_message t))
+  | None -> None
+
+let frames_due t ids =
+  if ids <> [] && t.frame_wall_ms = None then
+    t.frame_wall_ms <- Some (t.transport.wall_ms ())
+
+let without_results (f : Wire.frame) ids =
+  {
+    f with
+    probes = List.filter (fun (id, _) -> not (List.mem id ids)) f.probes;
+  }
+
+let drop_results t ids =
+  t.latest <- Option.map (fun f -> without_results f ids) t.latest;
+  match t.latest with
+  | Some { probes = []; _ } | None -> t.frame_wall_ms <- None
+  | Some _ -> ()
+
+let rec pump_until t ready =
+  match ready () with
+  | Some v -> v
+  | None ->
+      ignore (pump t);
+      pump_until t ready
+
+let take tbl key () =
+  match Hashtbl.find_opt tbl key with
+  | Some v ->
+      Hashtbl.remove tbl key;
+      Some v
+  | None -> None
+
+let send_request t c =
+  let id = t.next_id in
+  t.next_id <- id + 1;
+  t.transport.send (Wire.Request { id; call = c });
+  id
+
+let result_of = function
+  | Ok result -> result
+  | Error e -> raise (Effects.Rpc_error e)
+
+let call t c = result_of (pump_until t (take t.responses (send_request t c)))
+let decoded_call t decode c = decoded (decode (call t c))
+
+(* After the daemon's [stop], every wait on the game (submit, race, await, a
+   subscribe's first results) raises; plain requests (saves, unsubscribe) still
+   run, so the program's failure path works. *)
+let check_stop t =
+  Option.iter (fun reason -> raise (Effects.Stop_requested reason)) t.stop

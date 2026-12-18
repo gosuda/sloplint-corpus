@@ -1,0 +1,661 @@
+(* Manual_control, Manual_access and the hub's manual routes. The consoles are
+   a fake: [fake_console_steps] keeps each console's claim in a table the test
+   sets, records the sessions started and stopped and the taps sent, and has a
+   clock the test moves; no process, socket or daemon is involved. *)
+
+open OUnit2
+open Matchers
+open Ui_hub
+module Claim = Console_claim.Claim
+module R = Console_claim.Claim_record
+
+type fake = {
+  claims : (string, Claim.state) Hashtbl.t;
+  mutable started : string list;
+  mutable stopped : string list;
+  mutable taps : (int * string) list;  (** port, button *)
+  mutable tilts : (int * string * int) list;  (** port, stick, hold_ms *)
+  mutable released : int list;  (** the ports whose lease was given back *)
+  mutable now : int;
+  mutable refusal : string option;  (** what [admit] says, if it refuses *)
+  mutable running : bool;  (** whether the session started last still runs *)
+}
+
+let new_fake () =
+  {
+    claims = Hashtbl.create 2;
+    started = [];
+    stopped = [];
+    taps = [];
+    tilts = [];
+    released = [];
+    now = 1_000;
+    refusal = None;
+    running = true;
+  }
+
+let claim_of f console =
+  Option.value (Hashtbl.find_opt f.claims console) ~default:Claim.Free
+
+let tap_done = { Wire.batch_id = "tap"; seq = 1230; t_ms = 20599. }
+
+let fake_console_steps f : Manual_control.console_steps =
+  {
+    read_claim = claim_of f;
+    list_claims =
+      (fun () -> Hashtbl.fold (fun k v acc -> (k, v) :: acc) f.claims []);
+    admit =
+      (fun _ -> match f.refusal with Some why -> Error why | None -> Ok ());
+    start_session =
+      (fun console ->
+        f.started <- console :: f.started;
+        Ok ("hub-manual-" ^ console ^ "-1"));
+    session_running = (fun _ -> f.running);
+    start_error = (fun console -> console ^ ": daemon: cannot bind");
+    stop_session = (fun console -> f.stopped <- console :: f.stopped);
+    tap =
+      (fun ~port button ->
+        f.taps <- (port, Wire.string_of_button button) :: f.taps;
+        Ok tap_done);
+    tilt =
+      (fun ~port side _ ~hold_ms ->
+        f.tilts <- (port, Daemon_tap.string_of_side side, hold_ms) :: f.tilts;
+        Ok tap_done);
+    release = (fun ~port -> f.released <- port :: f.released);
+    now_ms = (fun () -> f.now);
+  }
+
+let holder ?(daemon_port = Some 5000) kind id : R.holder =
+  {
+    kind;
+    id;
+    owner = "tester";
+    pid = 1;
+    since_ms = 0;
+    daemon =
+      Option.map
+        (fun port ->
+          {
+            R.pid = 2;
+            port;
+            watch_port = Some 47911;
+            watch_token = None;
+            log_dir = "/tmp";
+          })
+        daemon_port;
+    args = [];
+  }
+
+let hold f console h =
+  Hashtbl.replace f.claims console
+    (Claim.Held { key = console; holder = h; stop_asked_by = None })
+
+let session_up f console =
+  hold f console (holder R.Session ("hub-manual-" ^ console ^ "-1"))
+
+let manual f = Manual_control.create Manual_access.Local (fake_console_steps f)
+let press_a = {|{"button":"A"}|}
+let code r = Result.map_error fst r
+let int_printer = string_of_int
+let strings = [%show: string list]
+
+let member key = function
+  | `Assoc fields -> List.assoc_opt key fields
+  | _ -> None
+
+let consoles_of json =
+  match member "consoles" json with Some (`List l) -> l | _ -> []
+
+let state_of m =
+  match
+    consoles_of (Manual_control.status_json (Some m) Manual_access.nobody)
+  with
+  | [ c ] -> (member "state" c, member "error" c)
+  | _ -> (None, None)
+
+let start_free_starts_session _ =
+  let f = new_fake () in
+  ignore (Manual_control.handle (manual f) "b" Start ~body:"");
+  assert_that f.started (equal_to ~printer:strings [ "b" ])
+
+let start_free_reads_starting _ =
+  let f = new_fake () in
+  let r = Manual_control.handle (manual f) "b" Start ~body:"" in
+  assert_that
+    (Result.map (member "state") r)
+    (is_ok_and_holds (is_some_and (equal_to (`String "starting"))))
+
+let press_while_starting _ =
+  let f = new_fake () in
+  let m = manual f in
+  ignore (Manual_control.handle m "b" Start ~body:"");
+  assert_that
+    (code (Manual_control.handle m "b" Press ~body:press_a))
+    (is_error_and_holds (equal_to ~printer:int_printer 503))
+
+let press_reaches_daemon _ =
+  let f = new_fake () in
+  let m = manual f in
+  ignore (Manual_control.handle m "b" Start ~body:"");
+  session_up f "b";
+  ignore (Manual_control.handle m "b" Press ~body:press_a);
+  assert_that f.taps (elements_are [ equal_to (5000, "A") ])
+
+let press_confirms_seq _ =
+  let f = new_fake () in
+  let m = manual f in
+  session_up f "b";
+  ignore (Manual_control.handle m "b" Start ~body:"");
+  assert_that
+    (Result.map (member "seq")
+       (Manual_control.handle m "b" Press ~body:press_a))
+    (is_ok_and_holds (is_some_and (equal_to (`Int 1230))))
+
+let press_unknown_button _ =
+  let f = new_fake () in
+  let m = manual f in
+  session_up f "b";
+  ignore (Manual_control.handle m "b" Start ~body:"");
+  assert_that
+    (code (Manual_control.handle m "b" Press ~body:{|{"button":"Turbo"}|}))
+    (is_error_and_holds (equal_to ~printer:int_printer 400))
+
+let press_not_started _ =
+  let f = new_fake () in
+  hold f "b" (holder R.Session "manual-20261129");
+  assert_that
+    (code (Manual_control.handle (manual f) "b" Press ~body:press_a))
+    (is_error_and_holds (equal_to ~printer:int_printer 409))
+
+let start_refused_by_run _ =
+  let f = new_fake () in
+  hold f "b" (holder R.Run "supplies-1");
+  assert_that
+    (code (Manual_control.handle (manual f) "b" Start ~body:""))
+    (is_error_and_holds (equal_to ~printer:int_printer 409))
+
+let run_starts_no_session _ =
+  let f = new_fake () in
+  hold f "b" (holder R.Run "supplies-1");
+  ignore (Manual_control.handle (manual f) "b" Start ~body:"");
+  assert_that f.started is_empty
+
+let start_refused_by_admit _ =
+  let f = new_fake () in
+  f.refusal <- Some "console b is off";
+  assert_that
+    (Manual_control.handle (manual f) "b" Start ~body:"")
+    (is_error_and_holds (equal_to (409, "console b is off")))
+
+let others_session_not_stopped _ =
+  let f = new_fake () in
+  let m = manual f in
+  hold f "b" (holder R.Session "manual-20261129");
+  ignore (Manual_control.handle m "b" Start ~body:"");
+  ignore (Manual_control.handle m "b" Leave ~body:"");
+  assert_that f.stopped is_empty
+
+let ints = [%show: int list]
+
+(* Take Control of a session someone else started (a manual watch session):
+   it is driven in place, nothing stopped, and leaving gives its daemon's
+   lease back so keep-awake and other tools get the console again. *)
+let leave_releases_others_session _ =
+  let f = new_fake () in
+  let m = manual f in
+  hold f "b" (holder R.Session "manual-20261206-101500");
+  ignore (Manual_control.handle m "b" Start ~body:"");
+  ignore (Manual_control.handle m "b" Press ~body:press_a);
+  ignore (Manual_control.handle m "b" Press ~body:press_a);
+  assert_that f.released is_empty;
+  ignore (Manual_control.handle m "b" Leave ~body:"");
+  assert_that (f.released, f.stopped) (equal_to ([ 5000 ], []))
+
+let leave_before_input_releases_nothing _ =
+  let f = new_fake () in
+  let m = manual f in
+  hold f "b" (holder R.Session "manual-20261206-101500");
+  ignore (Manual_control.handle m "b" Start ~body:"");
+  ignore (Manual_control.handle m "b" Leave ~body:"");
+  assert_that f.released (equal_to ~printer:ints [])
+
+let idle_releases_lease _ =
+  let f = new_fake () in
+  let m = manual f in
+  hold f "b" (holder R.Session "manual-20261206-101500");
+  ignore (Manual_control.handle m "b" Start ~body:"");
+  ignore (Manual_control.handle m "b" Press ~body:press_a);
+  f.now <- f.now + Manual_control.default_timing.idle_ms + 1;
+  Manual_control.sweep m;
+  assert_that f.released (equal_to ~printer:ints [ 5000 ])
+
+let gone_session_releases_lease _ =
+  let f = new_fake () in
+  let m = manual f in
+  hold f "b" (holder R.Session "manual-20261206-101500");
+  ignore (Manual_control.handle m "b" Start ~body:"");
+  ignore (Manual_control.handle m "b" Press ~body:press_a);
+  Hashtbl.remove f.claims "b";
+  Manual_control.sweep m;
+  assert_that f.released (equal_to ~printer:ints [ 5000 ])
+
+let watch_ms = Manual_control.default_timing.watch_ms
+
+(* The hub's session driven, then left: kept for its watch page. *)
+let left_ours f =
+  let m = manual f in
+  ignore (Manual_control.handle m "b" Start ~body:"");
+  session_up f "b";
+  ignore (Manual_control.handle m "b" Press ~body:press_a);
+  ignore (Manual_control.handle m "b" Leave ~body:"");
+  m
+
+let leave_keeps_ours_watching _ =
+  let f = new_fake () in
+  let m = left_ours f in
+  Manual_control.sweep m;
+  assert_that
+    (f.stopped, f.released, fst (state_of m))
+    (equal_to ([], [ 5000 ], Some (`String "watching")))
+
+let unwatched_ours_stopped _ =
+  let f = new_fake () in
+  let m = left_ours f in
+  f.now <- f.now + watch_ms + 1;
+  Manual_control.sweep m;
+  assert_that f.stopped (equal_to ~printer:strings [ "b" ])
+
+let watch_keeps_ours_up _ =
+  let f = new_fake () in
+  let m = left_ours f in
+  f.now <- f.now + watch_ms;
+  ignore (Manual_control.handle m "b" Watch ~body:"");
+  f.now <- f.now + watch_ms;
+  Manual_control.sweep m;
+  assert_that f.stopped is_empty
+
+let tap_after_leave_refused _ =
+  let f = new_fake () in
+  let m = left_ours f in
+  assert_that
+    (code (Manual_control.handle m "b" Press ~body:press_a))
+    (is_error_and_holds (equal_to ~printer:int_printer 409))
+
+let start_after_leave_drives_again _ =
+  let f = new_fake () in
+  let m = left_ours f in
+  ignore (Manual_control.handle m "b" Start ~body:"");
+  ignore (Manual_control.handle m "b" Press ~body:press_a);
+  assert_that (List.length f.taps, f.started) (equal_to (2, [ "b" ]))
+
+let idle_stops_ours _ =
+  let f = new_fake () in
+  let m = manual f in
+  ignore (Manual_control.handle m "b" Start ~body:"");
+  session_up f "b";
+  f.now <- f.now + Manual_control.default_timing.idle_ms + 1;
+  Manual_control.sweep m;
+  assert_that (fst (state_of m)) (is_some_and (equal_to (`String "watching")));
+  f.now <- f.now + watch_ms + 1;
+  Manual_control.sweep m;
+  assert_that f.stopped (equal_to ~printer:strings [ "b" ])
+
+let tap_keeps_awake _ =
+  let f = new_fake () in
+  let m = manual f in
+  ignore (Manual_control.handle m "b" Start ~body:"");
+  session_up f "b";
+  f.now <- f.now + Manual_control.default_timing.idle_ms;
+  ignore (Manual_control.handle m "b" Press ~body:press_a);
+  f.now <- f.now + 2;
+  Manual_control.sweep m;
+  assert_that f.stopped is_empty
+
+let leave_while_starting_waits _ =
+  let f = new_fake () in
+  let m = manual f in
+  ignore (Manual_control.handle m "b" Start ~body:"");
+  ignore (Manual_control.handle m "b" Leave ~body:"");
+  assert_that f.stopped is_empty
+
+let left_session_stopped_once_up _ =
+  let f = new_fake () in
+  let m = manual f in
+  ignore (Manual_control.handle m "b" Start ~body:"");
+  ignore (Manual_control.handle m "b" Leave ~body:"");
+  session_up f "b";
+  Manual_control.sweep m;
+  assert_that f.stopped (equal_to ~printer:strings [ "b" ])
+
+let walk_up = {|{"stick":"left","x":0,"y":1,"hold_ms":100}|}
+
+let driven f =
+  let m = manual f in
+  session_up f "b";
+  ignore (Manual_control.handle m "b" Start ~body:"");
+  m
+
+let stick_reaches_daemon _ =
+  let f = new_fake () in
+  ignore (Manual_control.handle (driven f) "b" Stick ~body:walk_up);
+  assert_that f.tilts (elements_are [ equal_to (5000, "left", 100) ])
+
+let right_stick_reaches_daemon _ =
+  let f = new_fake () in
+  ignore
+    (Manual_control.handle (driven f) "b" Stick
+       ~body:{|{"stick":"right","x":-0.5,"y":0.25,"hold_ms":100}|});
+  assert_that f.tilts (elements_are [ equal_to (5000, "right", 100) ])
+
+let stick_confirms_seq _ =
+  let f = new_fake () in
+  assert_that
+    (Result.map (member "seq")
+       (Manual_control.handle (driven f) "b" Stick ~body:walk_up))
+    (is_ok_and_holds (is_some_and (equal_to (`Int 1230))))
+
+let bad_stick_is_400 body _ =
+  let f = new_fake () in
+  assert_that
+    (code (Manual_control.handle (driven f) "b" Stick ~body))
+    (is_error_and_holds (equal_to ~printer:int_printer 400))
+
+let stick_not_started _ =
+  let f = new_fake () in
+  hold f "b" (holder R.Session "manual-20261129");
+  assert_that
+    (code (Manual_control.handle (manual f) "b" Stick ~body:walk_up))
+    (is_error_and_holds (equal_to ~printer:int_printer 409))
+
+let stick_keeps_awake _ =
+  let f = new_fake () in
+  let m = manual f in
+  ignore (Manual_control.handle m "b" Start ~body:"");
+  session_up f "b";
+  f.now <- f.now + Manual_control.default_timing.idle_ms;
+  ignore (Manual_control.handle m "b" Stick ~body:walk_up);
+  f.now <- f.now + 2;
+  Manual_control.sweep m;
+  assert_that f.stopped is_empty
+
+let action_of_stick_path _ =
+  assert_that
+    (Manual_control.action_of_path "/api/consoles/b/manual/stick")
+    (is_some_and (equal_to ("b", Manual_control.Stick)))
+
+let adopts_earlier_hub_session _ =
+  let f = new_fake () in
+  session_up f "b";
+  let json =
+    Manual_control.status_json (Some (manual f)) Manual_access.nobody
+  in
+  assert_that
+    (List.map (member "console") (consoles_of json))
+    (elements_are [ is_some_and (equal_to (`String "b")) ])
+
+let gone_session_forgotten _ =
+  let f = new_fake () in
+  let m = manual f in
+  session_up f "b";
+  ignore (Manual_control.handle m "b" Start ~body:"");
+  Hashtbl.remove f.claims "b";
+  Manual_control.sweep m;
+  assert_that
+    (consoles_of (Manual_control.status_json (Some m) Manual_access.nobody))
+    is_empty
+
+(* The hub's session ended before its daemon was up (the board busy, its port
+   taken): started once more, then the console reads failed with why. *)
+let ended_session_started_again _ =
+  let f = new_fake () in
+  let m = manual f in
+  ignore (Manual_control.handle m "b" Start ~body:"");
+  f.running <- false;
+  assert_that (fst (state_of m)) (is_some_and (equal_to (`String "starting")));
+  assert_that f.started (equal_to ~printer:strings [ "b"; "b" ])
+
+let ended_twice_fails_with_why _ =
+  let f = new_fake () in
+  let m = manual f in
+  ignore (Manual_control.handle m "b" Start ~body:"");
+  f.running <- false;
+  ignore (state_of m);
+  assert_that (state_of m)
+    (equal_to
+       (Some (`String "failed"), Some (`String "b: daemon: cannot bind")));
+  assert_that
+    (Manual_control.handle m "b" Press ~body:press_a)
+    (is_error_and_holds (equal_to (409, "b: daemon: cannot bind")))
+
+let start_after_failure_starts_anew _ =
+  let f = new_fake () in
+  let m = manual f in
+  ignore (Manual_control.handle m "b" Start ~body:"");
+  f.running <- false;
+  ignore (state_of m);
+  ignore (state_of m);
+  f.running <- true;
+  ignore (Manual_control.handle m "b" Start ~body:"");
+  assert_that (state_of m) (equal_to (Some (`String "starting"), Some `Null));
+  assert_that (List.length f.started) (equal_to ~printer:int_printer 3)
+
+let session_output =
+  String.concat "\n"
+    [
+      "[Console] console-a: session hub-manual-console-a-1";
+      "the daemon exited: board: DTR = 1, RTS = 1";
+      "board: [RSC]: CHECKSUM MISMATCH: Received bad data from device: bytes = \
+       29";
+      "daemon: switch, capture 0, 1920x1080 at 60.00 fps";
+      "daemon: cannot bind 127.0.0.1:47900";
+      "board: [RSC]: CHECKSUM MISMATCH: Received bad data from device: bytes = \
+       12";
+      "usage:";
+      "daemon: not this one";
+    ]
+
+let start_error_names_daemon_line _ =
+  assert_that
+    (Manual_session.start_error_of_output session_output)
+    (equal_to "daemon: cannot bind 127.0.0.1:47900")
+
+let session_takes_any_port _ =
+  let argv =
+    Manual_session.session_argv ~console:"console-a" ~runs_dir:"/r"
+      ~config_path:"/c.json" ~listen:None
+  in
+  assert_that argv
+    (equal_to ~printer:strings
+       [
+         "console";
+         "watch";
+         "--console";
+         "console-a";
+         "--runs-dir";
+         "/r";
+         "--config";
+         "/c.json";
+         "--port";
+         "0";
+         "--foreground";
+       ])
+
+let action_of_press_path _ =
+  assert_that
+    (Manual_control.action_of_path "/api/consoles/b/manual/press")
+    (is_some_and (equal_to ("b", Manual_control.Press)))
+
+let local_caller = { Manual_access.local = true; control_header = true }
+
+let access_off _ =
+  assert_that
+    (code (Manual_access.check None local_caller))
+    (is_error_and_holds (equal_to ~printer:int_printer 403))
+
+let access_needs_header _ =
+  assert_that
+    (code
+       (Manual_access.check (Some Lan)
+          { local_caller with control_header = false }))
+    (is_error_and_holds (equal_to ~printer:int_printer 403))
+
+let local_refuses_remote _ =
+  assert_that
+    (code
+       (Manual_access.check (Some Local) { local_caller with local = false }))
+    (is_error_and_holds (equal_to ~printer:int_printer 403))
+
+let local_admits_local _ =
+  assert_that (Manual_access.check (Some Local) local_caller) is_ok
+
+let lan_admits_remote _ =
+  assert_that
+    (Manual_access.check (Some Lan) { local_caller with local = false })
+    is_ok
+
+let inet a = Unix.ADDR_INET (Unix.inet_addr_of_string a, 1)
+
+let loopback_v4 _ =
+  assert_that (Manual_access.is_loopback (inet "127.0.0.1")) (equal_to true)
+
+let loopback_v6 _ =
+  assert_that (Manual_access.is_loopback (inet "::1")) (equal_to true)
+
+let lan_not_loopback _ =
+  assert_that (Manual_access.is_loopback (inet "192.168.1.20")) (equal_to false)
+
+let header_any_case _ =
+  let raw = "POST /x HTTP/1.1\r\nx-gamepilot-control: 1\r\n\r\n{}" in
+  assert_that
+    (Ui_api.header raw Manual_access.control_header)
+    (is_some_and (equal_to "1"))
+
+let temp_hub () =
+  let dir = Filename.temp_file "hub_manual_" "" in
+  Sys.remove dir;
+  Unix.mkdir dir 0o755;
+  Run_manager.create
+    ~config_path:(Filename.concat dir "consoles.json")
+    ~runs_dir:dir ()
+
+let route_off_forbidden _ =
+  let c, _, _ =
+    Http_router.route ~caller:local_caller (temp_hub ()) "POST"
+      "/api/consoles/b/manual/start" ""
+  in
+  assert_that c (equal_to ~printer:int_printer 403)
+
+let route_serves_panel _ =
+  let c, _, _ = Http_router.route (temp_hub ()) "GET" "/manual.js" "" in
+  assert_that c (equal_to ~printer:int_printer 200)
+
+let route_status_off _ =
+  let _, _, body = Http_router.route (temp_hub ()) "GET" "/api/manual" "" in
+  assert_that
+    (member "access" (Yojson.Safe.from_string body))
+    (is_some_and (equal_to (`String "off")))
+
+let same_host_allows_watch_port _ =
+  assert_that
+    (Manual_access.same_host_origin ~host:(Some "127.0.0.1:47902")
+       ~origin:(Some "http://127.0.0.1:47901"))
+    (equal_to (Some "http://127.0.0.1:47901"));
+  assert_that
+    (Manual_access.same_host_origin ~host:(Some "127.0.0.1:47902")
+       ~origin:(Some "http://localhost:47911"))
+    (equal_to (Some "http://localhost:47911"));
+  assert_that
+    (Manual_access.same_host_origin ~host:(Some "192.168.1.10:47902")
+       ~origin:(Some "http://192.168.1.10:47901"))
+    (equal_to (Some "http://192.168.1.10:47901"))
+
+let same_host_rejects_other_site _ =
+  assert_that
+    (Manual_access.same_host_origin ~host:(Some "127.0.0.1:47902")
+       ~origin:(Some "https://evil.example"))
+    (equal_to None);
+  assert_that
+    (Manual_access.same_host_origin ~host:(Some "192.168.1.10:47902")
+       ~origin:(Some "http://192.168.1.99:47901"))
+    (equal_to None);
+  assert_that (Manual_access.is_manual_path "/api/manual") (equal_to true);
+  assert_that
+    (Manual_access.is_manual_path "/api/consoles/b/manual/press")
+    (equal_to true);
+  assert_that (Manual_access.is_manual_path "/api/launch") (equal_to false)
+
+let () =
+  run_test_tt_main
+    ("manual_control"
+    >::: [
+           "start on a free console starts a session"
+           >:: start_free_starts_session;
+           "a session starting reads starting" >:: start_free_reads_starting;
+           "a tap while starting is 503" >:: press_while_starting;
+           "a tap reaches the session's daemon" >:: press_reaches_daemon;
+           "a tap confirms the daemon's seq" >:: press_confirms_seq;
+           "an unknown button is 400" >:: press_unknown_button;
+           "a tap before start is 409" >:: press_not_started;
+           "a run's console is refused" >:: start_refused_by_run;
+           "a run's console starts no session" >:: run_starts_no_session;
+           "Off or a reservation refuses" >:: start_refused_by_admit;
+           "leaving keeps someone else's session" >:: others_session_not_stopped;
+           "leaving keeps the hub's session for its watch page"
+           >:: leave_keeps_ours_watching;
+           "a left session no page watches is stopped"
+           >:: unwatched_ours_stopped;
+           "a watch page keeps a left session up" >:: watch_keeps_ours_up;
+           "a tap after leaving is 409" >:: tap_after_leave_refused;
+           "start after leaving drives again" >:: start_after_leave_drives_again;
+           "leaving someone else's session gives its lease back"
+           >:: leave_releases_others_session;
+           "leaving before any input gives nothing back"
+           >:: leave_before_input_releases_nothing;
+           "an idle console's lease is given back" >:: idle_releases_lease;
+           "a gone session's lease is given back"
+           >:: gone_session_releases_lease;
+           "an idle console is left, then stopped unwatched" >:: idle_stops_ours;
+           "a tap restarts the idle time" >:: tap_keeps_awake;
+           "leaving while starting stops nothing yet"
+           >:: leave_while_starting_waits;
+           "a left session is stopped once up" >:: left_session_stopped_once_up;
+           "an earlier hub's session is adopted" >:: adopts_earlier_hub_session;
+           "a gone session is forgotten" >:: gone_session_forgotten;
+           "an ended session is started once more"
+           >:: ended_session_started_again;
+           "ending twice reads failed with why" >:: ended_twice_fails_with_why;
+           "start after a failure starts anew"
+           >:: start_after_failure_starts_anew;
+           "a session's error is its daemon's line"
+           >:: start_error_names_daemon_line;
+           "a session takes any free port" >:: session_takes_any_port;
+           "the press path" >:: action_of_press_path;
+           "a tilt reaches the session's daemon" >:: stick_reaches_daemon;
+           "a right-stick tilt reaches the daemon"
+           >:: right_stick_reaches_daemon;
+           "a tilt confirms the daemon's seq" >:: stick_confirms_seq;
+           "a tilt past 1 is 400"
+           >:: bad_stick_is_400 {|{"stick":"left","x":1.5,"y":0,"hold_ms":100}|};
+           "a hold past 1000 ms is 400"
+           >:: bad_stick_is_400 {|{"stick":"left","x":0,"y":1,"hold_ms":5000}|};
+           "an unknown stick is 400"
+           >:: bad_stick_is_400 {|{"stick":"middle","x":0,"y":1,"hold_ms":100}|};
+           "a tilt before start is 409" >:: stick_not_started;
+           "a tilt restarts the idle time" >:: stick_keeps_awake;
+           "the stick path" >:: action_of_stick_path;
+           "off refuses" >:: access_off;
+           "no header refuses" >:: access_needs_header;
+           "local refuses another machine" >:: local_refuses_remote;
+           "local admits this machine" >:: local_admits_local;
+           "lan admits another machine" >:: lan_admits_remote;
+           "127.0.0.1 is loopback" >:: loopback_v4;
+           "::1 is loopback" >:: loopback_v6;
+           "a LAN address is not loopback" >:: lan_not_loopback;
+           "a header is found in any case" >:: header_any_case;
+           "the routes are 403 with control off" >:: route_off_forbidden;
+           "GET /api/manual says off" >:: route_status_off;
+           "GET /manual.js serves the panel" >:: route_serves_panel;
+           "same-host origin allows watch port" >:: same_host_allows_watch_port;
+           "same-host origin rejects other site"
+           >:: same_host_rejects_other_site;
+         ])

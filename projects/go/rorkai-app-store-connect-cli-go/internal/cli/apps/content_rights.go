@@ -1,0 +1,208 @@
+package apps
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"strings"
+
+	"github.com/peterbourgon/ff/v3/ffcli"
+
+	"github.com/rudrankriyam/App-Store-Connect-CLI/internal/asc"
+	"github.com/rudrankriyam/App-Store-Connect-CLI/internal/cli/shared"
+)
+
+type contentRightsResult struct {
+	AppID                    string                        `json:"app_id"`
+	ContentRightsDeclaration *asc.ContentRightsDeclaration `json:"content_rights_declaration"`
+}
+
+// newAppsContentRightsCommand returns the content-rights command group.
+func newAppsContentRightsCommand(d *shared.Deps) *ffcli.Command {
+	return shared.NewGroupCommand(d, shared.GroupHelp{
+		Name:       "content-rights",
+		ShortUsage: "asc apps content-rights <subcommand> [flags]",
+		ShortHelp:  "Manage an app's content rights declaration.",
+		LongHelp: `Manage an app's content rights declaration.
+
+The content rights declaration indicates whether your app uses third-party content.
+This is required for App Store submission.
+
+Examples:
+  asc apps content-rights view --app "APP_ID"
+  asc apps content-rights edit --app "APP_ID" --uses-third-party-content=false`,
+	},
+		newAppsContentRightsViewCommand(d),
+		newAppsContentRightsEditCommand(d),
+	)
+}
+
+// newAppsContentRightsViewCommand returns the content-rights view subcommand.
+func newAppsContentRightsViewCommand(d *shared.Deps) *ffcli.Command {
+	fs := d.NewFlagSet("content-rights view", flag.ExitOnError)
+
+	appID := fs.String("app", "", "App Store Connect app ID (or ASC_APP_ID env)")
+	output := d.BindOutputFlags(fs)
+
+	return &ffcli.Command{
+		Name:       "view",
+		ShortUsage: "asc apps content-rights view --app \"APP_ID\"",
+		ShortHelp:  "View an app's content rights declaration.",
+		LongHelp: `View an app's content rights declaration.
+
+Examples:
+  asc apps content-rights view --app "APP_ID"`,
+		FlagSet:   fs,
+		UsageFunc: d.DefaultUsageFunc,
+		Exec: func(ctx context.Context, args []string) error {
+			resolvedAppID := d.ResolveAppID(*appID)
+			if resolvedAppID == "" {
+				fmt.Fprintln(d.IO.ErrOut, "Error: --app is required (or set ASC_APP_ID)")
+				return shared.MissingRequiredUsageError("--app")
+			}
+
+			client, err := d.Client()
+			if err != nil {
+				return fmt.Errorf("apps content-rights view: %w", err)
+			}
+
+			requestCtx, cancel := d.Timeout(ctx)
+			defer cancel()
+
+			app, err := client.GetApp(requestCtx, resolvedAppID)
+			if err != nil {
+				return fmt.Errorf("apps content-rights view: failed to fetch: %w", err)
+			}
+
+			result := buildContentRightsResult(app)
+			return d.PrintOutputWithRenderers(
+				result,
+				*output.Output,
+				*output.Pretty,
+				func() error {
+					asc.RenderTableTo(d.IO.Out, []string{"field", "value"}, contentRightsRows(result))
+					return nil
+				},
+				func() error {
+					asc.RenderMarkdownTo(d.IO.Out, []string{"field", "value"}, contentRightsRows(result))
+					return nil
+				},
+			)
+		},
+	}
+}
+
+// newAppsContentRightsEditCommand returns the content-rights edit subcommand.
+func newAppsContentRightsEditCommand(d *shared.Deps) *ffcli.Command {
+	fs := d.NewFlagSet("content-rights edit", flag.ExitOnError)
+
+	appID := fs.String("app", "", "App Store Connect app ID (or ASC_APP_ID env)")
+	usesThirdParty := fs.String("uses-third-party-content", "", "Whether app uses third-party content (true/false, yes/no)")
+	output := d.BindOutputFlags(fs)
+
+	return &ffcli.Command{
+		Name:       "edit",
+		ShortUsage: "asc apps content-rights edit --app \"APP_ID\" --uses-third-party-content=false",
+		ShortHelp:  "Edit an app's content rights declaration.",
+		LongHelp: `Edit an app's content rights declaration.
+
+This declares whether your app uses third-party content, which is required
+for App Store submission.
+
+  --uses-third-party-content=false  → DOES_NOT_USE_THIRD_PARTY_CONTENT
+  --uses-third-party-content=true   → USES_THIRD_PARTY_CONTENT
+
+Accepts: true, false, yes, no, uses, does-not-use, or the raw API values.
+
+Examples:
+  asc apps content-rights edit --app "APP_ID" --uses-third-party-content=false
+  asc apps content-rights edit --app "APP_ID" --uses-third-party-content=true`,
+		FlagSet:   fs,
+		UsageFunc: d.DefaultUsageFunc,
+		Exec: func(ctx context.Context, args []string) error {
+			resolvedAppID := d.ResolveAppID(*appID)
+			if resolvedAppID == "" {
+				fmt.Fprintln(d.IO.ErrOut, "Error: --app is required (or set ASC_APP_ID)")
+				return shared.MissingRequiredUsageError("--app")
+			}
+
+			if strings.TrimSpace(*usesThirdParty) == "" {
+				fmt.Fprintln(d.IO.ErrOut, "Error: --uses-third-party-content is required (true or false)")
+				return shared.MissingRequiredUsageError("--uses-third-party-content")
+			}
+
+			declaration, err := parseContentRightsValue(*usesThirdParty)
+			if err != nil {
+				return d.UsageErr(err)
+			}
+
+			client, err := d.Client()
+			if err != nil {
+				return fmt.Errorf("apps content-rights edit: %w", err)
+			}
+
+			requestCtx, cancel := d.Timeout(ctx)
+			defer cancel()
+
+			attrs := asc.AppUpdateAttributes{
+				ContentRightsDeclaration: &declaration,
+			}
+
+			app, err := client.UpdateApp(requestCtx, resolvedAppID, attrs)
+			if err != nil {
+				return fmt.Errorf("apps content-rights edit: failed to update: %w", err)
+			}
+
+			fmt.Fprintf(d.IO.ErrOut, "Content rights declaration set to %s\n", string(declaration))
+
+			result := buildContentRightsResult(app)
+			return d.PrintOutputWithRenderers(
+				result,
+				*output.Output,
+				*output.Pretty,
+				func() error {
+					asc.RenderTableTo(d.IO.Out, []string{"field", "value"}, contentRightsRows(result))
+					return nil
+				},
+				func() error {
+					asc.RenderMarkdownTo(d.IO.Out, []string{"field", "value"}, contentRightsRows(result))
+					return nil
+				},
+			)
+		},
+	}
+}
+
+func buildContentRightsResult(app *asc.AppResponse) contentRightsResult {
+	if app == nil {
+		return contentRightsResult{}
+	}
+	return contentRightsResult{
+		AppID:                    strings.TrimSpace(app.Data.ID),
+		ContentRightsDeclaration: app.Data.Attributes.ContentRightsDeclaration,
+	}
+}
+
+func contentRightsRows(result contentRightsResult) [][]string {
+	declaration := "unset"
+	if result.ContentRightsDeclaration != nil && strings.TrimSpace(string(*result.ContentRightsDeclaration)) != "" {
+		declaration = string(*result.ContentRightsDeclaration)
+	}
+	return [][]string{
+		{"app_id", result.AppID},
+		{"content_rights_declaration", declaration},
+	}
+}
+
+// parseContentRightsValue converts a user-friendly string to the API enum.
+// Accepts: true, false, yes, no, uses, does-not-use, and the raw API values.
+func parseContentRightsValue(s string) (asc.ContentRightsDeclaration, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "false", "no", "does-not-use", "does_not_use_third_party_content":
+		return asc.ContentRightsDeclarationDoesNotUseThirdPartyContent, nil
+	case "true", "yes", "uses", "uses_third_party_content":
+		return asc.ContentRightsDeclarationUsesThirdPartyContent, nil
+	default:
+		return "", fmt.Errorf("invalid value %q: use true/false, yes/no, or DOES_NOT_USE_THIRD_PARTY_CONTENT/USES_THIRD_PARTY_CONTENT", s)
+	}
+}

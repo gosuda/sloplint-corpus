@@ -1,0 +1,285 @@
+open Sv_walk
+module Star_barrage = Sv_actions.Star_barrage
+
+let unsupported what =
+  Error (Engine_run.Failure.cause ~repeats:true "unsupported" what)
+
+let new_game_action ~options ~new_game _event args =
+  match New_game_event.choices ~options args with
+  | Error e -> Error (Engine_run.Failure.cause ~repeats:true "bad_args" e)
+  | Ok choices -> new_game choices
+
+let ignoring_args play _event _args = play ()
+
+let is_walk_or_talk (event : Sv_engine.Plan.event) =
+  match event.kind with
+  | Game (Minigame Opening_movie) -> false
+  | Game _ | Talk -> true
+  | Named_action _ when event.way = Some "league_interview" -> true
+  | _ -> false
+
+let walks_and_talks (c : Sv_engine.Plan.checkpoint) =
+  List.exists is_walk_or_talk c.events
+
+(* The id of the checkpoint's last walk, which ends on foot. *)
+let last_walk (checkpoint : Sv_engine.Plan.checkpoint) =
+  List.fold_left
+    (fun last (event : Sv_engine.Plan.event) ->
+      match event.kind with Game (Move (Walk _)) -> Some event.id | _ -> last)
+    None checkpoint.events
+
+(* A walk from how the player travels now ([travel], on foot at the
+   checkpoint's start), which then holds how it ends. The last walk ends on
+   foot, so no checkpoint saves while mounted. *)
+let tracked_walk ~walk_and_talk ~travel ~last ~name walk =
+  let ends_on_foot = last = Some name in
+  let play steps =
+    Walk_and_talk.walk steps ~name ~from:!travel ~ends_on_foot walk
+  in
+  let set after = travel := after in
+  walk_and_talk (fun steps -> Result.map set (play steps))
+
+(* A fly lands on foot: the main menu's ride row reads dark right after one
+   (Sv_readers.Ride_indicator). *)
+let tracked_fly ~(backend : Wire.backend) ~walk_and_talk ~travel ~name fly =
+  let fly () =
+    walk_and_talk (fun steps -> fly (Walk_and_talk.menu_steps steps ~name))
+  in
+  (* The region's and the place menu's probes only while flying: the walks'
+     recorded wire logs hold none. *)
+  let probes =
+    Sv_readers.Map_region.probes ~picture:backend.viewport
+    @ Sv_readers.Map_place_menu.probes ~picture:backend.viewport
+  in
+  let result = Effects.with_probes probes fly in
+  if Result.is_ok result then travel := Travel_change.Known On_foot;
+  result
+
+let titan_battle ~(backend : Wire.backend) ~log ~phases ~ends ~double_phases
+    ~moves =
+  let steps =
+    Sv_actions.Titan_battle.live_game_steps ~moves ~picture:backend.viewport
+      ~log
+  in
+  Result.map_error
+    (Engine_run.Failure.cause ~repeats:false "titan_battle")
+    (Sv_actions.Titan_battle.run ~double_phases steps ~phases ~ends)
+
+let remember_moves ~(backend : Wire.backend) ~log ~member ~moves =
+  let module RM = Sv_actions.Remember_moves in
+  Result.map_error
+    (Engine_run.Failure.cause ~repeats:false "remember_moves")
+    (Effects.with_probes (RM.probes ~picture:backend.viewport) (fun () ->
+         RM.run (RM.live_game_steps ~log) ~member ~moves))
+
+(* An event that reads the party's summary pages: [lead_with], [party_check]. *)
+let party_event name probes play ~(backend : Wire.backend) =
+  Result.map_error
+    (Engine_run.Failure.cause ~repeats:false name)
+    (Effects.with_probes (probes ~picture:backend.viewport) play)
+
+(* The triangle's template is read from the repo when the event runs, as
+   Live_map_tutorial reads its own. *)
+let mash_until_white_triangle ~(backend : Wire.backend) ~button ~limit_ms =
+  match Repo_io.Repo_files.read_bytes Sv_readers.White_triangle.template with
+  | Error e -> Error (Engine_run.Failure.cause ~repeats:true "white_triangle" e)
+  | Ok template_png ->
+      Sv_actions.Mash_until_white_triangle.run ~picture:backend.viewport
+        ~template_png
+        ~button:(Sv_actions.Story_input.plan_button button)
+        ~limit_ms
+
+(* The barrage reads the minimap from the overworld's ball. *)
+let barrage_steps (steps : Walk_and_talk.game_steps) ~name =
+  Star_barrage.story_game_steps ~submit:steps.submit
+    ~minimap_shown:(fun () -> (steps.read_screen ()).overworld)
+    ~face:(Walk_and_talk.face_heading steps ~name)
+    ~log:steps.log
+
+let star_barrage ~name ~steps:script ~lets_go_wait_ms ~end_wait_ms steps =
+  Star_barrage.run
+    (barrage_steps steps ~name)
+    ~steps:script ~lets_go_wait_ms ~end_wait_ms
+
+(* Never fails: the trainer battle after it shows whether it was won. *)
+let esp_training ~(backend : Wire.backend) (steps : Walk_and_talk.game_steps) =
+  let module ET = Sv_actions.Esp_training in
+  Effects.with_probes (ET.probes ~picture:backend.viewport) (fun () ->
+      ignore (ET.run (ET.live_game_steps ~submit:steps.submit ~log:steps.log)));
+  Ok ()
+
+(* Any event but a walk may end a ride (a battle, a scene, a load): the next
+   walk reads the main menu's ride row first. *)
+let after_other_event ~travel (event : Sv_engine.Plan.event) =
+  match event.kind with
+  | Game (Move (Walk _ | Glide _)) -> ()
+  | _ -> travel := Travel_change.after_other_event !travel
+
+let mart ~name ~picture order steps =
+  Sv_walk.Mart_purchase.run_in_checkpoint steps ~picture ~name order
+
+(* Off the ride; on foot after. *)
+let dismount ~walk_and_talk ~travel ~name =
+  let result = walk_and_talk (Walk_and_talk.dismount ~name) in
+  if Result.is_ok result then travel := Travel_change.Known On_foot;
+  result
+
+let run_move ~log ~(backend : Wire.backend) ~walk_and_talk ~travel ~last ~name :
+    Sv_rules.Action.move -> _ = function
+  | Walk walk -> tracked_walk ~walk_and_talk ~travel ~last ~name walk
+  | Glide g ->
+      Glide_event.run
+        ~walk:(tracked_walk ~walk_and_talk ~travel ~last ~name)
+        ~walk_and_talk ~name g
+  | Dismount -> dismount ~walk_and_talk ~travel ~name
+  | Fly { zoom; route; _ } ->
+      tracked_fly ~backend ~walk_and_talk ~travel ~name (fun steps ->
+          Overworld_menu.fly steps ~zoom ~route)
+  | Fly_to_overlapping_flypoint ->
+      tracked_fly ~backend ~walk_and_talk ~travel ~name
+        Overworld_menu.fly_to_overlapping_flypoint
+  | Align_camera { landmark } ->
+      Live_camera.align ~picture:backend.viewport ~log landmark
+
+let run_dialog ~(backend : Wire.backend) ~walk_and_talk ~name :
+    Sv_rules.Action.dialog -> _ = function
+  | Press_button { button; count; wait_ms } ->
+      walk_and_talk (Walk_and_talk.press_button ~button ~count ~wait_ms)
+  | Mash_button { button; duration_ms; wait_ms } ->
+      walk_and_talk (Walk_and_talk.mash_button ~button ~duration_ms ~wait_ms)
+  | Mash_until_overworld { button; b_after_a; stop_on_overworld } ->
+      walk_and_talk
+        (Walk_and_talk.mash_until_overworld ~name ~button ~b_after_a
+           ~stop_on_overworld)
+  | Mash_until_white_triangle { button; limit_ms } ->
+      mash_until_white_triangle ~backend ~button ~limit_ms
+  | Mash_until_prompt { answers; settle_ms; limit_ms } ->
+      walk_and_talk
+        (Walk_and_talk.mash_until_prompt ~name ~answers ~settle_ms ~limit_ms)
+  | Talk_refusing_choice { wait_for_talk; pass_on_no_talk; limit_ms } ->
+      walk_and_talk
+        (Walk_and_talk.talk_refusing_choice ~name ~wait_for_talk
+           ~pass_on_no_talk ~limit_ms)
+
+let run_battle ~log ~(backend : Wire.backend) : Sv_rules.Action.battle -> _ =
+  function
+  | Trainer_battle b ->
+      Trainer_battle_event.run ~backend ~log ~heal:b.heal
+        ~partner_heal:b.partner_heal ~terastallize:b.terastallize
+        ~confirm_intro:b.confirm_intro ~end_on_dialog:b.end_on_dialog
+        ~event_timeout_s:b.event_timeout_s ~double:b.double ~moves:b.moves
+        ~partner_moves:b.partner_moves
+  | Titan_battle { phases; ends; double_phases; moves; _ } ->
+      titan_battle ~backend ~log ~phases ~ends ~double_phases ~moves
+
+let run_menu ~log ~(backend : Wire.backend) ~walk_and_talk ~name :
+    Sv_rules.Action.menu -> _ = function
+  | Open_menu -> walk_and_talk (Walk_and_talk.open_menu ~name)
+  | Ensure_overworld -> walk_and_talk (Walk_and_talk.ensure_overworld ~name)
+  | Remember_moves { member; moves } ->
+      remember_moves ~backend ~log ~member ~moves
+  | Lead_with { moves } ->
+      party_event "lead_with" Sv_actions.Party_lead.probes ~backend (fun () ->
+          Sv_actions.Party_lead.(run (live_game_steps ~log) ~moves))
+  | Party_check { slots } ->
+      party_event "party_check" Sv_actions.Party_check.probes ~backend
+        (fun () -> Sv_actions.Party_check.(run (live_game_steps ~log) ~slots))
+  | Mart order -> walk_and_talk (mart ~name ~picture:backend.viewport order)
+  | Box_deposit zone -> Box_move_event.deposit ~log ~backend zone
+  | Box_withdraw zone -> Box_move_event.withdraw ~log ~backend zone
+  | Pick_place_in_academy { place; max_presses } ->
+      Pick_place_in_academy_event.run ~backend ~place ~max_presses
+
+let run_minigame ~(backend : Wire.backend) ~l_stick_png ~walk_and_talk ~name :
+    Sv_rules.Action.minigame -> _ = function
+  | Opening_movie ->
+      Result.map_error
+        (Engine_run.Failure.cause ~repeats:true "opening_movie")
+        (Opening_movie.run ~backend ~l_stick_png)
+  | Olive_roll ->
+      walk_and_talk
+        (Live_walk_and_talk.olive_roll ~picture:backend.viewport ~name)
+  | Esp_training -> walk_and_talk (esp_training ~backend)
+  | Star_barrage { steps; lets_go_wait_ms; end_wait_ms } ->
+      walk_and_talk (star_barrage ~name ~steps ~lets_go_wait_ms ~end_wait_ms)
+
+(* The game's own actions; a {!Walk_and_talk} step's lines start with the
+   event's id. *)
+let run_own ~log ~(backend : Wire.backend) ~l_stick_png ~walk_and_talk ~travel
+    ~last (event : Sv_engine.Plan.event) : Sv_rules.Action.t -> _ =
+  let name = event.id in
+  after_other_event ~travel event;
+  function
+  | Move m -> run_move ~log ~backend ~walk_and_talk ~travel ~last ~name m
+  | Dialog d -> run_dialog ~backend ~walk_and_talk ~name d
+  | Battle b -> run_battle ~log ~backend b
+  | Menu m -> run_menu ~log ~backend ~walk_and_talk ~name m
+  | Minigame m -> run_minigame ~backend ~l_stick_png ~walk_and_talk ~name m
+
+let run_builtin ~save ~walk_and_talk ~travel (event : Sv_engine.Plan.event) =
+  after_other_event ~travel event;
+  match event.kind with
+  | Save -> save ()
+  | Talk -> walk_and_talk (Walk_and_talk.talk ~name:event.id)
+  | Answer _ | Scene | Named_action _ | Branch _ | Game _ ->
+      unsupported event.id
+
+let league_interview_action ~options ~walk_and_talk
+    (event : Sv_engine.Plan.event) _args =
+  walk_and_talk (League_interview.run ~options ~name:event.id)
+
+let game_actions ~options ~new_game ~change_settings ~map_tutorial ~pick_starter
+    ~rescue_legendary ~walk_and_talk =
+  [
+    ("new_game", new_game_action ~options ~new_game);
+    ("change_settings", ignoring_args change_settings);
+    ("map_tutorial", ignoring_args map_tutorial);
+    ("pick_starter", ignoring_args pick_starter);
+    ("rescue_legendary", ignoring_args rescue_legendary);
+    ("league_interview", league_interview_action ~options ~walk_and_talk);
+  ]
+
+(* The end save, which the fork does not make (its next checkpoint saves
+   first): an end the run reached is kept even when the game is closed before
+   the next checkpoint. None after the new game, which ends in the opening
+   movie, before the game can save. *)
+let end_save ~log ~save (checkpoint : Sv_engine.Plan.checkpoint) () =
+  if New_game_event.starts_from_home checkpoint then (
+    log "[Run] the new game ends in the opening movie: nothing to save yet";
+    Ok ())
+  else save ()
+
+(* A [skip_if] flag read on the screen as the event comes up
+   ({!Screen_flags}). *)
+let flag_holds ~walk_and_talk flag =
+  let held = ref false in
+  let read (steps : Sv_walk.Walk_and_talk.game_steps) =
+    held := Screen_flags.holds (steps.read_screen ()) flag;
+    Ok ()
+  in
+  match walk_and_talk read with Ok () -> !held | Error _ -> false
+
+let run ?on_event ?save_end ~log ~backend ~l_stick_png ~options ~new_game
+    ~change_settings ~map_tutorial ~pick_starter
+    ?(rescue_legendary = fun () -> unsupported "rescue_legendary")
+    ~walk_and_talk ~save checkpoint =
+  let travel = ref (Travel_change.Known On_foot) in
+  let last = last_walk checkpoint in
+  let game : Sv_engine.Game.t =
+    {
+      run_own = run_own ~log ~backend ~l_stick_png ~walk_and_talk ~travel ~last;
+      log;
+      run_builtin = run_builtin ~save ~walk_and_talk ~travel;
+      game_actions =
+        game_actions ~options ~new_game ~change_settings ~map_tutorial
+          ~pick_starter ~rescue_legendary ~walk_and_talk;
+      flag_holds = flag_holds ~walk_and_talk;
+      position = (fun () -> None);
+      pose_matches = None;
+      move_to_start = None;
+      between_rounds = (fun () -> unsupported "repeat");
+      save = end_save ~log ~save checkpoint;
+      reload = (fun () -> unsupported "no reload of the save yet");
+    }
+  in
+  Sv_engine.Runner.run ?on_event ?save_end game checkpoint

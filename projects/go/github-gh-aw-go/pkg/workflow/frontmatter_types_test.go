@@ -1,0 +1,732 @@
+//go:build !integration
+
+package workflow
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestParseFrontmatterConfigIgnoresWorkflowPolicyFields(t *testing.T) {
+	frontmatter := map[string]any{
+		"name":                     "policy-slice-workflow",
+		"labels":                   []any{"automation", "ci"},
+		"strict":                   "not-a-bool",
+		"features":                 "not-a-map",
+		"inlined-imports":          "not-a-bool",
+		"docker-image-pull-policy": "invalid-policy",
+		"github-app":               "invalid",
+	}
+	config, err := ParseFrontmatterConfig(frontmatter)
+	require.NoError(t, err)
+	assert.Equal(t, "policy-slice-workflow", config.Name)
+	assert.Equal(t, []string{"automation", "ci"}, config.Labels)
+	reconstructed := config.ToMap()
+	for _, field := range []string{"strict", "features", "inlined-imports", "docker-image-pull-policy", "github-app"} {
+		assert.NotContains(t, reconstructed, field)
+	}
+}
+
+func TestParseFrontmatterConfigIgnoresBudgetLimits(t *testing.T) {
+	config, err := ParseFrontmatterConfig(map[string]any{
+		"name":                  "test-workflow",
+		"max-turns":             15,
+		"max-runs":              "${{ inputs.max-runs }}",
+		"max-ai-credits":        "20K",
+		"max-turn-cache-misses": 4,
+		"max-tool-denials":      5,
+		"max-tool-calls":        100,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "test-workflow", config.Name)
+	reconstructed := config.ToMap()
+	for _, field := range []string{"max-turns", "max-runs", "max-ai-credits", "max-turn-cache-misses", "max-tool-denials", "max-tool-calls"} {
+		assert.NotContains(t, reconstructed, field)
+	}
+}
+
+func TestParseFrontmatterConfigShorthands(t *testing.T) {
+	for _, trigger := range []any{"workflow_dispatch", map[string]any{"workflow_dispatch": nil}} {
+		frontmatter := map[string]any{
+			"name":         "shorthand-workflow",
+			"on":           trigger,
+			"excluded-env": []any{"OTEL_EXPORTER_OTLP_HEADERS"},
+		}
+		original, err := json.Marshal(frontmatter)
+		require.NoError(t, err)
+
+		config, err := ParseFrontmatterConfig(frontmatter)
+		require.NoError(t, err)
+		assert.Equal(t, "shorthand-workflow", config.Name)
+		assert.NotContains(t, config.ToMap(), "on")
+		assert.Equal(t, []string{"workflow_dispatch"}, TriggerNames(trigger))
+		assert.NotContains(t, config.ToMap(), "excluded-env")
+
+		after, err := json.Marshal(frontmatter)
+		require.NoError(t, err)
+		assert.JSONEq(t, string(original), string(after), "parsing must not mutate frontmatter")
+	}
+}
+
+func TestParseFrontmatterConfigIgnoresUnreadSections(t *testing.T) {
+	frontmatter := map[string]any{
+		"name":      "test-workflow",
+		"on":        "workflow_dispatch",
+		"imports":   []any{"shared.md"},
+		"resources": []any{"helper.md"},
+		"sandbox": map[string]any{
+			"agent": false,
+		},
+		"runner": map[string]any{
+			"topology": "future-topology",
+		},
+		"enclaves": []any{
+			map[string]any{"script": nil, "timeout": "future-shape"},
+		},
+		"safe-outputs": map[string]any{
+			"noop":     false,
+			"mentions": true,
+			"create-issue": map[string]any{
+				"max": 5,
+			},
+			"jobs": map[string]any{
+				"publish": map[string]any{
+					"needs": "agent",
+				},
+			},
+		},
+	}
+	original, err := json.Marshal(frontmatter)
+	require.NoError(t, err)
+
+	config, err := ParseFrontmatterConfig(frontmatter)
+	require.NoError(t, err)
+	require.NotNil(t, config)
+	assert.Equal(t, "test-workflow", config.Name)
+	assert.Equal(t, []string{"helper.md"}, config.Resources)
+
+	reconstructed := config.ToMap()
+	assert.NotContains(t, reconstructed, "imports")
+	assert.NotContains(t, reconstructed, "safe-outputs")
+	assert.NotContains(t, reconstructed, "sandbox")
+	assert.NotContains(t, reconstructed, "runner")
+	assert.NotContains(t, reconstructed, "enclaves")
+
+	after, err := json.Marshal(frontmatter)
+	require.NoError(t, err)
+	assert.JSONEq(t, string(original), string(after), "parsing must not mutate frontmatter")
+}
+
+func TestParseFrontmatterConfigIgnoresToolsAndMCPSections(t *testing.T) {
+	frontmatter := map[string]any{
+		"name":         "ignored-sections",
+		"excluded-env": []any{"WORKFLOW_PRIVATE_HEADER"},
+		// Shapes that previously failed central decoding or required central normalization
+		// must be ignored by ParseFrontmatterConfig and handled only by their own decoders.
+		"tools":       map[string]any{"bash": []any{42}, "github": "remote"},
+		"mcp-servers": "invalid-shape",
+		"mcp-scripts": "invalid-shape",
+	}
+	original, err := json.Marshal(frontmatter)
+	require.NoError(t, err)
+
+	config, err := ParseFrontmatterConfig(frontmatter)
+	require.NoError(t, err)
+	require.NotNil(t, config)
+	assert.Equal(t, "ignored-sections", config.Name)
+
+	reconstructed := config.ToMap()
+	assert.NotContains(t, reconstructed, "excluded-env")
+	assert.NotContains(t, reconstructed, "tools")
+	assert.NotContains(t, reconstructed, "mcp-servers")
+	assert.NotContains(t, reconstructed, "mcp-scripts")
+
+	after, err := json.Marshal(frontmatter)
+	require.NoError(t, err)
+	assert.JSONEq(t, string(original), string(after), "parsing must not mutate frontmatter")
+}
+
+func TestParseFrontmatterConfigValidatesSafeOutputRunsOn(t *testing.T) {
+	t.Run("accepts valid safe-outputs runs-on forms", func(t *testing.T) {
+		for _, runsOn := range []any{
+			"ubuntu-latest",
+			[]any{"self-hosted", "linux"},
+			map[string]any{"group": "arc-custom", "labels": []any{"self-hosted", "linux"}},
+		} {
+			config, err := ParseFrontmatterConfig(map[string]any{
+				"safe-outputs": map[string]any{
+					"runs-on": runsOn,
+					"threat-detection": map[string]any{
+						"runs-on": runsOn,
+					},
+					"jobs": map[string]any{
+						"publish": map[string]any{
+							"runs-on": runsOn,
+						},
+					},
+				},
+			})
+			require.NoError(t, err)
+			require.NotNil(t, config)
+		}
+	})
+
+	t.Run("rejects invalid safe-outputs runs-on values", func(t *testing.T) {
+		tests := []struct {
+			name        string
+			safeOutputs map[string]any
+			errContains string
+		}{
+			{
+				name:        "safe-outputs.runs-on number",
+				safeOutputs: map[string]any{"runs-on": 42},
+				errContains: "expected a string, array of strings, or object",
+			},
+			{
+				name: "safe-outputs.threat-detection.runs-on non-string array entry",
+				safeOutputs: map[string]any{
+					"threat-detection": map[string]any{"runs-on": []any{"self-hosted", 42}},
+				},
+				errContains: "expected a string label",
+			},
+			{
+				name: "safe-outputs.jobs.publish.runs-on unknown object key",
+				safeOutputs: map[string]any{
+					"jobs": map[string]any{
+						"publish": map[string]any{"runs-on": map[string]any{"unknown": "value"}},
+					},
+				},
+				errContains: "is not supported, expected 'group' or 'labels'",
+			},
+		}
+
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				_, err := ParseFrontmatterConfig(map[string]any{
+					"safe-outputs": tt.safeOutputs,
+				})
+				require.Error(t, err)
+				require.ErrorContains(t, err, tt.errContains)
+			})
+		}
+	})
+}
+
+func TestParseFrontmatterConfigSchemaShorthands(t *testing.T) {
+	tests := []struct {
+		name        string
+		frontmatter map[string]any
+	}{
+		{
+			name: "string configuration sections",
+			frontmatter: map[string]any{
+				"permissions": "read-all",
+				"network":     "defaults",
+				"environment": "production",
+				"concurrency": "one-at-a-time",
+				"container":   "ubuntu:latest",
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			original, err := json.Marshal(tt.frontmatter)
+			require.NoError(t, err)
+			config, err := ParseFrontmatterConfig(tt.frontmatter)
+			require.NoError(t, err)
+			require.NotNil(t, config)
+			if _, ok := tt.frontmatter["environment"]; ok {
+				assert.Equal(t, "production", config.Environment["name"])
+			}
+			if _, ok := tt.frontmatter["container"]; ok {
+				assert.Equal(t, "ubuntu:latest", config.Container["image"])
+			}
+			reconstructed := config.ToMap()
+			assert.NotContains(t, reconstructed, "permissions")
+			assert.NotContains(t, reconstructed, "network")
+			assert.NotContains(t, reconstructed, "concurrency")
+			after, err := json.Marshal(tt.frontmatter)
+			require.NoError(t, err)
+			assert.JSONEq(t, string(original), string(after), "normalization must not mutate frontmatter")
+		})
+	}
+}
+
+func TestParseFrontmatterConfig(t *testing.T) {
+	t.Run("parses minimal workflow config", func(t *testing.T) {
+		frontmatter := map[string]any{
+			"name":   "test-workflow",
+			"engine": "claude",
+		}
+
+		config, err := ParseFrontmatterConfig(frontmatter)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+
+		if config.Name != "test-workflow" {
+			t.Errorf("Name = %q, want %q", config.Name, "test-workflow")
+		}
+	})
+
+	t.Run("parses labels array", func(t *testing.T) {
+		frontmatter := map[string]any{
+			"name":   "test-workflow",
+			"engine": "copilot",
+			"labels": []any{"automation", "ci", "diagnostics"},
+		}
+
+		config, err := ParseFrontmatterConfig(frontmatter)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+
+		if len(config.Labels) != 3 {
+			t.Fatalf("expected 3 labels, got %d", len(config.Labels))
+		}
+
+		expectedLabels := []string{"automation", "ci", "diagnostics"}
+		for i, expected := range expectedLabels {
+			if config.Labels[i] != expected {
+				t.Errorf("Labels[%d] = %q, want %q", i, config.Labels[i], expected)
+			}
+		}
+	})
+
+	t.Run("parses complete workflow config", func(t *testing.T) {
+		frontmatter := map[string]any{
+			"name":        "full-workflow",
+			"description": "A complete workflow",
+			"metadata": map[string]any{
+				"docs": "https://docs.example.com/full-workflow",
+			},
+			"engine":     "copilot",
+			"source":     "owner/repo/path@main",
+			"redirect":   "owner/repo/new-path@main",
+			"tracker-id": "test-tracker-123",
+			"safe-outputs": map[string]any{
+				"create-issue": map[string]any{
+					"enabled": true,
+				},
+			},
+		}
+
+		config, err := ParseFrontmatterConfig(frontmatter)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+
+		// Check core fields
+		if config.Name != "full-workflow" {
+			t.Errorf("Name = %q, want %q", config.Name, "full-workflow")
+		}
+
+		if config.Description != "A complete workflow" {
+			t.Errorf("Description = %q, want %q", config.Description, "A complete workflow")
+		}
+		if config.Metadata["docs"] != "https://docs.example.com/full-workflow" {
+			t.Errorf("Metadata docs = %q, want documentation URL", config.Metadata["docs"])
+		}
+
+		if config.Source != "owner/repo/path@main" {
+			t.Errorf("Source = %q, want %q", config.Source, "owner/repo/path@main")
+		}
+		if config.Redirect != "owner/repo/new-path@main" {
+			t.Errorf("Redirect = %q, want %q", config.Redirect, "owner/repo/new-path@main")
+		}
+
+		if config.TrackerID != "test-tracker-123" {
+			t.Errorf("TrackerID = %q, want %q", config.TrackerID, "test-tracker-123")
+		}
+
+	})
+
+	t.Run("handles timeout-minutes as int", func(t *testing.T) {
+		frontmatter := map[string]any{
+			"timeout-minutes": 60,
+		}
+
+		config, err := ParseFrontmatterConfig(frontmatter)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+
+		if config.TimeoutMinutes == nil {
+			t.Fatal("TimeoutMinutes should not be nil")
+		}
+		if config.TimeoutMinutes.IntValue() != 60 {
+			t.Errorf("TimeoutMinutes.IntValue() = %d, want 60", config.TimeoutMinutes.IntValue())
+		}
+		if config.TimeoutMinutes.IsExpression() {
+			t.Error("TimeoutMinutes.IsExpression() should be false for an integer literal")
+		}
+	})
+
+	t.Run("handles timeout-minutes as expression string", func(t *testing.T) {
+		frontmatter := map[string]any{
+			"timeout-minutes": "${{ inputs.timeout }}",
+		}
+
+		config, err := ParseFrontmatterConfig(frontmatter)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+
+		if config.TimeoutMinutes == nil {
+			t.Fatal("TimeoutMinutes should not be nil")
+		}
+		if config.TimeoutMinutes.String() != "${{ inputs.timeout }}" {
+			t.Errorf("TimeoutMinutes.String() = %q, want %q", config.TimeoutMinutes.String(), "${{ inputs.timeout }}")
+		}
+		if !config.TimeoutMinutes.IsExpression() {
+			t.Error("TimeoutMinutes.IsExpression() should be true for an expression")
+		}
+	})
+
+	t.Run("rejects timeout-minutes as float", func(t *testing.T) {
+		frontmatter := map[string]any{
+			"timeout-minutes": 5.5,
+		}
+
+		_, err := ParseFrontmatterConfig(frontmatter)
+		if err == nil {
+			t.Error("expected error for float timeout-minutes, got nil")
+		}
+	})
+
+	t.Run("rejects timeout-minutes as free-form string", func(t *testing.T) {
+		frontmatter := map[string]any{
+			"timeout-minutes": "not-an-expression",
+		}
+
+		_, err := ParseFrontmatterConfig(frontmatter)
+		if err == nil {
+			t.Error("expected error for non-expression string timeout-minutes, got nil")
+			return
+		}
+		if !strings.Contains(err.Error(), "must be an integer or a GitHub Actions expression") {
+			t.Errorf("error message should describe the integer/expression requirement, got: %v", err)
+		}
+	})
+
+	t.Run("handles empty frontmatter", func(t *testing.T) {
+		frontmatter := map[string]any{}
+
+		config, err := ParseFrontmatterConfig(frontmatter)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+
+		if config.Name != "" {
+			t.Errorf("Name should be empty, got %q", config.Name)
+		}
+	})
+
+	t.Run("ignores network configuration owned by the network slice", func(t *testing.T) {
+		frontmatter := map[string]any{
+			"name": "network-workflow",
+			"network": map[string]any{
+				"allowed": []any{"github.com", "api.github.com"},
+				"firewall": map[string]any{
+					"enabled": true,
+				},
+			},
+		}
+
+		config, err := ParseFrontmatterConfig(frontmatter)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		assert.Equal(t, "network-workflow", config.Name)
+		assert.NotContains(t, config.ToMap(), "network")
+	})
+
+	t.Run("ignores jobs and services without duplicating in FrontmatterConfig", func(t *testing.T) {
+		frontmatter := map[string]any{
+			"name": "jobs-and-services-workflow",
+			"jobs": map[string]any{
+				"test-job": map[string]any{
+					"runs-on": "ubuntu-latest",
+					"steps": []any{
+						map[string]any{
+							"run": "echo hello",
+						},
+					},
+				},
+			},
+			"services": map[string]any{
+				"postgres": map[string]any{
+					"image": "postgres:16",
+				},
+			},
+		}
+
+		config, err := ParseFrontmatterConfig(frontmatter)
+		require.NoError(t, err)
+		require.NotNil(t, config)
+		assert.Equal(t, "jobs-and-services-workflow", config.Name)
+		reconstructed := config.ToMap()
+		assert.NotContains(t, reconstructed, "jobs")
+		assert.NotContains(t, reconstructed, "services")
+	})
+
+	t.Run("accepts valid top-level runs-on and runs-on-slim forms without duplicating in FrontmatterConfig", func(t *testing.T) {
+		for _, runsOn := range []any{
+			"ubuntu-latest",
+			[]any{"self-hosted", "linux"},
+			[]string{"self-hosted", "linux"},
+			map[string]any{"group": "arc-custom", "labels": []any{"self-hosted", "linux"}},
+			map[string]any{"group": "arc-custom", "labels": []string{"self-hosted", "linux"}},
+		} {
+			config, err := ParseFrontmatterConfig(map[string]any{
+				"runs-on":      runsOn,
+				"runs-on-slim": runsOn,
+			})
+			require.NoError(t, err)
+			reconstructed := config.ToMap()
+			assert.NotContains(t, reconstructed, "runs-on")
+			assert.NotContains(t, reconstructed, "runs-on-slim")
+		}
+	})
+
+	t.Run("rejects invalid top-level runs-on forms", func(t *testing.T) {
+		tests := []struct {
+			name        string
+			runsOn      any
+			errContains string
+		}{
+			{
+				name:        "number form",
+				runsOn:      42,
+				errContains: "expected a string, array of strings, or object",
+			},
+			{
+				name:        "array contains non-string",
+				runsOn:      []any{"self-hosted", 42},
+				errContains: "expected a string label",
+			},
+			{
+				name:        "object contains unknown key",
+				runsOn:      map[string]any{"unknown": "value"},
+				errContains: "is not supported, expected 'group' or 'labels'",
+			},
+		}
+
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				_, err := ParseFrontmatterConfig(map[string]any{
+					"runs-on": tt.runsOn,
+				})
+				require.Error(t, err)
+				require.ErrorContains(t, err, tt.errContains)
+			})
+		}
+	})
+}
+
+func TestFrontmatterConfigBackwardCompatibility(t *testing.T) {
+	// This test ensures that the new structured types work with existing
+	// frontmatter extraction patterns used throughout the codebase
+
+	t.Run("supports round-trip conversion", func(t *testing.T) {
+		originalFrontmatter := map[string]any{
+			"name":            "test-workflow",
+			"engine":          "copilot",
+			"description":     "A test workflow",
+			"tracker-id":      "test-tracker-12345678",
+			"timeout-minutes": 30,
+			"on": map[string]any{
+				"issues": map[string]any{
+					"types": []any{"opened", "labeled"},
+				},
+			},
+		}
+
+		// Parse to struct
+		config, err := ParseFrontmatterConfig(originalFrontmatter)
+		if err != nil {
+			t.Fatalf("parse error: %v", err)
+		}
+
+		// Convert back to map
+		reconstructed := config.ToMap()
+
+		// Verify key fields are preserved and engine and triggers are owned outside FrontmatterConfig.
+		if reconstructed["name"] != "test-workflow" {
+			t.Errorf("name mismatch: got %v", reconstructed["name"])
+		}
+		if _, hasEngine := reconstructed["engine"]; hasEngine {
+			t.Errorf("expected engine to be omitted from FrontmatterConfig.ToMap(), got %v", reconstructed["engine"])
+		}
+		if reconstructed["description"] != "A test workflow" {
+			t.Errorf("description mismatch: got %v", reconstructed["description"])
+		}
+		if reconstructed["tracker-id"] != "test-tracker-12345678" {
+			t.Errorf("tracker-id mismatch: got %v", reconstructed["tracker-id"])
+		}
+		if reconstructed["timeout-minutes"] != 30 {
+			t.Errorf("timeout-minutes mismatch: got %v", reconstructed["timeout-minutes"])
+		}
+
+		if _, hasOn := reconstructed["on"]; hasOn {
+			t.Errorf("expected on to be omitted from FrontmatterConfig.ToMap(), got %v", reconstructed["on"])
+		}
+	})
+
+	t.Run("round-trip preserves timeout-minutes expression", func(t *testing.T) {
+		frontmatter := map[string]any{
+			"name":            "test-workflow",
+			"engine":          "copilot",
+			"timeout-minutes": "${{ inputs.timeout }}",
+		}
+
+		config, err := ParseFrontmatterConfig(frontmatter)
+		if err != nil {
+			t.Fatalf("parse error: %v", err)
+		}
+
+		reconstructed := config.ToMap()
+
+		if reconstructed["timeout-minutes"] != "${{ inputs.timeout }}" {
+			t.Errorf("timeout-minutes expression mismatch: got %v (%T)", reconstructed["timeout-minutes"], reconstructed["timeout-minutes"])
+		}
+	})
+
+	t.Run("round-trip preserves labels", func(t *testing.T) {
+		frontmatter := map[string]any{
+			"name":   "test-workflow",
+			"engine": "copilot",
+			"labels": []any{"automation", "ci", "security"},
+		}
+
+		// Parse to struct
+		config, err := ParseFrontmatterConfig(frontmatter)
+		if err != nil {
+			t.Fatalf("parse error: %v", err)
+		}
+
+		// Convert back to map
+		reconstructed := config.ToMap()
+
+		// Verify labels are preserved
+		labels, ok := reconstructed["labels"].([]string)
+		if !ok {
+			t.Fatalf("labels should be []string, got %T", reconstructed["labels"])
+		}
+
+		if len(labels) != 3 {
+			t.Fatalf("expected 3 labels, got %d", len(labels))
+		}
+
+		expectedLabels := []string{"automation", "ci", "security"}
+		for i, expected := range expectedLabels {
+			if labels[i] != expected {
+				t.Errorf("labels[%d] = %q, want %q", i, labels[i], expected)
+			}
+		}
+	})
+
+	t.Run("preserves strongly-typed fields", func(t *testing.T) {
+		frontmatter := map[string]any{
+			"name":   "typed-workflow",
+			"labels": []any{"ci", "security"},
+		}
+
+		config, err := ParseFrontmatterConfig(frontmatter)
+		if err != nil {
+			t.Fatalf("parse error: %v", err)
+		}
+
+		assert.Equal(t, []string{"ci", "security"}, config.Labels)
+
+		// Convert back and verify they're preserved
+		reconstructed := config.ToMap()
+		assert.Equal(t, []string{"ci", "security"}, reconstructed["labels"])
+	})
+}
+
+// TestFrontmatterConfigEdgeCases tests edge cases and error handling
+func TestFrontmatterConfigEdgeCases(t *testing.T) {
+	t.Run("handles nil values gracefully", func(t *testing.T) {
+		frontmatter := map[string]any{
+			"name":    "test",
+			"network": nil,
+		}
+
+		config, err := ParseFrontmatterConfig(frontmatter)
+		if err != nil {
+			t.Fatalf("parse error: %v", err)
+		}
+
+		if config.Name != "test" {
+			t.Errorf("name should be 'test', got %s", config.Name)
+		}
+	})
+
+	t.Run("handles missing optional fields", func(t *testing.T) {
+		frontmatter := map[string]any{
+			"name": "minimal-workflow",
+		}
+
+		config, err := ParseFrontmatterConfig(frontmatter)
+		if err != nil {
+			t.Fatalf("parse error: %v", err)
+		}
+
+		assert.Equal(t, "minimal-workflow", config.Name)
+		assert.Nil(t, config.Private)
+	})
+}
+
+// TestFrontmatterConfigIntegration tests integration with existing extraction functions
+func TestFrontmatterConfigIntegration(t *testing.T) {
+	t.Run("ToMap produces compatible output for legacy code", func(t *testing.T) {
+		frontmatter := map[string]any{
+			"name":        "test-workflow",
+			"description": "A test",
+			"engine":      "copilot",
+			"network": map[string]any{
+				"allowed": []any{"github.com"},
+			},
+		}
+
+		config, err := ParseFrontmatterConfig(frontmatter)
+		if err != nil {
+			t.Fatalf("parse error: %v", err)
+		}
+
+		// Convert back to map
+		reconstructed := config.ToMap()
+
+		// Legacy code can use this map
+		if name, ok := reconstructed["name"].(string); !ok || name != "test-workflow" {
+			t.Errorf("name should be reconstructed correctly")
+		}
+		assert.NotContains(t, reconstructed, "network", "network is owned by the network slice and omitted from FrontmatterConfig.ToMap")
+	})
+}
+
+func TestParseFrontmatterConfigIgnoresCheckoutSection(t *testing.T) {
+	// checkout is decoded exclusively by the checkout feature slice rather than
+	// FrontmatterConfig.
+	for _, value := range []any{
+		false,
+		true,
+		map[string]any{"fetch-depth": 0},
+	} {
+		frontmatter := map[string]any{
+			"name":     "test-workflow",
+			"engine":   "claude",
+			"checkout": value,
+		}
+		config, err := ParseFrontmatterConfig(frontmatter)
+		require.NoError(t, err)
+		require.NotNil(t, config)
+		assert.NotContains(t, config.ToMap(), "checkout")
+	}
+}

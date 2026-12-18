@@ -1,0 +1,678 @@
+package asc
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+	"strings"
+)
+
+// AppClipAction represents App Clip experience actions.
+type AppClipAction string
+
+const (
+	AppClipActionOpen AppClipAction = "OPEN"
+	AppClipActionView AppClipAction = "VIEW"
+	AppClipActionPlay AppClipAction = "PLAY"
+)
+
+// AppClipAdvancedExperienceBusinessCategory represents business category values.
+type AppClipAdvancedExperienceBusinessCategory string
+
+const (
+	AppClipAdvancedExperienceBusinessCategoryAutomotive           AppClipAdvancedExperienceBusinessCategory = "AUTOMOTIVE"
+	AppClipAdvancedExperienceBusinessCategoryBeauty               AppClipAdvancedExperienceBusinessCategory = "BEAUTY"
+	AppClipAdvancedExperienceBusinessCategoryBikes                AppClipAdvancedExperienceBusinessCategory = "BIKES"
+	AppClipAdvancedExperienceBusinessCategoryBooks                AppClipAdvancedExperienceBusinessCategory = "BOOKS"
+	AppClipAdvancedExperienceBusinessCategoryCasino               AppClipAdvancedExperienceBusinessCategory = "CASINO"
+	AppClipAdvancedExperienceBusinessCategoryEducation            AppClipAdvancedExperienceBusinessCategory = "EDUCATION"
+	AppClipAdvancedExperienceBusinessCategoryEducationJapan       AppClipAdvancedExperienceBusinessCategory = "EDUCATION_JAPAN"
+	AppClipAdvancedExperienceBusinessCategoryEntertainment        AppClipAdvancedExperienceBusinessCategory = "ENTERTAINMENT"
+	AppClipAdvancedExperienceBusinessCategoryEVCharger            AppClipAdvancedExperienceBusinessCategory = "EV_CHARGER"
+	AppClipAdvancedExperienceBusinessCategoryFinancialUSD         AppClipAdvancedExperienceBusinessCategory = "FINANCIAL_USD"
+	AppClipAdvancedExperienceBusinessCategoryFinancialCNY         AppClipAdvancedExperienceBusinessCategory = "FINANCIAL_CNY"
+	AppClipAdvancedExperienceBusinessCategoryFinancialGBP         AppClipAdvancedExperienceBusinessCategory = "FINANCIAL_GBP"
+	AppClipAdvancedExperienceBusinessCategoryFinancialJPY         AppClipAdvancedExperienceBusinessCategory = "FINANCIAL_JPY"
+	AppClipAdvancedExperienceBusinessCategoryFinancialEUR         AppClipAdvancedExperienceBusinessCategory = "FINANCIAL_EUR"
+	AppClipAdvancedExperienceBusinessCategoryFitness              AppClipAdvancedExperienceBusinessCategory = "FITNESS"
+	AppClipAdvancedExperienceBusinessCategoryFoodAndDrink         AppClipAdvancedExperienceBusinessCategory = "FOOD_AND_DRINK"
+	AppClipAdvancedExperienceBusinessCategoryGas                  AppClipAdvancedExperienceBusinessCategory = "GAS"
+	AppClipAdvancedExperienceBusinessCategoryGrocery              AppClipAdvancedExperienceBusinessCategory = "GROCERY"
+	AppClipAdvancedExperienceBusinessCategoryHealthAndMedical     AppClipAdvancedExperienceBusinessCategory = "HEALTH_AND_MEDICAL"
+	AppClipAdvancedExperienceBusinessCategoryHotelAndTravel       AppClipAdvancedExperienceBusinessCategory = "HOTEL_AND_TRAVEL"
+	AppClipAdvancedExperienceBusinessCategoryMusic                AppClipAdvancedExperienceBusinessCategory = "MUSIC"
+	AppClipAdvancedExperienceBusinessCategoryParking              AppClipAdvancedExperienceBusinessCategory = "PARKING"
+	AppClipAdvancedExperienceBusinessCategoryPetServices          AppClipAdvancedExperienceBusinessCategory = "PET_SERVICES"
+	AppClipAdvancedExperienceBusinessCategoryProfessionalServices AppClipAdvancedExperienceBusinessCategory = "PROFESSIONAL_SERVICES"
+	AppClipAdvancedExperienceBusinessCategoryShopping             AppClipAdvancedExperienceBusinessCategory = "SHOPPING"
+	AppClipAdvancedExperienceBusinessCategoryTicketing            AppClipAdvancedExperienceBusinessCategory = "TICKETING"
+	AppClipAdvancedExperienceBusinessCategoryTransit              AppClipAdvancedExperienceBusinessCategory = "TRANSIT"
+)
+
+// AppClipAdvancedExperienceLanguage represents default language values.
+type AppClipAdvancedExperienceLanguage string
+
+const (
+	AppClipAdvancedExperienceLanguageAR AppClipAdvancedExperienceLanguage = "AR"
+	AppClipAdvancedExperienceLanguageCA AppClipAdvancedExperienceLanguage = "CA"
+	AppClipAdvancedExperienceLanguageCS AppClipAdvancedExperienceLanguage = "CS"
+	AppClipAdvancedExperienceLanguageDA AppClipAdvancedExperienceLanguage = "DA"
+	AppClipAdvancedExperienceLanguageDE AppClipAdvancedExperienceLanguage = "DE"
+	AppClipAdvancedExperienceLanguageEL AppClipAdvancedExperienceLanguage = "EL"
+	AppClipAdvancedExperienceLanguageEN AppClipAdvancedExperienceLanguage = "EN"
+	AppClipAdvancedExperienceLanguageES AppClipAdvancedExperienceLanguage = "ES"
+	AppClipAdvancedExperienceLanguageFI AppClipAdvancedExperienceLanguage = "FI"
+	AppClipAdvancedExperienceLanguageFR AppClipAdvancedExperienceLanguage = "FR"
+	AppClipAdvancedExperienceLanguageHE AppClipAdvancedExperienceLanguage = "HE"
+	AppClipAdvancedExperienceLanguageHI AppClipAdvancedExperienceLanguage = "HI"
+	AppClipAdvancedExperienceLanguageHR AppClipAdvancedExperienceLanguage = "HR"
+	AppClipAdvancedExperienceLanguageHU AppClipAdvancedExperienceLanguage = "HU"
+	AppClipAdvancedExperienceLanguageID AppClipAdvancedExperienceLanguage = "ID"
+	AppClipAdvancedExperienceLanguageIT AppClipAdvancedExperienceLanguage = "IT"
+	AppClipAdvancedExperienceLanguageJA AppClipAdvancedExperienceLanguage = "JA"
+	AppClipAdvancedExperienceLanguageKO AppClipAdvancedExperienceLanguage = "KO"
+	AppClipAdvancedExperienceLanguageMS AppClipAdvancedExperienceLanguage = "MS"
+	AppClipAdvancedExperienceLanguageNL AppClipAdvancedExperienceLanguage = "NL"
+	AppClipAdvancedExperienceLanguageNO AppClipAdvancedExperienceLanguage = "NO"
+	AppClipAdvancedExperienceLanguagePL AppClipAdvancedExperienceLanguage = "PL"
+	AppClipAdvancedExperienceLanguagePT AppClipAdvancedExperienceLanguage = "PT"
+	AppClipAdvancedExperienceLanguageRO AppClipAdvancedExperienceLanguage = "RO"
+	AppClipAdvancedExperienceLanguageRU AppClipAdvancedExperienceLanguage = "RU"
+	AppClipAdvancedExperienceLanguageSK AppClipAdvancedExperienceLanguage = "SK"
+	AppClipAdvancedExperienceLanguageSV AppClipAdvancedExperienceLanguage = "SV"
+	AppClipAdvancedExperienceLanguageTH AppClipAdvancedExperienceLanguage = "TH"
+	AppClipAdvancedExperienceLanguageTR AppClipAdvancedExperienceLanguage = "TR"
+	AppClipAdvancedExperienceLanguageUK AppClipAdvancedExperienceLanguage = "UK"
+	AppClipAdvancedExperienceLanguageVI AppClipAdvancedExperienceLanguage = "VI"
+	AppClipAdvancedExperienceLanguageZH AppClipAdvancedExperienceLanguage = "ZH"
+)
+
+// AppClipAdvancedExperienceAttributes describes advanced experience attributes.
+type AppClipAdvancedExperienceAttributes struct {
+	Link string `json:"link,omitempty"`
+	// Apple defines version as an integer; retain string responses and exact JSON values too.
+	Version          json.RawMessage                           `json:"version,omitempty"`
+	Status           string                                    `json:"status,omitempty"`
+	Action           AppClipAction                             `json:"action,omitempty"`
+	IsPoweredBy      bool                                      `json:"isPoweredBy,omitempty"`
+	Place            json.RawMessage                           `json:"place,omitempty"`
+	PlaceStatus      string                                    `json:"placeStatus,omitempty"`
+	BusinessCategory AppClipAdvancedExperienceBusinessCategory `json:"businessCategory,omitempty"`
+	DefaultLanguage  AppClipAdvancedExperienceLanguage         `json:"defaultLanguage,omitempty"`
+}
+
+// AppClipAdvancedExperienceImageAttributes describes advanced experience image attributes.
+type AppClipAdvancedExperienceImageAttributes struct {
+	FileSize           int64               `json:"fileSize,omitempty"`
+	FileName           string              `json:"fileName,omitempty"`
+	SourceFileChecksum string              `json:"sourceFileChecksum,omitempty"`
+	ImageAsset         *ImageAsset         `json:"imageAsset,omitempty"`
+	UploadOperations   []UploadOperation   `json:"uploadOperations,omitempty"`
+	AssetDeliveryState *AssetDeliveryState `json:"assetDeliveryState,omitempty"`
+}
+
+// AppClipHeaderImageAttributes describes header image attributes.
+type AppClipHeaderImageAttributes struct {
+	FileSize           int64               `json:"fileSize,omitempty"`
+	FileName           string              `json:"fileName,omitempty"`
+	SourceFileChecksum string              `json:"sourceFileChecksum,omitempty"`
+	ImageAsset         *ImageAsset         `json:"imageAsset,omitempty"`
+	UploadOperations   []UploadOperation   `json:"uploadOperations,omitempty"`
+	AssetDeliveryState *AssetDeliveryState `json:"assetDeliveryState,omitempty"`
+}
+
+// AppClipAdvancedExperienceCreateAttributes describes advanced experience create attributes.
+type AppClipAdvancedExperienceCreateAttributes struct {
+	Link             string                                     `json:"link"`
+	DefaultLanguage  AppClipAdvancedExperienceLanguage          `json:"defaultLanguage"`
+	IsPoweredBy      bool                                       `json:"isPoweredBy"`
+	Action           *AppClipAction                             `json:"action,omitempty"`
+	BusinessCategory *AppClipAdvancedExperienceBusinessCategory `json:"businessCategory,omitempty"`
+	Place            json.RawMessage                            `json:"place,omitempty"`
+}
+
+// AppClipAdvancedExperienceUpdateAttributes describes advanced experience update attributes.
+type AppClipAdvancedExperienceUpdateAttributes struct {
+	Action           *AppClipAction                             `json:"action,omitempty"`
+	IsPoweredBy      *bool                                      `json:"isPoweredBy,omitempty"`
+	Place            json.RawMessage                            `json:"place,omitempty"`
+	BusinessCategory *AppClipAdvancedExperienceBusinessCategory `json:"businessCategory,omitempty"`
+	DefaultLanguage  *AppClipAdvancedExperienceLanguage         `json:"defaultLanguage,omitempty"`
+	Removed          *bool                                      `json:"removed,omitempty"`
+}
+
+// AppClipAdvancedExperienceImageCreateAttributes describes image create attributes.
+type AppClipAdvancedExperienceImageCreateAttributes struct {
+	FileSize int64  `json:"fileSize"`
+	FileName string `json:"fileName"`
+}
+
+// AppClipAdvancedExperienceLocalizationCreateAttributes describes inline localization attributes.
+type AppClipAdvancedExperienceLocalizationCreateAttributes struct {
+	Language AppClipAdvancedExperienceLanguage `json:"language"`
+	Title    string                            `json:"title"`
+	Subtitle string                            `json:"subtitle,omitempty"`
+}
+
+// AppClipHeaderImageCreateAttributes describes header image create attributes.
+type AppClipHeaderImageCreateAttributes struct {
+	FileSize int64  `json:"fileSize"`
+	FileName string `json:"fileName"`
+}
+
+// AppClipDefaultExperienceLocalizationRelationships describes localization relationships.
+type AppClipDefaultExperienceLocalizationRelationships struct {
+	AppClipDefaultExperience *Relationship `json:"appClipDefaultExperience,omitempty"`
+	AppClipHeaderImage       *Relationship `json:"appClipHeaderImage,omitempty"`
+}
+
+// AppClipHeaderImageRelationships describes header image relationships.
+type AppClipHeaderImageRelationships struct {
+	AppClipDefaultExperienceLocalization *Relationship `json:"appClipDefaultExperienceLocalization,omitempty"`
+}
+
+// AppClipAppStoreReviewDetailRelationships describes review detail relationships.
+type AppClipAppStoreReviewDetailRelationships struct {
+	AppClipDefaultExperience *Relationship `json:"appClipDefaultExperience,omitempty"`
+}
+
+// AppClipAdvancedExperienceCreateRequest is the create request payload.
+type AppClipAdvancedExperienceCreateRequest struct {
+	Data     AppClipAdvancedExperienceCreateData                 `json:"data"`
+	Included []AppClipAdvancedExperienceLocalizationInlineCreate `json:"included,omitempty"`
+}
+
+// AppClipAdvancedExperienceLocalizationInlineCreate describes an inline localization resource.
+type AppClipAdvancedExperienceLocalizationInlineCreate struct {
+	Type       ResourceType                                          `json:"type"`
+	ID         string                                                `json:"id,omitempty"`
+	Attributes AppClipAdvancedExperienceLocalizationCreateAttributes `json:"attributes"`
+}
+
+// BetaAppClipInvocationLocalizationInlineCreate describes an inline localization create payload.
+type BetaAppClipInvocationLocalizationInlineCreate struct {
+	Type          ResourceType                                      `json:"type"`
+	ID            string                                            `json:"id,omitempty"`
+	Attributes    BetaAppClipInvocationLocalizationCreateAttributes `json:"attributes"`
+	Relationships *BetaAppClipInvocationLocalizationRelationships   `json:"relationships,omitempty"`
+}
+
+// BetaAppClipInvocationRelationships describes invocation relationships.
+type BetaAppClipInvocationRelationships struct {
+	BuildBundle                        *Relationship     `json:"buildBundle,omitempty"`
+	BetaAppClipInvocationLocalizations *RelationshipList `json:"betaAppClipInvocationLocalizations,omitempty"`
+}
+
+// BetaAppClipInvocationLocalizationRelationships describes localization relationships.
+type BetaAppClipInvocationLocalizationRelationships struct {
+	BetaAppClipInvocation *Relationship `json:"betaAppClipInvocation,omitempty"`
+}
+
+// BetaAppClipInvocationCreateRequest is the create request payload.
+type BetaAppClipInvocationCreateRequest struct {
+	Data     BetaAppClipInvocationCreateData                 `json:"data"`
+	Included []BetaAppClipInvocationLocalizationInlineCreate `json:"included,omitempty"`
+}
+
+// Response aliases.
+type (
+	AppClipsResponse                              = Response[AppClipAttributes]
+	AppClipResponse                               = SingleResponse[AppClipAttributes]
+	AppClipDefaultExperiencesResponse             = Response[AppClipDefaultExperienceAttributes]
+	AppClipDefaultExperienceResponse              = SingleResponse[AppClipDefaultExperienceAttributes]
+	AppClipDefaultExperienceLocalizationsResponse = Response[AppClipDefaultExperienceLocalizationAttributes]
+	AppClipDefaultExperienceLocalizationResponse  = SingleResponse[AppClipDefaultExperienceLocalizationAttributes]
+	AppClipDefaultExperiencesLinkagesResponse     = LinkagesResponse
+	AppClipAdvancedExperiencesResponse            = Response[AppClipAdvancedExperienceAttributes]
+	AppClipAdvancedExperienceResponse             = SingleResponse[AppClipAdvancedExperienceAttributes]
+	AppClipAdvancedExperiencesLinkagesResponse    = LinkagesResponse
+	AppClipAdvancedExperienceImageResponse        = SingleResponse[AppClipAdvancedExperienceImageAttributes]
+	AppClipHeaderImageResponse                    = SingleResponse[AppClipHeaderImageAttributes]
+	AppClipAppStoreReviewDetailResponse           = SingleResponse[AppClipAppStoreReviewDetailAttributes]
+	BetaAppClipInvocationResponse                 = SingleResponse[BetaAppClipInvocationAttributes]
+	BetaAppClipInvocationLocalizationsResponse    = Response[BetaAppClipInvocationLocalizationAttributes]
+	BetaAppClipInvocationLocalizationResponse     = SingleResponse[BetaAppClipInvocationLocalizationAttributes]
+)
+
+// AppClipDefaultExperienceAppClipAppStoreReviewDetailLinkageResponse is the response for review detail relationships.
+type AppClipDefaultExperienceAppClipAppStoreReviewDetailLinkageResponse struct {
+	Data  ResourceData `json:"data"`
+	Links Links        `json:"links"`
+}
+
+// AppClipDefaultExperienceReleaseWithAppStoreVersionLinkageResponse is the response for release relationship.
+type AppClipDefaultExperienceReleaseWithAppStoreVersionLinkageResponse struct {
+	Data  ResourceData `json:"data"`
+	Links Links        `json:"links"`
+}
+
+// AppClipDefaultExperienceLocalizationAppClipHeaderImageLinkageResponse is the response for header image relationships.
+type AppClipDefaultExperienceLocalizationAppClipHeaderImageLinkageResponse struct {
+	Data  ResourceData `json:"data"`
+	Links Links        `json:"links"`
+}
+
+// AppClipAdvancedExperienceImageUploadResult represents upload results.
+type AppClipAdvancedExperienceImageUploadResult struct {
+	ID                 string `json:"id"`
+	ExperienceID       string `json:"experienceId,omitempty"`
+	FileName           string `json:"fileName"`
+	FileSize           int64  `json:"fileSize"`
+	AssetDeliveryState string `json:"assetDeliveryState,omitempty"`
+	Uploaded           bool   `json:"uploaded"`
+}
+
+// AppClipHeaderImageUploadResult represents header image upload results.
+type AppClipHeaderImageUploadResult struct {
+	ID                 string `json:"id"`
+	LocalizationID     string `json:"localizationId"`
+	FileName           string `json:"fileName"`
+	FileSize           int64  `json:"fileSize"`
+	AssetDeliveryState string `json:"assetDeliveryState,omitempty"`
+	Uploaded           bool   `json:"uploaded"`
+}
+
+// AppClipAdvancedExperienceRemoveResult represents advanced experience removal.
+type AppClipAdvancedExperienceRemoveResult struct {
+	ID      string `json:"id"`
+	Removed bool   `json:"removed"`
+}
+
+// CreateAppClipAdvancedExperience creates an advanced experience.
+func (c *Client) CreateAppClipAdvancedExperience(ctx context.Context, appClipID string, attrs AppClipAdvancedExperienceCreateAttributes, headerImageID string, localizationIDs []string, inlineLocalizations []AppClipAdvancedExperienceLocalizationCreateAttributes) (*AppClipAdvancedExperienceResponse, error) {
+	appClipID = strings.TrimSpace(appClipID)
+	if appClipID == "" {
+		return nil, fmt.Errorf("appClipID is required")
+	}
+
+	headerImageID = strings.TrimSpace(headerImageID)
+	if headerImageID == "" {
+		return nil, fmt.Errorf("headerImageID is required")
+	}
+
+	localizations := make([]ResourceData, 0, len(localizationIDs)+len(inlineLocalizations))
+	for _, id := range localizationIDs {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		localizations = append(localizations, ResourceData{
+			Type: ResourceTypeAppClipAdvancedExperienceLocalizations,
+			ID:   id,
+		})
+	}
+
+	included := make([]AppClipAdvancedExperienceLocalizationInlineCreate, 0, len(inlineLocalizations))
+	for i, localization := range inlineLocalizations {
+		language := AppClipAdvancedExperienceLanguage(strings.TrimSpace(string(localization.Language)))
+		if language == "" {
+			return nil, fmt.Errorf("inline localization %d: language is required", i+1)
+		}
+		title := strings.TrimSpace(localization.Title)
+		if title == "" {
+			return nil, fmt.Errorf("inline localization %d: title is required", i+1)
+		}
+
+		localID := fmt.Sprintf("${localization-%d}", i+1)
+		localizations = append(localizations, ResourceData{
+			Type: ResourceTypeAppClipAdvancedExperienceLocalizations,
+			ID:   localID,
+		})
+		included = append(included, AppClipAdvancedExperienceLocalizationInlineCreate{
+			Type: ResourceTypeAppClipAdvancedExperienceLocalizations,
+			ID:   localID,
+			Attributes: AppClipAdvancedExperienceLocalizationCreateAttributes{
+				Language: language,
+				Title:    title,
+				Subtitle: strings.TrimSpace(localization.Subtitle),
+			},
+		})
+	}
+	if len(localizations) == 0 {
+		return nil, fmt.Errorf("at least one localization is required")
+	}
+
+	payload := AppClipAdvancedExperienceCreateRequest{
+		Data: AppClipAdvancedExperienceCreateData{
+			Type:       ResourceTypeAppClipAdvancedExperiences,
+			Attributes: attrs,
+			Relationships: AppClipAdvancedExperienceCreateRelationships{
+				AppClip: Relationship{Data: ResourceData{
+					Type: ResourceTypeAppClips,
+					ID:   appClipID,
+				}},
+				HeaderImage: Relationship{Data: ResourceData{
+					Type: ResourceTypeAppClipAdvancedExperienceImages,
+					ID:   headerImageID,
+				}},
+				Localizations: RelationshipList{Data: localizations},
+			},
+		},
+		Included: included,
+	}
+
+	return sendJSON[AppClipAdvancedExperienceResponse](ctx, c, writeRequest{Method: http.MethodPost, Path: "/v1/appClipAdvancedExperiences", Payload: payload})
+}
+
+// UpdateAppClipAdvancedExperience updates an advanced experience.
+func (c *Client) UpdateAppClipAdvancedExperience(ctx context.Context, experienceID string, attrs *AppClipAdvancedExperienceUpdateAttributes, appClipID string, headerImageID string, localizationIDs []string) (*AppClipAdvancedExperienceResponse, error) {
+	experienceID = strings.TrimSpace(experienceID)
+	if experienceID == "" {
+		return nil, fmt.Errorf("experienceID is required")
+	}
+
+	var relationships *AppClipAdvancedExperienceRelationships
+	appClipID = strings.TrimSpace(appClipID)
+	if appClipID != "" {
+		if relationships == nil {
+			relationships = &AppClipAdvancedExperienceRelationships{}
+		}
+		relationships.AppClip = &Relationship{
+			Data: ResourceData{
+				Type: ResourceTypeAppClips,
+				ID:   appClipID,
+			},
+		}
+	}
+	headerImageID = strings.TrimSpace(headerImageID)
+	if headerImageID != "" {
+		if relationships == nil {
+			relationships = &AppClipAdvancedExperienceRelationships{}
+		}
+		relationships.HeaderImage = &Relationship{
+			Data: ResourceData{
+				Type: ResourceTypeAppClipAdvancedExperienceImages,
+				ID:   headerImageID,
+			},
+		}
+	}
+	if len(localizationIDs) > 0 {
+		list := make([]ResourceData, 0, len(localizationIDs))
+		for _, id := range localizationIDs {
+			id = strings.TrimSpace(id)
+			if id == "" {
+				continue
+			}
+			list = append(list, ResourceData{
+				Type: ResourceTypeAppClipAdvancedExperienceLocalizations,
+				ID:   id,
+			})
+		}
+		if len(list) > 0 {
+			if relationships == nil {
+				relationships = &AppClipAdvancedExperienceRelationships{}
+			}
+			relationships.Localizations = &RelationshipList{Data: list}
+		}
+	}
+
+	payload := AppClipAdvancedExperienceUpdateRequest{
+		Data: AppClipAdvancedExperienceUpdateData{
+			Type:          ResourceTypeAppClipAdvancedExperiences,
+			ID:            experienceID,
+			Attributes:    attrs,
+			Relationships: relationships,
+		},
+	}
+
+	return sendJSON[AppClipAdvancedExperienceResponse](ctx, c, writeRequest{Method: http.MethodPatch, Path: fmt.Sprintf("/v1/appClipAdvancedExperiences/%s", experienceID), Payload: payload})
+}
+
+// DeleteAppClipAdvancedExperience removes an advanced experience by ID.
+func (c *Client) DeleteAppClipAdvancedExperience(ctx context.Context, experienceID string) error {
+	experienceID = strings.TrimSpace(experienceID)
+	if experienceID == "" {
+		return fmt.Errorf("experienceID is required")
+	}
+	removed := true
+	_, err := c.UpdateAppClipAdvancedExperience(ctx, experienceID, &AppClipAdvancedExperienceUpdateAttributes{
+		Removed: &removed,
+	}, "", "", nil)
+	return err
+}
+
+// UploadAppClipAdvancedExperienceImage performs the full upload flow for an image.
+func (c *Client) UploadAppClipAdvancedExperienceImage(ctx context.Context, filePath string) (*AppClipAdvancedExperienceImageUploadResult, error) {
+	if err := ValidateImageFile(filePath); err != nil {
+		return nil, fmt.Errorf("invalid image file: %w", err)
+	}
+
+	info, err := os.Stat(filePath)
+	if err != nil {
+		return nil, fmt.Errorf("stat file: %w", err)
+	}
+	fileName := info.Name()
+	fileSize := info.Size()
+
+	checksum, err := ComputeFileChecksum(filePath, ChecksumAlgorithmMD5)
+	if err != nil {
+		return nil, fmt.Errorf("compute checksum: %w", err)
+	}
+
+	reservation, err := c.CreateAppClipAdvancedExperienceImage(ctx, fileName, fileSize)
+	if err != nil {
+		return nil, fmt.Errorf("failed to reserve image upload: %w", err)
+	}
+
+	imageID := reservation.Data.ID
+	operations := reservation.Data.Attributes.UploadOperations
+	if len(operations) == 0 {
+		return nil, fmt.Errorf("no upload operations returned from API")
+	}
+
+	if err := UploadAsset(ctx, filePath, operations); err != nil {
+		return nil, fmt.Errorf("failed to upload image: %w", err)
+	}
+
+	committed, err := c.UpdateAppClipAdvancedExperienceImage(ctx, imageID, true, checksum.Hash)
+	if err != nil {
+		committed = readCommittedAppClipImage(ctx, err, ResourceTypeAppClipAdvancedExperienceImages, imageID, checksum.Hash, c.GetAppClipAdvancedExperienceImage,
+			func(a AppClipAdvancedExperienceImageAttributes) (string, *AssetDeliveryState) {
+				return a.SourceFileChecksum, a.AssetDeliveryState
+			})
+		if committed == nil {
+			return nil, fmt.Errorf("failed to commit image upload: %w", err)
+		}
+	}
+
+	state := ""
+	if committed.Data.Attributes.AssetDeliveryState != nil {
+		state = committed.Data.Attributes.AssetDeliveryState.State
+	}
+
+	return &AppClipAdvancedExperienceImageUploadResult{
+		ID:                 committed.Data.ID,
+		FileName:           fileName,
+		FileSize:           fileSize,
+		AssetDeliveryState: state,
+		Uploaded:           true,
+	}, nil
+}
+
+// readCommittedAppClipImage reads an image back after a commit that may have
+// been applied, returning it only when its upload is confirmed.
+func readCommittedAppClipImage[A any](ctx context.Context, commitErr error, resourceType ResourceType, id, checksum string,
+	get func(context.Context, string) (*SingleResponse[A], error), delivery func(A) (string, *AssetDeliveryState),
+) *SingleResponse[A] {
+	if !UploadCommitMayHaveApplied(ctx, commitErr) {
+		return nil
+	}
+	current, err := get(ctx, id)
+	if err != nil || current.Data.ID != id || current.Data.Type != resourceType {
+		return nil
+	}
+	remoteChecksum, state := delivery(current.Data.Attributes)
+	if state == nil || (remoteChecksum != "" && !strings.EqualFold(remoteChecksum, checksum)) {
+		return nil
+	}
+	switch strings.ToUpper(strings.TrimSpace(state.State)) {
+	case "UPLOAD_COMPLETE", "COMPLETE":
+		return current
+	}
+	return nil
+}
+
+// UploadAppClipHeaderImage performs the full upload flow for a header image.
+func (c *Client) UploadAppClipHeaderImage(ctx context.Context, localizationID string, filePath string) (*AppClipHeaderImageUploadResult, error) {
+	if err := ValidateImageFile(filePath); err != nil {
+		return nil, fmt.Errorf("invalid image file: %w", err)
+	}
+
+	info, err := os.Stat(filePath)
+	if err != nil {
+		return nil, fmt.Errorf("stat file: %w", err)
+	}
+	fileName := info.Name()
+	fileSize := info.Size()
+
+	checksum, err := ComputeFileChecksum(filePath, ChecksumAlgorithmMD5)
+	if err != nil {
+		return nil, fmt.Errorf("compute checksum: %w", err)
+	}
+
+	reservation, err := c.CreateAppClipHeaderImage(ctx, localizationID, fileName, fileSize)
+	if err != nil {
+		return nil, fmt.Errorf("failed to reserve image upload: %w", err)
+	}
+
+	imageID := reservation.Data.ID
+	operations := reservation.Data.Attributes.UploadOperations
+	if len(operations) == 0 {
+		return nil, fmt.Errorf("no upload operations returned from API")
+	}
+
+	if err := UploadAsset(ctx, filePath, operations); err != nil {
+		return nil, fmt.Errorf("failed to upload image: %w", err)
+	}
+
+	committed, err := c.UpdateAppClipHeaderImage(ctx, imageID, true, checksum.Hash)
+	if err != nil {
+		committed = readCommittedAppClipImage(ctx, err, ResourceTypeAppClipHeaderImages, imageID, checksum.Hash, c.GetAppClipHeaderImage,
+			func(a AppClipHeaderImageAttributes) (string, *AssetDeliveryState) {
+				return a.SourceFileChecksum, a.AssetDeliveryState
+			})
+		if committed == nil {
+			return nil, fmt.Errorf("failed to commit image upload: %w", err)
+		}
+	}
+
+	state := ""
+	if committed.Data.Attributes.AssetDeliveryState != nil {
+		state = committed.Data.Attributes.AssetDeliveryState.State
+	}
+
+	return &AppClipHeaderImageUploadResult{
+		ID:                 committed.Data.ID,
+		LocalizationID:     localizationID,
+		FileName:           fileName,
+		FileSize:           fileSize,
+		AssetDeliveryState: state,
+		Uploaded:           true,
+	}, nil
+}
+
+// CreateBetaAppClipInvocation creates a beta App Clip invocation.
+func (c *Client) CreateBetaAppClipInvocation(ctx context.Context, buildBundleID string, attrs BetaAppClipInvocationCreateAttributes, localizationIDs []string, inlineLocalizations []BetaAppClipInvocationLocalizationCreateAttributes) (*BetaAppClipInvocationResponse, error) {
+	buildBundleID = strings.TrimSpace(buildBundleID)
+	if buildBundleID == "" {
+		return nil, fmt.Errorf("buildBundleID is required")
+	}
+
+	relationships := &BetaAppClipInvocationRelationships{
+		BuildBundle: &Relationship{
+			Data: ResourceData{
+				Type: ResourceTypeBuildBundles,
+				ID:   buildBundleID,
+			},
+		},
+	}
+
+	localizationData := make([]ResourceData, 0, len(localizationIDs)+len(inlineLocalizations))
+	for _, id := range localizationIDs {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		localizationData = append(localizationData, ResourceData{
+			Type: ResourceTypeBetaAppClipInvocationLocalizations,
+			ID:   id,
+		})
+	}
+
+	included := make([]BetaAppClipInvocationLocalizationInlineCreate, 0, len(inlineLocalizations))
+	for idx, localization := range inlineLocalizations {
+		localeValue := strings.TrimSpace(localization.Locale)
+		titleValue := strings.TrimSpace(localization.Title)
+		if localeValue == "" {
+			return nil, fmt.Errorf("inline localization %d: locale is required", idx+1)
+		}
+		if titleValue == "" {
+			return nil, fmt.Errorf("inline localization %d: title is required", idx+1)
+		}
+
+		resourceID := fmt.Sprintf("${localization-%d}", idx+1)
+		localizationData = append(localizationData, ResourceData{
+			Type: ResourceTypeBetaAppClipInvocationLocalizations,
+			ID:   resourceID,
+		})
+		included = append(included, BetaAppClipInvocationLocalizationInlineCreate{
+			Type: ResourceTypeBetaAppClipInvocationLocalizations,
+			ID:   resourceID,
+			Attributes: BetaAppClipInvocationLocalizationCreateAttributes{
+				Locale: localeValue,
+				Title:  titleValue,
+			},
+		})
+	}
+
+	if len(localizationData) == 0 {
+		return nil, fmt.Errorf("at least one localization is required")
+	}
+	relationships.BetaAppClipInvocationLocalizations = &RelationshipList{Data: localizationData}
+
+	payload := BetaAppClipInvocationCreateRequest{
+		Data: BetaAppClipInvocationCreateData{
+			Type:          ResourceTypeBetaAppClipInvocations,
+			Attributes:    attrs,
+			Relationships: relationships,
+		},
+	}
+	if len(included) > 0 {
+		payload.Included = included
+	}
+
+	return sendJSON[BetaAppClipInvocationResponse](ctx, c, writeRequest{Method: http.MethodPost, Path: "/v1/betaAppClipInvocations", Payload: payload})
+}
+
+// GetBetaAppClipInvocationLocalizations retrieves localizations via the invocation include.
+func (c *Client) GetBetaAppClipInvocationLocalizations(ctx context.Context, invocationID string, limit int) (*BetaAppClipInvocationLocalizationsResponse, error) {
+	opts := []BetaAppClipInvocationOption{
+		WithBetaAppClipInvocationInclude([]string{"betaAppClipInvocationLocalizations"}),
+	}
+	if limit > 0 {
+		opts = append(opts, WithBetaAppClipInvocationLocalizationsLimit(limit))
+	}
+
+	invocation, err := c.GetBetaAppClipInvocation(ctx, invocationID, opts...)
+	if err != nil {
+		return nil, err
+	}
+
+	resp := &BetaAppClipInvocationLocalizationsResponse{
+		Links: Links{},
+		Data:  []Resource[BetaAppClipInvocationLocalizationAttributes]{},
+	}
+	if len(invocation.Included) == 0 {
+		return resp, nil
+	}
+
+	var included []Resource[BetaAppClipInvocationLocalizationAttributes]
+	if err := json.Unmarshal(invocation.Included, &included); err != nil {
+		return nil, fmt.Errorf("failed to parse included localizations: %w", err)
+	}
+	resp.Data = included
+
+	return resp, nil
+}
