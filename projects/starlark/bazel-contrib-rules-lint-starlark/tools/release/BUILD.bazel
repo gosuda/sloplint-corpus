@@ -1,0 +1,39 @@
+load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
+load(":release.bzl", "multi_platform_go_binaries")
+
+multi_platform_go_binaries(
+    name = "sarif_parser",
+    embed = ["//tools/sarif/cmd/sarif:sarif_lib"],
+    tags = ["manual"],
+)
+
+multi_platform_go_binaries(
+    name = "gopackagesdriver",
+    embed = ["//lint/private/gopackagesdriver_static:gopackagesdriver_static_lib"],
+    tags = ["manual"],
+)
+
+sh_binary(
+    name = "copy_release_artifacts",
+    srcs = ["copy_release_artifacts.sh"],
+    args = [
+        "$(rlocationpaths //tools/release:sarif_parser)",
+        "$(rlocationpaths //tools/release:gopackagesdriver)",
+    ],
+    data = [
+        "//tools/release:gopackagesdriver",
+        "//tools/release:sarif_parser",
+    ],
+    tags = ["manual"],
+    deps = ["@bazel_tools//tools/bash/runfiles"],
+)
+
+# Broken: missing bzl_library targets for Starlark module(s) @@rules_cc+//cc:find_cc_toolchain.bzl
+# bzl_library(
+#     name = "release",
+#     srcs = ["release.bzl"],
+#     visibility = ["//visibility:public"],
+#     deps = [
+#         "@io_bazel_rules_go//go:def",
+#     ],
+# )

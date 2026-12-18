@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/bazel-contrib/rules_lint
+rev: f6837ce20af443c6fde28da3b569cfff43d65ba1
+retrieved: 2026-12-18
+spdx: Apache-2.0
+subset: MODULE.bazel, format/BUILD.bazel, format/defs.bzl, format/extensions.bzl, format/private/BUILD.bazel, format/private/formatter_binary.bzl, format/test/BUILD.bazel, format/test/format_test_attrs_test.bzl, lint/BUILD.bazel, lint/bandit.bzl, lint/buf.bzl, lint/buildifier.bzl, lint/checkstyle.bzl, lint/clang_tidy.bzl, lint/clippy.bzl, lint/eslint.bzl, lint/flake8.bzl, lint/golangci_lint.bzl, lint/js/BUILD.bazel, lint/keep-sorted/BUILD.bazel, lint/keep_sorted.bzl, lint/ktlint.bzl, lint/lint_test.bzl, lint/oxlint.bzl, lint/pmd.bzl, lint/private/BUILD.bazel, lint/private/clang_tidy_flags.bzl, lint/private/gcc_includes.bzl, lint/private/gopackagesdriver_static/BUILD.bazel, lint/private/js_linter_inputs.bzl, lint/private/lint_aspect.bzl, lint/private/machine_report_testing.bzl, lint/private/macos_sdk.bzl, lint/private/patcher_action.bzl, lint/private/patcher_binary.bzl, lint/private/patcher_run.bzl, lint/ps_script_analyzer.bzl, lint/pydoclint.bzl, lint/pylint.bzl, lint/qmllint.bzl, lint/rubocop.bzl, lint/rules_rust/BUILD.bazel, lint/rules_rust/MODULE.bazel, lint/rules_rust/clippy.bzl, lint/rust/BUILD.bazel, lint/scalafix.bzl, lint/shellcheck.bzl, lint/spotbugs.bzl, lint/standardrb.bzl, lint/stylelint.bzl, lint/taplo.bzl, lint/test/BUILD.bazel, lint/test/clang_tidy_flags_test.bzl, lint/test/cppcheck_args_test.bzl, lint/test/gcc_includes_test.bzl, lint/test/lint_test_no_report_test.bzl, lint/test/lint_test_xml.bzl, lint/test/macos_sdk_test.bzl, lint/test/patcher_env_test.bzl, lint/test/ruff_fix_test.bzl, lint/ty.bzl, lint/vale.bzl, lint/vale_versions.bzl, lint/yamllint.bzl, tools/integrity.bzl, tools/release/BUILD.bazel, tools/release/release.bzl, tools/sarif/BUILD.bazel, tools/sarif/cmd/sarif/BUILD.bazel, tools/toolchains/register.bzl, tools/version.bzl
+added_by: sloplint-corpus
+reason: bazel-contrib/rules_lint starlark source for syntax and diagnostic coverage
+modifications: unmodified subset copy

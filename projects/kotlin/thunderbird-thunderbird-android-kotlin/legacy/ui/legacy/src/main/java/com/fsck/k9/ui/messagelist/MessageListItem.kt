@@ -1,0 +1,35 @@
+package com.fsck.k9.ui.messagelist
+
+import androidx.annotation.ColorInt
+import app.k9mail.legacy.message.controller.MessageReference
+import com.fsck.k9.mail.Address
+import net.thunderbird.core.android.account.LegacyAccount
+import net.thunderbird.feature.mail.folder.FolderId
+
+data class MessageListItem(
+    val account: LegacyAccount,
+    val subject: String?,
+    val threadCount: Int,
+    val messageDate: Long,
+    val internalDate: Long,
+    val displayName: CharSequence,
+    val displayAddress: Address?,
+    val displayMessageDateTime: String,
+    val previewText: String,
+    val isMessageEncrypted: Boolean,
+    val isRead: Boolean,
+    val isStarred: Boolean,
+    val isAnswered: Boolean,
+    val isForwarded: Boolean,
+    val hasAttachments: Boolean,
+    val uniqueId: Long,
+    val folderId: FolderId,
+    val messageUid: String,
+    val databaseId: Long,
+    val threadRoot: Long,
+    @get:ColorInt
+    val contactColor: Int,
+) {
+    val messageReference: MessageReference
+        get() = MessageReference(account.id, folderId, messageUid)
+}
