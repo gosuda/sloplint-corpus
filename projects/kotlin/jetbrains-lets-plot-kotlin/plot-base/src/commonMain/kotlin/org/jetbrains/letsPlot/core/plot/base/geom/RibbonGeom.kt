@@ -1,0 +1,87 @@
+/*
+ * Copyright (c) 2026. JetBrains s.r.o.
+ * Use of this source code is governed by the MIT license that can be found in the LICENSE file.
+ */
+
+package org.jetbrains.letsPlot.core.plot.base.geom
+
+
+import org.jetbrains.letsPlot.commons.geometry.DoubleVector
+import org.jetbrains.letsPlot.core.plot.base.*
+import org.jetbrains.letsPlot.core.plot.base.geom.util.*
+import org.jetbrains.letsPlot.core.plot.base.geom.util.GeomUtil.TO_LOCATION_X_YMAX
+import org.jetbrains.letsPlot.core.plot.base.geom.util.GeomUtil.TO_LOCATION_X_YMAX_WITH_FINITE_YMIN
+import org.jetbrains.letsPlot.core.plot.base.geom.util.GeomUtil.TO_LOCATION_X_YMIN
+import org.jetbrains.letsPlot.core.plot.base.geom.util.GeomUtil.TO_LOCATION_X_YMIN_WITH_FINITE_YMAX
+import org.jetbrains.letsPlot.core.plot.base.render.SvgRoot
+import org.jetbrains.letsPlot.core.plot.base.tooltip.GeomTargetCollector
+import org.jetbrains.letsPlot.core.plot.base.tooltip.TooltipHint.Placement.HORIZONTAL
+import org.jetbrains.letsPlot.core.plot.base.tooltip.TooltipHint.Placement.VERTICAL
+
+class RibbonGeom : GeomBase() {
+
+    override fun filterDataPoints(dataPoints: Iterable<DataPointAesthetics>): Pair<Iterable<DataPointAesthetics>, Iterable<DataPointAesthetics>> {
+        val (data, invalid) = GeomUtil.with_X(dataPoints)
+        return GeomUtil.ordered_X(data) to invalid
+    }
+
+    override fun buildIntern(
+        root: SvgRoot,
+        aesthetics: Aesthetics,
+        pos: PositionAdjustment,
+        coord: CoordinateSystem,
+        ctx: GeomContext
+    ) {
+        val (dataPoints, invalidDataPoints) = filterDataPoints(aesthetics.dataPoints())
+
+        val linesHelper = LinesHelper(pos, coord, ctx)
+
+        val paths = linesHelper.createBands(dataPoints, TO_LOCATION_X_YMAX_WITH_FINITE_YMIN, TO_LOCATION_X_YMIN_WITH_FINITE_YMAX)
+        root.appendNodes(paths)
+
+        //if you want to retain the side edges of ribbon:
+        //comment out the following codes, and switch decorate method in LinesHelper.createBands
+        linesHelper.setAlphaEnabled(false)
+
+        root.appendNodes(linesHelper.createLines(dataPoints, TO_LOCATION_X_YMAX))
+        root.appendNodes(linesHelper.createLines(dataPoints, TO_LOCATION_X_YMIN))
+
+        buildHints(aesthetics, pos, coord, ctx)
+
+        ctx.droppedPointsReporter().report(invalidDataPoints + linesHelper.getDroppedPoints())
+    }
+
+    private fun buildHints(aesthetics: Aesthetics, pos: PositionAdjustment, coord: CoordinateSystem, ctx: GeomContext) {
+        val helper = GeomHelper(pos, coord, ctx)
+        val colorMapper = HintColorUtil.markerFactory(ctx)
+        val hint = HintsCollection.HintConfigFactory()
+            .defaultObjectRadius(0.0)
+            .defaultKind(HORIZONTAL.takeUnless { ctx.flipped } ?: VERTICAL)
+
+        for (p in aesthetics.dataPoints()) {
+            val x = p.finiteOrNull(Aes.X) ?: continue
+            val ymin = p.finiteOrNull(Aes.YMIN) ?: continue
+            val ymax = p.finiteOrNull(Aes.YMAX) ?: continue
+
+            hint.defaultCoord(p[Aes.X]!!)
+                .defaultColor(p.fill()!!)
+
+            val hintsCollection = HintsCollection(p, helper)
+                .addHint(hint.create(Aes.YMAX))
+                .addHint(hint.create(Aes.YMIN))
+
+            val tooltipParams = GeomTargetCollector.TooltipParams(
+                tooltipHints = hintsCollection.hints,
+                marker = colorMapper(p)
+            )
+
+            helper.toClient(DoubleVector(x, (ymin + ymax) / 2.0), p)?.let { center ->
+                ctx.targetCollector.addPoint(p.index(), center, 0.0, tooltipParams)
+            }
+        }
+    }
+
+    companion object {
+        const val HANDLES_GROUPS = true
+    }
+}

@@ -1,0 +1,68 @@
+/*
+ * Copyright (c) 2021. JetBrains s.r.o.
+ * Use of this source code is governed by the MIT license that can be found in the LICENSE file.
+ */
+
+package org.jetbrains.letsPlot.core.plot.builder.defaultTheme
+
+import org.jetbrains.letsPlot.core.plot.base.GeomKind
+import org.jetbrains.letsPlot.core.plot.base.aes.GeomTheme
+import org.jetbrains.letsPlot.core.plot.base.theme.*
+import org.jetbrains.letsPlot.core.plot.base.theme.ExponentFormat.Companion.DEF_EXPONENT_FORMAT
+import org.jetbrains.letsPlot.core.plot.builder.defaultTheme.values.ThemeOption
+
+class DefaultTheme internal constructor(
+    val options: Map<String, Any>,
+    override val fontFamilyRegistry: FontFamilyRegistry = DefaultFontFamilyRegistry(),
+) : Theme {
+    private val axisX = DefaultAxisTheme("x", options, fontFamilyRegistry)
+    private val axisY = DefaultAxisTheme("y", options, fontFamilyRegistry)
+    private val legend = DefaultLegendTheme(options, fontFamilyRegistry)
+    private val panel = DefaultPanelTheme(options, fontFamilyRegistry)
+    private val facets = DefaultFacetsTheme(options, fontFamilyRegistry)
+    private val plot = DefaultPlotTheme(options, fontFamilyRegistry)
+    private val tooltips = DefaultTooltipsTheme(options, fontFamilyRegistry)
+    private val annotations = DefaultAnnotationsTheme(options, fontFamilyRegistry)
+    private val geometries: MutableMap<GeomKind, GeomTheme> = HashMap()
+    private val colors = DefaultColorTheme(options, fontFamilyRegistry)
+
+    override val exponentFormat: ExponentFormat
+        get() {
+            return options[ThemeOption.EXPONENT_FORMAT]?.let {
+                when (it) {
+                    is ExponentFormat -> it
+                    is ExponentFormat.NotationType -> ExponentFormat(it)
+                    else -> throw IllegalArgumentException(
+                        "Illegal value: '$it'.\n${ThemeOption.EXPONENT_FORMAT} expected value is a string: e|pow|pow_full or tuple (format, min_exp, max_exp)."
+                    )
+                }
+            } ?: DEF_EXPONENT_FORMAT
+        }
+
+    override fun horizontalAxis(flipAxis: Boolean): AxisTheme = if (flipAxis) axisY else axisX
+
+    override fun verticalAxis(flipAxis: Boolean): AxisTheme = if (flipAxis) axisX else axisY
+
+    override fun legend(): LegendTheme = legend
+
+    override fun panel(): PanelTheme = panel
+
+    override fun facets(): FacetsTheme = facets
+
+    override fun plot(): PlotTheme = plot
+
+    override fun tooltips(): TooltipsTheme = tooltips
+
+    override fun annotations(): AnnotationsTheme = annotations
+
+    override fun geometries(geomKind: GeomKind): GeomTheme = geometries.getOrPut(geomKind) {
+        DefaultGeomTheme.forGeomKind(geomKind, colors)
+    }
+
+    override fun colors(): ColorTheme = colors
+
+    companion object {
+        // For demo and tests
+        fun minimal2() = ThemeUtil.buildTheme(ThemeOption.Name.LP_MINIMAL)
+    }
+}

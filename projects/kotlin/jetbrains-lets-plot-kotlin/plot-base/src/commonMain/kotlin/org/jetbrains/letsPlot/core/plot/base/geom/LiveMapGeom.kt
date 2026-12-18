@@ -1,0 +1,44 @@
+/*
+ * Copyright (c) 2023. JetBrains s.r.o.
+ * Use of this source code is governed by the MIT license that can be found in the LICENSE file.
+ */
+
+package org.jetbrains.letsPlot.core.plot.base.geom
+
+import org.jetbrains.letsPlot.commons.geometry.DoubleRectangle
+import org.jetbrains.letsPlot.core.plot.base.*
+import org.jetbrains.letsPlot.core.plot.base.render.LegendKeyElementFactory
+import org.jetbrains.letsPlot.core.plot.base.render.SvgRoot
+
+
+class LiveMapGeom : Geom {
+    private var liveMapProvider: LiveMapProvider? = null
+    private var liveMapData: LiveMapProvider.LiveMapData? = null
+
+    override val legendKeyElementFactory: LegendKeyElementFactory
+        get() = BlankLegendKeyElementFactory()
+
+    override fun build(
+        root: SvgRoot,
+        aesthetics: Aesthetics,
+        pos: PositionAdjustment,
+        coord: CoordinateSystem,
+        ctx: GeomContext
+    ) {
+        throw IllegalStateException("Not applicable to live map")
+    }
+
+    fun setLiveMapProvider(liveMapProvider: LiveMapProvider) {
+        this.liveMapProvider = liveMapProvider
+    }
+
+    fun createCanvasFigure(bounds: DoubleRectangle): LiveMapProvider.LiveMapData {
+        val liveMapProvider = liveMapProvider ?: error("LiveMapProvider not initialized")
+        liveMapData = liveMapProvider.createLiveMap(bounds)
+        return liveMapData!!
+    }
+
+    companion object {
+        const val HANDLES_GROUPS = false
+    }
+}
