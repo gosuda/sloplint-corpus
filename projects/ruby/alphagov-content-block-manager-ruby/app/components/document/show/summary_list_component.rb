@@ -1,0 +1,85 @@
+class Document::Show::SummaryListComponent < ViewComponent::Base
+  include EditionHelper
+
+  def initialize(edition:)
+    @edition = edition
+    @document = edition.document
+  end
+
+private
+
+  attr_reader :document, :edition
+
+  def items
+    [
+      title_item,
+      *details_items,
+      organisation_item,
+      instructions_item,
+      status_item,
+      scheduled_date_label,
+    ].compact
+  end
+
+  def title_item
+    {
+      field: I18n.t(
+        "activerecord.attributes.edition/document.title.#{document.block_type}",
+        default: I18n.t("activerecord.attributes.edition/document.title.default"),
+      ),
+      value: edition.title,
+    }
+  end
+
+  def organisation_item
+    {
+      field: "Lead organisation",
+      value: edition.lead_organisation.name,
+    }
+  end
+
+  def instructions_item
+    {
+      field: "Instructions to publishers",
+      value: formatted_instructions_to_publishers(edition),
+    }
+  end
+
+  def details_items
+    schema.fields.map { |field|
+      rows = [{
+        field: field.label,
+        value: edition.details[field.name],
+      }]
+      rows
+    }.flatten
+  end
+
+  def schema
+    @schema ||= document.schema
+  end
+
+  def block_display_fields
+    @block_display_fields = schema.block_display_fields
+  end
+
+  def status_item
+    {
+      field: "Status",
+      value: current_state_label(edition),
+    }
+  end
+
+  def scheduled_date_label
+    return unless edition.scheduled_for_publication_at && !edition.published?
+
+    {
+      field: "Scheduled publication date",
+      value: scheduled_date(edition),
+      edit: {
+        href: helpers.document_schedule_edit_path(document),
+        link_text: sanitize("Edit <span class='govuk-visually-hidden'>schedule</span>"),
+      },
+    }
+  end
+end

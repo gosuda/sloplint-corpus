@@ -1,0 +1,52 @@
+require "test_helper"
+
+class NavigationItemsHelperTest < ActionView::TestCase
+  context "NavigationItemsHelper" do
+    should "include editor-only links when user is an editor" do
+      assert_equal [
+        { text: "My content", href: my_content_path, active: false },
+        { text: "Find content", href: find_content_path, active: false },
+        { text: "Create new content", href: new_artefact_path, active: false },
+        { text: "2i queue", href: two_eye_queue_path, active: false },
+        { text: "Fact check", href: fact_check_path, active: false },
+        { text: "Switch app", href: Plek.new.external_url_for("signon") },
+        { text: "Sign out", href: "/auth/gds/sign_out" },
+      ], navigation_items(is_editor: true)
+    end
+
+    should "not include editor-only links when user is not an editor" do
+      assert_equal [
+        { text: "My content", href: my_content_path, active: false },
+        { text: "Find content", href: find_content_path, active: false },
+        { text: "2i queue", href: two_eye_queue_path, active: false },
+        { text: "Fact check", href: fact_check_path, active: false },
+        { text: "Switch app", href: Plek.new.external_url_for("signon") },
+        { text: "Sign out", href: "/auth/gds/sign_out" },
+      ], navigation_items(is_editor: false)
+    end
+
+    should "apply set link to active if page is current link" do
+      paths = [
+        my_content_path,
+        two_eye_queue_path,
+        fact_check_path,
+        new_artefact_path,
+      ]
+
+      paths.each do |path|
+        returned_items = navigation_items(is_editor: true, path:)
+        path_item = returned_items.find { |item| item[:href] == path }
+        other_items = returned_items.filter { |item| item[:href] != path && item[:href] != "auth/gds/sign_out" }
+        sign_out_item = returned_items.find { |item| item[:href] == "/auth/gds/sign_out" }
+
+        assert path_item[:active]
+
+        other_items.each do |item|
+          assert_not item[:active]
+        end
+
+        assert_nil sign_out_item[:active]
+      end
+    end
+  end
+end

@@ -1,0 +1,2 @@
+class PlaceArchive < ApplicationRecord
+end

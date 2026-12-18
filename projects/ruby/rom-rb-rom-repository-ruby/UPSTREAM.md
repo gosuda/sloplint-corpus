@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/rom-rb/rom-repository
+rev: d5bce87cde9801da937dad1d9f9e1a8b49c1b33a
+retrieved: 2026-12-18
+spdx: MIT
+subset: lib/rom-repository.rb, lib/rom/open_struct.rb, lib/rom/repository/changeset.rb, lib/rom/repository/changeset/associated.rb, lib/rom/repository/changeset/create.rb, lib/rom/repository/changeset/delete.rb, lib/rom/repository/changeset/pipe.rb, lib/rom/repository/changeset/restricted.rb, lib/rom/repository/changeset/stateful.rb, lib/rom/repository/changeset/update.rb, lib/rom/repository/class_interface.rb, lib/rom/repository/command_compiler.rb, lib/rom/repository/command_proxy.rb, lib/rom/repository/header_builder.rb, lib/rom/repository/mapper_builder.rb, lib/rom/repository/relation_proxy.rb, lib/rom/repository/relation_proxy/combine.rb, lib/rom/repository/relation_proxy/wrap.rb, lib/rom/repository/root.rb, lib/rom/repository/session.rb, lib/rom/repository/struct_builder.rb, lib/rom/repository/version.rb, spec/integration/changeset_spec.rb, spec/integration/command_macros_spec.rb, spec/integration/command_spec.rb, spec/integration/multi_adapter_spec.rb, spec/integration/repository/aggregate_spec.rb, spec/integration/repository_spec.rb, spec/integration/root_repository_spec.rb, spec/integration/typed_structs_spec.rb, spec/shared/database.rb, spec/shared/mappers.rb, spec/shared/models.rb, spec/shared/plugins.rb, spec/shared/relations.rb, spec/shared/repo.rb, spec/shared/seeds.rb, spec/shared/structs.rb, spec/spec_helper.rb, spec/support/mapper_registry.rb, spec/support/mutant.rb, spec/unit/changeset/associate_spec.rb, spec/unit/changeset/map_spec.rb, spec/unit/changeset_spec.rb, spec/unit/relation_proxy_spec.rb, spec/unit/repository/changeset_spec.rb, spec/unit/repository/inspect_spec.rb, spec/unit/repository/session_spec.rb, spec/unit/repository/transaction_spec.rb, spec/unit/session_spec.rb, spec/unit/struct_builder_spec.rb
+added_by: sloplint-corpus
+reason: rom-rb/rom-repository ruby source for syntax and diagnostic coverage
+modifications: unmodified subset copy

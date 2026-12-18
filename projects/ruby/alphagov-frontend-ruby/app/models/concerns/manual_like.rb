@@ -1,0 +1,24 @@
+module ManualLike
+  extend ActiveSupport::Concern
+
+  def section_groups
+    content_store_response.dig("details", "child_section_groups") || []
+  end
+
+  def manual_base_path
+    manual_content_item.base_path
+  end
+
+  def manual_content_item
+    @manual_content_item ||= find_manual_content_item
+  end
+
+private
+
+  def find_manual_content_item
+    return self if %w[manual hmrc_manual].include?(schema_name)
+
+    response = GdsApi.content_store.content_item(content_store_response&.dig("details", "manual", "base_path"))
+    ContentItemFactory.build(response)
+  end
+end

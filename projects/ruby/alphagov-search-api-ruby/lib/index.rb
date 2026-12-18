@@ -1,0 +1,190 @@
+module SearchIndices
+  class IndexLocked < RuntimeError; end
+
+  class Index
+    include Search::Escaping
+
+    # The number of documents to retrieve at once when retrieving all documents
+    # Gotcha: this is actually the number of documents per shard, so there will
+    # be up to some multiple of this number per page.
+    def self.scroll_batch_size
+      50
+    end
+
+    # How long to wait between reads when streaming data from the opensearch server
+    TIMEOUT_SECONDS = 5.0
+
+    attr_reader :index_name
+
+    def initialize(base_uri, index_name, base_index_name, search_config)
+      @base_uri = base_uri
+      @client = build_client
+      @index_name = index_name
+      raise ArgumentError, "Missing index_name parameter" unless @index_name
+
+      @search_config = search_config
+      @opensearch_types = @search_config.schema_config.opensearch_types(base_index_name)
+      @is_content_index = SearchConfig.govuk_index_name == base_index_name
+    end
+
+    def schema
+      @search_config.schema_config
+    end
+
+    # Translate index names like `govuk-2015-05-06t09..` into its proper
+    # name, eg. "govuk" or "government".
+    # The regex takes the string until the first digit. After that, strip any
+    # trailing dash from the string.
+    def self.strip_alias_from_index_name(aliased_index_name)
+      aliased_index_name.match(%r{^\D+}).to_s.chomp("-")
+    end
+
+    def real_name
+      # If the index exists, it will return something of the form:
+      # { real_name => { "aliases" => { alias => {} } } }
+      # If not, ES would return {} before version 0.90, but raises a 404 with version 0.90+
+      begin
+        alias_info = @client.indices.get_alias(index: @index_name)
+      rescue OpenSearch::Transport::Transport::Errors::NotFound
+        return nil
+      end
+
+      alias_info.keys.first
+    end
+
+    def exists?
+      !real_name.nil?
+    end
+
+    # Apply a write lock to this index, making it read-only
+    def lock
+      with_retries do
+        request_body = { "index" => { "blocks" => { "read_only_allow_delete" => true } } }
+        @client.indices.put_settings(index: @index_name, body: request_body)
+      end
+    end
+
+    # Remove any write lock applied to this index
+    def unlock
+      with_retries do
+        request_body = { "index" => { "blocks" => { "read_only_allow_delete" => false } } }
+        @client.indices.put_settings(index: @index_name, body: request_body)
+      end
+    end
+
+    def with_lock
+      logger.info "Locking #{@index_name}"
+      lock
+      begin
+        yield
+      ensure
+        logger.info "Unlocking #{@index_name}"
+        unlock
+      end
+    end
+
+    # Close an index to read/write operations
+    def close
+      with_retries do
+        @client.indices.close(index: @index_name)
+      end
+    end
+
+    # Open an index for read/write operations
+    def open
+      with_retries do
+        @client.indices.open(index: @index_name)
+      end
+    end
+
+    def get_document_by_id(document_id)
+      @client.get(index: @index_name, id: document_id)
+    rescue OpenSearch::Transport::Transport::Errors::NotFound
+      nil
+    end
+
+    def documents_by_format(format, field_definitions)
+      batch_size = 500
+      search_body = {
+        query: { term: { format: } },
+        _source: { includes: field_definitions.keys },
+      }
+
+      ScrollEnumerator.new(client: @client, index_names: @index_name, search_body:, batch_size:) do |hit|
+        hit["_source"]
+      end
+    end
+
+    def raw_search(payload)
+      logger.debug "Request payload: #{payload.to_json}"
+
+      @client.search(index: @index_name, track_total_hits: true, body: payload)
+    end
+
+    # Convert a best bet query to a string formed by joining the normalised
+    # words in the query with spaces.
+    #
+    # duplicated in document_preparer.rb
+    def analyzed_best_bet_query(query)
+      analyzed_query = @client.indices.analyze(
+        index: @index_name,
+        body: {
+          text: query,
+          analyzer: "best_bet_stemmed_match",
+        },
+      )
+
+      analyzed_query.fetch("tokens", []).map { |token_info|
+        token_info["token"]
+      }.join(" ")
+    rescue OpenSearch::Transport::Transport::Errors::BadRequest
+      ""
+    end
+
+    def commit
+      @client.indices.refresh(index: @index_name)
+    end
+
+    def index_recovered?
+      # Check if an index has recovered all its shards.
+      # https://docs.opensearch.org/latest/api-reference/index-apis/recover/
+      # If something goes wrong, a shard can get stuck and not reach the DONE state.
+      index_info = @client.indices.recovery(index: index_name)[real_name]
+      index_info["shards"].all? { |shard_info| shard_info["stage"] == "DONE" }
+    end
+
+    def msearch(bodies)
+      payload = bodies.flat_map do |body|
+        [
+          {},
+          body,
+        ]
+      end
+      logger.debug "Request payload: #{payload.to_json}"
+      @client.msearch(index: @index_name, body: payload)
+    end
+
+  private
+
+    def with_retries
+      retries ||= 0
+      begin
+        yield
+      rescue HTTPClient::TimeoutError, Faraday::TimeoutError
+        raise if (retries += 1) > 10
+
+        logger.info "Retrying after #{retries} timeout errors"
+        sleep 2**retries
+        retry
+      end
+    end
+
+    def logger
+      Logging.logger[self]
+    end
+
+    def build_client(options = {})
+      Services.opensearch(hosts: @base_uri, timeout: options[:timeout] || TIMEOUT_SECONDS)
+    end
+  end
+end

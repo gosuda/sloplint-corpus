@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/dry-rb/dry-initializer
+rev: 4d7c5cca4a96c12f205d6909342aede2f8448851
+retrieved: 2026-12-18
+spdx: MIT
+subset: lib/dry-initializer.rb, lib/dry/initializer.rb, lib/dry/initializer/builders.rb, lib/dry/initializer/builders/attribute.rb, lib/dry/initializer/builders/initializer.rb, lib/dry/initializer/builders/reader.rb, lib/dry/initializer/builders/signature.rb, lib/dry/initializer/config.rb, lib/dry/initializer/definition.rb, lib/dry/initializer/dispatchers.rb, lib/dry/initializer/dispatchers/build_nested_type.rb, lib/dry/initializer/dispatchers/check_type.rb, lib/dry/initializer/dispatchers/prepare_default.rb, lib/dry/initializer/dispatchers/prepare_ivar.rb, lib/dry/initializer/dispatchers/prepare_optional.rb, lib/dry/initializer/dispatchers/prepare_reader.rb, lib/dry/initializer/dispatchers/prepare_source.rb, lib/dry/initializer/dispatchers/prepare_target.rb, lib/dry/initializer/dispatchers/unwrap_type.rb, lib/dry/initializer/dispatchers/wrap_type.rb, lib/dry/initializer/dsl.rb, lib/dry/initializer/mixin.rb, lib/dry/initializer/mixin/local.rb, lib/dry/initializer/mixin/root.rb, lib/dry/initializer/struct.rb, lib/dry/initializer/undefined.rb, lib/dry/initializer/version.rb, lib/tasks/benchmark.rake, lib/tasks/profile.rake, spec/attributes_spec.rb, spec/coercion_of_nil_spec.rb, spec/custom_dispatchers_spec.rb, spec/custom_initializer_spec.rb, spec/default_values_spec.rb, spec/definition_spec.rb, spec/invalid_default_spec.rb, spec/list_type_spec.rb, spec/missed_default_spec.rb, spec/nested_type_spec.rb, spec/optional_spec.rb, spec/options_tolerance_spec.rb, spec/public_attributes_utility_spec.rb, spec/reader_spec.rb, spec/repetitive_definitions_spec.rb, spec/several_assignments_spec.rb, spec/spec_helper.rb, spec/subclassing_spec.rb, spec/type_argument_spec.rb, spec/type_constraint_spec.rb, spec/value_coercion_via_dry_types_spec.rb
+added_by: sloplint-corpus
+reason: dry-rb/dry-initializer ruby source for syntax and diagnostic coverage
+modifications: unmodified subset copy

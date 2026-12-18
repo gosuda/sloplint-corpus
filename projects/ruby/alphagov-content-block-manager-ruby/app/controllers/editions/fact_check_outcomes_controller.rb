@@ -1,0 +1,91 @@
+class Editions::FactCheckOutcomesController < BaseController
+  before_action :set_edition_and_title, only: %i[new]
+
+  def new
+    @transition = block_will_be_scheduled? ? "schedule" : "publish"
+    render :new
+  end
+
+  def create
+    @edition = Edition.find(params[:id])
+    return form_validation_error unless fact_check_outcome_supplied?
+
+    @edition.create_fact_check_outcome!(
+      "skipped" => fact_check_skipped?,
+      "creator" => Current.user,
+      "performer" => fact_check_performer,
+    )
+    finalise_edition
+  end
+
+private
+
+  def set_edition_and_title
+    @edition = Edition.find(params[:id])
+    @title = I18n.t("edition.outcomes.heading.fact_check")
+  end
+
+  def finalise_edition
+    transition_to_next_state
+    redirect_to(document_path(@edition.document))
+  rescue Transitions::InvalidTransition => e
+    handle_other_transition_error(e)
+  end
+
+  def fact_check_performer
+    outcome_params["fact_check_performer"].presence
+  end
+
+  def form_validation_error
+    alert = I18n.t("edition.outcomes.errors.missing_outcome.fact_check")
+    redirect_to new_fact_check_outcome_edition_path(@edition), alert:
+  end
+
+  def fact_check_outcome_supplied?
+    outcome_params["fact_check_performed"].present?
+  rescue ActionController::ParameterMissing
+    false
+  end
+
+  def fact_check_skipped?
+    ActiveModel::Type::Boolean.new.cast(
+      outcome_params["fact_check_performed"],
+    ) == false
+  end
+
+  def outcome_params
+    params.require("fact_check_outcome")
+  end
+
+  def block_will_be_scheduled?
+    @edition.is_scheduling?
+  end
+
+  def transition_to_next_state
+    if block_will_be_scheduled?
+      ScheduleEditionService.new.call(@edition)
+      destination_state = "scheduled"
+    else
+      PublishEditionService.new.call(@edition)
+      destination_state = "published"
+    end
+
+    flash[:success] = Edition::StateTransitionMessage.new(
+      edition: @edition,
+      state: destination_state,
+    ).to_s
+  end
+
+  def handle_other_transition_error(error)
+    record_error(error)
+    flash.alert = I18n.t("edition.states.transition_error")
+    redirect_to document_path(@edition.document)
+  end
+
+  def record_error(error)
+    Edition::StateTransitionErrorReport.new(
+      error: error,
+      edition: @edition,
+    ).call
+  end
+end

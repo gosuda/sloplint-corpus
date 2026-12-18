@@ -1,0 +1,49 @@
+module Analytics
+  module Ga4Import
+    class OpenSearchRelevancySerialiser
+      def initialize(consolidated_data)
+        @consolidated_data = consolidated_data
+      end
+
+      def relevance
+        consolidated_data.flat_map.with_index(1) do |(base_path, page_views), index|
+          [
+            open_search_identifier(base_path).to_json,
+            open_search_rank(base_path, index, page_views).to_json,
+          ]
+        end
+      end
+
+    private
+
+      attr_reader :consolidated_data
+
+      def open_search_identifier(base_path)
+        { _id: base_path }
+      end
+
+      def open_search_rank(base_path, index, page_views)
+        {
+          path_components: path_components(base_path),
+          rank_14: index,
+          vc_14: page_views,
+          vf_14: page_views / total_page_views.to_f,
+        }
+      end
+
+      def path_components(path)
+        result = []
+
+        components = path.sub("/", "").split("/")
+        (1..components.length).each do |i|
+          result.append("/#{components.first(i).join('/')}")
+        end
+        result
+      end
+
+      def total_page_views
+        @total_page_views ||= consolidated_data.sum(&:last)
+      end
+    end
+  end
+end

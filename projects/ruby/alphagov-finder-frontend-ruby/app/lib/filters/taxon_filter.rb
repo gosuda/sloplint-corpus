@@ -1,0 +1,15 @@
+module Filters
+  class TaxonFilter < Filter
+  private
+
+    def value
+      @value ||= begin
+        topic = params["level_one_taxon"]
+        subtopic = params["level_two_taxon"]
+
+        # we send a conjunctive query to search-api v1 for part_of_taxonomy_tree
+        [topic, subtopic]
+      end
+    end
+  end
+end

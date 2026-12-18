@@ -1,0 +1,42 @@
+module GovukIndex
+  class OpensearchDeletePresenter
+    include OpensearchIdentity
+
+    def initialize(payload:)
+      @payload = payload
+    end
+
+    def base_path
+      payload["base_path"]
+    end
+
+    def link
+      base_path
+    end
+
+    def type
+      raise NotFoundError if existing_document.nil?
+
+      source = existing_document["_source"]
+      fallback = existing_document["_type"]
+      if source
+        source["document_type"] || fallback
+      else
+        fallback
+      end
+    end
+
+  private
+
+    attr_reader :payload
+
+    def existing_document
+      @existing_document ||=
+        begin
+          Client.get(id:)
+        rescue OpenSearch::Transport::Transport::Errors::NotFound
+          nil
+        end
+    end
+  end
+end

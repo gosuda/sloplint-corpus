@@ -1,0 +1,2 @@
+class LicenceEdition < ApplicationRecord
+end

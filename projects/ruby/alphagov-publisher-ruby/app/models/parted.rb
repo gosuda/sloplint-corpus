@@ -1,0 +1,51 @@
+require_dependency "part"
+
+module Parted
+  def self.included(klass)
+    class_to_sym = klass.to_s.underscore.to_sym
+    klass.has_many :parts, inverse_of: class_to_sym, dependent: :destroy
+
+    klass.accepts_nested_attributes_for :parts, allow_destroy: true
+    klass.after_validation :merge_embedded_parts_errors
+  end
+
+  def copy_to(other)
+    # If the new edition is of the same type or another type that has parts,
+    # copy over the parts from this edition
+    if other.respond_to?(:parts)
+      other.parts = parts.map do |part|
+        part_copy = part.dup
+        part_copy.mongo_id = nil
+        part_copy
+      end
+    end
+  end
+
+  def order_parts
+    ordered_parts = parts.sort_by { |p| p.order || 99_999 }
+    ordered_parts.each_with_index do |obj, i|
+      obj.order = i + 1
+    end
+  end
+
+  def whole_body
+    parts.in_order.map { |i| %(\# #{i.title}\n\n#{i.body}) }.join("\n\n")
+  end
+
+private
+
+  def merge_embedded_parts_errors
+    return if parts.empty?
+
+    if errors.any?
+      parts.sort_by(&:order).each do |part|
+        part.errors.each do |error|
+          errors.add(:"part_#{part.order}_#{error.attribute}", error.message)
+        end
+      end
+
+      errors.delete("parts.title")
+      errors.delete("parts.slug")
+    end
+  end
+end

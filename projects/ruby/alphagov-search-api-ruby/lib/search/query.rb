@@ -1,0 +1,95 @@
+# Performs a search across all indices used for the GOV.UK site search
+module Search
+  class Query
+    attr_reader :index, :registries, :suggestion_blocklist
+
+    def initialize(registries:, content_index:, metasearch_index:)
+      @index = content_index
+      @registries = registries
+      @metasearch_index = metasearch_index
+      @suggestion_blocklist = SuggestionBlocklist.new(registries)
+    end
+
+    def query(search_params)
+      builder_payload = build_query(search_params)
+      builder_payload[:payload]
+    end
+
+    # Search and combine the indices and return a hash of ResultSet objects
+    def run(search_params)
+      builder_payload = build_query(search_params)
+      builder = builder_payload[:builder]
+      payload = builder_payload[:payload]
+
+      os_response = index.raw_search(payload)
+
+      process_os_response(search_params, builder, payload, os_response)
+    end
+
+  private
+
+    attr_reader :metasearch_index
+
+    def build_query(search_params)
+      include_suggestions = search_params.suggest_spelling? && suggestion_blocklist.should_correct?(search_params.query)
+
+      builder = QueryBuilder.new(
+        search_params:,
+        metasearch_index:,
+        include_suggestions:,
+      )
+
+      { builder:, payload: builder.payload }
+    end
+
+    def process_os_response(search_params, builder, payload, os_response)
+      # Augment the response with the suggest result from a separate query.
+      if search_params.suggest_autocomplete?
+        os_response["autocomplete"] = run_autocomplete_query(search_params)
+      end
+
+      presented_aggregates = present_aggregates_with_examples(search_params, os_response, builder)
+
+      ResultSetPresenter.new(
+        search_params:,
+        os_response:,
+        registries:,
+        presented_aggregates:,
+        schema: index.schema,
+        query_payload: payload,
+      ).present
+    end
+
+    def present_aggregates_with_examples(search_params, os_response, builder)
+      presented_aggregates = AggregateResultPresenter.new(
+        os_response["aggregations"],
+        search_params,
+        registries,
+      ).presented_aggregates
+
+      slugs_for_fields = presented_aggregates.each_with_object({}) do |(field, aggregate), acc|
+        current = acc[field] || []
+        new = aggregate[:options].map { |option| option[:value]["slug"] }.compact
+        acc[field] = (current + new).uniq
+        acc
+      end
+
+      example_fetcher = AggregateExampleFetcher.new(index, os_response, search_params, builder)
+      examples = example_fetcher.fetch(slugs_for_fields)
+      AggregateResultPresenter.merge_examples(presented_aggregates, examples)
+
+      presented_aggregates
+    end
+
+    def run_autocomplete_query(search_params)
+      query = {
+        _source: "autocomplete", # Removes unneeded response from query
+        suggest: QueryComponents::Autocomplete.new(search_params).payload,
+      }
+
+      response = index.raw_search(query)
+
+      response["suggest"]
+    end
+  end
+end

@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/dry-rb/dry-monads
+rev: ec9bcacc764ab566c85646ac8605c8d02c69992f
+retrieved: 2026-12-18
+spdx: MIT
+subset: lib/dry-monads.rb, lib/dry/monads.rb, lib/dry/monads/all.rb, lib/dry/monads/constants.rb, lib/dry/monads/conversion_stubs.rb, lib/dry/monads/curry.rb, lib/dry/monads/do.rb, lib/dry/monads/do/all.rb, lib/dry/monads/do/mixin.rb, lib/dry/monads/errors.rb, lib/dry/monads/extensions.rb, lib/dry/monads/extensions/json.rb, lib/dry/monads/extensions/pretty_print.rb, lib/dry/monads/extensions/rspec.rb, lib/dry/monads/extensions/super_diff.rb, lib/dry/monads/lazy.rb, lib/dry/monads/list.rb, lib/dry/monads/maybe.rb, lib/dry/monads/registry.rb, lib/dry/monads/result.rb, lib/dry/monads/result/fixed.rb, lib/dry/monads/right_biased.rb, lib/dry/monads/task.rb, lib/dry/monads/transformer.rb, lib/dry/monads/traverse.rb, lib/dry/monads/try.rb, lib/dry/monads/unit.rb, lib/dry/monads/validated.rb, lib/dry/monads/version.rb, spec/extensions/pretty_print_spec.rb, spec/extensions/rspec_spec.rb, spec/extensions/super_diff_spec.rb, spec/integration/all_monads_inclusion_spec.rb, spec/integration/conversion_stubs_spec.rb, spec/integration/do_all_spec.rb, spec/integration/do_for_spec.rb, spec/integration/do_spec.rb, spec/integration/list_spec.rb, spec/integration/maybe_spec.rb, spec/integration/monads_serialization_spec.rb, spec/integration/monads_spec.rb, spec/integration/pattern_matching_spec.rb, spec/integration/result_fixed_spec.rb, spec/integration/result_spec.rb, spec/integration/task_spec.rb, spec/integration/transformers_spec.rb, spec/integration/try_spec.rb, spec/shared/applicative.rb, spec/shared/constructor.rb, spec/shared/functor.rb, spec/shared/monad.rb, spec/spec_helper.rb, spec/unit/lazy_spec.rb, spec/unit/list_spec.rb, spec/unit/maybe_spec.rb, spec/unit/result_spec.rb, spec/unit/task_spec.rb, spec/unit/try_spec.rb, spec/unit/unit_spec.rb, spec/unit/validated_spec.rb
+added_by: sloplint-corpus
+reason: dry-rb/dry-monads ruby source for syntax and diagnostic coverage
+modifications: unmodified subset copy

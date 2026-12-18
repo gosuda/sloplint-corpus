@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/ManageIQ/manageiq-providers-nutanix
+rev: 04af6c060a9387a3fae4aa40229d1ab3d226fc12
+retrieved: 2026-12-18
+spdx: Apache-2.0
+subset: app/models/manageiq/providers/nutanix/infra_manager.rb, app/models/manageiq/providers/nutanix/infra_manager/cluster.rb, app/models/manageiq/providers/nutanix/infra_manager/datacenter.rb, app/models/manageiq/providers/nutanix/infra_manager/folder.rb, app/models/manageiq/providers/nutanix/infra_manager/host.rb, app/models/manageiq/providers/nutanix/infra_manager/metrics_capture.rb, app/models/manageiq/providers/nutanix/infra_manager/refresh_worker.rb, app/models/manageiq/providers/nutanix/infra_manager/refresh_worker/runner.rb, app/models/manageiq/providers/nutanix/infra_manager/refresher.rb, app/models/manageiq/providers/nutanix/infra_manager/storage.rb, app/models/manageiq/providers/nutanix/infra_manager/template.rb, app/models/manageiq/providers/nutanix/infra_manager/vm.rb, app/models/manageiq/providers/nutanix/infra_manager/vm/operations/power.rb, app/models/manageiq/providers/nutanix/inventory.rb, app/models/manageiq/providers/nutanix/inventory/collector.rb, app/models/manageiq/providers/nutanix/inventory/collector/infra_manager.rb, app/models/manageiq/providers/nutanix/inventory/collector/target_collection.rb, app/models/manageiq/providers/nutanix/inventory/parser.rb, app/models/manageiq/providers/nutanix/inventory/parser/infra_manager.rb, app/models/manageiq/providers/nutanix/inventory/persister.rb, app/models/manageiq/providers/nutanix/inventory/persister/infra_manager.rb, app/models/manageiq/providers/nutanix/inventory/persister/target_collection.rb, lib/manageiq/providers/nutanix.rb, lib/manageiq/providers/nutanix/engine.rb, lib/manageiq/providers/nutanix/version.rb, spec/factories/ext_management_system.rb, spec/models/manageiq/providers/nutanix/infra_manager/refresher_spec.rb, spec/spec_helper.rb
+added_by: sloplint-corpus
+reason: ManageIQ/manageiq-providers-nutanix ruby source for syntax and diagnostic coverage
+modifications: unmodified subset copy

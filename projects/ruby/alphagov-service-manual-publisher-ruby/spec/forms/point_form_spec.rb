@@ -1,0 +1,67 @@
+require "rails_helper"
+
+RSpec.describe PointForm, "validations" do
+  it "does not require topic_section_id" do
+    guide = Point.new
+    edition = guide.editions.build
+    guide_form = described_class.new(guide:, edition:, user: User.new)
+    guide_form.save_form
+
+    expect(guide_form.errors.full_messages).to_not include("Topic section can't be blank")
+  end
+end
+
+RSpec.describe PointForm, "#slug_prefix" do
+  it "returns /service-manual/service-standard" do
+    guide_form = described_class.new(guide: Guide.new, edition: Edition.new, user: User.new)
+
+    expect(guide_form.slug_prefix).to eq("/service-manual/service-standard")
+  end
+end
+
+RSpec.describe PointForm, "#save" do
+  it "persists a point with an edition and doesn't place it in a topic section" do
+    expect(PUBLISHING_API).to receive(:put_content).once
+    expect(PUBLISHING_API).to receive(:patch_links).once
+
+    guide_community = create(:guide_community)
+    user = create(:user)
+
+    point = Point.new
+    edition = point.editions.build
+    guide_form = described_class.new(guide: point, edition:, user:)
+    guide_form.assign_attributes(
+      body: "a fair old body",
+      content_owner_id: guide_community.id,
+      description: "a pleasant description",
+      slug: "/service-manual/topic/a-fair-tale",
+      title: "A fair tale",
+    )
+    guide_form.save_form
+
+    expect(point).to be_persisted
+    expect(edition).to be_persisted
+
+    expect(point.topic_section_guides).to be_empty
+  end
+end
+
+RSpec.describe PointForm, "validations" do
+  it "passes validation errors up from the models" do
+    point = Point.new
+
+    edition = point.editions.build
+    guide_form = described_class.new(guide: point, edition:, user: User.new)
+    guide_form.save_form
+
+    expect(
+      guide_form.errors.full_messages,
+    ).to include(
+      "Slug can only contain letters, numbers and dashes",
+      "Slug must be present and start with '/service-manual/[topic]'",
+      "Description can't be blank",
+      "Title can't be blank",
+      "Body can't be blank",
+    )
+  end
+end

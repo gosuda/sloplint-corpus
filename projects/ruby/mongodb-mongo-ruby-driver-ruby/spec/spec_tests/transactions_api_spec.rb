@@ -1,0 +1,10 @@
+# frozen_string_literal: true
+
+require 'spec_helper'
+
+require 'runners/crud'
+require 'runners/transactions'
+
+describe 'Transactions API' do
+  define_transactions_spec_tests(TRANSACTIONS_API_TESTS)
+end

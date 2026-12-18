@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/gollum/gollum-lib
+rev: e4f2541f76294fcd1d29c9280986a9926f3fc2f6
+retrieved: 2026-12-18
+spdx: MIT
+subset: gemspec.rb, lib/gollum-lib.rb, lib/gollum-lib/blob_entry.rb, lib/gollum-lib/committer.rb, lib/gollum-lib/file.rb, lib/gollum-lib/filter.rb, lib/gollum-lib/filter/bibtex.rb, lib/gollum-lib/filter/code.rb, lib/gollum-lib/filter/emoji.rb, lib/gollum-lib/filter/macro.rb, lib/gollum-lib/filter/pandoc_bib.rb, lib/gollum-lib/filter/plain_text.rb, lib/gollum-lib/filter/plantuml.rb, lib/gollum-lib/filter/remote_code.rb, lib/gollum-lib/filter/render.rb, lib/gollum-lib/filter/sanitize.rb, lib/gollum-lib/filter/tags.rb, lib/gollum-lib/filter/toc.rb, lib/gollum-lib/filter/yaml.rb, lib/gollum-lib/git_access.rb, lib/gollum-lib/helpers.rb, lib/gollum-lib/hook.rb, lib/gollum-lib/macro.rb, lib/gollum-lib/macro/all_pages.rb, lib/gollum-lib/macro/audio.rb, lib/gollum-lib/macro/flash.rb, lib/gollum-lib/macro/global_toc.rb, lib/gollum-lib/macro/icon.rb, lib/gollum-lib/macro/navigation.rb, lib/gollum-lib/macro/note.rb, lib/gollum-lib/macro/series.rb, lib/gollum-lib/macro/video.rb, lib/gollum-lib/macro/warn.rb, lib/gollum-lib/markup.rb, lib/gollum-lib/markups.rb, lib/gollum-lib/page.rb, lib/gollum-lib/pagination.rb, lib/gollum-lib/redirects.rb, lib/gollum-lib/sanitization.rb, lib/gollum-lib/version.rb, test/assertions.rb, test/filter/test_bibtex.rb, test/filter/test_code.rb, test/filter/test_critic_markup.rb, test/filter/test_emoji.rb, test/filter/test_pandoc_bib.rb, test/filter/test_plantuml.rb, test/filter/test_tags.rb, test/filter/test_toc.rb, test/filter/test_yaml.rb, test/helper.rb, test/test_committer.rb, test/test_file.rb, test/test_git_access.rb, test/test_hook.rb, test/test_macros.rb, test/test_markup.rb, test/test_page.rb, test/test_page_revert.rb, test/test_search.rb, test/test_unicode.rb, test/test_wiki.rb, test/wiki_factory.rb
+added_by: sloplint-corpus
+reason: gollum/gollum-lib ruby source for syntax and diagnostic coverage
+modifications: unmodified subset copy

@@ -1,0 +1,83 @@
+require "routing/shared_examples"
+
+describe "routing for OpsController" do
+  let(:controller_name) { "ops" }
+
+  %w(
+    ap_form_data
+    cu_collection_fetch
+    explorer
+    fetch_audit_log
+    fetch_log
+    fetch_production_log
+    schedule_form_fields
+  ).each do |task|
+    describe "##{task}" do
+      it 'routes with GET' do
+        expect(get("/#{controller_name}/#{task}")).to route_to("#{controller_name}##{task}")
+      end
+    end
+  end
+
+  %w(
+    accordion_select
+    apply_imports
+    ap_edit
+    ap_form_data
+    aps_list
+    category_delete
+    category_edit
+    category_field_changed
+    ce_accept
+    ce_delete
+    ce_new_cat
+    ce_select
+    change_tab
+    cu_collection_update
+    cu_repair
+    cu_repair_field_changed
+    diagnostics_server_list
+    diagnostics_tree_select
+    explorer
+    label_tag_mapping_delete
+    label_tag_mapping_edit
+    label_tag_mapping_update
+    label_tag_mapping_field_changed
+    perf_chart_chooser
+    rbac_group_edit
+    rbac_group_seq_edit
+    rbac_group_seq_field_changed
+    rbac_groups_list
+    rbac_role_edit
+    rbac_roles_list
+    rbac_tags_edit
+    rbac_tenants_list
+    rbac_user_edit
+    rbac_users_list
+    region_edit
+    restart_server
+    schedule_edit
+    schedule_form_filter_type_field_changed
+    schedules_list
+    settings_form_field_changed
+    settings_update
+    show
+    smartproxy_affinity_field_changed
+    tl_chooser
+    tree_autoload
+    tree_select
+    upload_csv
+    upload_form_field_changed
+    upload_login_logo
+    upload_logo
+    wait_for_task
+    x_button
+    zone_edit
+  ).each do |task|
+    describe "##{task}" do
+      it 'routes with POST' do
+        expect(post("/#{controller_name}/#{task}")).to route_to("#{controller_name}##{task}")
+      end
+    end
+  end
+end

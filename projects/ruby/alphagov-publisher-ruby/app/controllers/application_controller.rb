@@ -1,0 +1,63 @@
+class ApplicationController < ActionController::Base
+  protect_from_forgery with: :exception
+  layout "legacy_application"
+
+  include GDS::SSO::ControllerMethods
+
+  before_action :authenticate_user!
+
+  rescue_from ActiveRecord::RecordNotFound, with: :record_not_found
+  rescue_from Notifications::Client::BadRequestError, with: :notify_bad_request
+
+  def template_folder_for(publication)
+    tmpl_folder = publication.editionable.class.to_s.underscore.pluralize.downcase.gsub("_edition", "")
+    "app/views/#{tmpl_folder}"
+  end
+
+  def setup_view_paths_for(publication)
+    prepend_view_path "app/views/editions"
+    prepend_view_path template_folder_for(publication)
+  end
+
+  def record_not_found(exception)
+    Rails.logger.warn "Error loading document: #{exception.message}"
+    render body: { 'raw': "404 Not Found" }, status: :not_found
+  end
+
+  def squash_multiparameter_datetime_attributes(params, attribute_names)
+    attribute_names.each do |attribute_name|
+      datetime_params = params.select { |k, _| k.include? attribute_name }.to_h.sort.map { |_, v| v.to_i }
+      params.delete_if { |k, _| k.include? attribute_name }
+      params[attribute_name] = Time.zone.local(*datetime_params) if datetime_params.present?
+    end
+    params
+  end
+
+  def notify_bad_request(exception)
+    # We use a team-only Notify API key in staging and integration this logs a more helpful message if an email is not in the team
+    if NotifyTeamOnlyError.matches?(exception)
+      Rails.logger.warn "Notify team-only API key error: #{exception.message}"
+      render plain: NotifyTeamOnlyError::MESSAGE, status: :bad_request
+    else
+      raise exception
+    end
+  end
+
+  def require_govuk_editor(redirect_path: root_path)
+    return if current_user.govuk_editor?
+
+    flash[:danger] = "You do not have permission to see this page."
+    redirect_to redirect_path
+  end
+
+  def require_editor_permissions(edition = resource)
+    return if current_user.has_editor_permissions?(edition)
+
+    flash[:danger] = "You do not have correct editor permissions for this action."
+    redirect_to edition_path(edition)
+  end
+
+  def require_user_accessibility_to_edition(edition)
+    render html: "You do not have permission to access this page - please <a href='https://guidance.publishing.service.gov.uk/accounts-support/make-content-requests/ask-updates-content'>raise a content request</a> with GDS to get it updated.".html_safe, status: :not_found unless edition.is_accessible_to?(current_user)
+  end
+end

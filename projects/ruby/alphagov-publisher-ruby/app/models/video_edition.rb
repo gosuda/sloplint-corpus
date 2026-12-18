@@ -1,0 +1,2 @@
+class VideoEdition < ApplicationRecord
+end

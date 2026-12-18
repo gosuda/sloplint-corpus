@@ -1,0 +1,239 @@
+require "rails_helper"
+
+RSpec.describe "CaseContact form ContactTopicAnswers and notes", type: :system do
+  subject do
+    sign_in user
+    visit new_case_contact_path(casa_case)
+  end
+
+  let(:casa_org) { create :casa_org, :all_reimbursements_enabled }
+  let(:casa_case) { volunteer.casa_cases.first }
+  let(:volunteer) { create :volunteer, :with_single_case, casa_org: }
+  let(:user) { volunteer }
+
+  let!(:contact_type) { create :contact_type, casa_org: }
+  let!(:contact_topics) { create_list :contact_topic, 2, casa_org: }
+  let(:contact_topic_questions) { contact_topics.map(&:question) }
+
+  let(:topic_select_class) { "contact-topic-id-select" }
+  let(:topic_answer_input_class) { "contact-topic-answer-input" }
+
+  let(:autosave_alert_div) { "#contact-form-notes" }
+  let(:autosave_alert_css) { 'small[role="alert"]' }
+  let(:autosave_alert_text) { "Saved!" }
+
+  def notes_section
+    page.find_by_id("contact-form-notes")
+  end
+
+  it "lists every contact topic as a checkbox (no dropdown)" do
+    subject
+
+    contact_topic_questions.each do |question|
+      expect(notes_section).to have_field(question, type: :checkbox)
+    end
+
+    expect(notes_section).to have_no_select(class: topic_select_class)
+  end
+
+  it "records answers for the checked topics", :js do
+    subject
+    fill_in_contact_details(contact_types: [contact_type.name])
+
+    topic_one = contact_topics.first
+    topic_two = contact_topics.last
+
+    fill_in_notes(contact_topic_answers_attrs: [
+      {question: topic_one.question, answer: "First discussion topic answer."},
+      {question: topic_two.question, answer: "Second discussion topic answer."}
+    ])
+
+    click_on "Submit"
+    expect(page).to have_content("Case contact successfully created.")
+    expect(CaseContact.active.size).to eq 1
+
+    case_contact = CaseContact.active.last
+    expect(case_contact.reload.contact_topic_answers.size).to eq 2
+    first_topic_answer = case_contact.contact_topic_answers.find_by(contact_topic_id: topic_one.id)
+    second_topic_answer = case_contact.contact_topic_answers.find_by(contact_topic_id: topic_two.id)
+    expect(first_topic_answer.value).to eq "First discussion topic answer."
+    expect(second_topic_answer.value).to eq "Second discussion topic answer."
+  end
+
+  it "does not create answers for topics left unchecked", :js do
+    subject
+    fill_in_contact_details(contact_types: [contact_type.name])
+
+    answer_topic contact_topics.first.question, "Only the first topic."
+
+    click_on "Submit"
+    expect(page).to have_content("Case contact successfully created.")
+
+    case_contact = CaseContact.active.last
+    expect(case_contact.contact_topic_answers.size).to eq 1
+    expect(case_contact.contact_topic_answers.first.contact_topic).to eq contact_topics.first
+  end
+
+  it "does not add multiple records for the same answer due to autosave", :js do
+    subject
+    fill_in_contact_details(contact_types: [contact_type.name])
+
+    answer_topic contact_topics.first.question, "First discussion topic answer."
+    within notes_section do
+      expect(page).to have_text "Saved"  # autosave success alert
+
+      expect(page).to have_no_text "Saved" # wait for clearing of alert
+    end
+    answer_topic contact_topics.first.question, "Changing the first topic answer."
+    within(notes_section) { expect(page).to have_text "Saved" }
+
+    click_on "Submit"
+    expect(page).to have_content("Case contact successfully created.")
+
+    expect(CaseContact.active.count).to eq(1)
+    expect(ContactTopicAnswer.count).to eq(1)
+    case_contact = CaseContact.active.last
+    created_answer = ContactTopicAnswer.last
+    expect(created_answer.contact_topic).to eq(contact_topics.first)
+    expect(created_answer.value).to eq "Changing the first topic answer."
+    expect(case_contact.contact_topic_answers.size).to eq 1
+    expect(case_contact.contact_topic_answers).to include created_answer
+  end
+
+  context "when casa org has no contact topics" do
+    let(:contact_topics) { [] }
+
+    it "displays a field for contact.notes", :js do
+      subject
+      expect(notes_section).to have_field "Additional notes"
+      expect(notes_section).to have_no_css("[data-topic-group]")
+
+      fill_in_contact_details
+      fill_in "Additional notes", with: "This is a note."
+
+      click_on "Submit"
+      expect(page).to have_content("Case contact successfully created.")
+
+      contact = CaseContact.active.last
+      expect(CaseContact.active.count).to eq(1)
+      expect(contact.contact_topic_answers).to be_empty
+      expect(contact.notes).to eq "This is a note."
+    end
+
+    it "saves 'Additional notes' answer as contact.notes", :js do
+      subject
+      fill_in_contact_details(contact_types: [contact_type.name])
+
+      fill_in "Additional notes", with: "This is a fake a topic answer."
+
+      click_on "Submit"
+      expect(page).to have_text("Case contact successfully created")
+
+      contact = CaseContact.active.last
+      expect(CaseContact.active.count).to eq(1)
+      expect(contact.contact_topic_answers).to be_empty
+      expect(contact.notes).to eq "This is a fake a topic answer."
+    end
+  end
+
+  context "when editing an existing case contact" do
+    subject do
+      sign_in user
+      visit edit_case_contact_path(case_contact)
+    end
+
+    let(:case_contact) { create :case_contact, casa_case:, creator: user }
+
+    context "when there are existing contact topic answers" do
+      let(:topic_one) { contact_topics.first }
+      let!(:answer_one) { create :contact_topic_answer, contact_topic: topic_one, case_contact: }
+      let(:topic_two) { contact_topics.second }
+      let!(:answer_two) { create :contact_topic_answer, contact_topic: topic_two, case_contact: }
+
+      it "checks the answered topics and fills their notes" do
+        subject
+
+        expect(notes_section).to have_checked_field(topic_one.question, type: :checkbox)
+        expect(notes_section).to have_checked_field(topic_two.question, type: :checkbox)
+
+        expect(notes_section).to have_field(class: topic_answer_input_class, with: answer_one.value)
+        expect(notes_section).to have_field(class: topic_answer_input_class, with: answer_two.value)
+      end
+
+      # Re-enabled 2026-07-31 -- same reasoning as the other two: the "only fails in the full suite"
+      # signature belonged to the ENV[] partial double in android_app_associations_spec.
+      it "removes an answer when its topic is unchecked", :js do
+        subject
+        fill_in_contact_details
+
+        notes_section.uncheck(topic_one.question)
+        # design-system confirmation dialog, not a browser confirm()
+        click_on "Remove topic"
+
+        expect(notes_section).to have_unchecked_field(topic_one.question, type: :checkbox)
+
+        click_on "Submit"
+        expect(page).to have_content(/Case contact .* was successfully updated./)
+
+        case_contact.reload
+        expect(ContactTopicAnswer.count).to eq(1)
+        expect(case_contact.contact_topic_answers.size).to eq(1)
+      end
+
+      it "keeps the topic when the removal is cancelled", :js do
+        subject
+        fill_in_contact_details
+
+        notes_section.uncheck(topic_one.question)
+        click_on "Cancel"
+
+        expect(notes_section).to have_checked_field(topic_one.question, type: :checkbox)
+
+        click_on "Submit"
+        expect(page).to have_content(/Case contact .* was successfully updated./)
+
+        case_contact.reload
+        expect(case_contact.contact_topic_answers.size).to eq(2)
+      end
+    end
+
+    it "autosaves form with answer inputs", :js do
+      subject
+
+      fill_in_contact_details(
+        contact_made: false, medium: "In person", occurred_on: 1.day.ago.to_date, hours: 1, minutes: 5
+      )
+
+      answer_topic contact_topics.first.question, "Topic One answer."
+      within autosave_alert_div do
+        find(autosave_alert_css, text: autosave_alert_text, wait: 3)
+      end
+
+      expect(page).to have_content("Editing existing case contact")
+
+      expect(CaseContact.count).to eq(1)
+      case_contact = CaseContact.last
+      expect(case_contact.casa_case).to eq casa_case
+      expect(ContactTopicAnswer.count).to eq(1)
+      expect(case_contact.contact_topic_answers.size).to eq(1)
+      expect(case_contact.contact_topic_answers.last.value).to eq "Topic One answer."
+
+      expect(case_contact.contact_made).to be false
+      expect(case_contact.medium_type).to eq "in-person"
+      expect(case_contact.duration_minutes).to eq 65
+      expect(case_contact.occurred_at).to eq 1.day.ago.to_date
+    end
+
+    context "when contact notes exist" do
+      let(:notes) { "This was previously saved as 'case_contact.notes'." }
+
+      before { case_contact.update! notes: }
+
+      it "presents an 'Additional notes' field" do
+        subject
+
+        expect(notes_section).to have_field("Additional notes", with: case_contact.notes)
+      end
+    end
+  end
+end

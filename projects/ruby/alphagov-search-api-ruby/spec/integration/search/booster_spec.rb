@@ -1,0 +1,44 @@
+require "spec_helper"
+
+RSpec.describe "BoosterTest" do
+  it "service manual formats are weighted down" do
+    IntegrationTestHelper.recreate_indices
+
+    commit_document(
+      "govuk_test",
+      {
+        "title" => "Agile is good",
+        "link" => "/agile-is-good",
+        "format" => "service_manual_guide",
+      },
+    )
+
+    commit_document(
+      "govuk_test",
+      {
+        "title" => "Being agile is good",
+        "link" => "/being-agile-is-good",
+        "format" => "service_manual_topic",
+      },
+    )
+
+    commit_document(
+      "govuk_test",
+      {
+        "title" => "Can we be agile?",
+        "link" => "/can-we-be-agile",
+        "format" => "cma_case",
+      },
+    )
+
+    get "/search?q=agile"
+
+    expect(result_titles.first).to eq("Can we be agile?")
+  end
+
+  def result_titles
+    parsed_response["results"].map do |result|
+      result["title"]
+    end
+  end
+end

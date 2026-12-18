@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/ManageIQ/manageiq-consumption
+rev: a83ba9b76dba38d0cd39fe6abba1e478602dd08e
+retrieved: 2026-12-18
+spdx: Apache-2.0
+subset: app/helpers/manageiq/showback/time_converter_helper.rb, app/helpers/manageiq/showback/units_converter_helper.rb, app/helpers/manageiq/showback/utils_helper.rb, app/models/manageiq/showback/data_rollup.rb, app/models/manageiq/showback/data_rollup/cpu.rb, app/models/manageiq/showback/data_rollup/disk.rb, app/models/manageiq/showback/data_rollup/fixed.rb, app/models/manageiq/showback/data_rollup/flavor.rb, app/models/manageiq/showback/data_rollup/mem.rb, app/models/manageiq/showback/data_rollup/metering.rb, app/models/manageiq/showback/data_rollup/net.rb, app/models/manageiq/showback/data_rollup/storage.rb, app/models/manageiq/showback/data_view.rb, app/models/manageiq/showback/envelope.rb, app/models/manageiq/showback/input_measure.rb, app/models/manageiq/showback/manager.rb, app/models/manageiq/showback/price_plan.rb, app/models/manageiq/showback/rate.rb, app/models/manageiq/showback/tier.rb, config/initializers/money.rb, lib/manageiq/consumption.rb, lib/manageiq/showback/engine.rb, lib/manageiq/showback/version.rb, spec/factories/data_rollup.rb, spec/factories/data_view.rb, spec/factories/envelope.rb, spec/factories/input_measure.rb, spec/factories/price_plan.rb, spec/factories/rate.rb, spec/factories/tier.rb, spec/helpers/time_converter_helper_spec.rb, spec/helpers/units_converter_helper_spec.rb, spec/helpers/utils_helper_spec.rb, spec/models/data_rollup/cpu_spec.rb, spec/models/data_rollup/flavor_spec.rb, spec/models/data_rollup/mem_spec.rb, spec/models/data_rollup_spec.rb, spec/models/data_view_spec.rb, spec/models/envelope_spec.rb, spec/models/input_measure_spec.rb, spec/models/manageiq/showback/version_spec.rb, spec/models/manager_spec.rb, spec/models/price_plan_spec.rb, spec/models/rate_spec.rb, spec/models/tier_spec.rb, spec/rails_helper.rb, spec/showback_spec.rb, spec/spec_helper.rb
+added_by: sloplint-corpus
+reason: ManageIQ/manageiq-consumption ruby source for syntax and diagnostic coverage
+modifications: unmodified subset copy

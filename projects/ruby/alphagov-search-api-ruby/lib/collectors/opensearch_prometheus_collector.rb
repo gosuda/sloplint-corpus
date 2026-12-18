@@ -1,0 +1,47 @@
+require "prometheus_exporter"
+require "prometheus_exporter/server"
+
+module Collectors
+  class OpensearchPrometheusCollector < PrometheusExporter::Server::TypeCollector
+    def type
+      "opensearch"
+    end
+
+    def metrics
+      disk_space_gauge = PrometheusExporter::Metric::Gauge.new("search_api_opensearch_disk_space", "Percentage of available disk space for Opensearch")
+      status_gauge = PrometheusExporter::Metric::Gauge.new("search_api_opensearch_status", "Status of the Opensearch cluster (red = 2, yellow = 1, green = 0)")
+
+      free_disk_space_ratios.each do |node, space|
+        disk_space_gauge.observe(space, node:)
+      end
+      status_gauge.observe(cluster_health)
+      [disk_space_gauge, status_gauge]
+    end
+
+  private
+
+    def free_disk_space_ratios
+      nodes_stats_hash = Services.opensearch.nodes.stats(metric: "fs")
+
+      nodes_stats_hash["nodes"].transform_values do |node|
+        total = node.dig("fs", "total", "total_in_bytes")
+        available = node.dig("fs", "total", "available_in_bytes")
+
+        raise "Node stats invalid: #{nodes_stats_hash}" unless total&.positive?
+
+        available.to_f / total
+      end
+    end
+
+    def cluster_health
+      status_string = Services.opensearch.cluster.health["status"]
+      case status_string
+      when "green"  then 0
+      when "yellow" then 1
+      when "red"    then 2
+      else 3 # Can be 'unknown' or 'unavailable' in rare cases according to the docs:
+        # https://docs.opensearch.org/latest/api-reference/cluster-api/cluster-health/
+      end
+    end
+  end
+end
