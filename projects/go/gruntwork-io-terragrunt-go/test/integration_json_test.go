@@ -1,0 +1,414 @@
+package test_test
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
+	"testing"
+
+	"github.com/gruntwork-io/terragrunt/pkg/config"
+	"github.com/gruntwork-io/terragrunt/test/helpers"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+const (
+	testFixtureRenderJSONMetadata    = "fixtures/render-json-metadata"
+	testFixtureRenderJSONMockOutputs = "fixtures/render-json-mock-outputs"
+	testFixtureRenderJSONInputs      = "fixtures/render-json-inputs"
+)
+
+func TestRenderJsonWithMockOutputs(t *testing.T) {
+	t.Parallel()
+
+	tmpEnvPath := helpers.CopyEnvironment(t, testFixtureRenderJSONMockOutputs)
+	helpers.CleanupTerraformFolder(t, tmpEnvPath)
+	tmpDir := filepath.Join(tmpEnvPath, testFixtureRenderJSONMockOutputs, "app")
+
+	var expectedMetadata = map[string]any{
+		"found_in_file": filepath.Join(tmpDir, "terragrunt.hcl"),
+	}
+
+	jsonOut := filepath.Join(tmpDir, "terragrunt.rendered.json")
+
+	helpers.RunTerragrunt(
+		t,
+		fmt.Sprintf(
+			"terragrunt render --json -w --with-metadata --non-interactive --working-dir %s  --out %s",
+			tmpDir,
+			jsonOut,
+		),
+	)
+
+	jsonBytes, err := os.ReadFile(jsonOut)
+	require.NoError(t, err)
+
+	var renderedJSON = map[string]any{}
+	require.NoError(t, json.Unmarshal(jsonBytes, &renderedJSON))
+
+	dependency := renderedJSON[config.MetadataDependency]
+
+	var expectedDependency = map[string]any{
+		"module": map[string]any{
+			"metadata": expectedMetadata,
+			"value": map[string]any{
+				"config_path": "../dependency",
+				"enabled":     nil,
+				"mock_outputs": map[string]any{
+					"bastion_host_security_group_id": "123",
+					"security_group_id":              "sg-abcd1234",
+				},
+				"mock_outputs_allowed_terraform_commands": [1]string{"validate"},
+				"mock_outputs_merge_strategy_with_state":  nil,
+				"mock_outputs_merge_with_state":           nil,
+				"name":                                    "module",
+				"outputs":                                 nil,
+				"inputs":                                  nil,
+				"skip":                                    nil,
+			},
+		},
+	}
+
+	serializedDependency, err := json.Marshal(dependency)
+	require.NoError(t, err)
+
+	serializedExpectedDependency, err := json.Marshal(expectedDependency)
+	require.NoError(t, err)
+	assert.Equal(t, string(serializedExpectedDependency), string(serializedDependency))
+}
+
+func TestRenderJsonMetadataIncludes(t *testing.T) {
+	t.Parallel()
+
+	tmpEnvPath := helpers.CopyEnvironment(t, testFixtureRenderJSONMetadata)
+	helpers.CleanupTerraformFolder(t, tmpEnvPath)
+	tmpDir := filepath.Join(tmpEnvPath, testFixtureRenderJSONMetadata, "includes", "app")
+
+	terragruntHcl := filepath.Join(
+		tmpEnvPath,
+		testFixtureRenderJSONMetadata,
+		"includes",
+		"app",
+		"terragrunt.hcl",
+	)
+	localsHcl := filepath.Join(
+		tmpEnvPath,
+		testFixtureRenderJSONMetadata,
+		"includes",
+		"app",
+		"locals.hcl",
+	)
+	inputHcl := filepath.Join(
+		tmpEnvPath,
+		testFixtureRenderJSONMetadata,
+		"includes",
+		"app",
+		"inputs.hcl",
+	)
+	generateHcl := filepath.Join(
+		tmpEnvPath,
+		testFixtureRenderJSONMetadata,
+		"includes",
+		"app",
+		"generate.hcl",
+	)
+	commonHcl := filepath.Join(
+		tmpEnvPath,
+		testFixtureRenderJSONMetadata,
+		"includes",
+		"common",
+		"common.hcl",
+	)
+
+	var (
+		terragruntMetadata = map[string]any{"found_in_file": terragruntHcl}
+		localsMetadata     = map[string]any{"found_in_file": localsHcl}
+		inputMetadata      = map[string]any{"found_in_file": inputHcl}
+		generateMetadata   = map[string]any{"found_in_file": generateHcl}
+		commonMetadata     = map[string]any{"found_in_file": commonHcl}
+	)
+
+	jsonOut := filepath.Join(tmpDir, "terragrunt.rendered.json")
+
+	helpers.RunTerragrunt(
+		t,
+		fmt.Sprintf(
+			"terragrunt render --json -w --with-metadata --non-interactive --working-dir %s  --out %s",
+			tmpDir,
+			jsonOut,
+		),
+	)
+
+	jsonBytes, err := os.ReadFile(jsonOut)
+	require.NoError(t, err)
+
+	var renderedJSON = map[string]any{}
+	require.NoError(t, json.Unmarshal(jsonBytes, &renderedJSON))
+
+	var (
+		inputs         = renderedJSON[config.MetadataInputs]
+		expectedInputs = map[string]any{
+			"content": map[string]any{"metadata": localsMetadata, "value": "test"},
+			"qwe":     map[string]any{"metadata": inputMetadata, "value": "123"},
+		}
+	)
+
+	assert.True(t, reflect.DeepEqual(expectedInputs, inputs))
+
+	var (
+		locals         = renderedJSON[config.MetadataLocals]
+		expectedLocals = map[string]any{
+			"abc": map[string]any{"metadata": terragruntMetadata, "value": "xyz"},
+		}
+	)
+
+	assert.True(t, reflect.DeepEqual(expectedLocals, locals))
+
+	var (
+		generate         = renderedJSON[config.MetadataGenerateConfigs]
+		expectedGenerate = map[string]any{
+			"provider": map[string]any{
+				"metadata": generateMetadata,
+				"value": map[string]any{
+					"comment_prefix":    "# ",
+					"contents":          "# test\n",
+					"disable_signature": false,
+					"disable":           false,
+					"if_exists":         "overwrite",
+					"if_disabled":       "skip",
+					"hcl_fmt":           nil,
+					"mutable":           nil,
+					"path":              "provider.tf",
+				},
+			},
+		}
+	)
+
+	// compare fields by serialization in json since map from "value" field is not deterministic
+	serializedGenerate, err := json.Marshal(generate)
+	require.NoError(t, err)
+
+	serializedExpectedGenerate, err := json.Marshal(expectedGenerate)
+	require.NoError(t, err)
+
+	assert.Equal(t, string(serializedExpectedGenerate), string(serializedGenerate))
+
+	var (
+		remoteState         = renderedJSON[config.MetadataRemoteState]
+		expectedRemoteState = map[string]any{
+			"metadata": commonMetadata,
+			"value": map[string]any{
+				"backend":                         "s3",
+				"disable_dependency_optimization": false,
+				"disable_init":                    false,
+				"generate":                        nil,
+				"config": map[string]any{
+					"bucket": "mybucket",
+					"key":    "path/to/my/key",
+					"region": "us-east-1",
+				},
+				"encryption": nil,
+			},
+		}
+	)
+
+	// compare fields by serialization in json since map from "value" field is not deterministic
+	serializedRemoteState, err := json.Marshal(remoteState)
+	require.NoError(t, err)
+
+	serializedExpectedRemoteState, err := json.Marshal(expectedRemoteState)
+	require.NoError(t, err)
+
+	assert.Equal(t, string(serializedExpectedRemoteState), string(serializedRemoteState))
+}
+
+func TestRenderJsonMetadataDependency(t *testing.T) {
+	t.Parallel()
+
+	tmpEnvPath := helpers.CopyEnvironment(t, testFixtureRenderJSONMetadata)
+	helpers.CleanupTerraformFolder(t, tmpEnvPath)
+	tmpDir := filepath.Join(tmpEnvPath, testFixtureRenderJSONMetadata, "dependency", "app")
+
+	terragruntHcl := filepath.Join(
+		tmpEnvPath,
+		testFixtureRenderJSONMetadata,
+		"dependency",
+		"app",
+		"terragrunt.hcl",
+	)
+
+	var terragruntMetadata = map[string]any{
+		"found_in_file": terragruntHcl,
+	}
+
+	jsonOut := filepath.Join(tmpDir, "terragrunt.rendered.json")
+
+	helpers.RunTerragrunt(
+		t,
+		fmt.Sprintf(
+			"terragrunt render --json -w --with-metadata --non-interactive --working-dir %s  --out %s",
+			tmpDir,
+			jsonOut,
+		),
+	)
+
+	jsonBytes, err := os.ReadFile(jsonOut)
+	require.NoError(t, err)
+
+	var renderedJSON = map[string]any{}
+	require.NoError(t, json.Unmarshal(jsonBytes, &renderedJSON))
+
+	var dependency = renderedJSON[config.MetadataDependency]
+
+	var expectedDependency = map[string]any{
+		"dep": map[string]any{
+			"metadata": terragruntMetadata,
+			"value": map[string]any{
+				"config_path": "../dependency",
+				"mock_outputs": map[string]any{
+					"test": "value",
+				},
+				"mock_outputs_allowed_terraform_commands": nil,
+				"mock_outputs_merge_strategy_with_state":  nil,
+				"mock_outputs_merge_with_state":           nil,
+				"name":                                    "dep",
+				"outputs":                                 nil,
+				"inputs":                                  nil,
+				"skip":                                    nil,
+				"enabled":                                 nil,
+			},
+		},
+		"dep2": map[string]any{
+			"metadata": terragruntMetadata,
+			"value": map[string]any{
+				"config_path": "../dependency2",
+				"enabled":     nil,
+				"mock_outputs": map[string]any{
+					"test2": "value2",
+				},
+				"mock_outputs_allowed_terraform_commands": nil,
+				"mock_outputs_merge_strategy_with_state":  nil,
+				"mock_outputs_merge_with_state":           nil,
+				"name":                                    "dep2",
+				"outputs":                                 nil,
+				"inputs":                                  nil,
+				"skip":                                    nil,
+			},
+		},
+	}
+
+	// compare fields by serialization in json since map from "value" field is not deterministic
+	serializedDependency, err := json.Marshal(dependency)
+	require.NoError(t, err)
+
+	serializedExpectedDependency, err := json.Marshal(expectedDependency)
+	require.NoError(t, err)
+
+	assert.Equal(t, string(serializedExpectedDependency), string(serializedDependency))
+}
+
+func TestRenderJsonMetadataTerraform(t *testing.T) {
+	t.Parallel()
+
+	tmpEnvPath := helpers.CopyEnvironment(t, testFixtureRenderJSONMetadata)
+	helpers.CleanupTerraformFolder(t, tmpEnvPath)
+	tmpDir := filepath.Join(
+		tmpEnvPath,
+		testFixtureRenderJSONMetadata,
+		"terraform-remote-state",
+		"app",
+	)
+
+	commonHcl := filepath.Join(
+		tmpEnvPath,
+		testFixtureRenderJSONMetadata,
+		"terraform-remote-state",
+		"common",
+		"terraform.hcl",
+	)
+	remoteStateHcl := filepath.Join(
+		tmpEnvPath,
+		testFixtureRenderJSONMetadata,
+		"terraform-remote-state",
+		"common",
+		"remote_state.hcl",
+	)
+
+	var (
+		terragruntMetadata = map[string]any{"found_in_file": commonHcl}
+		remoteMetadata     = map[string]any{"found_in_file": remoteStateHcl}
+	)
+
+	jsonOut := filepath.Join(tmpDir, "terragrunt.rendered.json")
+
+	helpers.RunTerragrunt(
+		t,
+		fmt.Sprintf(
+			"terragrunt render --json -w --with-metadata --non-interactive --working-dir %s  --out %s",
+			tmpDir,
+			jsonOut,
+		),
+	)
+
+	jsonBytes, err := os.ReadFile(jsonOut)
+	require.NoError(t, err)
+
+	var renderedJSON = map[string]any{}
+	require.NoError(t, json.Unmarshal(jsonBytes, &renderedJSON))
+
+	var (
+		terraform         = renderedJSON[config.MetadataTerraform]
+		expectedTerraform = map[string]any{
+			"metadata": terragruntMetadata,
+			"value": map[string]any{
+				"after_hook":               map[string]any{},
+				"before_hook":              map[string]any{},
+				"error_hook":               map[string]any{},
+				"extra_arguments":          map[string]any{},
+				"include_in_copy":          nil,
+				"exclude_from_copy":        nil,
+				"source":                   "../terraform",
+				"copy_terraform_lock_file": nil,
+			},
+		}
+	)
+
+	// compare fields by serialization in json since map from "value" field is not deterministic
+	serializedTerraform, err := json.Marshal(terraform)
+	require.NoError(t, err)
+
+	serializedExpectedTerraform, err := json.Marshal(expectedTerraform)
+	require.NoError(t, err)
+
+	assert.Equal(t, string(serializedExpectedTerraform), string(serializedTerraform))
+
+	var (
+		remoteState         = renderedJSON[config.MetadataRemoteState]
+		expectedRemoteState = map[string]any{
+			"metadata": remoteMetadata,
+			"value": map[string]any{
+				"backend": "s3",
+				"config": map[string]any{
+					"bucket": "mybucket",
+					"key":    "path/to/my/key",
+					"region": "us-east-1",
+				},
+				"encryption":                      nil,
+				"disable_dependency_optimization": false,
+				"disable_init":                    false,
+				"generate":                        nil,
+			},
+		}
+	)
+
+	// compare fields by serialization in json since map from "value" field is not deterministic
+	serializedRemoteState, err := json.Marshal(remoteState)
+	require.NoError(t, err)
+
+	serializedExpectedRemoteState, err := json.Marshal(expectedRemoteState)
+	require.NoError(t, err)
+
+	assert.Equal(t, string(serializedExpectedRemoteState), string(serializedRemoteState))
+}

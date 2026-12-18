@@ -1,0 +1,14 @@
+//go:build !windows
+
+package signal
+
+import (
+	"os"
+	"syscall"
+)
+
+// InterruptSignal is an interrupt signal.
+var InterruptSignal = syscall.SIGINT
+
+// InterruptSignals contains a list of signals that are treated as interrupts.
+var InterruptSignals = []os.Signal{syscall.SIGTERM, syscall.SIGINT}

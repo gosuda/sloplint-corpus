@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/kubernetes-sigs/structured-merge-diff
+rev: 560aaa513ea735bf59e6011feecd5388e2dfeae9
+retrieved: 2026-12-18
+spdx: Apache-2.0
+subset: fieldpath/doc.go, fieldpath/element.go, fieldpath/element_test.go, fieldpath/fieldpath_test.go, fieldpath/fromvalue.go, fieldpath/fromvalue_test.go, fieldpath/managers.go, fieldpath/managers_test.go, fieldpath/path.go, fieldpath/path_test.go, fieldpath/pathelementmap.go, fieldpath/pathelementmap_test.go, fieldpath/serialize-pe.go, fieldpath/serialize-pe_test.go, fieldpath/serialize.go, fieldpath/serialize_test.go, fieldpath/set_test.go, internal/cli/main_test.go, internal/cli/operation.go, internal/cli/options.go, internal/json/json.go, merge/conflict.go, merge/conflict_test.go, merge/deduced_test.go, merge/default_keys_test.go, merge/duplicates_test.go, merge/extract_apply_test.go, merge/field_level_overrides_test.go, merge/ignore_test.go, merge/key_test.go, merge/leaf_test.go, merge/multiple_appliers_test.go, merge/nested_test.go, merge/obsolete_versions_test.go, merge/preserve_unknown_test.go, merge/real_test.go, merge/schema_change_test.go, merge/set_test.go, merge/update.go, smd/main.go, typed/compare.go, typed/comparison_test.go, typed/deduced_test.go, typed/doc.go, typed/helpers.go, typed/helpers_test.go, typed/merge.go, typed/merge_test.go, typed/parser.go, typed/parser_test.go, typed/reconcile_schema.go, typed/reconcile_schema_test.go, typed/remove.go, typed/remove_test.go, typed/symdiff_test.go, typed/tofieldset.go, typed/toset_test.go, typed/validate.go, typed/validate_test.go, value/allocator.go, value/doc.go, value/equals_test.go, value/fields.go, value/jsontagutil_test.go, value/less_test.go, value/list.go, value/listreflect.go, value/listunstructured.go, value/map.go, value/mapreflect.go, value/mapunstructured.go, value/scalar.go, value/structreflect.go, value/value.go, value/value_test.go, value/valuereflect.go, value/valuereflect_test.go, value/valueunstructured.go
+added_by: sloplint-corpus
+reason: kubernetes-sigs/structured-merge-diff go source for syntax and diagnostic coverage
+modifications: unmodified subset copy

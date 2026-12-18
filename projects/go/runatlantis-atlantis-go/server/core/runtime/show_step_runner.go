@@ -1,0 +1,65 @@
+// Copyright 2025 The Atlantis Authors
+// SPDX-License-Identifier: Apache-2.0
+
+package runtime
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+
+	"github.com/hashicorp/go-version"
+	"github.com/runatlantis/atlantis/server/core/terraform"
+	"github.com/runatlantis/atlantis/server/events/command"
+)
+
+const minimumShowTfVersion string = "0.12.0"
+
+func NewShowStepRunner(executor TerraformExec, defaultTfDistribution terraform.Distribution, defaultTFVersion *version.Version) (Runner, error) {
+	showStepRunner := &showStepRunner{
+		terraformExecutor:     executor,
+		defaultTfDistribution: defaultTfDistribution,
+		defaultTFVersion:      defaultTFVersion,
+	}
+	remotePlanRunner := NullRunner{}
+	runner := NewPlanTypeStepRunnerDelegate(showStepRunner, remotePlanRunner)
+	return NewMinimumVersionStepRunnerDelegate(minimumShowTfVersion, defaultTFVersion, runner)
+}
+
+// showStepRunner runs terraform show on an existing plan file and outputs it to a json file
+type showStepRunner struct {
+	terraformExecutor     TerraformExec
+	defaultTfDistribution terraform.Distribution
+	defaultTFVersion      *version.Version
+}
+
+func (p *showStepRunner) Run(ctx command.ProjectContext, _ []string, path string, envs map[string]string) (string, error) {
+	tfDistribution := terraform.SelectDistribution(p.defaultTfDistribution, ctx.TerraformDistribution)
+	tfVersion := p.defaultTFVersion
+	if ctx.TerraformVersion != nil {
+		tfVersion = ctx.TerraformVersion
+	}
+
+	planFile := GetPlanFilePath(ctx, path)
+	showResultFile := filepath.Join(path, ctx.GetShowResultFileName())
+
+	output, err := p.terraformExecutor.RunCommandWithVersion(
+		ctx,
+		path,
+		[]string{"show", "-json", filepath.Clean(planFile)},
+		envs,
+		tfDistribution,
+		tfVersion,
+		ctx.Workspace,
+	)
+
+	if err != nil {
+		return "", fmt.Errorf("running terraform show: %w", err)
+	}
+
+	if err := os.WriteFile(showResultFile, []byte(output), 0600); err != nil {
+		return "", fmt.Errorf("writing terraform show result: %w", err)
+	}
+
+	return output, nil
+}

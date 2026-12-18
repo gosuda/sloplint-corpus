@@ -1,0 +1,99 @@
+package helm
+
+import (
+	"context"
+	"fmt"
+	"maps"
+	"path/filepath"
+	"slices"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/gruntwork-io/terratest/modules/core/v2/files"
+	"github.com/gruntwork-io/terratest/modules/core/v2/testing"
+)
+
+// FormatSetValuesAsArgs formats the given values as command line args for helm using the given flag (e.g flags of
+// the format "--set"/"--set-string"/"--set-json" resulting in args like --set/set-string/set-json key=value...).
+func FormatSetValuesAsArgs(setValues map[string]string, flag string) []string {
+	args := make([]string, 0, len(setValues)*2)
+
+	keys := slices.Sorted(maps.Keys(setValues))
+	for _, key := range keys {
+		value := setValues[key]
+		argValue := fmt.Sprintf("%s=%s", key, value)
+		args = append(args, flag, argValue)
+	}
+
+	return args
+}
+
+// FormatValuesFilesAsArgsContext formats the given list of values file paths as command line args for helm (e.g of the
+// format -f path). The ctx parameter is accepted for API consistency with other Context-aware helpers.
+// This will fail the test if one of the paths do not exist or the absolute path can not be determined.
+func FormatValuesFilesAsArgsContext(t testing.TestingT, ctx context.Context, valuesFiles []string) []string {
+	args, err := FormatValuesFilesAsArgsContextE(ctx, valuesFiles)
+	require.NoError(t, err)
+
+	return args
+}
+
+// FormatValuesFilesAsArgsContextE formats the given list of values file paths as command line args for helm (e.g of the
+// format -f path). The ctx parameter is accepted for API consistency with other Context-aware helpers.
+// This will error if the file does not exist.
+func FormatValuesFilesAsArgsContextE(ctx context.Context, valuesFiles []string) ([]string, error) {
+	args := []string{}
+
+	for _, valuesFilePath := range valuesFiles {
+
+		absValuesFilePath, err := filepath.Abs(valuesFilePath)
+		if err != nil {
+			return args, err
+		}
+
+		if !files.FileExists(absValuesFilePath) {
+			return args, ValuesFileNotFoundError{valuesFilePath}
+		}
+
+		args = append(args, "-f", absValuesFilePath)
+	}
+
+	return args, nil
+}
+
+// FormatSetFilesAsArgsContext formats the given list of keys and file paths as command line args for helm to set from
+// file (e.g of the format --set-file key=path). The ctx parameter is accepted for API consistency with other
+// Context-aware helpers. This will fail the test if one of the paths do not exist or the absolute path can not be
+// determined.
+func FormatSetFilesAsArgsContext(t testing.TestingT, ctx context.Context, setFiles map[string]string) []string {
+	args, err := FormatSetFilesAsArgsContextE(ctx, setFiles)
+	require.NoError(t, err)
+
+	return args
+}
+
+// FormatSetFilesAsArgsContextE formats the given list of keys and file paths as command line args for helm to set from
+// file (e.g of the format --set-file key=path). The ctx parameter is accepted for API consistency with other
+// Context-aware helpers.
+func FormatSetFilesAsArgsContextE(ctx context.Context, setFiles map[string]string) ([]string, error) {
+	args := []string{}
+
+	keys := slices.Sorted(maps.Keys(setFiles))
+	for _, key := range keys {
+		setFilePath := setFiles[key]
+
+		absSetFilePath, err := filepath.Abs(setFilePath)
+		if err != nil {
+			return args, err
+		}
+
+		if !files.FileExists(absSetFilePath) {
+			return args, SetFileNotFoundError{setFilePath}
+		}
+
+		argValue := fmt.Sprintf("%s=%s", key, absSetFilePath)
+		args = append(args, "--set-file", argValue)
+	}
+
+	return args, nil
+}

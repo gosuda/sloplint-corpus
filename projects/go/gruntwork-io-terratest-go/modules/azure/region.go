@@ -1,0 +1,205 @@
+package azure
+
+import (
+	"context"
+
+	"github.com/gruntwork-io/terratest/modules/core/v2/random"
+	"github.com/gruntwork-io/terratest/modules/core/v2/testing"
+	"github.com/stretchr/testify/require"
+)
+
+// Reference for region list: https://azure.microsoft.com/en-us/global-infrastructure/locations/
+var stableRegions = []string{
+
+	"centralus",
+	"eastus",
+	"eastus2",
+	"northcentralus",
+	"southcentralus",
+	"westcentralus",
+	"westus",
+	"westus2",
+	"canadacentral",
+	"canadaeast",
+	"brazilsouth",
+
+	"northeurope",
+	"westeurope",
+	"francecentral",
+	"francesouth",
+	"uksouth",
+	"ukwest",
+
+	"eastasia",
+	"southeastasia",
+	"australiacentral",
+	"australiacentral2",
+	"australiaeast",
+	"australiasoutheast",
+	"chinaeast",
+	"chinaeast2",
+	"chinanorth",
+	"chinanorth2",
+	"centralindia",
+	"southindia",
+	"westindia",
+	"japaneast",
+	"japanwest",
+	"koreacentral",
+	"koreasouth",
+
+	"southafricanorth",
+	"southafricawest",
+	"uaecentral",
+	"uaenorth",
+}
+
+// GetRandomStableRegionContext gets a randomly chosen Azure region that is considered stable.
+// Like GetRandomRegionContext, you can further restrict the stable region list using approvedRegions
+// and forbiddenRegions. We consider stable regions to be those that have been around for at least 1 year.
+// Note that regions in the approvedRegions list that are not considered stable are ignored.
+// This function would fail the test if there is an error.
+// The ctx parameter supports cancellation and timeouts.
+func GetRandomStableRegionContext(t testing.TestingT, ctx context.Context, approvedRegions []string, forbiddenRegions []string, subscriptionID string) string {
+	t.Helper()
+
+	regionsToPickFrom := stableRegions
+
+	if len(approvedRegions) > 0 {
+		regionsToPickFrom = intersection(regionsToPickFrom, approvedRegions)
+	}
+
+	if len(forbiddenRegions) > 0 {
+		regionsToPickFrom = subtract(regionsToPickFrom, forbiddenRegions)
+	}
+
+	return GetRandomRegionContext(t, ctx, regionsToPickFrom, nil, subscriptionID)
+}
+
+// GetRandomRegionContext gets a randomly chosen Azure region.
+// If approvedRegions is not empty, this will be a region from the approvedRegions list; otherwise,
+// this method will fetch the latest list of regions from the Azure APIs and pick one of those.
+// If forbiddenRegions is not empty, this method will make sure the returned region is not in the forbiddenRegions list.
+// This function would fail the test if there is an error.
+// The ctx parameter supports cancellation and timeouts.
+func GetRandomRegionContext(t testing.TestingT, ctx context.Context, approvedRegions []string, forbiddenRegions []string, subscriptionID string) string {
+	t.Helper()
+
+	region, err := GetRandomRegionContextE(t, ctx, approvedRegions, forbiddenRegions, subscriptionID)
+	require.NoError(t, err)
+
+	return region
+}
+
+// GetRandomRegionContextE gets a randomly chosen Azure region.
+// If approvedRegions is not empty, this will be a region from the approvedRegions list; otherwise,
+// this method will fetch the latest list of regions from the Azure APIs and pick one of those.
+// If forbiddenRegions is not empty, this method will make sure the returned region is not in the forbiddenRegions list.
+// The ctx parameter supports cancellation and timeouts.
+func GetRandomRegionContextE(t testing.TestingT, ctx context.Context, approvedRegions []string, forbiddenRegions []string, subscriptionID string) (string, error) {
+
+	subscriptionID, err := getTargetAzureSubscription(subscriptionID)
+	if err != nil {
+		return "", err
+	}
+
+	regionsToPickFrom := approvedRegions
+
+	if len(regionsToPickFrom) == 0 {
+		allRegions, err := GetAllAzureRegionsContextE(t, ctx, subscriptionID)
+		if err != nil {
+			return "", err
+		}
+
+		regionsToPickFrom = allRegions
+	}
+
+	regionsToPickFrom = subtract(regionsToPickFrom, forbiddenRegions)
+	region := random.RandomString(regionsToPickFrom)
+
+	return region, nil
+}
+
+// GetAllAzureRegionsContext gets the list of Azure regions available in this subscription.
+// This function would fail the test if there is an error.
+// The ctx parameter supports cancellation and timeouts.
+func GetAllAzureRegionsContext(t testing.TestingT, ctx context.Context, subscriptionID string) []string {
+	t.Helper()
+
+	out, err := GetAllAzureRegionsContextE(t, ctx, subscriptionID)
+	require.NoError(t, err)
+
+	return out
+}
+
+// GetAllAzureRegionsContextE gets the list of Azure regions available in this subscription.
+// The ctx parameter supports cancellation and timeouts.
+func GetAllAzureRegionsContextE(t testing.TestingT, ctx context.Context, subscriptionID string) ([]string, error) {
+
+	subscriptionID, err := getTargetAzureSubscription(subscriptionID)
+	if err != nil {
+		return nil, err
+	}
+
+	subscriptionClient, err := CreateSubscriptionsClientContextE(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	// Get list of Azure locations via pager
+	var regions []string
+
+	pager := subscriptionClient.NewListLocationsPager(subscriptionID, nil)
+	for pager.More() {
+		page, err := pager.NextPage(ctx)
+		if err != nil {
+			return nil, err
+		}
+
+		for _, region := range page.Value {
+			if region == nil || region.Name == nil {
+				continue
+			}
+
+			regions = append(regions, *region.Name)
+		}
+	}
+
+	return regions, nil
+}
+
+// intersection returns the items present in both lists, de-duplicated, in the
+// order they appear in list1.
+func intersection[T comparable](list1, list2 []T) []T {
+	lookups := make(map[T]struct{}, len(list2))
+	for _, item := range list2 {
+		lookups[item] = struct{}{}
+	}
+
+	out := make([]T, 0, min(len(list1), len(list2)))
+	for _, item := range list1 {
+		if _, found := lookups[item]; found {
+			out = append(out, item)
+			delete(lookups, item) // delete so a repeated list1 item isn't emitted twice
+		}
+	}
+
+	return out
+}
+
+// subtract returns the items in list1 that are not in list2.
+func subtract[T comparable](list1, list2 []T) []T {
+	lookups := make(map[T]struct{}, len(list2))
+	for _, item := range list2 {
+		lookups[item] = struct{}{}
+	}
+
+	out := make([]T, 0, len(list1))
+	for _, item := range list1 {
+		if _, found := lookups[item]; !found {
+			out = append(out, item)
+		}
+	}
+
+	return out
+}
