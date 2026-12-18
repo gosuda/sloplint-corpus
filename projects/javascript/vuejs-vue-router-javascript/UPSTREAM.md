@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/vuejs/vue-router
+rev: 680ccc68c506cca9be6207745043245d61fa715a
+retrieved: 2026-12-18
+spdx: MIT
+subset: scripts/verifyCommitMsg.js, src/components/view.js, src/composables/globals.js, src/composables/guards.js, src/composables/index.js, src/composables/useLink.js, src/composables/utils.js, src/entries/cjs.js, src/entries/esm.js, src/index.js, src/install.js, src/util/dom.js, src/util/errors.js, src/util/misc.js, test/e2e/browserstack-send-status.js, test/e2e/nightwatch.browserstack.js, test/e2e/nightwatch.config.js, test/e2e/runner.js, test/e2e/specs/active-links.js, test/e2e/specs/auth-flow.js, test/e2e/specs/basic.js, test/e2e/specs/composables.js, test/e2e/specs/data-fetching.js, test/e2e/specs/hash-mode.js, test/e2e/specs/hash-scroll-behavior.js, test/e2e/specs/history-state.js, test/e2e/specs/keepalive-view.js, test/e2e/specs/lazy-loading-before-mount.js, test/e2e/specs/lazy-loading.js, test/e2e/specs/multi-app.js, test/e2e/specs/named-routes.js, test/e2e/specs/named-views.js, test/e2e/specs/navigation-guards.js, test/e2e/specs/nested-router.js, test/e2e/specs/nested-routes.js, test/e2e/specs/redirect.js, test/e2e/specs/restart-app.js, test/e2e/specs/route-alias.js, test/e2e/specs/route-matching.js, test/e2e/specs/route-params.js, test/e2e/specs/route-props.js, test/e2e/specs/scroll-behavior.js, test/e2e/specs/transitions.js, test/unit/specs/abstract-history.spec.js, test/unit/specs/api.spec.js, test/unit/specs/async.spec.js, test/unit/specs/create-map.spec.js, test/unit/specs/create-matcher.spec.js, test/unit/specs/custom-query.spec.js, test/unit/specs/discrete-components.spec.js, test/unit/specs/error-handling.spec.js, test/unit/specs/location.spec.js, test/unit/specs/node.spec.js, test/unit/specs/onReady.spec.js, test/unit/specs/path.spec.js, test/unit/specs/query.spec.js, test/unit/specs/route.spec.js
+added_by: sloplint-corpus
+reason: vuejs/vue-router javascript source for syntax and diagnostic coverage
+modifications: unmodified subset copy

@@ -1,0 +1,143 @@
+import Controller, { inject as controller } from '@ember/controller';
+import { tracked } from '@glimmer/tracking';
+import { action } from '@ember/object';
+import { schedule } from '@ember/runloop';
+import { service } from '@ember/service';
+
+import { trackedArray, trackedObject } from '@ember/reactive/collections';
+
+export default class ApplicationController extends Controller {
+  @controller('component-tree') componentTreeController;
+
+  /**
+   * Service used to broadcast changes to the application's layout
+   * such as toggling of the object inspector.
+   */
+  @service layout;
+  @service port;
+
+  // Indicates that the extension window is focused,
+  @tracked active = true;
+  @tracked isDragging = false;
+  @tracked deprecationCount = 0;
+  @tracked inspectorWidth = 360;
+  /**
+   * Indicates if the inspector has detected an ember app.
+   */
+  isEmberApplication = false;
+  @tracked _navWidthExpanded = 180;
+  @tracked _navWidthCollapsed = 48;
+  @tracked navIsCollapsed = false;
+  @tracked mixinDetails = trackedObject({});
+  @tracked mixinStack = trackedArray([]);
+
+  get navWidth() {
+    return this.navIsCollapsed
+      ? this._navWidthCollapsed
+      : this._navWidthExpanded;
+  }
+
+  set navWidth(value) {
+    this._navWidthExpanded = value;
+  }
+
+  @action
+  setNavWidth(width) {
+    this.navWidth = width;
+  }
+
+  @action
+  setInspectorWidth(width) {
+    this.inspectorWidth = width;
+  }
+
+  get isChrome() {
+    return this.port?.adapter?.name === 'chrome';
+  }
+
+  /*
+   * Called when digging deeper into object stack
+   * from within the ObjectInspector
+   */
+  @action
+  pushMixinDetails(name, property, objectId, details, errors) {
+    details = {
+      name,
+      property,
+      objectId,
+      mixins: details,
+      errors,
+    };
+
+    this.mixinStack.push(details);
+    this.mixinDetails = details;
+  }
+
+  @action
+  popMixinDetails() {
+    const item = this.mixinStack.pop();
+    this.mixinDetails = this.mixinStack.at(-1);
+    this.port.send('objectInspector:releaseObject', {
+      objectId: item.objectId,
+    });
+  }
+
+  @action
+  setActive(bool) {
+    // eslint-disable-next-line ember/no-runloop
+    schedule('afterRender', () => {
+      this.active = bool;
+    });
+  }
+
+  /**
+   * Lists size themselves to the height of the content area.
+   */
+  @action
+  contentDidResize(entry) {
+    this.layout.contentHeight = entry.target.clientHeight;
+  }
+
+  @action
+  toggleNavCollapsed() {
+    this.navIsCollapsed = !this.navIsCollapsed;
+  }
+
+  /*
+   * Called when inspecting an object from outside of the ObjectInspector
+   */
+  @action
+  activateMixinDetails(name, objectId, details, errors) {
+    this.mixinStack.forEach((item) => {
+      this.port.send('objectInspector:releaseObject', {
+        objectId: item.objectId,
+      });
+    });
+
+    this.mixinStack = trackedArray([]);
+    this.pushMixinDetails(name, undefined, objectId, details, errors);
+  }
+
+  @action
+  droppedObject(objectId) {
+    let obj = this.mixinStack.find((mixin) => mixin.objectId === objectId);
+    if (obj) {
+      let index = this.mixinStack.indexOf(obj);
+      let objectsToRemove = trackedArray([]);
+      for (let i = index; i >= 0; i--) {
+        objectsToRemove.push(this.mixinStack.at(i));
+      }
+      objectsToRemove.forEach((item) => {
+        const index = this.mixinStack.indexOf(item);
+        if (index !== -1) {
+          this.mixinStack.splice(index, 1);
+        }
+      });
+    }
+    if (this.mixinStack.length > 0) {
+      this.mixinDetails = this.mixinStack.at(-1);
+    } else {
+      this.mixinDetails = null;
+    }
+  }
+}

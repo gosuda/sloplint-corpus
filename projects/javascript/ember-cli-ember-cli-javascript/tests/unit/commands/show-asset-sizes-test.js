@@ -1,0 +1,54 @@
+'use strict';
+
+const { expect } = require('chai');
+const commandOptions = require('../../factories/command-options');
+const Task = require('../../../lib/models/task');
+const path = require('path');
+const td = require('testdouble');
+
+describe('asset-sizes command', function () {
+  let ShowCommand;
+  let tasks;
+  let options;
+
+  before(function () {
+    ShowCommand = require('../../../lib/commands/asset-sizes');
+  });
+
+  beforeEach(function () {
+    tasks = {
+      ShowAssetSizes: class extends Task {},
+    };
+
+    options = commandOptions({
+      tasks,
+      settings: {},
+    });
+
+    td.replace(tasks.ShowAssetSizes.prototype, 'run', td.function());
+  });
+
+  after(function () {
+    ShowCommand = null;
+  });
+
+  afterEach(function () {
+    td.reset();
+  });
+
+  it('has correct default value for output path', function () {
+    return new ShowCommand(options).validateAndRun().then(function () {
+      let captor = td.matchers.captor();
+      td.verify(tasks.ShowAssetSizes.prototype.run(captor.capture()), { times: 1 });
+      expect(captor.value.outputPath).to.equal('dist/', 'has correct output path option when not set');
+    });
+  });
+
+  it('has correct options', function () {
+    return new ShowCommand(options).validateAndRun(['--output-path', path.join('some', 'path')]).then(function () {
+      let captor = td.matchers.captor();
+      td.verify(tasks.ShowAssetSizes.prototype.run(captor.capture()), { times: 1 });
+      expect(captor.value.outputPath).to.equal(path.join(process.cwd(), 'some', 'path'), 'has correct asset path');
+    });
+  });
+});

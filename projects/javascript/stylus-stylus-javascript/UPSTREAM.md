@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/stylus/stylus
+rev: 2e11b972a56d6e41c1408254e60e3d6fb76356d8
+retrieved: 2026-12-18
+spdx: MIT
+subset: bm.js, lib/functions/acos.js, lib/functions/add-property.js, lib/functions/adjust.js, lib/functions/alpha.js, lib/functions/asin.js, lib/functions/atan.js, lib/functions/base-convert.js, lib/functions/basename.js, lib/functions/blend.js, lib/functions/blue.js, lib/functions/clone.js, lib/functions/component.js, lib/functions/convert-angle.js, lib/functions/convert.js, lib/functions/current-media.js, lib/functions/define.js, lib/functions/dirname.js, lib/functions/error.js, lib/functions/extname.js, lib/functions/green.js, lib/functions/hsl.js, lib/functions/hsla.js, lib/functions/hue.js, lib/functions/image-size.js, lib/functions/json.js, lib/functions/length.js, lib/functions/lightness.js, lib/functions/list-separator.js, lib/functions/lookup.js, lib/functions/luminosity.js, lib/functions/match.js, lib/functions/math-prop.js, lib/functions/math.js, lib/functions/merge.js, lib/functions/operate.js, lib/functions/opposite-position.js, lib/functions/p.js, lib/functions/pathjoin.js, lib/functions/pop.js, lib/functions/prefix-classes.js, lib/functions/push.js, lib/functions/range.js, lib/functions/red.js, lib/functions/remove.js, lib/functions/replace.js, lib/functions/resolver.js, lib/functions/rgb.js, lib/functions/rgba.js, lib/functions/s.js, lib/functions/saturation.js, lib/functions/selector-exists.js, lib/functions/selector.js, lib/functions/selectors.js, lib/functions/shift.js, lib/functions/slice.js, lib/functions/split.js, lib/functions/substr.js, lib/functions/tan.js, lib/functions/trace.js, lib/functions/transparentify.js, lib/functions/type.js, lib/functions/unit.js, lib/functions/unquote.js, lib/functions/unshift.js, lib/functions/use.js, lib/functions/warn.js, lib/visitor/deps-resolver.js, test/cases/plugins/add.js, test/middleware/index.js, test/run.js
+added_by: sloplint-corpus
+reason: stylus/stylus javascript source for syntax and diagnostic coverage
+modifications: unmodified subset copy

@@ -1,0 +1,2286 @@
+import { describe, it } from "node:test";
+import { expect } from "expect";
+import express from "express";
+import { createProxyMiddleware } from "http-proxy-middleware";
+import webpack from "webpack";
+import Server from "../../lib/Server.js";
+import config from "../fixtures/client-config/webpack.config.js";
+import consoleTexts from "../helpers/console-texts.js";
+import runBrowser from "../helpers/run-browser.js";
+import sessionSubscribe from "../helpers/session-subscribe.js";
+import waitFor from "../helpers/wait-for.js";
+import portsMap from "../ports-map.js";
+
+const [port1, port2] = portsMap["web-socket-server-url"];
+
+const webSocketServers = ["ws"];
+
+describe("web socket server URL", () => {
+  for (const webSocketServer of webSocketServers) {
+    const websocketURLProtocol = webSocketServer;
+
+    it(`should work behind proxy, when hostnames are same and ports are different ("${webSocketServer}")`, async (t) => {
+      const devServerHost = "127.0.0.1";
+      const devServerPort = port1;
+      const proxyHost = devServerHost;
+      const proxyPort = port2;
+
+      const compiler = webpack(config);
+      const devServerOptions = {
+        webSocketServer,
+        port: devServerPort,
+        host: devServerHost,
+        allowedHosts: "all",
+      };
+      const server = new Server(devServerOptions, compiler);
+
+      await server.start();
+
+      function startProxy(callback) {
+        const app = express();
+        app.use(
+          "/",
+          createProxyMiddleware({
+            target: `http://${devServerHost}:${devServerPort}`,
+            ws: true,
+            changeOrigin: true,
+            logLevel: "warn",
+          }),
+        );
+
+        return app.listen(proxyPort, proxyHost, callback);
+      }
+
+      const proxy = await new Promise((resolve) => {
+        const proxyCreated = startProxy(() => {
+          resolve(proxyCreated);
+        });
+      });
+
+      const { page, browser } = await runBrowser();
+
+      try {
+        const pageErrors = [];
+        const consoleMessages = [];
+
+        page
+          .on("console", (message) => {
+            consoleMessages.push(message);
+          })
+          .on("pageerror", (error) => {
+            pageErrors.push(error);
+          });
+
+        const webSocketRequests = [];
+
+        const session = await page.createCDPSession();
+
+        await session.send("Target.setAutoAttach", {
+          autoAttach: true,
+          flatten: true,
+          waitForDebuggerOnStart: true,
+        });
+
+        await sessionSubscribe(session);
+
+        session.on("Network.webSocketCreated", (test) => {
+          webSocketRequests.push(test);
+        });
+
+        await page.goto(`http://${proxyHost}:${proxyPort}/`, {
+          waitUntil: "networkidle0",
+        });
+        const [webSocketRequest] = webSocketRequests;
+
+        expect(webSocketRequest.url).toContain(
+          `${websocketURLProtocol}://${devServerHost}:${devServerPort}/ws`,
+        );
+        t.assert.snapshot(await consoleTexts(consoleMessages));
+        t.assert.snapshot(pageErrors);
+      } finally {
+        proxy.close();
+        await browser.close();
+        await server.stop();
+      }
+    });
+
+    it(`should work behind proxy, when hostnames are different and ports are same ("${webSocketServer}")`, async (t) => {
+      const devServerHost = "127.0.0.1";
+      const devServerPort = port1;
+      const proxyHost = Server.findIp("v4", false);
+      const proxyPort = port1;
+
+      const compiler = webpack(config);
+      const devServerOptions = {
+        webSocketServer,
+        port: devServerPort,
+        host: devServerHost,
+        allowedHosts: "all",
+      };
+      const server = new Server(devServerOptions, compiler);
+
+      await server.start();
+
+      function startProxy(callback) {
+        const app = express();
+        app.use(
+          "/",
+          createProxyMiddleware({
+            target: `http://${devServerHost}:${devServerPort}`,
+            ws: true,
+            changeOrigin: true,
+            logLevel: "warn",
+          }),
+        );
+
+        return app.listen(proxyPort, proxyHost, callback);
+      }
+
+      const proxy = await new Promise((resolve) => {
+        const proxyCreated = startProxy(() => {
+          resolve(proxyCreated);
+        });
+      });
+
+      const { page, browser } = await runBrowser();
+
+      try {
+        const pageErrors = [];
+        const consoleMessages = [];
+
+        page
+          .on("console", (message) => {
+            consoleMessages.push(message);
+          })
+          .on("pageerror", (error) => {
+            pageErrors.push(error);
+          });
+
+        const webSocketRequests = [];
+
+        const session = await page.createCDPSession();
+
+        await session.send("Target.setAutoAttach", {
+          autoAttach: true,
+          flatten: true,
+          waitForDebuggerOnStart: true,
+        });
+
+        await sessionSubscribe(session);
+
+        session.on("Network.webSocketCreated", (test) => {
+          webSocketRequests.push(test);
+        });
+
+        await page.goto(`http://${proxyHost}:${proxyPort}/`, {
+          waitUntil: "networkidle0",
+        });
+
+        const [webSocketRequest] = webSocketRequests;
+
+        expect(webSocketRequest.url).toContain(
+          `${websocketURLProtocol}://${devServerHost}:${devServerPort}/ws`,
+        );
+        t.assert.snapshot(await consoleTexts(consoleMessages));
+        t.assert.snapshot(pageErrors);
+      } finally {
+        proxy.close();
+        await browser.close();
+        await server.stop();
+      }
+    });
+
+    it(`should work behind proxy, when hostnames are different and ports are different ("${webSocketServer}")`, async (t) => {
+      const devServerHost = "localhost";
+      const devServerPort = port1;
+      const proxyHost = Server.findIp("v4", false);
+      const proxyPort = port2;
+
+      const compiler = webpack(config);
+      const devServerOptions = {
+        client: {
+          webSocketURL: {
+            hostname: devServerHost,
+          },
+        },
+        webSocketServer,
+        port: devServerPort,
+        host: devServerHost,
+        allowedHosts: "all",
+      };
+      const server = new Server(devServerOptions, compiler);
+
+      await server.start();
+
+      function startProxy(callback) {
+        const app = express();
+        app.use(
+          "/",
+          createProxyMiddleware({
+            target: `http://${devServerHost}:${devServerPort}`,
+            ws: true,
+            changeOrigin: true,
+            logLevel: "warn",
+          }),
+        );
+
+        return app.listen(proxyPort, proxyHost, callback);
+      }
+
+      const proxy = await new Promise((resolve) => {
+        const proxyCreated = startProxy(() => {
+          resolve(proxyCreated);
+        });
+      });
+
+      const { page, browser } = await runBrowser();
+
+      try {
+        const pageErrors = [];
+        const consoleMessages = [];
+
+        page
+          .on("console", (message) => {
+            consoleMessages.push(message);
+          })
+          .on("pageerror", (error) => {
+            pageErrors.push(error);
+          });
+
+        const webSocketRequests = [];
+
+        const session = await page.createCDPSession();
+
+        await session.send("Target.setAutoAttach", {
+          autoAttach: true,
+          flatten: true,
+          waitForDebuggerOnStart: true,
+        });
+
+        await sessionSubscribe(session);
+
+        session.on("Network.webSocketCreated", (test) => {
+          webSocketRequests.push(test);
+        });
+        await page.goto(`http://${proxyHost}:${proxyPort}/`, {
+          waitUntil: "networkidle0",
+        });
+
+        const [webSocketRequest] = webSocketRequests;
+
+        expect(webSocketRequest.url).toContain(
+          `${websocketURLProtocol}://${devServerHost}:${devServerPort}/ws`,
+        );
+        t.assert.snapshot(await consoleTexts(consoleMessages));
+        t.assert.snapshot(pageErrors);
+      } finally {
+        proxy.close();
+
+        await browser.close();
+        await server.stop();
+      }
+    });
+
+    it(`should work behind proxy, when the "host" option is "local-ip" and the "port" option is "auto" ("${webSocketServer}")`, async (t) => {
+      process.env.WEBPACK_DEV_SERVER_BASE_PORT = 40000;
+
+      const proxyHost = Server.findIp("v4", false);
+      const proxyPort = port2;
+
+      const compiler = webpack(config);
+      const devServerOptions = {
+        webSocketServer,
+        port: "auto",
+        host: "local-ip",
+        allowedHosts: "all",
+      };
+      const server = new Server(devServerOptions, compiler);
+
+      await server.start();
+
+      const resolvedHost = server.options.host;
+      const resolvedPort = server.options.port;
+
+      function startProxy(callback) {
+        const app = express();
+
+        app.use(
+          "/",
+          createProxyMiddleware({
+            target: `http://${resolvedHost}:${resolvedPort}`,
+            ws: true,
+            changeOrigin: true,
+            logLevel: "warn",
+          }),
+        );
+
+        return app.listen(proxyPort, proxyHost, callback);
+      }
+
+      const proxy = await new Promise((resolve) => {
+        const proxyCreated = startProxy(() => {
+          resolve(proxyCreated);
+        });
+      });
+
+      const { page, browser } = await runBrowser();
+
+      try {
+        const pageErrors = [];
+        const consoleMessages = [];
+
+        page
+          .on("console", (message) => {
+            consoleMessages.push(message);
+          })
+          .on("pageerror", (error) => {
+            pageErrors.push(error);
+          });
+
+        const webSocketRequests = [];
+
+        const session = await page.createCDPSession();
+
+        await session.send("Target.setAutoAttach", {
+          autoAttach: true,
+          flatten: true,
+          waitForDebuggerOnStart: true,
+        });
+
+        await sessionSubscribe(session);
+
+        session.on("Network.webSocketCreated", (test) => {
+          webSocketRequests.push(test);
+        });
+
+        await page.goto(`http://${proxyHost}:${proxyPort}/`, {
+          waitUntil: "networkidle0",
+        });
+
+        const [webSocketRequest] = webSocketRequests;
+
+        expect(webSocketRequest.url).toContain(
+          `${websocketURLProtocol}://${resolvedHost}:${resolvedPort}/ws`,
+        );
+        t.assert.snapshot(await consoleTexts(consoleMessages));
+        t.assert.snapshot(pageErrors);
+      } finally {
+        proxy.close();
+
+        await browser.close();
+        await server.stop();
+
+        delete process.env.WEBPACK_DEV_SERVER_BASE_PORT;
+      }
+    });
+
+    it(`should work with the "client.webSocketURL.protocol" option ("${webSocketServer}")`, async (t) => {
+      const compiler = webpack(config);
+      const devServerOptions = {
+        client: {
+          webSocketURL: {
+            protocol: "ws:",
+          },
+        },
+        webSocketServer,
+        port: port1,
+        host: "0.0.0.0",
+        allowedHosts: "all",
+      };
+      const server = new Server(devServerOptions, compiler);
+
+      await server.start();
+
+      const { page, browser } = await runBrowser();
+
+      try {
+        const pageErrors = [];
+        const consoleMessages = [];
+
+        page
+          .on("console", (message) => {
+            consoleMessages.push(message);
+          })
+          .on("pageerror", (error) => {
+            pageErrors.push(error);
+          });
+
+        const webSocketRequests = [];
+
+        const session = await page.createCDPSession();
+
+        await session.send("Target.setAutoAttach", {
+          autoAttach: true,
+          flatten: true,
+          waitForDebuggerOnStart: true,
+        });
+
+        await sessionSubscribe(session);
+
+        session.on("Network.webSocketCreated", (test) => {
+          webSocketRequests.push(test);
+        });
+
+        await page.goto(`http://localhost:${port1}/`, {
+          waitUntil: "networkidle0",
+        });
+
+        const [webSocketRequest] = webSocketRequests;
+
+        expect(webSocketRequest.url).toContain(
+          `${websocketURLProtocol}://localhost:${port1}/ws`,
+        );
+        t.assert.snapshot(await consoleTexts(consoleMessages));
+        t.assert.snapshot(pageErrors);
+      } finally {
+        await browser.close();
+        await server.stop();
+      }
+    });
+
+    it(`should work with the "client.webSocketURL.protocol" option using "auto:" value ("${webSocketServer}")`, async (t) => {
+      const compiler = webpack(config);
+      const devServerOptions = {
+        client: {
+          webSocketURL: {
+            protocol: "auto:",
+          },
+        },
+        webSocketServer,
+        port: port1,
+        host: "0.0.0.0",
+        allowedHosts: "all",
+      };
+      const server = new Server(devServerOptions, compiler);
+
+      await server.start();
+
+      const { page, browser } = await runBrowser();
+
+      try {
+        const pageErrors = [];
+        const consoleMessages = [];
+
+        page
+          .on("console", (message) => {
+            consoleMessages.push(message);
+          })
+          .on("pageerror", (error) => {
+            pageErrors.push(error);
+          });
+
+        const webSocketRequests = [];
+
+        const session = await page.createCDPSession();
+
+        await session.send("Target.setAutoAttach", {
+          autoAttach: true,
+          flatten: true,
+          waitForDebuggerOnStart: true,
+        });
+
+        await sessionSubscribe(session);
+
+        session.on("Network.webSocketCreated", (test) => {
+          webSocketRequests.push(test);
+        });
+
+        await page.goto(`http://localhost:${port1}/`, {
+          waitUntil: "networkidle0",
+        });
+
+        const [webSocketRequest] = webSocketRequests;
+
+        expect(webSocketRequest.url).toContain(
+          `${websocketURLProtocol}://localhost:${port1}/ws`,
+        );
+        t.assert.snapshot(await consoleTexts(consoleMessages));
+        t.assert.snapshot(pageErrors);
+      } finally {
+        await browser.close();
+        await server.stop();
+      }
+    });
+
+    it(`should work with the "client.webSocketURL.protocol" option using "http:" value and convert to "ws:" ("${webSocketServer}")`, async (t) => {
+      const compiler = webpack(config);
+      const devServerOptions = {
+        client: {
+          webSocketURL: {
+            protocol: "http:",
+          },
+        },
+        webSocketServer,
+        port: port1,
+        host: "0.0.0.0",
+        allowedHosts: "all",
+      };
+      const server = new Server(devServerOptions, compiler);
+
+      await server.start();
+
+      const { page, browser } = await runBrowser();
+
+      try {
+        const pageErrors = [];
+        const consoleMessages = [];
+
+        page
+          .on("console", (message) => {
+            consoleMessages.push(message);
+          })
+          .on("pageerror", (error) => {
+            pageErrors.push(error);
+          });
+
+        const webSocketRequests = [];
+
+        const session = await page.createCDPSession();
+
+        await session.send("Target.setAutoAttach", {
+          autoAttach: true,
+          flatten: true,
+          waitForDebuggerOnStart: true,
+        });
+
+        await sessionSubscribe(session);
+
+        session.on("Network.webSocketCreated", (test) => {
+          webSocketRequests.push(test);
+        });
+
+        await page.goto(`http://localhost:${port1}/`, {
+          waitUntil: "networkidle0",
+        });
+
+        const [webSocketRequest] = webSocketRequests;
+
+        expect(webSocketRequest.url).toContain(
+          `${websocketURLProtocol}://localhost:${port1}/ws`,
+        );
+        t.assert.snapshot(await consoleTexts(consoleMessages));
+        t.assert.snapshot(pageErrors);
+      } finally {
+        await browser.close();
+        await server.stop();
+      }
+    });
+
+    it(`should work with the "client.webSocketURL.host" option ("${webSocketServer}")`, async (t) => {
+      const compiler = webpack(config);
+      const devServerOptions = {
+        client: {
+          webSocketURL: {
+            hostname: "127.0.0.1",
+          },
+        },
+        webSocketServer,
+        port: port1,
+        host: "0.0.0.0",
+        allowedHosts: "all",
+      };
+      const server = new Server(devServerOptions, compiler);
+
+      await server.start();
+
+      const { page, browser } = await runBrowser();
+
+      try {
+        const pageErrors = [];
+        const consoleMessages = [];
+
+        page
+          .on("console", (message) => {
+            consoleMessages.push(message);
+          })
+          .on("pageerror", (error) => {
+            pageErrors.push(error);
+          });
+
+        const webSocketRequests = [];
+
+        const session = await page.createCDPSession();
+
+        await session.send("Target.setAutoAttach", {
+          autoAttach: true,
+          flatten: true,
+          waitForDebuggerOnStart: true,
+        });
+
+        await sessionSubscribe(session);
+
+        session.on("Network.webSocketCreated", (test) => {
+          webSocketRequests.push(test);
+        });
+
+        await page.goto(`http://127.0.0.1:${port1}/`, {
+          waitUntil: "networkidle0",
+        });
+
+        const [webSocketRequest] = webSocketRequests;
+
+        expect(webSocketRequest.url).toContain(
+          `${websocketURLProtocol}://127.0.0.1:${port1}/ws`,
+        );
+        t.assert.snapshot(await consoleTexts(consoleMessages));
+        t.assert.snapshot(pageErrors);
+      } finally {
+        await browser.close();
+        await server.stop();
+      }
+    });
+
+    it(`should work with the "client.webSocketURL.host" option using "0.0.0.0" value ("${webSocketServer}")`, async (t) => {
+      const compiler = webpack(config);
+      const devServerOptions = {
+        client: {
+          webSocketURL: {
+            hostname: "0.0.0.0",
+          },
+        },
+        webSocketServer,
+        port: port1,
+        host: "0.0.0.0",
+        allowedHosts: "all",
+      };
+      const server = new Server(devServerOptions, compiler);
+
+      await server.start();
+
+      const { page, browser } = await runBrowser();
+
+      try {
+        const pageErrors = [];
+        const consoleMessages = [];
+
+        page
+          .on("console", (message) => {
+            consoleMessages.push(message);
+          })
+          .on("pageerror", (error) => {
+            pageErrors.push(error);
+          });
+
+        const webSocketRequests = [];
+
+        const session = await page.createCDPSession();
+
+        await session.send("Target.setAutoAttach", {
+          autoAttach: true,
+          flatten: true,
+          waitForDebuggerOnStart: true,
+        });
+
+        await sessionSubscribe(session);
+
+        session.on("Network.webSocketCreated", (test) => {
+          webSocketRequests.push(test);
+        });
+        await page.goto(`http://127.0.0.1:${port1}/`, {
+          waitUntil: "networkidle0",
+        });
+
+        const [webSocketRequest] = webSocketRequests;
+
+        expect(webSocketRequest.url).toContain(
+          `${websocketURLProtocol}://127.0.0.1:${port1}/ws`,
+        );
+        t.assert.snapshot(await consoleTexts(consoleMessages));
+        t.assert.snapshot(pageErrors);
+      } finally {
+        await browser.close();
+        await server.stop();
+      }
+    });
+
+    it(`should work with the "client.webSocketURL.port" option ("${webSocketServer}")`, async (t) => {
+      const compiler = webpack(config);
+      const devServerOptions = {
+        client: {
+          webSocketURL: {
+            port: port1,
+          },
+        },
+        webSocketServer,
+        port: port1,
+        host: "0.0.0.0",
+        allowedHosts: "all",
+      };
+      const server = new Server(devServerOptions, compiler);
+
+      await server.start();
+
+      const { page, browser } = await runBrowser();
+
+      try {
+        const pageErrors = [];
+        const consoleMessages = [];
+
+        page
+          .on("console", (message) => {
+            consoleMessages.push(message);
+          })
+          .on("pageerror", (error) => {
+            pageErrors.push(error);
+          });
+
+        const webSocketRequests = [];
+
+        const session = await page.createCDPSession();
+
+        await session.send("Target.setAutoAttach", {
+          autoAttach: true,
+          flatten: true,
+          waitForDebuggerOnStart: true,
+        });
+
+        await sessionSubscribe(session);
+
+        session.on("Network.webSocketCreated", (test) => {
+          webSocketRequests.push(test);
+        });
+
+        await page.goto(`http://127.0.0.1:${port1}/`, {
+          waitUntil: "networkidle0",
+        });
+
+        const [webSocketRequest] = webSocketRequests;
+
+        expect(webSocketRequest.url).toContain(
+          `${websocketURLProtocol}://127.0.0.1:${port1}/ws`,
+        );
+        t.assert.snapshot(await consoleTexts(consoleMessages));
+        t.assert.snapshot(pageErrors);
+      } finally {
+        await browser.close();
+        await server.stop();
+      }
+    });
+
+    it(`should work with the "client.webSocketURL.port" option as string ("${webSocketServer}")`, async (t) => {
+      const compiler = webpack(config);
+      const devServerOptions = {
+        client: {
+          webSocketURL: {
+            port: `${port1}`,
+          },
+        },
+        webSocketServer,
+        port: port1,
+        host: "0.0.0.0",
+        allowedHosts: "all",
+      };
+      const server = new Server(devServerOptions, compiler);
+
+      await server.start();
+
+      const { page, browser } = await runBrowser();
+
+      try {
+        const pageErrors = [];
+        const consoleMessages = [];
+
+        page
+          .on("console", (message) => {
+            consoleMessages.push(message);
+          })
+          .on("pageerror", (error) => {
+            pageErrors.push(error);
+          });
+
+        const webSocketRequests = [];
+
+        const session = await page.createCDPSession();
+
+        await session.send("Target.setAutoAttach", {
+          autoAttach: true,
+          flatten: true,
+          waitForDebuggerOnStart: true,
+        });
+
+        await sessionSubscribe(session);
+
+        session.on("Network.webSocketCreated", (test) => {
+          webSocketRequests.push(test);
+        });
+
+        await page.goto(`http://127.0.0.1:${port1}/`, {
+          waitUntil: "networkidle0",
+        });
+
+        const [webSocketRequest] = webSocketRequests;
+
+        expect(webSocketRequest.url).toContain(
+          `${websocketURLProtocol}://127.0.0.1:${port1}/ws`,
+        );
+        t.assert.snapshot(await consoleTexts(consoleMessages));
+        t.assert.snapshot(pageErrors);
+      } finally {
+        await browser.close();
+        await server.stop();
+      }
+    });
+
+    it(`should work with "client.webSocketURL.port" and "webSocketServer.options.port" options as string ("${webSocketServer}")`, async (t) => {
+      const compiler = webpack(config);
+      const devServerOptions = {
+        webSocketServer: {
+          type: webSocketServer,
+          options: {
+            host: "0.0.0.0",
+            port: `${port2}`,
+          },
+        },
+        port: port1,
+        host: "0.0.0.0",
+        client: {
+          webSocketURL: {
+            port: `${port2}`,
+          },
+        },
+        allowedHosts: "all",
+      };
+      const server = new Server(devServerOptions, compiler);
+
+      await server.start();
+
+      const { page, browser } = await runBrowser();
+
+      try {
+        const pageErrors = [];
+        const consoleMessages = [];
+
+        page
+          .on("console", (message) => {
+            consoleMessages.push(message);
+          })
+          .on("pageerror", (error) => {
+            pageErrors.push(error);
+          });
+
+        const webSocketRequests = [];
+
+        const session = await page.createCDPSession();
+
+        await session.send("Target.setAutoAttach", {
+          autoAttach: true,
+          flatten: true,
+          waitForDebuggerOnStart: true,
+        });
+
+        await sessionSubscribe(session);
+
+        session.on("Network.webSocketCreated", (test) => {
+          webSocketRequests.push(test);
+        });
+
+        await page.goto(`http://127.0.0.1:${port1}/`, {
+          waitUntil: "networkidle0",
+        });
+
+        const [webSocketRequest] = webSocketRequests;
+
+        expect(webSocketRequest.url).toContain(
+          `${websocketURLProtocol}://127.0.0.1:${port2}/ws`,
+        );
+        t.assert.snapshot(await consoleTexts(consoleMessages));
+        t.assert.snapshot(pageErrors);
+      } finally {
+        await browser.close();
+        await server.stop();
+      }
+    });
+
+    it(`should work with the "client.webSocketURL.port" option using "0" value ("${webSocketServer}")`, async (t) => {
+      const compiler = webpack(config);
+      const devServerOptions = {
+        client: {
+          webSocketURL: {
+            port: 0,
+          },
+        },
+        webSocketServer,
+        port: port1,
+        host: "0.0.0.0",
+        allowedHosts: "all",
+      };
+      const server = new Server(devServerOptions, compiler);
+
+      await server.start();
+
+      const { page, browser } = await runBrowser();
+
+      try {
+        const pageErrors = [];
+        const consoleMessages = [];
+
+        page
+          .on("console", (message) => {
+            consoleMessages.push(message);
+          })
+          .on("pageerror", (error) => {
+            pageErrors.push(error);
+          });
+
+        const webSocketRequests = [];
+
+        const session = await page.createCDPSession();
+
+        await session.send("Target.setAutoAttach", {
+          autoAttach: true,
+          flatten: true,
+          waitForDebuggerOnStart: true,
+        });
+
+        await sessionSubscribe(session);
+
+        session.on("Network.webSocketCreated", (test) => {
+          webSocketRequests.push(test);
+        });
+        await page.goto(`http://127.0.0.1:${port1}/`, {
+          waitUntil: "networkidle0",
+        });
+
+        const [webSocketRequest] = webSocketRequests;
+
+        expect(webSocketRequest.url).toContain(
+          `${websocketURLProtocol}://127.0.0.1:${port1}/ws`,
+        );
+        t.assert.snapshot(await consoleTexts(consoleMessages));
+        t.assert.snapshot(pageErrors);
+      } finally {
+        await browser.close();
+        await server.stop();
+      }
+    });
+
+    it(`should work with the "client.webSocketURL.pathname" option ("${webSocketServer}")`, async (t) => {
+      const compiler = webpack(config);
+      const devServerOptions = {
+        client: {
+          webSocketURL: {
+            pathname: "/ws",
+          },
+        },
+        webSocketServer,
+        port: port1,
+        host: "0.0.0.0",
+        allowedHosts: "all",
+      };
+      const server = new Server(devServerOptions, compiler);
+
+      await server.start();
+
+      const { page, browser } = await runBrowser();
+
+      try {
+        const pageErrors = [];
+        const consoleMessages = [];
+
+        page
+          .on("console", (message) => {
+            consoleMessages.push(message);
+          })
+          .on("pageerror", (error) => {
+            pageErrors.push(error);
+          });
+
+        const webSocketRequests = [];
+
+        const session = await page.createCDPSession();
+        await session.send("Target.setAutoAttach", {
+          autoAttach: true,
+          flatten: true,
+          waitForDebuggerOnStart: true,
+        });
+
+        await sessionSubscribe(session);
+
+        session.on("Network.webSocketCreated", (test) => {
+          webSocketRequests.push(test);
+        });
+
+        await page.goto(`http://127.0.0.1:${port1}/`, {
+          waitUntil: "networkidle0",
+        });
+
+        const [webSocketRequest] = webSocketRequests;
+
+        expect(webSocketRequest.url).toContain(
+          `${websocketURLProtocol}://127.0.0.1:${port1}/ws`,
+        );
+        t.assert.snapshot(await consoleTexts(consoleMessages));
+        t.assert.snapshot(pageErrors);
+      } finally {
+        await browser.close();
+        await server.stop();
+      }
+    });
+
+    it(`should work with default "/ws" value of the "client.webSocketURL.pathname" option ("${webSocketServer}")`, async (t) => {
+      const compiler = webpack(config);
+      const devServerOptions = {
+        webSocketServer,
+        port: port1,
+        host: "0.0.0.0",
+        allowedHosts: "all",
+      };
+      const server = new Server(devServerOptions, compiler);
+
+      await server.start();
+
+      const { page, browser } = await runBrowser();
+
+      try {
+        const pageErrors = [];
+        const consoleMessages = [];
+
+        page
+          .on("console", (message) => {
+            consoleMessages.push(message);
+          })
+          .on("pageerror", (error) => {
+            pageErrors.push(error);
+          });
+
+        const webSocketRequests = [];
+
+        const session = await page.createCDPSession();
+
+        await session.send("Target.setAutoAttach", {
+          autoAttach: true,
+          flatten: true,
+          waitForDebuggerOnStart: true,
+        });
+
+        await sessionSubscribe(session);
+
+        session.on("Network.webSocketCreated", (test) => {
+          webSocketRequests.push(test);
+        });
+
+        await page.goto(`http://127.0.0.1:${port1}/`, {
+          waitUntil: "networkidle0",
+        });
+
+        const [webSocketRequest] = webSocketRequests;
+
+        expect(webSocketRequest.url).toContain(
+          `${websocketURLProtocol}://127.0.0.1:${port1}/ws`,
+        );
+        t.assert.snapshot(await consoleTexts(consoleMessages));
+        t.assert.snapshot(pageErrors);
+      } finally {
+        await browser.close();
+        await server.stop();
+      }
+    });
+
+    it(`should work with the "client.webSocketURL.username" option ("${webSocketServer}")`, async (t) => {
+      const compiler = webpack(config);
+      const devServerOptions = {
+        client: {
+          webSocketURL: {
+            username: "zenitsu",
+          },
+        },
+        webSocketServer,
+        port: port1,
+        host: "0.0.0.0",
+        allowedHosts: "all",
+      };
+      const server = new Server(devServerOptions, compiler);
+
+      await server.start();
+
+      const { page, browser } = await runBrowser();
+
+      try {
+        const pageErrors = [];
+        const consoleMessages = [];
+
+        page
+          .on("console", (message) => {
+            consoleMessages.push(message);
+          })
+          .on("pageerror", (error) => {
+            pageErrors.push(error);
+          });
+
+        const webSocketRequests = [];
+
+        const session = await page.createCDPSession();
+
+        await session.send("Target.setAutoAttach", {
+          autoAttach: true,
+          flatten: true,
+          waitForDebuggerOnStart: true,
+        });
+
+        await sessionSubscribe(session);
+
+        session.on("Network.webSocketCreated", (test) => {
+          webSocketRequests.push(test);
+        });
+        await page.goto(`http://127.0.0.1:${port1}/`, {
+          waitUntil: "networkidle0",
+        });
+
+        const [webSocketRequest] = webSocketRequests;
+
+        expect(webSocketRequest.url).toContain(
+          `${websocketURLProtocol}://zenitsu@127.0.0.1:${port1}/ws`,
+        );
+        t.assert.snapshot(await consoleTexts(consoleMessages));
+        t.assert.snapshot(pageErrors);
+      } finally {
+        await browser.close();
+        await server.stop();
+      }
+    });
+
+    it(`should work with the "client.webSocketURL.password" option ("${webSocketServer}")`, async (t) => {
+      const compiler = webpack(config);
+      const devServerOptions = {
+        client: {
+          webSocketURL: {
+            username: "foo",
+            password: "chuntaro",
+          },
+        },
+        webSocketServer,
+        port: port1,
+        host: "0.0.0.0",
+        allowedHosts: "all",
+      };
+      const server = new Server(devServerOptions, compiler);
+
+      await server.start();
+
+      const { page, browser } = await runBrowser();
+
+      try {
+        const pageErrors = [];
+        const consoleMessages = [];
+
+        page
+          .on("console", (message) => {
+            consoleMessages.push(message);
+          })
+          .on("pageerror", (error) => {
+            pageErrors.push(error);
+          });
+
+        const webSocketRequests = [];
+
+        const session = await page.createCDPSession();
+
+        await session.send("Target.setAutoAttach", {
+          autoAttach: true,
+          flatten: true,
+          waitForDebuggerOnStart: true,
+        });
+
+        await sessionSubscribe(session);
+
+        session.on("Network.webSocketCreated", (test) => {
+          webSocketRequests.push(test);
+        });
+        await page.goto(`http://127.0.0.1:${port1}/`, {
+          waitUntil: "networkidle0",
+        });
+
+        const [webSocketRequest] = webSocketRequests;
+
+        expect(webSocketRequest.url).toContain(
+          `${websocketURLProtocol}://foo:chuntaro@127.0.0.1:${port1}/ws`,
+        );
+        t.assert.snapshot(await consoleTexts(consoleMessages));
+        t.assert.snapshot(pageErrors);
+      } finally {
+        await browser.close();
+        await server.stop();
+      }
+    });
+
+    it(`should work with the "client.webSocketURL.username" and "client.webSocketURL.password" option ("${webSocketServer}")`, async (t) => {
+      const compiler = webpack(config);
+      const devServerOptions = {
+        client: {
+          webSocketURL: {
+            username: "zenitsu",
+            password: "chuntaro",
+          },
+        },
+        webSocketServer,
+        port: port1,
+        host: "0.0.0.0",
+        allowedHosts: "all",
+      };
+      const server = new Server(devServerOptions, compiler);
+
+      await server.start();
+
+      const { page, browser } = await runBrowser();
+
+      try {
+        const pageErrors = [];
+        const consoleMessages = [];
+
+        page
+          .on("console", (message) => {
+            consoleMessages.push(message);
+          })
+          .on("pageerror", (error) => {
+            pageErrors.push(error);
+          });
+
+        const webSocketRequests = [];
+
+        const session = await page.createCDPSession();
+
+        await session.send("Target.setAutoAttach", {
+          autoAttach: true,
+          flatten: true,
+          waitForDebuggerOnStart: true,
+        });
+
+        await sessionSubscribe(session);
+
+        session.on("Network.webSocketCreated", (test) => {
+          webSocketRequests.push(test);
+        });
+
+        await page.goto(`http://127.0.0.1:${port1}/`, {
+          waitUntil: "networkidle0",
+        });
+
+        const [webSocketRequest] = webSocketRequests;
+
+        expect(webSocketRequest.url).toContain(
+          `${websocketURLProtocol}://zenitsu:chuntaro@127.0.0.1:${port1}/ws`,
+        );
+        t.assert.snapshot(await consoleTexts(consoleMessages));
+        t.assert.snapshot(pageErrors);
+      } finally {
+        await browser.close();
+        await server.stop();
+      }
+    });
+
+    it(`should work with the custom web socket server "path" ("${webSocketServer}")`, async (t) => {
+      const compiler = webpack(config);
+      const devServerOptions = {
+        webSocketServer: {
+          type: webSocketServer,
+          options: {
+            path: "/custom-ws/foo/bar",
+          },
+        },
+        port: port1,
+        host: "0.0.0.0",
+        allowedHosts: "all",
+      };
+      const server = new Server(devServerOptions, compiler);
+
+      await server.start();
+
+      const { page, browser } = await runBrowser();
+
+      try {
+        const pageErrors = [];
+        const consoleMessages = [];
+
+        page
+          .on("console", (message) => {
+            consoleMessages.push(message);
+          })
+          .on("pageerror", (error) => {
+            pageErrors.push(error);
+          });
+
+        const webSocketRequests = [];
+
+        const session = await page.createCDPSession();
+
+        await session.send("Target.setAutoAttach", {
+          autoAttach: true,
+          flatten: true,
+          waitForDebuggerOnStart: true,
+        });
+
+        await sessionSubscribe(session);
+
+        session.on("Network.webSocketCreated", (test) => {
+          webSocketRequests.push(test);
+        });
+
+        await page.goto(`http://127.0.0.1:${port1}/`, {
+          waitUntil: "networkidle0",
+        });
+
+        const [webSocketRequest] = webSocketRequests;
+
+        expect(webSocketRequest.url).toContain(
+          `${websocketURLProtocol}://127.0.0.1:${port1}/custom-ws/foo/bar`,
+        );
+        t.assert.snapshot(await consoleTexts(consoleMessages));
+        t.assert.snapshot(pageErrors);
+      } finally {
+        await browser.close();
+        await server.stop();
+      }
+    });
+
+    // Only works for "ws" server
+    it(`should work with the custom web socket server "path" using empty value ("${webSocketServer}")`, async (t) => {
+      const compiler = webpack(config);
+      const devServerOptions = {
+        webSocketServer: {
+          type: webSocketServer,
+          options: {
+            path: "",
+          },
+        },
+        port: port1,
+        host: "0.0.0.0",
+        allowedHosts: "all",
+      };
+      const server = new Server(devServerOptions, compiler);
+
+      await server.start();
+
+      const { page, browser } = await runBrowser();
+
+      try {
+        const pageErrors = [];
+        const consoleMessages = [];
+
+        page
+          .on("console", (message) => {
+            consoleMessages.push(message);
+          })
+          .on("pageerror", (error) => {
+            pageErrors.push(error);
+          });
+
+        const webSocketRequests = [];
+
+        const session = await page.createCDPSession();
+
+        await session.send("Target.setAutoAttach", {
+          autoAttach: true,
+          flatten: true,
+          waitForDebuggerOnStart: true,
+        });
+
+        await sessionSubscribe(session);
+
+        session.on("Network.webSocketCreated", (test) => {
+          webSocketRequests.push(test);
+        });
+
+        await page.goto(`http://127.0.0.1:${port1}/`, {
+          waitUntil: "networkidle0",
+        });
+
+        const [webSocketRequest] = webSocketRequests;
+
+        expect(webSocketRequest.url).toContain(
+          `${websocketURLProtocol}://127.0.0.1:${port1}`,
+        );
+        t.assert.snapshot(await consoleTexts(consoleMessages));
+        t.assert.snapshot(pageErrors);
+      } finally {
+        await browser.close();
+        await server.stop();
+      }
+    });
+
+    it(`should work with the "client.webSocketURL.pathname" option and the custom web socket server "path" ("${webSocketServer}")`, async (t) => {
+      const compiler = webpack(config);
+      const devServerOptions = {
+        client: {
+          webSocketURL: {
+            pathname: "/custom-ws/foo/bar",
+          },
+        },
+        webSocketServer: {
+          type: webSocketServer,
+          options: {
+            path: "/custom-ws/foo/bar",
+          },
+        },
+        port: port1,
+        host: "0.0.0.0",
+        allowedHosts: "all",
+      };
+      const server = new Server(devServerOptions, compiler);
+
+      await server.start();
+
+      const { page, browser } = await runBrowser();
+
+      try {
+        const pageErrors = [];
+        const consoleMessages = [];
+
+        page
+          .on("console", (message) => {
+            consoleMessages.push(message);
+          })
+          .on("pageerror", (error) => {
+            pageErrors.push(error);
+          });
+
+        const webSocketRequests = [];
+
+        const session = await page.createCDPSession();
+
+        await session.send("Target.setAutoAttach", {
+          autoAttach: true,
+          flatten: true,
+          waitForDebuggerOnStart: true,
+        });
+
+        await sessionSubscribe(session);
+
+        session.on("Network.webSocketCreated", (test) => {
+          webSocketRequests.push(test);
+        });
+
+        await page.goto(`http://127.0.0.1:${port1}/`, {
+          waitUntil: "networkidle0",
+        });
+
+        const [webSocketRequest] = webSocketRequests;
+
+        expect(webSocketRequest.url).toContain(
+          `${websocketURLProtocol}://127.0.0.1:${port1}/custom-ws/foo/bar`,
+        );
+        t.assert.snapshot(await consoleTexts(consoleMessages));
+        t.assert.snapshot(pageErrors);
+      } finally {
+        await browser.close();
+        await server.stop();
+      }
+    });
+
+    it(`should work with the "client.webSocketURL.pathname" option and the custom web socket server "path" ending without slash ("${webSocketServer}")`, async (t) => {
+      const compiler = webpack(config);
+      const devServerOptions = {
+        client: {
+          webSocketURL: {
+            pathname: "/custom-ws",
+          },
+        },
+        webSocketServer: {
+          type: webSocketServer,
+          options: {
+            path: "/custom-ws",
+          },
+        },
+        port: port1,
+        host: "0.0.0.0",
+        allowedHosts: "all",
+      };
+      const server = new Server(devServerOptions, compiler);
+
+      await server.start();
+
+      const { page, browser } = await runBrowser();
+
+      try {
+        const pageErrors = [];
+        const consoleMessages = [];
+
+        page
+          .on("console", (message) => {
+            consoleMessages.push(message);
+          })
+          .on("pageerror", (error) => {
+            pageErrors.push(error);
+          });
+
+        const webSocketRequests = [];
+
+        const session = await page.createCDPSession();
+
+        await session.send("Target.setAutoAttach", {
+          autoAttach: true,
+          flatten: true,
+          waitForDebuggerOnStart: true,
+        });
+
+        await sessionSubscribe(session);
+
+        session.on("Network.webSocketCreated", (test) => {
+          webSocketRequests.push(test);
+        });
+
+        await page.goto(`http://127.0.0.1:${port1}/`, {
+          waitUntil: "networkidle0",
+        });
+
+        const [webSocketRequest] = webSocketRequests;
+
+        expect(webSocketRequest.url).toContain(
+          `${websocketURLProtocol}://127.0.0.1:${port1}/custom-ws`,
+        );
+        t.assert.snapshot(await consoleTexts(consoleMessages));
+        t.assert.snapshot(pageErrors);
+      } finally {
+        await browser.close();
+        await server.stop();
+      }
+    });
+
+    it(`should work with the "client.webSocketURL.pathname" option and the custom web socket server "path" ending with slash ("${webSocketServer}")`, async (t) => {
+      const compiler = webpack(config);
+      const devServerOptions = {
+        client: {
+          webSocketURL: {
+            pathname: "/custom-ws/",
+          },
+        },
+        webSocketServer: {
+          type: webSocketServer,
+          options: {
+            path: "/custom-ws/",
+          },
+        },
+        port: port1,
+        host: "0.0.0.0",
+        allowedHosts: "all",
+      };
+      const server = new Server(devServerOptions, compiler);
+
+      await server.start();
+
+      const { page, browser } = await runBrowser();
+
+      try {
+        const pageErrors = [];
+        const consoleMessages = [];
+
+        page
+          .on("console", (message) => {
+            consoleMessages.push(message);
+          })
+          .on("pageerror", (error) => {
+            pageErrors.push(error);
+          });
+
+        const webSocketRequests = [];
+
+        const session = await page.createCDPSession();
+
+        await session.send("Target.setAutoAttach", {
+          autoAttach: true,
+          flatten: true,
+          waitForDebuggerOnStart: true,
+        });
+
+        await sessionSubscribe(session);
+
+        session.on("Network.webSocketCreated", (test) => {
+          webSocketRequests.push(test);
+        });
+
+        await page.goto(`http://127.0.0.1:${port1}/`, {
+          waitUntil: "networkidle0",
+        });
+
+        const [webSocketRequest] = webSocketRequests;
+
+        expect(webSocketRequest.url).toContain(
+          `${websocketURLProtocol}://127.0.0.1:${port1}/custom-ws/`,
+        );
+        t.assert.snapshot(await consoleTexts(consoleMessages));
+        t.assert.snapshot(pageErrors);
+      } finally {
+        await browser.close();
+        await server.stop();
+      }
+    });
+
+    // Only works for "ws" server
+    it(`should work with the "client.webSocketURL.pathname" option and the custom web socket server "path" using empty value ("${webSocketServer}")`, async (t) => {
+      const compiler = webpack(config);
+      const devServerOptions = {
+        client: {
+          webSocketURL: {
+            pathname: "",
+          },
+        },
+        webSocketServer: {
+          type: webSocketServer,
+          options: {
+            path: "",
+          },
+        },
+        port: port1,
+        host: "0.0.0.0",
+        allowedHosts: "all",
+      };
+      const server = new Server(devServerOptions, compiler);
+
+      await server.start();
+
+      const { page, browser } = await runBrowser();
+
+      try {
+        const pageErrors = [];
+        const consoleMessages = [];
+
+        page
+          .on("console", (message) => {
+            consoleMessages.push(message);
+          })
+          .on("pageerror", (error) => {
+            pageErrors.push(error);
+          });
+
+        const webSocketRequests = [];
+
+        const session = await page.createCDPSession();
+
+        await session.send("Target.setAutoAttach", {
+          autoAttach: true,
+          flatten: true,
+          waitForDebuggerOnStart: true,
+        });
+
+        await sessionSubscribe(session);
+
+        session.on("Network.webSocketCreated", (test) => {
+          webSocketRequests.push(test);
+        });
+
+        await page.goto(`http://127.0.0.1:${port1}/`, {
+          waitUntil: "networkidle0",
+        });
+
+        const [webSocketRequest] = webSocketRequests;
+
+        expect(webSocketRequest.url).toContain(
+          `${websocketURLProtocol}://127.0.0.1:${port1}`,
+        );
+        t.assert.snapshot(await consoleTexts(consoleMessages));
+        t.assert.snapshot(pageErrors);
+      } finally {
+        await browser.close();
+        await server.stop();
+      }
+    });
+
+    it(`should work with the "client.webSocketURL.pathname" option ("${webSocketServer}")`, async (t) => {
+      const compiler = webpack(config);
+      const devServerOptions = {
+        client: {
+          webSocketURL: {
+            pathname: "/custom-ws",
+          },
+        },
+        webSocketServer: {
+          type: webSocketServer,
+          options: { path: "/custom-ws" },
+        },
+        port: port1,
+        host: "0.0.0.0",
+        allowedHosts: "all",
+      };
+      const server = new Server(devServerOptions, compiler);
+
+      await server.start();
+
+      const { page, browser } = await runBrowser();
+
+      try {
+        const pageErrors = [];
+        const consoleMessages = [];
+
+        page
+          .on("console", (message) => {
+            consoleMessages.push(message);
+          })
+          .on("pageerror", (error) => {
+            pageErrors.push(error);
+          });
+
+        const webSocketRequests = [];
+
+        const session = await page.createCDPSession();
+
+        await session.send("Target.setAutoAttach", {
+          autoAttach: true,
+          flatten: true,
+          waitForDebuggerOnStart: true,
+        });
+
+        await sessionSubscribe(session);
+
+        session.on("Network.webSocketCreated", (test) => {
+          webSocketRequests.push(test);
+        });
+
+        await page.goto(`http://127.0.0.1:${port1}/`, {
+          waitUntil: "networkidle0",
+        });
+
+        const [webSocketRequest] = webSocketRequests;
+
+        expect(webSocketRequest.url).toContain(
+          `${websocketURLProtocol}://127.0.0.1:${port1}/custom-ws`,
+        );
+        t.assert.snapshot(await consoleTexts(consoleMessages));
+        t.assert.snapshot(pageErrors);
+      } finally {
+        await browser.close();
+        await server.stop();
+      }
+    });
+
+    it(`should work when "host" option is IPv4 ("${webSocketServer}")`, async (t) => {
+      const hostname = Server.findIp("v4", false);
+      const compiler = webpack(config);
+      const devServerOptions = {
+        webSocketServer,
+        port: port1,
+        host: hostname,
+      };
+      const server = new Server(devServerOptions, compiler);
+
+      await server.start();
+
+      const { page, browser } = await runBrowser();
+
+      try {
+        const pageErrors = [];
+        const consoleMessages = [];
+
+        page
+          .on("console", (message) => {
+            consoleMessages.push(message);
+          })
+          .on("pageerror", (error) => {
+            pageErrors.push(error);
+          });
+
+        const webSocketRequests = [];
+
+        const session = await page.createCDPSession();
+
+        await session.send("Target.setAutoAttach", {
+          autoAttach: true,
+          flatten: true,
+          waitForDebuggerOnStart: true,
+        });
+
+        await sessionSubscribe(session);
+
+        session.on("Network.webSocketCreated", (test) => {
+          webSocketRequests.push(test);
+        });
+        await page.goto(`http://${hostname}:${port1}/`, {
+          waitUntil: "networkidle0",
+        });
+
+        const [webSocketRequest] = webSocketRequests;
+
+        expect(webSocketRequest.url).toContain(
+          `${websocketURLProtocol}://${hostname}:${port1}/ws`,
+        );
+        t.assert.snapshot(await consoleTexts(consoleMessages));
+        t.assert.snapshot(pageErrors);
+      } finally {
+        await browser.close();
+        await server.stop();
+      }
+    });
+
+    it(`should work when "host" option is "local-ip" ("${webSocketServer}")`, async (t) => {
+      const hostname = Server.findIp("v4", false);
+      const compiler = webpack(config);
+      const devServerOptions = {
+        webSocketServer,
+        port: port1,
+        host: "local-ip",
+      };
+      const server = new Server(devServerOptions, compiler);
+
+      await server.start();
+
+      const { page, browser } = await runBrowser();
+
+      try {
+        const pageErrors = [];
+        const consoleMessages = [];
+
+        page
+          .on("console", (message) => {
+            consoleMessages.push(message);
+          })
+          .on("pageerror", (error) => {
+            pageErrors.push(error);
+          });
+
+        const webSocketRequests = [];
+
+        const session = await page.createCDPSession();
+
+        await session.send("Target.setAutoAttach", {
+          autoAttach: true,
+          flatten: true,
+          waitForDebuggerOnStart: true,
+        });
+
+        await sessionSubscribe(session);
+
+        session.on("Network.webSocketCreated", (test) => {
+          webSocketRequests.push(test);
+        });
+
+        await page.goto(`http://${hostname}:${port1}/`, {
+          waitUntil: "networkidle0",
+        });
+
+        const [webSocketRequest] = webSocketRequests;
+
+        expect(webSocketRequest.url).toContain(
+          `${websocketURLProtocol}://${hostname}:${port1}/ws`,
+        );
+        t.assert.snapshot(await consoleTexts(consoleMessages));
+        t.assert.snapshot(pageErrors);
+      } finally {
+        await browser.close();
+        await server.stop();
+      }
+    });
+
+    it(`should work when "host" option is "local-ipv4" ("${webSocketServer}")`, async (t) => {
+      const hostname = Server.findIp("v4", false);
+      const compiler = webpack(config);
+      const devServerOptions = {
+        webSocketServer,
+        port: port1,
+        host: "local-ipv4",
+      };
+      const server = new Server(devServerOptions, compiler);
+
+      await server.start();
+
+      const { page, browser } = await runBrowser();
+
+      try {
+        const pageErrors = [];
+        const consoleMessages = [];
+
+        page
+          .on("console", (message) => {
+            consoleMessages.push(message);
+          })
+          .on("pageerror", (error) => {
+            pageErrors.push(error);
+          });
+
+        const webSocketRequests = [];
+
+        const session = await page.createCDPSession();
+
+        await session.send("Target.setAutoAttach", {
+          autoAttach: true,
+          flatten: true,
+          waitForDebuggerOnStart: true,
+        });
+
+        await sessionSubscribe(session);
+
+        session.on("Network.webSocketCreated", (test) => {
+          webSocketRequests.push(test);
+        });
+        await page.goto(`http://${hostname}:${port1}/`, {
+          waitUntil: "networkidle0",
+        });
+
+        const [webSocketRequest] = webSocketRequests;
+
+        expect(webSocketRequest.url).toContain(
+          `${websocketURLProtocol}://${hostname}:${port1}/ws`,
+        );
+        t.assert.snapshot(await consoleTexts(consoleMessages));
+        t.assert.snapshot(pageErrors);
+      } finally {
+        await browser.close();
+        await server.stop();
+      }
+    });
+
+    it(`should work with "server: 'https'" option ("${webSocketServer}")`, async (t) => {
+      const hostname = "localhost";
+      const compiler = webpack(config);
+      const devServerOptions = {
+        webSocketServer,
+        port: port1,
+        server: "https",
+      };
+      const server = new Server(devServerOptions, compiler);
+
+      await server.start();
+
+      const { page, browser } = await runBrowser();
+
+      try {
+        const pageErrors = [];
+        const consoleMessages = [];
+
+        page
+          .on("console", (message) => {
+            consoleMessages.push(message);
+          })
+          .on("pageerror", (error) => {
+            pageErrors.push(error);
+          });
+
+        const webSocketRequests = [];
+
+        const session = await page.createCDPSession();
+
+        await session.send("Target.setAutoAttach", {
+          autoAttach: true,
+          flatten: true,
+          waitForDebuggerOnStart: true,
+        });
+
+        await sessionSubscribe(session);
+
+        session.on("Network.webSocketCreated", (test) => {
+          webSocketRequests.push(test);
+        });
+
+        await page.goto(`https://${hostname}:${port1}/`, {
+          waitUntil: "networkidle0",
+        });
+
+        const [webSocketRequest] = webSocketRequests;
+
+        expect(webSocketRequest.url).toContain(`wss://${hostname}:${port1}/ws`);
+
+        t.assert.snapshot(await consoleTexts(consoleMessages));
+        t.assert.snapshot(pageErrors);
+      } finally {
+        await browser.close();
+        await server.stop();
+      }
+    });
+
+    it(`should work when "port" option is "auto" ("${webSocketServer}")`, async (t) => {
+      process.env.WEBPACK_DEV_SERVER_BASE_PORT = 50000;
+
+      const compiler = webpack(config);
+      const devServerOptions = {
+        webSocketServer,
+        port: "auto",
+        host: "0.0.0.0",
+        allowedHosts: "all",
+      };
+      const server = new Server(devServerOptions, compiler);
+
+      await server.start();
+
+      const resolvedFreePort = server.options.port;
+
+      const { page, browser } = await runBrowser();
+
+      try {
+        const pageErrors = [];
+        const consoleMessages = [];
+
+        page
+          .on("console", (message) => {
+            consoleMessages.push(message);
+          })
+          .on("pageerror", (error) => {
+            pageErrors.push(error);
+          });
+
+        const webSocketRequests = [];
+
+        const session = await page.createCDPSession();
+
+        await session.send("Target.setAutoAttach", {
+          autoAttach: true,
+          flatten: true,
+          waitForDebuggerOnStart: true,
+        });
+
+        await sessionSubscribe(session);
+
+        session.on("Network.webSocketCreated", (test) => {
+          webSocketRequests.push(test);
+        });
+
+        await page.goto(`http://127.0.0.1:${resolvedFreePort}/`, {
+          waitUntil: "networkidle0",
+        });
+
+        const [webSocketRequest] = webSocketRequests;
+
+        expect(webSocketRequest.url).toContain(
+          `${websocketURLProtocol}://127.0.0.1:${resolvedFreePort}/ws`,
+        );
+        t.assert.snapshot(await consoleTexts(consoleMessages));
+        t.assert.snapshot(pageErrors);
+      } finally {
+        await browser.close();
+        await server.stop();
+
+        delete process.env.WEBPACK_DEV_SERVER_BASE_PORT;
+      }
+    });
+
+    it(`should work with "client.webSocketURL.*" options ("${webSocketServer}")`, async (t) => {
+      const compiler = webpack(config);
+      const devServerOptions = {
+        client: {
+          webSocketURL: {
+            protocol: "ws:",
+            hostname: "127.0.0.1",
+            port: port1,
+            pathname: "/ws",
+          },
+        },
+        webSocketServer,
+        port: port1,
+        host: "0.0.0.0",
+        allowedHosts: "all",
+      };
+      const server = new Server(devServerOptions, compiler);
+
+      await server.start();
+
+      const { page, browser } = await runBrowser();
+
+      try {
+        const pageErrors = [];
+        const consoleMessages = [];
+
+        page
+          .on("console", (message) => {
+            consoleMessages.push(message);
+          })
+          .on("pageerror", (error) => {
+            pageErrors.push(error);
+          });
+
+        const webSocketRequests = [];
+
+        const session = await page.createCDPSession();
+
+        await session.send("Target.setAutoAttach", {
+          autoAttach: true,
+          flatten: true,
+          waitForDebuggerOnStart: true,
+        });
+
+        await sessionSubscribe(session);
+
+        session.on("Network.webSocketCreated", (test) => {
+          webSocketRequests.push(test);
+        });
+
+        await page.goto(`http://127.0.0.1:${port1}/`, {
+          waitUntil: "networkidle0",
+        });
+
+        const [webSocketRequest] = webSocketRequests;
+
+        expect(webSocketRequest.url).toContain(
+          `${websocketURLProtocol}://127.0.0.1:${port1}/ws`,
+        );
+        t.assert.snapshot(await consoleTexts(consoleMessages));
+        t.assert.snapshot(pageErrors);
+      } finally {
+        await browser.close();
+        await server.stop();
+      }
+    });
+
+    it(`should work with the "client.webSocketURL" option as "string" ("${webSocketServer}")`, async (t) => {
+      const compiler = webpack(config);
+      const devServerOptions = {
+        client: {
+          webSocketURL: `ws://127.0.0.1:${port1}/ws`,
+        },
+        webSocketServer,
+        port: port1,
+        host: "0.0.0.0",
+        allowedHosts: "all",
+      };
+      const server = new Server(devServerOptions, compiler);
+
+      await server.start();
+
+      const { page, browser } = await runBrowser();
+
+      try {
+        const pageErrors = [];
+        const consoleMessages = [];
+
+        page
+          .on("console", (message) => {
+            consoleMessages.push(message);
+          })
+          .on("pageerror", (error) => {
+            pageErrors.push(error);
+          });
+
+        const webSocketRequests = [];
+
+        const session = await page.createCDPSession();
+
+        await session.send("Target.setAutoAttach", {
+          autoAttach: true,
+          flatten: true,
+          waitForDebuggerOnStart: true,
+        });
+
+        await sessionSubscribe(session);
+
+        session.on("Network.webSocketCreated", (test) => {
+          webSocketRequests.push(test);
+        });
+
+        await page.goto(`http://127.0.0.1:${port1}/`, {
+          waitUntil: "networkidle0",
+        });
+
+        const [webSocketRequest] = webSocketRequests;
+
+        expect(webSocketRequest.url).toContain(
+          `${websocketURLProtocol}://127.0.0.1:${port1}/ws`,
+        );
+        t.assert.snapshot(await consoleTexts(consoleMessages));
+        t.assert.snapshot(pageErrors);
+      } finally {
+        await browser.close();
+        await server.stop();
+      }
+    });
+
+    it(`should work and throw an error on invalid web socket URL ("${webSocketServer}")`, async (t) => {
+      const compiler = webpack(config);
+      const devServerOptions = {
+        client: {
+          webSocketURL: "unknown://unknown.unknown/unknown",
+        },
+        webSocketServer,
+        port: port1,
+        host: "0.0.0.0",
+        allowedHosts: "all",
+      };
+      const server = new Server(devServerOptions, compiler);
+
+      await server.start();
+
+      const { page, browser } = await runBrowser();
+
+      try {
+        const pageErrors = [];
+        const consoleMessages = [];
+        const reconnecting = "[webpack-dev-server] Trying to reconnect...";
+
+        page
+          .on("console", (message) => {
+            // Up to the first reconnect, which a later attempt would repeat.
+            if (!consoleMessages.includes(reconnecting)) {
+              consoleMessages.push(message.text());
+            }
+          })
+          .on("pageerror", (error) => {
+            pageErrors.push(error);
+          });
+
+        await page.goto(`http://localhost:${port1}/`, {
+          waitUntil: "networkidle0",
+        });
+
+        // The unknown host fails to resolve on its own time, which can be after
+        // the page is idle.
+        await waitFor(() => consoleMessages.includes(reconnecting));
+
+        t.assert.snapshot(consoleMessages);
+        t.assert.snapshot(
+          pageErrors.map((pageError) =>
+            pageError.message.split("\n", 1)[0].replace("SyntaxError: ", ""),
+          ),
+        );
+      } finally {
+        await browser.close();
+        await server.stop();
+      }
+    });
+
+    it(`should not work and output disconnect wrong web socket URL ("${webSocketServer}")`, async (t) => {
+      const compiler = webpack(config);
+      const devServerOptions = {
+        client: {
+          webSocketURL: "ws://unknown.unknown/unknown",
+        },
+        webSocketServer,
+        port: port1,
+        host: "0.0.0.0",
+        allowedHosts: "all",
+      };
+      const server = new Server(devServerOptions, compiler);
+
+      await server.start();
+
+      const { page, browser } = await runBrowser();
+
+      try {
+        const pageErrors = [];
+        const consoleMessages = [];
+
+        let isDisconnected = false;
+
+        page
+          .on("console", (message) => {
+            const text = message.text();
+
+            if (!isDisconnected) {
+              isDisconnected = /Disconnected!/.test(text);
+              consoleMessages.push(text.replaceAll(/:[\d]+/g, ":<port>"));
+            }
+          })
+          .on("pageerror", (error) => {
+            pageErrors.push(error);
+          });
+
+        await page.goto(`http://localhost:${port1}/`, {
+          waitUntil: "networkidle0",
+        });
+
+        await new Promise((resolve) => {
+          const interval = setInterval(() => {
+            if (
+              consoleMessages.includes("[webpack-dev-server] Disconnected!")
+            ) {
+              clearInterval(interval);
+
+              resolve();
+            }
+          }, 100);
+        });
+
+        t.assert.snapshot(consoleMessages);
+        t.assert.snapshot(
+          pageErrors.map((pageError) => pageError.message.split("\n", 1)[0]),
+        );
+      } finally {
+        await browser.close();
+        await server.stop();
+      }
+    });
+  }
+});

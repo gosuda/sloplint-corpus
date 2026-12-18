@@ -1,0 +1,26 @@
+import os from "node:os";
+import path from "node:path";
+import { describe, it } from "node:test";
+import { expect } from "expect";
+import { normalizeStderr, testBin } from "../helpers/test-bin.js";
+
+describe('"ipc" CLI option', () => {
+  it('should work using "--ipc"', async (t) => {
+    const { exitCode, stderr } = await testBin(["--ipc"]);
+
+    expect(exitCode).toBe(0);
+    t.assert.snapshot(normalizeStderr(stderr));
+  });
+
+  it('should work using "--ipc=<string>"', async (t) => {
+    const isWindows = process.platform === "win32";
+    const pipePrefix = isWindows ? "\\\\.\\pipe\\" : os.tmpdir();
+    const pipeName = "webpack-dev-server.cli.sock";
+    const ipc = path.join(pipePrefix, pipeName);
+
+    const { exitCode, stderr } = await testBin(["--ipc", ipc]);
+
+    expect(exitCode).toBe(0);
+    t.assert.snapshot(normalizeStderr(stderr));
+  });
+});
