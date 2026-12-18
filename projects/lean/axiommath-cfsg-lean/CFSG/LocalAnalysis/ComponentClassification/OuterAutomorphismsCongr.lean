@@ -1,0 +1,9 @@
+module
+
+public import CFSG.LocalAnalysis.ComponentClassification.OuterAutomorphisms
+
+public section
+
+namespace CFSG.ComponentClassification.OuterAutomorphisms
+
+end CFSG.ComponentClassification.OuterAutomorphisms

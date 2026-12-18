@@ -1,0 +1,16 @@
+module
+
+public import CFSG.LocalAnalysis.ComponentClassification.CatLeafProofOddAssembly
+import CFSG.LocalAnalysis.ComponentClassification.CatLeafProofE8Inner
+import CFSG.LocalAnalysis.ComponentClassification.CatLeafProofF4Inner
+import CFSG.LocalAnalysis.ComponentClassification.CatLeafProofOddInnerPSp
+import CFSG.LocalAnalysis.ComponentClassification.CatLeafProofOddRee
+import CFSG.LocalAnalysis.ComponentClassification.CatLeafProofOddTriality
+import CFSG.LocalAnalysis.ComponentClassification.CatLeafProofOddTrialityInner
+import CFSG.LocalAnalysis.ComponentClassification.CatLeafProofTwE6Inner
+
+public section
+
+namespace CFSG.ComponentClassification.GrSLit
+
+end CFSG.ComponentClassification.GrSLit

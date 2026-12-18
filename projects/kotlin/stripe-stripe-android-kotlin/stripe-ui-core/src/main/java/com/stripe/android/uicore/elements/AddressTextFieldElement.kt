@@ -1,0 +1,32 @@
+package com.stripe.android.uicore.elements
+
+import androidx.annotation.RestrictTo
+import com.stripe.android.core.strings.ResolvableString
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+
+@RestrictTo(RestrictTo.Scope.LIBRARY_GROUP)
+class AddressTextFieldElement(
+    override val identifier: FormFieldId,
+    label: ResolvableString,
+    inlineAutocompleteHandler: InlineAutocompleteHandler?,
+    reportsFormValue: Boolean,
+    initialQuery: String,
+) : SectionSingleFieldElement(identifier) {
+    override val allowsUserInteraction: Boolean = true
+    override val mandateText: ResolvableString? = null
+
+    override val controller: AddressTextFieldController =
+        AddressTextFieldController(
+            label = label,
+            inlineAutocompleteHandler = inlineAutocompleteHandler,
+            reportsFormValue = reportsFormValue,
+            initialQuery = initialQuery,
+        )
+
+    val inlineQuery: StateFlow<String> get() = controller.inlineQuery
+
+    override fun getTextFieldIdentifiers(): StateFlow<List<FormFieldId>> {
+        return MutableStateFlow(listOf(identifier))
+    }
+}

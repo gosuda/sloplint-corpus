@@ -1,0 +1,354 @@
+package com.stripe.android.elements
+
+import android.os.Parcelable
+import androidx.compose.runtime.Composable
+import com.stripe.android.checkout.CheckoutSessionPreview
+import com.stripe.android.elements.ece.ExpressCheckoutElementContent
+import com.stripe.android.elements.ece.ExpressCheckoutElementInteractor
+import com.stripe.android.uicore.StripeThemeDefaults
+import kotlinx.parcelize.Parcelize
+import javax.inject.Inject
+
+@CheckoutSessionPreview
+class ExpressCheckoutElement @Inject internal constructor(
+    private val interactor: ExpressCheckoutElementInteractor,
+) {
+
+    /**
+     * A composable function which displays express buttons such as Google Pay and Link.
+     *
+     * Customers can tap an express button to complete payment with that payment method.
+     */
+    @Composable
+    fun Content() {
+        ExpressCheckoutElementContent(interactor = interactor)
+    }
+
+    /** Payment methods supported by the Express Checkout Element. */
+    abstract class PaymentMethod private constructor() {
+
+        /** The payment method type, such as `"google_pay"` or `"link"`. */
+        abstract val type: String
+
+        class GooglePay internal constructor() : PaymentMethod() {
+            override val type: String = "google_pay"
+
+            override fun equals(other: Any?): Boolean = other is GooglePay
+
+            override fun hashCode(): Int = GooglePay::class.java.hashCode()
+        }
+
+        class Link internal constructor() : PaymentMethod() {
+            override val type: String = "link"
+
+            override fun equals(other: Any?): Boolean = other is Link
+
+            override fun hashCode(): Int = Link::class.java.hashCode()
+        }
+    }
+
+    @CheckoutSessionPreview
+    class Configuration {
+        /**
+         * Configuration related to Link.
+         */
+        @CheckoutSessionPreview
+        class LinkConfiguration {
+            private var display: Display = Display.Automatic
+
+            /**
+             * Display configuration for Link.
+             */
+            @CheckoutSessionPreview
+            enum class Display {
+                /**
+                 * Link will be displayed when available.
+                 */
+                Automatic,
+
+                /**
+                 * Link will never be displayed.
+                 */
+                Never,
+            }
+
+            /** Sets the display configuration for Link. */
+            fun display(display: Display): LinkConfiguration = apply {
+                this.display = display
+            }
+
+            @Parcelize
+            internal data class State(
+                val display: Display,
+            ) : Parcelable
+
+            internal fun build(): State = State(
+                display = display,
+            )
+        }
+
+        /**
+         * Configuration related to Google Pay.
+         */
+        @CheckoutSessionPreview
+        class GooglePayConfiguration {
+
+            /**
+             * Display configuration for Google Pay.
+             */
+            enum class Display {
+                /**
+                 * Google Pay will be displayed when available.
+                 */
+                Automatic,
+
+                /**
+                 * Google Pay will never be displayed.
+                 */
+                Never,
+            }
+
+            private var display: Display = Display.Automatic
+            private var label: String? = null
+            private var buttonType: ButtonType = ButtonType.Pay
+            private var additionalEnabledNetworks: List<String> = emptyList()
+
+            /**
+             * Sets the display configuration for Google Pay.
+             *
+             * @param display The display configuration for Google Pay.
+             */
+            fun display(display: Display): GooglePayConfiguration = apply {
+                this.display = display
+            }
+
+            /**
+             * Sets the label displayed with the amount.
+             *
+             * @param label An optional label to display with the amount. Google Pay may or may not display
+             * this label depending on its own internal logic. Defaults to a generic label if none is
+             * provided.
+             */
+            fun label(label: String): GooglePayConfiguration = apply {
+                this.label = label
+            }
+
+            /**
+             * Sets the Google Pay button type.
+             *
+             * @param buttonType The Google Pay button type to use. Set to "Pay" by default. See
+             * [Google's documentation](https://developers.google.com/pay/api/android/reference/request-objects#ButtonOptions)
+             * for more information on button types.
+             */
+            fun buttonType(buttonType: ButtonType): GooglePayConfiguration = apply {
+                this.buttonType = buttonType
+            }
+
+            /**
+             * Sets additional card networks that Google Pay can display.
+             *
+             * @param additionalEnabledNetworks An optional List<String> to signal GooglePay to
+             * display additional enabled networks (e.g. 'INTERAC')
+             */
+            fun additionalEnabledNetworks(
+                additionalEnabledNetworks: List<String>
+            ): GooglePayConfiguration = apply {
+                this.additionalEnabledNetworks = additionalEnabledNetworks
+            }
+
+            @CheckoutSessionPreview
+            /**
+             * Google Pay button type options
+             *
+             * See
+             * [Google's documentation](https://developers.google.com/pay/api/android/reference/request-objects#ButtonOptions)
+             * for more information on button types.
+             */
+            enum class ButtonType {
+                /**
+                 * Displays "Buy with" alongside the Google Pay logo.
+                 */
+                Buy,
+
+                /**
+                 * Displays "Book with" alongside the Google Pay logo.
+                 */
+                Book,
+
+                /**
+                 * Displays "Checkout with" alongside the Google Pay logo.
+                 */
+                Checkout,
+
+                /**
+                 * Displays "Donate with" alongside the Google Pay logo.
+                 */
+                Donate,
+
+                /**
+                 * Displays "Order with" alongside the Google Pay logo.
+                 */
+                Order,
+
+                /**
+                 * Displays "Pay with" alongside the Google Pay logo.
+                 */
+                Pay,
+
+                /**
+                 * Displays "Subscribe with" alongside the Google Pay logo.
+                 */
+                Subscribe,
+
+                /**
+                 * Displays only the Google Pay logo.
+                 */
+                Plain
+            }
+
+            internal fun build(): CheckoutGooglePayConfiguration = CheckoutGooglePayConfiguration(
+                display = display.asCheckout(),
+                label = label,
+                buttonType = buttonType.asCheckout(),
+                additionalEnabledNetworks = additionalEnabledNetworks,
+            )
+        }
+
+        /** Appearance configuration for the Express Checkout Element. */
+        @CheckoutSessionPreview
+        class Appearance {
+            private var buttonLayout: ButtonLayout = ButtonLayout()
+            private var buttonTheme: ButtonTheme = ButtonTheme.Automatic
+            private var cornerRadiusDp: Float = StripeThemeDefaults.shapes.cornerRadius
+
+            /** Themes for express buttons. */
+            @CheckoutSessionPreview
+            enum class ButtonTheme {
+                /** Light theme which contrasts with a dark background. */
+                Light,
+
+                /** Dark theme which contrasts with a light background. */
+                Dark,
+
+                /** Automatic theme which contrasts with the current system theme. */
+                Automatic,
+            }
+
+            /** Determines how express buttons are arranged. */
+            @CheckoutSessionPreview
+            class ButtonLayout {
+                private var maxColumns: Int? = null
+                private var maxRows: Int? = null
+
+                /**
+                 * Sets the maximum number of columns the Express Checkout Element can use.
+                 *
+                 * Must be between 1 and 10, inclusive, or null.
+                 * Defaults to null, meaning unlimited.
+                 */
+                fun maxColumns(maxColumns: Int?): ButtonLayout = apply {
+                    require(maxColumns == null || maxColumns in 1..MAX_LAYOUT_DIMENSION) {
+                        "maxColumns must be between 1 and 10 or null."
+                    }
+                    this.maxColumns = maxColumns
+                }
+
+                /**
+                 * Sets the maximum number of rows the Express Checkout Element can use.
+                 *
+                 * Must be between 1 and 10, inclusive, or null.
+                 * Defaults to null, meaning unlimited.
+                 */
+                fun maxRows(maxRows: Int?): ButtonLayout = apply {
+                    require(maxRows == null || maxRows in 1..MAX_LAYOUT_DIMENSION) {
+                        "maxRows must be between 1 and 10 or null."
+                    }
+                    this.maxRows = maxRows
+                }
+
+                @Parcelize
+                internal data class State(
+                    val maxColumns: Int?,
+                    val maxRows: Int?,
+                ) : Parcelable
+
+                internal fun build(): State = State(
+                    maxColumns = maxColumns,
+                    maxRows = maxRows,
+                )
+
+                private companion object {
+                    private const val MAX_LAYOUT_DIMENSION = 10
+                }
+            }
+
+            /** Configures how payment methods are arranged within the Express Checkout Element. */
+            fun buttonLayout(buttonLayout: ButtonLayout): Appearance = apply {
+                this.buttonLayout = buttonLayout
+            }
+
+            /** Sets the theme of the express buttons. */
+            fun buttonTheme(buttonTheme: ButtonTheme): Appearance = apply {
+                this.buttonTheme = buttonTheme
+            }
+
+            /**
+             * The corner radius used for buttons in Express Checkout Element.
+             *
+             * @param cornerRadiusDp The corner radius in dp.
+             */
+            fun cornerRadiusDp(cornerRadiusDp: Float): Appearance = apply {
+                this.cornerRadiusDp = cornerRadiusDp
+            }
+
+            @Parcelize
+            internal data class State(
+                val buttonLayout: ButtonLayout.State,
+                val buttonTheme: ButtonTheme,
+                val cornerRadiusDp: Float,
+            ) : Parcelable
+
+            internal fun build(): State = State(
+                buttonLayout = buttonLayout.build(),
+                buttonTheme = buttonTheme,
+                cornerRadiusDp = cornerRadiusDp,
+            )
+        }
+
+        private var linkConfiguration: LinkConfiguration = LinkConfiguration()
+        private var googlePayConfiguration: GooglePayConfiguration = GooglePayConfiguration()
+
+        private var appearance: Appearance = Appearance()
+
+        /** Sets the configuration for Link. */
+        fun linkConfiguration(
+            configuration: LinkConfiguration,
+        ): Configuration = apply {
+            this.linkConfiguration = configuration
+        }
+
+        fun googlePayConfiguration(
+            googlePayConfiguration: GooglePayConfiguration
+        ): Configuration = apply {
+            this.googlePayConfiguration = googlePayConfiguration
+        }
+
+        /** Sets the appearance of the Express Checkout Element. */
+        fun appearance(appearance: Appearance): Configuration = apply {
+            this.appearance = appearance
+        }
+
+        @Parcelize
+        internal data class State(
+            val linkConfiguration: LinkConfiguration.State,
+            val googlePayConfiguration: CheckoutGooglePayConfiguration,
+            val appearance: Appearance.State,
+        ) : Parcelable
+
+        internal fun build(): State = State(
+            linkConfiguration = linkConfiguration.build(),
+            googlePayConfiguration = googlePayConfiguration.build(),
+            appearance = appearance.build(),
+        )
+    }
+}

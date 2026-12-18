@@ -1,0 +1,31 @@
+//go:build integration
+
+/*
+ * SPDX-FileCopyrightText: © 2017-2026 Istari Digital, Inc.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+package query
+
+import (
+	"context"
+	"testing"
+
+	"github.com/dgraph-io/dgraph/v25/dgraphapi"
+	"github.com/dgraph-io/dgraph/v25/dgraphtest"
+	"github.com/dgraph-io/dgraph/v25/x"
+)
+
+func TestMain(m *testing.M) {
+	dc = dgraphtest.NewComposeCluster()
+
+	var err error
+	var cleanup func()
+	client, cleanup, err = dc.Client()
+	x.Panic(err)
+	defer cleanup()
+	x.Panic(client.LoginIntoNamespace(context.Background(), dgraphapi.DefaultUser,
+		dgraphapi.DefaultPassword, x.RootNamespace))
+
+	m.Run()
+}

@@ -1,0 +1,10 @@
+module
+
+public import Certificates.Kernel.YChain.Tables.YCh10K0
+public import Certificates.Kernel.YChain.Tables.YCh10K1
+
+public section
+
+#kb_family_close "data/YCh10.json" 1702 11022369715238518294
+
+end

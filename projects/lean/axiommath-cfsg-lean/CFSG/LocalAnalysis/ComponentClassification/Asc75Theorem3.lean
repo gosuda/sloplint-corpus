@@ -1,0 +1,13 @@
+module
+
+public import CFSG.Goldschmidt.Final
+public import CFSG.LocalAnalysis.ComponentClassification.AschbacherWalterSchur
+public import CFSG.LocalAnalysis.ComponentClassification.AschbacherWalterSchurReeJ1
+public import CFSG.LocalAnalysis.ComponentClassification.AschbacherTheorem3FourEightFinal
+public import CFSG.LocalAnalysis.ComponentClassification.AschbacherTheorem3SixFinal
+
+public section
+
+namespace CFSG.ComponentClassification.AschbacherTheorem3
+
+end CFSG.ComponentClassification.AschbacherTheorem3

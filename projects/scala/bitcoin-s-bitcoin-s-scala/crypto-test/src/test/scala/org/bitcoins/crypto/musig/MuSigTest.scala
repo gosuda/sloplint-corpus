@@ -1,0 +1,237 @@
+package org.bitcoins.crypto.musig
+
+import org.bitcoins.crypto.*
+import org.bitcoins.crypto.musig.MuSigUtil.*
+import org.scalacheck.Gen
+
+class MuSigTest extends BitcoinSCryptoTest {
+  behavior of "MuSig2 Implementation"
+
+  implicit override val generatorDrivenConfig: PropertyCheckConfiguration =
+    generatorDrivenConfigNewCode
+
+  it should "work for a single party" in {
+    forAll(CryptoGenerators.privateKey, NumberGenerator.bytevector(32)) {
+      case (privKey, msg) =>
+        val pubKey = privKey.publicKey
+        val noncePriv: MuSigNoncePriv = MuSigUtil.nonceGen(pubKey)
+        val noncePub: MuSigNoncePub = noncePriv.toNoncePub
+        val keySet = KeySet(Vector(pubKey), tweaks = Vector.empty)
+        val aggMuSigNoncePub = MuSigUtil.aggregateNonces(Vector(noncePub))
+
+        assert(aggMuSigNoncePub == noncePub)
+
+        val s =
+          sign(noncePriv, aggMuSigNoncePub, privKey, msg, keySet)
+
+        assert(
+          partialSigVerify(
+            partialSig = s,
+            noncePub = noncePub,
+            aggNoncePub = aggMuSigNoncePub,
+            pubKey = pubKey,
+            keySet = keySet,
+            message = msg
+          )
+        )
+
+        val sig = partialSigAgg(Vector(s), aggMuSigNoncePub, keySet, msg)
+
+        val aggPub = keySet.aggPubKey
+
+        assert(
+          aggPub.schnorrPublicKey == pubKey
+            .multiply(keySet.keyAggCoef(pubKey))
+            .schnorrPublicKey
+        )
+
+        assert(aggPub.schnorrPublicKey.verify(msg, sig))
+    }
+  }
+
+  it should "work for two parties" in {
+    forAll(
+      CryptoGenerators.privateKey,
+      CryptoGenerators.privateKey,
+      NumberGenerator.bytevector(32)
+    ) { case (priv1, priv2, msg) =>
+      val pub1 = priv1.publicKey
+      val noncePriv1: MuSigNoncePriv = MuSigUtil.nonceGen(pub1)
+      val noncePub1: MuSigNoncePub = noncePriv1.toNoncePub
+      val pub2 = priv2.publicKey
+      val noncePriv2: MuSigNoncePriv = MuSigUtil.nonceGen(pub2)
+      val noncePub2: MuSigNoncePub = noncePriv2.toNoncePub
+      val keySet: KeySet = KeySet(Vector(pub1, pub2), tweaks = Vector.empty)
+      val aggMuSigNoncePub =
+        MuSigUtil.aggregateNonces(Vector(noncePub1, noncePub2))
+      val s1 =
+        sign(noncePriv1, aggMuSigNoncePub, priv1, msg, keySet)
+      val s2 =
+        sign(noncePriv2, aggMuSigNoncePub, priv2, msg, keySet)
+
+      assert(
+        partialSigVerify(
+          s1,
+          noncePub1,
+          aggMuSigNoncePub,
+          pub1,
+          keySet,
+          msg
+        )
+      )
+      assert(
+        partialSigVerify(
+          s2,
+          noncePub2,
+          aggMuSigNoncePub,
+          pub2,
+          keySet,
+          msg
+        )
+      )
+
+      val sig = partialSigAgg(Vector(s1, s2), aggMuSigNoncePub, keySet, msg)
+      val aggPub = keySet.aggPubKey
+
+      assert(aggPub.schnorrPublicKey.verify(msg, sig))
+    }
+  }
+
+  it should "work for more parties" in {
+    val privKeysGen: Gen[Vector[ECPrivateKey]] = Gen
+      .choose[Int](2, 20)
+      .flatMap(n => Gen.listOfN(n, CryptoGenerators.privateKey))
+      .map(_.toVector)
+
+    forAll(
+      privKeysGen,
+      NumberGenerator.bytevector(32)
+    ) { case (privKeysUnsorted, msg) =>
+      val keySet: KeySet =
+        KeySet(privKeysUnsorted.map(_.publicKey), tweaks = Vector.empty)
+      val privKeys = keySet.keys.map(pubKey =>
+        privKeysUnsorted.find(_.publicKey == pubKey).get)
+      val noncePrivs = privKeys.map(pk => MuSigUtil.nonceGen(pk.publicKey))
+      val noncePubs = noncePrivs.map(_.toNoncePub)
+      val aggMuSigNoncePub = MuSigUtil.aggregateNonces(noncePubs)
+      val partialSigs: Vector[FieldElement] =
+        privKeys.zipWithIndex.map { case (privKey, i) =>
+          sign(noncePrivs(i), aggMuSigNoncePub, privKey, msg, keySet)
+        }
+
+      // All partial sigs are valid
+      assert(partialSigs.zipWithIndex.forall { case (s, i) =>
+        partialSigVerify(
+          s,
+          noncePubs(i),
+          aggMuSigNoncePub,
+          privKeys(i).publicKey,
+          keySet,
+          msg
+        )
+      })
+      val aggPub = keySet.aggPubKey
+      val sig = partialSigAgg(partialSigs, aggMuSigNoncePub, keySet, msg)
+
+      assert(aggPub.schnorrPublicKey.verify(msg, sig))
+    }
+  }
+
+  it should "work with tweaks" in {
+    val privKeysGen: Gen[Vector[ECPrivateKey]] = Gen
+      .choose[Int](2, 20)
+      .flatMap(n => Gen.listOfN(n, CryptoGenerators.privateKey))
+      .map(_.toVector)
+
+    val tweaksGen: Gen[Vector[MuSigTweak]] = CryptoGenerators.tweaks.map {
+      vec =>
+        vec.map { case (fe, isXOnly) =>
+          MuSigTweak(fe, isXOnly)
+        }
+    }
+
+    forAll(
+      privKeysGen,
+      NumberGenerator.bytevector(32),
+      tweaksGen
+    ) { case (privKeys, msg, tweaks) =>
+      val keySet =
+        UnsortedKeySet(privKeys.map(_.publicKey), tweaks)
+      val noncePrivs = privKeys.map(pk => MuSigUtil.nonceGen(pk.publicKey))
+      val noncePubs = noncePrivs.map(_.toNoncePub)
+      val aggMuSigNoncePub = MuSigUtil.aggregateNonces(noncePubs)
+      val partialSigs: Vector[FieldElement] =
+        privKeys.zipWithIndex.map { case (privKey, i) =>
+          MuSigUtil.sign(noncePrivs(i), aggMuSigNoncePub, privKey, msg, keySet)
+        }
+
+      // All partial sigs are valid
+      assert(partialSigs.zipWithIndex.forall { case (s, i) =>
+        MuSigUtil.partialSigVerify(
+          s,
+          noncePubs(i),
+          aggMuSigNoncePub,
+          privKeys(i).publicKey,
+          keySet,
+          msg
+        )
+      })
+
+      val sig = partialSigAgg(partialSigs, aggMuSigNoncePub, keySet, msg)
+      val aggPub = keySet.aggPubKey
+
+      assert(aggPub.schnorrPublicKey.verify(msg, sig))
+    }
+  }
+
+  // https://github.com/jonasnick/bips/blob/263a765a77e20efe883ed3b28dc155a0d8c7d61a/bip-musig2/reference.py#L461
+  it should "pass nonce aggregation test vectors" in {
+    val pnonce = Vector(
+      "020151C80F435648DF67A22B749CD798CE54E0321D034B92B709B567D60A42E666" ++
+        "03BA47FBC1834437B3212E89A84D8425E7BF12E0245D98262268EBDCB385D50641",
+      "03FF406FFD8ADB9CD29877E4985014F66A59F6CD01C0E88CAA8E5F3166B1F676A6" ++
+        "0248C264CDD57D3C24D79990B0F865674EB62A0F9018277A95011B41BFC193B833"
+    ).map(MuSigNoncePub.fromHex)
+
+    val expected = MuSigNoncePub(
+      "035FE1873B4F2967F52FEA4A06AD5A8ECCBE9D0FD73068012C894E2E87CCB5804B" ++
+        "024725377345BDE0E9C33AF3C43C0A29A9249F2F2956FA8CFEB55C8573D0262DC8"
+    )
+
+    // Vector 1
+    assert(MuSigUtil.aggregateNonces(pnonce) == expected)
+
+    // The following errors must be handled by the caller as we can't even represent them
+    // Vector 2
+    assertThrows[IllegalArgumentException](
+      MuSigNoncePub(
+        "04FF406FFD8ADB9CD29877E4985014F66A59F6CD01C0E88CAA8E5F3166B1F676A6" ++
+          "0248C264CDD57D3C24D79990B0F865674EB62A0F9018277A95011B41BFC193B833"
+      ).r1
+    )
+    // Vector 3
+    assertThrows[IllegalArgumentException](
+      MuSigNoncePub(
+        "03FF406FFD8ADB9CD29877E4985014F66A59F6CD01C0E88CAA8E5F3166B1F676A6" ++
+          "0248C264CDD57D3C24D79990B0F865674EB62A0F9018277A95011B41BFC193B831"
+      )
+    )
+    // Vector 4
+    assertThrows[IllegalArgumentException](
+      MuSigNoncePub(
+        "03FF406FFD8ADB9CD29877E4985014F66A59F6CD01C0E88CAA8E5F3166B1F676A6" ++
+          "02FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC30"
+      )
+    )
+
+    // Vector 5
+    val g = CryptoParams.getG.toPoint
+    val negG =
+      g.multiply(FieldElement.orderMinusOne).asInstanceOf[SecpPointFinite]
+    val pnonce1 = MuSigNoncePub(pnonce.head.r1, g)
+    val pnonce2 = MuSigNoncePub(pnonce.last.r1, negG)
+    val expected5 =
+      MuSigNoncePub(expected.bytes.take(33) ++ MuSigNoncePub.infPtBytes)
+    assert(MuSigUtil.aggregateNonces(Vector(pnonce1, pnonce2)) == expected5)
+  }
+}

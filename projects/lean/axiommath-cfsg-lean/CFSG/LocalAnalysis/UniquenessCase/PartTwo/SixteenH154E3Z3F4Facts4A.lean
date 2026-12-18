@@ -1,0 +1,43 @@
+module
+
+public import CFSG.LinearAlgebra.PrimeOrderIrreducible
+public import CFSG.LinearAlgebra.FixedPointFreeOrderThreeField
+public import CFSG.Assembly.Defs
+public import CFSG.ThirdParty.QiuzhenCFSG.BenderSuzuki.PFAppendixIII.Basic
+import CFSG.Shared.LinearAlgebra.FixedPointFreeOrderThreeField
+
+public section
+
+namespace CFSG.LocalAnalysis.UniquenessCase.PartTwo
+
+open CFSG.LinearAlgebra CFSG.RepresentationTheory
+
+theorem s16h_e3_z3_card_gl :
+    Nat.card (Matrix.GeneralLinearGroup (Fin 3) OmegaField) = 181440 := by
+  have : Module.Finite (ZMod 2) OmegaField := (AdjoinRoot.powerBasis' omegaPoly_monic).finite
+  have : Finite OmegaField := Module.finite_of_finite (ZMod 2)
+  have : Fintype OmegaField := Fintype.ofFinite OmegaField
+  rw [Matrix.card_GL_field]
+  have hcardFieldF : Fintype.card OmegaField = 4 := by
+    rw [← Nat.card_eq_fintype_card, GorensteinLyons.OrderThreeHermitian.natCard_omegaField]
+  rw [hcardFieldF, Fin.prod_univ_three]
+  norm_num
+
+theorem s16h_e3_z3_irreducible_of_card_seven
+    (Q : Subgroup (Matrix.GeneralLinearGroup (Fin 3) OmegaField)) (hQ : Nat.card Q = 7) :
+    IsIrreducibleMatrixRep Q.subtype := by
+  have : Fact (Nat.Prime 7) := ⟨Nat.prime_seven⟩
+  have : Finite OmegaField := by
+    have : Module.Finite (ZMod 2) OmegaField := (AdjoinRoot.powerBasis' omegaPoly_monic).finite
+    exact Module.finite_of_finite (ZMod 2)
+  obtain ⟨q, hq⟩ := exists_prime_orderOf_dvd_card' (G := Q) 7 (by rw [hQ])
+  have huord : orderOf (q : Matrix.GeneralLinearGroup (Fin 3) OmegaField) = 7 := by
+    rw [Subgroup.orderOf_coe, hq]
+  have hgen : Subgroup.zpowers (q : Matrix.GeneralLinearGroup (Fin 3) OmegaField) ≤ Q :=
+    Subgroup.zpowers_le.mpr q.2
+  intro W hW
+  refine isIrreducibleMatrixRep_zpowers_of_orderOf_eq_seven GorensteinLyons.OrderThreeHermitian.natCard_omegaField huord W ?_
+  intro g w hw
+  simpa using hW ⟨g, hgen g.2⟩ w hw
+
+end CFSG.LocalAnalysis.UniquenessCase.PartTwo

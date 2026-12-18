@@ -1,0 +1,64 @@
+package com.stripe.android.paymentsheet.addresselement
+
+import com.stripe.android.model.Address
+import com.stripe.android.ui.core.elements.autocomplete.AddressAutocompleteClient
+import com.stripe.android.uicore.elements.AutocompleteAddressInteractor
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.flow.StateFlow
+
+internal class BillingInlineAutocompleteAddressInteractor(
+    autocompleteClient: AddressAutocompleteClient,
+    override val autocompleteConfig: AutocompleteAddressInteractor.Config,
+    coroutineScope: CoroutineScope,
+) : AutocompleteAddressInteractor {
+    private var eventListener: ((AutocompleteAddressInteractor.Event) -> Unit)? = null
+
+    private val inlineController = InlineAutocompleteController(
+        autocompleteClient = autocompleteClient,
+        config = autocompleteConfig,
+        coroutineScope = coroutineScope,
+        eventListenerProvider = { eventListener },
+    )
+
+    override val inlinePredictionsState: StateFlow<AutocompleteAddressInteractor.InlinePredictionsState> =
+        inlineController.inlinePredictionsState
+
+    override fun register(onEvent: (AutocompleteAddressInteractor.Event) -> Unit) {
+        eventListener = onEvent
+    }
+
+    override fun observeQueryChanges(query: StateFlow<String>, country: StateFlow<String?>) {
+        inlineController.observeQueryChanges(query, country)
+    }
+
+    override fun onPredictionSelected(predictionId: String) {
+        inlineController.onPredictionSelected(predictionId)
+    }
+
+    override fun onDismissed() {
+        inlineController.onDismissed()
+    }
+
+    override fun onFocusLost() {
+        inlineController.onFocusLost()
+    }
+
+    override fun onFocusGained() {
+        inlineController.onFocusGained()
+    }
+
+    override fun onEnterManuallyFromInline() {
+        inlineController.expandFormFromInline()
+    }
+
+    val autocompleteFilledAddress: Address?
+        get() = inlineController.autocompleteFilledAddress
+
+    override fun onSearchActivated() {
+        inlineController.onSearchActivated()
+    }
+
+    fun dispose() {
+        inlineController.dispose()
+    }
+}

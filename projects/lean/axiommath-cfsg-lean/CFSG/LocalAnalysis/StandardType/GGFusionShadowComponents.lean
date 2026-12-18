@@ -1,0 +1,33 @@
+module
+
+public import CFSG.Assembly.Subnormal
+public import CFSG.Assembly.GL83StatedBridge
+public import CFSG.Blueprint.Catalog
+public import CFSG.Foundations.Basic
+import CFSG.GroupTheory.ComponentFStarProd
+import CFSG.GroupTheory.LocalCores.Components
+import CFSG.CharacterTheory.Burnside
+import CFSG.LocalAnalysis.SectionRank.OddCover.DegreeThree
+import CFSG.GroupTheory.OrderBelowSixtySolvable
+import CFSG.Assembly.OrderReductions.OutsideAuxiliary
+import CFSG.LocalAnalysis.ComponentInitial.LocalComponents
+import CFSG.LocalAnalysis.ComponentInitial.FixedComponentCorrespondence
+public import CFSG.RankThree.PartOne.S10.ComponentOrbitSemisimpleLocalRankWitness
+public import CFSG.GroupTheory.LocalCores.Fitting
+import CFSG.LocalAnalysis.ComponentClassification.DisjointSolvableKernels
+import CFSG.LocalAnalysis.ComponentClassification.LBalanceComponentLifts
+import CFSG.LocalAnalysis.ComponentClassification.LayerMultiplication
+import CFSG.LocalAnalysis.ComponentClassification.MinimalBCenter
+import CFSG.LocalAnalysis.ComponentClassification.OrdinaryComponentJoins
+import CFSG.LocalAnalysis.ComponentClassification.TwoLayer
+import CFSG.LocalAnalysis.ComponentClassification.UniversalOrbitBlock
+import CFSG.ThirdParty.QiuzhenCFSG.GorensteinWalter.Section2.Bender1970_18
+
+public section
+
+namespace CFSG.StandardType
+
+open CFSG.Assembly
+open scoped MatrixGroups
+
+end CFSG.StandardType

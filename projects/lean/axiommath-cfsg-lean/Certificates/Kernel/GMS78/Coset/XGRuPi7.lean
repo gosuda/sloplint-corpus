@@ -1,0 +1,12 @@
+module
+
+public import Certificates.Kernel.GMS78.Coset.XGRuPi7K0
+public import Certificates.Kernel.GMS78.Coset.XGRuPi7K1
+public import Certificates.Kernel.GMS78.Coset.XGRuPi7K2
+public import Certificates.Kernel.GMS78.Coset.XGRuPi7K3
+
+public section
+
+#kb_family_close "data/XGRuPi7.json" 3409 9408743652815279070
+
+end

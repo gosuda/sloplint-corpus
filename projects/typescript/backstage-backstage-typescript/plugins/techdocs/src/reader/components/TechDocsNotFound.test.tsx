@@ -1,0 +1,89 @@
+/*
+ * Copyright 2020 The Backstage Authors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+import { TechDocsNotFound } from './TechDocsNotFound';
+import { screen, waitFor } from '@testing-library/react';
+import {
+  mockApis,
+  TestApiProvider,
+  renderInTestApp,
+} from '@backstage/test-utils';
+import { analyticsApiRef } from '@backstage/core-plugin-api';
+
+jest.mock('@backstage/plugin-techdocs-react', () => {
+  const actualModule = jest.requireActual('@backstage/plugin-techdocs-react');
+  return {
+    ...actualModule,
+    useTechDocsReaderPage: () => ({
+      entityRef: { name: 'name', namespace: 'namespace', kind: 'kind' },
+    }),
+  };
+});
+
+jest.mock('react-router-dom', () => {
+  const actualModule = jest.requireActual('react-router-dom');
+  return {
+    ...actualModule,
+    useLocation: () =>
+      ({
+        pathname: '/the/pathname',
+        search: '?the=search',
+        hash: '#the-anchor',
+      } as Location),
+  };
+});
+
+const mockAppComponents = {
+  NotFoundErrorPage: () => <span>Custom not found page</span>,
+};
+
+describe('<TechDocsNotFound />', () => {
+  it("should render the app's overridable NotFoundErrorPage component", async () => {
+    await renderInTestApp(<TechDocsNotFound />, {
+      components: mockAppComponents,
+    });
+
+    expect(
+      await screen.findByText('Custom not found page'),
+    ).toBeInTheDocument();
+  });
+
+  it('should trigger analytics event not-found', async () => {
+    const mockAnalyticsApi = mockApis.analytics();
+
+    await renderInTestApp(
+      <TestApiProvider apis={[[analyticsApiRef, mockAnalyticsApi]]}>
+        <TechDocsNotFound />
+      </TestApiProvider>,
+      {
+        components: mockAppComponents,
+      },
+    );
+
+    await waitFor(() => {
+      expect(mockAnalyticsApi.captureEvent).toHaveBeenCalledWith({
+        action: 'not-found',
+        subject: '/the/pathname?the=search#the-anchor',
+        attributes: {
+          name: 'name',
+          namespace: 'namespace',
+          kind: 'kind',
+        },
+        context: expect.anything(),
+      });
+    });
+  });
+});

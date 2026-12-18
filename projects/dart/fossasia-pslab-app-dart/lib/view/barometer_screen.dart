@@ -1,0 +1,438 @@
+import 'dart:math';
+import 'package:pslab/communication/peripherals/i2c.dart';
+import 'package:pslab/communication/science_lab.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:provider/provider.dart';
+import 'package:pslab/l10n/app_localizations.dart';
+import 'package:pslab/providers/locator.dart';
+import 'package:pslab/providers/barometer_state_provider.dart';
+import 'package:pslab/theme/colors.dart';
+import 'package:pslab/view/widgets/common_scaffold_widget.dart';
+import 'package:pslab/view/widgets/barometer_card.dart';
+import 'package:fl_chart/fl_chart.dart';
+import 'package:pslab/view/widgets/export_helper.dart';
+import 'package:pslab/view/widgets/guide_widget.dart';
+import 'package:pslab/view/logged_data_screen.dart';
+import 'package:pslab/view/widgets/instruments_graph.dart';
+
+import '../others/logger_service.dart';
+import '../providers/barometer_config_provider.dart';
+import '../constants.dart';
+import 'barometer_config_screen.dart';
+import '../providers/experiment_provider.dart';
+import './widgets/experiment_overlay_widget.dart';
+import 'dart:async';
+
+class BarometerScreen extends StatefulWidget {
+  final dynamic isExperiment;
+  final List<List<dynamic>>? playbackData;
+
+  const BarometerScreen({
+    super.key,
+    this.isExperiment = false,
+    this.playbackData,
+  });
+  @override
+  State<StatefulWidget> createState() => _BarometerScreenState();
+}
+
+class _BarometerScreenState extends State<BarometerScreen> {
+  AppLocalizations get appLocalizations => getIt.get<AppLocalizations>();
+  late BarometerStateProvider _provider;
+  bool _showGuide = false;
+  static const imagePath = 'assets/images/guide_images/i2_sensor_guides.png';
+  Future<void>? _recordingStartFuture;
+
+  I2C? _i2c;
+  ScienceLab? _scienceLab;
+  BarometerConfigProvider? _configProvider;
+  Timer? _experimentTimer;
+  @override
+  void initState() {
+    super.initState();
+    _initializeScienceLab();
+    if (widget.isExperiment) {
+      _experimentTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
+        _checkExperimentConditions();
+      });
+    }
+  }
+
+  void _checkExperimentConditions() {
+    if (!widget.isExperiment) return;
+    final experimentProvider = context.read<ExperimentProvider>();
+    if (experimentProvider.state == ExperimentState.running) {
+      final pressureData =
+          _provider.getPressureChartData().map((spot) => spot.y).toList();
+      final timeData =
+          _provider.getPressureChartData().map((spot) => spot.x).toList();
+      experimentProvider.checkStepCondition(pressureData, timeData);
+    }
+  }
+
+  void _initializeScienceLab() async {
+    try {
+      _scienceLab = getIt.get<ScienceLab>();
+      if (_scienceLab != null && _scienceLab!.isConnected()) {
+        _i2c = I2C(_scienceLab!.mPacketHandler);
+      }
+    } catch (e) {
+      logger.e('Error initializing ScienceLab: $e');
+    }
+  }
+
+  void _showSensorErrorSnackbar(String message) {
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            message,
+            style: TextStyle(color: snackBarContentColor),
+          ),
+          backgroundColor: snackBarBackgroundColor,
+          duration: const Duration(seconds: 4),
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+    }
+  }
+
+  void _showInstrumentGuide() {
+    setState(() {
+      _showGuide = true;
+    });
+  }
+
+  void _hideInstrumentGuide() {
+    setState(() {
+      _showGuide = false;
+    });
+  }
+
+  List<Widget> _getBarometerContent() {
+    return [
+      InstrumentBulletPoint(
+        text: appLocalizations.baroMeterBulletPoint1,
+      ),
+      InstrumentBulletPoint(
+        text: appLocalizations.baroMeterBulletPoint2,
+      ),
+      const InstrumentImage(
+        imagePath: imagePath,
+      ),
+      InstrumentBulletPoint(
+        text: appLocalizations.baroMeterBulletPoint3,
+      ),
+      InstrumentBulletPoint(text: appLocalizations.baroMeterBulletPoint4),
+      InstrumentCompatibilitySection(
+        phoneSupported: true,
+        pslabOptionalSensor: true,
+        note: appLocalizations.barometerCompatNote,
+      ),
+    ];
+  }
+
+  void _showOptionsMenu() {
+    showMenu(
+      context: context,
+      position: RelativeRect.fromLTRB(
+        MediaQuery.of(context).size.width,
+        0,
+        0,
+        MediaQuery.of(context).size.height,
+      ),
+      items: [
+        PopupMenuItem(
+          value: 'show_logged_data',
+          child: Text(appLocalizations.showLoggedData),
+        ),
+        PopupMenuItem(
+          value: 'baro_meter_config',
+          child: Text(appLocalizations.barometerConfig),
+        ),
+      ],
+      elevation: 8,
+    ).then((value) {
+      if (value != null) {
+        switch (value) {
+          case 'show_logged_data':
+            _navigateToLoggedData();
+            break;
+          case 'baro_meter_config':
+            _navigateToConfig();
+            break;
+        }
+      }
+    });
+  }
+
+  Future<void> _navigateToLoggedData() async {
+    await Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (context) => LoggedDataScreen(
+          instrumentNames: [appLocalizations.barometer.toLowerCase()],
+          appBarName: appLocalizations.barometer,
+          instrumentIcons: [instrumentIcons[8]],
+        ),
+      ),
+    );
+  }
+
+  void _navigateToConfig() {
+    if (_configProvider != null) {
+      Navigator.push(
+        context,
+        MaterialPageRoute(
+          builder: (context) => ChangeNotifierProvider.value(
+            value: _configProvider,
+            child: const BarometerConfigScreen(),
+          ),
+        ),
+      );
+    }
+  }
+
+  Future<void> _toggleRecording() async {
+    if (_provider.isRecording) {
+      await _saveRecording();
+    } else {
+      final startFuture = _provider.startRecording();
+      _recordingStartFuture = startFuture;
+      try {
+        await startFuture;
+      } finally {
+        if (identical(_recordingStartFuture, startFuture)) {
+          _recordingStartFuture = null;
+        }
+      }
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            '${appLocalizations.recordingStarted}...',
+            style: TextStyle(color: snackBarContentColor),
+          ),
+          backgroundColor: snackBarBackgroundColor,
+        ),
+      );
+    }
+  }
+
+  Future<void> _saveRecording() async {
+    final data = _provider.stopRecording();
+    await ExportHelper.handleSaveData(
+      context: context,
+      instrumentName: appLocalizations.barometer.toLowerCase(),
+      data: data,
+    );
+  }
+
+  Future<void> _handleBackPressed() async {
+    final startFuture = _recordingStartFuture;
+    if (startFuture != null) {
+      try {
+        await startFuture;
+      } catch (_) {
+        return;
+      }
+    }
+    if (!mounted) return;
+    if (_provider.isRecording) {
+      await _saveRecording();
+    }
+    if (!mounted) return;
+    Navigator.of(context).pop();
+  }
+
+  @override
+  void dispose() {
+    _experimentTimer?.cancel();
+    _provider.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return MultiProvider(
+      providers: [
+        ChangeNotifierProvider<BarometerConfigProvider>(
+          create: (_) {
+            _configProvider = BarometerConfigProvider();
+            return _configProvider!;
+          },
+        ),
+        ChangeNotifierProxyProvider<BarometerConfigProvider,
+            BarometerStateProvider>(
+          create: (context) {
+            final configProvider =
+                Provider.of<BarometerConfigProvider>(context, listen: false);
+            _provider = BarometerStateProvider(configProvider);
+
+            _provider.onPlaybackEnd = () {
+              if (mounted && Navigator.canPop(context)) {
+                Navigator.pop(context);
+              }
+            };
+
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (mounted) {
+                if (widget.playbackData != null) {
+                  _provider.startPlayback(widget.playbackData!);
+                } else {
+                  _provider.initializeSensors(
+                    onError: _showSensorErrorSnackbar,
+                    i2c: _i2c,
+                    scienceLab: _scienceLab,
+                  );
+                }
+              }
+            });
+
+            return _provider;
+          },
+          update: (context, configProvider, previous) {
+            return previous!;
+          },
+        ),
+      ],
+      child: Stack(children: [
+        Consumer<BarometerStateProvider>(
+          builder: (context, provider, child) {
+            return CommonScaffold(
+              title: provider.isPlayingBack
+                  ? '${appLocalizations.barometerTitle} - ${appLocalizations.playback}'
+                  : appLocalizations.barometerTitle,
+              onGuidePressed: _showInstrumentGuide,
+              onOptionsPressed:
+                  provider.isPlayingBack ? null : _showOptionsMenu,
+              onRecordPressed: provider.isPlayingBack ? null : _toggleRecording,
+              onBackPressed: _handleBackPressed,
+              isRecording: provider.isRecording,
+              isPlayingBack: provider.isPlayingBack,
+              isPlaybackPaused: provider.isPlaybackPaused,
+              onPlaybackPauseResume: provider.isPlayingBack
+                  ? (provider.isPlaybackPaused
+                      ? _provider.resumePlayback
+                      : _provider.pausePlayback)
+                  : null,
+              onPlaybackStop: provider.isPlayingBack
+                  ? () async {
+                      await _provider.stopPlayback();
+                    }
+                  : null,
+              body: SafeArea(
+                  child: LayoutBuilder(builder: (context, constraints) {
+                final isLargeScreen = constraints.maxWidth > 900;
+                if (isLargeScreen) {
+                  return Row(
+                    children: [
+                      const Expanded(
+                        flex: 35,
+                        child: BarometerCard(),
+                      ),
+                      Expanded(
+                        flex: 65,
+                        child: _buildChartSection(),
+                      ),
+                    ],
+                  );
+                } else {
+                  return Column(
+                    children: [
+                      const Expanded(
+                        flex: 45,
+                        child: BarometerCard(),
+                      ),
+                      Expanded(
+                        flex: 55,
+                        child: _buildChartSection(),
+                      ),
+                    ],
+                  );
+                }
+              })),
+            );
+          },
+        ),
+        if (_showGuide)
+          InstrumentOverviewDrawer(
+            instrumentName: appLocalizations.barometer,
+            content: _getBarometerContent(),
+            onHide: _hideInstrumentGuide,
+          ),
+        if (widget.isExperiment)
+          ExperimentOverlayWidget(
+            onExperimentComplete: () async {
+              if (_provider.isRecording) {
+                await _saveRecording();
+              }
+              if (context.mounted) {
+                Navigator.pop(context);
+              }
+            },
+          ),
+      ]),
+    );
+  }
+
+  Widget _buildChartSection() {
+    return Consumer<BarometerStateProvider>(
+      builder: (context, provider, child) {
+        double maxPressure = provider.getMaxPressure();
+
+        return InstrumentsGraph(
+          spots: provider.getPressureChartData(),
+          minX: provider.getMinTime(),
+          maxX: provider.getMaxTime(),
+          timeInterval: provider.getTimeInterval(),
+          minY: 0,
+          maxY: maxPressure > 0 ? (maxPressure * 1.1) : 2.0,
+          yInterval: maxPressure > 0 ? (maxPressure / 5) : 0.2,
+          xAxisLabel: appLocalizations.timeAxisLabel,
+          yAxisLabel: appLocalizations.atm,
+          lineColor: xOrientationChartLineColor,
+          rightAxisLabel: appLocalizations.meterUnit,
+          rightTitlesWidget: _altitudeTitleWidgets,
+        );
+      },
+    );
+  }
+
+  Widget _altitudeTitleWidgets(double value, TitleMeta meta) {
+    final screenWidth = MediaQuery.of(context).size.width;
+    final labelFontSize = screenWidth < 400 ? 8.0 : 9.0;
+
+    const double seaLevelPressureAtm = 1.0;
+    const double temperatureK = 288.15;
+    const double lapseRate = 0.0065;
+    const double gasConstant = 287.05;
+    const double gravity = 9.80665;
+
+    double pressureAtm = value;
+    double altitude = 0.0;
+
+    if (pressureAtm > 0) {
+      altitude = (temperatureK / lapseRate) *
+          (1 -
+              pow(pressureAtm / seaLevelPressureAtm,
+                  (gasConstant * lapseRate) / gravity));
+    }
+
+    String altitudeText =
+        altitude < 1000 ? '${altitude.round()}' : altitude.toStringAsFixed(0);
+
+    return SideTitleWidget(
+      meta: meta,
+      space: 2,
+      child: Text(
+        altitudeText,
+        style: TextStyle(
+          color: chartTextColor,
+          fontSize: labelFontSize,
+          fontWeight: FontWeight.bold,
+        ),
+      ),
+    );
+  }
+}

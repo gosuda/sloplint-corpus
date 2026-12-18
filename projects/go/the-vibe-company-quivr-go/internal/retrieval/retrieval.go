@@ -1,0 +1,503 @@
+// Package retrieval owns projection routing, candidate retrieval and canonical hydration.
+package retrieval
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/The-Vibe-Company/quivr/internal/content"
+	"github.com/The-Vibe-Company/quivr/internal/corpus"
+	"github.com/The-Vibe-Company/quivr/internal/plugins"
+	"github.com/The-Vibe-Company/quivr/internal/publicerr"
+	"github.com/The-Vibe-Company/quivr/internal/visibility"
+)
+
+// ProfileVersion identifies the projection recipe every generation is built
+// with; a routed generation of another recipe cannot be searched. This persisted
+// index identifier stays stable across search-profile renames.
+const ProfileVersion = "balanced.e5-token-windows.v1"
+
+// DefaultProfile answers a search that names no profile. Every retrieval
+// plugin declares it beside its own.
+const DefaultProfile = plugins.DefaultProfile
+
+// Degradation reasons reported in Result.Degraded and the HTTP contract.
+const (
+	DegradationVectorsUnavailable     = "vectors_unavailable"
+	DegradationRerankerBudgetExceeded = "reranker_budget_exceeded"
+	DegradationRerankerUnavailable    = "reranker_unavailable"
+)
+
+// DefaultMinRerankBudget is the minimum remaining deadline budget required to
+// invoke external deep reranking before degrading gracefully to default results.
+const DefaultMinRerankBudget = 250 * time.Millisecond
+
+// MaxLimit is the largest page a search may request.
+const MaxLimit = 50
+
+// CandidateLimit is the fewest projected objects a candidate request fetches.
+// An enriched segment has a lexical object and an enriched object, and briefly
+// a second enriched object while its embedding is replaced: never more than
+// three. Three times MaxLimit objects therefore hold MaxLimit distinct
+// segments when that many match, so deduplication cannot shrink a page.
+const CandidateLimit = 3 * MaxLimit
+
+var ErrUnsupported = publicerr.UnsupportedSearch
+
+// ErrQueryTooLong reports a query over the length the profile or the owner of
+// the searched vector space accepts. It carries a publicerr detail naming the
+// limit, which the API returns as the message.
+var ErrQueryTooLong = publicerr.QueryTooLong
+
+// ErrUnsupportedProfile reports a profile the pinned retrieval plugin does
+// not declare.
+var ErrUnsupportedProfile = publicerr.UnsupportedProfile
+
+var ErrUnavailable = publicerr.SearchUnavailable
+
+// ErrModelUnavailable reports a query encoder that could not answer.
+var ErrModelUnavailable = publicerr.ModelUnavailable
+
+// ErrMetadataFilterUnavailable requires rebuilding a generation that predates
+// typed metadata projection.
+var ErrMetadataFilterUnavailable = publicerr.MetadataFilterUnavailable
+
+// ErrModalityFilterUnavailable reports a modality filter on a Corpus whose
+// routed generation predates projected modalities; a rebuild enables it.
+var ErrModalityFilterUnavailable = publicerr.ModalityFilterUnavailable
+
+// validModalities reports whether every modality of a filter is a known one,
+// named once.
+func validModalities(modalities []string) bool {
+	seen := make(map[string]bool, len(modalities))
+	for _, m := range modalities {
+		if m == "" || !content.ValidModality(m) || seen[m] {
+			return false
+		}
+		seen[m] = true
+	}
+	return true
+}
+
+// ErrSourceFilterUnavailable reports a source filter on a Corpus whose routed
+// generation predates projected Source Namespaces; a rebuild enables it.
+var ErrSourceFilterUnavailable = publicerr.SourceFilterUnavailable
+
+// ErrRouteChanged reports that routing moved to a generation of other spaces
+// while vectors were derived for the prior one; the caller retries.
+var ErrRouteChanged = errors.New("projection route changed")
+
+// MaxQueryCodepoints bounds a query and every query text a retrieval plugin
+// asks candidates for.
+const MaxQueryCodepoints = 8192
+
+// MaxSourceNamespaces bounds the Source Namespaces one search may filter on.
+const MaxSourceNamespaces = 50
+
+// ErrProjectionMissing reports that a segment has no projected object in the
+// generation, so an embedding cannot be attached to it.
+var ErrProjectionMissing = errors.New("projection missing")
+
+// Request is a search, and each candidate request's projection query.
+type Request struct {
+	Query string
+	// QueryBlobID, instead of Query, searches by an image: a verified Blob of
+	// the Organization with an image media type, encoded as an image query by
+	// the owner of each served space that declares the image query modality.
+	QueryBlobID string
+	// IncludeMedia asks for a short-lived signed thumbnail URL on hits whose
+	// Version has a thumbnail, minted only after the hits' final recheck.
+	IncludeMedia bool
+	// IncludeLead requests the opening passage alongside a projected hit.
+	IncludeLead bool
+	CorpusIDs   []string
+	// EvaluationPlugin selects one ingestion plugin's projected vectors and
+	// anchors for an evaluation query. An empty value follows the generation's
+	// normal served routing.
+	EvaluationPlugin string
+	// SourceNamespaces, when set, keeps only Records from these Source
+	// Namespaces. The projection applies it before ranking.
+	SourceNamespaces []string
+	// Modalities, when set, keeps only segments of these modalities ("text",
+	// "image", "video", "audio") and items with at least one of them. The
+	// projection applies it before ranking; a generation that predates
+	// projected modalities refuses it until rebuilt.
+	Modalities []string
+	// RegionLabels, when set, keeps only segments whose image region label
+	// is one of these. An empty string selects segments without a label.
+	// ExcludeRegionLabels drops segments whose label is one
+	// of those and keeps segments without a label, including objects
+	// projected before region labels were (Plugin API 0.24). The projection
+	// applies both before ranking, so a visual leg can skip localized crops
+	// without starving its candidate pool.
+	RegionLabels, ExcludeRegionLabels []string
+	// KeywordMatch, when set, tightens how a keyword (BM25) query combines
+	// its tokens for this request only; nil keeps the engine's OR default.
+	KeywordMatch          *KeywordMatch
+	Metadata              []corpus.MetadataFilter
+	RecordIDs, VersionIDs []string
+	GroupBy               string
+	Mode, Profile         string
+	Limit                 int
+	Vector                []float32
+	// Pending replaces Vector for a projection that accepts one: the vector
+	// resolves while the search starts. It is never serialized.
+	Pending *PendingVector `json:"-"`
+	// Space names the vector space a projection query ranks in; empty is the
+	// routed generations' served space.
+	Space string
+	// K bounds the projection's objects; 0 means CandidateLimit.
+	K int
+	// Field is the keyword field: FieldSource (title and body, the default)
+	// or FieldLexical (an ingestion plugin's lexical text).
+	Field string
+	// Hybrid overrides the hybrid weight and fusion; nil keeps alpha 0.5 and
+	// relative score fusion.
+	Hybrid *HybridOptions
+	// RankAcrossRoutes preserves per-corpus ranks when another projection
+	// query supplies lexical candidates for routes without this vector.
+	RankAcrossRoutes bool
+}
+
+// Keyword fields and hybrid fusions a projection query may use.
+const (
+	FieldSource         = plugins.FieldSource
+	FieldLexical        = plugins.FieldLexical
+	FusionRelativeScore = plugins.FusionRelativeScore
+	FusionRanked        = plugins.FusionRanked
+)
+
+// KeywordMatch is an opt-in BM25 token operator. Operator is
+// KeywordOperatorAnd (every token must match) or KeywordOperatorOr with
+// MinimumOrTokensMatch > 0 (at least that many tokens must match, a soft
+// AND). The index applies the minimum per keyword property, so it is opt-in
+// per request rather than a global default.
+type KeywordMatch struct {
+	Operator             string
+	MinimumOrTokensMatch int
+}
+
+// Keyword operators a KeywordMatch may name.
+const (
+	KeywordOperatorOr  = "or"
+	KeywordOperatorAnd = "and"
+)
+
+// HybridOptions weight and fuse the two sides of a hybrid query.
+type HybridOptions struct {
+	Alpha  float64
+	Fusion string
+}
+
+// Hit is one ranked, hydrated segment and the ranking plugin's explanation.
+type Hit struct {
+	content.Hydrated
+	Explanation string
+	Score       float64
+}
+
+type Result struct {
+	Hits            []Hit
+	ExcludedCorpora []corpus.CorpusExclusion
+	Degraded        []Degradation
+	// Profile is the resolved profile name.
+	Profile string
+	// ProfileVersion identifies what ranked: the retrieval plugin, its
+	// version and the profile.
+	ProfileVersion string
+	// Usage is what the search spent.
+	Usage *Usage
+}
+
+// Degradation identifies the Corpora whose hybrid search used only keywords.
+type Degradation struct {
+	Reason    string
+	CorpusIDs []string
+}
+
+// Route pairs a Corpus with the logical generation PostgreSQL currently routes it to.
+type Route struct {
+	CorpusID   string
+	Generation content.Generation
+}
+
+// Routing resolves canonical per-Corpus generation routing. It never consults
+// physical engine aliases.
+type Routing interface {
+	Authorize(context.Context, corpus.Scope, []string) error
+	Generation(ctx context.Context, org, corpusID string) (content.Generation, error)
+}
+
+// BatchRouting authorizes the entire request and returns generations and
+// generation errors in Corpus request order, from one snapshot.
+type BatchRouting interface {
+	AuthorizeAndRoute(context.Context, corpus.Scope, []string) ([]content.Generation, []error, error)
+}
+
+// Projection is the full capability of a read/write adapter.
+type Projection interface {
+	content.ProjectionWriter
+	CandidateSearch
+}
+
+// CandidateSearch reads candidate identities from authorized generations.
+type CandidateSearch interface {
+	Search(context.Context, []Route, corpus.Scope, Request) ([]content.Candidate, error)
+}
+
+// LeadPassageProjection is an optional Projection capability that reads the
+// projected copies of lead passages within the routed generations, for
+// content.WithLeadPassages. A lead outside routes is not found.
+type LeadPassageProjection interface {
+	ReadLeadPassages(ctx context.Context, routes []Route, org string, leads []content.LeadPassage) (map[int]string, error)
+}
+
+// RouteRankFusion is implemented by projections with independent corpus indexes.
+type RouteRankFusion interface {
+	UsesRouteRankFusion([]Route) bool
+}
+
+type QueryEmbedder interface {
+	Embed(context.Context, string) ([]float32, error)
+	Space() content.VectorSpace
+}
+
+// QueryEncoder encodes queries into the vector spaces a pinned ingestion
+// plugin owns, so a query vector comes from the model that made the document
+// vectors. A refusal of the query itself is content.ErrInvalid.
+type QueryEncoder interface {
+	Owns(space string) bool
+	EncodeQuery(ctx context.Context, org, space, query string) ([]float32, error)
+	// EncodeImageQuery encodes a verified image Blob of the Organization as
+	// an image query. An unknown or unverified Blob is
+	// content.ErrUnverifiedBlob; a space or Blob that cannot make an image
+	// query is content.ErrInvalid.
+	EncodeImageQuery(ctx context.Context, org, space, blobID string) ([]float32, error)
+}
+
+// TargetedQueryEncoder is a QueryEncoder that can encode a text query for a
+// candidate request filtered on segment modalities: targets, sorted and
+// unique, are the modalities the vector will rank (Plugin API 0.24). An
+// owner that cannot use them encodes the plain query. A search falls back to
+// EncodeQuery when the encoder does not implement it.
+type TargetedQueryEncoder interface {
+	EncodeTargetedQuery(ctx context.Context, org, space, query string, targets []string) ([]float32, error)
+}
+
+type Service struct {
+	// Embedder encodes queries into the legacy E5 space that generations
+	// built before the core.ingest plugin (THE-777) still serve, until their
+	// Corpus is rebuilt.
+	Embedder QueryEmbedder
+	// Spaces encodes queries into plugin-owned spaces; nil when no ingestion
+	// plugin is pinned.
+	Spaces QueryEncoder
+	// Ranker is the pinned retrieval plugin, normally core.retrieve: it
+	// answers every search, from the candidates the engine serves it.
+	Ranker Ranker
+	// ProfilesRouter resolves deployment names to individual retrieval plugins.
+	ProfilesRouter ProfileRouter
+	// Registry describes the vector spaces a ranker may request.
+	Registry SpaceRegistry
+	// Coverage, when set, keeps the Registry's answers for a short time.
+	Coverage *CoverageCache
+	// RoutingCache, when set with a positive TTL, keeps a search's successful
+	// authorization and generation routing for that TTL. Nil reads canonical
+	// routing on every search, so an archive or a cutover is seen at once.
+	RoutingCache *RoutingCache
+	// QueryVectors is shared by searches using these encoders.
+	QueryVectors *QueryVectorCache
+	// MinRerankBudget is the minimum remaining deadline budget required to run
+	// composing reranker profiles before degrading gracefully to default results.
+	// Zero selects DefaultMinRerankBudget.
+	MinRerankBudget time.Duration
+	// DisableProfileFallback disables engine-level degradation to the deployment's
+	// default profile when a composing profile exceeds its budget or fails.
+	DisableProfileFallback bool
+	Routing                Routing
+	Projection             CandidateSearch
+	Hydrator               content.Hydrator
+	// QueryBlobs verifies image query input within its organization.
+	QueryBlobs content.BlobSource
+	// Thumbnails signs the thumbnail URLs a search with IncludeMedia returns;
+	// nil returns none.
+	Thumbnails ThumbnailSigner
+	// ThumbnailBytes reads thumbnail derivatives for a retrieval plugin that
+	// asks for them (Plugin API 0.24 candidate thumbnails); nil attaches none.
+	ThumbnailBytes ThumbnailReader
+}
+
+func (s Service) minRerankBudget() time.Duration {
+	if s.MinRerankBudget > 0 {
+		return s.MinRerankBudget
+	}
+	return DefaultMinRerankBudget
+}
+
+func (q *Request) applyDefaults() {
+	if q.Mode == "" {
+		q.Mode = "hybrid"
+	}
+	if q.Profile == "" {
+		q.Profile = DefaultProfile
+	}
+	if q.Limit == 0 {
+		q.Limit = 10
+	}
+}
+
+func (q Request) validate(scope corpus.Scope) error {
+	if (q.Mode != "lexical" && q.Mode != "semantic" && q.Mode != "hybrid") || q.Limit < 1 || q.Limit > MaxLimit || len(q.CorpusIDs) == 0 || len(q.CorpusIDs) > 16 {
+		return ErrUnsupported
+	}
+	if (q.EvaluationPlugin == "") != (q.Space == "") {
+		return ErrUnsupported
+	}
+	seen := map[string]bool{}
+	for _, id := range q.CorpusIDs {
+		if id == "" || seen[id] {
+			return ErrUnsupported
+		}
+		seen[id] = true
+		if !scope.Contains(id) {
+			return corpus.ErrForbidden
+		}
+	}
+	if len(q.SourceNamespaces) > MaxSourceNamespaces {
+		return ErrUnsupported
+	}
+	namespaces := map[string]bool{}
+	for _, ns := range q.SourceNamespaces {
+		if ns == "" || namespaces[ns] {
+			return ErrUnsupported
+		}
+		namespaces[ns] = true
+	}
+	if !validModalities(q.Modalities) {
+		return ErrUnsupported
+	}
+	// An image query replaces the text query and needs vectors.
+	if q.QueryBlobID != "" && (q.Query != "" || q.Mode == "lexical" || utf8.RuneCountInString(q.QueryBlobID) > MaxQueryBlobIDLength) {
+		return ErrUnsupported
+	}
+	for _, ids := range [][]string{q.RecordIDs, q.VersionIDs} {
+		if ids != nil && len(ids) == 0 || len(ids) > 50 {
+			return publicerr.InvalidQuery
+		}
+		seen := map[string]bool{}
+		for _, id := range ids {
+			if id == "" || utf8.RuneCountInString(id) > 200 || seen[id] {
+				return publicerr.InvalidQuery
+			}
+			seen[id] = true
+		}
+	}
+	return corpus.ValidateFilters(q.Metadata)
+}
+
+// Search validates and authorizes a search, routes each Corpus to its
+// generation, and lets the pinned retrieval plugin rank it from the
+// candidates the engine serves (rank).
+func (s Service) Search(ctx context.Context, scope corpus.Scope, q Request) (Result, error) {
+	out := Result{Hits: []Hit{}}
+	if err := scope.Require(corpus.ActionRetrievalSearch); err != nil {
+		return out, err
+	}
+	if s.Ranker == nil && s.ProfilesRouter == nil {
+		// The api refuses to start without a retrieval plugin.
+		return out, ErrUnavailable
+	}
+	q.applyDefaults()
+	if router, ok := s.ProfilesRouter.(SnapshotRouter); ok {
+		s.ProfilesRouter = router.Snapshot()
+	}
+	ranker, local, supported := s.resolveProfile(q.Profile)
+	if !supported {
+		return out, ErrUnsupportedProfile
+	}
+	out.Profile = q.Profile
+	// Hold the concrete plugin for the entire search, including its budgets.
+	s.Ranker, q.Profile = ranker, local
+	parentCtx := ctx
+	// The whole search, authorization and routing included, runs under the
+	// profile's hard bound.
+	ctx, cancel := context.WithTimeout(ctx, s.Ranker.Manifest().Contributions.Retrieval.Profiles[q.Profile].Deadline())
+	defer cancel()
+	if err := q.validate(scope); err != nil {
+		return out, err
+	}
+	started := time.Now()
+	reads, err := s.authorizeAndRoute(ctx, scope, q)
+	if err != nil {
+		if !reads.authorized {
+			out.Usage = routingUsage(started)
+		}
+		return out, err
+	}
+	routes, personGenerations, routeErr := reads.selectRoutes(q, started, &out)
+	if len(personGenerations) > 0 {
+		if err := s.checkPersons(ctx, scope.Organization, personGenerations, routes); err != nil {
+			// A later routing error and its timing cannot mask this refusal.
+			out.Usage = nil
+			return out, err
+		}
+	}
+	if routeErr != nil {
+		return out, routeErr
+	}
+	if len(routes) == 0 {
+		return s.noRoutes(q, started, out)
+	}
+	q.CorpusIDs = make([]string, len(routes))
+	for i, route := range routes {
+		q.CorpusIDs[i] = route.CorpusID
+	}
+	if q.QueryBlobID != "" {
+		proof := verifiedQueryBlob{org: scope.Organization, id: q.QueryBlobID, blob: reads.queryBlob}
+		ctx = context.WithValue(ctx, verifiedQueryBlobKey{}, proof)
+		parentCtx = context.WithValue(parentCtx, verifiedQueryBlobKey{}, proof)
+	}
+	chain := &searchChain{}
+	if _, enforced := visibility.Principals(ctx); enforced {
+		chain.visibleCandidates = make(map[content.Candidate]struct{})
+	}
+	run := profileRun{
+		service: s, scope: scope, query: q, routes: routes, result: out, started: started, chain: chain,
+	}
+	out, err = run.rank(ctx, parentCtx)
+	if err != nil {
+		return out, err
+	}
+	if len(personGenerations) > 0 {
+		// A previous writer may have committed catalog metadata while the
+		// external index was ranking. Refuse results if coverage changed.
+		start := time.Now()
+		check, stop := context.WithTimeout(parentCtx, 250*time.Millisecond)
+		err = s.checkPersons(check, scope.Organization, personGenerations, routes)
+		stop()
+		if u := out.Usage; u != nil {
+			u.finishCheck(start, &u.Phases.Coverage)
+		}
+		if err != nil {
+			return Result{Usage: out.Usage}, err
+		}
+	}
+	return s.finalizeHits(parentCtx, scope, q, chain.visibleCandidates, out)
+}
+
+// normalizeQuery prepares a query: valid text of at most MaxQueryCodepoints,
+// line breaks as LF, trimmed, not empty. The space's owner applies its own
+// template and length limits.
+func normalizeQuery(q string) (string, error) {
+	if !content.ValidText(q) || utf8.RuneCountInString(q) > MaxQueryCodepoints {
+		return "", content.ErrInvalid
+	}
+	q = strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(q, "\r\n", "\n"), "\r", "\n"))
+	if q == "" {
+		return "", content.ErrInvalid
+	}
+	return q, nil
+}

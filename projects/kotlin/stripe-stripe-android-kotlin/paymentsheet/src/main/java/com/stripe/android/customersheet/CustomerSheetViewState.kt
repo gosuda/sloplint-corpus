@@ -1,0 +1,137 @@
+package com.stripe.android.customersheet
+
+import com.stripe.android.core.strings.ResolvableString
+import com.stripe.android.core.strings.resolvableString
+import com.stripe.android.lpmfoundations.SupportedPaymentMethod
+import com.stripe.android.model.PaymentMethod
+import com.stripe.android.model.PaymentMethodCode
+import com.stripe.android.payments.core.analytics.ErrorReporter
+import com.stripe.android.paymentsheet.R
+import com.stripe.android.paymentsheet.forms.FormFieldValues
+import com.stripe.android.paymentsheet.isModifiable
+import com.stripe.android.paymentsheet.model.PaymentSelection
+import com.stripe.android.paymentsheet.paymentdatacollection.FormArguments
+import com.stripe.android.paymentsheet.paymentdatacollection.ach.USBankAccountFormArguments
+import com.stripe.android.paymentsheet.ui.PaymentSheetTopBarState
+import com.stripe.android.paymentsheet.ui.PaymentSheetTopBarStateFactory
+import com.stripe.android.paymentsheet.ui.PrimaryButton
+import com.stripe.android.paymentsheet.ui.UpdatePaymentMethodInteractor
+import com.stripe.android.uicore.elements.FormElement
+
+internal sealed class CustomerSheetViewState(
+    open val isProcessing: Boolean,
+    open val canNavigateBack: Boolean,
+) {
+    abstract fun topBarState(onEditIconPressed: () -> Unit): PaymentSheetTopBarState
+
+    fun shouldDisplayDismissConfirmationModal(): Boolean {
+        return when (this) {
+            is Loading,
+            is UpdatePaymentMethod,
+            is SelectPaymentMethod -> {
+                false
+            }
+            is AddPaymentMethod -> {
+                paymentMethodCode == PaymentMethod.Type.USBankAccount.code && bankAccountSelection != null
+            }
+        }
+    }
+
+    data object Loading : CustomerSheetViewState(
+        isProcessing = false,
+        canNavigateBack = false,
+    ) {
+        override fun topBarState(onEditIconPressed: () -> Unit): PaymentSheetTopBarState {
+            return PaymentSheetTopBarStateFactory.create(
+                editable = PaymentSheetTopBarState.Editable.Never,
+            )
+        }
+    }
+
+    data class SelectPaymentMethod(
+        val title: String?,
+        val savedPaymentMethods: List<PaymentMethod>,
+        val paymentSelection: PaymentSelection?,
+        override val isProcessing: Boolean,
+        val isEditing: Boolean,
+        val showGooglePay: Boolean,
+        val primaryButtonVisible: Boolean,
+        val canEdit: Boolean,
+        val canRemovePaymentMethods: Boolean,
+        val errorMessage: String? = null,
+        val mandateText: ResolvableString? = null,
+    ) : CustomerSheetViewState(
+        isProcessing = isProcessing,
+        canNavigateBack = false,
+    ) {
+        val primaryButtonLabel: ResolvableString = R.string.stripe_paymentsheet_confirm.resolvableString
+
+        val primaryButtonEnabled: Boolean
+            get() = !isProcessing
+
+        override fun topBarState(onEditIconPressed: () -> Unit): PaymentSheetTopBarState {
+            return PaymentSheetTopBarStateFactory.create(
+                editable = PaymentSheetTopBarState.Editable.Maybe(
+                    isEditing = isEditing,
+                    canEdit = canEdit,
+                    onEditIconPressed = onEditIconPressed,
+                ),
+            )
+        }
+    }
+
+    data class AddPaymentMethod(
+        val paymentMethodCode: PaymentMethodCode,
+        val supportedPaymentMethods: List<SupportedPaymentMethod>,
+        val formFieldValues: FormFieldValues?,
+        val formElements: List<FormElement>,
+        val formArguments: FormArguments,
+        val usBankAccountFormArguments: USBankAccountFormArguments,
+        val draftPaymentSelection: PaymentSelection?,
+        val enabled: Boolean,
+        override val isProcessing: Boolean,
+        val errorMessage: ResolvableString? = null,
+        val isFirstPaymentMethod: Boolean,
+        val primaryButtonLabel: ResolvableString,
+        val primaryButtonEnabled: Boolean,
+        val customPrimaryButtonUiState: PrimaryButton.UIState?,
+        val mandateText: ResolvableString? = null,
+        val showMandateAbovePrimaryButton: Boolean = false,
+        val displayDismissConfirmationModal: Boolean = false,
+        val bankAccountSelection: PaymentSelection.New.USBankAccount?,
+        val errorReporter: ErrorReporter,
+    ) : CustomerSheetViewState(
+        isProcessing = isProcessing,
+        canNavigateBack = !isFirstPaymentMethod,
+    ) {
+        override fun topBarState(onEditIconPressed: () -> Unit): PaymentSheetTopBarState {
+            return PaymentSheetTopBarStateFactory.create(
+                editable = PaymentSheetTopBarState.Editable.Never,
+            )
+        }
+    }
+
+    data class UpdatePaymentMethod(
+        val updatePaymentMethodInteractor: UpdatePaymentMethodInteractor,
+    ) : CustomerSheetViewState(
+        isProcessing = false,
+        canNavigateBack = true,
+    ) {
+        override fun topBarState(onEditIconPressed: () -> Unit): PaymentSheetTopBarState {
+            return PaymentSheetTopBarStateFactory.create(
+                editable = PaymentSheetTopBarState.Editable.Never,
+            )
+        }
+    }
+}
+
+internal fun isModifiable(
+    paymentMethod: PaymentMethod,
+    canUpdateCardExpiryAndBillingDetails: Boolean,
+    canChangeCbc: Boolean,
+): Boolean {
+    return paymentMethod.isModifiable(
+        canUpdateCardExpiryAndBillingDetails = canUpdateCardExpiryAndBillingDetails,
+        canChangeCbc = canChangeCbc,
+    )
+}

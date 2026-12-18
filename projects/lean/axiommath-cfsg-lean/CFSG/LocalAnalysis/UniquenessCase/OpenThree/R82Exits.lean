@@ -1,0 +1,973 @@
+module
+
+public import CFSG.LocalAnalysis.UniquenessCase.PartOne.Theorem82E3.ExitsSetup
+public import CFSG.LocalAnalysis.UniquenessCase.PartOne.Theorem82E3.CaseOneONanFinal
+import CFSG.LocalAnalysis.UniquenessCase.PartOne.Theorem82E3.SCFrontier
+import CFSG.LocalAnalysis.UniquenessCase.PartOne.Theorem82.KInputs812Outer
+public import CFSG.LocalAnalysis.UniquenessCase.PartOne.Section7.SEFive.Holds
+public import CFSG.LocalAnalysis.UniquenessCase.PartOne.Section7.KInputsSolvableAltTenOf
+public import CFSG.LocalAnalysis.UniquenessCase.UC6K35Holds
+public import CFSG.LocalAnalysis.AGLEmbeddingD2.Wilson.Coordinator.J4Eleven
+import CFSG.LocalAnalysis.AGLEmbedding.CatalogSchreier
+public import CFSG.LocalAnalysis.RankThreeUC.AGL81S15KFactsLie
+public import CFSG.LocalAnalysis.UniquenessCase.UC6K332THolds
+public import Certificates.Certificate9726
+public import Certificates.Certificate17430
+
+public import Certificates.Certificate124
+public import Certificates.Certificate126
+public import Certificates.Certificate127
+public import Certificates.Certificate1950
+public import Certificates.Certificate2004
+public import Certificates.Certificate2025
+public import Certificates.Certificate2028
+public import Certificates.Certificate2029
+public import Certificates.Certificate2031
+public import Certificates.Certificate2038
+public import Certificates.Certificate2039
+public import Certificates.Certificate2040
+public import Certificates.Certificate2061
+public import Certificates.Certificate2062
+public import Certificates.Certificate2114
+public import Certificates.Certificate2117
+public import Certificates.Certificate2163
+public import CFSG.Sporadic.Schreier.LyCheckSep
+public import CFSG.Sporadic.Ly.KeySpec
+public import CFSG.Sporadic.He.FpSpec
+public import Certificates.Certificate2329
+public import Certificates.Certificate2950
+public import Certificates.Certificate3184
+public import Certificates.Certificate3950
+public import Certificates.Certificate3953
+public import Certificates.Certificate4009
+public import Certificates.Certificate4015
+public import Certificates.Certificate4018
+public import Certificates.Certificate4019
+public import Certificates.Certificate4020
+public import Certificates.Certificate4021
+public import Certificates.Certificate4023
+public import Certificates.Certificate4028
+public import Certificates.Certificate4029
+public import CFSG.LocalAnalysis.QuasithinUnique.Constrained.A5.Kc3J4D4Data
+public import CFSG.Sporadic.J4.QT2LocX0Native
+public import Certificates.Data.CFSGNative.J4.PentScan
+import Certificates.Kernel.J4Q.QTBase
+public import Certificates.Certificate4032
+public import Certificates.Certificate4033
+public import Certificates.Certificate4034
+public import Certificates.Certificate4035
+public import Certificates.Certificate4036
+public import Certificates.Certificate4037
+public import Certificates.Certificate4038
+public import Certificates.Certificate4041
+public import Certificates.Certificate4042
+public import Certificates.Certificate4043
+public import Certificates.Certificate4044
+public import Certificates.Certificate4045
+public import Certificates.Certificate4046
+public import Certificates.Certificate4047
+public import Certificates.Certificate4048
+public import Certificates.Certificate4049
+public import Certificates.Certificate4050
+public import Certificates.Certificate4051
+public import Certificates.Certificate4053
+public import Certificates.Certificate4054
+public import Certificates.Certificate4055
+public import Certificates.Certificate4056
+public import Certificates.Certificate4057
+public import Certificates.Certificate4058
+public import Certificates.Certificate4059
+public import Certificates.Certificate4063
+public import Certificates.Certificate4064
+public import Certificates.Certificate4065
+public import Certificates.Certificate4069
+public import Certificates.Certificate4070
+public import Certificates.Certificate4071
+public import Certificates.Certificate4074
+public import Certificates.Certificate4075
+public import Certificates.Certificate4077
+public import Certificates.Certificate4078
+public import Certificates.Certificate4079
+public import Certificates.Certificate4081
+public import Certificates.Certificate4082
+public import Certificates.Certificate4083
+public import Certificates.Certificate4084
+public import Certificates.Certificate4085
+public import Certificates.Certificate4086
+public import Certificates.Certificate4087
+public import Certificates.Certificate4088
+public import Certificates.Certificate4090
+public import Certificates.Certificate4091
+public import Certificates.Certificate4092
+public import Certificates.Certificate4093
+public import Certificates.Certificate4094
+public import Certificates.Certificate4095
+public import Certificates.Certificate4099
+public import Certificates.Certificate4100
+public import Certificates.Certificate4101
+public import Certificates.Certificate4104
+public import Certificates.Certificate4106
+public import Certificates.Certificate4107
+public import Certificates.Certificate4108
+public import Certificates.Certificate4109
+public import Certificates.Certificate4112
+public import Certificates.Certificate4113
+public import Certificates.Certificate4114
+public import Certificates.Certificate4115
+public import Certificates.Certificate4119
+public import Certificates.Certificate4120
+public import Certificates.Certificate4121
+public import Certificates.Certificate4122
+public import Certificates.Certificate4123
+public import Certificates.Certificate4124
+public import Certificates.Certificate4125
+public import Certificates.Certificate4128
+public import Certificates.Certificate4129
+public import Certificates.Certificate4130
+public import Certificates.Certificate4135
+public import Certificates.Certificate4136
+public import Certificates.Certificate4137
+public import Certificates.Certificate4140
+public import Certificates.Certificate4141
+public import Certificates.Certificate4142
+public import Certificates.Certificate4143
+public import Certificates.Certificate4144
+public import Certificates.Certificate4145
+public import Certificates.Certificate4147
+public import Certificates.Certificate4148
+public import Certificates.Certificate4152
+public import Certificates.Certificate4153
+public import Certificates.Certificate4154
+public import Certificates.Certificate4156
+public import Certificates.Certificate4157
+public import Certificates.Certificate4158
+public import Certificates.Certificate4160
+public import Certificates.Certificate4161
+public import Certificates.Certificate4162
+public import Certificates.Certificate4165
+public import CFSG.Quasithin.EmptyFaithful.GoldschmidtA312HsKInputs
+import Certificates.Kernel.HSA312.Struct
+import Certificates.Kernel.HSQuot.Final
+public import Certificates.Certificate4174
+public import Certificates.Certificate4177
+public import Certificates.Certificate4180
+public import Certificates.Certificate4182
+public import Certificates.Certificate4191
+public import Certificates.Certificate4192
+public import Certificates.Certificate4194
+public import Certificates.Certificate4196
+public import Certificates.Certificate4204
+public import Certificates.Certificate4205
+public import Certificates.Certificate4206
+public import Certificates.Certificate4207
+public import Certificates.Certificate4211
+public import Certificates.Certificate4212
+public import Certificates.Certificate4213
+public import Certificates.Certificate4214
+public import Certificates.Certificate4215
+public import Certificates.Certificate4217
+public import Certificates.Certificate4218
+public import Certificates.Certificate4220
+public import Certificates.Certificate4221
+public import Certificates.Certificate4222
+public import Certificates.Certificate4223
+public import Certificates.Certificate4952
+public import Certificates.Certificate4999
+public import Certificates.Certificate5000
+public import Certificates.Certificate5001
+public import Certificates.Certificate5002
+public import Certificates.Certificate5003
+public import Certificates.Certificate5005
+public import Certificates.Certificate5006
+public import Certificates.Certificate5007
+public import Certificates.Certificate5008
+public import Certificates.Certificate5009
+public import Certificates.Certificate5010
+public import Certificates.Certificate5011
+public import Certificates.Certificate5012
+public import Certificates.Certificate5014
+public import Certificates.Certificate5015
+public import Certificates.Certificate5016
+public import Certificates.Certificate5017
+public import Certificates.Certificate5018
+public import Certificates.Certificate5024
+public import Certificates.Certificate5025
+public import Certificates.Certificate5026
+public import Certificates.Certificate5027
+public import Certificates.Certificate5028
+public import Certificates.Certificate5029
+public import Certificates.Certificate5030
+public import Certificates.Certificate5031
+public import Certificates.Certificate5032
+public import Certificates.Certificate5033
+public import Certificates.Certificate5034
+public import Certificates.Certificate5035
+public import Certificates.Certificate5036
+public import Certificates.Certificate5037
+public import Certificates.Certificate5038
+public import Certificates.Certificate5039
+public import Certificates.Certificate5040
+public import Certificates.Certificate5041
+public import Certificates.Certificate5042
+public import Certificates.Certificate5043
+public import Certificates.Certificate5044
+public import Certificates.Certificate5045
+public import Certificates.Certificate5046
+public import Certificates.Certificate5047
+public import Certificates.Certificate5048
+public import Certificates.Certificate5049
+public import Certificates.Certificate5050
+public import Certificates.Certificate5051
+public import Certificates.Certificate5052
+public import Certificates.Certificate5053
+public import Certificates.Certificate5054
+public import Certificates.Certificate5055
+public import Certificates.Certificate5056
+public import Certificates.Certificate5057
+public import Certificates.Certificate5058
+public import Certificates.Certificate5059
+public import Certificates.Certificate5060
+public import Certificates.Certificate5061
+public import Certificates.Certificate5062
+public import Certificates.Certificate5063
+public import Certificates.Certificate5064
+public import Certificates.Certificate5065
+public import Certificates.Certificate5066
+public import Certificates.Certificate5067
+public import Certificates.Certificate5068
+public import Certificates.Certificate5069
+public import Certificates.Certificate5070
+public import Certificates.Certificate5071
+public import Certificates.Certificate5072
+public import Certificates.Certificate5073
+public import Certificates.Certificate5074
+public import Certificates.Certificate5076
+public import Certificates.Certificate5077
+public import Certificates.Certificate5078
+public import Certificates.Certificate5080
+public import Certificates.Certificate5081
+public import Certificates.Certificate5082
+public import Certificates.Certificate5083
+public import Certificates.Certificate5084
+public import Certificates.Certificate5085
+public import Certificates.Certificate5087
+public import Certificates.Certificate5088
+public import Certificates.Certificate5089
+public import Certificates.Certificate5090
+public import Certificates.Certificate5091
+public import Certificates.Certificate5092
+public import Certificates.Certificate5093
+public import Certificates.Certificate5094
+public import Certificates.Certificate5095
+public import Certificates.Certificate5097
+public import Certificates.Certificate5098
+public import Certificates.Certificate5099
+public import Certificates.Certificate5100
+public import Certificates.Certificate5101
+public import Certificates.Certificate5102
+public import Certificates.Certificate5103
+public import Certificates.Certificate5104
+public import Certificates.Certificate5105
+public import Certificates.Certificate5106
+public import Certificates.Certificate5107
+public import Certificates.Certificate5108
+public import Certificates.Certificate5111
+public import Certificates.Certificate5112
+public import Certificates.Certificate5114
+public import Certificates.Certificate5115
+public import Certificates.Certificate5116
+public import Certificates.Certificate5117
+public import Certificates.Certificate5118
+public import Certificates.Certificate5119
+public import Certificates.Certificate5120
+public import Certificates.Certificate5121
+public import Certificates.Certificate5122
+public import Certificates.Certificate5123
+public import Certificates.Certificate5124
+public import Certificates.Certificate5127
+public import Certificates.Certificate5128
+public import Certificates.Certificate5129
+public import Certificates.Certificate5130
+public import Certificates.Certificate5131
+public import Certificates.Certificate5132
+public import Certificates.Certificate5133
+public import Certificates.Certificate5134
+public import Certificates.Certificate5136
+public import Certificates.Certificate5137
+public import Certificates.Certificate5138
+public import Certificates.Certificate5139
+public import Certificates.Certificate5140
+public import Certificates.Certificate5141
+public import Certificates.Certificate5142
+public import Certificates.Certificate5143
+public import Certificates.Certificate5144
+public import Certificates.Certificate5146
+public import Certificates.Certificate5148
+public import Certificates.Certificate5150
+public import Certificates.Certificate5151
+public import Certificates.Certificate5152
+public import Certificates.Certificate5153
+public import Certificates.Certificate5157
+public import Certificates.Certificate5158
+public import Certificates.Certificate5159
+public import Certificates.Certificate5160
+public import CFSG.GH74.GLS.Stage2.Signalizer.Odd87F3Abs
+public import Certificates.Certificate5167
+public import Certificates.Certificate5182
+public import Certificates.Certificate5186
+public import Certificates.Certificate5220
+public import CFSG.Sporadic.Ly.Setup
+import CFSG.Sporadic.Ly.GenSpecBase
+import Certificates.Certificate3085
+public import CFSG.GroupTheory.TwoWeightData
+import CFSG.Sporadic.Ly.TwoWeightsSpecBase
+import CFSG.GH74.GLS.Stage2.Signalizer.Ivk8P4S55LyHHBase
+public import Certificates.Certificate5253
+public import Certificates.Certificate5254
+public import Certificates.Certificate5952
+public import Certificates.Certificate6100
+public import Certificates.Certificate6101
+public import Certificates.Certificate6102
+public import Certificates.Certificate6111
+public import Certificates.Certificate6112
+public import Certificates.Certificate6113
+public import Certificates.Certificate6115
+public import Certificates.Certificate6121
+public import Certificates.Certificate6122
+public import Certificates.Certificate7014
+public import Certificates.Certificate7016
+public import Certificates.Certificate7020
+public import Certificates.Certificate7021
+public import Certificates.Certificate7022
+public import Certificates.Certificate7027
+public import Certificates.Certificate7029
+public import Certificates.Certificate7030
+public import Certificates.Certificate7031
+public import Certificates.Certificate7034
+public import Certificates.Certificate7035
+public import Certificates.Certificate7037
+public import Certificates.Certificate7039
+public import Certificates.Certificate7040
+public import Certificates.Certificate7042
+public import Certificates.Certificate7054
+public import Certificates.Certificate7055
+public import Certificates.Certificate7056
+public import Certificates.Certificate7057
+public import Certificates.Certificate7058
+public import Certificates.Certificate7060
+public import Certificates.Certificate7061
+public import Certificates.Certificate7062
+public import Certificates.Certificate7067
+public import Certificates.Certificate7068
+public import Certificates.Certificate7069
+public import Certificates.Certificate7071
+public import Certificates.Certificate7072
+public import Certificates.Certificate7074
+public import Certificates.Certificate7075
+public import Certificates.Certificate7080
+public import Certificates.Certificate7087
+public import Certificates.Certificate7092
+public import Certificates.Certificate7093
+public import Certificates.Certificate7095
+public import Certificates.Certificate7097
+public import Certificates.Certificate7098
+public import Certificates.Certificate7099
+public import Certificates.Certificate7100
+public import Certificates.Certificate7101
+public import Certificates.Certificate7103
+public import Certificates.Certificate7105
+public import Certificates.Certificate7106
+public import Certificates.Certificate7107
+public import Certificates.Certificate7108
+public import Certificates.Certificate7112
+public import Certificates.Certificate7113
+public import Certificates.Certificate7116
+public import Certificates.Certificate7117
+public import Certificates.Certificate7118
+public import Certificates.Certificate7121
+public import Certificates.Certificate7123
+public import Certificates.Certificate7124
+public import Certificates.Certificate7125
+public import Certificates.Certificate7128
+public import Certificates.Certificate7131
+public import Certificates.Certificate7132
+public import Certificates.Certificate7137
+public import Certificates.Certificate7138
+public import Certificates.Certificate7151
+public import Certificates.Certificate7153
+public import Certificates.Certificate7155
+public import Certificates.Certificate7157
+public import Certificates.Certificate7159
+public import Certificates.Certificate7160
+public import Certificates.Certificate7170
+public import Certificates.Certificate7179
+public import Certificates.Certificate7186
+public import Certificates.Certificate7187
+public import Certificates.Certificate7190
+public import Certificates.Certificate7193
+public import Certificates.Certificate7197
+public import Certificates.Certificate7198
+public import Certificates.Certificate7199
+public import Certificates.Certificate7203
+public import Certificates.Certificate7209
+public import Certificates.Certificate7210
+public import Certificates.Certificate7216
+public import Certificates.Certificate7217
+public import Certificates.Certificate7219
+public import Certificates.Certificate7220
+public import Certificates.Certificate7221
+public import Certificates.Certificate7222
+public import Certificates.Certificate7223
+public import Certificates.Certificate7229
+public import Certificates.Certificate7230
+public import Certificates.Certificate7231
+public import Certificates.Certificate7232
+public import Certificates.Certificate7233
+public import Certificates.Certificate7250
+public import Certificates.Certificate7400
+public import Certificates.Certificate7410
+public import Certificates.Certificate7416
+public import Certificates.Certificate7950
+public import Certificates.Certificate8005
+public import Certificates.Certificate8009
+public import Certificates.Certificate8040
+public import Certificates.Certificate8053
+public import Certificates.Certificate8054
+public import Certificates.Certificate8056
+public import Certificates.Certificate8063
+public import Certificates.Certificate8065
+public import Certificates.Certificate8066
+public import Certificates.Certificate8067
+public import Certificates.Certificate8068
+public import Certificates.Certificate8071
+public import Certificates.Certificate8072
+public import Certificates.Certificate8073
+public import Certificates.Certificate8074
+public import Certificates.Certificate8075
+public import Certificates.Certificate8076
+public import Certificates.Certificate8077
+public import Certificates.Certificate8078
+public import Certificates.Certificate8079
+public import Certificates.Certificate8080
+public import Certificates.Certificate8081
+public import Certificates.Certificate8082
+public import Certificates.Certificate8085
+public import Certificates.Certificate8128
+public import Certificates.Certificate8130
+public import Certificates.Certificate8150
+public import Certificates.Certificate8151
+public import Certificates.Certificate8168
+public import Certificates.Certificate8169
+public import Certificates.Certificate8950
+public import Certificates.Certificate8952
+public import Certificates.Certificate8953
+public import Certificates.Certificate9300
+public import Certificates.Certificate9301
+public import Certificates.Certificate9302
+public import Certificates.Certificate9303
+public import Certificates.Certificate9304
+public import Certificates.Certificate9305
+public import Certificates.Certificate9306
+public import Certificates.Certificate9307
+public import Certificates.Certificate9308
+public import Certificates.Certificate9309
+public import Certificates.Certificate9310
+public import Certificates.Certificate9311
+public import Certificates.Certificate9312
+public import Certificates.Certificate9313
+public import Certificates.Certificate9314
+public import Certificates.Certificate9321
+public import Certificates.Certificate9740
+public import Certificates.Certificate9741
+public import Certificates.Certificate9743
+public import Certificates.Certificate9744
+public import Certificates.Certificate9745
+public import Certificates.Certificate9746
+public import Certificates.Certificate9747
+public import Certificates.Certificate9748
+public import Certificates.Certificate9752
+public import Certificates.Certificate9753
+public import Certificates.Certificate9754
+public import Certificates.Certificate9755
+public import Certificates.Certificate9756
+public import Certificates.Certificate9951
+public import Certificates.Certificate10020
+public import Certificates.Certificate10022
+public import Certificates.Certificate10024
+public import Certificates.Certificate10025
+public import Certificates.Certificate10026
+public import Certificates.Certificate11000
+public import Certificates.Certificate11001
+public import Certificates.Certificate11002
+public import Certificates.Certificate11003
+public import Certificates.Certificate11004
+public import Certificates.Certificate12000
+public import Certificates.Certificate12001
+public import Certificates.Certificate12952
+public import Certificates.Certificate14951
+public import Certificates.Certificate14952
+public import CFSG.Sporadic.Ly.FiveFacts
+import CFSG.Sporadic.Ly.Certificate
+public import Certificates.Certificate14967
+public import Certificates.Certificate14971
+public import Certificates.Certificate14979
+public import Certificates.Certificate15950
+public import Certificates.Certificate15952
+public import Certificates.Certificate15953
+public import Certificates.Certificate16950
+public import Certificates.Certificate17000
+public import Certificates.Certificate17001
+public import Certificates.Certificate17002
+public import Certificates.Certificate17003
+public import Certificates.Certificate17004
+public import Certificates.Certificate17006
+public import Certificates.Certificate17007
+public import Certificates.Certificate17009
+public import Certificates.Certificate17011
+public import Certificates.Certificate17013
+public import Certificates.Certificate17016
+public import Certificates.Certificate17017
+public import Certificates.Certificate17018
+public import Certificates.Certificate17019
+public import Certificates.Certificate17020
+public import Certificates.Certificate17021
+public import Certificates.Certificate17022
+public import Certificates.Certificate17023
+public import Certificates.Certificate17024
+public import Certificates.Certificate17025
+public import Certificates.Certificate17026
+public import Certificates.Certificate17027
+public import Certificates.Certificate17028
+public import Certificates.Certificate17029
+public import Certificates.Certificate17030
+public import Certificates.Certificate17036
+public import Certificates.Certificate17037
+public import Certificates.Certificate17038
+public import Certificates.Certificate17039
+public import Certificates.Certificate17951
+public import Certificates.Certificate18950
+public import Certificates.Certificate19953
+public import Certificates.Certificate21111
+public import Certificates.Certificate21198
+public import Certificates.Certificate21199
+public import Certificates.Certificate24010
+public import Certificates.Certificate24590
+public import Certificates.Certificate55105
+public import Certificates.Certificate55107
+public import Certificates.Certificate55108
+public import Certificates.Certificate55109
+public import Certificates.Certificate55110
+public import Certificates.Certificate55111
+public import Certificates.Certificate55113
+public import Certificates.Certificate55114
+public import Certificates.Certificate55117
+public import Certificates.Certificate55120
+public import Certificates.Certificate55123
+public import Certificates.Certificate55124
+public import Certificates.Certificate77001
+public import Certificates.Certificate77002
+public import Certificates.Certificate118002
+public import Certificates.Certificate118003
+public import Certificates.Certificate121001
+public import Certificates.Certificate129003
+public import Certificates.Certificate129006
+public import Certificates.Certificate129007
+public import Certificates.Certificate129020
+public import Certificates.Certificate129021
+public import Certificates.Certificate129072
+public import Certificates.Certificate129073
+public import Certificates.Certificate129080
+public import Certificates.Certificate129081
+public import Certificates.Certificate129082
+public import Certificates.Certificate134003
+public import Certificates.Certificate197001
+public import Certificates.Certificate197003
+public import Certificates.Certificate255001
+public import Certificates.Certificate260000
+public import Certificates.Certificate260380
+public import Certificates.Certificate260382
+public import Certificates.Certificate260383
+public import Certificates.Certificate260390
+public import Certificates.Certificate260392
+public import Certificates.Certificate260393
+public import Certificates.Certificate260400
+public import Certificates.Certificate260401
+public import Certificates.Certificate260402
+public import Certificates.Certificate260403
+public import Certificates.Certificate260404
+public import Certificates.Certificate260405
+public import Certificates.Certificate260411
+public import Certificates.Certificate260415
+public import Certificates.Certificate260416
+public import Certificates.Certificate260417
+public import Certificates.Certificate260430
+public import Certificates.Certificate260431
+public import Certificates.Certificate260432
+public import Certificates.Certificate260433
+public import Certificates.Certificate260434
+public import Certificates.Certificate270000
+public import Certificates.Certificate270002
+public import Certificates.Certificate270003
+public import Certificates.Certificate270004
+public import Certificates.Certificate270005
+public import Certificates.Certificate270006
+public import Certificates.Certificate270007
+public import Certificates.Certificate272020
+public import Certificates.Certificate272037
+public import Certificates.Certificate272039
+public import Certificates.Certificate272901
+public import Certificates.Certificate289001
+public import Certificates.Certificate294001
+public import Certificates.Certificate300101
+public import Certificates.Certificate300201
+public import Certificates.Certificate300204
+public import Certificates.Certificate300205
+public import Certificates.Certificate310101
+public import Certificates.Certificate320001
+public import Certificates.Certificate320007
+public import Certificates.Certificate320008
+public import Certificates.Certificate320013
+public import Certificates.Certificate320014
+public import Certificates.Certificate320017
+public import Certificates.Certificate320030
+public import Certificates.Certificate320031
+public import Certificates.Certificate320040
+public import Certificates.Certificate320301
+public import Certificates.Certificate320302
+public import Certificates.Certificate320332
+public import Certificates.Certificate393002
+public import Certificates.Certificate393003
+public import Certificates.Certificate393004
+public import Certificates.Certificate397301
+public import Certificates.Certificate397501
+public import Certificates.Certificate397505
+public import Certificates.Certificate397508
+public import Certificates.Certificate398101
+public import Certificates.Certificate398102
+public import Certificates.Certificate399001
+public import Certificates.Certificate416001
+public import Certificates.Certificate416101
+public import Certificates.Certificate507401
+public import Certificates.Certificate507402
+public import Certificates.Certificate516001
+public import Certificates.Certificate516002
+public import Certificates.Certificate517001
+public import Certificates.Certificate517002
+public import Certificates.Certificate517101
+public import Certificates.Certificate517102
+public import Certificates.Certificate517103
+public import Certificates.Certificate517501
+public import Certificates.Certificate517502
+public import Certificates.Certificate517504
+public import Certificates.Certificate517505
+public import Certificates.Certificate517506
+public import Certificates.Certificate517508
+public import Certificates.Certificate517531
+public import Certificates.Certificate517532
+public import Certificates.Certificate517533
+public import Certificates.Certificate517601
+public import Certificates.Certificate517611
+public import Certificates.Certificate550101
+public import Certificates.Certificate550105
+public import Certificates.Certificate550701
+public import Certificates.Certificate550702
+public import Certificates.Certificate550711
+public import Certificates.Certificate550712
+public import Certificates.Certificate550751
+public import Certificates.Certificate550822
+public import Certificates.Certificate550823
+public import Certificates.Certificate550841
+public import Certificates.Certificate550871
+public import Certificates.Certificate550872
+public import CFSG.CGT.A8S.N0EnumInputs
+public import CFSG.CGT.PushingUpLit.SolKNA.R4.TwinEdgeDefs
+public import CFSG.CGT.PushingUpLit.SolKNA.R4.TwinEdgeSocCyc4
+public import CFSG.CGT.PushingUpLit.SolKNA.R4.TwinPerpMainR
+public import CFSG.ClassicalInvolution.Phan.Phan3B3Order
+public import CFSG.ClassicalInvolution.Phan.Phan3D4Check
+public import CFSG.ClassicalInvolution.Phan.Phan3KerA3
+public import CFSG.ClassicalInvolution.Q3.PhilipHall.Frame.TwinPerpV3A6cTransport
+public import CFSG.ClassicalInvolution.Q3.Sec13End16N
+public import CFSG.ClassicalInvolution.Q3.TA3SOLCoreRank
+public import CFSG.ClassicalInvolution.Q3.TA3SmallModelM12
+public import CFSG.ClassicalInvolution.SmallCases.Hat2A7S8Lift
+public import CFSG.GH74.E2.A6Sylow
+public import CFSG.GH74.E2.DirectSylow
+public import CFSG.GH74.E2.Isolation
+public import CFSG.GH74.GLS.C3.Layer2.L4ModelE1Check
+public import CFSG.GH74.Generic.S45.LEvSporGen
+public import CFSG.GH74.KGroups.A6
+public import CFSG.GH74.Uniqueness.SU.KI1r3FamBender
+public import CFSG.GH74.Uniqueness.SU.KI1r4F61Mod
+public import CFSG.GH74.Uniqueness.SU.KI1r4L34Model
+public import CFSG.LieType.Chevalley.CLSEvenTrialityFourGroup
+public import CFSG.LocalAnalysis.ComponentClassification.CatFactsL4U4P1UTabs
+public import CFSG.LocalAnalysis.ComponentInitial.CLSEvenOrthogonalSemilinearFourGroup
+public import CFSG.LocalAnalysis.ComponentInitial.CLSFourGroupOddOrthogonal
+public import CFSG.LocalAnalysis.ComponentInitial.CLSSmallReeModelInvolutionsInner
+public import CFSG.LocalAnalysis.ComponentInitial.LinearHigherEvenRankOneSmallModels
+public import CFSG.LocalAnalysis.ComponentInitial.SymplecticEvenAllInvolutionFourGroup
+public import CFSG.LocalAnalysis.EvenSporadicStandard.M24Std.CU43Model
+public import CFSG.LocalAnalysis.EvenSporadicStandard.RuStd.Contra
+public import CFSG.LocalAnalysis.EvenSporadicStandard.RuStd.S2.OutU43Main
+public import CFSG.LocalAnalysis.EvenSporadicStandard.RuStd.Stages
+public import CFSG.LocalAnalysis.QuasithinUnique.Ch1.Lemma115CoverEven
+public import CFSG.LocalAnalysis.QuasithinUnique.Constrained.A5.G3M23Base
+public import CFSG.LocalAnalysis.QuasithinUnique.Constrained.A5.Kc3J4D4Main
+public import CFSG.LocalAnalysis.QuasithinUnique.Constrained.A5.Kc3J4Dec2B1B7Data
+public import CFSG.LocalAnalysis.QuasithinUnique.Constrained.A5.Kc3J4Dec2B1B7Gen
+public import CFSG.LocalAnalysis.QuasithinUnique.Constrained.A5.Kc3J4Dec2Core
+public import CFSG.LocalAnalysis.QuasithinUnique.Constrained.A5.Kc3J4Fix
+public import CFSG.LocalAnalysis.QuasithinUnique.Constrained.A5.Kc3SporHeCertificateInputs
+public import CFSG.LocalAnalysis.QuasithinUnique.Constrained.A5.Kc3SporLineBasis
+public import CFSG.LocalAnalysis.QuasithinUnique.Constrained.A5.Kc3SporPermChk
+public import CFSG.LocalAnalysis.QuasithinUnique.Constrained.A5.S7Rel
+public import CFSG.LocalAnalysis.QuasithinUnique.Constrained.A5.Stage6
+public import CFSG.LocalAnalysis.QuasithinUnique.Unconstrained.L2_5_19HSAutOuter
+public import CFSG.LocalAnalysis.QuasithinUnique.Unconstrained.L2_5_19IdInputs3
+public import CFSG.LocalAnalysis.QuasithinUnique.Unconstrained.L2_5_19UHSFusion
+public import CFSG.LocalAnalysis.RankThreeTheoremC.KFacts.WeakClosureHeis.CrossPSU
+public import CFSG.Quasithin.Background.B3Facts
+public import CFSG.Quasithin.Background.B3Q
+public import CFSG.Quasithin.Recognition.CertTrialityCheckInputs
+public import CFSG.Quasithin.Recognition.M12AscFive
+public import CFSG.Quasithin.Recognition.M12AscY3
+public import CFSG.Quasithin.Recognition.M22WittLocal
+public import CFSG.Quasithin.Vol2.Ch5Sec2M23Cosets
+public import CFSG.Quasithin.Vol2.Ch5Sec2M23MK4
+public import CFSG.Quasithin.Vol2.Ch5Sec2M23Zeta
+public import CFSG.Sporadic.J4.QT2LocFixMain
+public import CFSG.Sporadic.Schreier.TitsQTModel
+public import CFSG.Timmesfeld.Bridge.RootSetsGate
+public import CFSG.Timmesfeld.Bridge.RootSetsSyl
+public import CFSG.Timmesfeld.Exceptional.DeepFixed
+public import CFSG.Timmesfeld.Exceptional.DeepJ2Split
+public import CFSG.Timmesfeld.Exceptional.DeepW1
+public import Certificates.Certificate41505
+public import Certificates.Certificate41506
+public import Certificates.Data.CatFactsL4U4P1U43Data
+import CFSG.CGT.PushingUpLit.CGT6X.End3Irr
+import CFSG.CGT.PushingUpLit.CGT6X.End3L2
+import CFSG.CGT.PushingUpLit.CGT6X.End3L2Model
+import CFSG.CGT.PushingUpLit.CGT6X.End3L2Prof
+import CFSG.CGT.PushingUpLit.CGT6X.End3L2Z
+import CFSG.CGT.Timmesfeld75.SimpleAssembly
+import CFSG.GH74.GLS.IVK.Proofs2.Stmt111c
+import CFSG.HardMathSupport.Cooperstein.Coordinator.FFSporadic.Co2DfsSound
+import CFSG.HardMathSupport.Cooperstein.Coordinator.FFSporadic.Co2Sylow
+import CFSG.HardMathSupport.Cooperstein.Coordinator.FFSporadic.Fi22CoverCheck
+import CFSG.HardMathSupport.Cooperstein.Coordinator.FFSporadic.Fi23Check
+import CFSG.HardMathSupport.Cooperstein.Coordinator.FFSporadic.ONCheck
+import CFSG.HardMathSupport.Cooperstein.Coordinator.TwE6.AdjDisp
+import CFSG.HardMathSupport.Cooperstein.StructureLie.OrthCentOne
+import CFSG.HardMathSupport.RichardWeiss.RecognitionPresentation.EightTenFour.A7RadicalBase
+import CFSG.HardMathSupport.Solomon.Coordinator.L3C143AltMain
+import CFSG.HardMathSupport.Timmesfeld.LangTorus.PlanesSetup
+import CFSG.LargeExtraspecial.GLRElimInv
+import CFSG.LargeExtraspecial.GLRTransfer
+import CFSG.LargeExtraspecial.S14W4LocInst
+import CFSG.LargeExtraspecial.S14W4LocRed
+import CFSG.LieType.Steinberg.CentralExt.G2ThreeMultiplier
+import CFSG.LieType.Steinberg.CentralExt.GriessTriality
+import CFSG.LocalAnalysis.ComponentClassification.CatFactsSp4LayerB
+import CFSG.LocalAnalysis.ComponentClassification.CatFactsSp4LayerD
+import CFSG.LocalAnalysis.ComponentClassification.CatLeafProofE7TwistMain
+import CFSG.LocalAnalysis.EvenSporadicStandard.Solomon78.GlobFactor
+import CFSG.LocalAnalysis.EvenSporadicStandard.Solomon78.GlobSetting
+import CFSG.LocalAnalysis.EvenSporadicStandard.Solomon78.GlobSylow
+import CFSG.LocalAnalysis.EvenSporadicStandard.Solomon78.LocGen
+import CFSG.LocalAnalysis.EvenSporadicStandard.Solomon78.Out1SlimEquiv
+import CFSG.LocalAnalysis.GorensteinLyons.SteinbergBLFourUnitaryScalarQuotient
+import CFSG.LocalAnalysis.UniquenessCase.PartOne.Theorem82.AssemblyHolds
+import CFSG.Quasithin.EmptyFaithful.SzMSWAsm
+import CFSG.Quasithin.EmptyFaithful.SzMSWC134
+import CFSG.Quasithin.EmptyFaithful.SzMSWFin
+import CFSG.Quasithin.MS93.ASC134C5
+import CFSG.Quasithin.MS93.ASC134NC5
+import CFSG.Quasithin.MS93.MRes45
+import CFSG.Quasithin.MS93.MRes46
+import CFSG.Quasithin.MS93.MResC13
+import CFSG.SignalizerFunctorTheorem.CatalogBridge.FixedFieldCard
+import Certificates.Kernel.J4Count.Prim
+public import CFSG.CGT.PushingUpLit.SolKNA.R4.TwinLeafLocL43Data
+public import CFSG.CGT.PushingUpLit.SolKNA.R4.TwinLeafLocL53Data
+public import CFSG.CharacterTheory.SteinbergBYAlternatingSixDefs
+public import CFSG.ClassicalInvolution.Phan.PhanS19Q7Inputs
+public import CFSG.ClassicalInvolution.Q3.PhilipHall.Frame.TwinPerp23R7Cen3L
+public import CFSG.ClassicalInvolution.Q3.PhilipHall.Frame.TwinPerpV3A6cFin
+public import CFSG.ClassicalInvolution.Q3.TL4E3S3OM1U0
+public import CFSG.GH74.GLS.C3.Prop121.A6ClassInputs
+public import CFSG.GH74.GLS.C3.Prop121.Card7F5Inputs
+public import CFSG.GH74.GLS.C3.Prop121.CzCoordInputs
+public import CFSG.GH74.KGroups.CoverJ2TablesInputs
+public import CFSG.HardMathSupport.Cooperstein.Coordinator.FFExc.PairDataE7
+public import CFSG.LargeExtraspecial.S63CD4InputsA
+public import CFSG.LocalAnalysis.QuasithinUnique.Ch1.L239PairsSporHSCheckInputs
+public import CFSG.LocalAnalysis.QuasithinUnique.Ch1.L239PairsSporHSLit
+public import CFSG.LocalAnalysis.QuasithinUnique.Ch1.L239PairsSporRuGoodInputs
+public import CFSG.LocalAnalysis.QuasithinUnique.Ch1.L239PairsSporRuSelfInputs
+public import CFSG.LocalAnalysis.QuasithinUnique.Constrained.A5.Kc3J4Dec2B1B7InstInputs
+public import CFSG.LocalAnalysis.QuasithinUnique.Constrained.A5.Kc3J4Dec2B1B7W
+public import CFSG.LocalAnalysis.QuasithinUnique.Constrained.Lin2.In23ExamKTitsInputs
+public import CFSG.LocalAnalysis.QuasithinUnique.Unconstrained.L2_5_19HSAutNodesCheckInputs
+public import CFSG.LocalAnalysis.QuasithinUnique.Unconstrained.L2_5_19IdentMathCheckInputs
+public import CFSG.LocalAnalysis.QuasithinUnique.Unconstrained.L2_5_19IdentMathData
+public import CFSG.LocalAnalysis.QuasithinUnique.Unconstrained.L2_5_19IdentSporHSTwoBInputs
+public import CFSG.Quasithin.Background.Asc81cPfCheckT
+public import CFSG.Quasithin.Background.F7TwoInvSporHeInputs
+public import CFSG.Quasithin.Background.F7TwoInvSporJ2Inputs
+public import CFSG.Quasithin.Background.F7TwoInvSporJ4Inputs
+public import CFSG.Quasithin.Background.F7TwoInvSporRuInputs
+public import CFSG.Quasithin.Background.Harris.R1.D4ModelCheck
+public import CFSG.Quasithin.Background.Harris.R1.J2VertCheck
+public import CFSG.Quasithin.Background.Harris.R1.J2VertTables
+public import CFSG.Quasithin.EmptyFaithful.GoldschmidtA312RuY2Inputs
+public import CFSG.Quasithin.H13.J4TypeCheckInputs
+public import CFSG.Quasithin.H13.L32NKGConjInputs
+public import CFSG.Quasithin.H13.L32NO3cInputs
+public import CFSG.Quasithin.H13.L32NS7ConjInputs
+public import CFSG.Quasithin.H13.L32NS8PlaneInputs
+public import CFSG.Quasithin.Recognition.Kleidman.AmalgamPresentationRecognition.FusionWords
+public import CFSG.Quasithin.Recognition.Kleidman.AmalgamPresentationRecognition.SigmaKDefs
+public import CFSG.Quasithin.Recognition.L34AmalgamIsoA5Inputs
+public import CFSG.Quasithin.Vol2.Ch12Sec2OrbitL52Inputs
+public import CFSG.Quasithin.Vol2.KGFactC31RuConfCheck
+public import CFSG.Quasithin.Vol2.KGFactSporLatInputs
+public import Certificates.Certificate4190Base
+public import Certificates.Data.AE5X
+public import Certificates.Data.CFSGNative.PSL3Four.L34Syl
+public import Certificates.Data.D4HexAutCheck
+public import Certificates.Data.D4HexF48Check
+public import Certificates.Data.D4HexGeoCheck
+public import Certificates.Data.D4HexLineChar
+public import Certificates.Data.D4HexOverCheck
+public import Certificates.Data.E3S3GenM12
+public import Certificates.Data.E4O8TwoTwins
+public import Certificates.Data.G23RecogNativeFactsInputs
+public import Certificates.Data.GH74.Ivk8L34
+public import Certificates.Data.HeInvPerfect
+public import Certificates.Data.J2T3K
+public import Certificates.Data.J4M3.Native
+public import Certificates.Data.L43TwinQ8
+public import Certificates.Data.Odd87F3J3
+public import Certificates.Data.S7G23
+public import Certificates.Data.S7G23Insp
+public import Certificates.Data.S7TwinO8
+public import Certificates.Data.S7TwinSp6
+public import Certificates.Data.SmithB42TitsDisp
+public import Certificates.Data.SmithB45ExcJ4C11
+public import Certificates.Data.SmithB45TitsTor
+public import Certificates.Data.Sp62.Involutions
+public import Certificates.Data.TwinPerpSmSp1WitJ3
+public import Certificates.Data.TwinPerpV3A6dNoFive
+public import Certificates.Data.U43NoL3
+public import Certificates.Data.U43SProp
+public import Certificates.Data.U43TwinCheck
+public import Certificates.Data.WsubMembersE64
+public import Certificates.Data.Z6NACount
+public import Certificates.Kernel.AE6Sm.Facts
+public import Certificates.Kernel.Misc.YamakiAut.Final
+public import Certificates.Kernel.OmegaEight.E4O8MembersGlue
+public import CFSG.GH74.GLS.LU.Local.FiveStdInputs
+public meta import CFSG.GH74.GLS.LU.Local.FiveStdInputs
+public import CFSG.GH74.Uniqueness.SU.KI1r4F61J3Check
+public meta import CFSG.GH74.Uniqueness.SU.KI1r4F61J3Check
+public import CFSG.LocalAnalysis.QuasithinUnique.Constrained.Lin2.In23ExamKFusion
+public import CFSG.LocalAnalysis.QuasithinUnique.Constrained.Lin2.In23ExamKHeInputs
+public import CFSG.LocalAnalysis.QuasithinUnique.Constrained.Lin2.In23ExamKM24Inputs
+public import CFSG.LocalAnalysis.QuasithinUnique.Constrained.Lin2.In23ExamKRuInputs
+public import CFSG.Quasithin.Vol2.Ch6Sec1Lem4TInputs
+public meta import CFSG.Quasithin.Vol2.Ch6Sec1Lem4TInputs
+public import CFSG.Quasithin.Vol2.KGFactC31RuCoverNative
+public import CFSG.Sporadic.Schreier.MathieuSylowAutCent
+public import CFSG.Sporadic.Schreier.MathieuSylowAutM23Derivs
+public import CFSG.Sporadic.Schreier.MathieuSylowAutM23Inputs
+public import CFSG.Sporadic.Schreier.MathieuSylowAutM24Derivs
+public import CFSG.Sporadic.Schreier.MathieuSylowAutM24Inputs
+public import CFSG.Sporadic.SmallOddCore.HSLocal
+public import Certificates.Data.CF67M11
+public meta import Certificates.Data.CF67M11
+public import Certificates.Data.CF67M12
+public meta import Certificates.Data.CF67M12
+public import Certificates.Data.CF67M22
+public meta import Certificates.Data.CF67M22
+public import Certificates.Data.CF67M23
+public meta import Certificates.Data.CF67M23
+public import Certificates.Data.CommProdM23
+public meta import Certificates.Data.CommProdM23
+public import Certificates.Data.GH74.BTFinCkM12
+public meta import Certificates.Data.GH74.BTFinCkM12
+public import Certificates.Data.GH74.BTFinCkM23
+public meta import Certificates.Data.GH74.BTFinCkM23
+public import Certificates.Data.GH74.Ivk8J3
+public meta import Certificates.Data.GH74.Ivk8J3
+public import Certificates.Data.GH74.Ivk8McL
+public meta import Certificates.Data.GH74.Ivk8McL
+public import Certificates.Data.GH74IvkCentM12
+public meta import Certificates.Data.GH74IvkCentM12
+public import Certificates.Data.GH74M12RankCheck
+public meta import Certificates.Data.GH74M12RankCheck
+public import Certificates.Data.Odd87F3J2
+public meta import Certificates.Data.Odd87F3J2
+public import Certificates.Data.Odd87F3M11
+public meta import Certificates.Data.Odd87F3M11
+public import Certificates.Data.Odd87F3M12
+public meta import Certificates.Data.Odd87F3M12
+public import Certificates.Data.Odd87F3M22
+public meta import Certificates.Data.Odd87F3M22
+public import Certificates.Data.Odd87F3M23
+public meta import Certificates.Data.Odd87F3M23
+public import Certificates.Kernel.SporSch.Tits.Glue4193
+public import Certificates.Kernel.Sporadic.Tits.GroupT2264
+import CFSG.Certificates.Kernel.SporSch.LyTxtLemmas
+public import CFSG.LieType.Chevalley.CLSOddE6AllInvolutionFourGroup
+import Certificates.Kernel.SporSch.Ly.Seed8132
+meta import Certificates.Kernel.SporSch.Ly.SepGen
+import CFSG.Shared.RankThree.PartOne.TCB.SchreierFinal
+
+public section
+
+namespace CFSG.LocalAnalysis.UniquenessCase.PartOne.Theorem82E3
+
+open CFSG.Open Subgroup
+open CFSG.LocalAnalysis.UniquenessCase.PartOne.Theorem82
+open CFSG.LocalAnalysis.UniquenessCase.PartOne.Section7
+open CFSG.LocalAnalysis.UniquenessCase.UC22 (Data)
+
+theorem scExcludedSetup_holds : SCExcludedSetup := by
+  intro G _ _ hS hUC hC S hMS c h812 p hSC
+  classical
+  let X : Ctx82E3.C4Data G (PartTwo.Three.dataOfSetup hS S).M :=
+    ⟨S.notCatalog, S.V, S.le, S.le_normalizer, S.elemAbelian, S.not_isTI⟩
+  obtain ⟨P, hP⟩ := CFSG.ABGLocalTools.exists_isSylowOf 3 (PartTwo.Three.dataOfSetup hS S).M
+  obtain ⟨d, hdM, hdL, hdS, hinj, hcomp, hperm⟩ := c.exists_sylowThreeData_of_not_quasisimple X h812 hP
+  by_cases hPn : ∀ i, P ≤ normalizer (d.Lf i : Set G)
+  · let hSE := Section7.SEFive.stronglyEmbeddedFive_holds
+    let hAlt := stronglyEmbeddedSolvableAltTen_of_kFacts
+        CFSG.LocalAnalysis.UniquenessCase.UCK.kFactSmallIdent_holds
+        CFSG.LocalAnalysis.UniquenessCase.UCK.kFactOneLieTorus_holds
+        CFSG.LocalAnalysis.UniquenessCase.UCK.stronglyEmbeddedCyclicOuter_holds
+        AGLEmbedding.kFactCatalogSchreier
+        CFSG.AGLEmbeddingD2.Wilson.Coordinator.d2HeisLocalAt_J4
+    let hKSM := CFSG.LocalAnalysis.RankThreeUC.S15.KSMAlt_holds
+    have hRank := c.pRank_Lf_eq_one_of_isSCPrime X hSC d hdM hdL hP hdS hPn
+    have hAxis := c.normalizer_axis_le_of_isSCPrime_of_inputs hSE hAlt hKSM X hSC
+      d hdM hdL hP hdS hinj hcomp hPn
+    have hNA : normalizer (d.AA : Set G) ≤ (PartTwo.Three.dataOfSetup hS S).M := by
+      have hh := SCFixedAxes.normalizer_AA_le_of_axes d
+        ((PartTwo.Three.dataOfSetup hS S).sig_prime p hSC.1).1
+        ((PartTwo.Three.dataOfSetup hS S).sig_prime p hSC.1).2
+        (hdM.symm ▸ c.isStronglyPEmbedded_of_mem_sigma hSC.1)
+        (fun i => by rw [hRank i]) (fun i => hdM.symm ▸ hAxis i)
+      rwa [hdM] at hh
+    have hPL := c.le_L_of_normalizes_factors outerThreeSplit_holds X d hdM hdL hcomp hP hdS hPn
+    obtain ⟨hNP, hPG⟩ := SCFixedAxes.normalizer_and_sylow_of_fixed_factors outerThreeSplit_holds
+      hSE hAlt hKSM c X hSC d hdM hdL hP hdS hinj hcomp hPn
+    obtain ⟨a, ha, ha1, hEscape⟩ := SCFixedAxes.exists_centralizer_not_le_of_fixed_factors
+      outerThreeSplit_holds hSE hAlt hKSM c X hSC d hdM hdL hP hdS hinj hcomp hPn
+    exact sc_fixed_centralizer_escape_false hS hUC hC S hMS c h812 hSC d hdM hdL
+      hP hdS hinj hcomp hperm hPn hRank hAxis hNA hPL hNP hPG a ha ha1 hEscape
+  · exact sc_transitive_factors_false hS hUC hC S hMS c h812 hSC d hdM hdL hP hdS
+      hinj hcomp hperm hPn
+
+end CFSG.LocalAnalysis.UniquenessCase.PartOne.Theorem82E3

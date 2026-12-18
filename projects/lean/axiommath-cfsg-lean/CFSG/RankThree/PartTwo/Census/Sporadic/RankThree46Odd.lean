@@ -1,0 +1,118 @@
+module
+
+public import CFSG.LocalAnalysis.SectionRank.Sporadic.OpsF3
+public import CFSG.LocalAnalysis.SectionRank.Sporadic.OpsFp
+public import CFSG.Sporadic.Bridge.SuzSurj
+public import CFSG.Sporadic.Bridge.LySurj
+public import CFSG.Sporadic.Bridge.HNSurj
+public import CFSG.Sporadic.Bridge.ONSurj
+public import Certificates.Certificate8089
+public import Certificates.Certificate8090
+public import Certificates.Certificate8091
+public import Certificates.Certificate8092
+import all CFSG.Blueprint.NativeSporadic
+
+public section
+
+namespace CFSG.RankThree.PartTwo.Census
+
+open CFSG.Blueprint CFSG.SectionRank CFSG.SectionRank.Native TauCeti
+open CFSG.Assembly.RankThreeEven (localRank)
+
+section Suz
+
+theorem three_le_localRank_nativeSuz :
+    3 ≤ localRank 3 NativeSporadic.Suz := by
+  obtain ⟨t, E, ht, hE, hc, hEt⟩ := OpsSpec.exists_of_w4Check (spec3 64) suzW3 Certificates.certificate8089
+  exact le_localRank_of_commute_involution Nat.prime_three ht hE hc hEt
+
+instance finiteSporadicSuz : Finite (CFSGIndex.sporadic .Suz).Group := by
+  obtain ⟨e⟩ := CFSG.Sporadic.Bridge.Suz.nonempty_mulEquiv
+  exact Finite.of_equiv _ e.toEquiv
+
+theorem three_le_localRank_Suz :
+    3 ≤ localRank 3 (CFSGIndex.sporadic .Suz).Group := by
+  obtain ⟨e⟩ := CFSG.Sporadic.Bridge.Suz.nonempty_mulEquiv
+  have h : localRank 3 NativeSporadic.Suz = localRank 3 (CFSGIndex.sporadic .Suz).Group :=
+    @localRank_eq_of_mulEquiv _ _ Units.instGroup _ _ _ e _ Nat.prime_three
+  have h3 := three_le_localRank_nativeSuz
+  omega
+
+end Suz
+
+section Ly
+
+theorem three_le_localRank_nativeLy :
+    3 ≤ localRank 3 NativeSporadic.Ly := by
+  obtain ⟨t, E, ht, hE, hc, hEt⟩ := OpsSpec.exists_of_w4Check (specP 5 111) lyW3 Certificates.certificate8090
+  exact le_localRank_of_commute_involution Nat.prime_three ht hE hc hEt
+
+instance finiteSporadicLy : Finite (CFSGIndex.sporadic .Ly).Group := by
+  obtain ⟨e⟩ := CFSG.Sporadic.Bridge.Ly.nonempty_mulEquiv
+  exact Finite.of_equiv _ e.toEquiv
+
+theorem three_le_localRank_Ly :
+    3 ≤ localRank 3 (CFSGIndex.sporadic .Ly).Group := by
+  obtain ⟨e⟩ := CFSG.Sporadic.Bridge.Ly.nonempty_mulEquiv
+  have h : localRank 3 NativeSporadic.Ly = localRank 3 (CFSGIndex.sporadic .Ly).Group :=
+    @localRank_eq_of_mulEquiv _ _ Units.instGroup _ _ _ e _ Nat.prime_three
+  have h3 := three_le_localRank_nativeLy
+  omega
+
+end Ly
+
+section HN
+
+theorem three_le_localRank_nativeHN :
+    3 ≤ localRank 3 NativeSporadic.HN :=
+  OpsSpec.le_localRank_three_of_v4Check (specP 5 133) hnV4 Certificates.certificate8091
+
+instance finiteSporadicHN : Finite (CFSGIndex.sporadic .HN).Group := by
+  obtain ⟨e⟩ := CFSG.Sporadic.Bridge.HN.nonempty_mulEquiv
+  exact Finite.of_equiv _ e.toEquiv
+
+theorem three_le_localRank_HN :
+    3 ≤ localRank 3 (CFSGIndex.sporadic .HN).Group := by
+  obtain ⟨e⟩ := CFSG.Sporadic.Bridge.HN.nonempty_mulEquiv
+  have h : localRank 3 NativeSporadic.HN = localRank 3 (CFSGIndex.sporadic .HN).Group :=
+    @localRank_eq_of_mulEquiv _ _ Units.instGroup _ _ _ e _ Nat.prime_three
+  have h3 := three_le_localRank_nativeHN
+  omega
+
+end HN
+
+section ON
+
+theorem three_le_localRank_nativeON :
+    3 ≤ localRank 3 NativeSporadic.ON :=
+  OpsSpec.le_localRank_three_of_v4Check (spec3 154) onV4 Certificates.certificate8092
+
+instance finiteSporadicONan : Finite (CFSGIndex.sporadic .ONan).Group := by
+  obtain ⟨e⟩ := CFSG.Sporadic.Bridge.ON.nonempty_mulEquiv
+  exact Finite.of_equiv _ e.toEquiv
+
+theorem three_le_localRank_ONan :
+    3 ≤ localRank 3 (CFSGIndex.sporadic .ONan).Group := by
+  obtain ⟨e⟩ := CFSG.Sporadic.Bridge.ON.nonempty_mulEquiv
+  have h : localRank 3 NativeSporadic.ON = localRank 3 (CFSGIndex.sporadic .ONan).Group :=
+    @localRank_eq_of_mulEquiv _ _ Units.instGroup _ _ _ e _ Nat.prime_three
+  have h3 := three_le_localRank_nativeON
+  omega
+
+end ON
+
+section Odd
+
+theorem three_le_localRank_of_mem_odd (s : SporadicName) (hs : s ∈ [.Ly, .Suz, .ONan, .HN])
+    [Finite (CFSGIndex.sporadic s).Group] :
+    3 ≤ localRank 3 (CFSGIndex.sporadic s).Group := by
+  simp only [List.mem_cons, List.not_mem_nil, or_false] at hs
+  rcases hs with rfl | rfl | rfl | rfl
+  · exact three_le_localRank_Ly
+  · exact three_le_localRank_Suz
+  · exact three_le_localRank_ONan
+  · exact three_le_localRank_HN
+
+end Odd
+
+end CFSG.RankThree.PartTwo.Census

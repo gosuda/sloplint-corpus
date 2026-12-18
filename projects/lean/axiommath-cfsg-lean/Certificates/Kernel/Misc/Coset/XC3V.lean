@@ -1,0 +1,13 @@
+module
+
+public import Certificates.Kernel.Misc.Coset.XC3VK0
+public import Certificates.Kernel.Misc.Coset.XC3VK1
+public import Certificates.Kernel.Misc.Coset.XC3VK2
+public import Certificates.Kernel.Misc.Coset.XC3VK3
+public import Certificates.Kernel.Misc.Coset.XC3VK4
+
+public section
+
+#kb_family_close "data/XC3V.json" 1758 15891411337695890883
+
+end

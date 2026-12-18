@@ -1,0 +1,46 @@
+module
+
+public import CFSG.GH74.Filter.Statements
+public import Certificates.Certificate3953
+public import CFSG.LocalAnalysis.SectionRank.Exceptional
+
+public section
+
+namespace CFSG.GH74.Filter.Lie
+
+open CFSG.Blueprint CFSG.Blueprint.Chevalley CFSG.SectionRank
+
+theorem not_gen4_of_untwistedModel_even
+    {G : Type} [Group G] [Finite G] {τ : Tag} {f : ℕ}
+    (W : SepWitness τ 5) (hW : W.check = true) (h : UntwistedChevalleyModel G τ (2 ^ f)) :
+    ¬ Gen4 G := by
+  obtain ⟨K, _, _, hK, ⟨e⟩⟩ := h
+  have : Fact (Nat.Prime 2) := ⟨Nat.prime_two⟩
+  have : CharP K 2 := charP_of_natCard_eq_pow hK
+  exact not_gen4_of_mulEquiv e.symm (not_gen4_of_mulEquiv (adjointQuotientEquiv τ K).symm
+    (SepWitness.not_gen4_adjointGroup hW le_rfl))
+
+end CFSG.GH74.Filter.Lie
+
+namespace CFSG.GH74.Filter
+
+open CFSG.GH74.Filter.Lie
+open CFSG.Blueprint CFSG.Blueprint.Chevalley CFSG.SectionRank
+
+theorem t_F4_even :
+    S_F4_even := fun _ _ _ _ h =>
+  not_gen4_of_untwistedModel_even witnessF4five CertificateChecks.Batch3953.witnessF4five_check_0 h.2
+
+theorem t_E6_even :
+    S_E6_even := fun _ _ _ _ h =>
+  not_gen4_of_untwistedModel_even witnessE6five CertificateChecks.Batch3953.witnessE6five_check_1 h.2
+
+theorem t_E7_even :
+    S_E7_even := fun _ _ _ _ h =>
+  not_gen4_of_untwistedModel_even witnessE7five CertificateChecks.Batch3953.witnessE7five_check_2 h.2
+
+theorem t_E8_even :
+    S_E8_even := fun _ _ _ _ h =>
+  not_gen4_of_untwistedModel_even witnessE8five CertificateChecks.Batch3953.witnessE8five_check_3 h.2
+
+end CFSG.GH74.Filter

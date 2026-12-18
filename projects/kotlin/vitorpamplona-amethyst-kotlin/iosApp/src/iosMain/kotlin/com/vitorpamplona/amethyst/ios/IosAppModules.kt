@@ -1,0 +1,1002 @@
+/*
+ * Copyright (c) 2025 Vitor Pamplona
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy of
+ * this software and associated documentation files (the "Software"), to deal in
+ * the Software without restriction, including without limitation the rights to use,
+ * copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the
+ * Software, and to permit persons to whom the Software is furnished to do so,
+ * subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+ * FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+ * COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN
+ * AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+ * WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+ */
+package com.vitorpamplona.amethyst.ios
+
+import com.vitorpamplona.agents.agentFile
+import com.vitorpamplona.amethyst.commons.account.AccountCacheState
+import com.vitorpamplona.amethyst.commons.account.AccountSessionHooks
+import com.vitorpamplona.amethyst.commons.account.AccountSessionManager
+import com.vitorpamplona.amethyst.commons.account.AccountState
+import com.vitorpamplona.amethyst.commons.account.EncryptedFileAccountStores
+import com.vitorpamplona.amethyst.commons.account.StoreAccountSessionStore
+import com.vitorpamplona.amethyst.commons.assistant.AssistantRuntime
+import com.vitorpamplona.amethyst.commons.browser.BrowserHistoryRegistry
+import com.vitorpamplona.amethyst.commons.browser.BrowserIconRegistry
+import com.vitorpamplona.amethyst.commons.browser.BrowserSitePermissionRegistry
+import com.vitorpamplona.amethyst.commons.cashu.DataStoreCashuCounterStore
+import com.vitorpamplona.amethyst.commons.connectedApps.DataStoreNostrSignerPermissionStore
+import com.vitorpamplona.amethyst.commons.connectedApps.nip46.DataStoreNip46ClientStore
+import com.vitorpamplona.amethyst.commons.cordn.SecretEncryptionCordnBlobCipher
+import com.vitorpamplona.amethyst.commons.domain.nip46.RemoteSignerAuthPrompts
+import com.vitorpamplona.amethyst.commons.favorites.FavoriteAppsRegistry
+import com.vitorpamplona.amethyst.commons.keystorage.KeyStoragePrompts
+import com.vitorpamplona.amethyst.commons.keystorage.SecureKeyStorage
+import com.vitorpamplona.amethyst.commons.keystorage.SecureKeyStorageVault
+import com.vitorpamplona.amethyst.commons.model.UiSettingsFlow
+import com.vitorpamplona.amethyst.commons.model.cache.AppLocalCacheHost
+import com.vitorpamplona.amethyst.commons.model.cache.LocalCache
+import com.vitorpamplona.amethyst.commons.model.cache.MemoryTrimmingService
+import com.vitorpamplona.amethyst.commons.model.cache.attachShell
+import com.vitorpamplona.amethyst.commons.model.dock.DockLayoutPreferences
+import com.vitorpamplona.amethyst.commons.model.localRelays.keepLocalRelaysSynced
+import com.vitorpamplona.amethyst.commons.model.marmot.MarmotGroupNotifier
+import com.vitorpamplona.amethyst.commons.model.nip03Timestamp.BitcoinExplorerEndpoint
+import com.vitorpamplona.amethyst.commons.model.nip03Timestamp.TorAwareKtorOtsResolverBuilder
+import com.vitorpamplona.amethyst.commons.model.nip46Signer.Nip46ConsentPrompter
+import com.vitorpamplona.amethyst.commons.model.payments.InAppWallets
+import com.vitorpamplona.amethyst.commons.model.preferences.AppPreferenceStores
+import com.vitorpamplona.amethyst.commons.model.preferences.DrawerSectionCollapsePreferences
+import com.vitorpamplona.amethyst.commons.model.preferences.NamecoinSettingsStore
+import com.vitorpamplona.amethyst.commons.model.preferences.OtsSettingsStore
+import com.vitorpamplona.amethyst.commons.model.preferences.PaneWidthPreferences
+import com.vitorpamplona.amethyst.commons.model.preferences.TorSettingsStore
+import com.vitorpamplona.amethyst.commons.model.preferences.UiSettingsStore
+import com.vitorpamplona.amethyst.commons.napplet.permissions.DataStoreNappletPermissionStore
+import com.vitorpamplona.amethyst.commons.napplet.permissions.NappletPermissionLedger
+import com.vitorpamplona.amethyst.commons.privacylock.DataStorePrivacyLockSettings
+import com.vitorpamplona.amethyst.commons.relayClient.BlockedRelayFilteringClient
+import com.vitorpamplona.amethyst.commons.relayClient.CacheClientConnector
+import com.vitorpamplona.amethyst.commons.relayClient.LocalRelayCopyClient
+import com.vitorpamplona.amethyst.commons.relayClient.RelayProxyClientConnector
+import com.vitorpamplona.amethyst.commons.relayClient.auth.AuthCoordinator
+import com.vitorpamplona.amethyst.commons.relayClient.diagnostics.RelayRouteLogger
+import com.vitorpamplona.amethyst.commons.relayClient.diagnostics.relayFrameDecoder
+import com.vitorpamplona.amethyst.commons.relayClient.reqCommand.RelaySubscriptionsCoordinator
+import com.vitorpamplona.amethyst.commons.relays.health.TorCircuitHealthTracker
+import com.vitorpamplona.amethyst.commons.relays.nip11RelayInfo.Nip11CachedRetriever
+import com.vitorpamplona.amethyst.commons.scheduledposts.ScheduledPostStore
+import com.vitorpamplona.amethyst.commons.service.connectivity.ConnectivityStatus
+import com.vitorpamplona.amethyst.commons.service.connectivity.IosConnectivity
+import com.vitorpamplona.amethyst.commons.service.connectivity.networkIdentityChanges
+import com.vitorpamplona.amethyst.commons.service.http.ConnectException
+import com.vitorpamplona.amethyst.commons.service.http.DualKtorClients
+import com.vitorpamplona.amethyst.commons.service.http.EOFException
+import com.vitorpamplona.amethyst.commons.service.http.EncryptionKeyCache
+import com.vitorpamplona.amethyst.commons.service.http.KtorEsploraTransport
+import com.vitorpamplona.amethyst.commons.service.http.KtorLnurlTransport
+import com.vitorpamplona.amethyst.commons.service.http.KtorMintTransport
+import com.vitorpamplona.amethyst.commons.service.http.KtorNip05Fetcher
+import com.vitorpamplona.amethyst.commons.service.http.KtorWebSocket
+import com.vitorpamplona.amethyst.commons.service.http.LoopbackProbe
+import com.vitorpamplona.amethyst.commons.service.http.RoleBasedKtorClients
+import com.vitorpamplona.amethyst.commons.service.http.SSLHandshakeException
+import com.vitorpamplona.amethyst.commons.service.http.SocketException
+import com.vitorpamplona.amethyst.commons.service.http.SocketTimeoutException
+import com.vitorpamplona.amethyst.commons.service.http.UnknownHostException
+import com.vitorpamplona.amethyst.commons.service.http.darwinHttpClient
+import com.vitorpamplona.amethyst.commons.service.lnurl.HttpLnurlEndpointResolver
+import com.vitorpamplona.amethyst.commons.service.pow.PoWPublishQueue
+import com.vitorpamplona.amethyst.commons.service.pow.platformMinerWorkers
+import com.vitorpamplona.amethyst.commons.service.upload.KtorBlossomClient
+import com.vitorpamplona.amethyst.commons.service.upload.blossom.BlossomMirrorQueue
+import com.vitorpamplona.amethyst.commons.service.uploads.nip96.Nip96Client
+import com.vitorpamplona.amethyst.commons.state.UiSettingsState
+import com.vitorpamplona.amethyst.commons.tor.AccountsTorStateConnector
+import com.vitorpamplona.amethyst.commons.tor.TorManager
+import com.vitorpamplona.amethyst.commons.tor.TorRelayState
+import com.vitorpamplona.amethyst.commons.tor.TorService
+import com.vitorpamplona.amethyst.commons.tor.TorSettings
+import com.vitorpamplona.amethyst.commons.tor.redialTorRelays
+import com.vitorpamplona.amethyst.commons.tor.socksReplyMessage
+import com.vitorpamplona.amethyst.commons.tor.supportedOn
+import com.vitorpamplona.amethyst.commons.tor.torRelayDemand
+import com.vitorpamplona.amethyst.commons.ui.components.animated.AnimatedImageFetcher
+import com.vitorpamplona.amethyst.commons.util.isDebug
+import com.vitorpamplona.amethyst.commons.viewmodels.NestNetworkChangeBus
+import com.vitorpamplona.amethyst.commons.wot.network.checkPeriodically
+import com.vitorpamplona.amethyst.ios.calendar.IosCalendarReminders
+import com.vitorpamplona.amethyst.ios.call.IosCallCoordinator
+import com.vitorpamplona.amethyst.ios.call.IosWebRtc
+import com.vitorpamplona.amethyst.ios.napplet.IosNappletHost
+import com.vitorpamplona.amethyst.ios.napplet.IosNappletStores
+import com.vitorpamplona.amethyst.ios.napplet.IosNappletWebEngine
+import com.vitorpamplona.amethyst.ios.nests.IosNestRoomCoordinator
+import com.vitorpamplona.amethyst.ios.playback.IosPlaybackPlatform
+import com.vitorpamplona.amethyst.ios.playback.NowPlaying
+import com.vitorpamplona.amethyst.ios.playback.cache.IosVideoCache
+import com.vitorpamplona.amethyst.ios.tor.IosArti
+import com.vitorpamplona.quartz.nip01Core.core.HexKey
+import com.vitorpamplona.quartz.nip01Core.relay.client.INostrClient
+import com.vitorpamplona.quartz.nip01Core.relay.client.NostrClient
+import com.vitorpamplona.quartz.nip01Core.relay.client.accessories.RelayOfflineTracker
+import com.vitorpamplona.quartz.nip01Core.relay.client.stats.RelayStats
+import com.vitorpamplona.quartz.nip01Core.relay.normalizer.NormalizedRelayUrl
+import com.vitorpamplona.quartz.nip03Timestamp.BitcoinExplorerUrls
+import com.vitorpamplona.quartz.nip03Timestamp.ots.OtsBlockHeightCache
+import com.vitorpamplona.quartz.nip05DnsIdentifiers.Nip05Client
+import com.vitorpamplona.quartz.nip05DnsIdentifiers.namecoin.ElectrumXClient
+import com.vitorpamplona.quartz.nip46RemoteSigner.BunkerClientMetadata
+import com.vitorpamplona.quartz.nipBCOnchainZaps.chain.CachingOnchainBackend
+import com.vitorpamplona.quartz.nipBCOnchainZaps.chain.EsploraClient
+import com.vitorpamplona.quartz.utils.Log
+import io.ktor.client.HttpClient
+import io.ktor.client.engine.darwin.DarwinHttpRequestException
+import io.ktor.client.request.get
+import io.ktor.client.statement.bodyAsBytes
+import io.ktor.http.Url
+import io.ktor.http.isSuccess
+import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.IO
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.launchIn
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import okio.FileSystem
+import okio.Path
+import okio.Path.Companion.toPath
+import platform.Foundation.NSCachesDirectory
+import platform.Foundation.NSOSStatusErrorDomain
+import platform.Foundation.NSPOSIXErrorDomain
+import platform.Foundation.NSSearchPathForDirectoriesInDomains
+import platform.Foundation.NSTemporaryDirectory
+import platform.Foundation.NSURLErrorBadServerResponse
+import platform.Foundation.NSURLErrorCannotConnectToHost
+import platform.Foundation.NSURLErrorCannotFindHost
+import platform.Foundation.NSURLErrorClientCertificateRequired
+import platform.Foundation.NSURLErrorDNSLookupFailed
+import platform.Foundation.NSURLErrorDomain
+import platform.Foundation.NSURLErrorNetworkConnectionLost
+import platform.Foundation.NSURLErrorSecureConnectionFailed
+import platform.Foundation.NSURLErrorTimedOut
+import platform.Foundation.NSUserDomainMask
+import platform.posix.ECONNREFUSED
+import platform.posix.ECONNRESET
+import platform.posix.ENOTCONN
+import platform.posix.EPIPE
+import platform.posix.EPROTO
+import platform.posix.ETIMEDOUT
+import kotlin.concurrent.atomics.AtomicBoolean
+import kotlin.concurrent.atomics.ExperimentalAtomicApi
+import kotlin.coroutines.cancellation.CancellationException
+import kotlin.native.runtime.GC
+import kotlin.native.runtime.NativeRuntimeApi
+import kotlin.time.Duration.Companion.minutes
+import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TimeSource
+
+/**
+ * The iOS service graph: the same shared classes Android's `AppModules` and the desktop's
+ * `DesktopAppModules` wire, with the iOS transports (Ktor on NSURLSession, the Keychain).
+ *
+ * Walking-skeleton scope (plans/2026-10-09-ios-app.md, B0): enough for a read-only `npub` login and
+ * the feeds. What is not wired yet throws or stays off, and each such spot names the plan step that
+ * fills it. This class is meant to shrink, not grow: A3b moves the wiring all three front ends
+ * share into `commons`, and this file then keeps only what is iOS's own.
+ */
+class IosAppModules(
+    val appVersion: String,
+) {
+    val appAgent = "Amethyst-iOS/$appVersion"
+
+    private val exceptionHandler =
+        CoroutineExceptionHandler { _, throwable ->
+            Log.e("IosAppModules", "Uncaught exception in the app scope", throwable)
+        }
+
+    val applicationIOScope = CoroutineScope(Dispatchers.IO + SupervisorJob() + exceptionHandler)
+
+    /** Application Support: kept across launches and in backups, hidden from the Files app. */
+    val filesPath: Path = appFilesPath()
+
+    val appStores = AppPreferenceStores(rootFilesDir = { filesPath })
+
+    /** The Amethyst assistant: one conversation on the user's own AI key, as on Android (no agent program runs here). */
+    val assistant by lazy { AssistantRuntime(agentFile((filesPath / ASSISTANT_FOLDER).toString()), filesPath / ASSISTANT_SESSIONS_FOLDER) }
+
+    private val sharedSettingsStore get() = appStores.sharedSettings()
+
+    /** The UI preferences, read before the first frame so the theme and language do not blink. */
+    val uiPrefs: UiSettingsFlow =
+        // The system's glass tab bar is iOS's own look: on until the user turns it off. Older iOS
+        // has no glass bar, and the setting does nothing there.
+        UiSettingsFlow.build(
+            runBlocking { UiSettingsStore(sharedSettingsStore, nativeBottomBarByDefault = true).load() }
+                ?: UiSettingsFlow().toSettings().copy(nativeBottomBar = true),
+        )
+
+    // Saved as they change, as the desktop app does: without this, every UI setting (theme,
+    // language, the tab bar style) went back to its default when the app restarted.
+    @OptIn(FlowPreview::class)
+    private val uiPrefsSaving =
+        uiPrefs.propertyWatchFlow
+            .debounce(UI_PREFS_SAVE_DEBOUNCE_MS)
+            .distinctUntilChanged()
+            .onEach { UiSettingsStore(sharedSettingsStore).save(it) }
+            .launchIn(applicationIOScope)
+
+    /** The privacy lock's settings, read before the first frame so a locked app never shows its content. */
+    val privacyLockSettings: DataStorePrivacyLockSettings =
+        runBlocking {
+            DataStorePrivacyLockSettings(DataStorePrivacyLockSettings.load(sharedSettingsStore), sharedSettingsStore, applicationIOScope)
+        }
+
+    // Tor settings, read before anything connects (as Android's blocking load does), so nothing
+    // dials before the routing is known. A fresh install gets TorSettings()'s defaults: the built-in
+    // Tor, with onion, DM and new relays through it. A build without Arti (Kotlin compiled off a
+    // Mac, never an app) keeps Tor off: there is no engine to route through. "External" (Orbot's
+    // SOCKS port) does not exist here, since Orbot on iOS is a VPN, so a stored one runs the built-in
+    // Tor instead of nothing (TorType.supportedOn says why not OFF); IosAppPlatform hides the choice.
+    val torPrefs: TorSettingsStore =
+        TorSettingsStore(
+            (runBlocking { TorSettingsStore.torPreferences(sharedSettingsStore) } ?: TorSettings())
+                .supportedOn(hasInternalTor = IosArti.AVAILABLE, hasExternalTor = false),
+            sharedSettingsStore,
+            applicationIOScope,
+        )
+
+    // The built-in Tor: the shared lifecycle (TorService, TorManager) over Arti's C ABI, the same
+    // engine and watchdogs Android runs (plans/2026-11-25-ios-tor.md, B12d). Arti keeps its state in
+    // Application Support/amethyst/arti. TorManager starts it while its status is collected: the
+    // relay pool's Tor route and the drawer's Tor icon do (IosAppRoot.AppEffects). The listener probe
+    // is what lets a return from suspension find a reclaimed SOCKS listener (appLifecycle below).
+    // Arti's directory is kept out of backups (ArtiCinteropBridge.initialize).
+    private val torService =
+        TorService(
+            engine = IosArti.bridge,
+            dataDir = filesPath / "arti",
+            fileSystem = FileSystem.SYSTEM,
+            scope = applicationIOScope,
+            listenerProbe = { port -> LoopbackProbe.isSocks5Listening(port) },
+        )
+    val torManager = TorManager(torPrefs, torService, applicationIOScope)
+
+    // The default network, from NWPathMonitor: what Android reads from ConnectivityManager. Its
+    // metered flag drives the "on mobile data" media choices, and a move to another network
+    // re-initializes Tor, as on Android (the old network's guards and circuits are dead).
+    val connectivity = IosConnectivity(applicationIOScope)
+
+    init {
+        applicationIOScope.launch {
+            connectivity.status
+                .networkIdentityChanges()
+                .collect {
+                    Log.i("IosAppModules") { "Network changed (id $it): re-initializing Tor" }
+                    torManager.onNetworkChange()
+                    // An audio room's QUIC session sits on the old network's socket: recycle it now
+                    // rather than after its idle timeout, as Android's NestForegroundService does.
+                    NestNetworkChangeBus.publish()
+                }
+        }
+    }
+
+    // Which relays go through Tor: the user's settings plus each account's relay lists
+    // (accountsTorStateConnector below), as on Android.
+    val torRelayState = TorRelayState(torPrefs.value, applicationIOScope)
+
+    val namecoinPrefs by lazy { NamecoinSettingsStore(sharedSettingsStore, applicationIOScope) }
+    val otsPrefs by lazy { OtsSettingsStore(sharedSettingsStore, runBlocking { OtsSettingsStore.load(sharedSettingsStore) }) }
+    val drawerSectionCollapsePrefs = DrawerSectionCollapsePreferences(sharedSettingsStore, applicationIOScope)
+    val paneWidthPrefs = PaneWidthPreferences(sharedSettingsStore, applicationIOScope)
+    val dockLayoutPrefs = DockLayoutPreferences(sharedSettingsStore, applicationIOScope)
+
+    val uiState = UiSettingsState(uiPrefs, connectivity.isMobileOrFalse, applicationIOScope)
+
+    val keyCache = EncryptionKeyCache()
+
+    /**
+     * Every HTTP and WebSocket connection the app makes, on NSURLSession: a direct client, and a
+     * client through Tor's SOCKS port that is rebuilt when the port moves. A Tor-routed request
+     * while Tor has no port fails instead of going direct (DualKtorClients). Nothing gets a client
+     * except through a role below or the relay builder, so no path can skip the Tor decision.
+     */
+    val httpClients =
+        DualKtorClients(
+            proxyPort = torManager.activePortOrNull,
+            sessionBypass = torManager.sessionBypass,
+            scope = applicationIOScope,
+            build = ::darwinHttpClient,
+            listenerGeneration = torManager.listenerRestarts,
+        )
+
+    /** Each role's client (images, video, previews, money, NIP-05, uploads), by the shared Tor table. */
+    val roleBasedHttpClientBuilder = RoleBasedKtorClients(httpClients, torPrefs.value)
+
+    val namecoinRoutePolicy by lazy {
+        IosNamecoinRoutePolicy(
+            useTor = { server -> roleBasedHttpClientBuilder.torRouting.shouldUseTorForNIP05("https://${server.host}") },
+            socksPort = { torManager.activePortOrNull.value },
+            sessionBypass = { torManager.sessionBypass.value },
+        )
+    }
+
+    @Suppress("DEPRECATION") // Quartz 2.x's dynamic pin store backs the existing shared settings UI.
+    val namecoinElectrumXClient by lazy {
+        ElectrumXClient(routeProvider = namecoinRoutePolicy).also { client ->
+            applicationIOScope.launch {
+                try {
+                    client.setDynamicCerts(namecoinPrefs.loadPinnedCerts())
+                } catch (e: Exception) {
+                    if (e is CancellationException) throw e
+                    Log.w("IosAppModules", "Could not load the pinned Namecoin certificates", e)
+                }
+            }
+        }
+    }
+
+    val namecoinServices by lazy {
+        IosNamecoinServices(
+            settings = { namecoinPrefs.current },
+            electrumXClient = namecoinElectrumXClient,
+            useTor = { roleBasedHttpClientBuilder.torRouting.shouldUseTorForNIP05(ELECTRUMX_PROBE_URL) },
+            testServer = { server -> namecoinElectrumXClient.testServer(server) },
+            pinCertificate = { pem ->
+                // The shared store, as on Android (NamecoinServices.addPinnedCert); per-server pins
+                // replace it before quartz 3.0.
+                @Suppress("DEPRECATION")
+                namecoinElectrumXClient.addPinnedCert(pem)
+            },
+        )
+    }
+
+    // Apple's socket offers permessage-deflate and drops the connection with EPROTO when a relay
+    // breaks the extension's rules (nostr.mom sets RSV1 on continuation frames). Such a relay is
+    // dialed again without compression.
+    val websocketBuilder =
+        KtorWebSocket.Builder(
+            httpClient = { url -> httpClients.get(torRelayState.shouldUseTorForRelay(url)) },
+            scope = applicationIOScope,
+            compression = KtorWebSocket.Compression(isFailure = ::isDarwinProtocolError),
+            // Don't dial Tor-routed relays until Tor can carry them, as Android's builder does:
+            // a bootstrap would otherwise meet the whole Tor-routed set with doomed dials.
+            // RelayProxyClientConnector dials them the moment Tor is up. A session bypass ("use a
+            // regular connection") sends them direct, so they may dial then.
+            // NSURLSession reports a Tor refusal as -1000 "bad URL"; Arti's log has the SOCKS reply,
+            // which becomes the SocketException Java's SOCKS client gives OkHttp on Android, so a
+            // dead domain is parked for minutes there and here alike.
+            // A relay that answered the upgrade with HTTP (403, 502, a Cloudflare page) is parked
+            // for minutes on Android, where OkHttp hands the relay client its status; NSURLSession
+            // only says the handshake failed (-1011), so it is reported with status 0 ("refused,
+            // status unknown") to get the same treatment.
+            refusedStatus = { e -> if (isDarwinWebSocketHandshakeRefusal(e)) UNKNOWN_REFUSAL_STATUS else null },
+            // NSURLSession's errors are renamed to what OkHttp raises for the same event (TLS
+            // alert -> SSLHandshakeException, a hang-up -> EOFException), so the backoff and the
+            // diagnostics treat a relay the same on both.
+            explainFailure = { url, e ->
+                val torReason =
+                    if (torRelayState.shouldUseTorForRelay(url)) {
+                        val address = Url(url.url)
+                        torService.connectFailures.explain(address.host, address.port)?.let { SocketException(socksReplyMessage(it.socksReply)) }
+                    } else {
+                        null
+                    }
+                torReason ?: jvmNamedFailure(url, e)
+            },
+            canDial = { url ->
+                !torRelayState.shouldUseTorForRelay(url) || torManager.isTorReady() || torManager.sessionBypass.value
+            },
+        )
+
+    /**
+     * Every Blossom call (uploads, mirrors, the blob manager's list and delete, reports, Cordn's
+     * migration blobs) over the upload role: one client serves every server, picking each request's
+     * route by its URL.
+     */
+    val blossom by lazy { KtorBlossomClient(roleBasedHttpClientBuilder::ktorClientForUploads) }
+
+    /** Blossom uploads over the upload role; re-encoded pictures wait in the temp folder until they go up. */
+    val mediaUploader by lazy {
+        IosMediaUploader(
+            blossom = blossom,
+            nip96 = Nip96Client(KtorNip96Transport(roleBasedHttpClientBuilder::ktorClientForUploads)),
+            tempDir = (NSTemporaryDirectory().toPath() / "uploads"),
+        )
+    }
+
+    /** A file's bytes over [client], or null when it can't be fetched. */
+    private suspend fun downloadBytes(
+        url: String,
+        client: HttpClient,
+    ): ByteArray? =
+        try {
+            val response = client.get(url)
+            if (response.status.isSuccess()) response.bodyAsBytes() else null
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w("IosAppModules", "Download of $url failed", e)
+            null
+        }
+
+    /** An image's bytes over the image role: encrypted pictures, animated images, artwork. */
+    suspend fun downloadImageBytes(url: String): ByteArray? = downloadBytes(url, roleBasedHttpClientBuilder.ktorClientForImage(url))
+
+    /** A video's or its captions' bytes over the video role: encrypted and saved videos, captions. */
+    suspend fun downloadVideoBytes(url: String): ByteArray? = downloadBytes(url, roleBasedHttpClientBuilder.ktorClientForVideo(url))
+
+    /** Voice and video calls: WebRTC media and CallKit around each account's call manager. */
+    val calls by lazy { IosCallCoordinator(IosWebRtc) }
+
+    /** The audio room the user is in (NIP-53 nests): its audio session and its screen over the app. */
+    val nestRooms by lazy { IosNestRoomCoordinator(roleBasedHttpClientBuilder, appAgent, applicationIOScope) }
+
+    /** The shared player's iOS half. */
+    val playbackPlatform by lazy {
+        NowPlaying.artworkLoader = ::downloadImageBytes
+        IosMediaSaver.install(keyCache, downloadImage = ::downloadImageBytes, downloadVideo = ::downloadVideoBytes, cachedImage = IosImageLoaderSetup::cachedBytes)
+        IosVideoCache.install(
+            httpClient = roleBasedHttpClientBuilder::ktorClientForVideo,
+            requiresTor = roleBasedHttpClientBuilder::shouldUseTorForVideo,
+            torStreamClient = roleBasedHttpClientBuilder::ktorClientForTorVideoStream,
+        )
+        IosPlaybackPlatform(download = ::downloadVideoBytes, keyCache = keyCache)
+    }
+
+    val nip05Client by lazy {
+        Nip05Client(
+            fetcher = KtorNip05Fetcher(roleBasedHttpClientBuilder::ktorClientForNip05),
+            namecoinResolverBuilder = { namecoinServices.resolver },
+        )
+    }
+
+    val lnurlTransport = KtorLnurlTransport(roleBasedHttpClientBuilder::ktorClientForMoney)
+
+    // Images load over the image role, each URL's client picked per request. The Caches folder is
+    // the one iOS may purge.
+    init {
+        IosImageLoaderSetup.setup(
+            httpClient = roleBasedHttpClientBuilder::ktorClientForImage,
+            keyCache = keyCache,
+            download = ::downloadImageBytes,
+            cacheDir = (NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, true).first() as String).toPath() / "images",
+        )
+        // GIFs and animated WebPs play through the shared Skia player, which fetches them itself.
+        AnimatedImageFetcher.installed = IosAnimatedImageFetcher(keyCache, ::downloadImageBytes)
+    }
+
+    val cache: LocalCache = LocalCache
+
+    /**
+     * The relays' NIP-11 documents, each fetched over the relay's own route (Tor when the relay
+     * goes through Tor), as Android and the desktop fetch them: the relay screens, relay-signed
+     * NIP-29 groups and the signer-traffic check all read it through the cache's host.
+     */
+    val nip11Cache by lazy {
+        Nip11CachedRetriever { relay: NormalizedRelayUrl -> httpClients.get(torRelayState.shouldUseTorForRelay(relay)) }
+    }
+
+    // The cache's host and zap-receipt check, installed before any event arrives, as on Android and
+    // the desktop: relay identities from NIP-11, NIP-95 files on disk, relay stats, and NIP-57
+    // Appendix F receipts checked against the recipient's LNURL provider over the money role.
+    init {
+        cache.attachShell(
+            host =
+                AppLocalCacheHost(
+                    scopeOf = { applicationIOScope },
+                    isDebug = isDebug,
+                    nip95Directory = { filesPath / "nip95" },
+                    relayStatsOf = { relayStats },
+                    nip11Of = { nip11Cache },
+                ),
+            lnurlEndpointResolver = HttpLnurlEndpointResolver(lnurlTransport),
+        )
+    }
+
+    // The on-chain wallet and on-chain zaps read the chain through the explorer OpenTimestamps uses
+    // (OTS settings), as on Android and the desktop: mempool.space when money goes through Tor,
+    // blockstream.info when it does not, over the money role.
+    init {
+        cache.onchainBackend =
+            CachingOnchainBackend(
+                EsploraClient(
+                    baseUrl = {
+                        BitcoinExplorerEndpoint.resolveNormalized(
+                            customExplorerUrl = otsPrefs.current.normalizedUrl(),
+                            usingTor = roleBasedHttpClientBuilder.shouldUseTorForMoneyOperations(BitcoinExplorerUrls.MEMPOOL),
+                        )
+                    },
+                    transport = KtorEsploraTransport(roleBasedHttpClientBuilder::ktorClientForMoney),
+                ),
+            )
+    }
+
+    // The relay pool. The active account's blocked relays (kind 10006) are subtracted here, once.
+    // Every publish also reaches the active account's local relays, and every event new to the
+    // cache is copied to them (LocalRelayCopyClient); the EOSE managers add them to their REQs.
+    val client: INostrClient =
+        LocalRelayCopyClient(
+            BlockedRelayFilteringClient(
+                NostrClient(websocketBuilder, applicationIOScope, relayFrameDecoder()),
+                blockedRelays = {
+                    sessionManager
+                        .loggedInAccount()
+                        ?.blockedRelayList
+                        ?.flow
+                        ?.value ?: emptySet()
+                },
+            ),
+            provider = {
+                sessionManager
+                    .loggedInAccount()
+                    ?.localRelayList
+                    ?.flow
+                    ?.value ?: emptySet()
+            },
+            scope = applicationIOScope,
+        )
+
+    // Feeds every event the relays send into the cache, as on Android and the desktop.
+    val cacheClientConnector = CacheClientConnector(client, cache)
+
+    // Self-heals the "Tor up but every circuit dead" state the lifecycle watchdogs can't see, as
+    // on Android: enough Tor-routed relay failures with no success restart Arti.
+    val torCircuitHealthTracker =
+        TorCircuitHealthTracker(
+            client = client,
+            isTorRouted = { torRelayState.shouldUseTorForRelay(it) },
+            isTorActive = { torManager.isTorReady() },
+            isConnectivityActive = { connectivity.status.value is ConnectivityStatus.Active },
+            // iOS suspends a backgrounded app, and its sockets with it.
+            isNetworkAllowed = { appLifecycle.isForeground.value },
+            onCircuitsDead = { torManager.onTorCircuitsDead() },
+        ).also { it.register() }
+
+    // Sleeps Arti while no Tor-routed relay needs it, and after a circuit rotation dials at once the
+    // Tor-routed relays that went down on the dead circuits, as on Android and the desktop. There
+    // is no keep-alive signal: iOS suspends a backgrounded app instead of running it in a service.
+    // NSURLSession keeps no pool for us to evict.
+    init {
+        torManager.useTorDemand(torRelayDemand(client, torRelayState.flow))
+        applicationIOScope.launch {
+            torManager.circuitRotations.drop(1).collect {
+                client.redialTorRelays(torRelayState.flow.value)
+            }
+        }
+    }
+
+    // Re-dials the relays whose route changed (Tor's port, a Tor setting, a relay moving between
+    // classifications) and connects the pool while the app is on screen. Collected by
+    // IosAppRoot.AppEffects, which is also what keeps Tor running.
+    val relayProxyClientConnector =
+        RelayProxyClientConnector(
+            torEvaluator = torRelayState.flow,
+            torConnection = httpClients.torRoute,
+            clearConnection = httpClients.directRoute,
+            connectivityStatus = connectivity.status,
+            torBootstrapped = torManager.status.map { it.isFullyBootstrapped },
+            client = client,
+            scope = applicationIOScope,
+        )
+
+    // One DEBUG line per relay dial with its route (tor:<port>, direct, bypass) and its outcome, to
+    // compare against Android's from the logs.
+    val relayRouteLogger =
+        RelayRouteLogger(client) { url ->
+            when {
+                !torRelayState.shouldUseTorForRelay(url) -> "direct"
+                torManager.sessionBypass.value -> "bypass"
+                else -> httpClients.currentProxyPort()?.let { "tor:$it" } ?: "tor (no port: refused)"
+            }
+        }.also { it.register() }
+
+    /**
+     * UIApplication's background and foreground, bridged into the shared Tor lifecycle. iOS
+     * suspends a backgrounded app and may reclaim its listening sockets meanwhile, so on the way back
+     * Tor's SOCKS listener and the media relay are checked and bound again if they died
+     * (TorManager.onReturnToForeground), and so are the napplet stores' SOCKS routers. The relay pool redials what dropped on its own
+     * (RedialRelaysOnReturn), and a network that changed meanwhile arrives through [connectivity].
+     */
+    val appLifecycle =
+        IosAppLifecycle(
+            onReturnToForeground = {
+                torManager.onReturnToForeground()
+                applicationIOScope.launch { IosVideoCache.recheckRelay() }
+                // The napplet stores' SOCKS routers listen on loopback too.
+                if (nappletHostLazy.isInitialized()) applicationIOScope.launch(Dispatchers.Main) { nappletHost.stores.recheckRouters() }
+            },
+        ).also { it.start() }
+
+    // Created with the client, not on first use, so it counts every connection attempt (see the
+    // desktop's AppModules).
+    val relayStats = RelayStats(client)
+
+    val authCoordinator = AuthCoordinator(client, applicationIOScope)
+
+    val failureTracker = RelayOfflineTracker(client)
+
+    val sources: RelaySubscriptionsCoordinator =
+        RelaySubscriptionsCoordinator(cache, client, authCoordinator.receiver, failureTracker, applicationIOScope)
+
+    val signerPermissionStore by lazy { DataStoreNostrSignerPermissionStore(appStores) }
+
+    val nip46ClientStore by lazy { DataStoreNip46ClientStore(appStores.getDataStore(DataStoreNip46ClientStore.FILE_NAME)) }
+
+    val favoriteApps by lazy { FavoriteAppsRegistry(appStores.getDataStore(FavoriteAppsRegistry.FILE_NAME), applicationIOScope).also { it.init() } }
+
+    val browserHistory by lazy { BrowserHistoryRegistry(appStores.getDataStore(BrowserHistoryRegistry.FILE_NAME), applicationIOScope).also { it.init() } }
+
+    val browserIcons by lazy { BrowserIconRegistry({ filesPath / BrowserIconRegistry.DIR }, applicationIOScope).also { it.init() } }
+
+    /** The in-app browser's camera / microphone answers per origin (shown on the Connected Apps screen). */
+    val browserSitePermissions by lazy {
+        BrowserSitePermissionRegistry(applicationIOScope).also { it.attach(appStores.getDataStore(BrowserSitePermissionRegistry.FILE_NAME)) }
+    }
+
+    val nappletPermissionLedger by lazy {
+        val accountScope = { sessionManager.loggedInAccount()?.pubKey ?: "" }
+        NappletPermissionLedger(DataStoreNappletPermissionStore(appStores.getDataStore("napplet_permissions"), accountScope), accountScope)
+    }
+
+    /** Napplets' and nSites' brokers, consent, network choices and blob cache. Built when one first opens. */
+    private val nappletHostLazy = lazy { IosNappletHost(this) }
+    val nappletHost by nappletHostLazy
+
+    init {
+        // At every start, before any napplet opens (and whether or not one does this run): the stores
+        // a logout could only wipe because a web view still held them go now, and the request filters
+        // a crash left in WebKit's rule store with them.
+        applicationIOScope.launch(Dispatchers.Main) {
+            IosNappletWebEngine.sweepContentRules()
+            IosNappletStores.removePendingStores()
+        }
+    }
+
+    // Scheduled posts are hidden on iOS (B13). AppServices needs a store, so it exists and stays empty:
+    // IosAccountViewModelHost does not expose it, which hides scheduling in the composer, and
+    // IosAppRoot withdraws the scheduled-posts screen. Nothing publishes from it.
+    val scheduledPostStore = ScheduledPostStore(filesPath / "scheduled_posts.json")
+
+    val powPublishQueue by lazy {
+        PoWPublishQueue(scope = applicationIOScope, maxConcurrent = 1, minerThreads = platformMinerWorkers())
+    }
+
+    val blossomMirrorQueue by lazy {
+        BlossomMirrorQueue(scope = applicationIOScope, clientFor = { blossom })
+    }
+
+    /** OpenTimestamps: calendars and the block explorer over the money role, Tor-aware as on Android. */
+    val otsResolverBuilder by lazy {
+        TorAwareKtorOtsResolverBuilder(
+            client = roleBasedHttpClientBuilder::ktorClientForMoney,
+            isTorActive = roleBasedHttpClientBuilder::shouldUseTorForMoneyOperations,
+            cache = OtsBlockHeightCache(),
+            customExplorerUrl = { otsPrefs.current.normalizedUrl() },
+        )
+    }
+
+    /** What key storage asks the user. */
+    private val keyPrompts = KeyStoragePrompts()
+
+    /** Private keys in the Keychain, on this device only. */
+    private val keyStorage = SecureKeyStorage.create()
+
+    private fun cashuCountersFor(npub: String) = DataStoreCashuCounterStore(appStores.getDataStore("cashu_$npub"))
+
+    val sessionStore =
+        StoreAccountSessionStore(
+            rootFilesDir = { filesPath },
+            appStores = appStores,
+            keyVault = SecureKeyStorageVault(keyStorage),
+            scope = applicationIOScope,
+            cashuCounters = ::cashuCountersFor,
+            keyPrompts = keyPrompts,
+        )
+
+    /** Core Location as geohashes, listening only while the app is on screen and allowed to. */
+    val deviceLocation by lazy { iosDeviceLocation(applicationIOScope, appLifecycle.isForeground) }
+
+    val remoteSignerAuthPrompts = RemoteSignerAuthPrompts()
+
+    // The payment rails resolve their default source outside a composition, where
+    // IosAppPlatform.offersInAppWallets is not reachable: the same build fact, headless.
+    init {
+        InAppWallets.offered = IosBuildInfo.IN_APP_WALLETS
+    }
+
+    val accountsCache =
+        AccountCacheState(
+            geolocationFlow = { deviceLocation.geohashStateFlow },
+            nwcFilterAssembler = { sources.nwc },
+            cashuMintDirectoryFilterAssembler = { sources.cashuMintDirectory },
+            cashuMintTransport = KtorMintTransport(roleBasedHttpClientBuilder::ktorClientForMoney),
+            // NIP-55 signer apps are Android's.
+            externalSignerFactory = { _, _ -> null },
+            cordnBlobCipher = { SecretEncryptionCordnBlobCipher() },
+            otsResolverBuilder = { otsResolverBuilder.build() },
+            cache = cache,
+            client = client,
+            appVersion = appVersion,
+            encryptionKeyCache = keyCache,
+            saveSettings = { sessionStore.saveAccountSettings(it) },
+            marmotNotifier = { MarmotGroupNotifier.None },
+            // Serving other apps as a NIP-46 bunker comes with B8.
+            nip46Consent = Nip46ConsentPrompter.Unanswered,
+            geohashIdentityStore = { pubKey -> sessionStore.geohashIdentityStore(pubKey) },
+            rootFilesDir = { filesPath },
+            accountStores = EncryptedFileAccountStores,
+            powQueue = { powPublishQueue },
+            meterSigner = { it },
+            signerPermissionStore = signerPermissionStore,
+            nip46ClientStore = nip46ClientStore,
+            remoteSignerMetadata = REMOTE_SIGNER_METADATA,
+            sideClientBuilder = { NostrClient(websocketBuilder) },
+            remoteSignerAuthPrompts = remoteSignerAuthPrompts,
+            marmotHistoryBlobs = null,
+            canDownloadLargeFiles = { !connectivity.isMeteredOrMobileNow() },
+            accountSettingsStore = sharedSettingsStore,
+        )
+
+    val sessionManager =
+        AccountSessionManager(
+            accountsCache = accountsCache,
+            nip05ClientBuilder = { nip05Client },
+            clientBuilder = { client },
+            localPreferences = sessionStore,
+            scope = applicationIOScope,
+            // A NIP-46 login's relays follow the signer-relay Tor setting, as on Android.
+            signerRelayRouting = torRelayState,
+            remoteSignerMetadata = REMOTE_SIGNER_METADATA,
+            remoteSignerAuthPrompts = remoteSignerAuthPrompts,
+            hooks = SessionHooks(),
+        )
+
+    // Web of Trust: as on Android, bring the active account's network index up to date when the app
+    // comes to the screen, and, since iOS runs no periodic job for it, every hour while it stays
+    // there; a no-op unless a sync is due. Before this, iOS synced only when the provider list
+    // loaded and from the settings screen. A failed run retries by itself (TrustNetworkState).
+    init {
+        applicationIOScope.launch {
+            combine(appLifecycle.isForeground, sessionManager.accountContent) { foreground, state ->
+                if (foreground) (state as? AccountState.LoggedIn)?.account else null
+            }.distinctUntilChanged()
+                .collectLatest { account -> account?.trustNetwork?.checkPeriodically() }
+        }
+    }
+
+    // Catches the active account's local relays up on login and every few hours while the app is
+    // open, as on the desktop (Android runs a periodic worker instead).
+    init {
+        applicationIOScope.launch {
+            keepLocalRelaysSynced(sessionManager.accountContent.map { (it as? AccountState.LoggedIn)?.account })
+        }
+    }
+
+    /**
+     * A removed account's napplet and nSite storage goes with it: its screens close, then its data
+     * store is deleted (also when no app opened this run, since the store is on disk).
+     */
+    private inner class SessionHooks : AccountSessionHooks {
+        // A fresh login or sign-up gets the same durable NUT-13 counters as a saved account.
+        override fun cashuCountersFor(npub: String) = this@IosAppModules.cashuCountersFor(npub)
+
+        override suspend fun onAccountRemoved(pubkey: HexKey) {
+            if (nappletHostLazy.isInitialized()) {
+                nappletHost.removeAccount(pubkey)
+            } else {
+                withContext(Dispatchers.Main) { IosNappletStores.removeStore(pubkey) }
+            }
+        }
+    }
+
+    // As accounts load, feeds their DM, trusted, money and signer relays into torRelayState, which
+    // re-evaluates which relays go through Tor and re-dials those that moved.
+    val accountsTorStateConnector = AccountsTorStateConnector(accountsCache, torRelayState, applicationIOScope)
+
+    /** Calendar "starting soon" reminders, booked ahead as local notifications. */
+    val calendarReminders = IosCalendarReminders(appStores, accountsCache.accounts.map { it.keys }, applicationIOScope).also { it.start() }
+
+    private val trimmingService = MemoryTrimmingService(cache)
+
+    private val memoryPressureEvents = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+
+    /** Fires on each iOS memory warning; the account ViewModels drop what they can rebuild. */
+    val memoryPressure: Flow<Unit> = memoryPressureEvents.asSharedFlow()
+
+    // One reclaim at a time: requests that arrive while one runs fold into a single next pass, so a
+    // burst of warnings costs one full collection, not one each. A pending warning wins over a
+    // background sweep.
+    private val reclaimRequests = Channel<Unit>(Channel.CONFLATED)
+
+    @OptIn(ExperimentalAtomicApi::class)
+    private val reclaimUnderPressure = AtomicBoolean(false)
+
+    // The trims Android gets from onTrimMemory and the desktop from its heap watchdog. On a memory
+    // warning the ViewModels trim their feeds and LocalCache is pruned, both tiers; going to the
+    // background runs the cheap tier, as Android does when its UI is hidden. Without them the
+    // cache's weakly held maps keep the key and node of every collected note, user and
+    // addressable, and channel messages and DMs, which it holds strongly, are never pruned.
+    init {
+        memoryWarnings()
+            .onEach {
+                memoryPressureEvents.tryEmit(Unit)
+                requestReclaim(underPressure = true)
+            }.launchIn(applicationIOScope)
+
+        appLifecycle.isForeground
+            .drop(1)
+            .filter { !it }
+            .onEach { requestReclaim(underPressure = false) }
+            .launchIn(applicationIOScope)
+
+        // iOS's memory warning can come too late, or not at all, before it ends the app, so in the
+        // foreground the app checks how close it is to its limit and reclaims on its own past
+        // [MEMORY_HIGH_WATER], as Android and the desktop do with their heaps.
+        applicationIOScope.launch {
+            var lastSelfReclaim: TimeSource.Monotonic.ValueTimeMark? = null
+            while (true) {
+                delay(MEMORY_CHECK_INTERVAL)
+                if (!appLifecycle.isForeground.value) continue
+                val usage = memoryLimitUsage() ?: continue
+                if (usage < MEMORY_HIGH_WATER) continue
+                if (lastSelfReclaim != null && lastSelfReclaim.elapsedNow() < MIN_SELF_RECLAIM_INTERVAL) continue
+                lastSelfReclaim = TimeSource.Monotonic.markNow()
+                Log.w("IosAppModules") { "At ${(usage * 100).toInt()}% of the memory limit: reclaiming before iOS warns" }
+                memoryPressureEvents.tryEmit(Unit)
+                requestReclaim(underPressure = true)
+            }
+        }
+
+        applicationIOScope.launch {
+            for (ignored in reclaimRequests) {
+                // One failed pass must not end the loop: every later warning would go unanswered.
+                try {
+                    reclaimMemory(takeReclaimPressure())
+                } catch (e: Exception) {
+                    if (e is CancellationException) throw e
+                    Log.w("IosAppModules", "Memory reclaim failed", e)
+                }
+            }
+        }
+    }
+
+    @OptIn(ExperimentalAtomicApi::class)
+    private fun takeReclaimPressure(): Boolean = reclaimUnderPressure.exchange(false)
+
+    @OptIn(ExperimentalAtomicApi::class)
+    private fun requestReclaim(underPressure: Boolean) {
+        if (underPressure) reclaimUnderPressure.store(true)
+        reclaimRequests.trySend(Unit)
+    }
+
+    /**
+     * Runs [MemoryTrimmingService]. Under pressure it first runs a full collection: Kotlin/Native's
+     * collector runs on its own allocation schedule, not on iOS's memory warnings, and the cache
+     * only drops an entry whose weak reference a collection has cleared.
+     */
+    @OptIn(NativeRuntimeApi::class)
+    private suspend fun reclaimMemory(underPressure: Boolean) {
+        if (underPressure) GC.collect()
+        trimmingService.run(accountsCache.accounts.value.values, underPressure)
+    }
+
+    companion object {
+        /**
+         * Share of the memory limit past which the app reclaims without waiting for a warning. Same
+         * mark as Android's heap watcher: real headroom, since what the cache frees is only part of
+         * the footprint (images and GPU memory count too).
+         */
+        private const val MEMORY_HIGH_WATER = 0.70
+
+        /** One `task_info` call; cheap enough to run often, slow enough to be invisible. */
+        private val MEMORY_CHECK_INTERVAL = 30.seconds
+
+        /**
+         * Floor between self-triggered reclaims: a screen that holds its events keeps the footprint
+         * above the mark, and pruning again every check would burn CPU for nothing.
+         */
+        private val MIN_SELF_RECLAIM_INTERVAL = 2.minutes
+
+        /** How a NIP-46 bunker shows this app when it asks the user to approve it. */
+        val REMOTE_SIGNER_METADATA = BunkerClientMetadata(name = "Amethyst iOS", url = "https://amethyst.social", image = "https://raw.githubusercontent.com/vitorpamplona/amethyst/refs/heads/main/icon.png")
+    }
+}
+
+/** NSURLSession's "the server answered the WebSocket upgrade with something other than 101". */
+private fun isDarwinWebSocketHandshakeRefusal(e: Throwable): Boolean {
+    val origin = (e as? DarwinHttpRequestException)?.origin ?: return false
+    return origin.domain == NSURLErrorDomain &&
+        origin.code == NSURLErrorBadServerResponse &&
+        origin.userInfo.containsKey("_NSURLErrorWebSocketHandshakeFailureReasonKey")
+}
+
+/**
+ * The exception OkHttp raises for the event behind an NSURLSession [e], or null to keep [e].
+ * Matched on the error code, never the localized text.
+ */
+private fun jvmNamedFailure(
+    url: NormalizedRelayUrl,
+    e: Throwable,
+): Throwable? {
+    val origin = (e as? DarwinHttpRequestException)?.origin ?: return null
+    val code = origin.code
+    val host = Url(url.url).host
+    return when (origin.domain) {
+        NSURLErrorDomain -> {
+            when {
+                code == NSURLErrorCannotFindHost || code == NSURLErrorDNSLookupFailed -> UnknownHostException("Unable to resolve host \"$host\"")
+
+                code == NSURLErrorTimedOut -> SocketTimeoutException("timeout")
+
+                code == NSURLErrorCannotConnectToHost -> ConnectException("Failed to connect to $host")
+
+                code == NSURLErrorNetworkConnectionLost -> EOFException()
+
+                // -1200 secure connection failed, -1201..-1206 certificate problems.
+                code in NSURLErrorClientCertificateRequired..NSURLErrorSecureConnectionFailed -> SSLHandshakeException(origin.localizedDescription)
+
+                else -> null
+            }
+        }
+
+        NSPOSIXErrorDomain -> {
+            when (code) {
+                ENOTCONN.toLong(), EPIPE.toLong() -> EOFException()
+                ECONNRESET.toLong() -> SocketException("Connection reset")
+                ECONNREFUSED.toLong() -> ConnectException("Failed to connect to $host")
+                ETIMEDOUT.toLong() -> SocketTimeoutException("timeout")
+                else -> null
+            }
+        }
+
+        // Secure Transport's errSSL* codes (-9800 to -9899).
+        NSOSStatusErrorDomain -> {
+            if (code in -9899L..-9800L) SSLHandshakeException(origin.localizedDescription) else null
+        }
+
+        else -> {
+            null
+        }
+    }
+}
+
+/** The HTTP status of a refused upgrade whose real status NSURLSession does not report. */
+private const val UNKNOWN_REFUSAL_STATUS = 0
+
+/** Any ordinary HTTPS URL: this asks for the NIP-05 role's clearnet Tor choice, not a server to fetch. */
+private const val ELECTRUMX_PROBE_URL = "https://electrumx.example.com"
+
+/** The error Apple's networking reports for a frame it cannot parse: POSIX EPROTO. */
+private fun isDarwinProtocolError(e: Throwable): Boolean {
+    val origin = (e as? DarwinHttpRequestException)?.origin ?: return false
+    return origin.domain == NSPOSIXErrorDomain && origin.code == EPROTO.toLong()
+}
+
+/** How long UI settings wait for the user to stop changing them before they are written. */
+private const val UI_PREFS_SAVE_DEBOUNCE_MS = 1_000L
+
+private const val ASSISTANT_FOLDER = "assistant"
+private const val ASSISTANT_SESSIONS_FOLDER = "assistant-sessions"

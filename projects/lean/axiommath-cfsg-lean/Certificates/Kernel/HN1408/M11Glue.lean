@@ -1,0 +1,261 @@
+module
+
+public import Certificates.Kernel.HN1408.M11Chk
+public import Certificates.Kernel.HN1408.M11RP
+public import Certificates.Kernel.HN1408.M11RH0
+public import Certificates.Kernel.HN1408.M11RH1
+public import Certificates.Kernel.HN1408.M11RA1
+public import Certificates.Kernel.HN1408.M11RA2
+public import Certificates.Kernel.HN1408.M11O
+public import Certificates.Kernel.HN1408.M11CZ
+public import Certificates.Kernel.HN1408.M11CAZ
+import CFSG.Certificates.Kernel.Common.ForallChunks
+public import CFSG.Certificates.Kernel.BfsPinSetSound
+import CFSG.Certificates.Kernel.L34KSnd.Tab
+import CFSG.Certificates.Kernel.Spor.PEnumRSound
+import CFSG.Certificates.Kernel.Spor.PEnumBSound
+import CFSG.Init.Prelude
+import CFSG.Shared.Init.Data.Bool
+
+public section
+
+set_option maxRecDepth 400000
+
+namespace CFSG.KD.HN1408
+
+open CFSG.KC.Enum CFSG.KS CFSG.KS.Raw CFSG.KS.Prim CFSG.KS.PEnum CFSG.KS.MulH CFSG.KC.BfsPin
+open CFSG.EvenSporadicStandard.HNRecog CFSG.Sporadic.Th.Native CFSG.Sporadic.SmallOddCore
+open CFSG.Sporadic.Schreier.Native CFSG.Sporadic.SmallOddCore.Native
+
+#kc_forall_chunks peR_all (fun s => peR s = true) 8 CFSG.KD.HN1408.peR 1
+#kc_forall_chunks hvR_all (fun s => hvR s = true) 16 CFSG.KD.HN1408.hvR 1
+#kc_forall_chunks hsR_all (fun s => hsR s = true) 2 CFSG.KD.HN1408.hsR 1
+#kc_forall_chunks clA_all (fun s => clA s = true) 16 CFSG.KD.HN1408.clA 1
+#kc_forall_chunks oA_all (fun s => oA s = true) 8 CFSG.KD.HN1408.oA 1
+#kc_forall_chunks bA_all (fun s => m11BaseA s = true) 1 CFSG.KD.HN1408.m11BaseA 1
+
+theorem mkAndNot {a b : Bool} (h : bAnd(a, bIf(b, false, true)) = true) : (a && !b) = true := by
+  obtain ⟨h1, h2⟩ := SporSch.Pf.band_t h
+  rw [h1, MaxD2.bnot_e h2]
+  rfl
+
+theorem headM_spec {ws : List (List Nat)} {k m cnt : Nat} {G GI GJ T PL : Nat → Nat}
+    (h : headM ws k m G GI GJ T PL cnt = true) :
+    ws.length = k ∧ (∀ j < k, GI j = WK (ws.getD j []) ∧ G j = idK ∧
+      canonK 1408 11 (mask 11) (1408 * 11) (GJ j) = true ∧
+      invEqK 1408 11 (mask 11) (1408 * 11) (GI j) (GJ j) = true) ∧ cnt = m ∧
+      penumHdK idK cnt 1000000 T PL = true := by
+  unfold headM at h
+  obtain ⟨h1, h2⟩ := SporSch.Pf.band_t h
+  obtain ⟨h3, h4⟩ := SporSch.Pf.band_t h2
+  obtain ⟨h5, h6⟩ := SporSch.Pf.band_t h4
+  refine ⟨Nat.eq_of_beq_eq_true h1, fun j hj => ?_, Nat.eq_of_beq_eq_true h5, h6⟩
+  obtain ⟨a, h8⟩ := SporSch.Pf.band_t (allN_spec h3 j hj)
+  obtain ⟨b, h9⟩ := SporSch.Pf.band_t h8
+  obtain ⟨c, d⟩ := SporSch.Pf.band_t h9
+  exact ⟨Nat.eq_of_beq_eq_true a, Nat.eq_of_beq_eq_true b, c, d⟩
+
+abbrev RecM (ws : List (List Nat)) (m cnt : Nat) (T PL : Nat → Nat) : Prop :=
+  enumW invCap m ws = true ∧ subgroupList invCap ws = (hRec 1408 11 cnt T PL).1 ∧ ∀ i < cnt, Cn (T i)
+
+theorem recM_of {ws : List (List Nat)} {k m cnt : Nat}
+    {G GI GJ T PL POS SRT SRI HS HSI CL : Nat → Nat}
+    (hl : ∀ w ∈ ws, lettersOK w = true) (h : headM ws k m G GI GJ T PL cnt = true)
+    (hp : ∀ i < cnt, penumPtK 1408 11 (mask 11) (1408 * 11) true G GI k cnt T PL POS SRT SRI i = true)
+    (hs : ∀ i < cnt, hsortPtK 1408 11 (mask 11) cnt T HS HSI i = true)
+    (hcl : ∀ c < cnt * (k + k),
+      findPtK cnt T (prodQK 1408 11 (mask 11) (k + k) T (bothK k GI GJ)) CL c = true) :
+    RecM ws m cnt T PL := by
+  obtain ⟨hk, hg, hm, hh⟩ := headM_spec h
+  subst hk
+  obtain ⟨e1, e2⟩ := enumW_of (cap := invCap) hl (fun j hj => (hg j hj).2.1) (fun j hj => (hg j hj).1)
+    (fun j hj => ⟨(hg j hj).2.2.2, (hg j hj).2.2.1⟩) hh hp hs hcl hm
+  exact ⟨e1, e2, fun i hi => penumPt_canon (hp i hi)⟩
+
+theorem cntA : MR1.cnt = 7920 := (headM_spec kHA).2.2.1
+
+theorem recA : RecM [y0Word, vWord] 7920 MR1.cnt MR1.T MR1.PL := by
+  obtain ⟨-, hg, -, hh⟩ := headM_spec kHA
+  have hGI : ∀ j < 2, canonK 1408 11 (mask 11) (1408 * 11) (MR1.GI j) = true := by
+    intro j hj
+    rw [(hg j hj).1]
+    match j, hj with
+    | 0, _ => exact (tabW_eq (by decide) :
+        tabW y0Word = tabT (unpack 1408 11 (WK y0Word)) ∧ Cn (WK y0Word)).2
+    | 1, _ => exact (tabW_eq (by decide) :
+        tabW vWord = tabT (unpack 1408 11 (WK vWord)) ∧ Cn (WK vWord)).2
+  have hv : ∀ i < MR1.cnt, CFSG.KS.PEnumB.hvK 1408 11 (mask 11) MR1.T MR1V i = true := by
+    intro i hi
+    rw [← CFSG.KS.PEnumR.hvF_eq (n := 1408) (by decide)]
+    exact slAll (L := 495) (K := 16) (by rw [cntA]) (fun s hs => hvR_all s hs) i hi
+  exact recM_of (by decide) kHA
+    (CFSG.KS.PEnumR.penumPtK_of_R (by decide) hGI (fun j hj => (hg j hj).2.1) hh
+      (slAll (L := 990) (K := 8) (by rw [cntA]) fun s hs => peR_all s hs))
+    (CFSG.KS.PEnumB.hsortPtK_of_V hv
+      (slAll (L := 3960) (K := 2) (by rw [cntA]) fun s hs => hsR_all s hs))
+    (slAll (L := 1980) (K := 16) (by rw [cntA]) fun s hs => clA_all s hs)
+
+theorem wY : tabW y0Word = tabT (unpack 1408 11 (WK y0Word)) ∧ Cn (WK y0Word) := tabW_eq (by decide)
+theorem wV : tabW vWord = tabT (unpack 1408 11 (WK vWord)) ∧ Cn (WK vWord) := tabW_eq (by decide)
+theorem wI : tabW i0Word = tabT (unpack 1408 11 (WK i0Word)) ∧ Cn (WK i0Word) := tabW_eq (by decide)
+theorem wN : tabW n1Word = tabT (unpack 1408 11 (WK n1Word)) ∧ Cn (WK n1Word) := tabW_eq (by decide)
+theorem wR : tabW rho0Word = tabT (unpack 1408 11 (WK rho0Word)) ∧ Cn (WK rho0Word) :=
+  tabW_eq (by decide)
+theorem wF : tabW fix5B.rep = tabT (unpack 1408 11 (WK fix5B.rep)) ∧ Cn (WK fix5B.rep) :=
+  tabW_eq (by decide)
+
+theorem inv_of {j : Nat} (hj : j < 7) : Cn (MInv j) ∧
+    invEqK 1408 11 (mask 11) (1408 * 11) (WK (invWs.getD j [])) (MInv j) = true :=
+  SporSch.Pf.band_t (allN_spec kInv j hj)
+
+theorem inv_w {w : List Nat} {j : Nat} (hj : j < 7) (hw : invWs.getD j [] = w) :
+    invEqK 1408 11 (mask 11) (1408 * 11) (WK w) (MInv j) = true := by
+  rw [← hw]
+  exact (inv_of hj).2
+
+theorem invY : invT 1408 (tabW y0Word) = tabT (unpack 1408 11 (MInv 0)) := by
+  rw [wY.1]
+  exact invT_unpack (by norm_num) (inv_w (j := 0) (by decide) rfl)
+
+theorem invV : invT 1408 (tabW vWord) = tabT (unpack 1408 11 (MInv 1)) := by
+  rw [wV.1]
+  exact invT_unpack (by norm_num) (inv_w (j := 1) (by decide) rfl)
+
+theorem invN : invT 1408 (tabW n1Word) = tabT (unpack 1408 11 (MInv 2)) := by
+  rw [wN.1]
+  exact invT_unpack (by norm_num) (inv_w (j := 2) (by decide) rfl)
+
+theorem memW {w : List Nat} {j : Nat} (hj : j < 5)
+    (hw : [i0Word, rho0Word, ck2Word, ck3Word, ck4Word].getD j [] = w) (hl : lettersOK w = true) :
+    memT 1408 (subgroupList invCap [y0Word, vWord]) (tabW w) = true := by
+  obtain ⟨a, b⟩ := SporSch.Pf.band_t (allN_spec kW j hj)
+  rw [recA.2.1, (tabW_eq hl).1]
+  refine memT_of (Nat.blt_eq.mp a) ?_
+  rw [tblEq_eq (tabW_eq hl).2 (recA.2.2 _ (Nat.blt_eq.mp a)), Nat.eq_of_beq_eq_true b, hw]
+  exact Nat.beq_refl _
+
+theorem mkY : primeOrderOK 11 (tabW y0Word) = true := by
+  rw [wY.1, primeOrderOK_eq wY.2]
+  exact mkAndNot kY
+
+theorem mkV : primeOrderOK 11 (tabW vWord) = true := by
+  rw [wV.1, primeOrderOK_eq wV.2]
+  exact mkAndNot kV
+
+theorem mkYV : commTT 1408 (tabW y0Word) (tabW vWord) = false := by
+  rw [wY.1, wV.1, commTT_eq wY.2 wV.2]
+  exact MaxD2.bnot_e kYV
+
+theorem mkIY : invOK 1408 (tabW y0Word) (invT 1408 (tabW y0Word)) = true := by
+  rw [invY, wY.1]
+  exact invOK_unpack wY.2 (inv_of (j := 0) (by decide)).1 (inv_w (j := 0) (by decide) rfl)
+
+theorem mkIV : invOK 1408 (tabW vWord) (invT 1408 (tabW vWord)) = true := by
+  rw [invV, wV.1]
+  exact invOK_unpack wV.2 (inv_of (j := 1) (by decide)).1 (inv_w (j := 1) (by decide) rfl)
+
+theorem mkRel : m11Relators.all (fun w => tblEq 1408 (relTab (tabW y0Word) (tabW vWord)
+    (invT 1408 (tabW y0Word)) (invT 1408 (tabW vWord)) w) (idT 1408)) = true := by
+  rw [invY, invV, wY.1, wV.1, List.all_eq_true]
+  intro w hw
+  obtain ⟨r, hr, hrw⟩ := List.getElem_of_mem hw
+  have hr' : r < 2 := hr
+  obtain ⟨e, hc⟩ := relTab_eq wY.2 wV.2 (inv_of (j := 0) (by decide)).1
+    (inv_of (j := 1) (by decide)).1 w
+  rw [e, idT_eq, tblEq_eq hc cId]
+  have h := allN_spec kRel r hr'
+  rw [List.getD_eq_getElem _ [] hr, hrw] at h
+  exact h
+
+theorem mkI : primeOrderOK 2 (tabW i0Word) = true := by
+  rw [wI.1, primeOrderOK_eq wI.2]
+  exact mkAndNot kI0
+
+theorem mkWin : wordsInOK (subgroupList invCap [y0Word, vWord]) [i0Word] = true := by
+  unfold wordsInOK
+  simp only [List.all_cons, List.all_nil, Bool.and_true]
+  exact memW (j := 0) (by decide) rfl (by decide)
+
+theorem probes_lt : ∀ k < 6, ∀ e ∈ m11Probes.getD k [], e < 6 := by decide
+
+theorem mkJ_spec {J W : Nat} (hJ : Cn J) (h : jK (WK n1Word) (MInv 2) (WK y0Word) J W = true) :
+    m11JOK (idT 1408) (tabW n1Word) (invT 1408 (tabW n1Word)) (powsT (tabW y0Word))
+      (subgroupList invCap [y0Word, vWord]) (tabT (unpack 1408 11 J)) = true := by
+  unfold jK at h
+  simp only [CFSG.KS.Raw.strictB_eq] at h
+  unfold m11JOK
+  rcases bIf_cases h with ⟨-, h⟩ | ⟨-, h⟩
+  · obtain ⟨a, b⟩ := SporSch.Pf.band_t h
+    have hm : memT 1408 (subgroupList invCap [y0Word, vWord]) (tabT (unpack 1408 11 J)) = true := by
+      rw [recA.2.1]
+      refine memT_of (Nat.blt_eq.mp a) ?_
+      rw [tblEq_eq hJ (recA.2.2 _ (Nat.blt_eq.mp a)), Nat.eq_of_beq_eq_true b]
+      exact Nat.beq_refl _
+    rw [hm]
+    simp
+  rcases bIf_cases h with ⟨-, h⟩ | ⟨-, h⟩
+  · obtain ⟨a, b⟩ := SporSch.Pf.band_t h
+    have hI := (inv_of (j := 2) (by decide)).1
+    have hC : Cn (pc (pc (WK n1Word) J) (MInv 2)) := canonK_pcomp (canonK_pcomp wN.2 hJ) hI
+    have hm : memT 1408 (subgroupList invCap [y0Word, vWord])
+        (conjT 1408 (tabW n1Word) (invT 1408 (tabW n1Word)) (tabT (unpack 1408 11 J))) = true := by
+      have epc : pcomp 1408 11 (mask 11) (pcomp 1408 11 (mask 11) (WK n1Word) J) (MInv 2) =
+          pc (pc (WK n1Word) J) (MInv 2) := rfl
+      rw [invN, wN.1, conjT_unpack wN.2 hI hJ, epc, recA.2.1]
+      refine memT_of (Nat.blt_eq.mp a) ?_
+      rw [tblEq_eq hC (recA.2.2 _ (Nat.blt_eq.mp a)), Nat.eq_of_beq_eq_true b]
+      exact Nat.beq_refl _
+    rw [hm]
+    simp
+  obtain ⟨a, b⟩ := SporSch.Pf.band_t h
+  have hk : f16 W 1 < 6 := Nat.blt_eq.mp a
+  have hp : m11Probes.any (fun p => !ordInS (idT 1408)
+      (probeT (powsT (tabW y0Word)) (tabT (unpack 1408 11 J)) p)) = true := by
+    rw [List.any_eq_true]
+    refine ⟨m11Probes.getD (f16 W 1) [], ?_, ?_⟩
+    · rw [List.getD_eq_getElem _ _ hk]
+      exact List.getElem_mem _
+    · rw [wY.1, ordInS_probe wY.2 hJ (probes_lt _ hk) b]
+      rfl
+  rw [hp]
+  simp
+
+theorem mkN1 : conjEqOK n1Word (tabW y0Word) (powT 1408 7 (tabW y0Word)) = true := by
+  rw [wY.1, powT_eq wY.2]
+  exact conjEqOK_of (by decide) (inv_of (j := 2) (by decide)).1 (inv_w (j := 2) (by decide) rfl)
+    wY.2 (cn_ppK wY.2 7) kN1
+
+theorem mkFive : m11FiveOK (subgroupList invCap [y0Word, vWord]) = true := by
+  unfold m11FiveOK
+  simp only []
+  have hP : primeOrderOK 5 (tabW rho0Word) = true := by
+    rw [wR.1, primeOrderOK_eq wR.2]
+    exact mkAndNot kR
+  have hW : wordsInOK (subgroupList invCap [y0Word, vWord])
+      [rho0Word, ck2Word, ck3Word, ck4Word] = true := by
+    unfold wordsInOK
+    simp only [List.all_cons, List.all_nil, Bool.and_true, Bool.and_eq_true]
+    exact ⟨memW (j := 1) (by decide) rfl (by decide), memW (j := 2) (by decide) rfl (by decide),
+      memW (j := 3) (by decide) rfl (by decide), memW (j := 4) (by decide) rfl (by decide)⟩
+  have hC2 : conjEqOK ck2Word (tabW rho0Word) (powT 1408 2 (tabW rho0Word)) = true := by
+    rw [wR.1, powT_eq wR.2]
+    exact conjEqOK_of (by decide) (inv_of (j := 3) (by decide)).1 (inv_w (j := 3) (by decide) rfl)
+      wR.2 (cn_ppK wR.2 2) (allN_spec kC 0 (by decide))
+  have hC3 : conjEqOK ck3Word (tabW rho0Word) (powT 1408 3 (tabW rho0Word)) = true := by
+    rw [wR.1, powT_eq wR.2]
+    exact conjEqOK_of (by decide) (inv_of (j := 4) (by decide)).1 (inv_w (j := 4) (by decide) rfl)
+      wR.2 (cn_ppK wR.2 3) (allN_spec kC 1 (by decide))
+  have hC4 : conjEqOK ck4Word (tabW rho0Word) (powT 1408 4 (tabW rho0Word)) = true := by
+    rw [wR.1, powT_eq wR.2]
+    exact conjEqOK_of (by decide) (inv_of (j := 5) (by decide)).1 (inv_w (j := 5) (by decide) rfl)
+      wR.2 (cn_ppK wR.2 4) (allN_spec kC 2 (by decide))
+  have hCB : conjEqOK cBWord (tabW rho0Word) (tabW fix5B.rep) = true := by
+    rw [wR.1, wF.1]
+    exact conjEqOK_of (by decide) (inv_of (j := 6) (by decide)).1 (inv_w (j := 6) (by decide) rfl)
+      wR.2 wF.2 kCB
+  rw [wordOK_of (by decide), hP, hW, hC2, hC3, hC4, hCB]
+  rfl
+
+end CFSG.KD.HN1408
+
+end

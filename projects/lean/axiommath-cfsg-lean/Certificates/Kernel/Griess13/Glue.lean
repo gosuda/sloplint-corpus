@@ -1,0 +1,109 @@
+module
+
+public import Certificates.Kernel.Griess13.GlueData
+public import Certificates.Kernel.Griess13.Checks
+public import CFSG.Certificates.Kernel.Griess13.GlueSound
+
+public section
+
+set_option maxRecDepth 100000
+
+namespace CertificateChecks.KernelG13
+
+open CFSG.KC.G13 CFSG.KC.Co1B CFSG.KC.Co1F2 CFSG.KC.M1F2 CertificateChecks.KernelCo1Cover
+  CFSG.Monster.GMS.Griess13.Co1Data CFSG.Sporadic.SmallF2.Native
+open scoped Matrix
+
+theorem parse2_eq : parseSLP slpMax2 = slp2 := by
+  rw [Slp2.eq, charsEq_sound slp2_text, parseSLP_slpC]
+
+theorem parseAB_eq : parseSLP slpWordsAB = slpAB := by
+  rw [SlpAB.eq, charsEq_sound slpAB_text, parseSLP_slpC]
+
+theorem prHout_eq : prHout = GD.H.map toPR := by
+  rw [prHout, parse2_eq, prA_eq, prB_eq]
+  change slp2.evalPR ([pk R0 R0, pk R1 G.B2].map toPR) = _
+  rw [evalPR_toPR, h_ok]
+
+theorem prG_eq : prG = toPR GD.G := by
+  rw [prG, prHout_eq, toPR_word, g_ok]
+
+theorem prX_eq (k : Fin 3) : prX k = toPR (GD.X.getD k.val 0) := by
+  rw [prX, prWN_eq, x_ok]
+
+theorem prY_eq (k : Fin 3) : prY k = toPR (GD.Y.getD k.val 0) := by
+  rw [prY, prWN_eq, y_ok]
+
+theorem prAB_eq : prAB = GD.AB.map toPR := by
+  rw [prAB, parseAB_eq, prN1_eq, prN2_eq, prG_eq]
+  change slpAB.evalPR ([G.N1, G.N2, GD.G].map toPR) = _
+  rw [evalPR_toPR, ab_ok]
+
+theorem tmatPay_eq (i : Nat) : tmatPay i = String.ofList (tmatC i) := by
+  rw [← String.toList_inj, String.toList_ofList, tmatPay]
+  change ("T\n" ++ ((tmatBits.drop (576 * i)).take 576).copy).toList = _
+  rw [String.toList_append, String.Slice.toList_copy_take, String.toList_copy_drop, TB.eq]
+  simp only [String.toList_ofList, tmatC]
+  rfl
+
+theorem trows_eq {i : Nat} (hi : i < 8) : trows i = unpackR 24 (GD.T.getD i 0) := by
+  rw [trows, tmatPay_eq]
+  exact bind_sound (tm_ok i hi)
+
+theorem gCheck_true : gCheck = true := by
+  simp only [gCheck, prG_eq, prX_eq, prY_eq, toPR_pow, toPR_one, toPR_mul, toPR_inv, toPR_eq]
+  decide +kernel
+
+theorem freeCheckK : ∀ i : Fin 8, ∀ j : Fin 8,
+    ((unpackR 24 (GD.T.getD i.val 0))[freePos.getD j.val 0 / 24]?.getD 0).testBit
+      (freePos.getD j.val 0 % 24) = decide (i = j) := by
+  decide +kernel
+
+theorem freeCheck_true : freeCheck = true := by
+  simp only [freeCheck, List.all_eq_true, beq_iff_eq]
+  intro i _ j _
+  rw [trows_eq i.isLt]
+  exact freeCheckK i j
+
+theorem oneCheck_true : oneCheck = true := by
+  rw [oneCheck, trows_eq (by norm_num), CFSG.KC.Co1BSpin.idRows_eq', eqRows_unpackR]
+  decide +kernel
+
+theorem commuteK : ∀ i : Fin 8, ∀ k : Fin 3,
+    eqK (mulWK (GD.T.getD i.val 0) (GD.X.getD k.val 0)) (mulWK (GD.X.getD k.val 0) (GD.T.getD i.val 0))
+      = true := by
+  decide +kernel
+
+theorem commuteCheck_true : commuteCheck = true := by
+  simp only [commuteCheck, List.all_eq_true]
+  intro i _ k _
+  rw [trows_eq i.isLt, prX_eq]
+  change eqRows (mulRows 24 (unpackR 24 _) (unpackR 24 _)) (mulRows 24 (unpackR 24 _) (unpackR 24 _)) = true
+  rw [mulWK_unpack, mulWK_unpack, eqRows_unpackR]
+  exact commuteK i k
+
+set_option exponentiation.threshold 624 in
+theorem xRows_eq : xRows = GD.X.map (unpackR 24) := by
+  rw [xRows, prX_eq, prX_eq, prX_eq]
+  rfl
+
+theorem spanCheck_true : spanCheckWith (eqsOf xRows) (fmaskOf freePos) certTab = true := by
+  rw [xRows_eq, eqsOf_map_unpackR (by decide) el_len elW_all, spanCheckWith_toArray]
+  exact span_ok
+
+theorem seventh_aux : ∀ c : Fin 8 → ZMod 2,
+    eqRows (powRows 24 (mulRows 24 prG.r (comboRows c)) 7) (idRows 24) = true →
+      eqRows (comboRows c) (idRows 24) = true := by
+  intro c
+  rw [comboRows_eq (fun i hi => trows_eq hi), prG_eq]
+  change eqRows (powRows 24 (mulRows 24 (unpackR 24 _) _) 7) _ = true → _
+  rw [mulWK_unpack, powRows_unpackR, CFSG.KC.Co1BSpin.idRows_eq', eqRows_unpackR, eqRows_unpackR]
+  exact seventh_ok c
+
+theorem abCheck_true : abCheck = true := by
+  simp only [abCheck, prAB_eq, getD_toPR, prA_eq, prB_eq, toPR_eq]
+  decide +kernel
+
+end CertificateChecks.KernelG13
+
+end

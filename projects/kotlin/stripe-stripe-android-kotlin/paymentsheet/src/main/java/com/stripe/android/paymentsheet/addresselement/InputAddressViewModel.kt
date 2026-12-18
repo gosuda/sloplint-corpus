@@ -1,0 +1,370 @@
+package com.stripe.android.paymentsheet.addresselement
+
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
+import com.stripe.android.common.exception.stripeErrorMessage
+import com.stripe.android.core.model.CountryUtils
+import com.stripe.android.core.strings.ResolvableString
+import com.stripe.android.paymentsheet.PaymentSheet
+import com.stripe.android.paymentsheet.addresselement.AddressElementResultStateHolder.State
+import com.stripe.android.paymentsheet.addresselement.analytics.AddressElementEventReporter
+import com.stripe.android.paymentsheet.injection.AddressElementViewModelModule
+import com.stripe.android.paymentsheet.injection.InputAddressViewModelSubcomponent
+import com.stripe.android.ui.core.elements.autocomplete.AddressAutocompleteClient
+import com.stripe.android.uicore.elements.AutocompleteAddressInteractor
+import com.stripe.android.uicore.elements.FormFieldId
+import com.stripe.android.uicore.forms.FormFieldEntry
+import com.stripe.android.uicore.utils.mapAsStateFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import javax.inject.Inject
+import javax.inject.Named
+import javax.inject.Provider
+
+internal interface AddressElementPrimaryButtonAction {
+    suspend operator fun invoke(
+        addressDetails: AddressDetails,
+    ): Result<AddressElementActivityContract.Result>
+}
+
+@Suppress("TooManyFunctions")
+internal class InputAddressViewModel @Inject constructor(
+    val args: AddressElementActivityContract.Args,
+    val resultStateHolder: AddressElementResultStateHolder,
+    private val eventReporter: AddressElementEventReporter,
+    @Named(AddressElementViewModelModule.INLINE_AUTOCOMPLETE_CLIENT)
+    private val autocompleteClient: AddressAutocompleteClient?,
+    private val primaryButtonAction: AddressElementPrimaryButtonAction,
+) : ViewModel(), AutocompleteAddressInteractor {
+    private var eventListener: ((AutocompleteAddressInteractor.Event) -> Unit)? = null
+
+    private val addressFormatParser = AddressFormatParser(args.config)
+
+    private val unparsedInitialBillingAddress = args.config?.billingAddress?.toAddressDetails()?.takeIfUsable()
+    private val initialBillingAddress = unparsedInitialBillingAddress?.let {
+        addressFormatParser.parse(it)
+    }
+
+    private val unparsedInitialShippingAddress = args.config?.address?.takeIfUsable()
+    private val initialShippingAddress = unparsedInitialShippingAddress?.let {
+        addressFormatParser.parse(it)
+    }
+
+    private val initialInputsAreTheSame = initialBillingAddress == initialShippingAddress
+
+    // The customer can't edit a hidden name, so the address keeps the prefilled one.
+    private val hiddenName = args.config?.address?.name.takeIf {
+        args.config?.nameField == AddressLauncher.NameField.Never
+    }
+
+    private val _shippingSameAsBillingState = MutableStateFlow(
+        if (canUseShippingSameAsBilling()) {
+            ShippingSameAsBillingState.Show(
+                isChecked = (initialBillingAddress != null && initialShippingAddress == null) ||
+                    initialInputsAreTheSame
+            )
+        } else {
+            ShippingSameAsBillingState.Hide
+        }
+    )
+
+    private var previousUserInput: Map<FormFieldId, String?>? = if (initialInputsAreTheSame) {
+        null
+    } else {
+        initialShippingAddress
+    }
+
+    val shippingSameAsBillingState = _shippingSameAsBillingState.asStateFlow()
+
+    private val initialAddress = unparsedInitialShippingAddress ?: unparsedInitialBillingAddress
+
+    override val autocompleteConfig: AutocompleteAddressInteractor.Config = AutocompleteAddressInteractor.Config(
+        // If merchant is opting into Stripe-hosted autocomplete and the caller did not
+        // override the launcher default countries, use the extended Stripe-hosted list.
+        // Otherwise, honor the caller-provided set (or empty set if explicitly set).
+        autocompleteCountries = run {
+            val provided = args.config?.autocompleteCountries
+            if (args.config?.useStripeHostedAutocomplete == true &&
+                provided == AUTOCOMPLETE_DEFAULT_COUNTRIES
+            ) {
+                AUTOCOMPLETE_STRIPE_HOSTED_DEFAULT_COUNTRIES
+            } else {
+                provided ?: emptySet()
+            }
+        },
+        shouldUseStripeHostedAutocomplete = args.config?.useStripeHostedAutocomplete == true,
+    )
+
+    private val inlineAutocompleteController = if (autocompleteClient != null) {
+        InlineAutocompleteController(
+            autocompleteClient = autocompleteClient,
+            config = autocompleteConfig,
+            coroutineScope = viewModelScope,
+            eventListenerProvider = { eventListener },
+        )
+    } else {
+        null
+    }
+
+    override val inlinePredictionsState: StateFlow<AutocompleteAddressInteractor.InlinePredictionsState> =
+        inlineAutocompleteController?.inlinePredictionsState ?: MutableStateFlow(
+            AutocompleteAddressInteractor.InlinePredictionsState.Idle
+        )
+
+    val addressFormController = AddressFormController(
+        initialValues = initialAddress?.toIdentifierMap() ?: emptyMap(),
+        interactor = this,
+        config = args.config,
+    )
+
+    val formEnabled: StateFlow<Boolean> = resultStateHolder.state.mapAsStateFlow { it == State.Idle }
+
+    private val _saveError = MutableStateFlow<ResolvableString?>(null)
+    val saveError: StateFlow<ResolvableString?> = _saveError.asStateFlow()
+
+    private val _checkboxChecked = MutableStateFlow(false)
+    val checkboxChecked: StateFlow<Boolean> = _checkboxChecked
+
+    private val initialCheckboxChecked = unparsedInitialShippingAddress?.isCheckboxSelected ?: false
+
+    fun hasChanges(): Boolean {
+        val checkboxChanged = args.config?.additionalFields?.checkboxLabel != null &&
+            checkboxChecked.value != initialCheckboxChecked
+        return addressFormController.hasChanges() || checkboxChanged
+    }
+
+    fun onScreenShown() {
+        eventReporter.onShown(
+            country = getCurrentAddress().address?.country,
+        )
+    }
+
+    init {
+
+        viewModelScope.launch {
+            resultStateHolder.state.first { it == State.Canceling }
+            eventReporter.onCanceled(
+                addressDetails = getCurrentAddress(),
+                autocompleteAddressDetails = autocompleteSelectedAddressDetails(),
+            )
+            resultStateHolder.onCancelCompleted()
+        }
+
+        viewModelScope.launch {
+            addressFormController.uncompletedFormValues.collectLatest { formValues ->
+                _saveError.value = null
+
+                val currentBillingSameAsShippingState = _shippingSameAsBillingState.value
+
+                if (currentBillingSameAsShippingState is ShippingSameAsBillingState.Show) {
+                    val newValues = formValues.mapValues {
+                        it.value.value
+                    }
+
+                    val sameAsBilling = newValues == initialBillingAddress
+
+                    if (!sameAsBilling) {
+                        previousUserInput = newValues
+                    }
+
+                    _shippingSameAsBillingState.value = ShippingSameAsBillingState.Show(
+                        isChecked = sameAsBilling
+                    )
+                }
+            }
+        }
+
+        // allows merchants to check the box by default and to restore the value later.
+        unparsedInitialShippingAddress?.isCheckboxSelected?.let {
+            _checkboxChecked.value = it
+        }
+    }
+
+    override fun register(onEvent: (AutocompleteAddressInteractor.Event) -> Unit) {
+        eventListener = onEvent
+    }
+
+    private fun getCurrentAddress(): AddressDetails {
+        val formValues = addressFormController.getCurrentFormValues()
+
+        return formValues.toAddressDetails(
+            hiddenName = hiddenName,
+            isCheckboxSelected = null,
+        )
+    }
+
+    fun clickPrimaryButton(
+        completedFormValues: Map<FormFieldId, FormFieldEntry>?,
+        checkboxChecked: Boolean
+    ) {
+        if (resultStateHolder.state.value != State.Idle) return
+        _saveError.value = null
+        if (completedFormValues == null) {
+            addressFormController.elements.forEach { it.onValidationStateChanged(true) }
+            return
+        }
+        if (!resultStateHolder.tryStartSaving()) return
+        val addressDetails = completedFormValues.toAddressDetails(
+            hiddenName = hiddenName,
+            isCheckboxSelected = checkboxChecked,
+        )
+        val selectedAddress = autocompleteSelectedAddressDetails()
+        eventReporter.onSaveStarted(
+            addressDetails = addressDetails,
+            autocompleteAddressDetails = selectedAddress,
+        )
+        viewModelScope.launch {
+            primaryButtonAction(addressDetails).fold(
+                onSuccess = { result ->
+                    completeWithAddress(
+                        addressDetails = addressDetails,
+                        result = result,
+                    )
+                },
+                onFailure = { error ->
+                    eventReporter.onSaveFailed(
+                        addressDetails = addressDetails,
+                        autocompleteAddressDetails = selectedAddress,
+                        error = error,
+                    )
+                    _saveError.value = error.stripeErrorMessage()
+                    resultStateHolder.onSaveFailed()
+                },
+            )
+        }
+    }
+
+    private fun completeWithAddress(
+        addressDetails: AddressDetails,
+        result: AddressElementActivityContract.Result,
+    ) {
+        eventReporter.onSaveCompleted(
+            addressDetails = addressDetails,
+            autocompleteAddressDetails = autocompleteSelectedAddressDetails(),
+        )
+        resultStateHolder.onSaveCompleted(result)
+    }
+
+    private fun autocompleteSelectedAddressDetails(): AddressDetails? {
+        val address = inlineAutocompleteController?.autocompleteFilledAddress ?: return null
+        return AddressDetails(
+            address = PaymentSheet.Address(
+                city = address.city,
+                country = address.country,
+                line1 = address.line1,
+                line2 = address.line2,
+                postalCode = address.postalCode,
+                state = address.state,
+            )
+        )
+    }
+
+    fun clickBillingSameAsShipping(newValue: Boolean) {
+        viewModelScope.launch {
+            val currentState = _shippingSameAsBillingState.value
+
+            if (currentState is ShippingSameAsBillingState.Show) {
+                val newState = ShippingSameAsBillingState.Show(newValue)
+
+                if (newState.isChecked) {
+                    initialBillingAddress?.let {
+                        addressFormController.setRawValues(it)
+                    }
+                } else {
+                    addressFormController.setRawValues(previousUserInput ?: emptyMap())
+                }
+            }
+        }
+    }
+
+    fun clickCheckbox(newValue: Boolean) {
+        _checkboxChecked.value = newValue
+    }
+
+    fun onEnterManually() {
+        val currentValues = getCurrentAddress().toIdentifierMap()
+        eventListener?.invoke(AutocompleteAddressInteractor.Event.OnExpandForm(currentValues))
+    }
+
+    override fun onEnterManuallyFromInline() {
+        inlineAutocompleteController?.expandFormFromInline() ?: onEnterManually()
+    }
+
+    private fun canUseShippingSameAsBilling(): Boolean {
+        return args.config?.let { config ->
+            if (initialBillingAddress == null) {
+                return false
+            }
+
+            // Country has no default country, can use checkbox for any country
+            val country = unparsedInitialBillingAddress?.address?.country ?: return true
+
+            val allowedCountries = config.allowedCountries.takeIf {
+                it.isNotEmpty()
+            } ?: CountryUtils.supportedBillingCountries
+
+            // Allow if in the allowed countries
+            return allowedCountries.contains(country)
+        } ?: false
+    }
+
+    private fun PaymentSheet.BillingDetails.toAddressDetails(): AddressDetails {
+        return AddressDetails(
+            name = name,
+            phoneNumber = phone,
+            address = address,
+        )
+    }
+
+    private fun AddressDetails.takeIfUsable(): AddressDetails? {
+        return takeIfCountryAllowed(allowedCountries = args.config?.allowedCountries.orEmpty())
+    }
+
+    override fun onSearchActivated() {
+        inlineAutocompleteController?.onSearchActivated()
+    }
+
+    override fun observeQueryChanges(query: StateFlow<String>, country: StateFlow<String?>) {
+        inlineAutocompleteController?.observeQueryChanges(query, country)
+    }
+
+    override fun onDismissed() {
+        inlineAutocompleteController?.onDismissed()
+    }
+
+    override fun onFocusLost() {
+        inlineAutocompleteController?.onFocusLost()
+    }
+
+    override fun onFocusGained() {
+        inlineAutocompleteController?.onFocusGained()
+    }
+
+    override fun onPredictionSelected(predictionId: String) {
+        inlineAutocompleteController?.onPredictionSelected(predictionId)
+    }
+
+    sealed interface ShippingSameAsBillingState {
+        data object Hide : ShippingSameAsBillingState
+        data class Show(
+            val isChecked: Boolean,
+        ) : ShippingSameAsBillingState
+    }
+
+    internal class Factory(
+        private val inputAddressViewModelSubcomponentFactoryProvider:
+        Provider<InputAddressViewModelSubcomponent.Factory>
+    ) : ViewModelProvider.Factory {
+
+        @Suppress("UNCHECKED_CAST")
+        override fun <T : ViewModel> create(modelClass: Class<T>): T {
+            return inputAddressViewModelSubcomponentFactoryProvider.get()
+                .create().inputAddressViewModel as T
+        }
+    }
+}

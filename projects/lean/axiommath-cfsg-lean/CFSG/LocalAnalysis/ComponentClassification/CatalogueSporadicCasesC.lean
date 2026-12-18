@@ -1,0 +1,17 @@
+module
+
+public import CFSG.Sporadic.Schreier.J4SCatalog
+public import CFSG.Sporadic.Schreier.Co1CatalogSchreier
+public import CFSG.Sporadic.Co2Schreier.Model
+public import CFSG.Adapters.ProjectiveSpecialLinear
+public import CFSG.LocalAnalysis.ComponentClassification.ClassicalModelStatedBridge
+public import CFSG.LocalAnalysis.ComponentClassification.SporadicSchreierDispatch
+public import CFSG.LocalAnalysis.RankTwoShapes.UnitaryFour.Bridge
+
+public section
+
+namespace CFSG.ComponentClassification.CatalogSchreierCases
+
+open CFSG.ComponentClassification.SporadicSchreierDispatch
+
+end CFSG.ComponentClassification.CatalogSchreierCases

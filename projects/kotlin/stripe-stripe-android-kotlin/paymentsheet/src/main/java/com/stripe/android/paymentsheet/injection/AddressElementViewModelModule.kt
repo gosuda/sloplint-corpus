@@ -1,0 +1,161 @@
+package com.stripe.android.paymentsheet.injection
+
+import android.content.Context
+import com.stripe.android.checkout.CheckoutSessionPreview
+import com.stripe.android.checkout.CheckoutSessionTaxRegionUpdater
+import com.stripe.android.checkout.analytics.CheckoutAnalyticsEvent.InvocationSource
+import com.stripe.android.checkout.toCheckoutAddress
+import com.stripe.android.core.networking.AnalyticsRequestExecutor
+import com.stripe.android.core.networking.ApiRequest
+import com.stripe.android.core.networking.LegacyAnalyticsRequestFactory
+import com.stripe.android.core.networking.StripeNetworkClient
+import com.stripe.android.payments.core.injection.PRODUCT_USAGE
+import com.stripe.android.paymentsheet.addresselement.AddressDetails
+import com.stripe.android.paymentsheet.addresselement.AddressElementActivityContract
+import com.stripe.android.paymentsheet.addresselement.AddressElementPrimaryButtonAction
+import com.stripe.android.paymentsheet.addresselement.DefaultStripeAutocompleteRepository
+import com.stripe.android.paymentsheet.addresselement.StripeAutocompleteRepository
+import com.stripe.android.paymentsheet.addresselement.StripeHostedAddressAutocompleteClient
+import com.stripe.android.paymentsheet.addresselement.analytics.AddressElementEventReporter
+import com.stripe.android.paymentsheet.addresselement.analytics.AddressLauncherEventReporter
+import com.stripe.android.paymentsheet.addresselement.analytics.CheckoutShippingAddressElementEventReporter
+import com.stripe.android.paymentsheet.addresselement.analytics.StandaloneAddressElementEventReporter
+import com.stripe.android.paymentsheet.repositories.CheckoutSessionResponse
+import com.stripe.android.paymentsheet.repositories.CheckoutSessionResponse.TaxAddressSource
+import com.stripe.android.paymentsheet.repositories.ElementsSessionClientParams
+import com.stripe.android.ui.core.elements.autocomplete.AddressAutocompleteClient
+import dagger.Module
+import dagger.Provides
+import javax.inject.Named
+import javax.inject.Provider
+import javax.inject.Singleton
+
+@Module(
+    subcomponents = [
+        AddressElementViewModelSubcomponent::class,
+        InputAddressViewModelSubcomponent::class,
+    ]
+)
+internal class AddressElementViewModelModule {
+    companion object {
+        internal const val INLINE_AUTOCOMPLETE_CLIENT = "inline_autocomplete_client"
+    }
+
+    @Provides
+    fun provideElementsSessionClientParams(context: Context): ElementsSessionClientParams =
+        ElementsSessionClientParams(
+            mobileAppId = context.packageName,
+            mobileSessionIdProvider = { LegacyAnalyticsRequestFactory.sessionId.toString() },
+        )
+
+    @Provides
+    @Named(PRODUCT_USAGE)
+    fun providesProductUsage() = setOf("PaymentSheet.AddressController")
+
+    @Provides
+    @OptIn(CheckoutSessionPreview::class)
+    internal fun providePrimaryButtonAction(
+        args: AddressElementActivityContract.Args,
+        taxRegionUpdater: CheckoutSessionTaxRegionUpdater,
+    ): AddressElementPrimaryButtonAction = when (args) {
+        is AddressElementActivityContract.Args.Standalone -> {
+            StandalonePrimaryButtonAction
+        }
+        is AddressElementActivityContract.Args.CheckoutShipping -> {
+            CheckoutShippingPrimaryButtonAction(
+                checkoutSessionResponse = args.checkoutSessionResponse,
+                taxRegionUpdater = taxRegionUpdater,
+            )
+        }
+    }
+
+    @Provides
+    internal fun provideAddressElementEventReporter(
+        args: AddressElementActivityContract.Args,
+        addressLauncherEventReporter: AddressLauncherEventReporter,
+        analyticsRequestExecutor: AnalyticsRequestExecutor,
+        analyticsRequestFactory: LegacyAnalyticsRequestFactory,
+    ): AddressElementEventReporter = when (args) {
+        is AddressElementActivityContract.Args.Standalone -> {
+            StandaloneAddressElementEventReporter(addressLauncherEventReporter)
+        }
+        is AddressElementActivityContract.Args.CheckoutShipping -> {
+            CheckoutShippingAddressElementEventReporter(
+                analyticsRequestExecutor = analyticsRequestExecutor,
+                analyticsRequestFactory = analyticsRequestFactory,
+                checkoutSessionId = args.checkoutSessionResponse.id,
+            )
+        }
+    }
+
+    @Provides
+    @Singleton
+    fun provideStripeAutocompleteRepository(
+        stripeNetworkClient: StripeNetworkClient,
+        requestOptionsProvider: Provider<ApiRequest.Options>,
+    ): StripeAutocompleteRepository = DefaultStripeAutocompleteRepository(
+        stripeNetworkClient = stripeNetworkClient,
+        apiRequestFactory = ApiRequest.Factory(),
+        requestOptionsProvider = requestOptionsProvider,
+    )
+
+    @Provides
+    @Singleton
+    @Named(INLINE_AUTOCOMPLETE_CLIENT)
+    internal fun provideInlineAutocompleteClient(
+        args: AddressElementActivityContract.Args,
+        stripeAutocompleteRepository: StripeAutocompleteRepository,
+        addressLauncherEventReporter: AddressLauncherEventReporter,
+    ): AddressAutocompleteClient? {
+        val config = args.config ?: return null
+        return if (config.useStripeHostedAutocomplete) {
+            StripeHostedAddressAutocompleteClient(
+                repository = stripeAutocompleteRepository,
+                eventReporter = addressLauncherEventReporter,
+            )
+        } else {
+            null
+        }
+    }
+
+    @Provides
+    @Singleton
+    fun provideApiConfiguration(
+        args: AddressElementActivityContract.Args
+    ) = args.apiConfiguration
+}
+
+private object StandalonePrimaryButtonAction : AddressElementPrimaryButtonAction {
+    override suspend fun invoke(
+        addressDetails: AddressDetails,
+    ): Result<AddressElementActivityContract.Result> {
+        return Result.success(
+            AddressElementActivityContract.Result.StandaloneSucceeded(addressDetails)
+        )
+    }
+}
+
+@OptIn(CheckoutSessionPreview::class)
+private class CheckoutShippingPrimaryButtonAction(
+    private val checkoutSessionResponse: CheckoutSessionResponse,
+    private val taxRegionUpdater: CheckoutSessionTaxRegionUpdater,
+) : AddressElementPrimaryButtonAction {
+    override suspend fun invoke(
+        addressDetails: AddressDetails,
+    ): Result<AddressElementActivityContract.Result> {
+        val address = addressDetails.address?.toCheckoutAddress()
+            ?: return Result.failure(IllegalArgumentException("Country is required."))
+
+        return taxRegionUpdater.updateServerStateIfNeeded(
+            checkoutSessionResponse = checkoutSessionResponse,
+            addressSource = TaxAddressSource.SHIPPING,
+            invocationSource = InvocationSource.ShippingAddressElement,
+            address = address,
+        ).map { response ->
+            AddressElementActivityContract.Result.CheckoutShippingSucceeded(
+                address = addressDetails,
+                checkoutSessionResponse = response,
+            )
+        }
+    }
+}

@@ -1,0 +1,93 @@
+package com.stripe.android.link.injection
+
+import android.app.Application
+import android.content.Context
+import com.stripe.android.common.di.ElementsSessionClientParamsModule
+import com.stripe.android.core.injection.CoreCommonModule
+import com.stripe.android.core.injection.CoroutineContextModule
+import com.stripe.android.core.injection.ViewModelScope
+import com.stripe.android.googlepaylauncher.injection.GooglePayLauncherModule
+import com.stripe.android.link.DefaultLinkConfigurationLoader
+import com.stripe.android.link.LinkConfigurationLoader
+import com.stripe.android.link.LinkControllerInteractor
+import com.stripe.android.lpmfoundations.paymentmethod.PaymentMethodMetadata
+import com.stripe.android.paymentelement.confirmation.injection.ExtendedPaymentElementConfirmationModule
+import com.stripe.android.payments.core.injection.PRODUCT_USAGE
+import com.stripe.android.payments.core.injection.StripeRepositoryModule
+import com.stripe.android.paymentsheet.analytics.EventReporter
+import com.stripe.android.paymentsheet.featuredinstitutions.NoOpFeaturedInstitutionsHelperModule
+import com.stripe.android.paymentsheet.injection.LinkHoldbackExposureModule
+import com.stripe.android.paymentsheet.injection.PaymentSheetCommonModule
+import com.stripe.android.paymentsheet.repositories.NoOpPaymentMethodMessagingPromotionHelperModule
+import com.stripe.android.paymentsheet.state.NoOpTapToAddConnectionStarterModule
+import com.stripe.android.uicore.image.DefaultStripeImageLoader
+import com.stripe.android.uicore.image.StripeImageLoader
+import dagger.Binds
+import dagger.Module
+import dagger.Provides
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import javax.inject.Named
+import javax.inject.Singleton
+
+@Module(
+    includes = [
+        StripeRepositoryModule::class,
+        ExtendedPaymentElementConfirmationModule::class,
+        NoOpTapToAddConnectionStarterModule::class,
+        PaymentSheetCommonModule::class,
+        GooglePayLauncherModule::class,
+        CoroutineContextModule::class,
+        CoreCommonModule::class,
+        ElementsSessionClientParamsModule::class,
+        LinkHoldbackExposureModule::class,
+        PaymentsIntegrityModule::class,
+        NoOpPaymentMethodMessagingPromotionHelperModule::class,
+        NoOpFeaturedInstitutionsHelperModule::class,
+    ],
+    subcomponents = [
+        LinkControllerPresenterComponent::class,
+        LinkComponent::class,
+    ]
+)
+internal interface LinkControllerModule {
+    @Binds
+    @Singleton
+    fun bindLinkConfigurationLoader(impl: DefaultLinkConfigurationLoader): LinkConfigurationLoader
+
+    companion object {
+        @Provides
+        @Singleton
+        fun provideAppContext(application: Application): Context = application.applicationContext
+
+        @Provides
+        @Singleton
+        fun providePaymentMethodMetadata(interactor: LinkControllerInteractor): PaymentMethodMetadata? {
+            return interactor.paymentMethodMetadata
+        }
+
+        // TODO
+        @Provides
+        @Singleton
+        fun provideEventReporterMode(): EventReporter.Mode = EventReporter.Mode.Custom
+
+        @Provides
+        @Singleton
+        @Named(PRODUCT_USAGE)
+        fun provideProductUsageTokens() = setOf("LinkPaymentMethodLauncher")
+
+        @Provides
+        @Singleton
+        fun provideStripeImageLoader(context: Context): StripeImageLoader {
+            return DefaultStripeImageLoader(context)
+        }
+
+        @Provides
+        @Singleton
+        @ViewModelScope
+        fun provideCoroutineScope(): CoroutineScope {
+            return CoroutineScope(SupervisorJob() + Dispatchers.Main)
+        }
+    }
+}

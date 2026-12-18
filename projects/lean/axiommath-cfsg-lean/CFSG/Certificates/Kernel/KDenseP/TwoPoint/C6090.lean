@@ -1,0 +1,49 @@
+module
+
+public import CFSG.Certificates.Kernel.KDenseP.TwoPoint.MonoTab
+public import CFSG.Certificates.Kernel.KDenseP.TwoPoint.Pairs
+public import Certificates.Data.Kernel.KDenseP.Words
+public import CFSG.Certificates.Kernel.KDense.Data.Fix
+public import CFSG.Certificates.Kernel.KDenseP.TwoPoint.Run
+public import Certificates.Data.Kernel.KDenseP.Replay
+public import CFSG.Certificates.Kernel.Common.Plan
+public import CFSG.Certificates.Kernel.KDense.Y443.Pairs
+public import CFSG.Monster.AxisCount.CoverLetters
+public import CFSG.Monster.B.TwoA.Base.Flags
+public import CFSG.Monster.B.TwoA.Base.Par45A
+public import CFSG.Monster.B.TwoA.Par3.Main
+public import CFSG.Monster.B.TwoA.Par3.MainBase
+public import CFSG.Monster.B.TwoA.Sp8.GenActionHom
+public import CFSG.Monster.Existence.ELevelBasic
+public import CFSG.Monster.Existence.TwoPoint.GammaExclCheckBase
+public import CFSG.Monster.Existence.TwoPoint.ThetaTrace
+public import CFSG.Sporadic.Bridge.Fi23Surj
+public import CFSG.YGroups.Y443.Native.EdgeNoncommBase
+
+public section
+
+set_option maxRecDepth 100000
+
+#kc_plan CFSG.KD.TP.c6090 "c6090.plan.txt" 13046 9094728641581049258
+#kc_plan CFSG.KD.TP.c6090 "c6090.grp.txt" 565 10728716477814980531
+#kc_select CFSG.KD.TP.c6090 CH CH 33
+#kc_select CFSG.KD.TP.c6090 IXf IX 60
+#kc_select CFSG.KD.TP.c6090 PRf PR 3
+#kc_select CFSG.KD.TP.c6090 GKf GK 33
+#kc_listDispatch CFSG.KD.TP.c6090 WD wd 60
+#kc_listDispatch CFSG.KD.TP.c6090 Gf G 18
+
+namespace CFSG.KD.TP.c6090
+
+open CFSG.KC.KDense
+
+@[expose] noncomputable def WL (σ : Nat) : List CFSG.Monster.AxisCount.Native.Gen :=
+  CFSG.KC.KDenseP.decW (WD σ)
+
+@[expose] noncomputable def rn (c : Nat) (s : St) : St := CFSG.KD.TP.run (WD (f20 c (nat_lit 0))) c s
+
+@[expose] noncomputable def CHI (k : Nat) : Nat := CH (IXf k)
+
+end CFSG.KD.TP.c6090
+
+end

@@ -1,0 +1,24 @@
+module
+
+public import CFSG.LocalAnalysis.ComponentClassification.ExcSelectorOddToral
+public import CFSG.LieType.Chevalley.LangNormalizerInvolutionTorus
+public import CFSG.LieType.Chevalley.OrthogonalFixedOrbitRankOne
+public import CFSG.LocalAnalysis.ComponentClassification.CatalogueBGeneralLinear
+public import CFSG.LocalAnalysis.ComponentClassification.CatalogueUStatement
+public import CFSG.LocalAnalysis.ComponentClassification.ExcSelectorComponents
+public import CFSG.LocalAnalysis.ComponentClassification.GSLitInputs
+public import CFSG.LocalAnalysis.ComponentClassification.UnbalancedCorrCentralSylowMaximality
+public import CFSG.LocalAnalysis.ComponentClassification.UnbalancedGSAContainedSource
+public import CFSG.LocalAnalysis.ComponentClassification.UnbalancedLayerOddCoreUnbalancingTriple
+public import CFSG.LocalAnalysis.ZStar.BrauerSylowFusion
+public import CFSG.LocalAnalysis.ZStar.PrincipalBlockTraceApplication
+
+public section
+
+namespace CFSG.StandardType.ExcSplitRootGen
+
+open CFSG.Blueprint.Chevalley CFSG.LieType.Chevalley
+
+end CFSG.StandardType.ExcSplitRootGen
+
+end

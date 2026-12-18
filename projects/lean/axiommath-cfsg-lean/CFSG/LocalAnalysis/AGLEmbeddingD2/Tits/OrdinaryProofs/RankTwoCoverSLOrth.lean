@@ -1,0 +1,38 @@
+module
+
+public import CFSG.Assembly.RankThreeEvenDefs
+public import CFSG.Fischer.Classification.Recognition.PSU6
+public import CFSG.LieType.Steinberg.Classical.SpecialLinear
+public import CFSG.LocalAnalysis.AGLEmbeddingD2.Ambient
+public import CFSG.LocalAnalysis.ComponentClassification.ClassicalModelStatedBridge
+
+namespace CFSG.AGLEmbeddingD2.Tits.OrdinaryProofs.RankTwoCoverSLOrth
+
+open Matrix CFSG.LieType.Universal CFSG.LieType.Universal.SpecialLinear
+open CFSG.LieType.Steinberg CFSG.LieType.Steinberg.SL
+
+variable {m : ℕ} {F : Type} [Field F]
+
+public theorem mem_rootGroup_single (k : Fin m) (x : Matrix.SpecialLinearGroup (Fin (m + 1)) F)
+    (hx : x ∈ (rootDatum m F).rootGroup (Pi.single k 1)) :
+    ∃ c : F, (x : Matrix (Fin (m + 1)) (Fin (m + 1)) F) =
+      Matrix.transvection k.castSucc k.succ c := by
+  have hpq : k.castSucc ≠ k.succ := (Fin.castSucc_lt_succ).ne
+  have e := rootGroup_eq m F hpq (toStd_single m k)
+  have hx' : x ∈ rootSubgroup m F hpq := by rw [← e]; exact hx
+  rw [mem_rootSubgroup] at hx'
+  obtain ⟨c, rfl⟩ := hx'
+  exact ⟨c, rfl⟩
+
+public theorem mem_rootGroup_neg_single (k : Fin m) (x : Matrix.SpecialLinearGroup (Fin (m + 1)) F)
+    (hx : x ∈ (rootDatum m F).rootGroup (-Pi.single k 1)) :
+    ∃ c : F, (x : Matrix (Fin (m + 1)) (Fin (m + 1)) F) =
+      Matrix.transvection k.succ k.castSucc c := by
+  have hpq : k.succ ≠ k.castSucc := (Fin.castSucc_lt_succ).ne.symm
+  have e := rootGroup_eq m F hpq (toStd_neg_single k)
+  have hx' : x ∈ rootSubgroup m F hpq := by rw [← e]; exact hx
+  rw [mem_rootSubgroup] at hx'
+  obtain ⟨c, rfl⟩ := hx'
+  exact ⟨c, rfl⟩
+
+end CFSG.AGLEmbeddingD2.Tits.OrdinaryProofs.RankTwoCoverSLOrth

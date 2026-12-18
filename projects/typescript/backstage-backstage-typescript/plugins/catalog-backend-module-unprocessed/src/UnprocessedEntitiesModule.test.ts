@@ -1,0 +1,381 @@
+/*
+ * Copyright 2024 The Backstage Authors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+import express from 'express';
+import request from 'supertest';
+import knex, { Knex } from 'knex';
+import { UnprocessedEntitiesModule } from './UnprocessedEntitiesModule';
+import {
+  AuthorizeResult,
+  type PermissionEvaluator,
+} from '@backstage/plugin-permission-common';
+import { mockCredentials, mockServices } from '@backstage/backend-test-utils';
+
+describe('UnprocessedEntitiesModule', () => {
+  let db: Knex;
+  let app: express.Express;
+  let mockPermissions: jest.Mocked<PermissionEvaluator>;
+
+  beforeEach(async () => {
+    db = knex({
+      client: 'better-sqlite3',
+      connection: { filename: ':memory:' },
+      useNullAsDefault: true,
+    });
+
+    await db.schema.createTable('refresh_state', table => {
+      table.string('entity_id').primary();
+      table.string('entity_ref');
+      table.text('unprocessed_entity');
+      table.text('unprocessed_hash').nullable();
+      table.text('processed_entity').nullable();
+      table.text('result_hash').nullable();
+      table.text('cache').nullable();
+      table.text('errors').nullable();
+      table.text('location_key').nullable();
+      table.string('next_update_at');
+      table.string('last_discovery_at');
+    });
+
+    await db.schema.createTable('final_entities', table => {
+      table.string('entity_id').primary();
+      table.string('entity_ref').unique();
+      table.text('final_entity').nullable();
+      table.string('deleted_at').nullable();
+      table.string('winner_candidate_id').nullable();
+    });
+
+    const now = new Date().toISOString();
+
+    await db('refresh_state').insert({
+      entity_id: 'pending-entity',
+      entity_ref: 'component:default/pending',
+      unprocessed_entity: JSON.stringify({
+        apiVersion: 'backstage.io/v1alpha1',
+        kind: 'Component',
+        metadata: { name: 'pending' },
+        spec: { owner: 'group:default/team-a', type: 'service' },
+      }),
+      next_update_at: now,
+      last_discovery_at: now,
+    });
+
+    await db('refresh_state').insert({
+      entity_id: 'failed-entity',
+      entity_ref: 'component:default/failed',
+      unprocessed_entity: JSON.stringify({
+        apiVersion: 'backstage.io/v1alpha1',
+        kind: 'Component',
+        metadata: { name: 'failed' },
+        spec: { owner: 'group:default/team-a', type: 'service' },
+      }),
+      errors: JSON.stringify([{ message: 'something broke' }]),
+      next_update_at: now,
+      last_discovery_at: now,
+    });
+
+    // Re-created after a deletion: its final row is the old tombstone, with
+    // a different ID. It is pending, not failed.
+    await db('refresh_state').insert({
+      entity_id: 'recreated-entity',
+      entity_ref: 'component:default/recreated',
+      unprocessed_entity: JSON.stringify({
+        apiVersion: 'backstage.io/v1alpha1',
+        kind: 'Component',
+        metadata: { name: 'recreated' },
+        spec: { owner: 'group:default/team-a', type: 'service' },
+      }),
+      next_update_at: now,
+      last_discovery_at: now,
+    });
+
+    // Re-created over an empty row from before tombstones, which has no
+    // deletion time. It is pending too.
+    await db('refresh_state').insert({
+      entity_id: 'recreated-legacy-entity',
+      entity_ref: 'component:default/recreated-legacy',
+      unprocessed_entity: JSON.stringify({
+        apiVersion: 'backstage.io/v1alpha1',
+        kind: 'Component',
+        metadata: { name: 'recreated-legacy' },
+        spec: { owner: 'group:default/team-a', type: 'service' },
+      }),
+      next_update_at: now,
+      last_discovery_at: now,
+    });
+
+    // Re-created while its deleted predecessor's body is still published. It
+    // is pending until its own body replaces that one.
+    await db('refresh_state').insert({
+      entity_id: 'recreated-stale-entity',
+      entity_ref: 'component:default/recreated-stale',
+      unprocessed_entity: JSON.stringify({
+        apiVersion: 'backstage.io/v1alpha1',
+        kind: 'Component',
+        metadata: { name: 'recreated-stale' },
+        spec: { owner: 'group:default/team-a', type: 'service' },
+      }),
+      next_update_at: now,
+      last_discovery_at: now,
+    });
+
+    // Re-created and already published into the old slot. It is neither
+    // pending nor failed.
+    await db('refresh_state').insert({
+      entity_id: 'revived-entity',
+      entity_ref: 'component:default/revived',
+      unprocessed_entity: JSON.stringify({
+        apiVersion: 'backstage.io/v1alpha1',
+        kind: 'Component',
+        metadata: { name: 'revived' },
+        spec: { owner: 'group:default/team-a', type: 'service' },
+      }),
+      next_update_at: now,
+      last_discovery_at: now,
+    });
+
+    await db('final_entities').insert([
+      {
+        entity_id: 'stale-slot',
+        entity_ref: 'component:default/recreated-stale',
+        final_entity: '{}',
+      },
+      {
+        entity_id: 'revived-slot',
+        entity_ref: 'component:default/revived',
+        final_entity: '{}',
+        winner_candidate_id: 'revived-entity',
+      },
+      {
+        entity_id: 'legacy-slot',
+        entity_ref: 'component:default/recreated-legacy',
+        final_entity: null,
+      },
+      {
+        entity_id: 'failed-entity',
+        entity_ref: 'component:default/failed',
+        final_entity: null,
+      },
+      {
+        entity_id: 'old-slot',
+        entity_ref: 'component:default/recreated',
+        final_entity: null,
+        deleted_at: now,
+      },
+      // A tombstone with no candidate is neither pending nor failed.
+      {
+        entity_id: 'deleted-slot',
+        entity_ref: 'component:default/deleted',
+        final_entity: null,
+        deleted_at: now,
+      },
+    ]);
+
+    mockPermissions = {
+      authorize: jest.fn(),
+      authorizeConditional: jest.fn(),
+    };
+
+    app = express();
+    const router = express.Router();
+    app.use(router);
+
+    const module = UnprocessedEntitiesModule.create({
+      database: db,
+      router: { use: handler => router.use(handler) },
+      permissions: mockPermissions,
+      httpAuth: mockServices.httpAuth(),
+    });
+    module.registerRoutes();
+
+    app.use(
+      (
+        err: Error & { statusCode?: number },
+        _req: express.Request,
+        res: express.Response,
+        _next: express.NextFunction,
+      ) => {
+        const status =
+          err.statusCode ?? (err.name === 'NotAllowedError' ? 403 : 500);
+        res.status(status).json({ error: { name: err.name } });
+      },
+    );
+  });
+
+  afterEach(async () => {
+    await db.destroy();
+  });
+
+  describe('GET /entities/unprocessed/pending', () => {
+    it('returns pending entities when authorized', async () => {
+      mockPermissions.authorize.mockResolvedValue([
+        { result: AuthorizeResult.ALLOW },
+      ]);
+
+      const response = await request(app)
+        .get('/entities/unprocessed/pending')
+        .auth(mockCredentials.user.token(), { type: 'bearer' });
+
+      expect(response.status).toBe(200);
+      expect(response.body.type).toBe('pending');
+      expect(
+        response.body.entities
+          .map((e: { entity_ref: string }) => e.entity_ref)
+          .sort(),
+      ).toEqual([
+        'component:default/pending',
+        'component:default/recreated',
+        'component:default/recreated-legacy',
+        'component:default/recreated-stale',
+      ]);
+      expect(
+        response.body.entities
+          .map((e: { entity_id: string }) => e.entity_id)
+          .sort(),
+      ).toEqual([
+        'pending-entity',
+        'recreated-entity',
+        'recreated-legacy-entity',
+        'recreated-stale-entity',
+      ]);
+      // Columns from the joined final entity must not leak into the result.
+      for (const entity of response.body.entities) {
+        expect(entity).not.toHaveProperty('final_entity');
+      }
+      expect(mockPermissions.authorize).toHaveBeenCalledTimes(1);
+    });
+
+    it('returns 403 when not authorized', async () => {
+      mockPermissions.authorize.mockResolvedValue([
+        { result: AuthorizeResult.DENY },
+      ]);
+
+      const response = await request(app)
+        .get('/entities/unprocessed/pending')
+        .auth(mockCredentials.user.token(), { type: 'bearer' });
+
+      expect(response.status).toBe(403);
+      expect(mockPermissions.authorize).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('GET /entities/unprocessed/failed', () => {
+    it('returns failed entities when authorized', async () => {
+      mockPermissions.authorize.mockResolvedValue([
+        { result: AuthorizeResult.ALLOW },
+      ]);
+
+      const response = await request(app)
+        .get('/entities/unprocessed/failed')
+        .auth(mockCredentials.user.token(), { type: 'bearer' });
+
+      expect(response.status).toBe(200);
+      expect(response.body.type).toBe('failed');
+      expect(response.body.entities).toHaveLength(1);
+      expect(response.body.entities[0]).toEqual(
+        expect.objectContaining({
+          entity_id: 'failed-entity',
+          entity_ref: 'component:default/failed',
+        }),
+      );
+      expect(response.body.entities[0]).not.toHaveProperty('final_entity');
+      expect(mockPermissions.authorize).toHaveBeenCalledTimes(1);
+    });
+
+    it('returns 403 when not authorized', async () => {
+      mockPermissions.authorize.mockResolvedValue([
+        { result: AuthorizeResult.DENY },
+      ]);
+
+      const response = await request(app)
+        .get('/entities/unprocessed/failed')
+        .auth(mockCredentials.user.token(), { type: 'bearer' });
+
+      expect(response.status).toBe(403);
+      expect(mockPermissions.authorize).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it('works before the catalog has added the tombstone columns', async () => {
+    mockPermissions.authorize.mockResolvedValue([
+      { result: AuthorizeResult.ALLOW },
+    ]);
+    await db.schema.alterTable('final_entities', table => {
+      table.dropColumn('deleted_at');
+      table.dropColumn('winner_candidate_id');
+    });
+    await db('final_entities')
+      .whereIn('entity_id', ['old-slot', 'deleted-slot', 'revived-slot'])
+      .delete();
+
+    const pending = await request(app)
+      .get('/entities/unprocessed/pending')
+      .auth(mockCredentials.user.token(), { type: 'bearer' });
+    expect(pending.status).toBe(200);
+    expect(
+      pending.body.entities
+        .map((e: { entity_ref: string }) => e.entity_ref)
+        .sort(),
+    ).toEqual([
+      'component:default/pending',
+      'component:default/recreated',
+      'component:default/recreated-legacy',
+      'component:default/recreated-stale',
+      'component:default/revived',
+    ]);
+
+    const failed = await request(app)
+      .get('/entities/unprocessed/failed')
+      .auth(mockCredentials.user.token(), { type: 'bearer' });
+    expect(failed.status).toBe(200);
+    expect(
+      failed.body.entities.map((e: { entity_id: string }) => e.entity_id),
+    ).toEqual(['failed-entity']);
+  });
+
+  describe('DELETE /entities/unprocessed/delete/:entity_id', () => {
+    it('deletes entity when authorized', async () => {
+      mockPermissions.authorize.mockResolvedValue([
+        { result: AuthorizeResult.ALLOW },
+      ]);
+
+      const response = await request(app)
+        .delete('/entities/unprocessed/delete/failed-entity')
+        .auth(mockCredentials.user.token(), { type: 'bearer' });
+
+      expect(response.status).toBe(204);
+      expect(mockPermissions.authorize).toHaveBeenCalledTimes(1);
+
+      const remaining = await db('refresh_state')
+        .where({ entity_id: 'failed-entity' })
+        .select();
+      expect(remaining).toHaveLength(0);
+    });
+
+    it('returns 403 when not authorized', async () => {
+      mockPermissions.authorize.mockResolvedValue([
+        { result: AuthorizeResult.DENY },
+      ]);
+
+      const response = await request(app)
+        .delete('/entities/unprocessed/delete/failed-entity')
+        .auth(mockCredentials.user.token(), { type: 'bearer' });
+
+      expect(response.status).toBe(403);
+      expect(mockPermissions.authorize).toHaveBeenCalledTimes(1);
+    });
+  });
+});
