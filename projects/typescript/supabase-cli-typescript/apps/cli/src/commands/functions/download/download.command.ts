@@ -1,0 +1,114 @@
+import { withSidebar } from "../../../command-internal/command-sidebar.ts";
+import { Effect, Option, Schema } from "effect";
+import { Argument, Command, Flag } from "effect/cli";
+import type * as CliCommand from "effect/cli/Command";
+import { withPermissions } from "../../../command-internal/command-permissions/command-permissions.annotation.ts";
+import { compose } from "../../../command-internal/command-permissions/model.ts";
+import { withCliConfigFlags } from "../../../config/cli-config-flags.ts";
+import { cliConfigValuesLayer } from "../../../config/cli-config-values.layer.ts";
+import { projectRefPicker } from "../../../config/project-ref.layer.ts";
+import { linkedProjectCache } from "../../../telemetry/linked-project-cache.layer.ts";
+import { functionsDownload as functionsDownloadCalls } from "../../../shared/functions/download.ts";
+import { managementApiRuntime } from "../../../command-internal/management-api-runtime.layer.ts";
+import { withManagedHandler } from "../../../command-internal/command-executor.ts";
+import { RemovedSurfaceError } from "../../../command-internal/removed-command.ts";
+import { functionsDownload, resolveDownloadProject } from "./download.handler.ts";
+import { withTargetPolicy } from "../../../command-internal/target/target-policy.ts";
+import { branchResolution } from "../../../command-internal/target/branch-resolution.ts";
+import { projectTargetFlags } from "../../../command-internal/target/target-flags.ts";
+import { withSearchHints } from "../../../command-internal/search-hints.ts";
+
+const config = {
+  functionName: Argument.String("Function name").pipe(
+    Argument.withDescription("Name of the Function to download. Downloads all if omitted."),
+    Argument.optional,
+  ),
+  ...projectTargetFlags(),
+  useApi: Flag.Boolean("use-api").pipe(
+    Flag.withDescription("Unbundle functions server-side without using Docker."),
+    Flag.withDefault(false),
+  ),
+  useDocker: Flag.Boolean("use-docker").pipe(
+    Flag.withDescription("Use Docker to unbundle functions locally."),
+    Flag.withDefault(true),
+    Flag.withHidden,
+  ),
+  // Kept parsed (and hidden) only so using it produces an actionable removal error instead of
+  // an unknown-flag parse error.
+  legacyBundle: Flag.Boolean("legacy-bundle").pipe(
+    Flag.withDescription("Removed: use --use-api instead."),
+    Flag.optional,
+    Flag.withHidden,
+  ),
+} as const;
+
+export type FunctionsDownloadFlags = CliCommand.Command.Config.Infer<typeof config>;
+
+export const downloadExecution = {
+  config,
+  resolveProject: resolveDownloadProject,
+  handler: functionsDownload,
+  output: Schema.Struct({
+    function_slugs: Schema.Array(Schema.String),
+    project_ref: Schema.String,
+    message: Schema.String,
+  }),
+  hooks: {
+    onFlagsParsed: (flags: FunctionsDownloadFlags) => {
+      if (Option.isNone(flags.legacyBundle)) return Effect.void;
+      const slug = Option.getOrElse(flags.functionName, () => "<slug>");
+      return Effect.fail(
+        new RemovedSurfaceError({
+          message: "--legacy-bundle was removed.",
+          kind: "flag",
+          suggestion: `Retry with \`supabase functions download --use-api ${slug}\` to unbundle server-side without Docker. If that also fails and the Function was deployed with a CLI older than 1.120.0, redeploy it with the current CLI.`,
+        }),
+      );
+    },
+  },
+};
+
+export const functionsDownloadCommand = Command.make("download", config).pipe(
+  withSearchHints({
+    intents: [
+      "get the source code of a deployed function",
+      "copy edge functions from the hosted project to my machine",
+      "retrieve function code I deployed earlier",
+    ],
+    keywords: ["fetch function"],
+  }),
+  withSidebar({ title: "Download a function" }),
+  Command.withDescription(
+    "Download the source code for a Function from the linked Supabase project. If no function name is provided, downloads all functions.",
+  ),
+  Command.withShortDescription("Download a Function from Supabase"),
+  Command.withExamples([
+    {
+      command: "supabase functions download hello-world",
+      description: "Download a single function from the linked project",
+    },
+    {
+      command: "supabase functions download --remote=abcdefghijklmnopqrst",
+      description: "Download all functions from a specific project",
+    },
+  ]),
+  withPermissions(
+    compose(
+      {
+        operations: [],
+        noApiEffectFlags: ["use-api", "use-docker", "legacy-bundle"],
+      },
+      functionsDownloadCalls,
+      projectRefPicker,
+      linkedProjectCache,
+      branchResolution,
+    ),
+  ),
+  withManagedHandler({
+    ...downloadExecution,
+    runtime: managementApiRuntime(["functions", "download"]),
+  }),
+  Command.provide(cliConfigValuesLayer),
+  withCliConfigFlags(config),
+  withTargetPolicy({ group: "hosted", consent: "none" }),
+);

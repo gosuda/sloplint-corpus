@@ -1,0 +1,135 @@
+import { BunPath } from "@effect/platform-bun";
+import { Effect, Path } from "effect";
+
+import { CommandSettings } from "../../../config/command-settings.service.ts";
+import { resolveTargetAndRegisterLinkedProject } from "../../../command-internal/target/resolve-target.ts";
+import { Output } from "../../../shared/output/output.service.ts";
+import { requireTargetMutationConsent } from "../../../command-internal/hosted-consent/hosted-consent.ts";
+import type { StorageGateway } from "../../../command-internal/storage-gateway.ts";
+import { splitBucketPrefix } from "../../../command-internal/storage-url.ts";
+import {
+  assertStorageWorkdir,
+  connectStorageGateway,
+  loadStorageConfig,
+  parseStorageUrlEffect,
+} from "../storage.frame.ts";
+import {
+  StorageMissingPathError,
+  StorageObjectNotFoundError,
+  StorageUnsupportedMoveError,
+} from "../storage.errors.ts";
+import { listStoragePaths } from "../storage.iterate.ts";
+import type { StorageMvFlags } from "./mv.command.ts";
+
+/**
+ * `supabase storage mv <src> <dst>` — move objects within a bucket. Both
+ * paths must be `ss://` and in the same bucket. A direct move that returns
+ * `not_found` falls back to a recursive per-object move when `--recursive`
+ * is set.
+ */
+export const storageMv = Effect.fn("storage.mv")(function* (flags: StorageMvFlags) {
+  const output = yield* Output;
+  const cliSettings = yield* CommandSettings;
+  const posixPath = yield* Effect.provide(Path.Path, BunPath.layerPosix);
+
+  yield* assertStorageWorkdir(cliSettings.workdir);
+  const target = yield* resolveTargetAndRegisterLinkedProject(flags);
+  const projectRef = target.kind === "linked" ? target.ref : "";
+  const loaded = yield* loadStorageConfig(cliSettings, projectRef);
+  if (loaded.appliedRemote !== undefined) {
+    yield* output.raw(`Loading config override: [remotes.${loaded.appliedRemote}]\n`, "stderr");
+  }
+
+  // Parse and validate both paths before building the client: both must be ss://, at
+  // least one prefix non-empty, and the same bucket.
+  const srcParsed = yield* parseStorageUrlEffect(flags.src);
+  const dstParsed = yield* parseStorageUrlEffect(flags.dst);
+  const [srcBucket, srcPrefix] = splitBucketPrefix(srcParsed);
+  const [dstBucket, dstPrefix] = splitBucketPrefix(dstParsed);
+  if (srcPrefix.length === 0 && dstPrefix.length === 0) {
+    return yield* new StorageMissingPathError();
+  }
+  if (srcBucket !== dstBucket) {
+    return yield* new StorageUnsupportedMoveError();
+  }
+
+  yield* requireTargetMutationConsent(target, {
+    action: `Move ${srcParsed} to ${dstParsed}`,
+    details: flags.recursive ? ["Every object under the source path is moved."] : [],
+  });
+
+  return yield* connectStorageGateway(
+    { projectRef, config: loaded.config, userAgent: cliSettings.userAgent },
+    (gateway) =>
+      Effect.gen(function* () {
+        yield* output.raw(`Moving object: ${srcParsed} => ${dstParsed}\n`, "stderr");
+        const result = yield* gateway.moveObject(srcBucket, srcPrefix, dstPrefix).pipe(
+          Effect.map((message) => ({ moved: true, message })),
+          Effect.catchTag("StorageGatewayStatusError", (error) =>
+            error.body.includes('"error":"not_found"') && flags.recursive
+              ? Effect.succeed({ moved: false, message: "" })
+              : Effect.fail(error),
+          ),
+        );
+
+        if (result.moved) {
+          yield* output.raw(`${result.message}\n`, "stderr");
+          return { output: { message: "" as const } };
+        }
+
+        // Recursive fallback on `not_found`.
+        const moved = yield* moveStorageObjectAll(
+          gateway,
+          output,
+          posixPath,
+          `${srcParsed}/`,
+          dstParsed,
+        );
+        return { output: { message: "" as const, moved } };
+      }),
+  );
+});
+
+/**
+ * BFS over the source tree (LIFO), moving each object with its `srcPrefix`→`dstPrefix` rewrite.
+ * `srcPath` is terminated by `/`. Fails with `Object not found: <srcPath>` when nothing moved.
+ */
+const moveStorageObjectAll = Effect.fn("storage.mv.moveAll")(function* (
+  gateway: StorageGateway,
+  output: typeof Output.Service,
+  posixPath: Path.Path,
+  srcPath: string,
+  dstPath: string,
+) {
+  const [, dstPrefix] = splitBucketPrefix(dstPath);
+  let count = 0;
+  const queue: Array<string> = [srcPath];
+  while (queue.length > 0) {
+    const dirPath = queue.pop();
+    if (dirPath === undefined) break;
+    const paths = yield* listStoragePaths(gateway, output, dirPath);
+    for (const objectName of paths) {
+      const objectPath = dirPath + objectName;
+      if (objectName.endsWith("/")) {
+        queue.push(objectPath);
+        continue;
+      }
+      count++;
+      const relPath = objectPath.startsWith(srcPath)
+        ? objectPath.slice(srcPath.length)
+        : objectPath;
+      const [srcBucket, srcPrefix] = splitBucketPrefix(objectPath);
+      const absPath = posixPath.join(dstPrefix, relPath);
+      yield* output.raw(
+        `Moving object: ${objectPath} => ${posixPath.join(dstPath, relPath)}\n`,
+        "stderr",
+      );
+      yield* gateway.moveObject(srcBucket, srcPrefix, absPath);
+    }
+  }
+  yield* Effect.annotateCurrentSpan({ "file.count": count });
+  if (count === 0) {
+    return yield* new StorageObjectNotFoundError(srcPath);
+  }
+  return count;
+});

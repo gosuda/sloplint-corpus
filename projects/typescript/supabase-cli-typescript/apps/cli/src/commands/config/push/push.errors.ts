@@ -1,0 +1,254 @@
+import { Data } from "effect";
+import {
+  actionability,
+  type CliErrorActionabilityDeclaration,
+  ErrorActionabilityId,
+  statusCodeActionability,
+} from "../../../shared/telemetry/error-actionability.ts";
+
+/**
+ * Tagged errors for `supabase config push`.
+ *
+ * Two shapes recur:
+ *   - **network** errors carry `{ message }` (and sometimes `decode` — a 200
+ *     response the client could not decode, reclassified as an API-response
+ *     problem rather than a transport one).
+ *   - **status** errors carry `{ status, body, message }`; every update path
+ *     shares the generic `unexpected status <code>: <body>` text except
+ *     list-addons and enable-webhook, which keep their own prefixes.
+ *
+ * Project-ref / credential errors come from the shared resolver + credential
+ * services and are intentionally not redeclared here.
+ */
+
+interface MessageOnlyArgs {
+  readonly message: string;
+}
+
+/**
+ * A network-error shape that may instead represent a 200-response body decode
+ * failure (`SchemaError` folded in by `mapHttpError`).
+ * `decode: true` reclassifies the failure as an API-response problem rather
+ * than a transport/network problem.
+ */
+interface DecodableNetworkErrorArgs {
+  readonly message: string;
+  readonly decode?: boolean;
+}
+
+interface StatusErrorArgs {
+  readonly status: number;
+  readonly body: string;
+  readonly message: string;
+}
+
+/** Local config file missing or unparseable. Aborts before any network call. */
+export class ConfigPushLoadConfigError extends Data.TaggedError(
+  "ConfigPushLoadConfigError",
+)<MessageOnlyArgs> {
+  get [ErrorActionabilityId](): CliErrorActionabilityDeclaration {
+    return actionability.invalidConfig;
+  }
+}
+
+/**
+ * The resolved `--workdir`/`SUPABASE_WORKDIR` doesn't exist or isn't a
+ * directory (`validateWorkdirIsDirectory`). Only reachable when the
+ * user explicitly set it — beats target resolution, the config load, and
+ * every network call.
+ */
+export class ConfigPushWorkdirError extends Data.TaggedError(
+  "ConfigPushWorkdirError",
+)<MessageOnlyArgs> {
+  get [ErrorActionabilityId](): CliErrorActionabilityDeclaration {
+    return actionability.provideFlags;
+  }
+}
+
+// The getProject probe that tells the user whether ref is the linked project or a branch is
+// entirely best-effort: a 404 is the branch signal, and any other outcome (a timeout, a
+// transport failure, or an unexpected status) degrades to an uncertain target rather than
+// aborting the push. There is no error class for this probe — it never fails the command.
+
+export class ConfigPushListAddonsNetworkError extends Data.TaggedError(
+  "ConfigPushListAddonsNetworkError",
+)<DecodableNetworkErrorArgs> {
+  get [ErrorActionabilityId](): CliErrorActionabilityDeclaration {
+    if (this.decode === true) {
+      return { ...actionability.apiStatus, fingerprint_suffix: "api_response" };
+    }
+    return actionability.externalNetwork;
+  }
+}
+
+export class ConfigPushListAddonsStatusError extends Data.TaggedError(
+  "ConfigPushListAddonsStatusError",
+)<StatusErrorArgs> {
+  get [ErrorActionabilityId](): CliErrorActionabilityDeclaration {
+    return statusCodeActionability(this.status, { notFoundIsInvalidInput: true });
+  }
+}
+
+/**
+ * Transport failure or undecodable response reading the project's effective
+ * configuration. `decode === true` reclassifies a 200 response the client
+ * could not decode as an API-response problem rather than a transport one —
+ * same rule as `diff/diff.errors.ts`'s `ConfigDiffReadNetworkError`.
+ */
+export class ConfigPushConfigReadNetworkError extends Data.TaggedError(
+  "ConfigPushConfigReadNetworkError",
+)<DecodableNetworkErrorArgs> {
+  get [ErrorActionabilityId](): CliErrorActionabilityDeclaration {
+    return this.decode === true
+      ? { ...actionability.apiStatus, fingerprint_suffix: "api_response" }
+      : actionability.externalNetwork;
+  }
+}
+
+/**
+ * The effective project config read returned a non-200 status.
+ * `/v2/projects/{ref}/config` names a user-selected resource, so a 404 means
+ * "wrong project ref" — user-actionable, not an external-service problem
+ * (same rule as `diff/diff.errors.ts`'s `ConfigDiffReadStatusError`).
+ */
+export class ConfigPushConfigReadStatusError extends Data.TaggedError(
+  "ConfigPushConfigReadStatusError",
+)<StatusErrorArgs> {
+  get [ErrorActionabilityId](): CliErrorActionabilityDeclaration {
+    return statusCodeActionability(this.status, { notFoundIsInvalidInput: true });
+  }
+}
+
+/**
+ * The effective project config read returned 200 with no block populated at all
+ * (`scope.present` empty) — a scoped or otherwise restricted token most plausibly produces
+ * this. Pushing against an empty remote view would mean treating every locally declared
+ * property as a fresh write with no remote value to compare against, so this aborts before
+ * touching any resource rather than risk that.
+ */
+export class ConfigPushConfigEmptyError extends Data.TaggedError(
+  "ConfigPushConfigEmptyError",
+)<MessageOnlyArgs> {
+  get [ErrorActionabilityId](): CliErrorActionabilityDeclaration {
+    return actionability.accountAccess;
+  }
+}
+
+export class ConfigPushApiUpdateNetworkError extends Data.TaggedError(
+  "ConfigPushApiUpdateNetworkError",
+)<DecodableNetworkErrorArgs> {
+  get [ErrorActionabilityId](): CliErrorActionabilityDeclaration {
+    return this.decode === true
+      ? { ...actionability.apiStatus, fingerprint_suffix: "api_response" }
+      : actionability.externalNetwork;
+  }
+}
+export class ConfigPushApiUpdateStatusError extends Data.TaggedError(
+  "ConfigPushApiUpdateStatusError",
+)<StatusErrorArgs> {
+  get [ErrorActionabilityId](): CliErrorActionabilityDeclaration {
+    return statusCodeActionability(this.status, { notFoundIsInvalidInput: true });
+  }
+}
+
+export class ConfigPushDbUpdateNetworkError extends Data.TaggedError(
+  "ConfigPushDbUpdateNetworkError",
+)<DecodableNetworkErrorArgs> {
+  get [ErrorActionabilityId](): CliErrorActionabilityDeclaration {
+    return this.decode === true
+      ? { ...actionability.apiStatus, fingerprint_suffix: "api_response" }
+      : actionability.externalNetwork;
+  }
+}
+export class ConfigPushDbUpdateStatusError extends Data.TaggedError(
+  "ConfigPushDbUpdateStatusError",
+)<StatusErrorArgs> {
+  get [ErrorActionabilityId](): CliErrorActionabilityDeclaration {
+    return statusCodeActionability(this.status, { notFoundIsInvalidInput: true });
+  }
+}
+
+export class ConfigPushNetworkRestrictionsUpdateNetworkError extends Data.TaggedError(
+  "ConfigPushNetworkRestrictionsUpdateNetworkError",
+)<DecodableNetworkErrorArgs> {
+  get [ErrorActionabilityId](): CliErrorActionabilityDeclaration {
+    return this.decode === true
+      ? { ...actionability.apiStatus, fingerprint_suffix: "api_response" }
+      : actionability.externalNetwork;
+  }
+}
+export class ConfigPushNetworkRestrictionsUpdateStatusError extends Data.TaggedError(
+  "ConfigPushNetworkRestrictionsUpdateStatusError",
+)<StatusErrorArgs> {
+  get [ErrorActionabilityId](): CliErrorActionabilityDeclaration {
+    return statusCodeActionability(this.status, { notFoundIsInvalidInput: true });
+  }
+}
+
+export class ConfigPushSslEnforcementUpdateNetworkError extends Data.TaggedError(
+  "ConfigPushSslEnforcementUpdateNetworkError",
+)<DecodableNetworkErrorArgs> {
+  get [ErrorActionabilityId](): CliErrorActionabilityDeclaration {
+    return this.decode === true
+      ? { ...actionability.apiStatus, fingerprint_suffix: "api_response" }
+      : actionability.externalNetwork;
+  }
+}
+export class ConfigPushSslEnforcementUpdateStatusError extends Data.TaggedError(
+  "ConfigPushSslEnforcementUpdateStatusError",
+)<StatusErrorArgs> {
+  get [ErrorActionabilityId](): CliErrorActionabilityDeclaration {
+    return statusCodeActionability(this.status, { notFoundIsInvalidInput: true });
+  }
+}
+
+export class ConfigPushAuthUpdateNetworkError extends Data.TaggedError(
+  "ConfigPushAuthUpdateNetworkError",
+)<DecodableNetworkErrorArgs> {
+  get [ErrorActionabilityId](): CliErrorActionabilityDeclaration {
+    return this.decode === true
+      ? { ...actionability.apiStatus, fingerprint_suffix: "api_response" }
+      : actionability.externalNetwork;
+  }
+}
+export class ConfigPushAuthUpdateStatusError extends Data.TaggedError(
+  "ConfigPushAuthUpdateStatusError",
+)<StatusErrorArgs> {
+  get [ErrorActionabilityId](): CliErrorActionabilityDeclaration {
+    return statusCodeActionability(this.status, { notFoundIsInvalidInput: true });
+  }
+}
+
+export class ConfigPushStorageUpdateNetworkError extends Data.TaggedError(
+  "ConfigPushStorageUpdateNetworkError",
+)<DecodableNetworkErrorArgs> {
+  get [ErrorActionabilityId](): CliErrorActionabilityDeclaration {
+    return this.decode === true
+      ? { ...actionability.apiStatus, fingerprint_suffix: "api_response" }
+      : actionability.externalNetwork;
+  }
+}
+export class ConfigPushStorageUpdateStatusError extends Data.TaggedError(
+  "ConfigPushStorageUpdateStatusError",
+)<StatusErrorArgs> {
+  get [ErrorActionabilityId](): CliErrorActionabilityDeclaration {
+    return statusCodeActionability(this.status, { notFoundIsInvalidInput: true });
+  }
+}
+
+export class ConfigPushEnableWebhookNetworkError extends Data.TaggedError(
+  "ConfigPushEnableWebhookNetworkError",
+)<DecodableNetworkErrorArgs> {
+  get [ErrorActionabilityId](): CliErrorActionabilityDeclaration {
+    return this.decode === true
+      ? { ...actionability.apiStatus, fingerprint_suffix: "api_response" }
+      : actionability.externalNetwork;
+  }
+}
+export class ConfigPushEnableWebhookStatusError extends Data.TaggedError(
+  "ConfigPushEnableWebhookStatusError",
+)<StatusErrorArgs> {
+  get [ErrorActionabilityId](): CliErrorActionabilityDeclaration {
+    return statusCodeActionability(this.status, { notFoundIsInvalidInput: true });
+  }
+}

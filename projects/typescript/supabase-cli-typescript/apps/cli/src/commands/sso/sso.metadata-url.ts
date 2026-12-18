@@ -1,0 +1,106 @@
+import { Duration, Effect } from "effect";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientRequest from "effect/http/HttpClientRequest";
+
+import { quoteSsoString } from "./sso.format.ts";
+import {
+  SsoMetadataUrlInvalidError,
+  SsoMetadataUrlNetworkError,
+  SsoMetadataUrlNonUtf8Error,
+} from "./sso.errors.ts";
+import { validateMetadataXmlBytes } from "./sso.saml.ts";
+
+const METADATA_URL_TIMEOUT = Duration.seconds(10);
+
+// Bound the body buffered into memory so a hostile or malformed metadata URL
+// cannot exhaust the CLI process. 5 MiB is well above any plausible SAML 2.0
+// IDP metadata document (real-world examples are typically 4–40 KiB).
+const METADATA_URL_MAX_BYTES = 5 * 1024 * 1024;
+
+/**
+ * Validates a SAML 2.0 metadata URL by issuing a 10-second GET with
+ * `Accept: application/xml`, requiring HTTPS, refusing redirects, capping
+ * the response body, and decoding it as strict UTF-8.
+ *
+ * Two defence-in-depth hardenings beyond the base validation:
+ *   1. **No redirects** — the underlying `fetch` is configured with
+ *      `redirect: "error"` so a 3xx hop from the user's HTTPS URL to
+ *      `http://169.254.169.254/`, `http://10.x`, or other private/metadata
+ *      endpoints cannot bypass the HTTPS guard.
+ *   2. **Body size cap** — refuses to buffer more than 5 MiB so a
+ *      malicious or buggy endpoint cannot OOM the CLI.
+ *
+ * Callers add their own ` Use --skip-url-validation to suppress this
+ * error[.]` suffix — the trailing punctuation differs between `create`
+ * (no period) and `update` (period).
+ */
+export const validateMetadataUrl = Effect.fn("Sso.validateMetadataUrl")(function* (
+  metadataUrl: string,
+) {
+  const parsed = yield* Effect.try({
+    try: () => new URL(metadataUrl),
+    catch: (cause) =>
+      new SsoMetadataUrlInvalidError({
+        message: `failed to parse metadata uri ${quoteSsoString(metadataUrl)}: ${String(cause)}`,
+      }),
+  });
+
+  // URL.protocol is already lowercased, so a direct compare against
+  // "https:" is safe.
+  if (parsed.protocol !== "https:") {
+    return yield* new SsoMetadataUrlInvalidError({
+      message: "only HTTPS Metadata URLs are supported",
+    });
+  }
+
+  const httpClient = yield* HttpClient.HttpClient;
+  const request = HttpClientRequest.get(metadataUrl).pipe(
+    HttpClientRequest.setHeader("Accept", "application/xml"),
+  );
+
+  const response = yield* httpClient.execute(request).pipe(
+    // Refuse redirects so the HTTPS-only guard above can't be sidestepped via 3xx → http://internal/.
+    Effect.provideService(FetchHttpClient.RequestInit, { redirect: "error" }),
+    Effect.timeout(METADATA_URL_TIMEOUT),
+    Effect.catchTags({
+      TimeoutError: () =>
+        Effect.fail(
+          new SsoMetadataUrlNetworkError({ message: "failed to fetch metadata url: timeout" }),
+        ),
+      HttpClientError: (cause) =>
+        Effect.fail(
+          new SsoMetadataUrlNetworkError({
+            message: `failed to fetch metadata url: ${String(cause)}`,
+          }),
+        ),
+    }),
+  );
+
+  if (response.status !== 200) {
+    return yield* new SsoMetadataUrlNetworkError({
+      message: `unexpected metadata url status: ${response.status}`,
+    });
+  }
+
+  const arrayBuffer = yield* response.arrayBuffer.pipe(
+    Effect.mapError(
+      (cause) =>
+        new SsoMetadataUrlNetworkError({
+          message: `failed to read http response: ${String(cause)}`,
+        }),
+    ),
+  );
+
+  if (arrayBuffer.byteLength > METADATA_URL_MAX_BYTES) {
+    return yield* new SsoMetadataUrlNetworkError({
+      message: `metadata url response exceeds maximum allowed size (${METADATA_URL_MAX_BYTES} bytes)`,
+    });
+  }
+
+  yield* validateMetadataXmlBytes(
+    new Uint8Array(arrayBuffer),
+    metadataUrl,
+    (args) => new SsoMetadataUrlNonUtf8Error({ message: args.message }),
+  );
+});
