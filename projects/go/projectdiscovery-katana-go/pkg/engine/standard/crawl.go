@@ -1,0 +1,209 @@
+package standard
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"net/http"
+	"net/http/httputil"
+	"strings"
+
+	"github.com/PuerkitoBio/goquery"
+	"github.com/projectdiscovery/katana/pkg/engine/common"
+	"github.com/projectdiscovery/katana/pkg/navigation"
+	"github.com/projectdiscovery/katana/pkg/utils"
+	"github.com/projectdiscovery/retryablehttp-go"
+	"github.com/projectdiscovery/utils/errkit"
+	mapsutil "github.com/projectdiscovery/utils/maps"
+)
+
+// makeRequest makes a request to a URL returning a response interface.
+func (c *Crawler) makeRequest(s *common.CrawlSession, request *navigation.Request) (*navigation.Response, error) {
+	response := &navigation.Response{
+		Depth:        request.Depth + 1,
+		RootHostname: s.Hostname,
+	}
+	ctx := context.WithValue(s.Ctx, navigation.Depth{}, request.Depth)
+	httpReq, err := http.NewRequestWithContext(ctx, request.Method, request.URL, nil)
+	if err != nil {
+		return response, err
+	}
+	ctx, getSentCookies := common.WithSentCookies(ctx, httpReq.URL.String())
+	httpReq = httpReq.WithContext(ctx)
+	if request.Body != "" && request.Method != "GET" {
+		httpReq.Body = io.NopCloser(strings.NewReader(request.Body))
+	}
+	req, err := retryablehttp.FromRequest(httpReq)
+	if err != nil {
+		return response, err
+	}
+	req.Header.Set("User-Agent", utils.WebUserAgent())
+
+	// Set the headers for the request.
+	for k, v := range request.Headers {
+		req.Header.Set(k, v)
+		// header names are case-insensitive; net/http only honors a
+		// Host override on req.Host, never from the header map
+		if strings.EqualFold(k, "Host") {
+			req.Host = v
+		}
+	}
+
+	for k, v := range c.Headers {
+		req.Header.Set(k, v)
+		// header names are case-insensitive; net/http only honors a
+		// Host override on req.Host, never from the header map
+		if strings.EqualFold(k, "Host") {
+			req.Host = v
+		}
+	}
+
+	// Cookies are applied by the client's cookie transport, to every request it
+	// sends: the hop of a redirect carries the jar as it is at that moment, not
+	// the copy this request was built with.
+
+	resp, err := s.HttpClient.Do(req)
+	if resp != nil {
+		respBody := resp.Body
+		defer func() {
+			if respBody != nil {
+				_ = respBody.Close()
+			}
+		}()
+	}
+
+	// Response cookies are stored by the client's cookie transport, which sees
+	// every response including the ones inside a redirect chain; storing them
+	// here as well would file the same cookie under two paths.
+
+	dumpReq := req.Clone(req.Context())
+	if cookies := getSentCookies(); len(cookies) > 0 {
+		dumpReq.Header["Cookie"] = cookies
+	}
+	rawRequestBytes, _ := dumpReq.Dump()
+	request.Raw = string(rawRequestBytes)
+
+	if err != nil {
+		return response, err
+	}
+
+	// If the response is empty, perform a defensive return.
+	if resp == nil {
+		return response, errkit.New("standard: nil response from http client")
+	}
+
+	if resp.StatusCode == http.StatusSwitchingProtocols {
+		return response, nil
+	}
+
+	limitReader := io.LimitReader(resp.Body, int64(c.Options.Options.BodyReadSize))
+	data, err := io.ReadAll(limitReader)
+	if err != nil {
+		return response, err
+	}
+
+	// The text a page is read as is the body decoded with the charset it
+	// declares. A reference on a GBK or Shift_JIS page is those characters as
+	// bytes of that charset, and reading the bytes as UTF-8 asked the server for
+	// a different, wrong URL. resp.Body keeps the bytes the server sent, so the
+	// raw dump and the stored response stay byte-exact.
+	rawBody := string(data)
+	textBody := utils.DecodeTextBody(rawBody, resp.Header.Get("Content-Type"))
+	// body is the decoded bytes for the steps that read the page as text, and
+	// data itself when there was nothing to decode, so the common case copies
+	// nothing.
+	body := data
+	if textBody != rawBody {
+		body = []byte(textBody)
+	}
+
+	// A repeated challenge body is not new content, but it is still a block.
+	// Keep the response so the caller can say which host was blocked.
+	if common.DetectBlock(resp) != "" {
+		resp.Body = io.NopCloser(bytes.NewReader(data))
+		rawResponseBytes, _ := httputil.DumpResponse(resp, true)
+		response.Raw = string(rawResponseBytes)
+		response.Resp = resp
+		response.Body = textBody
+		response.StatusCode = resp.StatusCode
+		response.Headers = utils.FlattenHeaders(resp.Header)
+		return response, nil
+	}
+
+	// A redirect that is not followed has little or no body of its own, so
+	// the Location is part of what makes it distinct.
+	location := resp.Header.Get("Location")
+	// a relative Location means a different URL for each page it is sent from
+	if location != "" && resp.Request != nil && resp.Request.URL != nil {
+		if resolved, err := resp.Request.URL.Parse(location); err == nil {
+			location = resolved.String()
+		}
+	}
+	isRedirect := location != "" && resp.StatusCode >= 300 && resp.StatusCode <= 399
+
+	// Skip unique content filtering if disabled. An empty body is never
+	// filtered, and neither is an unqueried .asmx or .svc response: its ?wsdl
+	// probe reads only the URL, so a body another page already served still
+	// matters.
+	isSOAPService := resp.Request != nil && resp.Request.URL != nil && resp.Request.URL.RawQuery == "" && utils.IsSOAPServicePath(resp.Request.URL.Path)
+	if !c.Options.Options.DisableUniqueFilter && len(data) > 0 && !isSOAPService {
+		content := data
+		if isRedirect {
+			const locationPrefix = "\nLocation: "
+			content = make([]byte, 0, len(data)+len(locationPrefix)+len(location))
+			content = append(content, data...)
+			content = append(content, locationPrefix...)
+			content = append(content, location...)
+		}
+		if !c.Options.UniqueFilter.UniqueContent(content) {
+			return &navigation.Response{}, nil
+		}
+	}
+	// the similarity of redirect bodies says nothing about their targets
+	if !isRedirect && !isSOAPService && c.Options.ContentSimilarity != nil && !c.Options.ContentSimilarity.Accept(body) {
+		return &navigation.Response{}, nil
+	}
+
+	if c.Options.Wappalyzer != nil {
+		technologies := c.Options.Wappalyzer.Fingerprint(resp.Header, body)
+		response.Technologies = mapsutil.GetKeys(technologies)
+	}
+
+	response.KnowledgeBase = c.Options.BuildKnowledgeBase(string(body), resp.Request, resp)
+
+	// Restore the read data to resp.Body for further use.
+	resp.Body = io.NopCloser(strings.NewReader(rawBody))
+
+	response.Body = textBody
+	response.Charset = utils.TextBodyCharset(rawBody, resp.Header.Get("Content-Type"))
+	response.Resp = resp
+
+	// First, attempt to parse using goquery. If the parsing fails, simply return safely (to avoid accessing response.Reader before checking err).
+	doc, err := goquery.NewDocumentFromReader(strings.NewReader(textBody))
+	if err != nil {
+		// Even if the parsing fails, try to attach the original response for debugging purposes.
+		rawResponseBytes, _ := httputil.DumpResponse(resp, true)
+		response.Raw = string(rawResponseBytes)
+		return response, errkit.Wrap(err, "standard: could not make document from reader")
+	}
+	// Only set the `response.Reader` and its URL after the parsing is successful to avoid accessing a nil pointer.
+	// The document URL is the final URL after redirects: references in the
+	// page, such as relative form actions, resolve against it like a browser.
+	response.Reader = doc
+	response.Reader.Url = resp.Request.URL
+
+	response.StatusCode = resp.StatusCode
+	response.Headers = utils.FlattenHeaders(resp.Header)
+	if c.Options.Options.FormExtraction {
+		response.Forms = append(response.Forms, utils.ParseFormFields(response.Reader)...)
+	}
+
+	// Use the actual length of the read data as ContentLength
+	resp.ContentLength = int64(len(data))
+	response.ContentLength = resp.ContentLength
+
+	rawResponseBytes, _ := httputil.DumpResponse(resp, true)
+	response.Raw = string(rawResponseBytes)
+
+	return response, nil
+}

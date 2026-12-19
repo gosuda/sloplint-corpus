@@ -1,0 +1,130 @@
+package chat
+
+import (
+	"errors"
+	"io"
+	"sync"
+	"sync/atomic"
+	"syscall"
+
+	"github.com/chzyer/readline"
+)
+
+// terminalInput provides a startup barrier for readline v1.5.1: its terminal
+// worker registers with the wait group inside the goroutine, before reading.
+type terminalInput struct {
+	io.ReadCloser
+	started chan struct{}
+	once    sync.Once
+}
+
+func (i *terminalInput) Read(p []byte) (int, error) {
+	i.once.Do(func() { close(i.started) })
+	return i.ReadCloser.Read(p)
+}
+
+// chatTerminal owns its input reader but not the process's standard input.
+// Serialize shutdown with reads so the deferred raw-mode restoration finishes
+// before closing the terminal. This also protects password-mode transitions.
+type chatTerminal struct {
+	*readline.Instance
+	input     *terminalInput
+	cancel    func()
+	readMu    sync.Mutex
+	closing   atomic.Bool
+	closeOnce sync.Once
+	closeErr  error
+	restore   func() error
+}
+
+func newChatTerminal(cfg *readline.Config) (terminal *chatTerminal, err error) {
+	restore, err := configureChatTerminalMode(cfg)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if terminal != nil {
+			terminal.restore = restore
+		}
+	}()
+	reader, cancel, err := newChatInput()
+	if err != nil {
+		return nil, err
+	}
+	return newChatTerminalWithInput(cfg, reader, cancel)
+}
+
+// Bound retries if a terminal ioctl is interrupted by a signal.
+func retryTerminalInterrupt(fn func() error) error {
+	var err error
+	for attempt := 0; attempt < 5; attempt++ {
+		err = fn()
+		if !errors.Is(err, syscall.EINTR) {
+			return err
+		}
+	}
+	return err
+}
+
+func newChatTerminalWithInput(cfg *readline.Config, reader io.ReadCloser, cancel func()) (*chatTerminal, error) {
+	// Conversation history belongs to the chat store; readline must not own
+	// a separate history file because its operation is stopped by input EOF.
+	if cfg.HistoryFile != "" {
+		cancel()
+		_ = reader.Close()
+		return nil, errors.New("chat terminal uses in-memory readline history")
+	}
+	input := &terminalInput{ReadCloser: reader, started: make(chan struct{})}
+	cfg.Stdin = input
+	instance, err := readline.NewEx(cfg)
+	if err != nil {
+		cancel()
+		_ = reader.Close()
+		return nil, err
+	}
+	return &chatTerminal{Instance: instance, input: input, cancel: cancel}, nil
+}
+
+func (t *chatTerminal) Readline() (string, error) {
+	t.readMu.Lock()
+	defer t.readMu.Unlock()
+	if t.closing.Load() {
+		return "", io.EOF
+	}
+	return t.Instance.Readline()
+}
+
+func (t *chatTerminal) ReadPassword(prompt string) ([]byte, error) {
+	t.readMu.Lock()
+	defer t.readMu.Unlock()
+	if t.closing.Load() {
+		return nil, io.EOF
+	}
+	return t.Instance.ReadPassword(prompt)
+}
+
+func (t *chatTerminal) Close() error {
+	t.closeOnce.Do(func() {
+		t.closing.Store(true)
+		t.cancel()
+		// If no input was ever requested, wake the worker after canceling
+		// its reader. This cannot consume a key, and establishes that its
+		// WaitGroup.Add has completed before the library's Close calls Wait.
+		select {
+		case <-t.input.started:
+		default:
+			t.Terminal.KickRead()
+			<-t.input.started
+		}
+		t.readMu.Lock()
+		defer t.readMu.Unlock()
+		// The operation has no history file. Let input EOF terminate it,
+		// rather than Instance.Close injecting another EOF into its one-slot
+		// error channel and potentially blocking the operation's own EOF send.
+		t.closeErr = errors.Join(t.Terminal.Close(), t.input.Close())
+		if t.restore != nil {
+			t.closeErr = errors.Join(t.closeErr, t.restore())
+		}
+	})
+	return t.closeErr
+}

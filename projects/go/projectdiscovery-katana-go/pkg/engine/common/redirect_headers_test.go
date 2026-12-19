@@ -1,0 +1,164 @@
+package common
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/projectdiscovery/fastdialer/fastdialer"
+	"github.com/projectdiscovery/katana/pkg/types"
+	"github.com/projectdiscovery/retryablehttp-go"
+	"github.com/stretchr/testify/require"
+)
+
+func TestRedirect_CustomHeaders_KeptInScope(t *testing.T) {
+	var targetReceivedKey string
+
+	var ts *httptest.Server
+	ts = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/redirect" {
+			http.Redirect(w, r, ts.URL+"/target", http.StatusFound)
+			return
+		}
+		targetReceivedKey = r.Header.Get("X-Api-Key")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer ts.Close()
+
+	dialer, err := fastdialer.NewDialer(fastdialer.DefaultOptions)
+	require.NoError(t, err)
+
+	options := &types.Options{
+		Timeout:       5,
+		CustomHeaders: []string{"X-Api-Key: my-secret-key"},
+	}
+
+	// Scope validator that considers the server in-scope
+	scopeValidator := func(u *url.URL) bool {
+		return true
+	}
+
+	client, _, err := BuildHttpClient(dialer, options, nil, nil, scopeValidator)
+	require.NoError(t, err)
+
+	req, err := retryablehttp.NewRequest("GET", ts.URL+"/redirect", nil)
+	require.NoError(t, err)
+	req.Header.Set("X-Api-Key", "my-secret-key")
+
+	resp, err := client.Do(req)
+	require.NoError(t, err)
+	defer func() { _ = resp.Body.Close() }()
+
+	require.Equal(t, "my-secret-key", targetReceivedKey, "in-scope redirect should keep custom headers")
+}
+
+func TestRedirect_OutOfScope_NotFollowed(t *testing.T) {
+	var targetHits atomic.Int32
+
+	// Target server (out-of-scope)
+	targetServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("target ok"))
+	}))
+	defer targetServer.Close()
+
+	// Initial server redirects to out-of-scope target
+	initialServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, targetServer.URL, http.StatusFound)
+	}))
+	defer initialServer.Close()
+
+	dialer, err := fastdialer.NewDialer(fastdialer.DefaultOptions)
+	require.NoError(t, err)
+
+	options := &types.Options{
+		Timeout:       5,
+		CustomHeaders: []string{"X-Api-Key: my-secret-key", "Cookie: session=secret123"},
+	}
+
+	initialHost := strings.TrimPrefix(initialServer.URL, "http://")
+
+	// Scope validator that only allows initial server host:port, marking targetServer out-of-scope
+	scopeValidator := func(u *url.URL) bool {
+		return strings.EqualFold(u.Host, initialHost)
+	}
+
+	var callbacks atomic.Int32
+	client, _, err := BuildHttpClient(dialer, options, func(*http.Response, int) { callbacks.Add(1) }, nil, scopeValidator)
+	require.NoError(t, err)
+
+	req, err := retryablehttp.NewRequest("GET", initialServer.URL, nil)
+	require.NoError(t, err)
+	req.Header.Set("X-Api-Key", "my-secret-key")
+	req.Header.Set("Cookie", "session=secret123")
+
+	resp, err := client.Do(req)
+	require.NoError(t, err)
+	defer func() { _ = resp.Body.Close() }()
+
+	require.Zero(t, targetHits.Load(), "an out-of-scope redirect must not reach the target")
+	require.Equal(t, http.StatusFound, resp.StatusCode, "the redirect response is returned as it is")
+	require.Equal(t, targetServer.URL, resp.Header.Get("Location"), "the Location stays available for discovery")
+	require.Zero(t, callbacks.Load(), "the returned redirect is parsed once, as the response, not as a followed hop")
+}
+
+func TestRedirect_InScopeChain_StillFollowed(t *testing.T) {
+	var final atomic.Int32
+	var ts *httptest.Server
+	ts = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/a":
+			http.Redirect(w, r, ts.URL+"/b", http.StatusFound)
+		case "/b":
+			http.Redirect(w, r, ts.URL+"/c", http.StatusFound)
+		default:
+			final.Add(1)
+			_, _ = w.Write([]byte("done"))
+		}
+	}))
+	defer ts.Close()
+
+	dialer, err := fastdialer.NewDialer(fastdialer.DefaultOptions)
+	require.NoError(t, err)
+
+	var callbacks atomic.Int32
+	client, _, err := BuildHttpClient(dialer, &types.Options{Timeout: 5}, func(*http.Response, int) { callbacks.Add(1) }, nil,
+		func(*url.URL) bool { return true })
+	require.NoError(t, err)
+
+	req, err := retryablehttp.NewRequest("GET", ts.URL+"/a", nil)
+	require.NoError(t, err)
+	resp, err := client.Do(req)
+	require.NoError(t, err)
+	defer func() { _ = resp.Body.Close() }()
+
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.EqualValues(t, 1, final.Load())
+	require.EqualValues(t, 2, callbacks.Load(), "each followed hop is reported to the callback")
+}
+
+func TestRedirect_NoScopeValidator_Followed(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("ok")) }))
+	defer target.Close()
+	initial := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL, http.StatusFound)
+	}))
+	defer initial.Close()
+
+	dialer, err := fastdialer.NewDialer(fastdialer.DefaultOptions)
+	require.NoError(t, err)
+	client, _, err := BuildHttpClient(dialer, &types.Options{Timeout: 5}, nil, nil)
+	require.NoError(t, err)
+
+	req, err := retryablehttp.NewRequest("GET", initial.URL, nil)
+	require.NoError(t, err)
+	resp, err := client.Do(req)
+	require.NoError(t, err)
+	defer func() { _ = resp.Body.Close() }()
+	require.Equal(t, http.StatusOK, resp.StatusCode, "without a scope check (-ns) redirects are followed")
+}

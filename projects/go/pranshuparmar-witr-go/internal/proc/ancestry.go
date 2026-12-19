@@ -1,0 +1,186 @@
+package proc
+
+import (
+	"fmt"
+	"runtime"
+	"strings"
+
+	"github.com/pranshuparmar/witr/internal/batch"
+	"github.com/pranshuparmar/witr/pkg/model"
+)
+
+func ResolveAncestry(pid int) ([]model.Process, error) {
+	return resolveAncestry(pid, readProcessShared, processGone)
+}
+
+type readResult struct {
+	p   model.Process
+	err error
+}
+
+// readMemo shares process reads across a batch run, where every process
+// would otherwise read its ancestors again.
+var readMemo batch.Memo[int, readResult]
+
+func readProcessShared(pid int) (model.Process, error) {
+	r := readMemo.Get(pid, func() readResult {
+		p, err := ReadProcess(pid)
+		return readResult{p, err}
+	})
+	return r.p, r.err
+}
+
+// deepChain is how many processes up a chain prefetchChain takes over.
+const deepChain = 8
+
+// prefetchChain, where set (macOS), reads the rest of a deep chain from pid
+// up ahead of the walk and returns the function that ends what it began.
+var prefetchChain func(pid int) (end func())
+
+// resolveAncestry walks from pid up through its parents. gone reports whether
+// a PID that couldn't be read no longer exists at all.
+func resolveAncestry(pid int, readProcess func(int) (model.Process, error), gone func(int) bool) ([]model.Process, error) {
+	var chain []model.Process
+	var readErr error
+	seen := make(map[int]bool)
+
+	current := pid
+
+	for current > 0 {
+		if seen[current] {
+			break // loop protection
+		}
+		seen[current] = true
+		// A chain this deep is read ahead in one go where every read is
+		// costly (macOS), rather than one process at a time.
+		if len(chain) == deepChain && prefetchChain != nil {
+			defer prefetchChain(current)()
+		}
+
+		p, err := readProcess(current)
+		if err != nil {
+			if len(chain) == 0 {
+				readErr = err
+			}
+			// The walk ends here either way, but only a parent that no longer
+			// exists means the one that started the child has exited. One that
+			// exists but can't be read (hidden /proc, another jail) does not.
+			if len(chain) > 0 && gone(current) {
+				markParentExited(&chain[len(chain)-1])
+			}
+			break
+		}
+
+		if len(chain) > 0 {
+			child := &chain[len(chain)-1]
+			// A real parent must have started no later than its child. If the
+			// process currently occupying the PPID is newer, the original
+			// parent exited and its PID was recycled while (or before) we
+			// walked the chain. Stop here instead of stitching an unrelated
+			// process onto the ancestry. Some platforms can leave start times
+			// unavailable, so only enforce the invariant when both are known.
+			if ReusedParent(*child, p) {
+				markParentExited(child)
+				break
+			}
+			if adopted(*child, p) {
+				markParentExited(child)
+			}
+		}
+
+		chain = append(chain, p)
+
+		if p.PPID == 0 || p.PID == 1 {
+			break
+		}
+		current = p.PPID
+	}
+
+	if len(chain) == 0 {
+		if pid > 0 && !gone(pid) {
+			return nil, &unreadableError{pid: pid, cause: readErr}
+		}
+		return nil, fmt.Errorf("process %d does not exist", pid)
+	}
+
+	// Reverse the chain to get root
+	for i, j := 0, len(chain)-1; i < j; i, j = i+1, j-1 {
+		chain[i], chain[j] = chain[j], chain[i]
+	}
+
+	return chain, nil
+}
+
+// ReusedParent reports whether parent, the process now holding child's parent
+// PID, can't be the one that started child: it started after child, so the
+// original parent exited and its PID was reused (Windows keeps a child's
+// parent PID after the parent exits), or child is a Windows session process
+// whose parent can't be checked. ResolveAncestry ends a chain there.
+func ReusedParent(child, parent model.Process) bool {
+	return startedAfter(parent, child) && !windowsKernel(parent) || unverifiedSessionParent(child, parent)
+}
+
+// startedAfter reports whether a started after b, when both start times are
+// known.
+func startedAfter(a, b model.Process) bool {
+	return !a.StartedAt.IsZero() && !b.StartedAt.IsZero() && a.StartedAt.After(b.StartedAt)
+}
+
+// windowsKernel reports whether p is Windows' System process, which lasts as
+// long as the system, so its PID is never reused. Windows records its start a
+// few seconds after that of Registry and Secure System, its first children.
+func windowsKernel(p model.Process) bool {
+	return runtime.GOOS == "windows" && p.PID == 4 && strings.EqualFold(p.Command, "System")
+}
+
+// adopted reports whether child was re-parented to parent (init or a
+// subreaper) after the process that started it exited. A forked process
+// inherits its parent's session, so a parent from another session means the
+// original parent is gone, unless the child started a session of its own (a
+// session leader, such as a service or a deliberately detached daemon).
+func adopted(child, parent model.Process) bool {
+	return child.Session > 0 && child.Session != child.PID &&
+		parent.Session > 0 && parent.Session != child.Session
+}
+
+// windowsSessionProcesses are started through launchers that always exit
+// (smss.exe session instances, userinit.exe), so a missing parent is normal.
+var windowsSessionProcesses = map[string]bool{
+	"wininit.exe":  true,
+	"csrss.exe":    true,
+	"winlogon.exe": true,
+	"explorer.exe": true,
+}
+
+// unverifiedSessionParent reports whether child is a Windows session process
+// whose recorded parent can't be checked against it. Their launchers always
+// exit, so when either start time is unreadable (protected processes, without
+// elevation), whatever holds the parent PID now is most likely a process that
+// reused it.
+func unverifiedSessionParent(child, parent model.Process) bool {
+	return runtime.GOOS == "windows" && windowsSessionProcesses[strings.ToLower(child.Command)] &&
+		(child.StartedAt.IsZero() || parent.StartedAt.IsZero())
+}
+
+// markParentExited records that the process that started p has exited,
+// except where the OS launches p that way by design.
+func markParentExited(p *model.Process) {
+	if runtime.GOOS == "windows" && windowsSessionProcesses[strings.ToLower(p.Command)] {
+		return
+	}
+	p.ParentExited = true
+}
+
+// unreadableError is a process that exists but can't be read. Its cause stays
+// out of the message: a hidden /proc (hidepid) reads as "does not exist",
+// which would contradict it.
+type unreadableError struct {
+	pid   int
+	cause error
+}
+
+func (e *unreadableError) Error() string {
+	return fmt.Sprintf("process %d exists but can't be read (insufficient permissions)", e.pid)
+}
+
+func (e *unreadableError) Unwrap() error { return e.cause }

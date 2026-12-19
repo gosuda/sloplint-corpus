@@ -1,0 +1,263 @@
+package tui
+
+import (
+	"fmt"
+	"slices"
+	"sort"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/charmbracelet/x/ansi"
+	"github.com/pranshuparmar/witr/pkg/model"
+)
+
+func TestFormatBytes(t *testing.T) {
+	tests := []struct {
+		in   uint64
+		want string
+	}{
+		{0, "0 B"},
+		{512, "512 B"},
+		{1024, "1.0 KB"},
+		{1536, "1.5 KB"},
+		{1048576, "1.0 MB"},
+		{1073741824, "1.0 GB"},
+	}
+	for _, tt := range tests {
+		if got := formatBytes(tt.in); got != tt.want {
+			t.Errorf("formatBytes(%d) = %q, want %q", tt.in, got, tt.want)
+		}
+	}
+}
+
+func TestTruncate(t *testing.T) {
+	tests := []struct {
+		s    string
+		n    int
+		want string
+	}{
+		{"hello", 10, "hello"},
+		{"hello", 5, "hello"},
+		{"hello", 3, "he…"},
+		{"hello", 1, "…"},
+		{"hello", 0, "…"},
+		{"Ωμέγα-δοκιμή", 6, "Ωμέγα…"},
+		{"日本語テキスト", 7, "日本語…"}, // each character is two cells wide
+		{"日本語", 6, "日本語"},
+	}
+	for _, tt := range tests {
+		if got := truncate(tt.s, tt.n); got != tt.want {
+			t.Errorf("truncate(%q, %d) = %q, want %q", tt.s, tt.n, got, tt.want)
+		}
+	}
+}
+
+func TestTruncateMiddle(t *testing.T) {
+	tests := []struct {
+		s    string
+		n    int
+		want string
+	}{
+		{"short", 10, "short"},
+		{"/usr/local/bin/witr", 11, "/usr/…/witr"},
+		{"abcdefgh", 5, "abcd…"}, // n < 8 falls back to head truncation
+		{"abc", 1, "…"},
+		// Widths are screen cells: a CJK character or an emoji takes two.
+		{"数据库服务器进程", 16, "数据库服务器进程"},
+		{"数据库服务器进程", 11, "数据…进程"},
+		{"数据库服务器进程", 5, "数据…"},
+		{"🚀🚀🚀🚀🚀🚀", 9, "🚀🚀…🚀🚀"},
+	}
+	for _, tt := range tests {
+		if got := truncateMiddle(tt.s, tt.n); got != tt.want {
+			t.Errorf("truncateMiddle(%q, %d) = %q, want %q", tt.s, tt.n, got, tt.want)
+		}
+	}
+	// Whatever the text, the result fits the cells given.
+	for _, s := range []string{"/usr/local/bin/witr", "数据库服务器进程名称", "a数b据c库d服e务", "🚀x🚀y🚀z🚀", "e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301"} {
+		for n := 1; n <= ansi.StringWidth(s)+1; n++ {
+			if got := truncateMiddle(s, n); ansi.StringWidth(got) > n {
+				t.Errorf("truncateMiddle(%q, %d) = %q, %d cells", s, n, got, ansi.StringWidth(got))
+			}
+		}
+	}
+}
+
+func TestCenterHeader(t *testing.T) {
+	tests := []struct {
+		title string
+		width int
+		want  string
+	}{
+		{"PID", 9, "   PID"}, // 6 pad, 3 left
+		{"PID", 3, "PID"},    // width == title width: no pad
+		{"toolong", 3, "toolong"},
+		{"X", 2, "X"}, // 1 pad, 0 left
+	}
+	for _, tt := range tests {
+		if got := centerHeader(tt.title, tt.width); got != tt.want {
+			t.Errorf("centerHeader(%q, %d) = %q, want %q", tt.title, tt.width, got, tt.want)
+		}
+	}
+}
+
+func TestMergeLocksAndOpenFiles(t *testing.T) {
+	locks := []*model.LockedFile{{PID: 1, Path: "/a"}, {PID: 2, Path: "/b"}}
+	opens := []*model.LockedFile{{PID: 1, Path: "/a"}, {PID: 3, Path: "/c"}}
+
+	merged := mergeLocksAndOpenFiles(locks, opens)
+	// {1,/a} is in both; it must appear once. {3,/c} is open-only and added.
+	if len(merged) != 3 {
+		t.Fatalf("merged length = %d, want 3 (got %v)", len(merged), merged)
+	}
+	// Locks come first and verbatim; the duplicate open is dropped, /c kept.
+	want := []struct {
+		pid  int
+		path string
+	}{{1, "/a"}, {2, "/b"}, {3, "/c"}}
+	for i, w := range want {
+		if merged[i].PID != w.pid || merged[i].Path != w.path {
+			t.Errorf("merged[%d] = {%d,%q}, want {%d,%q}", i, merged[i].PID, merged[i].Path, w.pid, w.path)
+		}
+	}
+}
+
+func TestProcessMatches(t *testing.T) {
+	p := model.Process{Command: "nginx", PID: 1234, User: "root", Cmdline: "nginx -g daemon off"}
+	tests := []struct {
+		filter string // already lowercased, as the caller passes it
+		want   bool
+	}{
+		{"nginx", true},  // command
+		{"1234", true},   // pid
+		{"root", true},   // user
+		{"daemon", true}, // cmdline
+		{"redis", false}, // no match
+		{"NGINX", false}, // caller lowercases; an uppercase filter never matches
+	}
+	for _, tt := range tests {
+		if got := processMatches(p, tt.filter); got != tt.want {
+			t.Errorf("processMatches(p, %q) = %v, want %v", tt.filter, got, tt.want)
+		}
+	}
+}
+
+func TestComparePorts(t *testing.T) {
+	a := model.OpenPort{Port: 80, Protocol: "tcp", Address: "0.0.0.0", State: "LISTEN"}
+	b := model.OpenPort{Port: 443, Protocol: "udp", Address: "127.0.0.1", State: "ESTABLISHED"}
+	tests := []struct {
+		col  string
+		want int // comparePorts(a, b, col)
+	}{
+		{"port", -1},    // 80 < 443
+		{"proto", -1},   // "tcp" < "udp"
+		{"addr", -1},    // "0.0.0.0" < "127.0.0.1"
+		{"state", 1},    // "listen" > "established"
+		{"unknown", -1}, // falls back to port: 80 < 443
+	}
+	for _, tt := range tests {
+		if got := comparePorts(a, b, tt.col); got != tt.want {
+			t.Errorf("comparePorts(a, b, %q) = %d, want %d", tt.col, got, tt.want)
+		}
+	}
+}
+
+// W16: one listener's IPv4 and IPv6 sockets share a port. However the lister
+// returns them, they sort the same way, both directions, so the rows don't
+// swap places between refreshes.
+func TestSortPortsBreaksTies(t *testing.T) {
+	v4 := model.OpenPort{PID: 7, Port: 8080, Protocol: "TCP", Address: "0.0.0.0", State: "LISTEN"}
+	v6 := model.OpenPort{PID: 7, Port: 8080, Protocol: "TCP", Address: "::", State: "LISTEN"}
+	other := model.OpenPort{PID: 9, Port: 22, Protocol: "TCP", Address: "0.0.0.0", State: "LISTEN"}
+	for _, desc := range []bool{false, true} {
+		var orders []string
+		for _, in := range [][]model.OpenPort{{v4, v6, other}, {v6, v4, other}, {other, v6, v4}} {
+			m := MainModel{ports: slices.Clone(in), sortPortCol: "port", sortPortDesc: desc}
+			m.sortPorts()
+			var addrs []string
+			for _, p := range m.ports {
+				addrs = append(addrs, fmt.Sprintf("%d %s", p.Port, p.Address))
+			}
+			orders = append(orders, strings.Join(addrs, ", "))
+		}
+		if orders[0] != orders[1] || orders[0] != orders[2] {
+			t.Errorf("desc=%v: the order depends on the input order: %q", desc, orders)
+		}
+	}
+}
+
+func TestProcessSorter(t *testing.T) {
+	procs := []model.Process{
+		{PID: 30, CPUPercent: 5.0, MemoryRSS: 100},
+		{PID: 10, CPUPercent: 9.0, MemoryRSS: 300},
+		{PID: 20, CPUPercent: 5.0, MemoryRSS: 200},
+	}
+
+	pidsAfter := func(col string, desc bool) []int {
+		cp := make([]model.Process, len(procs))
+		copy(cp, procs)
+		sort.Stable(processSorter{procs: cp, col: col, desc: desc})
+		out := make([]int, len(cp))
+		for i, p := range cp {
+			out[i] = p.PID
+		}
+		return out
+	}
+
+	if got := pidsAfter("pid", false); !equalInts(got, []int{10, 20, 30}) {
+		t.Errorf("pid asc = %v, want [10 20 30]", got)
+	}
+	if got := pidsAfter("cpu", true); !equalInts(got, []int{10, 30, 20}) {
+		// CPU desc: 9.0 first; the two 5.0 tie, and desc inverts the PID
+		// tiebreak too, so 30 precedes 20.
+		t.Errorf("cpu desc = %v, want [10 30 20]", got)
+	}
+	if got := pidsAfter("mem", false); !equalInts(got, []int{30, 20, 10}) {
+		t.Errorf("mem asc = %v, want [30 20 10]", got)
+	}
+}
+
+func TestAdjustRefreshInterval(t *testing.T) {
+	s := time.Second
+	type step struct {
+		took     time.Duration
+		interval time.Duration
+		slow     int
+		fast     int
+	}
+	// Start at the base 3s; walk a slow spell up, then a fast spell back down.
+	steps := []step{
+		{2 * s, 3 * s, 1, 0}, // 67% of 3s -> slow, streak 1 (no change yet)
+		{2 * s, 6 * s, 0, 0}, // slow again -> grow to 6s, reset
+		{2 * s, 6 * s, 0, 0}, // 33% of 6s -> stable band, reset
+		{1 * s, 6 * s, 0, 1}, // 17% of 6s -> fast, streak 1
+		{1 * s, 3 * s, 0, 0}, // fast again -> shrink to 3s (floor), reset
+		{1 * s, 3 * s, 0, 0}, // 33% of 3s -> stable, already at floor
+	}
+	interval, slow, fast := 3*s, 0, 0
+	for i, st := range steps {
+		interval, slow, fast = adjustRefreshInterval(interval, st.took, slow, fast)
+		if interval != st.interval || slow != st.slow || fast != st.fast {
+			t.Errorf("step %d (took %v): got (%v, %d, %d), want (%v, %d, %d)",
+				i, st.took, interval, slow, fast, st.interval, st.slow, st.fast)
+		}
+	}
+
+	// Ceiling: a second slow sample at the cap stays at the cap.
+	if got, _, _ := adjustRefreshInterval(maxRefreshInterval, 25*s, 1, 0); got != maxRefreshInterval {
+		t.Errorf("ceiling: got %v, want %v", got, maxRefreshInterval)
+	}
+}
+
+func equalInts(a, b []int) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}

@@ -1,0 +1,144 @@
+package variables
+
+import "github.com/projectdiscovery/nuclei/v3/pkg/operators/common/dsl"
+
+// Scope contains values used while evaluating template variables.
+//
+// Data values are terminal values from runtime, options, constants, payloads,
+// or protocol context. Template values are produced from the template variables
+// section and may be re-rendered when later data becomes available.
+type Scope struct {
+	values  map[string]scopeValue
+	options *dsl.EvalContext
+}
+
+type scopeValueKind uint8
+
+const (
+	scopeValueData scopeValueKind = iota
+	scopeValueTemplate
+)
+
+type scopeValue struct {
+	value interface{}
+	kind  scopeValueKind
+}
+
+// NewScope creates an empty variable evaluation scope.
+func NewScope() *Scope {
+	return &Scope{values: make(map[string]scopeValue)}
+}
+
+// WithOptions binds this scope to the current scan's DSL context without
+// adding template variables.
+func (s *Scope) WithOptions(options *dsl.EvalContext) *Scope {
+	s.options = options
+	return s
+}
+
+// AddData adds terminal data values to the scope.
+func (s *Scope) AddData(values ...map[string]interface{}) *Scope {
+	if s == nil {
+		return s
+	}
+
+	for _, valueMap := range values {
+		for key, value := range valueMap {
+			s.AddDataValue(key, value)
+		}
+	}
+
+	return s
+}
+
+// AddDataValue adds one terminal data value to the scope.
+func (s *Scope) AddDataValue(key string, value interface{}) *Scope {
+	if s == nil {
+		return s
+	}
+
+	s.values[key] = scopeValue{value: value, kind: scopeValueData}
+
+	return s
+}
+
+// AddTemplate adds values produced from template variables.
+func (s *Scope) AddTemplate(values map[string]interface{}) *Scope {
+	if s == nil {
+		return s
+	}
+
+	for key, value := range values {
+		s.AddTemplateValue(key, value)
+	}
+
+	return s
+}
+
+// AddTemplateValue adds one value produced from template variables.
+func (s *Scope) AddTemplateValue(key string, value interface{}) *Scope {
+	if s == nil {
+		return s
+	}
+
+	s.values[key] = scopeValue{value: value, kind: scopeValueTemplate}
+
+	return s
+}
+
+// overridesVariable reports whether the scope supplies data for a key the
+// variables also declare, which is what replaces a value a static value was
+// worked out from.
+func (s *Scope) overridesVariable(variables *Variable) bool {
+	if s == nil {
+		return false
+	}
+
+	for key, value := range s.values {
+		if value.kind != scopeValueData {
+			continue
+		}
+		if _, ok := variables.Get(key); ok {
+			return true
+		}
+	}
+
+	return false
+}
+
+// Values returns a plain value map for render evaluation.
+func (s *Scope) Values() map[string]interface{} {
+	if s == nil || len(s.values) == 0 {
+		return nil
+	}
+
+	values := make(map[string]interface{}, len(s.values))
+	for key, value := range s.values {
+		values[key] = value.value
+	}
+
+	return values
+}
+
+func (s *Scope) clone() *Scope {
+	if s == nil {
+		return NewScope()
+	}
+
+	clone := NewScope().WithOptions(s.options)
+	for key, value := range s.values {
+		clone.values[key] = value
+	}
+
+	return clone
+}
+
+func (s *Scope) get(key string) (scopeValue, bool) {
+	if s == nil {
+		return scopeValue{}, false
+	}
+
+	value, ok := s.values[key]
+
+	return value, ok
+}

@@ -1,0 +1,249 @@
+package proc
+
+import (
+	"context"
+	"errors"
+	"strings"
+
+	"github.com/pranshuparmar/witr/internal/sysbin"
+	"github.com/pranshuparmar/witr/pkg/model"
+)
+
+// ContainerRuntime is a backend (docker, podman, …) that can list containers
+// and resolve a container's main host PID.
+type ContainerRuntime interface {
+	Name() string
+	Available() bool
+	List() []*model.ContainerMatch
+	HostPID(id string) int
+}
+
+var registeredRuntimes []ContainerRuntime
+
+func registerRuntime(rt ContainerRuntime) {
+	registeredRuntimes = append(registeredRuntimes, rt)
+}
+
+// checkedLister is a runtime whose listing can tell "no containers" from "no
+// answer in time".
+type checkedLister interface {
+	listChecked() ([]*model.ContainerMatch, error)
+}
+
+// stoppedLister is a runtime that can also list its instances that exist but
+// aren't running, which StoppedContainers names when nothing running matches.
+type stoppedLister interface {
+	listStopped() []*model.ContainerMatch
+}
+
+// listingCommand starts toolListing's command. A variable for tests.
+var listingCommand = sysbin.Tool
+
+// toolListing runs a runtime's listing command (sysbin.Tool) within
+// runtimeQueryTimeout. A runtime that doesn't answer in time is a
+// RuntimeTimeoutError naming it as name (LXD's command is lxc, which reads
+// as classic LXC), so its containers read as missing, not as none; any
+// other failure is its own error, which listChecked callers drop
+// (timeoutOf): a runtime that fails at once has no containers to show.
+func toolListing(name, bin string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), runtimeQueryTimeout)
+	defer cancel()
+	out, err := runtimeOutput(listingCommand(ctx, bin, args...))
+	if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return nil, &RuntimeTimeoutError{Runtimes: []string{name}}
+	}
+	return out, err
+}
+
+// ResolveContainer queries every available container runtime and returns the
+// merged set of matches against the query. Match predicate is substring
+// (case-insensitive) across name, image, and command, unless exact is true in
+// which case any of those fields must equal the query. The error is a
+// RuntimeTimeoutError naming the runtimes that didn't answer in time, whose
+// containers are missing from the matches.
+func ResolveContainer(query string, exact bool) ([]*model.ContainerMatch, error) {
+	q := strings.ToLower(query)
+	var out []*model.ContainerMatch
+	var errs []error
+	seen := make(map[string]bool)
+	for _, rt := range registeredRuntimes {
+		if !rt.Available() {
+			continue
+		}
+		listed := rt.List
+		if cl, ok := rt.(checkedLister); ok {
+			listed = func() []*model.ContainerMatch {
+				ms, err := cl.listChecked()
+				errs = append(errs, err)
+				return ms
+			}
+		}
+		for _, c := range listed() {
+			if !matchContainer(c, q, exact) {
+				continue
+			}
+			key := rt.Name() + "|" + c.ID
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			out = append(out, c)
+		}
+	}
+	return byJID(dedupeContainers(out), q), timeoutOf(errs...)
+}
+
+// byJID narrows matches to the jail whose JID is query, when there is one: a
+// JID names one jail, where other jails' names may merely contain the digits.
+func byJID(matches []*model.ContainerMatch, query string) []*model.ContainerMatch {
+	for _, c := range matches {
+		if c.Runtime == "jail" && c.ID == query {
+			return []*model.ContainerMatch{c}
+		}
+	}
+	return matches
+}
+
+// runtimeRank orders the runtimes that can list one engine's containers under
+// the same IDs, by the runtime their containers are reported under, the
+// engine's own view first: docker's command pointed at Podman's socket lists
+// Podman's containers, and nerdctl ("containerd") lists Docker's in the moby
+// namespace and Kubernetes' (crictl's "k8s") in k8s.io.
+var runtimeRank = map[string]int{"podman": 0, "docker": 1, "k8s": 2, "containerd": 3}
+
+func rankOf(runtime string) int {
+	if r, ok := runtimeRank[runtime]; ok {
+		return r
+	}
+	return len(runtimeRank)
+}
+
+// dedupeContainers keeps one entry per container ID, from the best-ranked
+// runtime that lists it, in the order the IDs were first seen. Only the
+// ranked runtimes' IDs name one container: LXC, LXD, Incus and Apple's
+// container use the container's name, and jails a small number, which
+// different containers of different runtimes can share.
+func dedupeContainers(list []*model.ContainerMatch) []*model.ContainerMatch {
+	at := make(map[string]int, len(list))
+	var out []*model.ContainerMatch
+	for _, c := range list {
+		id := strings.ToLower(c.ID)
+		if _, ranked := runtimeRank[c.Runtime]; !ranked {
+			id = ""
+		}
+		i, dup := at[id]
+		switch {
+		case id == "" || !dup:
+			if id != "" {
+				at[id] = len(out)
+			}
+			out = append(out, c)
+		case rankOf(c.Runtime) < rankOf(out[i].Runtime):
+			out[i] = c
+		}
+	}
+	return out
+}
+
+func matchContainer(c *model.ContainerMatch, query string, exact bool) bool {
+	if matchContainerID(strings.ToLower(c.ID), query, exact) {
+		return true
+	}
+	// A jail's ID is its JID, a small number, matched whole.
+	if c.Runtime == "jail" && c.ID == query {
+		return true
+	}
+	fields := []string{
+		strings.ToLower(c.Name),
+		strings.ToLower(c.Image),
+		strings.ToLower(c.Command),
+		strings.ToLower(c.ComposeProject),
+		strings.ToLower(c.ComposeService),
+	}
+	for _, f := range fields {
+		if f == "" {
+			continue
+		}
+		if exact {
+			if f == query {
+				return true
+			}
+		} else if strings.Contains(f, query) {
+			return true
+		}
+	}
+	return false
+}
+
+// matchContainerID matches the way docker accepts an ID: in exact mode the
+// full or short (12-char) ID, otherwise any prefix. Queries shorter than 4
+// characters or not hex are left to the name fields, so a name like "db"
+// can't collide with an ID that starts the same way.
+func matchContainerID(id, query string, exact bool) bool {
+	if len(query) < 4 || strings.Trim(query, "0123456789abcdef") != "" {
+		return false
+	}
+	if exact {
+		return id == query || (len(id) > 12 && id[:12] == query)
+	}
+	return strings.HasPrefix(id, query)
+}
+
+// ListAllContainers returns every container reported by every available
+// runtime, one entry per container. Used by the TUI's Containers tab.
+func ListAllContainers() []*model.ContainerMatch {
+	var out []*model.ContainerMatch
+	seen := make(map[string]bool)
+	for _, rt := range registeredRuntimes {
+		if !rt.Available() {
+			continue
+		}
+		for _, c := range rt.List() {
+			key := rt.Name() + "|" + c.ID
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			out = append(out, c)
+		}
+	}
+	return dedupeContainers(out)
+}
+
+// ResolveContainerHostPID returns the PID of the container's main process on
+// the host. Returns 0 if the runtime can't be reached or the PID isn't
+// available (container not running, namespaced PID, etc.).
+func ResolveContainerHostPID(runtime, id string) int {
+	for _, rt := range registeredRuntimes {
+		if rt.Name() == runtime && rt.Available() {
+			return rt.HostPID(id)
+		}
+	}
+	return 0
+}
+
+// enrichingRuntime is implemented by runtimes that can supply additional
+// per-container details via a follow-up call, used when a single match is
+// resolved and the caller wants richer metadata than the initial list scan
+// produced.
+type enrichingRuntime interface {
+	Enrich(*model.ContainerMatch)
+}
+
+// EnrichContainer asks the originating runtime to fill in any extra fields
+// available via a per-container query (e.g. crictl inspect). No-op when the
+// runtime doesn't expose extra detail.
+func EnrichContainer(match *model.ContainerMatch) {
+	if match == nil {
+		return
+	}
+	for _, rt := range registeredRuntimes {
+		if rt.Name() != match.Runtime || !rt.Available() {
+			continue
+		}
+		if e, ok := rt.(enrichingRuntime); ok {
+			e.Enrich(match)
+		}
+		return
+	}
+}

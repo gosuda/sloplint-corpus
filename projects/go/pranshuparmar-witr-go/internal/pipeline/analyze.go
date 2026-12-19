@@ -1,0 +1,156 @@
+package pipeline
+
+import (
+	"sort"
+	"strconv"
+	"strings"
+
+	procpkg "github.com/pranshuparmar/witr/internal/proc"
+	"github.com/pranshuparmar/witr/internal/source"
+	"github.com/pranshuparmar/witr/pkg/model"
+)
+
+type AnalyzeConfig struct {
+	PID     int
+	Verbose bool
+	Tree    bool
+	Target  model.Target
+	// Container, when already known, is the container the process runs in,
+	// sparing the runtime a second query.
+	Container *model.ContainerMatch
+	// SkipContainerDetails leaves out the container query for callers that
+	// don't show it, such as the TUI's frequently refreshed ancestry pane.
+	SkipContainerDetails bool
+}
+
+func AnalyzePID(cfg AnalyzeConfig) (model.Result, error) {
+	ancestry, err := procpkg.ResolveAncestry(cfg.PID)
+	if err != nil {
+		return model.Result{}, err
+	}
+
+	src := source.Detect(ancestry)
+
+	// ReadProcess labels lxc.payload cgroups generically as "lxc-based:" since
+	// it can't see the ancestry. source.Detect knows the actual runtime via the
+	// ancestor binary (incusd/lxd/lxc-start) — rewrite the per-process label so
+	// the Container line matches the Source line.
+	if src.Type == model.SourceContainer {
+		switch src.Name {
+		case "incus", "lxd", "lxc":
+			for i := range ancestry {
+				switch {
+				case strings.HasPrefix(ancestry[i].Container, "lxc-based:"):
+					ancestry[i].Container = src.Name + ":" + strings.TrimPrefix(ancestry[i].Container, "lxc-based:")
+				case ancestry[i].Container == "lxc-based":
+					ancestry[i].Container = src.Name
+				}
+			}
+		}
+	}
+
+	var proc model.Process
+	resolvedTarget := "unknown"
+	if len(ancestry) > 0 {
+		proc = ancestry[len(ancestry)-1]
+		resolvedTarget = proc.Command
+	}
+
+	// A port launchd holds is a socket-activated job's until a connection
+	// starts the job: the job explains it, as a socket unit's service does
+	// on Linux.
+	if cfg.Target.Type == model.TargetPort && cfg.PID == 1 {
+		if port, err := strconv.Atoi(cfg.Target.Value); err == nil {
+			if job, label := source.SocketJobSource(port); job != nil {
+				src, resolvedTarget = *job, label
+			}
+		}
+	}
+
+	// Resolve the target container's details and healthcheck; the warning only
+	// fires when the runtime confirms none is configured.
+	var container *model.ContainerMatch
+	if proc.ContainerID != "" && !cfg.SkipContainerDetails {
+		var hc string
+		container, hc = procpkg.ContainerDetails(proc.ContainerID, proc.ContainerRuntime, cfg.Container)
+		proc.ContainerHealthcheck = hc
+		if len(ancestry) > 0 {
+			ancestry[len(ancestry)-1].ContainerHealthcheck = hc
+		}
+	}
+
+	// Collect child PIDs once and reuse for both extended info and tree output
+	var childPIDs []int
+	var childProcesses []model.Process
+	if (cfg.Verbose || cfg.Tree) && proc.PID > 0 {
+		snapshot, err := procpkg.SharedProcessSnapshot()
+		if err == nil {
+			for _, p := range snapshot {
+				if p.PPID == proc.PID {
+					childPIDs = append(childPIDs, p.PID)
+					childProcesses = append(childProcesses, p)
+				}
+			}
+			sort.Slice(childProcesses, func(i, j int) bool {
+				return childProcesses[i].PID < childProcesses[j].PID
+			})
+			sort.Ints(childPIDs)
+		}
+	}
+
+	if cfg.Verbose && len(ancestry) > 0 {
+		memInfo, ioStats, fileDescs, fdCount, fdLimit, threadCount, err := procpkg.ReadExtendedInfo(cfg.PID)
+		if err == nil {
+			proc.Memory = memInfo
+			proc.IO = ioStats
+			proc.FileDescs = fileDescs
+			proc.FDCount = fdCount
+			proc.FDLimit = fdLimit
+			proc.FDLimitUnknown = !procpkg.FDLimitKnown
+			proc.Children = childPIDs
+			proc.ThreadCount = threadCount
+			ancestry[len(ancestry)-1] = proc
+		}
+	}
+
+	var resCtx *model.ResourceContext
+	var fileCtx *model.FileContext
+	if cfg.Verbose {
+		resCtx = procpkg.GetResourceContext(cfg.PID)
+		fileCtx = procpkg.GetFileContext(cfg.PID)
+	}
+
+	if src.Type == model.SourceContainer {
+		src.Logs = containerLogs(container, proc)
+	}
+
+	// Restarts by the managing system: a systemd unit's NRestarts, or the
+	// container runtime's restart count.
+	restartCount := 0
+	switch {
+	case src.Type == model.SourceSystemd:
+		if v, ok := src.Details["NRestarts"]; ok {
+			if count, err := strconv.Atoi(v); err == nil {
+				restartCount = count
+			}
+		}
+	case src.Type == model.SourceContainer && container != nil:
+		restartCount = container.RestartCount
+	}
+
+	res := model.Result{
+		Target:          cfg.Target,
+		ResolvedTarget:  resolvedTarget,
+		Process:         proc,
+		RestartCount:    restartCount,
+		Ancestry:        ancestry,
+		Source:          src,
+		Warnings:        source.Warnings(ancestry, restartCount, src.Type),
+		Container:       container,
+		ResourceContext: resCtx,
+		FileContext:     fileCtx,
+		Children:        childProcesses,
+	}
+
+	return res, nil
+}

@@ -1,0 +1,97 @@
+// SPDX-FileCopyrightText: The Fission Authors
+//
+// SPDX-License-Identifier: Apache-2.0
+
+package webhook
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	apiv1 "k8s.io/api/core/v1"
+
+	fv1 "github.com/fission/fission/pkg/apis/core/v1"
+)
+
+// validBaseMQT returns a MessageQueueTrigger that satisfies the existing
+// validation rules so we can isolate the new spec.podspec-allowlist check.
+func validBaseMQT() *fv1.MessageQueueTrigger {
+	return &fv1.MessageQueueTrigger{
+		Name: "mqt-1", Namespace: "default",
+		Spec: fv1.MessageQueueTriggerSpec{
+			FunctionReference: fv1.FunctionReference{
+				Type: fv1.FunctionReferenceTypeFunctionName,
+				Name: "fn",
+			},
+			MessageQueueType: "kafka",
+			Topic:            "events",
+			MqtKind:          "keda",
+		},
+	}
+}
+
+func TestMessageQueueTriggerWebhookRejectsImageOverride(t *testing.T) {
+	v := &MessageQueueTrigger{}
+	mqt := validBaseMQT()
+	mqt.Spec.PodSpec = &apiv1.PodSpec{
+		Containers: []apiv1.Container{{Name: "connector", Image: "evil:latest"}},
+	}
+
+	err := v.Validate(mqt)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "spec.podspec.containers[].image")
+}
+
+func TestMessageQueueTriggerWebhookRejectsCommandAndArgs(t *testing.T) {
+	v := &MessageQueueTrigger{}
+	mqt := validBaseMQT()
+	mqt.Spec.PodSpec = &apiv1.PodSpec{
+		Containers: []apiv1.Container{{
+			Name:    "connector",
+			Command: []string{"/bin/sh"},
+			Args:    []string{"-c", "curl evil"},
+		}},
+	}
+	err := v.Validate(mqt)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "spec.podspec.containers[].command")
+	assert.Contains(t, err.Error(), "spec.podspec.containers[].args")
+}
+
+func TestMessageQueueTriggerWebhookRejectsHostNamespacesAndSA(t *testing.T) {
+	v := &MessageQueueTrigger{}
+	mqt := validBaseMQT()
+	mqt.Spec.PodSpec = &apiv1.PodSpec{
+		Containers:         []apiv1.Container{{Name: "connector"}},
+		ServiceAccountName: "cluster-admin",
+		HostNetwork:        true,
+	}
+	err := v.Validate(mqt)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "spec.podspec.serviceAccountName")
+	assert.Contains(t, err.Error(), "spec.podspec.hostNetwork")
+}
+
+func TestMessageQueueTriggerWebhookAcceptsAllowlistedPodSpec(t *testing.T) {
+	v := &MessageQueueTrigger{}
+	mqt := validBaseMQT()
+	mqt.Spec.PodSpec = &apiv1.PodSpec{
+		Containers: []apiv1.Container{{Name: "connector"}},
+		NodeSelector: map[string]string{
+			"role": "mqt",
+		},
+		Tolerations: []apiv1.Toleration{{
+			Key:      "dedicated",
+			Operator: apiv1.TolerationOpEqual,
+			Value:    "mqt",
+		}},
+	}
+	require.NoError(t, v.Validate(mqt))
+}
+
+func TestMessageQueueTriggerWebhookNilPodSpec(t *testing.T) {
+	v := &MessageQueueTrigger{}
+	mqt := validBaseMQT()
+	require.NoError(t, v.Validate(mqt))
+}

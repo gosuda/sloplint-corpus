@@ -1,0 +1,589 @@
+package tui
+
+import (
+	"fmt"
+	"os"
+	"runtime"
+	"strings"
+	"sync/atomic"
+
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
+	"github.com/pranshuparmar/witr/internal/output"
+	"github.com/pranshuparmar/witr/internal/proc"
+	"github.com/pranshuparmar/witr/pkg/model"
+)
+
+func (m MainModel) View() tea.View {
+	v := tea.NewView(m.content())
+	v.AltScreen = true
+	v.MouseMode = tea.MouseModeCellMotion
+	return v
+}
+
+// drawnScreen is the last screen View rendered, and which one it was.
+type drawnScreen struct {
+	screen  uint64
+	content string
+}
+
+var screens atomic.Uint64
+
+// newScreen names a screen no model has shown yet.
+func newScreen() uint64 { return screens.Add(1) }
+
+// content is the screen render draws, drawn again only when the model has
+// changed since the last one: bubbletea asks for the view after every
+// message, and drawing a large screen takes milliseconds.
+func (m MainModel) content() string {
+	if m.drawn != nil && m.screen != 0 && m.drawn.screen == m.screen {
+		return m.drawn.content
+	}
+	s := m.render()
+	if m.drawn != nil {
+		m.drawn.screen, m.drawn.content = m.screen, s
+	}
+	return s
+}
+
+// render draws the screen for the current state.
+func (m MainModel) render() string {
+	if m.quitting {
+		return ""
+	}
+
+	// lipgloss sizes a block border included.
+	outerStyle := baseStyle.
+		Width(m.width).
+		Height(m.height).
+		Padding(0, 1)
+
+	switch m.state {
+	case stateList:
+		return m.viewList(outerStyle)
+	case stateDetail:
+		if m.selectedDetail == nil && m.selectedContainer == nil {
+			return m.viewDetailLoading(outerStyle)
+		}
+		if m.selectedContainer != nil {
+			return m.viewContainerDetail(outerStyle)
+		}
+		return m.viewProcessDetail(outerStyle)
+	}
+	return "Unknown state"
+}
+
+func (m MainModel) viewList(outerStyle lipgloss.Style) string {
+	status := "Mode: Navigation (Press / to search)"
+	if m.statusMsg != "" {
+		status = errorStyle.Render(m.statusMsg)
+	}
+	inputView := m.input.View()
+
+	switch m.activeTab {
+	case tabPorts:
+		if m.portInput.Focused() {
+			status = "Mode: Searching (↑↓ to navigate, Esc/Enter to stop)"
+		}
+		inputView = m.portInput.View()
+	case tabContainers:
+		if m.containerInput.Focused() {
+			status = "Mode: Searching (↑↓ to navigate, Esc/Enter to stop)"
+		}
+		inputView = m.containerInput.View()
+	case tabLocks:
+		if m.lockInput.Focused() {
+			status = "Mode: Searching (↑↓ to navigate, Esc/Enter to stop)"
+		}
+		inputView = m.lockInput.View()
+	default:
+		if m.input.Focused() {
+			status = "Mode: Searching (↑↓ to navigate, Esc/Enter to stop)"
+		}
+	}
+
+	activeBorderColor := colorAccent
+	dimBorderColor := colorBorderDim
+
+	treeBorderColor := dimBorderColor
+	treeHeaderColor := colorHeaderDim
+
+	if m.listFocus == focusSide {
+		treeBorderColor = activeBorderColor
+		treeHeaderColor = activeBorderColor
+	}
+
+	treeContainerStyle := paneDividerStyle.
+		BorderForeground(treeBorderColor).
+		Height(m.table.Height())
+
+	treeHeader := "Details"
+	if pid, ok := m.selectedPID(); ok {
+		treeHeader = fmt.Sprintf("PID %d", pid)
+	}
+
+	// Until the selected process's tree arrives, the pane says so rather
+	// than showing the previous process's tree under the new PID.
+	treeBody := m.treeViewport.View()
+	switch {
+	case m.treeStale():
+		treeBody = lipgloss.NewStyle().
+			Width(m.treeViewport.Width()).
+			Height(m.treeViewport.Height()).
+			Foreground(colorMuted).
+			Faint(basicColors).
+			Render("Loading...")
+	case !m.treeViewport.AtTop() && !m.treeViewport.AtBottom():
+		treeHeader += " ↕"
+	case !m.treeViewport.AtTop():
+		treeHeader += " ↑"
+	case !m.treeViewport.AtBottom():
+		treeHeader += " ↓"
+	}
+
+	treeHeaderStyle := tableHeaderStyle.
+		Width(m.treeViewport.Width()).
+		Foreground(treeHeaderColor).
+		BorderForeground(treeBorderColor)
+
+	availableWidth := m.width - 6
+	processListPaneWidth := int(float64(availableWidth) * listPaneRatio)
+	if processListPaneWidth < 10 {
+		processListPaneWidth = 10
+	}
+
+	mainContent := lipgloss.JoinHorizontal(lipgloss.Top,
+		pane(m.table.View(), processListPaneWidth),
+		treeContainerStyle.Render(
+			lipgloss.JoinVertical(lipgloss.Left,
+				paneHeader(treeHeaderStyle, treeHeader, m.treeViewport.Width()),
+				paddedStyle.Render(treeBody),
+			),
+		),
+	)
+
+	if m.activeTab == tabContainers {
+		mainContent = pane(m.containerTable.View(), m.width-4)
+	}
+
+	if m.activeTab == tabLocks {
+		mainContent = pane(m.lockTable.View(), m.width-4)
+	}
+
+	if m.activeTab == tabPorts {
+		sideBorderColor := dimBorderColor
+		sideHeaderColor := colorHeaderDim
+
+		if m.listFocus == focusSide {
+			sideBorderColor = activeBorderColor
+			sideHeaderColor = activeBorderColor
+		}
+
+		detailContainerStyle := detailDividerStyle.
+			BorderForeground(sideBorderColor).
+			Height(m.portTable.Height())
+
+		detailHeader := "Attached Processes"
+		availableWidth := m.width - 6
+		portPaneWidth := int(float64(availableWidth) * portPaneRatio)
+		headerWidth := availableWidth - portPaneWidth - 3
+
+		detailHeaderStyle := tableHeaderStyle.
+			Width(headerWidth).
+			Foreground(sideHeaderColor).
+			BorderForeground(sideBorderColor)
+
+		mainContent = lipgloss.JoinHorizontal(lipgloss.Top,
+			pane(m.portTable.View(), portPaneWidth),
+			detailContainerStyle.Render(
+				lipgloss.JoinVertical(lipgloss.Left,
+					paneHeader(detailHeaderStyle, detailHeader, headerWidth),
+					m.portDetailTable.View(),
+				),
+			),
+		)
+	}
+
+	actionsHint := ""
+	if actionsSupported {
+		actionsHint = "a: Actions | "
+	}
+	helpText := fmt.Sprintf("Total: %d | Enter: Detail | %sp/n/u/c/m/t: Sort | Esc/q: Quit | Tab: Focus", len(m.filtered), actionsHint)
+	switch m.activeTab {
+	case tabPorts:
+		filterStatus := "LISTEN"
+		if m.showAllPorts {
+			filterStatus = "ALL"
+		}
+		hint := ""
+		if ownersHidden() {
+			hint = fmt.Sprintf(" (use %s to see all owners)", moreAccess())
+		}
+		helpText = fmt.Sprintf("Total: %d [%s]%s | p/t/n/s: Sort | a: Toggle All | Esc/q: Quit | Tab: Focus | Up/Down: Scroll", len(m.portTable.Rows()), filterStatus, hint)
+	case tabContainers:
+		helpText = fmt.Sprintf("Total: %d | Enter: Detail | i/n/r/g/s: Sort | /: Search | Esc/q: Quit | Up/Down: Scroll", len(m.containerTable.Rows()))
+	case tabLocks:
+		hint := ""
+		if (os.Geteuid() != 0 || rootLacksPtrace()) && m.lockNote == "" {
+			hint = fmt.Sprintf(" (use %s for full paths)", moreAccess())
+		}
+		mode := "LOCKED"
+		if m.showAllFiles {
+			mode = "OPEN"
+		}
+		shown := len(m.lockTable.Rows())
+		total := len(m.filteredLocks)
+		countText := fmt.Sprintf("Total: %d", total)
+		if shown < total {
+			countText = fmt.Sprintf("%d of %d", shown, total)
+		}
+		helpText = fmt.Sprintf("%s [%s]%s | Enter: Detail | a: Toggle Open Files | p/n/t/m/f: Sort | /: Search | Esc/q: Quit | Up/Down: Scroll", countText, mode, hint)
+	}
+	footerContent := helpText
+	if m.version != "" {
+		gap := m.width - 6 - lipgloss.Width(helpText) - lipgloss.Width(m.version)
+		if gap > 0 {
+			footerContent = helpText + strings.Repeat(" ", gap) + m.version
+		}
+	}
+	aboveFooter := spacerStyle.Render("")
+	if m.activeTab == tabLocks && m.lockNote != "" {
+		aboveFooter = noteStyle.Width(m.width - 4).Render(output.SanitizeTerminalLine(m.lockNote))
+	}
+	if m.actionActive() && m.actionTarget != nil {
+		footerContent = m.actionFooter()
+		aboveFooter = actionTargetStyle.Width(m.width - 4).Render(actionTargetLine(*m.actionTarget, m.width-6))
+	}
+
+	processesTab := inactiveTabStyle.Render("1. Processes")
+	portsTab := inactiveTabStyle.Render("2. Ports")
+	containersTab := inactiveTabStyle.Render("3. Containers")
+	locksTab := inactiveTabStyle.Render("4. Locks")
+	switch m.activeTab {
+	case tabProcesses:
+		processesTab = activeTabStyle.Render("1. Processes")
+	case tabPorts:
+		portsTab = activeTabStyle.Render("2. Ports")
+	case tabContainers:
+		containersTab = activeTabStyle.Render("3. Containers")
+	case tabLocks:
+		locksTab = activeTabStyle.Render("4. Locks")
+	}
+
+	headerSegs := []string{
+		titleStyle.Render("witr"),
+		processesTab,
+		portsTab,
+		containersTab,
+	}
+	if locksTabEnabled {
+		headerSegs = append(headerSegs, locksTab)
+	}
+	header := lipgloss.JoinHorizontal(lipgloss.Top, headerSegs...)
+
+	return m.frame(outerStyle,
+		[]string{
+			header,
+			spacerStyle.Render(""),
+			statusBarStyle.Render(status),
+			statusBarStyle.Render(inputView),
+		},
+		mainContent,
+		[]string{
+			aboveFooter,
+			footerStyle.Width(m.width - 4).Render(footerContent),
+		},
+	)
+}
+
+// frame draws a screen in the window's border: the top lines, the body and
+// the bottom lines. Nothing may wrap or run past the window's last line, or
+// the terminal scrolls and the title and tabs leave the screen, so every line
+// is cut at the window's inner width and the body is cut to the rows the top
+// and bottom leave.
+func (m MainModel) frame(outerStyle lipgloss.Style, top []string, body string, bottom []string) string {
+	if m.width <= 0 || m.height <= 0 {
+		return outerStyle.Render(lipgloss.JoinVertical(lipgloss.Left, append(append(top, body), bottom...)...))
+	}
+	width, height := m.width-4, m.height-2 // inside the border and padding
+	head := fitLines(lipgloss.JoinVertical(lipgloss.Left, top...), width, -1)
+	foot := fitLines(lipgloss.JoinVertical(lipgloss.Left, bottom...), width, -1)
+	parts := []string{head}
+	if room := height - lipgloss.Height(head) - lipgloss.Height(foot); room > 0 {
+		parts = append(parts, fitLines(body, width, room))
+	}
+	parts = append(parts, foot)
+	return outerStyle.Render(fitLines(lipgloss.JoinVertical(lipgloss.Left, parts...), width, height))
+}
+
+// pane lays out a table's view width columns wide. A table's header isn't cut
+// to the table's width, so in a window too narrow for the table's narrowest
+// columns it's wider than the pane; its lines are cut, not wrapped, so each
+// line of the table stays on one row of the screen, where a click's row is
+// looked up.
+func pane(view string, width int) string {
+	return lipgloss.NewStyle().Width(width).Render(fitLines(view, width, -1))
+}
+
+// fitLines cuts s to at most height lines (none cut when height < 0), each at
+// most width columns wide.
+func fitLines(s string, width, height int) string {
+	lines := strings.Split(s, "\n")
+	if height >= 0 && len(lines) > height {
+		lines = lines[:height]
+	}
+	for i, l := range lines {
+		if ansi.StringWidth(l) > width {
+			lines[i] = ansi.Truncate(l, max(0, width), "")
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+// actionTargetLabel names a process in action prompts, e.g. "nginx (PID 42)".
+func actionTargetLabel(p model.Process) string {
+	return fmt.Sprintf("%s (PID %d)", output.SanitizeTerminalLine(p.Command), p.PID)
+}
+
+// actionFooter renders the open action menu, confirmation prompt or renice
+// input for the current action target.
+func (m MainModel) actionFooter() string {
+	if m.actionTarget == nil {
+		return ""
+	}
+	label := actionTargetLabel(*m.actionTarget)
+	switch m.pendingAction {
+	case actionKill:
+		return confirmStyle.Render(fmt.Sprintf("Kill %s? [y]es / [n]o", label))
+	case actionTerm:
+		return confirmStyle.Render(fmt.Sprintf("Terminate %s%s? [y]es / [n]o", label, terminateNote))
+	case actionPause:
+		return confirmStyle.Render(fmt.Sprintf("Pause %s? [y]es / [n]o", label))
+	case actionResume:
+		return confirmStyle.Render(fmt.Sprintf("Resume %s? [y]es / [n]o", label))
+	case actionRenice:
+		return confirmStyle.Render(fmt.Sprintf("Nice value for %s (−20…19): ", label)) + m.reniceInput.View()
+	}
+	return actionMenuStyle.Render(fmt.Sprintf("Esc/q: cancel | %s → [k]ill  [t]erm  [p]ause  [r]esume  [n]ice", label))
+}
+
+// actionTargetLine identifies the action target in the list view, where the
+// highlighted row alone isn't proof of which process was picked: the list
+// re-sorts as it refreshes.
+func actionTargetLine(p model.Process, width int) string {
+	started, _ := output.FormatStartedAt(p.StartedAt)
+	line := fmt.Sprintf("Target: %s · user %s · started %s",
+		actionTargetLabel(p), output.SanitizeTerminalLine(p.User), started)
+	if cmd := output.SanitizeTerminalLine(p.Cmdline); cmd != "" {
+		if room := width - lipgloss.Width(line) - 3; room >= 10 {
+			line += " · " + truncateMiddle(cmd, room)
+		}
+	}
+	return truncateMiddle(line, width)
+}
+
+func (m MainModel) viewDetailLoading(outerStyle lipgloss.Style) string {
+	helpText := "Esc/q: Back"
+	footerContent := helpText
+	if m.version != "" {
+		gap := m.width - 6 - lipgloss.Width(helpText) - lipgloss.Width(m.version)
+		if gap > 0 {
+			footerContent = helpText + strings.Repeat(" ", gap) + m.version
+		}
+	}
+
+	return m.frame(outerStyle,
+		[]string{titleStyle.Render("witr"), spacerStyle.Render("")},
+		lipgloss.NewStyle().Width(m.width-4).Height(max(0, m.height-7)).Render("Loading details..."),
+		[]string{spacerStyle.Render(""), footerStyle.Width(m.width - 4).Render(footerContent)},
+	)
+}
+
+func (m MainModel) viewContainerDetail(outerStyle lipgloss.Style) string {
+	activeBorderColor := colorAccent
+	detailHeader := tableHeaderStyle.
+		BorderForeground(activeBorderColor).
+		Foreground(activeBorderColor)
+	title := "Container Detail"
+	if !m.viewport.AtTop() && !m.viewport.AtBottom() {
+		title += " ↕"
+	} else if !m.viewport.AtTop() {
+		title += " ↑"
+	} else if !m.viewport.AtBottom() {
+		title += " ↓"
+	}
+
+	headerComponents := []string{titleStyle.Render("witr")}
+	if id := output.ShortContainerID(m.selectedContainer.ID); id != "" {
+		headerComponents = append(headerComponents, pidStyle.Render("ID "+id))
+	}
+
+	helpText := "Esc/q: Back | Up/Down: Scroll"
+	footerContent := helpText
+	if m.version != "" {
+		gap := m.width - 6 - lipgloss.Width(helpText) - lipgloss.Width(m.version)
+		if gap > 0 {
+			footerContent = helpText + strings.Repeat(" ", gap) + m.version
+		}
+	}
+
+	// Match the structure used for process detail: a single Width-
+	// and Height-pinned pane that contains the title row plus the
+	// scrollable viewport. The pane absorbs any content/scroll
+	// variation so the surrounding layout stays put.
+	paneWidth := m.width - 4
+	if paneWidth < 1 {
+		paneWidth = 1
+	}
+	contentPane := lipgloss.NewStyle().
+		Width(paneWidth).
+		Height(m.viewport.Height() + 2).
+		Render(lipgloss.JoinVertical(lipgloss.Left,
+			paneHeader(detailHeader, title, m.viewport.Width()),
+			paddedStyle.Render(m.viewport.View()),
+		))
+
+	return m.frame(outerStyle,
+		[]string{lipgloss.JoinHorizontal(lipgloss.Center, headerComponents...), spacerStyle.Render("")},
+		contentPane,
+		[]string{spacerStyle.Render(""), footerStyle.Width(m.width - 4).Render(footerContent)},
+	)
+}
+
+func (m MainModel) viewProcessDetail(outerStyle lipgloss.Style) string {
+	availableWidth := m.width - 6
+	if availableWidth < 0 {
+		availableWidth = 0
+	}
+	detailWidth := int(float64(availableWidth) * detailPaneRatio)
+	envWidth := availableWidth - detailWidth
+
+	envContainerStyle := envPanelStyle.
+		Width(envWidth + envPanelStyle.GetHorizontalBorderSize()).
+		Height(m.viewport.Height() + 2)
+
+	detailHeader := tableHeaderStyle
+	envHeader := tableHeaderStyle
+
+	activeBorderColor := colorAccent
+	dimColor := colorHeaderDim
+	dimBorderColor := colorBorderDim
+
+	if m.detailFocus == focusDetail {
+		detailHeader = detailHeader.BorderForeground(activeBorderColor).Foreground(activeBorderColor)
+		envHeader = envHeader.BorderForeground(dimBorderColor).Foreground(dimColor)
+		envContainerStyle = envContainerStyle.BorderForeground(dimBorderColor)
+	} else {
+		detailHeader = detailHeader.BorderForeground(dimBorderColor).Foreground(dimColor)
+		envHeader = envHeader.BorderForeground(activeBorderColor).Foreground(activeBorderColor)
+		envContainerStyle = envContainerStyle.BorderForeground(activeBorderColor)
+	}
+
+	detailTitle := "Process Detail"
+	if !m.viewport.AtTop() && !m.viewport.AtBottom() {
+		detailTitle += " ↕"
+	} else if !m.viewport.AtTop() {
+		detailTitle += " ↑"
+	} else if !m.viewport.AtBottom() {
+		detailTitle += " ↓"
+	}
+
+	envTitle := "Environment Variables"
+	if !m.envViewport.AtTop() && !m.envViewport.AtBottom() {
+		envTitle += " ↕"
+	} else if !m.envViewport.AtTop() {
+		envTitle += " ↑"
+	} else if !m.envViewport.AtBottom() {
+		envTitle += " ↓"
+	}
+
+	splitContent := lipgloss.JoinHorizontal(lipgloss.Top,
+		lipgloss.NewStyle().Width(detailWidth).Render(
+			lipgloss.JoinVertical(lipgloss.Left,
+				paneHeader(detailHeader, detailTitle, m.viewport.Width()),
+				paddedStyle.Render(m.viewport.View()),
+			),
+		),
+		envContainerStyle.Render(
+			lipgloss.JoinVertical(lipgloss.Left,
+				paneHeader(envHeader, envTitle, m.envViewport.Width()),
+				paddedStyle.Render(m.envViewport.View()),
+			),
+		),
+	)
+
+	headerComponents := []string{
+		titleStyle.Render("witr"),
+	}
+	if m.selectedDetail != nil {
+		headerComponents = append(headerComponents, pidStyle.Render(fmt.Sprintf("PID %d", m.selectedDetail.Process.PID)))
+	}
+
+	var helpText string
+	switch {
+	case m.actionActive():
+		helpText = m.actionFooter()
+	case m.statusMsg != "":
+		helpText = errorStyle.Render(m.statusMsg)
+	default:
+		if actionsSupported {
+			helpText = "a: Actions | Esc/q: Back | Tab: Focus | Up/Down: Scroll"
+		} else {
+			helpText = "Esc/q: Back | Tab: Focus | Up/Down: Scroll"
+		}
+	}
+	footerContent := helpText
+	if m.version != "" && !m.actionActive() && m.statusMsg == "" {
+		gap := m.width - 6 - lipgloss.Width(helpText) - lipgloss.Width(m.version)
+		if gap > 0 {
+			footerContent = helpText + strings.Repeat(" ", gap) + m.version
+		}
+	}
+
+	return m.frame(outerStyle,
+		[]string{lipgloss.JoinHorizontal(lipgloss.Center, headerComponents...), spacerStyle.Render("")},
+		splitContent,
+		[]string{spacerStyle.Render(""), footerStyle.Width(m.width - 4).Render(footerContent)},
+	)
+}
+
+// paneHeader renders a pane's title in style, width columns wide, the title
+// cut to fit on one line: a title that wrapped would push the pane down.
+func paneHeader(style lipgloss.Style, title string, width int) string {
+	room := max(0, width-style.GetHorizontalFrameSize())
+	return style.Width(width).Render(ansi.Truncate(title, room, "…"))
+}
+
+// ownersHidden reports whether other users' sockets hide their owners from
+// witr: Windows reports every socket's owner, and so does macOS's socket
+// table, unless the kernel hides it from witr; FreeBSD shows every owner
+// unless see_other_uids or see_other_gids is 0, or see_jail_proc is 0 while a
+// jail runs; elsewhere only root sees them all, and on Linux only with
+// CAP_SYS_PTRACE. A variable for tests.
+var ownersHidden = func() bool {
+	switch {
+	case runtime.GOOS == "windows":
+		return false
+	case os.Geteuid() == 0:
+		return rootLacksPtrace()
+	case runtime.GOOS == "darwin":
+		return proc.SocketTableHidden()
+	case runtime.GOOS == "freebsd":
+		return proc.OthersHiddenSetting() != ""
+	}
+	return true
+}
+
+// rootLacksPtrace reports whether witr runs as root without CAP_SYS_PTRACE,
+// as root in a container does by default. A variable for tests.
+var rootLacksPtrace = proc.RootLacksPtrace
+
+// moreAccess names what lets witr see other users' processes: sudo, or for
+// root without CAP_SYS_PTRACE, which sudo can't help, that capability.
+func moreAccess() string {
+	if rootLacksPtrace() {
+		return "CAP_SYS_PTRACE"
+	}
+	return "sudo"
+}

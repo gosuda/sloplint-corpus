@@ -1,0 +1,408 @@
+package crawler
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+
+	"github.com/projectdiscovery/katana/pkg/engine/headless/browser"
+	"github.com/projectdiscovery/katana/pkg/engine/headless/types"
+	utilsformfill "github.com/projectdiscovery/katana/pkg/utils"
+	"github.com/projectdiscovery/rod"
+	"github.com/projectdiscovery/rod/lib/proto"
+	mapsutil "github.com/projectdiscovery/utils/maps"
+)
+
+func deriveName(e *types.HTMLElement) string {
+	if n, ok := e.Attributes["name"]; ok && n != "" {
+		return n
+	}
+	return e.ID
+}
+
+func copyAttrs(src map[string]string, skipKeys ...string) mapsutil.OrderedMap[string, string] {
+	skip := map[string]struct{}{}
+	for _, k := range skipKeys {
+		skip[k] = struct{}{}
+	}
+	dst := mapsutil.NewOrderedMap[string, string]()
+	for k, v := range src {
+		if _, s := skip[k]; !s {
+			dst.Set(k, v)
+		}
+	}
+	return dst
+}
+
+func convertHTMLElementToFormInput(element *types.HTMLElement) utilsformfill.FormInput {
+	return utilsformfill.FormInput{
+		Name:       deriveName(element),
+		Type:       element.Type,
+		Value:      element.Value,
+		Attributes: copyAttrs(element.Attributes, "name", "value", "type"),
+	}
+}
+
+func convertHTMLElementToFormTextArea(element *types.HTMLElement) utilsformfill.FormTextArea {
+	return utilsformfill.FormTextArea{
+		Name:       deriveName(element),
+		Attributes: copyAttrs(element.Attributes, "name"),
+	}
+}
+
+func convertHTMLElementToFormSelect(element *types.HTMLElement) utilsformfill.FormSelect {
+	return utilsformfill.FormSelect{
+		Name:          deriveName(element),
+		Attributes:    copyAttrs(element.Attributes, "name"),
+		SelectOptions: []utilsformfill.SelectOption{},
+	}
+}
+
+func (c *Crawler) processForm(ctx context.Context, page *browser.BrowserPage, form *types.HTMLForm) error {
+	if !c.options.AutomaticFormFill {
+		return nil
+	}
+
+	var formFields []interface{}
+	var submitButton *rod.Element
+	var submitField *types.HTMLElement
+	elementMap := make(map[string]*rod.Element)
+	// a radio group shares one name across its inputs, so the value is what
+	// tells the options apart
+	choiceMap := make(map[string][]formChoice)
+
+	for _, field := range form.Elements {
+		if field.XPath == "" {
+			continue
+		}
+
+		element, err := page.ElementX(field.XPath)
+		if err != nil {
+			c.logger.Debug("Could not find form element",
+				slog.String("xpath", field.XPath),
+				slog.String("error", err.Error()),
+			)
+			continue
+		}
+
+		fieldName := c.getFieldName(field)
+
+		switch field.TagName {
+		case "INPUT":
+			if field.Type == "submit" || field.Type == "button" {
+				if submitButton == nil && field.Type == "submit" {
+					submitButton = element
+					submitField = field
+				}
+				continue
+			}
+
+			formInput := convertHTMLElementToFormInput(field)
+			formFields = append(formFields, formInput)
+			if fieldName == "" {
+				continue
+			}
+			if kind := utilsformfill.LowerASCII(formInput.Type); kind == "checkbox" || kind == "radio" {
+				choiceMap[fieldName] = append(choiceMap[fieldName], formChoice{element: element, value: choiceValueOf(formInput)})
+				continue
+			}
+			elementMap[fieldName] = element
+
+		case "TEXTAREA":
+			formTextArea := convertHTMLElementToFormTextArea(field)
+			formFields = append(formFields, formTextArea)
+			if fieldName != "" {
+				elementMap[fieldName] = element
+			}
+
+		case "SELECT":
+			formSelect := c.buildFormSelectWithOptions(page, field, element)
+			formFields = append(formFields, formSelect)
+			if fieldName != "" {
+				elementMap[fieldName] = element
+			}
+
+		case "BUTTON":
+			if field.Type == "submit" && submitButton == nil {
+				submitButton = element
+				submitField = field
+			}
+		}
+	}
+
+	if !c.options.AllowDestructiveActions && isDestructiveForm(form, submitField) {
+		c.logger.Debug("Skipping form that looks destructive",
+			slog.String("action", form.Action),
+			slog.String("xpath", form.XPath),
+		)
+		return nil
+	}
+
+	// the browser knows where the submit button posts to: its formaction, or
+	// else the form action, resolved against the page, which a relative
+	// formaction ("?confirm=1") only gives
+	if !c.options.AllowDestructiveActions && submitButton != nil && isDestructiveSubmitTarget(submitButton) {
+		c.logger.Debug("Skipping form whose submit target looks destructive", slog.String("xpath", form.XPath))
+		return nil
+	}
+
+	fillSuggestions := utilsformfill.FormFillSuggestionsWithDecider(ctx, c.options.FormDecider, formFields)
+
+	if err := c.applyFormSuggestions(fillSuggestions, elementMap, choiceMap); err != nil {
+		c.logger.Debug("Error applying form suggestions", slog.String("error", err.Error()))
+	}
+
+	if submitButton != nil {
+		c.repairInvalidFields(submitButton)
+	}
+
+	// filling and repairing dispatch input and change events, and a page
+	// handler can use them to move the submit target, so it is judged again
+	// before the click
+	if !c.options.AllowDestructiveActions && submitButton != nil && isDestructiveSubmitTarget(submitButton) {
+		c.logger.Debug("Skipping form whose submit target changed to a destructive one", slog.String("xpath", form.XPath))
+		return nil
+	}
+
+	if submitButton != nil {
+		if err := submitButton.Click(proto.InputMouseButtonLeft, 1); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// repairInvalidFieldsJS fixes the constraint failures that have one obvious
+// fix. Chrome refuses to submit a form with any invalid field, so a single
+// bad value would otherwise cost the whole request.
+var repairInvalidFieldsJS = fmt.Sprintf(`() => {
+	const form = this.form;
+	if (!form) return 0;
+	for (const el of form.elements) {
+		if (!el.willValidate || el.validity.valid) continue;
+		const v = el.validity;
+		if (v.tooShort) {
+			// Only a value typed into the field is length checked, so this is a
+			// field the crawler filled. Any value set from script passes the
+			// length check, so the padding is for the server, up to a cap, as a
+			// page can ask for any minlength. A padded value that breaks the
+			// pattern is undone: the typed value, set again from script, passes.
+			const typed = el.value;
+			const target = Math.min(el.minLength, %d);
+			let padded = typed;
+			const fill = Array.from(typed || "a");
+			for (let i = 0; padded.length < target; i++) {
+				padded += fill[i %% fill.length];
+			}
+			el.value = padded;
+			if (el.validity.patternMismatch) el.value = typed;
+		} else if (v.tooLong) {
+			// Chrome stops typing at maxlength, so this is a page that lowered
+			// maxlength after the crawler typed into the field
+			let cut = el.value.slice(0, el.maxLength);
+			// do not keep half of a surrogate pair
+			if (/[\uD800-\uDBFF]$/.test(cut)) cut = cut.slice(0, -1);
+			el.value = cut;
+		} else if ((v.rangeUnderflow || v.rangeOverflow || v.stepMismatch) && (el.type === "number" || el.type === "range")) {
+			// min is the step base and always valid; without it use defaultValue
+			// if finite, else 0, clamped to the highest aligned step below max
+			const step = el.step && el.step !== "any" ? Number(el.step) : 1;
+			if (!(step > 0 && Number.isFinite(step))) continue;
+			let base = 0;
+			if (el.min !== "") {
+				base = Number(el.min);
+			} else if (el.defaultValue !== "" && Number.isFinite(Number(el.defaultValue))) {
+				base = Number(el.defaultValue);
+			}
+			let value = base;
+			if (el.max !== "") {
+				const maxVal = Number(el.max);
+				if (Number.isFinite(maxVal) && value > maxVal) {
+					value = base + Math.floor((maxVal - base) / step) * step;
+				}
+			}
+			if (!Number.isFinite(value)) continue;
+			el.value = String(value);
+		} else {
+			continue;
+		}
+		el.dispatchEvent(new Event("input", {bubbles: true}));
+		el.dispatchEvent(new Event("change", {bubbles: true}));
+	}
+	return Array.from(form.elements).filter((el) => el.willValidate && !el.validity.valid).length;
+}`, utilsformfill.MaxFillLength)
+
+func (c *Crawler) repairInvalidFields(submitButton *rod.Element) {
+	remaining, err := submitButton.Eval(repairInvalidFieldsJS)
+	if err != nil {
+		c.logger.Debug("Could not check form validity", slog.String("error", err.Error()))
+		return
+	}
+	if n := remaining.Value.Int(); n > 0 {
+		c.logger.Debug("Form still has invalid fields, the browser may not submit it", slog.Int("fields", n))
+	}
+}
+
+func (c *Crawler) getFieldName(field *types.HTMLElement) string {
+	return deriveName(field)
+}
+
+// formChoice is one option of a radio group or one checkbox, with the value
+// it submits.
+type formChoice struct {
+	element *rod.Element
+	value   string
+}
+
+// choiceValueOf is the value a choice input submits, matching the suggestion
+// the fill pass produces for it.
+func choiceValueOf(input utilsformfill.FormInput) string {
+	if input.Value != "" {
+		return input.Value
+	}
+	return utilsformfill.ChoiceValue
+}
+
+func (c *Crawler) buildFormSelectWithOptions(page *browser.BrowserPage, field *types.HTMLElement, element *rod.Element) utilsformfill.FormSelect {
+	formSelect := convertHTMLElementToFormSelect(field)
+
+	options, err := element.Elements("option")
+	if err == nil && len(options) > 0 {
+		formSelect.SelectOptions = []utilsformfill.SelectOption{}
+		for _, opt := range options {
+			optionValue, _ := opt.Attribute("value")
+			if optionValue == nil {
+				text, _ := opt.Text()
+				optionValue = &text
+			}
+
+			selected, _ := opt.Attribute("selected")
+			selectOption := utilsformfill.SelectOption{
+				Value:    *optionValue,
+				Selected: "",
+			}
+			if selected != nil {
+				selectOption.Selected = "selected"
+			}
+			formSelect.SelectOptions = append(formSelect.SelectOptions, selectOption)
+		}
+	} else {
+		formSelect.SelectOptions = []utilsformfill.SelectOption{
+			{Value: utilsformfill.FormData.Placeholder, Selected: "selected"},
+		}
+	}
+
+	return formSelect
+}
+
+func (c *Crawler) applyFormSuggestions(suggestions mapsutil.OrderedMap[string, string], elementMap map[string]*rod.Element, choiceMap map[string][]formChoice) error {
+	suggestions.Iterate(func(fieldName, value string) bool {
+		if choices, ok := choiceMap[fieldName]; ok {
+			c.checkChoice(fieldName, value, choices)
+			return true
+		}
+
+		element, exists := elementMap[fieldName]
+		if !exists || value == "" {
+			return true
+		}
+
+		tagName, err := element.Eval(`() => this.tagName`)
+		if err != nil {
+			c.logger.Debug("Failed to get element tag",
+				slog.String("field", fieldName),
+				slog.String("error", err.Error()),
+			)
+			return true
+		}
+
+		switch tagName.Value.String() {
+		case "INPUT":
+			// an input without a type attribute is a text input, so a
+			// missing type must not leave the field empty
+			inputType := "text"
+			if attribute, err := element.Attribute("type"); err == nil && attribute != nil {
+				inputType = utilsformfill.LowerASCII(*attribute)
+			}
+			switch inputType {
+			case "date", "time", "datetime-local", "month", "week":
+				// chrome ignores typed text in these pickers, so the value is set directly
+				if _, err := element.Eval(`(v) => {
+					this.value = v;
+					this.dispatchEvent(new Event("input", {bubbles: true}));
+					this.dispatchEvent(new Event("change", {bubbles: true}));
+				}`, value); err != nil {
+					c.logger.Debug("Failed to set input value",
+						slog.String("field", fieldName),
+						slog.String("type", inputType),
+						slog.String("error", err.Error()),
+					)
+				}
+			default:
+				if err := element.Input(value); err != nil {
+					c.logger.Debug("Failed to fill input field",
+						slog.String("field", fieldName),
+						slog.String("value", value),
+						slog.String("error", err.Error()),
+					)
+				}
+			}
+
+		case "TEXTAREA":
+			if err := element.Input(value); err != nil {
+				c.logger.Debug("Failed to fill textarea",
+					slog.String("field", fieldName),
+					slog.String("value", value),
+					slog.String("error", err.Error()),
+				)
+			}
+
+		case "SELECT":
+			if err := element.Select([]string{value}, true, rod.SelectorTypeText); err != nil {
+				valueSelector := fmt.Sprintf(`[value="%s"]`, value)
+				if err := element.Select([]string{valueSelector}, true, rod.SelectorTypeCSSSector); err != nil {
+					c.logger.Debug("Failed to select option",
+						slog.String("field", fieldName),
+						slog.String("value", value),
+						slog.String("error", err.Error()),
+					)
+				}
+			}
+		}
+
+		return true
+	})
+
+	return nil
+}
+
+// checkChoice ticks the option of a radio group or a checkbox whose own value
+// is the suggested one. A click on an already checked box would clear it, so
+// the state is read first.
+func (c *Crawler) checkChoice(fieldName, value string, choices []formChoice) {
+	if value == "" {
+		return
+	}
+	for _, choice := range choices {
+		if choice.value != value {
+			continue
+		}
+		checked, err := choice.element.Eval(`() => this.checked`)
+		if err == nil && checked.Value.Bool() {
+			return
+		}
+		if err := choice.element.Click(proto.InputMouseButtonLeft, 1); err != nil {
+			c.logger.Debug("Failed to check input",
+				slog.String("field", fieldName),
+				slog.String("value", value),
+				slog.String("error", err.Error()),
+			)
+		}
+		return
+	}
+	c.logger.Debug("No option of the form matches the suggested value",
+		slog.String("field", fieldName),
+		slog.String("value", value),
+	)
+}

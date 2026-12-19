@@ -1,0 +1,126 @@
+package main
+
+import (
+	"fmt"
+	"io"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"text/tabwriter"
+
+	"github.com/moond4rk/hackbrowserdata/internal/app"
+	"github.com/moond4rk/hackbrowserdata/internal/category"
+	"github.com/moond4rk/hackbrowserdata/internal/export"
+	"github.com/moond4rk/hackbrowserdata/internal/log"
+)
+
+// printSummary is not part of the output, so failing to print it never fails the run.
+func printSummary(stderr io.Writer, summary app.Summary) {
+	table := tabwriter.NewWriter(stderr, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(table, "Browser\tProfile\tCategory\tResult\tRecords\tDetail")
+	for _, failure := range summary.DirFailures {
+		fmt.Fprintf(table, "%s\t-\t-\t%s\t0\t%s\n", failure.DirID, app.OutcomeError, oneLine(failure.Err))
+	}
+	for _, result := range summary.Results {
+		fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%d\t%s\n",
+			result.DirID, result.Profile.Name, result.Category, result.Outcome, result.Records, resultDetail(result))
+	}
+	if err := table.Flush(); err != nil {
+		log.Warnf("print summary: %v", err)
+	}
+}
+
+func resultDetail(result app.Result) string {
+	switch {
+	case result.Err != nil:
+		return oneLine(result.Err)
+	case result.Failures > 0:
+		return fmt.Sprintf("%d not recovered", result.Failures)
+	default:
+		return ""
+	}
+}
+
+// oneLine keeps a joined error in its table cell: a line break would end the row and the columns after it.
+func oneLine(err error) string {
+	return strings.ReplaceAll(err.Error(), "\n", "; ")
+}
+
+// warnRootOwned says why a run under sudo could not give its output to the user who ran sudo; the output is complete.
+func warnRootOwned(err error) {
+	if err != nil {
+		log.Warnf("%v; the output stays owned by root", err)
+	}
+}
+
+// printFailures lists what a run could not read in the summary's own rows, and prints nothing when it read everything.
+func printFailures(stderr io.Writer, dirFailures []app.DirFailure, skipped []app.Result) {
+	if len(dirFailures)+len(skipped) > 0 {
+		printSummary(stderr, app.Summary{DirFailures: dirFailures, Results: skipped})
+	}
+}
+
+// printExportedFiles lists the files a run wrote, even when it stopped early, so the user finds what it left.
+func printExportedFiles(stderr io.Writer, exported export.Listing) {
+	if len(exported.Files) == 0 {
+		return
+	}
+	fmt.Fprintln(stderr)
+	log.Infof("Exported to %s/", exported.Dir)
+	for _, file := range exported.Files {
+		log.Infof("  %-24s %d entries", file.Name, file.Count)
+	}
+	if exported.ZipName != "" {
+		log.Infof("Compressed: %s/%s", exported.Dir, exported.ZipName)
+	}
+}
+
+func printProfiles(out io.Writer, discovery app.Discovery) error {
+	table := tabwriter.NewWriter(out, 0, 0, 3, ' ', 0)
+	fmt.Fprintln(table, "Browser\tProfile\tPath")
+	for _, dir := range discovery.Dirs {
+		for _, profile := range dir.Profiles {
+			profilePath := filepath.Join(dir.Path, filepath.FromSlash(profile.RelativePath))
+			fmt.Fprintf(table, "%s\t%s\t%s\n", dir.Browser.DisplayName, profile.Name, profilePath)
+		}
+	}
+	return table.Flush()
+}
+
+// recordCount keeps 0 for a category that was read and holds nothing; the other outcomes have no count to show.
+func recordCount(result app.Result) string {
+	switch result.Outcome {
+	case app.OutcomeOK, app.OutcomePartial:
+		return strconv.Itoa(result.Records)
+	case app.OutcomeUnsupported:
+		return "n/a"
+	case app.OutcomeError:
+		return "error"
+	default:
+		return "-"
+	}
+}
+
+func printRecordCounts(out io.Writer, discovery app.Discovery, summary app.Summary) error {
+	results := make(map[app.Extraction]app.Result, len(summary.Results))
+	for _, result := range summary.Results {
+		results[result.Extraction] = result
+	}
+
+	table := tabwriter.NewWriter(out, 0, 0, 3, ' ', 0)
+	fmt.Fprint(table, "Browser\tProfile")
+	for _, dataCategory := range category.All() {
+		fmt.Fprintf(table, "\t%s", dataCategory.String())
+	}
+	fmt.Fprintln(table)
+	for _, dir := range discovery.Dirs {
+		for _, profile := range dir.Profiles {
+			fmt.Fprintf(table, "%s\t%s", dir.Browser.DisplayName, profile.Name)
+			for _, dataCategory := range category.All() {
+				fmt.Fprintf(table, "\t%s", recordCount(results[app.Extraction{DirID: dir.ID, Profile: profile, Category: dataCategory}]))
+			}
+			fmt.Fprintln(table)
+		}
+	}
+	return table.Flush()
+}

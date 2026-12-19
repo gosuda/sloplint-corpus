@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/ahmetb/kubectx
+rev: 12ad6fb22e8c546ee2b54e7de38aa51c906832f7
+retrieved: 2026-12-19
+spdx: Apache-2.0
+subset: cmd/kubectx/current.go, cmd/kubectx/delete.go, cmd/kubectx/env.go, cmd/kubectx/flags.go, cmd/kubectx/flags_test.go, cmd/kubectx/fzf.go, cmd/kubectx/fzf_test.go, cmd/kubectx/help.go, cmd/kubectx/help_test.go, cmd/kubectx/isolated_shell_guard.go, cmd/kubectx/list.go, cmd/kubectx/main.go, cmd/kubectx/readonly_shell.go, cmd/kubectx/rename.go, cmd/kubectx/rename_test.go, cmd/kubectx/shell.go, cmd/kubectx/shell_session.go, cmd/kubectx/shell_test.go, cmd/kubectx/state.go, cmd/kubectx/state_test.go, cmd/kubectx/switch.go, cmd/kubectx/unset.go, cmd/kubectx/version.go, cmd/kubens/current.go, cmd/kubens/flags.go, cmd/kubens/flags_test.go, cmd/kubens/fzf.go, cmd/kubens/fzf_test.go, cmd/kubens/help.go, cmd/kubens/list.go, cmd/kubens/main.go, cmd/kubens/statefile.go, cmd/kubens/statefile_test.go, cmd/kubens/switch.go, cmd/kubens/unset.go, internal/cmdutil/deprecated.go, internal/cmdutil/deprecated_test.go, internal/cmdutil/interactive.go, internal/cmdutil/util.go, internal/cmdutil/util_test.go, internal/env/constants.go, internal/kubeconfig/contextmodify.go, internal/kubeconfig/contextmodify_test.go, internal/kubeconfig/contexts.go, internal/kubeconfig/contexts_test.go, internal/kubeconfig/currentcontext.go, internal/kubeconfig/currentcontext_test.go, internal/kubeconfig/helper_test.go, internal/kubeconfig/kubeconfig.go, internal/kubeconfig/kubeconfig_test.go, internal/kubeconfig/kubeconfigloader.go, internal/kubeconfig/kubeconfigloader_test.go, internal/kubeconfig/namespace.go, internal/kubeconfig/namespace_test.go, internal/printer/color.go, internal/printer/color_test.go, internal/printer/printer.go, internal/proxy/kubeconfig.go, internal/proxy/kubeconfig_test.go, internal/proxy/readonly.go, internal/proxy/readonly_security_test.go, internal/proxy/readonly_test.go, internal/testutil/kubeconfigbuilder.go
+added_by: sloplint-corpus
+reason: ahmetb/kubectx go source for syntax and diagnostic coverage
+modifications: unmodified subset copy

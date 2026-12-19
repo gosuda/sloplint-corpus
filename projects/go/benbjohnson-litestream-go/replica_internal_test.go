@@ -1,0 +1,2269 @@
+package litestream
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"math/rand/v2"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/superfly/ltx"
+
+	"github.com/benbjohnson/litestream/internal"
+
+	_ "modernc.org/sqlite"
+)
+
+func TestReplica_ApplyNewLTXFiles_FillGapWithOverlappingCompactedFile(t *testing.T) {
+	const pageSize = 4096
+
+	compactedInfo := &ltx.FileInfo{Level: 1, MinTXID: 100, MaxTXID: 200}
+	l0Info := &ltx.FileInfo{Level: 0, MinTXID: 201, MaxTXID: 201}
+
+	fixtures := map[string][]byte{
+		ltxFixtureKey(compactedInfo.Level, compactedInfo.MinTXID, compactedInfo.MaxTXID): mustBuildIncrementalLTX(t, compactedInfo.MinTXID, compactedInfo.MaxTXID, pageSize, 1, 0xA1),
+		ltxFixtureKey(l0Info.Level, l0Info.MinTXID, l0Info.MaxTXID):                      mustBuildIncrementalLTX(t, l0Info.MinTXID, l0Info.MaxTXID, pageSize, 1, 0xB2),
+	}
+
+	client := &followTestReplicaClient{}
+	client.LTXFilesFunc = func(_ context.Context, level int, seek ltx.TXID, _ bool) (ltx.FileIterator, error) {
+		var all []*ltx.FileInfo
+		switch level {
+		case 0:
+			all = []*ltx.FileInfo{l0Info}
+		case 1:
+			all = []*ltx.FileInfo{compactedInfo}
+		default:
+			all = nil
+		}
+
+		infos := make([]*ltx.FileInfo, 0, len(all))
+		for _, info := range all {
+			if info.MinTXID >= seek {
+				infos = append(infos, info)
+			}
+		}
+		return ltx.NewFileInfoSliceIterator(infos), nil
+	}
+	client.OpenLTXFileFunc = func(_ context.Context, level int, minTXID, maxTXID ltx.TXID, _, _ int64) (io.ReadCloser, error) {
+		key := ltxFixtureKey(level, minTXID, maxTXID)
+		data, ok := fixtures[key]
+		if !ok {
+			return nil, os.ErrNotExist
+		}
+		return io.NopCloser(bytes.NewReader(data)), nil
+	}
+
+	r := NewReplicaWithClient(nil, client)
+	f := mustCreateWritableDBFile(t)
+	defer func() { _ = f.Close() }()
+
+	got, err := r.applyNewLTXFiles(context.Background(), f, 150, pageSize, 0)
+	if err != nil {
+		t.Fatalf("apply new ltx files: %v", err)
+	}
+	if got != 201 {
+		t.Fatalf("txid=%s, want %s", got, ltx.TXID(201))
+	}
+}
+
+func TestReplica_ApplyNewLTXFiles_LevelZeroEmptyFallsBackToCompaction(t *testing.T) {
+	const pageSize = 4096
+
+	compactedInfo := &ltx.FileInfo{Level: 1, MinTXID: 11, MaxTXID: 12}
+	fixtures := map[string][]byte{
+		ltxFixtureKey(compactedInfo.Level, compactedInfo.MinTXID, compactedInfo.MaxTXID): mustBuildIncrementalLTX(t, compactedInfo.MinTXID, compactedInfo.MaxTXID, pageSize, 1, 0xC3),
+	}
+
+	client := &followTestReplicaClient{}
+	client.LTXFilesFunc = func(_ context.Context, level int, seek ltx.TXID, _ bool) (ltx.FileIterator, error) {
+		switch level {
+		case 0:
+			return ltx.NewFileInfoSliceIterator(nil), nil
+		case 1:
+			if compactedInfo.MinTXID < seek {
+				return ltx.NewFileInfoSliceIterator(nil), nil
+			}
+			return ltx.NewFileInfoSliceIterator([]*ltx.FileInfo{compactedInfo}), nil
+		default:
+			return ltx.NewFileInfoSliceIterator(nil), nil
+		}
+	}
+	client.OpenLTXFileFunc = func(_ context.Context, level int, minTXID, maxTXID ltx.TXID, _, _ int64) (io.ReadCloser, error) {
+		key := ltxFixtureKey(level, minTXID, maxTXID)
+		data, ok := fixtures[key]
+		if !ok {
+			return nil, os.ErrNotExist
+		}
+		return io.NopCloser(bytes.NewReader(data)), nil
+	}
+
+	r := NewReplicaWithClient(nil, client)
+	f := mustCreateWritableDBFile(t)
+	defer func() { _ = f.Close() }()
+
+	got, err := r.applyNewLTXFiles(context.Background(), f, 10, pageSize, 0)
+	if err != nil {
+		t.Fatalf("apply new ltx files: %v", err)
+	}
+	if got != 12 {
+		t.Fatalf("txid=%s, want %s", got, ltx.TXID(12))
+	}
+}
+
+func TestReplica_ApplyNewLTXFiles_IdleSkipsHigherLevels(t *testing.T) {
+	// The follower is caught up: level 0 still holds the file it applied last
+	// and nothing newer. Higher levels must not be listed on such a tick.
+	l0Info := &ltx.FileInfo{Level: 0, MinTXID: 10, MaxTXID: 10}
+	compactedInfo := &ltx.FileInfo{Level: 1, MinTXID: 1, MaxTXID: 10}
+
+	listed := make(map[int]int)
+	client := &followTestReplicaClient{}
+	client.LTXFilesFunc = func(_ context.Context, level int, seek ltx.TXID, _ bool) (ltx.FileIterator, error) {
+		listed[level]++
+
+		var all []*ltx.FileInfo
+		switch level {
+		case 0:
+			all = []*ltx.FileInfo{l0Info}
+		case 1:
+			all = []*ltx.FileInfo{compactedInfo}
+		}
+
+		infos := make([]*ltx.FileInfo, 0, len(all))
+		for _, info := range all {
+			if info.MinTXID >= seek {
+				infos = append(infos, info)
+			}
+		}
+		return ltx.NewFileInfoSliceIterator(infos), nil
+	}
+	client.OpenLTXFileFunc = func(_ context.Context, _ int, _, _ ltx.TXID, _, _ int64) (io.ReadCloser, error) {
+		return nil, fmt.Errorf("unexpected open")
+	}
+
+	r := NewReplicaWithClient(nil, client)
+	f := mustCreateWritableDBFile(t)
+	defer func() { _ = f.Close() }()
+
+	got, err := r.applyNewLTXFiles(context.Background(), f, 10, 4096, 0)
+	if err != nil {
+		t.Fatalf("apply new ltx files: %v", err)
+	}
+	if got != 10 {
+		t.Fatalf("txid=%s, want %s", got, ltx.TXID(10))
+	}
+	if len(listed) != 1 || listed[0] != 1 {
+		t.Fatalf("listings per level=%v, want only level 0 once", listed)
+	}
+}
+
+// TestReplica_ApplyNewLTXFiles_BridgesSnapshotHole reproduces the follow-mode
+// stall reported against the compaction-based-snapshot branch. Snapshots are
+// written to L9 and Compact seeks past them, so a ladder level can cover only
+// part of the history (here L1 = [6,12]) while the range [1,5] lives solely in
+// the L9 snapshot. With the follower's L0 files pruned by retention, the only
+// way past TXID 5 is the snapshot. A follower parked at TXID 3 must bridge the
+// hole via L9 and then let the ladder resume, ultimately reaching 12.
+func TestReplica_ApplyNewLTXFiles_BridgesSnapshotHole(t *testing.T) {
+	const pageSize = 4096
+
+	l1Info := &ltx.FileInfo{Level: 1, MinTXID: 6, MaxTXID: 12}
+	snapInfo := &ltx.FileInfo{Level: SnapshotLevel, MinTXID: 1, MaxTXID: 5}
+
+	fixtures := map[string][]byte{
+		ltxFixtureKey(l1Info.Level, l1Info.MinTXID, l1Info.MaxTXID): mustBuildIncrementalLTX(t, l1Info.MinTXID, l1Info.MaxTXID, pageSize, 1, 0xE5),
+		ltxFixtureKey(snapInfo.Level, snapInfo.MinTXID, snapInfo.MaxTXID): mustBuildSnapshotLTX(t, snapInfo.MinTXID, snapInfo.MaxTXID, pageSize, [][]byte{
+			newSQLiteHeaderPage(pageSize),
+			bytes.Repeat([]byte{0xF6}, pageSize),
+		}),
+	}
+
+	client := &followTestReplicaClient{}
+	client.LTXFilesFunc = func(_ context.Context, level int, seek ltx.TXID, _ bool) (ltx.FileIterator, error) {
+		var all []*ltx.FileInfo
+		switch level {
+		case 0:
+			all = nil // pruned by retention
+		case 1:
+			all = []*ltx.FileInfo{l1Info}
+		case SnapshotLevel:
+			all = []*ltx.FileInfo{snapInfo}
+		}
+		infos := make([]*ltx.FileInfo, 0, len(all))
+		for _, info := range all {
+			if info.MinTXID >= seek {
+				infos = append(infos, info)
+			}
+		}
+		return ltx.NewFileInfoSliceIterator(infos), nil
+	}
+	client.OpenLTXFileFunc = func(_ context.Context, level int, minTXID, maxTXID ltx.TXID, _, _ int64) (io.ReadCloser, error) {
+		data, ok := fixtures[ltxFixtureKey(level, minTXID, maxTXID)]
+		if !ok {
+			return nil, os.ErrNotExist
+		}
+		return io.NopCloser(bytes.NewReader(data)), nil
+	}
+
+	r := NewReplicaWithClient(nil, client)
+	f := mustCreateWritableDBFile(t)
+	defer func() { _ = f.Close() }()
+
+	// First poll bridges the hole via the L9 snapshot, reaching its TXID.
+	got, err := r.applyNewLTXFiles(t.Context(), f, 3, pageSize, 0)
+	if err != nil {
+		t.Fatalf("apply new ltx files (poll 1): %v", err)
+	}
+	if got != 5 {
+		t.Fatalf("poll 1 txid=%s, want %s", got, ltx.TXID(5))
+	}
+
+	// Second poll resumes the ladder from L1 and catches up.
+	got, err = r.applyNewLTXFiles(t.Context(), f, got, pageSize, 0)
+	if err != nil {
+		t.Fatalf("apply new ltx files (poll 2): %v", err)
+	}
+	if got != 12 {
+		t.Fatalf("poll 2 txid=%s, want %s", got, ltx.TXID(12))
+	}
+}
+
+// TestReplica_ApplyNewLTXFiles_StallWarnsWhenUnbridgeable verifies that a
+// follower with data ahead it genuinely cannot reach (a ladder hole with no
+// covering snapshot) makes no progress and emits a WARN, rather than stalling
+// silently.
+func TestReplica_ApplyNewLTXFiles_StallWarnsWhenUnbridgeable(t *testing.T) {
+	const pageSize = 4096
+
+	l1Info := &ltx.FileInfo{Level: 1, MinTXID: 6, MaxTXID: 12}
+
+	client := &followTestReplicaClient{}
+	client.LTXFilesFunc = func(_ context.Context, level int, seek ltx.TXID, _ bool) (ltx.FileIterator, error) {
+		var all []*ltx.FileInfo
+		if level == 1 {
+			all = []*ltx.FileInfo{l1Info}
+		}
+		infos := make([]*ltx.FileInfo, 0, len(all))
+		for _, info := range all {
+			if info.MinTXID >= seek {
+				infos = append(infos, info)
+			}
+		}
+		return ltx.NewFileInfoSliceIterator(infos), nil
+	}
+	client.OpenLTXFileFunc = func(_ context.Context, _ int, _, _ ltx.TXID, _, _ int64) (io.ReadCloser, error) {
+		return nil, os.ErrNotExist
+	}
+
+	var logs bytes.Buffer
+	db := NewDB(filepath.Join(t.TempDir(), "test.db"))
+	db.Logger = slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	r := NewReplicaWithClient(db, client)
+	f := mustCreateWritableDBFile(t)
+	defer func() { _ = f.Close() }()
+
+	got, err := r.applyNewLTXFiles(t.Context(), f, 3, pageSize, 0)
+	if err != nil {
+		t.Fatalf("apply new ltx files: %v", err)
+	}
+	if got != 3 {
+		t.Fatalf("txid=%s, want %s (no progress)", got, ltx.TXID(3))
+	}
+	if !bytes.Contains(logs.Bytes(), []byte("follower stalled")) {
+		t.Fatalf("expected stall WARN, got logs: %q", logs.String())
+	}
+}
+
+// TestReplica_ApplyNewLTXFiles_CaughtUpDoesNotWarn ensures the stall WARN does
+// not fire on the steady-state idle path, where L0 is empty simply because the
+// follower is already at the head with no data ahead.
+func TestReplica_ApplyNewLTXFiles_CaughtUpDoesNotWarn(t *testing.T) {
+	const pageSize = 4096
+
+	client := &followTestReplicaClient{}
+	client.LTXFilesFunc = func(_ context.Context, _ int, _ ltx.TXID, _ bool) (ltx.FileIterator, error) {
+		return ltx.NewFileInfoSliceIterator(nil), nil
+	}
+	client.OpenLTXFileFunc = func(_ context.Context, _ int, _, _ ltx.TXID, _, _ int64) (io.ReadCloser, error) {
+		return nil, os.ErrNotExist
+	}
+
+	var logs bytes.Buffer
+	db := NewDB(filepath.Join(t.TempDir(), "test.db"))
+	db.Logger = slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	r := NewReplicaWithClient(db, client)
+	f := mustCreateWritableDBFile(t)
+	defer func() { _ = f.Close() }()
+
+	got, err := r.applyNewLTXFiles(t.Context(), f, 12, pageSize, 0)
+	if err != nil {
+		t.Fatalf("apply new ltx files: %v", err)
+	}
+	if got != 12 {
+		t.Fatalf("txid=%s, want %s (unchanged)", got, ltx.TXID(12))
+	}
+	if bytes.Contains(logs.Bytes(), []byte("follower stalled")) {
+		t.Fatalf("unexpected stall WARN on idle path: %q", logs.String())
+	}
+}
+
+func TestReplica_ApplyNewLTXFiles_IteratorCloseError(t *testing.T) {
+	client := &followTestReplicaClient{}
+	client.LTXFilesFunc = func(_ context.Context, level int, seek ltx.TXID, _ bool) (ltx.FileIterator, error) {
+		if level == 0 {
+			return &errorFileIterator{closeErr: fmt.Errorf("level 0 listing failed")}, nil
+		}
+		return ltx.NewFileInfoSliceIterator(nil), nil
+	}
+	client.OpenLTXFileFunc = func(_ context.Context, _ int, _, _ ltx.TXID, _, _ int64) (io.ReadCloser, error) {
+		return nil, fmt.Errorf("unexpected open")
+	}
+
+	r := NewReplicaWithClient(nil, client)
+	f := mustCreateWritableDBFile(t)
+	defer func() { _ = f.Close() }()
+
+	_, err := r.applyNewLTXFiles(context.Background(), f, 10, 4096, 0)
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if got, want := err.Error(), "level 0 listing failed"; !bytes.Contains([]byte(got), []byte(want)) {
+		t.Fatalf("error=%q, want substring %q", got, want)
+	}
+}
+
+func TestReplica_UploadLTXFile_OpenErrorReturnsLTXError(t *testing.T) {
+	t.Run("MissingFile", func(t *testing.T) {
+		db := NewDB(filepath.Join(t.TempDir(), "test.db"))
+		r := NewReplicaWithClient(db, &followTestReplicaClient{})
+
+		err := r.uploadLTXFile(context.Background(), 0, 0, 1, 1)
+		if err == nil {
+			t.Fatal("expected error for missing LTX file")
+		}
+
+		var ltxErr *LTXError
+		if !errors.As(err, &ltxErr) {
+			t.Fatalf("expected *LTXError, got %T: %v", err, err)
+		}
+		if ltxErr.Op != "open" {
+			t.Fatalf("expected op=open, got %q", ltxErr.Op)
+		}
+	})
+
+	t.Run("PermissionDenied", func(t *testing.T) {
+		dir := t.TempDir()
+		db := NewDB(filepath.Join(dir, "test.db"))
+		r := NewReplicaWithClient(db, &followTestReplicaClient{})
+
+		ltxDir := db.LTXLevelDir(0)
+		if err := os.MkdirAll(ltxDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		ltxPath := db.LTXPath(0, 1, 1)
+		if err := os.WriteFile(ltxPath, []byte("data"), 0o000); err != nil {
+			t.Fatal(err)
+		}
+
+		err := r.uploadLTXFile(context.Background(), 0, 0, 1, 1)
+		if err == nil {
+			t.Fatal("expected error for permission denied")
+		}
+
+		var ltxErr *LTXError
+		if !errors.As(err, &ltxErr) {
+			t.Fatalf("expected *LTXError, got %T: %v", err, err)
+		}
+		if ltxErr.Op != "open" {
+			t.Fatalf("expected op=open, got %q", ltxErr.Op)
+		}
+	})
+}
+
+func TestReplica_ApplyLTXFile_VerifiesChecksumOnClose(t *testing.T) {
+	const pageSize = 4096
+
+	info := &ltx.FileInfo{Level: 0, MinTXID: 20, MaxTXID: 20}
+	data := mustBuildIncrementalLTX(t, info.MinTXID, info.MaxTXID, pageSize, 1, 0xD4)
+	data[len(data)-1] ^= 0xFF
+
+	client := &followTestReplicaClient{}
+	client.OpenLTXFileFunc = func(_ context.Context, level int, minTXID, maxTXID ltx.TXID, _, _ int64) (io.ReadCloser, error) {
+		if level != info.Level || minTXID != info.MinTXID || maxTXID != info.MaxTXID {
+			return nil, os.ErrNotExist
+		}
+		return io.NopCloser(bytes.NewReader(data)), nil
+	}
+
+	r := NewReplicaWithClient(nil, client)
+	f := mustCreateWritableDBFile(t)
+	defer func() { _ = f.Close() }()
+
+	err := r.applyLTXFile(context.Background(), f, info, pageSize, 0)
+	if err == nil {
+		t.Fatal("expected checksum validation error")
+	}
+}
+
+type errorFileIterator struct {
+	closeErr error
+}
+
+type followTestReplicaClient struct {
+	LTXFilesFunc       func(ctx context.Context, level int, seek ltx.TXID, useMetadata bool) (ltx.FileIterator, error)
+	OpenLTXFileFunc    func(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, offset, size int64) (io.ReadCloser, error)
+	WriteLTXFileFunc   func(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, r io.Reader) (*ltx.FileInfo, error)
+	DeleteLTXFilesFunc func(ctx context.Context, a []*ltx.FileInfo) error
+	DeleteAllFunc      func(ctx context.Context) error
+}
+
+func (*followTestReplicaClient) Type() string { return "test" }
+
+func (*followTestReplicaClient) Init(context.Context) error { return nil }
+
+func (*followTestReplicaClient) SetLogger(*slog.Logger) {}
+
+func (c *followTestReplicaClient) LTXFiles(ctx context.Context, level int, seek ltx.TXID, useMetadata bool) (ltx.FileIterator, error) {
+	if c.LTXFilesFunc != nil {
+		return c.LTXFilesFunc(ctx, level, seek, useMetadata)
+	}
+	return ltx.NewFileInfoSliceIterator(nil), nil
+}
+
+func (c *followTestReplicaClient) OpenLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, offset, size int64) (io.ReadCloser, error) {
+	if c.OpenLTXFileFunc != nil {
+		return c.OpenLTXFileFunc(ctx, level, minTXID, maxTXID, offset, size)
+	}
+	return nil, os.ErrNotExist
+}
+
+func (c *followTestReplicaClient) WriteLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, r io.Reader) (*ltx.FileInfo, error) {
+	if c.WriteLTXFileFunc != nil {
+		return c.WriteLTXFileFunc(ctx, level, minTXID, maxTXID, r)
+	}
+	return nil, fmt.Errorf("not implemented")
+}
+
+func (c *followTestReplicaClient) DeleteLTXFiles(ctx context.Context, a []*ltx.FileInfo) error {
+	if c.DeleteLTXFilesFunc != nil {
+		return c.DeleteLTXFilesFunc(ctx, a)
+	}
+	return nil
+}
+
+func (c *followTestReplicaClient) DeleteAll(ctx context.Context) error {
+	if c.DeleteAllFunc != nil {
+		return c.DeleteAllFunc(ctx)
+	}
+	return nil
+}
+
+func (itr *errorFileIterator) Close() error {
+	return itr.closeErr
+}
+
+func (itr *errorFileIterator) Next() bool {
+	return false
+}
+
+func (itr *errorFileIterator) Err() error {
+	return itr.closeErr
+}
+
+func (itr *errorFileIterator) Item() *ltx.FileInfo {
+	return nil
+}
+
+func mustBuildIncrementalLTX(tb testing.TB, minTXID, maxTXID ltx.TXID, pageSize, pgno uint32, fill byte) []byte {
+	tb.Helper()
+
+	var buf bytes.Buffer
+	enc, err := ltx.NewEncoder(&buf)
+	if err != nil {
+		tb.Fatal(err)
+	}
+
+	hdr := ltx.Header{
+		Version:   ltx.Version,
+		Flags:     ltx.HeaderFlagNoChecksum,
+		PageSize:  pageSize,
+		Commit:    pgno,
+		MinTXID:   minTXID,
+		MaxTXID:   maxTXID,
+		Timestamp: time.Now().UnixMilli(),
+	}
+	if err := enc.EncodeHeader(hdr); err != nil {
+		tb.Fatal(err)
+	}
+	page := bytes.Repeat([]byte{fill}, int(pageSize))
+	if err := enc.EncodePage(ltx.PageHeader{Pgno: pgno}, page); err != nil {
+		tb.Fatal(err)
+	}
+	if err := enc.Close(); err != nil {
+		tb.Fatal(err)
+	}
+
+	return buf.Bytes()
+}
+
+// mustBuildSnapshotLTX encodes an LTX file containing the given pages
+// numbered sequentially from pgno 1 with commit set to the page count.
+func mustBuildSnapshotLTX(tb testing.TB, minTXID, maxTXID ltx.TXID, pageSize uint32, pages [][]byte) []byte {
+	tb.Helper()
+
+	var buf bytes.Buffer
+	enc, err := ltx.NewEncoder(&buf)
+	if err != nil {
+		tb.Fatal(err)
+	}
+
+	hdr := ltx.Header{
+		Version:   ltx.Version,
+		Flags:     ltx.HeaderFlagNoChecksum,
+		PageSize:  pageSize,
+		Commit:    uint32(len(pages)),
+		MinTXID:   minTXID,
+		MaxTXID:   maxTXID,
+		Timestamp: time.Now().UnixMilli(),
+	}
+	if err := enc.EncodeHeader(hdr); err != nil {
+		tb.Fatal(err)
+	}
+	for i, page := range pages {
+		if err := enc.EncodePage(ltx.PageHeader{Pgno: uint32(i + 1)}, page); err != nil {
+			tb.Fatal(err)
+		}
+	}
+	if err := enc.Close(); err != nil {
+		tb.Fatal(err)
+	}
+
+	return buf.Bytes()
+}
+
+// newSQLiteHeaderPage returns a page containing a minimal SQLite file header.
+func newSQLiteHeaderPage(pageSize uint32) []byte {
+	page := make([]byte, pageSize)
+	copy(page, "SQLite format 3\x00")
+	binary.BigEndian.PutUint16(page[16:18], uint16(pageSize))
+	page[18], page[19] = 0x01, 0x01
+	return page
+}
+
+func mustCreateWritableDBFile(tb testing.TB) *os.File {
+	tb.Helper()
+
+	path := filepath.Join(tb.TempDir(), "follower.db")
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	if err := f.Truncate(128 * 1024); err != nil {
+		_ = f.Close()
+		tb.Fatal(err)
+	}
+	return f
+}
+
+func ltxFixtureKey(level int, minTXID, maxTXID ltx.TXID) string {
+	return fmt.Sprintf("%d:%s:%s", level, minTXID, maxTXID)
+}
+
+func mustCreateValidSQLiteDB(tb testing.TB) string {
+	tb.Helper()
+	dbPath := filepath.Join(tb.TempDir(), "test.db")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	if _, err := db.Exec("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)"); err != nil {
+		tb.Fatal(err)
+	}
+	if _, err := db.Exec("INSERT INTO t (name) VALUES ('a'), ('b'), ('c')"); err != nil {
+		tb.Fatal(err)
+	}
+	if _, err := db.Exec("CREATE INDEX idx_t_name ON t(name)"); err != nil {
+		tb.Fatal(err)
+	}
+	return dbPath
+}
+
+func TestCheckIntegrity_Quick_ValidDB(t *testing.T) {
+	dbPath := mustCreateValidSQLiteDB(t)
+	if err := checkIntegrity(context.Background(), dbPath, IntegrityCheckQuick); err != nil {
+		t.Fatalf("expected no error, got: %v", err)
+	}
+}
+
+func TestCheckIntegrity_Full_ValidDB(t *testing.T) {
+	dbPath := mustCreateValidSQLiteDB(t)
+	if err := checkIntegrity(context.Background(), dbPath, IntegrityCheckFull); err != nil {
+		t.Fatalf("expected no error, got: %v", err)
+	}
+}
+
+func TestCheckIntegrity_None_Skips(t *testing.T) {
+	if err := checkIntegrity(context.Background(), "/nonexistent/path.db", IntegrityCheckNone); err != nil {
+		t.Fatalf("expected nil for IntegrityCheckNone, got: %v", err)
+	}
+}
+
+func TestCheckIntegrity_LiteralFilename(t *testing.T) {
+	dir := t.TempDir()
+	filename := "restored#%23.db"
+	if runtime.GOOS != "windows" {
+		filename = "restored?#%23.db"
+	}
+	path := filepath.Join(dir, filename)
+	if err := os.WriteFile(path, []byte("invalid SQLite database"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []IntegrityCheckMode{IntegrityCheckQuick, IntegrityCheckFull} {
+		if err := checkIntegrity(t.Context(), path, mode); err == nil {
+			t.Errorf("integrity check mode %d passed for corrupt database %q", mode, filename)
+		}
+	}
+}
+
+func TestCheckIntegrity_CorruptDB(t *testing.T) {
+	dbPath := mustCreateValidSQLiteDB(t)
+
+	// Remove any WAL/SHM files so we have a clean single-file database.
+	_ = os.Remove(dbPath + "-wal")
+	_ = os.Remove(dbPath + "-shm")
+
+	// Read the page size from the database header (bytes 16-17, big-endian).
+	f, err := os.OpenFile(dbPath, os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Corrupt page 2 onwards. Page 1 is the header/schema page. Corrupting
+	// pages that contain table/index data triggers integrity check failures.
+	// We overwrite from byte offset 4096 (start of page 2 for 4096-byte pages,
+	// which is the default) with garbage data.
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+
+	// Overwrite everything after the first page with garbage to ensure corruption.
+	pageSize := int64(4096)
+	if info.Size() > pageSize {
+		garbage := bytes.Repeat([]byte{0xDE}, int(info.Size()-pageSize))
+		if _, err := f.WriteAt(garbage, pageSize); err != nil {
+			_ = f.Close()
+			t.Fatal(err)
+		}
+	}
+	_ = f.Close()
+
+	err = checkIntegrity(context.Background(), dbPath, IntegrityCheckFull)
+	if err == nil {
+		t.Fatal("expected integrity check to fail on corrupt database")
+	}
+}
+
+func TestApplyLTXFile_ChangeCounter(t *testing.T) {
+	const pageSize = 4096
+	for _, withPage1 := range []bool{false, true} {
+		for _, counter := range []uint32{41, ^uint32(0)} {
+			t.Run(fmt.Sprintf("page1=%t/counter=%d", withPage1, counter), func(t *testing.T) {
+				header := newSQLiteHeaderPage(pageSize)
+				binary.BigEndian.PutUint32(header[24:28], counter)
+				f := mustCreateWritableDBFile(t)
+				defer f.Close()
+				if _, err := f.WriteAt(header, 0); err != nil {
+					t.Fatal(err)
+				}
+				info := &ltx.FileInfo{Level: 0, MinTXID: 2, MaxTXID: 2}
+				data := mustBuildIncrementalLTX(t, 2, 2, pageSize, 2, 0xCD)
+				if withPage1 {
+					incoming := newSQLiteHeaderPage(pageSize)
+					incoming[18], incoming[19] = 2, 2
+					binary.BigEndian.PutUint32(incoming[24:28], counter-1)
+					data = mustBuildSnapshotLTX(t, 2, 2, pageSize, [][]byte{incoming, make([]byte, pageSize)})
+				}
+				client := &followTestReplicaClient{}
+				client.OpenLTXFileFunc = func(context.Context, int, ltx.TXID, ltx.TXID, int64, int64) (io.ReadCloser, error) {
+					return io.NopCloser(bytes.NewReader(data)), nil
+				}
+				r := NewReplicaWithClient(nil, client)
+				for i := uint32(1); i <= 2; i++ {
+					if err := r.applyLTXFile(context.Background(), f, info, pageSize, 0); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := f.ReadAt(header, 0); err != nil {
+						t.Fatal(err)
+					}
+					if got := binary.BigEndian.Uint32(header[24:28]); got != counter+i {
+						t.Fatalf("change counter=%d, want %d", got, counter+i)
+					}
+					if got := binary.BigEndian.Uint32(header[92:96]); got != counter+i {
+						t.Fatalf("version-valid-for=%d, want %d", got, counter+i)
+					}
+					if got := binary.BigEndian.Uint32(header[28:32]); got != 2 {
+						t.Fatalf("database size=%d, want 2", got)
+					}
+					if header[18] != 1 || header[19] != 1 {
+						t.Fatal("expected DELETE journal mode")
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestApplyLTXFile_OpenConnection(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "source.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec(`PRAGMA page_size=4096; PRAGMA journal_mode=WAL; CREATE TABLE test (value TEXT); INSERT INTO test VALUES ('before'); PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := mustCreateWritableDBFile(t)
+	defer f.Close()
+	replicaData := bytes.Clone(before)
+	replicaData[18], replicaData[19] = 1, 1
+	if _, err := f.WriteAt(replicaData, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(int64(len(replicaData))); err != nil {
+		t.Fatal(err)
+	}
+	reader, err := sql.Open("sqlite", f.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	conn, err := reader.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	var value string
+	if err := conn.QueryRowContext(ctx, "SELECT value FROM test").Scan(&value); err != nil {
+		t.Fatal(err)
+	}
+	if value != "before" {
+		t.Fatalf("value=%q, want before", value)
+	}
+	if _, err := db.Exec(`UPDATE test SET value='after!'; PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before[:4096], after[:4096]) {
+		t.Fatal("update unexpectedly changed page 1")
+	}
+	var buf bytes.Buffer
+	enc, err := ltx.NewEncoder(&buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := enc.EncodeHeader(ltx.Header{Version: ltx.Version, Flags: ltx.HeaderFlagNoChecksum, PageSize: 4096, Commit: uint32(len(after) / 4096), MinTXID: 2, MaxTXID: 2}); err != nil {
+		t.Fatal(err)
+	}
+	var changed int
+	for off := 4096; off < len(after); off += 4096 {
+		if bytes.Equal(before[off:off+4096], after[off:off+4096]) {
+			continue
+		}
+		changed++
+		if err := enc.EncodePage(ltx.PageHeader{Pgno: uint32(off/4096 + 1)}, after[off:off+4096]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if changed == 0 {
+		t.Fatal("update did not change any pages")
+	}
+	if err := enc.Close(); err != nil {
+		t.Fatal(err)
+	}
+	client := &followTestReplicaClient{}
+	client.OpenLTXFileFunc = func(context.Context, int, ltx.TXID, ltx.TXID, int64, int64) (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(buf.Bytes())), nil
+	}
+	r := NewReplicaWithClient(nil, client)
+	if err := r.applyLTXFile(ctx, f, &ltx.FileInfo{MinTXID: 2, MaxTXID: 2}, 4096, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.QueryRowContext(ctx, "SELECT value FROM test").Scan(&value); err != nil {
+		t.Fatal(err)
+	}
+	if value != "after!" {
+		t.Fatalf("value=%q, want after!", value)
+	}
+}
+
+func TestApplyLTXFile_TruncatesAfterWrite(t *testing.T) {
+	const pageSize = 4096
+
+	info := &ltx.FileInfo{Level: 0, MinTXID: 10, MaxTXID: 10}
+
+	page2 := bytes.Repeat([]byte{0xAB}, pageSize)
+	ltxData := mustBuildSnapshotLTX(t, info.MinTXID, info.MaxTXID, pageSize, [][]byte{
+		newSQLiteHeaderPage(pageSize),
+		page2,
+	})
+	client := &followTestReplicaClient{}
+	client.OpenLTXFileFunc = func(context.Context, int, ltx.TXID, ltx.TXID, int64, int64) (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(ltxData)), nil
+	}
+
+	r := NewReplicaWithClient(nil, client)
+	f := mustCreateWritableDBFile(t)
+	defer func() { _ = f.Close() }()
+
+	if err := r.applyLTXFile(context.Background(), f, info, pageSize, 0); err != nil {
+		t.Fatalf("applyLTXFile: %v", err)
+	}
+
+	fi, err := f.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	expectedSize := int64(2) * int64(pageSize)
+	if fi.Size() != expectedSize {
+		t.Fatalf("file size=%d, want %d", fi.Size(), expectedSize)
+	}
+
+	readBuf := make([]byte, pageSize)
+	if _, err := f.ReadAt(readBuf, int64(pageSize)); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(readBuf, page2) {
+		t.Fatal("page 2 data mismatch after applyLTXFile")
+	}
+}
+
+func TestApplyLTXFile_MultiplePages(t *testing.T) {
+	const pageSize = 4096
+	const numPages = 5
+
+	info := &ltx.FileInfo{Level: 0, MinTXID: 1, MaxTXID: 1}
+
+	pages := make([][]byte, numPages)
+	for i := range pages {
+		pages[i] = bytes.Repeat([]byte{byte(0x10 + i)}, pageSize)
+	}
+	pages[0] = newSQLiteHeaderPage(pageSize)
+	ltxData := mustBuildSnapshotLTX(t, info.MinTXID, info.MaxTXID, pageSize, pages)
+	client := &followTestReplicaClient{}
+	client.OpenLTXFileFunc = func(context.Context, int, ltx.TXID, ltx.TXID, int64, int64) (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(ltxData)), nil
+	}
+
+	r := NewReplicaWithClient(nil, client)
+	f := mustCreateWritableDBFile(t)
+	defer func() { _ = f.Close() }()
+
+	if err := r.applyLTXFile(context.Background(), f, info, pageSize, 0); err != nil {
+		t.Fatalf("applyLTXFile: %v", err)
+	}
+
+	fi, err := f.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	expectedSize := int64(numPages) * int64(pageSize)
+	if fi.Size() != expectedSize {
+		t.Fatalf("file size=%d, want %d", fi.Size(), expectedSize)
+	}
+
+	readBuf := make([]byte, pageSize)
+	for i := range uint32(numPages) {
+		if _, err := f.ReadAt(readBuf, int64(i)*int64(pageSize)); err != nil {
+			t.Fatalf("read page %d: %v", i+1, err)
+		}
+		if i > 0 && !bytes.Equal(readBuf, pages[i]) {
+			t.Fatalf("page %d data mismatch", i+1)
+		}
+	}
+}
+
+func TestNewRestoreDecoder(t *testing.T) {
+	const pageSize = 4096
+	pages := [][]byte{
+		newSQLiteHeaderPage(pageSize),
+		bytes.Repeat([]byte{0xC3}, pageSize),
+		bytes.Repeat([]byte{0xD4}, pageSize),
+	}
+	data := mustBuildSnapshotLTX(t, 1, 5, pageSize, pages)
+
+	t.Run("DoesNotRetainPageIndex", func(t *testing.T) {
+		dec := newRestoreDecoder(bytes.NewReader(data))
+		var db bytes.Buffer
+		if err := dec.DecodeDatabaseTo(&db); err != nil {
+			t.Fatal(err)
+		}
+		if dec.PageIndex() != nil {
+			t.Fatalf("expected nil page index, got %d entries", len(dec.PageIndex()))
+		}
+		if got, want := db.Len(), len(pages)*pageSize; got != want {
+			t.Fatalf("decoded database size=%d, want %d", got, want)
+		}
+		for i, page := range pages {
+			if got := db.Bytes()[i*pageSize : (i+1)*pageSize]; !bytes.Equal(got, page) {
+				t.Fatalf("page %d data mismatch", i+1)
+			}
+		}
+	})
+
+	t.Run("DefaultDecoderRetainsPageIndex", func(t *testing.T) {
+		dec := ltx.NewDecoder(bytes.NewReader(data))
+		var db bytes.Buffer
+		if err := dec.DecodeDatabaseTo(&db); err != nil {
+			t.Fatal(err)
+		}
+		if got, want := len(dec.PageIndex()), len(pages); got != want {
+			t.Fatalf("page index entries=%d, want %d", got, want)
+		}
+	})
+
+	t.Run("StillValidatesCorruptPageIndex", func(t *testing.T) {
+		corrupt := bytes.Clone(data)
+		corrupt[len(corrupt)-ltx.TrailerSize-1] ^= 0xFF
+		dec := newRestoreDecoder(bytes.NewReader(corrupt))
+		if err := dec.DecodeDatabaseTo(io.Discard); err == nil {
+			t.Fatal("expected error decoding LTX file with corrupt page index")
+		}
+	})
+
+	// Overwrite the first index entry's page number so the index no longer
+	// matches the decoded pages. This is rejected by the structural index
+	// validation in Close, which runs before any checksum comparison, so a
+	// pass here proves validation is not skipped when retention is off.
+	t.Run("StillValidatesIndexStructure", func(t *testing.T) {
+		sizeField := binary.BigEndian.Uint64(data[len(data)-ltx.TrailerSize-8:])
+		indexStart := len(data) - ltx.TrailerSize - 8 - int(sizeField)
+		if got := data[indexStart]; got != 0x01 {
+			t.Fatalf("expected first index entry pgno varint 0x01 at offset %d, got %#x", indexStart, got)
+		}
+
+		corrupt := bytes.Clone(data)
+		corrupt[indexStart] = 0x03
+
+		dec := newRestoreDecoder(bytes.NewReader(corrupt))
+		err := dec.DecodeDatabaseTo(io.Discard)
+		if err == nil {
+			t.Fatal("expected error decoding LTX file with out-of-order page index")
+		}
+		if !strings.Contains(err.Error(), "page index") {
+			t.Fatalf("expected structural page index error, got: %v", err)
+		}
+
+		retainDec := ltx.NewDecoder(bytes.NewReader(corrupt))
+		retainErr := retainDec.DecodeDatabaseTo(io.Discard)
+		if retainErr == nil {
+			t.Fatal("expected error from retaining decoder on same corrupt input")
+		}
+		if err.Error() != retainErr.Error() {
+			t.Fatalf("validation parity broken: retain=false err %q, retain=true err %q", err, retainErr)
+		}
+	})
+
+	t.Run("StillValidatesPostApplyChecksum", func(t *testing.T) {
+		valid := mustBuildChecksummedSnapshotLTX(t, pageSize, pages, 0)
+		dec := newRestoreDecoder(bytes.NewReader(valid))
+		var db bytes.Buffer
+		if err := dec.DecodeDatabaseTo(&db); err != nil {
+			t.Fatal(err)
+		}
+		if dec.PageIndex() != nil {
+			t.Fatal("expected nil page index for checksummed snapshot")
+		}
+
+		invalid := mustBuildChecksummedSnapshotLTX(t, pageSize, pages, 1<<1)
+		dec = newRestoreDecoder(bytes.NewReader(invalid))
+		err := dec.DecodeDatabaseTo(io.Discard)
+		if err == nil {
+			t.Fatal("expected error decoding snapshot with wrong post-apply checksum")
+		}
+		if !strings.Contains(err.Error(), "post-apply checksum") {
+			t.Fatalf("expected post-apply checksum error, got: %v", err)
+		}
+	})
+}
+
+// mustBuildChecksummedSnapshotLTX encodes a snapshot LTX file with checksum
+// tracking enabled, XORing xor into the post-apply checksum so callers can
+// produce an otherwise-valid file whose post-apply checksum is wrong.
+func mustBuildChecksummedSnapshotLTX(tb testing.TB, pageSize uint32, pages [][]byte, xor uint64) []byte {
+	tb.Helper()
+
+	var buf bytes.Buffer
+	enc, err := ltx.NewEncoder(&buf)
+	if err != nil {
+		tb.Fatal(err)
+	}
+
+	hdr := ltx.Header{
+		Version:   ltx.Version,
+		PageSize:  pageSize,
+		Commit:    uint32(len(pages)),
+		MinTXID:   1,
+		MaxTXID:   1,
+		Timestamp: time.Now().UnixMilli(),
+	}
+	if err := enc.EncodeHeader(hdr); err != nil {
+		tb.Fatal(err)
+	}
+
+	chksum := ltx.ChecksumFlag
+	for i, page := range pages {
+		pgno := uint32(i + 1)
+		if err := enc.EncodePage(ltx.PageHeader{Pgno: pgno}, page); err != nil {
+			tb.Fatal(err)
+		}
+		chksum = ltx.ChecksumFlag | (chksum ^ ltx.ChecksumPage(pgno, page))
+	}
+
+	enc.SetPostApplyChecksum(ltx.ChecksumFlag | (chksum ^ ltx.Checksum(xor)))
+	if err := enc.Close(); err != nil {
+		tb.Fatal(err)
+	}
+
+	return buf.Bytes()
+}
+
+func TestNewRestoreCompactor(t *testing.T) {
+	const pageSize = 4096
+	pages := [][]byte{newSQLiteHeaderPage(pageSize), bytes.Repeat([]byte{0xE5}, pageSize)}
+	snapshot := mustBuildSnapshotLTX(t, 1, 1, pageSize, pages)
+	update := mustBuildIncrementalLTX(t, 2, 2, pageSize, 2, 0xF6)
+	spillDir := t.TempDir()
+	var output bytes.Buffer
+	writer := &spillObservingWriter{Writer: &output, dir: spillDir}
+	c, err := newRestoreCompactor(writer, []io.Reader{bytes.NewReader(snapshot), bytes.NewReader(update)}, spillDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := c.Cleanup(); err != nil {
+			t.Error(err)
+		}
+	})
+	c.SetSpillThreshold(1)
+	if err := c.Compact(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if !writer.observed {
+		t.Fatal("compactor never created a spill file in the configured directory")
+	}
+	dec := newRestoreDecoder(bytes.NewReader(output.Bytes()))
+	var db bytes.Buffer
+	if err := dec.DecodeDatabaseTo(&db); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := db.Len(), len(pages)*pageSize; got != want {
+		t.Fatalf("decoded database size=%d, want %d", got, want)
+	}
+	if !bytes.Equal(db.Bytes()[pageSize:], bytes.Repeat([]byte{0xF6}, pageSize)) {
+		t.Fatal("page 2 does not contain compacted update")
+	}
+	if err := c.Cleanup(); err != nil {
+		t.Fatal(err)
+	}
+	ents, err := os.ReadDir(spillDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ents) != 0 {
+		t.Fatalf("spill dir not empty after cleanup: %d entries", len(ents))
+	}
+}
+
+func TestNewRestoreCompactor_ConsumerAbort(t *testing.T) {
+	const pageSize = 4096
+	pages := [][]byte{newSQLiteHeaderPage(pageSize), bytes.Repeat([]byte{0xA7}, pageSize)}
+	snapshot := mustBuildSnapshotLTX(t, 1, 1, pageSize, pages)
+	spillDir := t.TempDir()
+	pr, pw := io.Pipe()
+	abortErr := errors.New("consumer aborted")
+	writer := &spillObservingWriter{Writer: pw, dir: spillDir, onSpill: func() { _ = pr.CloseWithError(abortErr) }}
+	c, err := newRestoreCompactor(writer, []io.Reader{bytes.NewReader(snapshot)}, spillDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.SetSpillThreshold(1)
+	done := make(chan error, 1)
+	go func() { err := c.Compact(t.Context()); _ = pw.CloseWithError(err); done <- err }()
+	_, _ = io.Copy(io.Discard, pr)
+	select {
+	case err := <-done:
+		if !errors.Is(err, abortErr) {
+			t.Fatalf("expected consumer abort, got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("compactor still blocked after pipe reader closed")
+	}
+	if !writer.observed {
+		t.Fatal("consumer aborted without an existing spill file")
+	}
+	if err := c.Cleanup(); err != nil {
+		t.Fatal(err)
+	}
+	ents, err := os.ReadDir(spillDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ents) != 0 {
+		t.Fatalf("spill dir not empty after cleanup: %d entries", len(ents))
+	}
+}
+
+func TestNewRestoreCompactor_InvalidSpillDir(t *testing.T) {
+	const pageSize = 4096
+	snapshot := mustBuildSnapshotLTX(t, 1, 1, pageSize, [][]byte{newSQLiteHeaderPage(pageSize), make([]byte, pageSize)})
+	c, err := newRestoreCompactor(io.Discard, []io.Reader{bytes.NewReader(snapshot)}, filepath.Join(t.TempDir(), "missing"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := c.Cleanup(); err != nil {
+			t.Error(err)
+		}
+	})
+	c.SetSpillThreshold(1)
+	if err := c.Compact(t.Context()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected spill directory error, got %v", err)
+	}
+}
+
+type spillObservingWriter struct {
+	io.Writer
+	dir      string
+	observed bool
+	onSpill  func()
+}
+
+func (w *spillObservingWriter) Write(p []byte) (int, error) {
+	if !w.observed {
+		entries, err := os.ReadDir(w.dir)
+		if err != nil {
+			return 0, err
+		}
+		if len(entries) > 0 {
+			w.observed = true
+			if w.onSpill != nil {
+				w.onSpill()
+			}
+		}
+	}
+	return w.Writer.Write(p)
+}
+
+func TestApplyLTXFile_Readers(t *testing.T) {
+	if i := slices.Index(os.Args, "--follow-reader"); i >= 0 {
+		db, err := sql.Open("sqlite", os.Args[i+1])
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		conns := make([]*sql.Conn, 2)
+		for j := range conns {
+			conns[j], err = db.Conn(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conns[j].Close()
+			if _, err := conns[j].ExecContext(context.Background(), "PRAGMA cache_size=2; PRAGMA mmap_size=0; PRAGMA busy_timeout=0"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var lockFile *os.File
+		defer func() {
+			if lockFile != nil {
+				if err := lockFile.Close(); err != nil {
+					t.Error(err)
+				}
+			}
+		}()
+		scanner := bufio.NewScanner(os.Stdin)
+		for scanner.Scan() {
+			var index int
+			var command string
+			if _, err := fmt.Sscanf(scanner.Text(), "%s %d", &command, &index); err != nil {
+				t.Fatal(err)
+			}
+			conn := conns[index]
+			var lo, hi int
+			var err error
+			switch command {
+			case "begin":
+				_, err = conn.ExecContext(context.Background(), "BEGIN")
+				if err == nil {
+					err = conn.QueryRowContext(context.Background(), "SELECT min(generation), max(generation) FROM test").Scan(&lo, &hi)
+				}
+			case "read":
+				err = conn.QueryRowContext(context.Background(), "SELECT min(generation), max(generation) FROM test").Scan(&lo, &hi)
+			case "end":
+				_, err = conn.ExecContext(context.Background(), "ROLLBACK")
+			case "lock":
+				lockFile, err = os.OpenFile(os.Args[i+1], os.O_RDWR, 0)
+				if err == nil {
+					err = internal.LockFileExclusive(context.Background(), lockFile)
+				}
+			case "unlock":
+				err = internal.UnlockFile(lockFile)
+			case "wal":
+				_, err = conn.ExecContext(context.Background(), "PRAGMA journal_mode=WAL")
+			default:
+				t.Fatalf("unknown command: %s", command)
+			}
+			message := ""
+			if err != nil {
+				message = err.Error()
+			}
+			if err := json.NewEncoder(os.Stdout).Encode(struct {
+				Lo, Hi int
+				Error  string
+			}{lo, hi, message}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := scanner.Err(); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	for _, mode := range []string{"drain", "timeout", "cancel", "pool", "wal", "pending", "deadline", "custom_timeout"} {
+		t.Run(mode, func(t *testing.T) {
+			if mode == "pool" && runtime.GOOS == "windows" {
+				t.Skip("Unix process-wide shared-lock reuse")
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			path := filepath.Join(t.TempDir(), "source.db")
+			source, err := sql.Open("sqlite", path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer source.Close()
+			source.SetMaxOpenConns(1)
+			if _, err := source.Exec("PRAGMA page_size=4096; CREATE TABLE test (id INTEGER PRIMARY KEY, generation INTEGER, padding BLOB); WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<128) INSERT INTO test SELECT x, 0, zeroblob(3000) FROM n"); err != nil {
+				t.Fatal(err)
+			}
+			before, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f := mustCreateWritableDBFile(t)
+			defer f.Close()
+			if _, err := f.WriteAt(before, 0); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := source.Exec("UPDATE test SET generation=1"); err != nil {
+				t.Fatal(err)
+			}
+			after, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var pages [][]byte
+			for off := 0; off < len(after); off += 4096 {
+				pages = append(pages, after[off:off+4096])
+			}
+			data := mustBuildSnapshotLTX(t, 2, 2, 4096, pages)
+			client := &followTestReplicaClient{}
+			client.OpenLTXFileFunc = func(context.Context, int, ltx.TXID, ltx.TXID, int64, int64) (io.ReadCloser, error) {
+				return io.NopCloser(bytes.NewReader(data)), nil
+			}
+			r := NewReplicaWithClient(nil, client)
+			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestApplyLTXFile_Readers$", "--", "--follow-reader", f.Name())
+			input, err := cmd.StdinPipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			output, err := cmd.StdoutPipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			var stderr bytes.Buffer
+			cmd.Stderr = &stderr
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if err := input.Close(); err != nil {
+					t.Error(err)
+				}
+				if err := cmd.Wait(); err != nil {
+					t.Errorf("reader: %v: %s", err, stderr.String())
+				}
+			}()
+			decoder := json.NewDecoder(output)
+			request := func(command string, index, generation int) {
+				t.Helper()
+				if _, err := fmt.Fprintf(input, "%s %d\n", command, index); err != nil {
+					t.Fatal(err)
+				}
+				var reply struct {
+					Lo, Hi int
+					Error  string
+				}
+				if err := decoder.Decode(&reply); err != nil {
+					t.Fatal(err)
+				}
+				if reply.Error != "" {
+					t.Fatalf("%s: %s", command, reply.Error)
+				}
+				if reply.Lo != generation || reply.Hi != generation {
+					t.Fatalf("%s: generations %d..%d, want %d", command, reply.Lo, reply.Hi, generation)
+				}
+			}
+			if mode == "wal" {
+				request("wal", 0, 0)
+			}
+			if mode == "pending" {
+				request("lock", 0, 0)
+			} else {
+				request("begin", 0, 0)
+			}
+			if mode == "pool" {
+				request("begin", 1, 0)
+			}
+			if mode == "wal" {
+				request("end", 0, 0)
+			}
+			applyCtx, cancelApply := context.WithCancel(ctx)
+			defer cancelApply()
+			if mode == "deadline" {
+				var cancelDeadline context.CancelFunc
+				applyCtx, cancelDeadline = context.WithTimeout(applyCtx, 200*time.Millisecond)
+				defer cancelDeadline()
+			}
+			var lockTimeout time.Duration
+			if mode == "custom_timeout" {
+				lockTimeout = 250 * time.Millisecond
+			}
+			done := make(chan error, 1)
+			start := time.Now()
+			go func() {
+				done <- r.applyLTXFile(applyCtx, f, &ltx.FileInfo{MinTXID: 2, MaxTXID: 2}, 4096, lockTimeout)
+			}()
+			time.Sleep(100 * time.Millisecond)
+			if mode == "drain" {
+				request("read", 0, 0)
+				select {
+				case err := <-done:
+					t.Fatalf("apply completed inside read transaction: %v", err)
+				default:
+				}
+				request("end", 0, 0)
+				select {
+				case err := <-done:
+					if err != nil {
+						t.Fatal(err)
+					}
+				case <-ctx.Done():
+					t.Fatal("apply did not finish after reader drained")
+				}
+				request("read", 0, 1)
+				return
+			}
+			if mode == "cancel" {
+				cancelApply()
+			}
+			var applyErr error
+			if mode == "pool" {
+				ticker := time.NewTicker(20 * time.Millisecond)
+				defer ticker.Stop()
+				cycles := 0
+			loop:
+				for {
+					select {
+					case applyErr = <-done:
+						break loop
+					case <-ctx.Done():
+						t.Fatal("overlapping pool stalled apply")
+					case <-ticker.C:
+						index := cycles % 2
+						request("end", index, 0)
+						request("begin", index, 0)
+						cycles++
+					}
+				}
+				if cycles < 5 {
+					t.Fatalf("only %d reader turnovers", cycles)
+				}
+				request("end", 1, 0)
+			} else {
+				select {
+				case applyErr = <-done:
+				case <-ctx.Done():
+					t.Fatal("apply ignored its wait bound")
+				}
+			}
+			want := context.DeadlineExceeded
+			if mode == "cancel" {
+				want = context.Canceled
+			}
+			if !errors.Is(applyErr, want) {
+				t.Fatalf("apply error=%v, want %v", applyErr, want)
+			}
+			elapsed := time.Since(start)
+			if (mode == "cancel" || mode == "deadline" || mode == "custom_timeout") && elapsed > time.Second {
+				t.Fatalf("cancellation/custom timeout took %s", elapsed)
+			}
+			if mode != "cancel" && mode != "deadline" && mode != "custom_timeout" && (elapsed < 4*time.Second || elapsed > 7*time.Second) {
+				t.Fatalf("lock timeout took %s", elapsed)
+			}
+			if mode == "pending" {
+				request("unlock", 0, 0)
+			}
+			request("read", 0, 0)
+			if mode != "wal" && mode != "pending" {
+				request("end", 0, 0)
+			}
+			request("begin", 0, 0)
+			request("end", 0, 0)
+			if mode != "wal" {
+				if err := r.applyLTXFile(ctx, f, &ltx.FileInfo{MinTXID: 2, MaxTXID: 2}, 4096, 0); err != nil {
+					t.Fatalf("retry after releasing readers: %v", err)
+				}
+				request("read", 0, 1)
+			}
+		})
+	}
+}
+
+func TestReplica_Follow_ApplyError(t *testing.T) {
+	f := mustCreateWritableDBFile(t)
+	defer f.Close()
+	if _, err := f.WriteAt(newSQLiteHeaderPage(4096), 0); err != nil {
+		t.Fatal(err)
+	}
+	want := errors.New("apply failure")
+	client := &followTestReplicaClient{}
+	client.LTXFilesFunc = func(context.Context, int, ltx.TXID, bool) (ltx.FileIterator, error) {
+		return ltx.NewFileInfoSliceIterator([]*ltx.FileInfo{{MinTXID: 2, MaxTXID: 2}}), nil
+	}
+	client.OpenLTXFileFunc = func(context.Context, int, ltx.TXID, ltx.TXID, int64, int64) (io.ReadCloser, error) { return nil, want }
+	r := NewReplicaWithClient(nil, client)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := r.follow(ctx, f.Name(), 1, time.Millisecond, 0); !errors.Is(err, want) {
+		t.Fatalf("follow error=%v, want %v", err, want)
+	}
+}
+
+type closeErrorFileIterator struct {
+	ltx.FileIterator
+	err error
+}
+
+func (itr closeErrorFileIterator) Close() error {
+	return errors.Join(itr.err, itr.FileIterator.Close())
+}
+
+func TestReplica_Follow_PartialProgressPersisted(t *testing.T) {
+	const pageSize = 4096
+	file2 := mustBuildIncrementalLTX(t, 2, 2, pageSize, 2, 0xB2)
+	applyErr := errors.New("open failed")
+	closeErr := errors.New("iterator close failed")
+	for _, tt := range []struct {
+		name         string
+		cancelOnOpen bool
+		failSidecar  bool
+		failClose    bool
+	}{
+		{name: "ApplyError"},
+		{name: "Canceled", cancelOnOpen: true},
+		{name: "ApplyAndSidecarErrors", failSidecar: true},
+		{name: "CanceledAndSidecarError", cancelOnOpen: true, failSidecar: true},
+		{name: "CanceledAndIteratorError", cancelOnOpen: true, failClose: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dbPath := filepath.Join(t.TempDir(), "follow.db")
+			if err := os.WriteFile(dbPath, newSQLiteHeaderPage(pageSize), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if tt.failSidecar {
+				if err := os.Mkdir(TXIDPath(dbPath), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			client := &followTestReplicaClient{}
+			client.LTXFilesFunc = func(context.Context, int, ltx.TXID, bool) (ltx.FileIterator, error) {
+				itr := ltx.NewFileInfoSliceIterator([]*ltx.FileInfo{{MinTXID: 2, MaxTXID: 2}, {MinTXID: 3, MaxTXID: 3}})
+				if tt.failClose {
+					return closeErrorFileIterator{itr, closeErr}, nil
+				}
+				return itr, nil
+			}
+			client.OpenLTXFileFunc = func(_ context.Context, _ int, minTXID, _ ltx.TXID, _, _ int64) (io.ReadCloser, error) {
+				if minTXID == 2 {
+					return io.NopCloser(bytes.NewReader(file2)), nil
+				}
+				if tt.cancelOnOpen {
+					cancel()
+					return nil, ctx.Err()
+				}
+				return nil, applyErr
+			}
+			err := NewReplicaWithClient(nil, client).follow(ctx, dbPath, 1, time.Millisecond, 0)
+			switch {
+			case !tt.cancelOnOpen && !errors.Is(err, applyErr):
+				t.Fatalf("follow error = %v, want %v", err, applyErr)
+			case tt.failClose && !errors.Is(err, closeErr):
+				t.Fatalf("follow error = %v, want %v", err, closeErr)
+			case tt.cancelOnOpen && !tt.failClose && !tt.failSidecar && err != nil:
+				t.Fatalf("follow after cancellation: %v", err)
+			}
+			if tt.failSidecar {
+				if _, ok := errors.AsType[*os.LinkError](err); !ok {
+					t.Fatalf("follow error = %v, want sidecar rename error", err)
+				}
+				return
+			}
+			if got, err := ReadTXIDFile(dbPath); err != nil || got != 2 {
+				t.Fatalf("saved TXID = %s, %v; want 2", got, err)
+			}
+		})
+	}
+}
+
+func TestReplica_Follow_GapFillPartialProgress(t *testing.T) {
+	const pageSize = 4096
+	file := mustBuildIncrementalLTX(t, 2, 3, pageSize, 2, 0xB3)
+	closeErr := errors.New("compaction iterator close failed")
+	for _, tt := range []struct {
+		name   string
+		level0 []*ltx.FileInfo
+	}{
+		{"EmptyLevelZero", nil},
+		{"GapAtLevelZero", []*ltx.FileInfo{{MinTXID: 4, MaxTXID: 4}}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dbPath := filepath.Join(t.TempDir(), "follow.db")
+			if err := os.WriteFile(dbPath, newSQLiteHeaderPage(pageSize), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			client := &followTestReplicaClient{}
+			client.LTXFilesFunc = func(_ context.Context, level int, _ ltx.TXID, _ bool) (ltx.FileIterator, error) {
+				if level == 0 {
+					return ltx.NewFileInfoSliceIterator(tt.level0), nil
+				}
+				itr := ltx.NewFileInfoSliceIterator([]*ltx.FileInfo{{Level: 1, MinTXID: 2, MaxTXID: 3}})
+				return closeErrorFileIterator{itr, closeErr}, nil
+			}
+			client.OpenLTXFileFunc = func(context.Context, int, ltx.TXID, ltx.TXID, int64, int64) (io.ReadCloser, error) {
+				return io.NopCloser(bytes.NewReader(file)), nil
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			if err := NewReplicaWithClient(nil, client).follow(ctx, dbPath, 1, time.Millisecond, 0); !errors.Is(err, closeErr) {
+				t.Fatalf("follow error = %v, want %v", err, closeErr)
+			}
+			if got, err := ReadTXIDFile(dbPath); err != nil || got != 3 {
+				t.Fatalf("saved TXID = %s, %v; want 3", got, err)
+			}
+		})
+	}
+}
+
+type followSpoolReader struct {
+	io.Reader
+	close func() error
+}
+
+func (r followSpoolReader) Close() error { return r.close() }
+
+func TestApplyLTXFile_Spool(t *testing.T) {
+	const pageSize = 4096
+	for _, storage := range []string{"Memory", "Disk"} {
+		t.Run(storage, func(t *testing.T) {
+			pages := [][]byte{newSQLiteHeaderPage(pageSize)}
+			if storage == "Disk" {
+				random := rand.NewChaCha8([32]byte{})
+				for range followMemorySpoolLimit/pageSize + 2 {
+					page := make([]byte, pageSize)
+					_, _ = random.Read(page)
+					pages = append(pages, page)
+				}
+			}
+			valid := mustBuildSnapshotLTX(t, 2, 2, pageSize, pages)
+			corrupt := bytes.Clone(valid)
+			corrupt[len(corrupt)-1] ^= 0xff
+			for _, tc := range []struct {
+				name string
+				data []byte
+			}{
+				{"Valid", valid},
+				{"CorruptChecksum", corrupt},
+				{"TruncatedStream", valid[:len(valid)-8]},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					wantDisk := storage == "Disk"
+					if (len(tc.data) > followMemorySpoolLimit) != wantDisk {
+						t.Fatalf("unexpected fixture size %d", len(tc.data))
+					}
+					dir := t.TempDir()
+					dbPath := filepath.Join(dir, "follower.db")
+					original := bytes.Repeat([]byte{0xab}, pageSize*2)
+					if err := os.WriteFile(dbPath, original, 0o600); err != nil {
+						t.Fatal(err)
+					}
+					f, err := os.OpenFile(dbPath, os.O_RDWR, 0)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer f.Close()
+
+					closed := false
+					client := &followTestReplicaClient{}
+					client.OpenLTXFileFunc = func(context.Context, int, ltx.TXID, ltx.TXID, int64, int64) (io.ReadCloser, error) {
+						return followSpoolReader{bytes.NewReader(tc.data), func() error {
+							closed = true
+							if tc.name == "Valid" {
+								entries, err := os.ReadDir(dir)
+								if err != nil {
+									return err
+								}
+								if wantDisk && (len(entries) != 2 || !strings.HasPrefix(entries[0].Name(), followSpoolPrefix(dbPath))) {
+									t.Errorf("expected disk spool beside database, got %v", entries)
+								} else if !wantDisk && len(entries) != 1 {
+									t.Errorf("unexpected disk spool: %v", entries)
+								}
+							}
+							return nil
+						}}, nil
+					}
+					r := NewReplicaWithClient(nil, client)
+					err = r.applyLTXFile(t.Context(), f, &ltx.FileInfo{MinTXID: 2, MaxTXID: 2}, pageSize, 0)
+					if (err == nil) != (tc.name == "Valid") || !closed {
+						t.Fatalf("apply error=%v, reader closed=%t", err, closed)
+					}
+					got, err := os.ReadFile(dbPath)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if tc.name == "Valid" {
+						if len(got) != len(pages)*pageSize || !bytes.Equal(got[:24], pages[0][:24]) || !bytes.Equal(got[pageSize:], bytes.Join(pages[1:], nil)) {
+							t.Fatal("applied database does not match LTX pages")
+						}
+					} else if !bytes.Equal(got, original) {
+						t.Fatal("invalid LTX stream modified database")
+					}
+					if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 {
+						t.Fatalf("after apply: entries=%v, err=%v", entries, err)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestReplica_Follow_Startup(t *testing.T) {
+	for _, wal := range []string{"Absent", "Empty", "NonEmpty"} {
+		t.Run(wal, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "follow[1].db")
+			page := newSQLiteHeaderPage(4096)
+			page[18], page[19] = 2, 2
+			if err := os.WriteFile(path, page, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if wal != "Absent" {
+				var data []byte
+				if wal == "NonEmpty" {
+					data = []byte("stale frames")
+				}
+				if err := os.WriteFile(path+"-wal", data, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			orphan := followSpoolPrefix(path) + "123.ltx"
+			keep := []string{followSpoolPrefix("other.db") + "456.ltx", ".litestream-follow-789.ltx", orphan + ".bak", "unrelated"}
+			for _, name := range append(slices.Clone(keep), orphan) {
+				if err := os.WriteFile(filepath.Join(dir, name), nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			polled := false
+			client := &followTestReplicaClient{}
+			client.LTXFilesFunc = func(context.Context, int, ltx.TXID, bool) (ltx.FileIterator, error) {
+				polled = true
+				cancel()
+				return ltx.NewFileInfoSliceIterator(nil), nil
+			}
+			err := NewReplicaWithClient(nil, client).follow(ctx, path, 1, time.Millisecond, 0)
+			if wal == "NonEmpty" {
+				if err == nil || !strings.Contains(err.Error(), "non-empty WAL") || polled {
+					t.Fatalf("follow error=%v, polled=%t", err, polled)
+				}
+				if data, err := os.ReadFile(path); err != nil || !bytes.Equal(data, page) {
+					t.Fatalf("expected unchanged database, read error=%v", err)
+				}
+				return
+			}
+			if err != nil || !polled {
+				t.Fatalf("follow error=%v, polled=%t", err, polled)
+			}
+			if _, err := os.Stat(filepath.Join(dir, orphan)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("stat orphan: %v", err)
+			}
+			for _, name := range keep {
+				if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func TestReplica_Follow_NormalizesWALHeaderOnResume(t *testing.T) {
+	const pageSize = 4096
+
+	dbPath := filepath.Join(t.TempDir(), "follower.db")
+	page1 := newSQLiteHeaderPage(pageSize)
+	page1[18], page1[19] = 0x02, 0x02 // Simulate pre-fix follower DB in WAL mode.
+	if err := os.WriteFile(dbPath, page1, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	client := &followTestReplicaClient{}
+	client.LTXFilesFunc = func(_ context.Context, level int, _ ltx.TXID, _ bool) (ltx.FileIterator, error) {
+		cancel()
+		if level == 0 {
+			return ltx.NewFileInfoSliceIterator([]*ltx.FileInfo{{Level: 0, MinTXID: 1, MaxTXID: 1}}), nil
+		}
+		return ltx.NewFileInfoSliceIterator(nil), nil
+	}
+
+	if err := NewReplicaWithClient(nil, client).follow(ctx, dbPath, 1, time.Millisecond, 0); err != nil {
+		t.Fatalf("follow error = %v, want nil", err)
+	}
+
+	got, err := os.ReadFile(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got[18] != 0x01 || got[19] != 0x01 {
+		t.Fatalf("journal mode bytes after resume = %#x,%#x, want 0x01,0x01", got[18], got[19])
+	}
+}
+
+func TestReplica_CalcPos(t *testing.T) {
+	l0 := func(txIDs ...ltx.TXID) []*ltx.FileInfo {
+		infos := make([]*ltx.FileInfo, 0, len(txIDs))
+		for _, txID := range txIDs {
+			infos = append(infos, &ltx.FileInfo{Level: 0, MinTXID: txID, MaxTXID: txID})
+		}
+		return infos
+	}
+
+	for _, tt := range []struct {
+		name         string
+		l1           []*ltx.FileInfo
+		l0           []*ltx.FileInfo
+		want         ltx.TXID
+		wantSeek     ltx.TXID
+		wantAboveGap []ltx.TXID
+	}{
+		{name: "Empty"},
+		{name: "NoGapResumesAtMax", l0: l0(1, 2, 3), want: 3},
+		{name: "EmptyL1InteriorGapStopsBeforeGap", l0: l0(1, 2, 4, 5), want: 2, wantAboveGap: []ltx.TXID{4, 5}},
+		{name: "EmptyL1LeadingFilesAcceptedAsIs", l0: l0(3, 4, 5), want: 5},
+		{name: "L0BelowL1Ignored", l1: []*ltx.FileInfo{{Level: 1, MinTXID: 1, MaxTXID: 3}}, l0: l0(1, 2, 3), want: 3, wantSeek: 4},
+		{name: "GapAboveL1BoundaryResumesAtL1", l1: []*ltx.FileInfo{{Level: 1, MinTXID: 1, MaxTXID: 3}}, l0: l0(1, 2, 3, 5, 6), want: 3, wantSeek: 4, wantAboveGap: []ltx.TXID{5, 6}},
+		{name: "InteriorGapAboveL1StopsBeforeGap", l1: []*ltx.FileInfo{{Level: 1, MinTXID: 1, MaxTXID: 3}}, l0: l0(4, 5, 7), want: 5, wantSeek: 4, wantAboveGap: []ltx.TXID{7}},
+		{name: "UnsortedListingWithGap", l0: l0(4, 1, 2), want: 2, wantAboveGap: []ltx.TXID{4}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var gotSeek ltx.TXID
+			client := &followTestReplicaClient{}
+			client.LTXFilesFunc = func(_ context.Context, level int, seek ltx.TXID, _ bool) (ltx.FileIterator, error) {
+				switch level {
+				case 0:
+					gotSeek = seek
+					return ltx.NewFileInfoSliceIterator(tt.l0), nil
+				case 1:
+					return ltx.NewFileInfoSliceIterator(tt.l1), nil
+				default:
+					return ltx.NewFileInfoSliceIterator(nil), nil
+				}
+			}
+
+			r := NewReplicaWithClient(nil, client)
+			pos, l0Files, err := r.calcPos(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := pos.TXID; got != tt.want {
+				t.Fatalf("pos=%s, want %s", got, tt.want)
+			}
+			if gotSeek != tt.wantSeek {
+				t.Fatalf("l0 seek=%s, want %s", gotSeek, tt.wantSeek)
+			}
+			var gotAboveGap []ltx.TXID
+			for _, f := range l0Files {
+				gotAboveGap = append(gotAboveGap, f.MinTXID)
+			}
+			if !slices.Equal(gotAboveGap, tt.wantAboveGap) {
+				t.Fatalf("l0Files=%v, want %v", gotAboveGap, tt.wantAboveGap)
+			}
+		})
+	}
+
+	t.Run("L0ListingErrorPropagates", func(t *testing.T) {
+		want := errors.New("level 0 listing failed")
+		client := &followTestReplicaClient{}
+		client.LTXFilesFunc = func(_ context.Context, level int, _ ltx.TXID, _ bool) (ltx.FileIterator, error) {
+			if level == 0 {
+				return &errorFileIterator{closeErr: want}, nil
+			}
+			return ltx.NewFileInfoSliceIterator(nil), nil
+		}
+
+		r := NewReplicaWithClient(nil, client)
+		if _, _, err := r.calcPos(t.Context()); !errors.Is(err, want) {
+			t.Fatalf("err=%v, want %v", err, want)
+		}
+	})
+
+	t.Run("UnattachedDBFallsBackToReplica", func(t *testing.T) {
+		client := &followTestReplicaClient{}
+		client.LTXFilesFunc = func(_ context.Context, level int, _ ltx.TXID, _ bool) (ltx.FileIterator, error) {
+			if level == 1 {
+				return ltx.NewFileInfoSliceIterator([]*ltx.FileInfo{{Level: 1, MinTXID: 1, MaxTXID: 5}}), nil
+			}
+			return ltx.NewFileInfoSliceIterator(nil), nil
+		}
+
+		// db.Replica is intentionally left nil to ensure calcPos does not panic.
+		db := NewDB(filepath.Join(t.TempDir(), "db"))
+		r := NewReplicaWithClient(db, client)
+		pos, _, err := r.calcPos(t.Context())
+		if err != nil {
+			t.Fatalf("calcPos() error = %v", err)
+		}
+		if pos.TXID != 5 {
+			t.Fatalf("pos=%s, want 5", pos.TXID)
+		}
+	})
+
+	t.Run("DifferentAttachedReplicaFallsBackToSelf", func(t *testing.T) {
+		otherClient := &followTestReplicaClient{}
+		otherClient.LTXFilesFunc = func(_ context.Context, level int, _ ltx.TXID, _ bool) (ltx.FileIterator, error) {
+			if level == 1 {
+				return ltx.NewFileInfoSliceIterator([]*ltx.FileInfo{{Level: 1, MinTXID: 1, MaxTXID: 99}}), nil
+			}
+			return ltx.NewFileInfoSliceIterator(nil), nil
+		}
+
+		selfClient := &followTestReplicaClient{}
+		selfClient.LTXFilesFunc = func(_ context.Context, level int, _ ltx.TXID, _ bool) (ltx.FileIterator, error) {
+			if level == 1 {
+				return ltx.NewFileInfoSliceIterator([]*ltx.FileInfo{{Level: 1, MinTXID: 1, MaxTXID: 7}}), nil
+			}
+			return ltx.NewFileInfoSliceIterator(nil), nil
+		}
+
+		db := NewDB(filepath.Join(t.TempDir(), "db"))
+		db.Replica = NewReplicaWithClient(db, otherClient)
+		r := NewReplicaWithClient(db, selfClient)
+
+		pos, _, err := r.calcPos(t.Context())
+		if err != nil {
+			t.Fatalf("calcPos() error = %v", err)
+		}
+		if pos.TXID != 7 {
+			t.Fatalf("pos=%s, want 7 (must query self, not db.Replica)", pos.TXID)
+		}
+	})
+
+	t.Run("AttachedDBPopulatesAndReusesL1Cache", func(t *testing.T) {
+		var l1Calls int
+		client := &followTestReplicaClient{}
+		client.LTXFilesFunc = func(_ context.Context, level int, _ ltx.TXID, _ bool) (ltx.FileIterator, error) {
+			if level == 1 {
+				l1Calls++
+				return ltx.NewFileInfoSliceIterator([]*ltx.FileInfo{{Level: 1, MinTXID: 1, MaxTXID: 5}}), nil
+			}
+			return ltx.NewFileInfoSliceIterator(nil), nil
+		}
+
+		db := NewDB(filepath.Join(t.TempDir(), "db"))
+		r := NewReplicaWithClient(db, client)
+		db.Replica = r
+
+		pos, _, err := r.calcPos(t.Context())
+		if err != nil {
+			t.Fatalf("calcPos() error = %v", err)
+		}
+		if pos.TXID != 5 {
+			t.Fatalf("pos=%s, want 5", pos.TXID)
+		}
+
+		info, err := db.MaxLTXFileInfo(t.Context(), 1)
+		if err != nil {
+			t.Fatalf("MaxLTXFileInfo(1) error = %v", err)
+		}
+		if info.MaxTXID != 5 {
+			t.Fatalf("cached MaxTXID=%s, want 5", info.MaxTXID)
+		}
+		if l1Calls != 1 {
+			t.Fatalf("L1 LTXFiles calls = %d, want 1", l1Calls)
+		}
+	})
+}
+
+type gapHealRecordingClient struct {
+	*testReplicaClient
+	l0ListCalls int
+	l0Writes    []ltx.TXID
+	failTXID    ltx.TXID
+	failErr     error
+}
+
+func (c *gapHealRecordingClient) LTXFiles(ctx context.Context, level int, seek ltx.TXID, useMetadata bool) (ltx.FileIterator, error) {
+	if level == 0 {
+		c.l0ListCalls++
+	}
+	return c.testReplicaClient.LTXFiles(ctx, level, seek, useMetadata)
+}
+
+func (c *gapHealRecordingClient) WriteLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, r io.Reader) (*ltx.FileInfo, error) {
+	if level == 0 {
+		if c.failErr != nil && minTXID == c.failTXID {
+			return nil, c.failErr
+		}
+		c.l0Writes = append(c.l0Writes, minTXID)
+	}
+	return c.testReplicaClient.WriteLTXFile(ctx, level, minTXID, maxTXID, r)
+}
+
+func (c *gapHealRecordingClient) DeleteLTXFiles(_ context.Context, infos []*ltx.FileInfo) error {
+	for _, info := range infos {
+		path := filepath.Join(c.dir, fmt.Sprintf("l%d", info.Level), ltx.FormatFilename(info.MinTXID, info.MaxTXID))
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	return nil
+}
+
+func setupGapHealInternalDB(t *testing.T, txCount int) (*DB, *Replica, *gapHealRecordingClient, ltx.TXID) {
+	t.Helper()
+
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "db")
+
+	db := NewDB(dbPath)
+	db.MonitorInterval = 0
+	client := &gapHealRecordingClient{testReplicaClient: &testReplicaClient{dir: t.TempDir()}}
+	r := NewReplicaWithClient(db, client)
+	r.MonitorEnabled = false
+	db.Replica = r
+	if err := db.Open(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	sqldb, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sqldb.Close() })
+
+	if _, err := sqldb.Exec(`PRAGMA journal_mode = wal;`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sqldb.Exec(`CREATE TABLE t (id INTEGER PRIMARY KEY);`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for range txCount - 1 {
+		if _, err := sqldb.Exec(`INSERT INTO t DEFAULT VALUES;`); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Sync(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := r.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	dpos, err := db.Pos()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if int(dpos.TXID) < txCount {
+		t.Fatalf("db txid=%s, want at least %d", dpos.TXID, txCount)
+	}
+
+	// Reset counters after initial sync.
+	client.l0ListCalls = 0
+	client.l0Writes = nil
+
+	return db, r, client, dpos.TXID
+}
+
+func TestReplica_SyncOnce_GapHealLimitedBatches(t *testing.T) {
+	_, r, client, maxTXID := setupGapHealInternalDB(t, 6)
+
+	// Delete two non-adjacent interior L0 files so remote has two gaps
+	// with existing files between and after them.
+	gap1 := maxTXID - 3
+	gap2 := maxTXID - 1
+	if err := client.DeleteLTXFiles(t.Context(), []*ltx.FileInfo{
+		{Level: 0, MinTXID: gap1, MaxTXID: gap1},
+		{Level: 0, MinTXID: gap2, MaxTXID: gap2},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	r.InvalidatePos()
+
+	// Batch 1 (limit 1): uploads gap1, skips the existing file between gaps,
+	// then stops at gap2 while retaining remoteL0Files for the next batch.
+	result, err := r.syncOnce(t.Context(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.synced || !result.limited {
+		t.Fatalf("batch 1 result=%+v, want synced=true limited=true", result)
+	}
+	if got, want := r.Pos().TXID, gap2-1; got != want {
+		t.Fatalf("batch 1 pos=%s, want %s", got, want)
+	}
+	if !slices.Equal(client.l0Writes, []ltx.TXID{gap1}) {
+		t.Fatalf("batch 1 writes=%v, want [%s]", client.l0Writes, gap1)
+	}
+	if len(r.remoteL0Files) == 0 {
+		t.Fatal("expected remoteL0Files to be retained across limited batch")
+	}
+
+	// Batch 2 (limit 1): reuses retained remoteL0Files without re-listing,
+	// uploads gap2, skips maxTXID, and clears remoteL0Files on catch-up.
+	result, err = r.syncOnce(t.Context(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.synced || result.limited {
+		t.Fatalf("batch 2 result=%+v, want synced=true limited=false", result)
+	}
+	if got, want := r.Pos().TXID, maxTXID; got != want {
+		t.Fatalf("batch 2 pos=%s, want %s", got, want)
+	}
+	if !slices.Equal(client.l0Writes, []ltx.TXID{gap1, gap2}) {
+		t.Fatalf("total writes=%v, want [%s %s]", client.l0Writes, gap1, gap2)
+	}
+	if got, want := client.l0ListCalls, 1; got != want {
+		t.Fatalf("L0 list calls=%d, want %d", got, want)
+	}
+	if r.remoteL0Files != nil {
+		t.Fatalf("expected remoteL0Files to be cleared after catch-up, got %d entries", len(r.remoteL0Files))
+	}
+}
+
+func TestReplica_SyncOnce_GapHealClearsListingOnError(t *testing.T) {
+	_, r, client, maxTXID := setupGapHealInternalDB(t, 6)
+
+	gap1 := maxTXID - 3
+	gap2 := maxTXID - 1
+	if err := client.DeleteLTXFiles(t.Context(), []*ltx.FileInfo{
+		{Level: 0, MinTXID: gap1, MaxTXID: gap1},
+		{Level: 0, MinTXID: gap2, MaxTXID: gap2},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	writeErr := errors.New("transient upload failure")
+	client.failTXID = gap2
+	client.failErr = writeErr
+
+	r.InvalidatePos()
+	_, err := r.syncOnce(t.Context(), 0)
+	if !errors.Is(err, writeErr) {
+		t.Fatalf("err=%v, want %v", err, writeErr)
+	}
+	if !r.Pos().IsZero() {
+		t.Fatalf("expected zero pos after error, got %s", r.Pos())
+	}
+	if r.remoteL0Files != nil {
+		t.Fatalf("expected remoteL0Files to be cleared on error, got %d entries", len(r.remoteL0Files))
+	}
+
+	// Retry succeeds by re-listing L0 and uploading only the remaining gap.
+	client.failErr = nil
+	result, err := r.syncOnce(t.Context(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.synced || result.limited {
+		t.Fatalf("retry result=%+v, want synced=true limited=false", result)
+	}
+	if got, want := r.Pos().TXID, maxTXID; got != want {
+		t.Fatalf("retry pos=%s, want %s", got, want)
+	}
+	if !slices.Equal(client.l0Writes, []ltx.TXID{gap1, gap2}) {
+		t.Fatalf("total writes=%v, want [%s %s]", client.l0Writes, gap1, gap2)
+	}
+	if got, want := client.l0ListCalls, 2; got != want {
+		t.Fatalf("L0 list calls=%d, want %d", got, want)
+	}
+	if r.remoteL0Files != nil {
+		t.Fatalf("expected remoteL0Files to be cleared after retry catch-up, got %d entries", len(r.remoteL0Files))
+	}
+}
+
+func TestCompactor_Compact_SourceListingError(t *testing.T) {
+	want := errors.New("source listing failed")
+	client := &followTestReplicaClient{}
+	client.LTXFilesFunc = func(_ context.Context, level int, _ ltx.TXID, _ bool) (ltx.FileIterator, error) {
+		if level == 0 {
+			return &errorFileIterator{closeErr: want}, nil
+		}
+		return ltx.NewFileInfoSliceIterator(nil), nil
+	}
+	if _, err := NewCompactor(client, nil).Compact(t.Context(), 1); !errors.Is(err, want) {
+		t.Fatalf("compaction error=%v, want %v", err, want)
+	}
+}
+
+func TestReplica_CalcPosSnapshotWarnsOnce(t *testing.T) {
+	client := &followTestReplicaClient{}
+	client.LTXFilesFunc = func(_ context.Context, level int, _ ltx.TXID, _ bool) (ltx.FileIterator, error) {
+		var infos []*ltx.FileInfo
+		switch level {
+		case 0:
+			infos = []*ltx.FileInfo{{Level: 0, MinTXID: 6, MaxTXID: 6}}
+		case 1:
+			infos = []*ltx.FileInfo{{Level: 1, MinTXID: 1, MaxTXID: 2}}
+		case SnapshotLevel:
+			infos = []*ltx.FileInfo{{Level: SnapshotLevel, MinTXID: 1, MaxTXID: 5}}
+		}
+		return ltx.NewFileInfoSliceIterator(infos), nil
+	}
+	var logs bytes.Buffer
+	db := NewDB(filepath.Join(t.TempDir(), "test.db"))
+	db.SetLogger(slog.New(slog.NewTextHandler(&logs, nil)).With(LogKeyDB, "test.db"))
+	r := NewReplicaWithClient(db, client)
+	for range 3 {
+		pos, _, err := r.calcPos(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pos.TXID != 6 {
+			t.Fatalf("pos=%s", pos.TXID)
+		}
+	}
+	if n := strings.Count(logs.String(), "historical continuity abandoned"); n != 1 {
+		t.Fatalf("warning count=%d: %s", n, logs.String())
+	}
+	if n := strings.Count(logs.String(), "db=test.db"); n != 1 {
+		t.Fatalf("db attribute count=%d: %s", n, logs.String())
+	}
+	for _, field := range []string{"level=WARN", "db=test.db", "src_level=0", "dst_level=9", "expected_txid=0000000000000003", "actual_txid=0000000000000006", "snapshot_max_txid=0000000000000005", "retired_min_txid=0000000000000003", "retired_max_txid=0000000000000005", "local healing unavailable"} {
+		if !strings.Contains(logs.String(), field) {
+			t.Fatalf("missing %q: %s", field, logs.String())
+		}
+	}
+}
+
+func TestReplica_CalcPosPeriodicSnapshotDoesNotSkipIncrements(t *testing.T) {
+	t.Run("EmptyL0ReturnsBaseTXID1", func(t *testing.T) {
+		client := &followTestReplicaClient{}
+		client.LTXFilesFunc = func(_ context.Context, level int, _ ltx.TXID, _ bool) (ltx.FileIterator, error) {
+			if level == SnapshotLevel {
+				return ltx.NewFileInfoSliceIterator([]*ltx.FileInfo{{Level: SnapshotLevel, MinTXID: 1, MaxTXID: 5}}), nil
+			}
+			return ltx.NewFileInfoSliceIterator(nil), nil
+		}
+
+		r := NewReplicaWithClient(nil, client)
+		pos, l0Files, err := r.calcPos(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pos.TXID != 1 {
+			t.Fatalf("pos=%s, want 1 (periodic L9 snapshot must not skip increments 2..5)", pos.TXID)
+		}
+		if len(l0Files) != 0 {
+			t.Fatalf("l0Files=%v, want empty", l0Files)
+		}
+	})
+
+	t.Run("LocalTX2StillHealedDespitePeriodicL9Snapshot", func(t *testing.T) {
+		db := NewDB(filepath.Join(t.TempDir(), "test.db"))
+		if err := os.MkdirAll(db.LTXLevelDir(0), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(db.LTXPath(0, 2, 2), []byte("stub"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		client := &followTestReplicaClient{}
+		client.LTXFilesFunc = func(_ context.Context, level int, _ ltx.TXID, _ bool) (ltx.FileIterator, error) {
+			switch level {
+			case 0:
+				return ltx.NewFileInfoSliceIterator([]*ltx.FileInfo{
+					{Level: 0, MinTXID: 3, MaxTXID: 3},
+					{Level: 0, MinTXID: 4, MaxTXID: 4},
+				}), nil
+			case SnapshotLevel:
+				return ltx.NewFileInfoSliceIterator([]*ltx.FileInfo{{Level: SnapshotLevel, MinTXID: 1, MaxTXID: 5}}), nil
+			default:
+				return ltx.NewFileInfoSliceIterator(nil), nil
+			}
+		}
+
+		r := NewReplicaWithClient(db, client)
+		pos, l0Files, err := r.calcPos(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pos.TXID != 1 {
+			t.Fatalf("pos=%s, want 1", pos.TXID)
+		}
+		if len(l0Files) != 2 || l0Files[0].MinTXID != 3 || l0Files[1].MinTXID != 4 {
+			t.Fatalf("l0Files=%v, want [3, 4]", l0Files)
+		}
+	})
+}

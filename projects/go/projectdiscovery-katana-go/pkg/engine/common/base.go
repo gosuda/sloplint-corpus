@@ -1,0 +1,1243 @@
+package common
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"math"
+	"math/rand/v2"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/PuerkitoBio/goquery"
+	lru "github.com/hashicorp/golang-lru/v2"
+	"github.com/projectdiscovery/gologger"
+	"github.com/projectdiscovery/katana/pkg/engine/parser/files"
+	"github.com/projectdiscovery/katana/pkg/navigation"
+	"github.com/projectdiscovery/katana/pkg/output"
+	"github.com/projectdiscovery/katana/pkg/types"
+	"github.com/projectdiscovery/katana/pkg/utils"
+	"github.com/projectdiscovery/katana/pkg/utils/filters"
+	"github.com/projectdiscovery/katana/pkg/utils/queue"
+	"github.com/projectdiscovery/networkpolicy"
+	"github.com/projectdiscovery/ratelimit"
+	"github.com/projectdiscovery/retryablehttp-go"
+	"github.com/projectdiscovery/rod"
+	"github.com/projectdiscovery/utils/errkit"
+	httputil "github.com/projectdiscovery/utils/http"
+	mapsutil "github.com/projectdiscovery/utils/maps"
+	urlutil "github.com/projectdiscovery/utils/url"
+	"github.com/remeh/sizedwaitgroup"
+)
+
+// Shared represents the shared state and configuration used across all crawl sessions.
+// It maintains common resources like HTTP headers, cookie jars, known files database,
+// and crawler options that are reused for efficiency across multiple crawl operations.
+const (
+	backoffBase = 1 * time.Second
+	backoffMax  = 30 * time.Second
+)
+
+type hostBackoff struct {
+	consecutive atomic.Int32
+}
+
+const hostBackoffsCacheSize = 10000
+
+// maxCycleScanURLLength bounds the url handed to the cycle check. That check
+// looks for a repeating sequence in time quadratic in the url, which costs about
+// ten milliseconds at this length and about a minute at a quarter of a
+// megabyte, so a longer url is enqueued instead of scanned. It is still
+// deduplicated, and a url past MaxChromeURLLength is dropped without a scan.
+const maxCycleScanURLLength = 4096
+
+type Shared struct {
+	Headers           map[string]string
+	HostHeaders       utils.HostHeaders
+	KnownFiles        *files.KnownFiles
+	Options           *types.CrawlerOptions
+	Jar               *httputil.CookieJar
+	PathTrie          *utils.PathTrie
+	DomainPageCounter sync.Map
+	hostBackoffs      *lru.Cache[string, *hostBackoff]
+	hostRateLimitInit sync.Map
+	blockWarned       sync.Map
+	// knownFilesClient is the http client used for robots.txt and sitemap.xml
+	knownFilesClient *retryablehttp.Client
+	// checkpoint records the crawl sessions for resuming, nil unless the
+	// engine enabled it
+	checkpoint *checkpointer
+}
+
+// NewShared creates a new Shared instance with the provided crawler options.
+// It initializes the HTTP headers, known files database (if configured), and an empty cookie jar.
+// Returns an error if the HTTP client or cookie jar creation fails.
+func NewShared(options *types.CrawlerOptions) (*Shared, error) {
+	backoffCache, err := lru.New[string, *hostBackoff](hostBackoffsCacheSize)
+	if err != nil {
+		return nil, errkit.Wrap(err, "could not create backoff cache")
+	}
+	hostHeaders, err := utils.ParseHostHeaders(options.Options.HostHeaders)
+	if err != nil {
+		return nil, err
+	}
+	shared := &Shared{
+		Headers:      options.Options.ParseCustomHeaders(),
+		HostHeaders:  hostHeaders,
+		Options:      options,
+		hostBackoffs: backoffCache,
+	}
+	if options.Options.KnownFiles != "" {
+		httpclient, _, err := BuildHttpClient(options.Dialer, options.Options, nil, nil)
+		if err != nil {
+			return nil, errkit.Wrap(err, "could not create http client")
+		}
+		shared.knownFilesClient = httpclient
+		shared.KnownFiles = files.New(httpclient, options.Options.KnownFiles, func(u *url.URL, rootHostname string) bool {
+			validated, err := options.ValidateScope(u.String(), rootHostname)
+			return err == nil && validated
+		})
+		shared.KnownFiles.SetMaxBodySize(options.Options.BodyReadSize)
+		shared.KnownFiles.SetRequestLimiter(shared.waitKnownFilesSlot)
+	}
+
+	// create an empty cookie jar, this is used to store cookies during the crawl
+	jar, err := httputil.NewCookieJar()
+	if err != nil {
+		return nil, errkit.Wrap(err, "could not create cookie jar")
+	}
+	shared.Jar = jar
+
+	if options.Options.FilterSimilar {
+		shared.PathTrie = utils.NewPathTrie(options.Options.FilterSimilarThreshold)
+	}
+
+	return shared, nil
+}
+
+// Enqueue adds one or more navigation requests to the crawl queue after applying
+// validation checks. The method performs the following checks in order:
+//  1. URL format validation
+//  2. Query parameter handling (if IgnoreQueryParams is enabled)
+//  3. Depth filtering - skips URLs exceeding MaxDepth before uniqueness check
+//     to prevent caching URLs that would be rejected, allowing them to be
+//     processed if discovered later at valid depths via different paths
+//  4. Scope validation - ensures URLs belong to the allowed crawl scope
+//  5. Uniqueness filtering - prevents duplicate URL crawling; consumed only
+//     for accepted visits, so a rejected discovery never marks a URL seen
+//  6. Cycle detection - identifies URLs stuck in redirect loops
+//
+// For in-scope URLs, the method also handles path climbing when enabled,
+// extracting and enqueuing parent directory paths.
+// Out-of-scope URLs are sent to output if DisplayOutScope is enabled.
+func (s *Shared) Enqueue(queue *queue.Queue, navigationRequests ...*navigation.Request) {
+	if s.checkpoint != nil {
+		// a checkpoint is not taken between a URL being marked seen and its
+		// request being queued
+		s.checkpoint.capture.RLock()
+		defer s.checkpoint.capture.RUnlock()
+	}
+	for _, nr := range navigationRequests {
+		if nr.URL == "" || !utils.IsURL(nr.URL) {
+			if s.Options.Options.OnSkipURL != nil {
+				s.Options.Options.OnSkipURL(nr.URL)
+			}
+			continue
+		}
+
+		// A host the -exclude policy denies is never requested, wherever it was
+		// discovered. The seed targets are checked in the runner; this is the
+		// gate for every link, redirect and form action the crawl uncovers.
+		if !ValidateNetworkPolicy(s.Options.NetworkPolicy, nr.URL) {
+			if s.Options.Options.OnSkipURL != nil {
+				s.Options.Options.OnSkipURL(nr.URL)
+			}
+			continue
+		}
+
+		reqUrl := s.uniqueKey(nr)
+
+		if (s.Options.Options.AuthCredentials != "" || s.Options.Options.RecordedFlow != "") && isLogoutURL(nr.URL) {
+			continue
+		}
+
+		// When maximum depth is exceeded, output discovered URLs without enqueuing
+		// them for visiting. Uniqueness is intentionally not consumed on the raw URL
+		// here (namespaced keys are stored in the disk-backed unique filter instead)
+		// so that URLs can still be visited if later discovered at a valid depth.
+		if nr.Depth > s.Options.Options.MaxDepth {
+			// A custom-fields carrier exists only to deliver the fields the
+			// parser extracted from a fetched page, at that page's own URL and
+			// the child depth. It is never queued, so the visit of that URL
+			// must not swallow it; it dedupes on its own key so repeated
+			// discoveries of the same fields still report once.
+			if len(nr.CustomFields) > 0 {
+				if s.Options.UniqueFilter.UniqueURL("fields\x00" + depthIdentity(nr, reqUrl)) {
+					s.Output(nr, nil, ErrMaxDepthReached)
+				}
+				continue
+			}
+			// a URL already accepted for a visit gets its real result, so it
+			// needs no beyond-depth line; the unique filter is consumed only
+			// on acceptance, making it the one dedupe path for visited URLs
+			if reqUrl != "" && s.Options.UniqueFilter.HasURL(reqUrl) {
+				continue
+			}
+			// out of scope URLs are not reported, unless asked for
+			if !s.ValidateScope(nr.URL, nr.RootHostname) {
+				if s.Options.Options.DisplayOutScope {
+					if s.Options.UniqueFilter.UniqueURL("oos\x00" + depthIdentity(nr, reqUrl)) {
+						s.Output(nr, nil, ErrOutOfScope)
+					}
+				}
+				continue
+			}
+			if !s.Options.UniqueFilter.UniqueURL("depth\x00" + depthIdentity(nr, reqUrl)) {
+				continue
+			}
+			s.Output(nr, nil, ErrMaxDepthReached)
+			continue
+		}
+
+		if s.Options.Options.MaxDomainPages > 0 {
+			if domain := nr.RootHostname; domain != "" {
+				counter := s.DomainCounter(domain)
+				if counter.Load() >= int64(s.Options.Options.MaxDomainPages) {
+					continue
+				}
+			}
+		}
+
+		// skip crawling if the endpoint is not in scope
+		inScope := s.ValidateScope(nr.URL, nr.RootHostname)
+		if !inScope {
+			// if the user requested anyway out of scope items
+			// they are sent to output without visiting, once even when the
+			// URL is also linked beyond the max depth. The rejection does not
+			// consume the raw URL in the unique filter: a URL out of scope for
+			// one target can still be in scope for another.
+			if s.Options.Options.DisplayOutScope {
+				if s.Options.UniqueFilter.UniqueURL("oos\x00" + depthIdentity(nr, reqUrl)) {
+					s.Output(nr, nil, ErrOutOfScope)
+				}
+			}
+			continue
+		}
+
+		// Ignore blank URL items and only work on unique items
+		if !s.Options.UniqueFilter.UniqueURL(reqUrl) && len(nr.CustomFields) == 0 {
+			continue
+		}
+		s.markVisited(queue, reqUrl)
+		// - URLs stuck in a loop
+		// a url past Chrome's own limit is a cycle, and that check is constant
+		// time, so it stays outside the bound on the scan below
+		if len(nr.URL) > filters.MaxChromeURLLength {
+			continue
+		}
+		// the cycle scan looks for a repeating sequence in time quadratic in
+		// the url: about ten milliseconds at four kilobytes and about a minute
+		// at a quarter of a megabyte, so it runs only on urls short enough to
+		// be a loop the crawl could follow. The body is not part of it, a long
+		// form body says nothing about a crawl loop, so a request with a long
+		// body still has its url checked.
+		if len(nr.URL) <= maxCycleScanURLLength && s.Options.UniqueFilter.IsCycle(nr.URL) {
+			continue
+		}
+
+		queue.Push(nr, s.priority(nr))
+
+		s.enqueueParents(queue, nr)
+	}
+}
+
+// uniqueKey is the key a request is deduplicated by, after the query,
+// similarity, and method scoping rules are applied.
+func (s *Shared) uniqueKey(nr *navigation.Request) string {
+	reqUrl := nr.RequestURL()
+	if reqUrl == "" {
+		return ""
+	}
+	if s.Options.Options.IgnoreQueryParams {
+		reqUrl = utils.ReplaceAllQueryParam(reqUrl, "")
+	}
+	if s.Options.Options.FilterSimilar {
+		reqUrl = utils.FingerprintURL(reqUrl, s.PathTrie)
+	}
+	return nr.RequestKeyFor(reqUrl)
+}
+
+// enqueueParents queues the parent paths of nr when path climbing is on.
+func (s *Shared) enqueueParents(queue *queue.Queue, nr *navigation.Request) {
+	if !s.Options.Options.PathClimb {
+		return
+	}
+	for _, extractedParentURL := range utils.ExtractParentPaths(nr.URL) {
+		if !utils.IsURL(extractedParentURL) {
+			continue
+		}
+
+		checkURL := extractedParentURL
+		if s.Options.Options.FilterSimilar {
+			checkURL = utils.FingerprintURL(checkURL, s.PathTrie)
+		}
+		if !s.Options.UniqueFilter.UniqueURL(checkURL) {
+			continue
+		}
+		s.markVisited(queue, checkURL)
+		if !s.ValidateScope(extractedParentURL, nr.RootHostname) {
+			continue
+		}
+
+		parentDepth := nr.Depth
+		if parentDepth > 0 {
+			parentDepth--
+		}
+
+		// a parent directory is fetched with GET: the method of the request that
+		// led to it may be a POST whose body it lacks
+		parentReq := &navigation.Request{
+			Method:       http.MethodGet,
+			URL:          extractedParentURL,
+			Depth:        parentDepth,
+			RootHostname: nr.RootHostname,
+			Source:       nr.Source,
+			Tag:          "path-climb",
+		}
+		queue.Push(parentReq, s.priority(parentReq))
+	}
+}
+
+// ValidateScope checks whether a given URL is within the allowed crawling scope
+// based on the configured scope rules and the root hostname.
+// Returns true if the URL passes scope validation, false otherwise.
+// ValidateNetworkPolicy checks the host (with port, if present) of rawURL
+// against np so -exclude matches hosts rather than URL paths.
+func ValidateNetworkPolicy(np *networkpolicy.NetworkPolicy, rawURL string) bool {
+	if np == nil {
+		return true
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Host == "" {
+		return np.Validate(rawURL)
+	}
+	if !np.Validate(u.Host) {
+		return false
+	}
+	// networkpolicy.Validate short-circuits bare IP literals via its CIDR
+	// ranger without checking regex DenyRules; check DenyRules directly so
+	// regex exclusions also apply to IP-literal hosts without ports.
+	hostname := u.Hostname()
+	for _, rx := range np.DenyRules {
+		if rx.MatchString(u.Host) || (hostname != u.Host && rx.MatchString(hostname)) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Shared) ValidateScope(URL string, root string) bool {
+	parsed, err := urlutil.Parse(URL)
+	if err != nil {
+		gologger.Warning().Msgf("failed to parse url while validating scope: %v", err)
+		return false
+	}
+	scopeValidated, err := s.Options.ScopeManager.Validate(parsed.URL, root)
+	return err == nil && scopeValidated
+}
+
+// Output writes a crawl result to the configured output writer.
+// It creates a Result object containing the navigation request, response (if any),
+// and error information (if any), then writes it to the output writer.
+// If an OnResult callback is configured and output writing succeeds, the callback is invoked.
+func (s *Shared) Output(navigationRequest *navigation.Request, navigationResponse *navigation.Response, err error) {
+	s.output(navigationRequest, navigationResponse, err, false)
+}
+
+// OutputBrowserResponse writes a result a browser engine produced. The standard
+// engine reads at most -mrs bytes off the wire, so its response already carries
+// the limit and Output leaves it alone. A browser hands the body over whole, so
+// this path applies the same limit before writing, to the body only.
+func (s *Shared) OutputBrowserResponse(navigationRequest *navigation.Request, navigationResponse *navigation.Response, err error) {
+	s.output(navigationRequest, navigationResponse, err, true)
+}
+
+func (s *Shared) output(navigationRequest *navigation.Request, navigationResponse *navigation.Response, err error, capBody bool) {
+	var errData string
+	if err != nil {
+		errData = err.Error()
+	}
+	// Write the found result to output
+	result := &output.Result{
+		Timestamp: time.Now(),
+		Request:   navigationRequest,
+		Response:  navigationResponse,
+		Error:     errData,
+	}
+
+	if capBody {
+		CapResponseBody(result, s.Options.Options.BodyReadSize)
+	}
+
+	outputErr := s.Options.OutputWriter.Write(result)
+
+	if s.Options.Options.OnResult != nil && outputErr == nil {
+		s.Options.Options.OnResult(*result)
+	}
+}
+
+// CapResponseBody cuts a response body to the -mrs limit. The standard engine
+// reads at most BodyReadSize bytes off the wire, while the browser engines are
+// handed the body whole, so the limit has to be applied to what they write. A
+// limit of zero means an empty body, exactly what the standard engine's
+// LimitReader does with zero.
+//
+// The raw dump carries the headers plus the body, so only its body part is cut:
+// cutting the whole dump to the limit would eat into the body by the size of the
+// headers and leave the dump with fewer body bytes than the body field. The
+// result is copied rather than edited in place, because the caller keeps parsing
+// the response after writing it, and the caller's response is left untouched
+// when nothing has to be cut.
+func CapResponseBody(result *output.Result, maxBodySize int) {
+	if result == nil || result.Response == nil || maxBodySize < 0 {
+		return
+	}
+	response := *result.Response
+	changed := false
+	if len(response.Body) > maxBodySize {
+		response.Body = response.Body[:maxBodySize]
+		changed = true
+	}
+	if raw, cut := capRawBody(response.Raw, maxBodySize); cut {
+		response.Raw = raw
+		changed = true
+	}
+	if !changed {
+		return
+	}
+	result.Response = &response
+}
+
+// capRawBody cuts the body part of a raw HTTP response dump to maxBodySize,
+// leaving the status line and headers whole.
+func capRawBody(raw string, maxBodySize int) (string, bool) {
+	if raw == "" {
+		return raw, false
+	}
+	bodyStart := 0
+	if sep := strings.Index(raw, "\r\n\r\n"); sep >= 0 {
+		bodyStart = sep + 4
+	} else if sep := strings.Index(raw, "\n\n"); sep >= 0 {
+		bodyStart = sep + 2
+	}
+	if len(raw)-bodyStart <= maxBodySize {
+		return raw, false
+	}
+	return raw[:bodyStart+maxBodySize], true
+}
+
+// logoutURLPattern matches the words of a logout endpoint. The spaced, dashed
+// and underscored forms must start a word, so "blog-out-of-office" and
+// "catalog_outlet" do not match. The ambiguous terms must be a whole path
+// segment or parameter value, so "disconnected-states", "terminate-contract"
+// and "ukraine-sairam" are kept, while "/disconnect" and "?action=sair" are caught.
+var logoutURLPattern = regexp.MustCompile(`(?i)(?:(?:^|[^a-z0-9])(?:log[\s_-]?out|sign[\s_-]?out|signout|deconnexion|cerrar[\s_-]?sesion|abmelden|uitloggen|ausloggen|end[\s_-]?session|desconectar|afmelden|wyloguj|sign[\s_-]?off)` +
+	`|` +
+	`(?:^|[/?&=])(?:sair|disconnect|terminate|salir)(?:$|[/?&#.]))`)
+
+// logoutValuePattern matches a parameter value that is a logout word on its
+// own, such as action=logout.
+var logoutValuePattern = regexp.MustCompile(`(?i)^(?:log[\s_-]?out|sign[\s_-]?out|sign[\s_-]?off|deconnexion|cerrar[\s_-]?sesion|abmelden|uitloggen|ausloggen|end[\s_-]?session|desconectar|afmelden|wyloguj|sair|disconnect|terminate|salir)$`)
+
+var (
+	compactLogoutPattern = regexp.MustCompile(`(?i)logout|signout`)
+	singleTokenPattern   = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
+)
+
+// logoutWordPrefixes are the beginnings of ordinary words that end in "log",
+// so "dialogout" is the word dialog and not a logout.
+var logoutWordPrefixes = []string{"dia", "cata", "ana", "mono", "epi", "travel"}
+
+// contentSections are the first-level path segments of pages about a topic.
+// A logout word below one of them names an article, such as
+// /blog/logout-best-practices, and not an endpoint.
+var contentSections = map[string]struct{}{
+	"blog": {}, "blogs": {}, "docs": {}, "documentation": {}, "articles": {},
+	"article": {}, "news": {}, "posts": {}, "guides": {}, "tutorials": {},
+	"wiki": {}, "learn": {},
+}
+
+func isAlnumByte(c byte) bool {
+	return c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+}
+
+// hasCompactLogout reports whether s holds the compact logout or signout word
+// inside an identifier, such as doLogout, userlogout.php or memberSignOut.do.
+func hasCompactLogout(s string) bool {
+	for _, loc := range compactLogoutPattern.FindAllStringIndex(s, -1) {
+		if loc[0] == 0 || !isAlnumByte(s[loc[0]-1]) {
+			return true
+		}
+		prev, first := s[loc[0]-1], s[loc[0]]
+		// camel case: the word starts with a capital after a lower case letter
+		if prev >= 'a' && prev <= 'z' && first >= 'A' && first <= 'Z' {
+			return true
+		}
+		if !strings.EqualFold(s[loc[0]:loc[1]], "logout") {
+			return true
+		}
+		prefix := strings.ToLower(s[:loc[0]])
+		ordinary := false
+		for _, p := range logoutWordPrefixes {
+			if strings.HasSuffix(prefix, p) {
+				ordinary = true
+				break
+			}
+		}
+		if !ordinary {
+			return true
+		}
+	}
+	return false
+}
+
+func isLogoutSegment(segment string) bool {
+	return hasCompactLogout(segment) || logoutURLPattern.MatchString(segment)
+}
+
+func isLogoutPath(path string) bool {
+	for i, segment := range strings.Split(strings.Trim(path, "/"), "/") {
+		if i == 0 {
+			if _, ok := contentSections[strings.ToLower(segment)]; ok {
+				return false
+			}
+		}
+		if isLogoutSegment(segment) {
+			return true
+		}
+	}
+	return false
+}
+
+func isLogoutQuery(rawQuery string) bool {
+	unescape := func(v string) string {
+		if u, err := url.QueryUnescape(v); err == nil {
+			return u
+		}
+		return v
+	}
+	for _, pair := range strings.Split(rawQuery, "&") {
+		name, value, hasValue := strings.Cut(pair, "=")
+		if isLogoutSegment(unescape(name)) {
+			return true
+		}
+		if !hasValue {
+			continue
+		}
+		// a value counts when it is a logout word or an identifier such as
+		// do_logout, and not when it only mentions the word, as in
+		// ref=logout-banner
+		value = unescape(value)
+		if logoutValuePattern.MatchString(value) || (singleTokenPattern.MatchString(value) && hasCompactLogout(value)) {
+			return true
+		}
+	}
+	return false
+}
+
+// isLogoutURL reports whether the path or query of rawURL names a logout
+// endpoint. The host is not checked, since a name such as logout.example.com
+// says nothing about the page being requested. Pages that only mention the
+// word, such as /blog/logout-best-practices or ?ref=logout-banner, are kept.
+func isLogoutURL(rawURL string) bool {
+	path, query, _ := strings.Cut(rawURL, "?")
+	if u, err := url.Parse(rawURL); err == nil {
+		// u.Path is already decoded: decoding it again would turn a literal
+		// "%2F" or "%25" of the path into something it never was
+		path, query = u.Path, u.RawQuery
+	}
+	return isLogoutPath(path) || isLogoutQuery(query)
+}
+
+func (s *Shared) DomainCounter(domain string) *atomic.Int64 {
+	val, _ := s.DomainPageCounter.LoadOrStore(domain, &atomic.Int64{})
+	return val.(*atomic.Int64)
+}
+
+// ReservePage takes one page from the domain's -mdp budget and reports whether
+// that page may be fetched. The check and the charge are one atomic step, so
+// two workers cannot both take the last page, and a page that is not fetched is
+// never charged.
+func (s *Shared) ReservePage(domain string) bool {
+	max := s.Options.Options.MaxDomainPages
+	if max <= 0 {
+		return true
+	}
+	counter := s.DomainCounter(domain)
+	for {
+		spent := counter.Load()
+		if spent >= int64(max) {
+			return false
+		}
+		if counter.CompareAndSwap(spent, spent+1) {
+			return true
+		}
+	}
+}
+
+// RequestHost returns the normalized lowercase hostname for rawURL, falling
+// back to fallback when rawURL is empty or has no hostname.
+func RequestHost(rawURL, fallback string) string {
+	if rawURL != "" {
+		if parsed, err := url.Parse(rawURL); err == nil {
+			if host := strings.ToLower(parsed.Hostname()); host != "" {
+				return host
+			}
+		}
+	}
+	return strings.ToLower(fallback)
+}
+
+// ResponseHost returns the normalized lowercase hostname that sent resp (after
+// any redirects), falling back to fallback when unavailable.
+func ResponseHost(resp *navigation.Response, fallback string) string {
+	if resp != nil {
+		if host := strings.ToLower(RespondingHost(resp.Resp, "")); host != "" {
+			return host
+		}
+	}
+	return strings.ToLower(fallback)
+}
+
+type hostRateLimitKey struct {
+	limiter *ratelimit.AutoLimiter
+	host    string
+}
+
+// TakeRateLimits waits for the global rate limits and the per-host rate limit
+// of host, for each one that is set.
+func (s *Shared) TakeRateLimits(host string) {
+	if s.Options == nil {
+		return
+	}
+	if s.Options.RateLimit != nil {
+		s.Options.RateLimit.Take()
+	}
+	if s.Options.RateLimitMinute != nil {
+		s.Options.RateLimitMinute.Take()
+	}
+	s.TakeHostRateLimit(host)
+}
+
+// TakeHostRateLimit takes one token for host, serializing initial bucket
+// creation so concurrent first requests to an unregistered host share one
+// AutoLimiter bucket.
+func (s *Shared) TakeHostRateLimit(host string) {
+	if s.Options == nil || s.Options.HostRateLimit == nil {
+		return
+	}
+	host = strings.ToLower(host)
+	limiter := s.Options.HostRateLimit
+	key := hostRateLimitKey{limiter: limiter, host: host}
+	val, _ := s.hostRateLimitInit.LoadOrStore(key, &sync.Once{})
+	took := false
+	val.(*sync.Once).Do(func() {
+		_ = limiter.Take(host)
+		took = true
+	})
+	if !took {
+		_ = limiter.Take(host)
+	}
+}
+
+func (s *Shared) backoffFor(host string) *hostBackoff {
+	host = strings.ToLower(host)
+	if val, ok := s.hostBackoffs.Get(host); ok {
+		return val
+	}
+	b := &hostBackoff{}
+	if existing, ok, _ := s.hostBackoffs.PeekOrAdd(host, b); ok {
+		return existing
+	}
+	return b
+}
+
+// ApplyBackoff sleeps if the host has accumulated throttle signals.
+func (s *Shared) ApplyBackoff(host string) {
+	_ = s.ApplyBackoffContext(context.Background(), host)
+}
+
+// ApplyBackoffContext is ApplyBackoff with a wait that ends early, returning
+// the context error, when ctx is done.
+func (s *Shared) ApplyBackoffContext(ctx context.Context, host string) error {
+	b := s.backoffFor(host)
+	n := b.consecutive.Load()
+	if n <= 0 {
+		return nil
+	}
+	delay := time.Duration(math.Min(
+		float64(backoffBase)*math.Pow(2, float64(n-1)),
+		float64(backoffMax),
+	))
+	jitter := time.Duration(rand.Int64N(int64(delay) / 2))
+	timer := time.NewTimer(delay + jitter)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+// RecordThrottle increments backoff state for a throttled host.
+func (s *Shared) RecordThrottle(host string, statusCode int) {
+	b := s.backoffFor(host)
+	b.consecutive.Add(1)
+	gologger.Debug().Msgf("Host %s returned %d, backing off", host, statusCode)
+}
+
+// RecordSuccess decrements backoff state on a successful response.
+func (s *Shared) RecordSuccess(host string) {
+	b := s.backoffFor(host)
+	if b.consecutive.Load() > 0 {
+		b.consecutive.Add(-1)
+	}
+}
+
+// IsThrottled returns true if the status code indicates rate limiting.
+func IsThrottled(statusCode int) bool {
+	return statusCode == http.StatusTooManyRequests || statusCode == http.StatusServiceUnavailable
+}
+
+// CrawlSession represents an active crawling session for a specific target URL.
+// It maintains the session context, cancellation function, parsed URL information,
+// the request queue, and HTTP/browser clients needed for the crawl operation.
+type CrawlSession struct {
+	Ctx        context.Context
+	CancelFunc context.CancelFunc
+	URL        *url.URL
+	Hostname   string
+	Queue      *queue.Queue
+	HttpClient *retryablehttp.Client
+	Browser    *rod.Browser
+
+	// surface stops the crawl when new pages stop adding surface, nil when
+	// -stale-pages is not set
+	surface *surfaceTracker
+
+	// redirects holds the targets of redirects the http client followed, by
+	// URL, until the response it ended up with is reported for them
+	redirects sync.Map
+}
+
+// Clone returns the session one visit runs with. It shares the crawl's
+// context, queue, http client and surface tracker, and starts with its own
+// browser and its own redirect bookkeeping. The session is never copied by
+// value: it holds a sync.Map, which must not be copied after first use.
+func (s *CrawlSession) Clone() *CrawlSession {
+	return &CrawlSession{
+		Ctx:        s.Ctx,
+		CancelFunc: s.CancelFunc,
+		URL:        s.URL,
+		Hostname:   s.Hostname,
+		Queue:      s.Queue,
+		HttpClient: s.HttpClient,
+		Browser:    s.Browser,
+		surface:    s.surface,
+	}
+}
+
+// inScopeSurface keeps the requests the crawl would follow: links it would not
+// follow, such as out of scope links and the logout links of an authenticated
+// crawl, are not surface of the target.
+func (s *Shared) inScopeSurface(nr *navigation.Request) bool {
+	if (s.Options.Options.AuthCredentials != "" || s.Options.Options.RecordedFlow != "") && isLogoutURL(nr.URL) {
+		return false
+	}
+	return s.ValidateScope(nr.URL, nr.RootHostname)
+}
+
+// ObservePage records a parsed page and the requests found on it. When the
+// last -stale-pages pages added no new path, parameter or form, it stops the
+// crawl and reports true.
+func (s *Shared) ObservePage(crawlSession *CrawlSession, found []*navigation.Request) bool {
+	if crawlSession == nil || crawlSession.surface == nil {
+		return false
+	}
+	exhausted := crawlSession.surface.Observe(found, s.inScopeSurface)
+	// A crawl that a deadline or the caller already ended must report that, not
+	// a stale stop.
+	if exhausted && crawlSession.Ctx.Err() == nil && crawlSession.surface.stalled.CompareAndSwap(false, true) {
+		gologger.Info().Msgf("Stopping the crawl of %s: the last %d pages added no new paths, parameters or forms", crawlSession.URL, s.Options.Options.StalePages)
+		crawlSession.CancelFunc()
+	}
+	return exhausted
+}
+
+// ObserveDiscoveries records requests found while a page was visited, such as
+// those of its subresources. They count as growth of the page being visited,
+// not as a page of their own.
+func (s *Shared) ObserveDiscoveries(crawlSession *CrawlSession, found []*navigation.Request) {
+	if crawlSession == nil || crawlSession.surface == nil {
+		return
+	}
+	crawlSession.surface.Add(found, s.inScopeSurface)
+}
+
+// Err returns the error that ended the crawl session. A crawl stopped because
+// it stopped finding anything new finished normally, so that is not an error.
+func (c *CrawlSession) Err() error {
+	if c.surface != nil && c.surface.stalled.Load() {
+		return nil
+	}
+	return c.Ctx.Err()
+}
+
+// Close cancels the crawl session and closes the idle keep-alive connections
+// of its http client, so that a finished crawl does not leave connections open
+// in a long-running process.
+func (c *CrawlSession) Close() {
+	if c.CancelFunc != nil {
+		c.CancelFunc()
+	}
+	closeIdleConnections(c.HttpClient)
+}
+
+// CloseIdleConnections closes the idle keep-alive connections of the http
+// clients owned by the crawler, such as the known files client.
+func (s *Shared) CloseIdleConnections() {
+	closeIdleConnections(s.knownFilesClient)
+}
+
+func closeIdleConnections(client *retryablehttp.Client) {
+	if client == nil {
+		return
+	}
+	if client.HTTPClient != nil {
+		client.HTTPClient.CloseIdleConnections()
+	}
+	if client.HTTPClient2 != nil {
+		client.HTTPClient2.CloseIdleConnections()
+	}
+}
+
+// NewCrawlSessionWithURL creates and initializes a new crawl session for the specified URL.
+// It performs the following initialization steps:
+//  1. Parses the target URL and extracts the hostname
+//  2. Initializes the request queue with the configured strategy
+//  3. Enqueues the initial URL and any known files for the target
+//  4. Creates a context with optional timeout based on CrawlDuration setting
+//  5. Sets up the HTTP client with response parsing callbacks
+//
+// Returns the initialized CrawlSession or an error if initialization fails.
+func (s *Shared) NewCrawlSessionWithURL(URL string) (*CrawlSession, error) {
+	parentCtx := s.Options.Options.Context
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	var (
+		ctx    context.Context
+		cancel context.CancelFunc
+	)
+
+	parsed, err := urlutil.Parse(URL)
+	if err != nil {
+		return nil, errkit.Wrap(err, "could not parse root URL")
+	}
+	hostname := parsed.Hostname()
+
+	queue, err := queue.New(s.Options.Options.Strategy)
+	if err != nil {
+		return nil, err
+	}
+	s.trackSession(URL, queue)
+	resumeState := s.takeResumeState(URL)
+	if resumeState != nil {
+		s.setSessionResumed(queue, resumeState)
+		s.restoreSeed(queue, resumeState)
+	} else {
+		root := &navigation.Request{Method: http.MethodGet, URL: URL, Depth: 0, SkipValidation: true}
+		queue.Push(root, 0)
+		// the root is crawled: a resumed run must not request it again when a
+		// page links back to it
+		s.markVisited(queue, s.uniqueKey(root))
+	}
+
+	if s.KnownFiles != nil && resumeState == nil {
+		navigationRequests, err := s.KnownFiles.RequestWithContext(parentCtx, URL)
+		if err != nil {
+			gologger.Warning().Msgf("Could not parse known files for %s: %s\n", URL, err)
+		}
+		// The known files parsers do not know the seed, and an empty root
+		// hostname fails the rdn and fqdn scope checks.
+		for _, nr := range navigationRequests {
+			nr.RootHostname = hostname
+		}
+		s.Enqueue(queue, navigationRequests...)
+	}
+	// The crawl duration starts after known files are read: a .DS_Store walk
+	// waits out the request limiter for every folder it discovers, and those
+	// waits must not spend the crawl's own time.
+	if s.Options.Options.CrawlDuration.Seconds() > 0 {
+		ctx, cancel = context.WithTimeout(parentCtx, s.Options.Options.CrawlDuration)
+	} else {
+		ctx, cancel = context.WithCancel(parentCtx)
+	}
+	s.sessionReady(queue)
+	var scopeValidator ScopeValidator
+	if s.Options.ScopeManager != nil || s.Options.NetworkPolicy != nil {
+		scopeValidator = func(u *url.URL) bool {
+			if s.Options.NetworkPolicy != nil && !ValidateNetworkPolicy(s.Options.NetworkPolicy, u.String()) {
+				return false
+			}
+			if s.Options.ScopeManager == nil {
+				return true
+			}
+			validated, err := s.Options.ScopeManager.Validate(u, hostname)
+			if err != nil {
+				return false
+			}
+			return validated
+		}
+	}
+	var pageBudget PageBudget
+	if s.Options.Options.MaxDomainPages > 0 {
+		pageBudget = func() bool { return s.ReservePage(hostname) }
+	}
+	// the redirect callback below runs only once the session is returned
+	var crawlSession *CrawlSession
+	httpclient, _, err := BuildHttpClient(s.Options.Dialer, s.Options.Options, func(resp *http.Response, depth int) {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, int64(s.Options.Options.BodyReadSize)))
+		reader, _ := goquery.NewDocumentFromReader(bytes.NewReader(body))
+		var technologyKeys []string
+		if s.Options.Wappalyzer != nil {
+			technologies := s.Options.Wappalyzer.Fingerprint(resp.Header, body)
+			technologyKeys = mapsutil.GetKeys(technologies)
+		}
+		navigationResponse := &navigation.Response{
+			Depth:         depth + 1,
+			RootHostname:  hostname,
+			Resp:          resp,
+			Body:          string(body),
+			Reader:        reader,
+			Technologies:  technologyKeys,
+			StatusCode:    resp.StatusCode,
+			Headers:       utils.FlattenHeaders(resp.Header),
+			KnowledgeBase: s.Options.BuildKnowledgeBase(string(body), resp.Request, resp),
+		}
+		found := s.Options.Parser.ParseResponse(navigationResponse)
+		navigationRequests, target, key := splitFollowedRedirect(found, resp, scopeValidator)
+		if target != nil && s.Options.UniqueFilter.UniqueURL(s.uniqueKey(target)) {
+			// reported with the response the client follows to, see Do
+			crawlSession.redirects.Store(key, target)
+			if target.Depth <= s.Options.Options.MaxDepth {
+				s.enqueueParents(queue, target)
+			}
+		}
+		// a redirect response is a page of its own: what it links to is surface
+		// the final response may not repeat
+		s.ObservePage(crawlSession, found)
+		s.Enqueue(queue, navigationRequests...)
+	}, pageBudget, scopeValidator)
+	if err != nil {
+		cancel()
+		return nil, errkit.Wrap(err, "could not create http client")
+	}
+	// the jar is applied to the transport, not to the requests alone: a cookie
+	// a server sets on a redirect is on a response the client never hands back
+	applyCookieJar(httpclient, s.Jar)
+	var surface *surfaceTracker
+	if s.Options.Options.StalePages > 0 {
+		surface = newSurfaceTracker(s.Options.Options.StalePages)
+	}
+	crawlSession = &CrawlSession{
+		surface:    surface,
+		Ctx:        ctx,
+		CancelFunc: cancel,
+		URL:        parsed.URL,
+		Hostname:   hostname,
+		Queue:      queue,
+		HttpClient: httpclient,
+	}
+	return crawlSession, nil
+}
+
+// splitFollowedRedirect separates the Location target of a redirect response
+// from the requests found in it, in the Location header or in the body link most
+// servers add, when the http client is about to follow it. The followed
+// response is the one that gets parsed, so queueing the target as well would
+// request it a second time. It also returns the URL the client will request,
+// without its fragment.
+func splitFollowedRedirect(found []*navigation.Request, resp *http.Response, inScope ScopeValidator) (kept []*navigation.Request, target *navigation.Request, key string) {
+	location := resp.Header.Get("Location")
+	if location == "" || resp.Request == nil {
+		return found, nil, ""
+	}
+	next, err := resp.Request.URL.Parse(location)
+	if err != nil || (inScope != nil && !inScope(next)) {
+		return found, nil, ""
+	}
+	next.Fragment = ""
+	key = next.String()
+	for _, nr := range found {
+		// a request carrying custom fields is not the same request as the
+		// Location one, even at the same URL: the fields are the only place
+		// its match survives, and the followed response may not repeat them
+		if nr.URL != key || len(nr.CustomFields) > 0 {
+			kept = append(kept, nr)
+		} else if target == nil || nr.Attribute == "location" {
+			target = nr
+		}
+	}
+	return kept, target, key
+}
+
+// reportFollowedRedirects reports the targets the http client followed redirects
+// to. The final target carries the response the client ended up with, so its
+// status, headers and body reach the output filters like any other result; a
+// target in the middle of a chain has no response of its own.
+func (s *Shared) reportFollowedRedirects(crawlSession *CrawlSession, resp *navigation.Response, err error) {
+	if resp == nil || resp.Resp == nil {
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) && urlErr.URL != "" {
+			if parsed, parseErr := url.Parse(urlErr.URL); parseErr == nil {
+				parsed.Fragment = ""
+				if value, ok := crawlSession.redirects.LoadAndDelete(parsed.String()); ok {
+					s.Output(value.(*navigation.Request), nil, err)
+				}
+			}
+		}
+		return
+	}
+	for r := resp.Resp; r != nil && r.Request != nil; r = r.Request.Response {
+		u := *r.Request.URL
+		u.Fragment = ""
+		value, ok := crawlSession.redirects.LoadAndDelete(u.String())
+		if !ok {
+			continue
+		}
+		if r == resp.Resp {
+			s.Output(value.(*navigation.Request), resp, nil)
+		} else {
+			s.Output(value.(*navigation.Request), nil, nil)
+		}
+	}
+}
+
+// DoRequestFunc is a function type for executing navigation requests.
+// Implementations should perform the actual HTTP request or browser navigation
+// and return the response or an error. This allows different crawling strategies
+// (standard HTTP vs. headless browser) to provide their own request logic.
+type DoRequestFunc func(crawlSession *CrawlSession, req *navigation.Request) (*navigation.Response, error)
+
+// AcceptRequest returns the request in a popped queue item when it is a URL
+// that passes the path and scope filters.
+func (s *Shared) AcceptRequest(crawlSession *CrawlSession, item interface{}) (req *navigation.Request, inScope, ok bool) {
+	req, ok = item.(*navigation.Request)
+	if !ok {
+		return nil, false, false
+	}
+
+	if !utils.IsURL(req.URL) {
+		if s.Options.Options.OnSkipURL != nil {
+			s.Options.Options.OnSkipURL(req.URL)
+		}
+		gologger.Debug().Msgf("`%v` not a url. skipping", req.URL)
+		return nil, false, false
+	}
+
+	validatePath := s.Options.ValidateCrawlPath
+	if req.Attribute == utils.SourceMapAttribute {
+		validatePath = s.Options.ValidateSourceMapPath
+	}
+	if !validatePath(req.URL) {
+		gologger.Debug().Msgf("`%v` filtered path. skipping", req.URL)
+		return nil, false, false
+	}
+
+	inScope, scopeErr := s.Options.ValidateScope(req.URL, crawlSession.Hostname)
+	if scopeErr != nil {
+		gologger.Debug().Msgf("Error validating scope for `%v`: %v. skipping", req.URL, scopeErr)
+		return nil, false, false
+	}
+	if !req.SkipValidation && !inScope {
+		gologger.Debug().Msgf("`%v` not in scope. skipping", req.URL)
+		return nil, false, false
+	}
+	return req, inScope, true
+}
+
+// Do executes the main crawling loop for the given crawl session.
+// It processes items from the queue concurrently (respecting the Concurrency limit),
+// validates each request (URL format, path filters, scope), applies rate limiting
+// and delays, executes the request using the provided doRequest function, writes
+// results to output, and enqueues any newly discovered URLs from responses.
+//
+// The method returns when the queue is empty or the session context is cancelled
+// (due to timeout or manual cancellation). Returns an error if the context is cancelled.
+func (s *Shared) Do(crawlSession *CrawlSession, doRequest DoRequestFunc) error {
+	wg := sizedwaitgroup.New(s.Options.Options.Concurrency)
+	for item := range crawlSession.Queue.PopWithContext(crawlSession.Ctx) {
+		if crawlSession.Ctx.Err() != nil {
+			break
+		}
+
+		req, inScope, ok := s.AcceptRequest(crawlSession, item)
+		if !ok {
+			crawlSession.Queue.DoneItem(item)
+			continue
+		}
+		// A plain HTTP request cannot open a WebSocket, so the endpoint is
+		// reported as found rather than fetched.
+		if utils.IsWebSocketURL(req.URL) {
+			if inScope {
+				s.Output(req, nil, nil)
+			}
+			// released like any other popped item: Done alone would leave it
+			// tracked as in flight and a resumed run would report it again
+			crawlSession.Queue.DoneItem(item)
+			continue
+		}
+
+		wg.Add()
+		go func() {
+			defer wg.Done()
+			defer crawlSession.Queue.DoneItem(item)
+
+			reqHost := RequestHost(req.URL, crawlSession.Hostname)
+
+			// Race Take() against the session context so that workers
+			// don't block shutdown waiting for the next limiter tick
+			// (the limiter is bound to options.Context, not the session).
+			//
+			// Note: when the session is cancelled mid-Take, this inner
+			// goroutine outlives the worker and stays blocked on the
+			// limiter until the next tick or until RateLimit.Stop() is
+			// called by CrawlerOptions.Close(). The leak is therefore
+			// bounded by Close() and acceptable.
+			takeDone := make(chan struct{})
+			go func() {
+				s.TakeRateLimits(reqHost)
+				close(takeDone)
+			}()
+			select {
+			case <-crawlSession.Ctx.Done():
+				s.markDropped(crawlSession.Queue, s.uniqueKey(req), req)
+				return
+			case <-takeDone:
+			}
+			s.ApplyBackoff(reqHost)
+
+			if crawlSession.Ctx.Err() != nil {
+				s.markDropped(crawlSession.Queue, s.uniqueKey(req), req)
+				return
+			}
+
+			// Context-aware delay
+			if s.Options.Options.Delay > 0 {
+				select {
+				case <-crawlSession.Ctx.Done():
+					s.markDropped(crawlSession.Queue, s.uniqueKey(req), req)
+					return
+				case <-time.After(time.Duration(s.Options.Options.Delay) * time.Second):
+				}
+			}
+
+			if !s.ReservePage(crawlSession.Hostname) {
+				s.markDropped(crawlSession.Queue, s.uniqueKey(req), req)
+				return
+			}
+
+			resp, err := doRequest(crawlSession, req)
+
+			respHost := ResponseHost(resp, reqHost)
+			if resp != nil && IsThrottled(resp.StatusCode) {
+				s.RecordThrottle(respHost, resp.StatusCode)
+			} else if resp != nil {
+				s.RecordSuccess(respHost)
+			}
+
+			if inScope {
+				s.Output(req, resp, err)
+			}
+			s.reportFollowedRedirects(crawlSession, resp, err)
+
+			if resp != nil && s.StopForBlock(resp.Resp, req.URL) {
+				return
+			}
+			if err != nil {
+				gologger.Warning().Msgf("Could not request seed URL %s: %s\n", req.URL, err)
+				outputError := &output.Error{
+					Timestamp: time.Now(),
+					Endpoint:  req.URL,
+					Source:    req.Source,
+					Error:     err.Error(),
+				}
+				_ = s.Options.OutputWriter.WriteErr(outputError)
+				return
+			}
+			if resp != nil && resp.Resp == nil && err == nil {
+				// a page the content filters dropped was fetched and adds no surface
+				s.ObservePage(crawlSession, nil)
+				return
+			}
+			if resp == nil || resp.Resp == nil || resp.Reader == nil {
+				return
+			}
+			if s.Options.Options.DisableRedirects && resp.IsRedirect() {
+				return
+			}
+
+			navigationRequests := s.Options.Parser.ParseResponse(resp)
+			s.ObservePage(crawlSession, navigationRequests)
+			s.Enqueue(crawlSession.Queue, navigationRequests...)
+		}()
+	}
+	wg.Wait()
+	return crawlSession.Err()
+}
+
+// waitKnownFilesSlot applies the crawl request limits (rate limit, backoff and
+// delay) before a referenced sitemap or a folder's .DS_Store is fetched.
+func (s *Shared) waitKnownFilesSlot(ctx context.Context, u *url.URL) error {
+	host := RequestHost(u.String(), "")
+	takeDone := make(chan struct{})
+	go func() {
+		s.TakeRateLimits(host)
+		close(takeDone)
+	}()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-takeDone:
+	}
+	if err := s.ApplyBackoffContext(ctx, host); err != nil {
+		return err
+	}
+	if s.Options.Options.Delay > 0 {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Duration(s.Options.Options.Delay) * time.Second):
+		}
+	}
+	return ctx.Err()
+}
+
+// depthIdentity keys the beyond-depth and out-of-scope report dedupe.
+// reqUrl already carries the HTTP method for PUT/PATCH/DELETE via uniqueKey,
+// and falls back to a method-aware identity when RequestURL is empty (for
+// example HEAD or OPTIONS).
+func depthIdentity(nr *navigation.Request, reqUrl string) string {
+	if reqUrl != "" {
+		return reqUrl
+	}
+	return nr.Method + "\x00" + nr.URL + "\x00" + nr.Body
+}

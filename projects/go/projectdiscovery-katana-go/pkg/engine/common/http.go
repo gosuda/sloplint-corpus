@@ -1,0 +1,156 @@
+package common
+
+import (
+	"context"
+	"crypto/tls"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/projectdiscovery/fastdialer/fastdialer"
+	"github.com/projectdiscovery/fastdialer/fastdialer/ja3/impersonate"
+	"github.com/projectdiscovery/katana/pkg/navigation"
+	"github.com/projectdiscovery/katana/pkg/types"
+	"github.com/projectdiscovery/katana/pkg/utils"
+	"github.com/projectdiscovery/retryablehttp-go"
+	"github.com/projectdiscovery/utils/errkit"
+	proxyutil "github.com/projectdiscovery/utils/proxy"
+)
+
+type RedirectCallback func(resp *http.Response, depth int)
+
+// hostHeaderTransport adds the -host-header values to each request as it is
+// sent. Set on the request instead, they would be copied to the target of a
+// redirect, which may be another host.
+type hostHeaderTransport struct {
+	base        http.RoundTripper
+	hostHeaders utils.HostHeaders
+}
+
+// CloseIdleConnections reaches the wrapped transport, which http.Client only
+// does for a transport that has the method.
+func (t *hostHeaderTransport) CloseIdleConnections() {
+	if closer, ok := t.base.(interface{ CloseIdleConnections() }); ok {
+		closer.CloseIdleConnections()
+	}
+}
+
+func (t *hostHeaderTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	headers := t.hostHeaders.For(req.URL.String())
+	if len(headers) == 0 {
+		return t.base.RoundTrip(req)
+	}
+	req = req.Clone(req.Context())
+	for name, value := range headers {
+		req.Header.Set(name, utils.MergeHeaderValue(name, req.Header.Get(name), value))
+		// net/http only honors a Host override on req.Host
+		if strings.EqualFold(name, "Host") {
+			req.Host = value
+		}
+	}
+	return t.base.RoundTrip(req)
+}
+
+type ScopeValidator func(u *url.URL) bool
+
+// PageBudget is asked before the client follows a redirect. Returning false
+// stops the hop: the redirect response is handed back as it is, so its Location
+// is still discovered and goes through the scope check like any other link.
+type PageBudget func() bool
+
+// BuildHttpClient builds a http client based on a profile
+func BuildHttpClient(dialer *fastdialer.Dialer, options *types.Options, redirectCallback RedirectCallback, pageBudget PageBudget, scopeValidator ...ScopeValidator) (*retryablehttp.Client, *fastdialer.Dialer, error) {
+	// Single Host
+	retryablehttpOptions := retryablehttp.DefaultOptionsSingle
+	retryablehttpOptions.RetryMax = options.Retries
+	// set before the client is built: NewWithHTTPClient copies the options, so
+	// a Backoff assigned to the client afterwards would never be used
+	retryablehttpOptions.Backoff = retryAfterBackoff
+	// the client built from these options takes its timeout from them, so the
+	// -timeout value has to be set here as well as on the http.Client
+	if options.Timeout > 0 {
+		retryablehttpOptions.Timeout = time.Duration(options.Timeout) * time.Second
+	}
+	transport := &http.Transport{
+		DialContext: dialer.Dial,
+		DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if options.TlsImpersonate {
+				return dialer.DialTLSWithConfigImpersonate(ctx, network, addr, &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS10}, impersonate.Random, nil)
+			}
+			return dialer.DialTLS(ctx, network, addr)
+		},
+		MaxIdleConns:        100,
+		MaxIdleConnsPerHost: 10,
+		MaxConnsPerHost:     100,
+		TLSClientConfig: &tls.Config{
+			Renegotiation:      tls.RenegotiateOnceAsClient,
+			InsecureSkipVerify: true,
+		},
+		DisableKeepAlives: false,
+	}
+
+	// Attempts to overwrite the dial function with the socks proxied version
+	if proxyURL, err := url.Parse(options.Proxy); options.Proxy != "" && err == nil {
+		if ok, err := proxyutil.IsBurp(options.Proxy); err == nil && ok {
+			transport.TLSClientConfig.MaxVersion = tls.VersionTLS12
+		}
+		transport.Proxy = http.ProxyURL(proxyURL)
+	}
+
+	client := retryablehttp.NewWithHTTPClient(&http.Client{
+		Transport: transport,
+		Timeout:   time.Duration(options.Timeout) * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if options.DisableRedirects {
+				return http.ErrUseLastResponse
+			}
+			if len(via) == 10 {
+				return errkit.New("stopped after 10 redirects")
+			}
+			// A redirect to a host that is out of scope is not followed: the
+			// request would reach a host the user excluded, and its body would
+			// be reported as the page of the in-scope URL. The redirect response
+			// is returned as it is, so its Location is still discovered and
+			// goes through the scope check like any other link.
+			if len(scopeValidator) > 0 && scopeValidator[0] != nil && !scopeValidator[0](req.URL) {
+				return http.ErrUseLastResponse
+			}
+			// The hop is fetched inside this visit, so it has to fit the page
+			// budget before the client asks for it. Spending the budget here,
+			// rather than on the response afterwards, stops the visit that
+			// redirects from fetching a page past -mdp, and keeps the charge
+			// when the content filters later drop the response.
+			if pageBudget != nil && !pageBudget() {
+				return http.ErrUseLastResponse
+			}
+			depth, ok := req.Context().Value(navigation.Depth{}).(int)
+			if !ok {
+				depth = 2
+			}
+			if redirectCallback != nil {
+				redirectCallback(req.Response, depth)
+			}
+			return nil
+		},
+	}, retryablehttpOptions)
+	// a transient status is retried while -retry allows it, waiting what the
+	// server asked for in Retry-After
+	client.CheckRetry = transientRetryPolicy(pageBudget != nil)
+	// the retries run out on a response the server did send: hand that last
+	// response back so the crawl reports the URL with its status, instead of an
+	// error that carries no status at all
+	client.ErrorHandler = retryExhaustedHandler
+	// wrapped once the client is built: retryablehttp derives its HTTP/2
+	// client from a concrete *http.Transport only.
+	// A parse error is reported where the crawl options are validated.
+	if hostHeaders, _ := utils.ParseHostHeaders(options.HostHeaders); len(hostHeaders) > 0 {
+		for _, c := range []*http.Client{client.HTTPClient, client.HTTPClient2} {
+			if c != nil {
+				c.Transport = &hostHeaderTransport{base: c.Transport, hostHeaders: hostHeaders}
+			}
+		}
+	}
+	return client, dialer, nil
+}

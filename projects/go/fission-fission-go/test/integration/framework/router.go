@@ -1,0 +1,232 @@
+// SPDX-FileCopyrightText: The Fission Authors
+//
+// SPDX-License-Identifier: Apache-2.0
+
+//go:build integration
+
+package framework
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	portless "github.com/sanketsudake/go-portless"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/fission/fission/pkg/utils/correlation"
+)
+
+// RouterClient wraps an HTTP client pointed at the Fission router. The base
+// URLs are portless route names (RouterName / RouterInternalName), resolved
+// by the client's transport through the framework registry — an in-process
+// port-forward by default, or a fixed address when the env overrides are set.
+//
+// Requests to /fission-function/... are unconditionally routed to the
+// router-internal route and signed with HMAC-SHA256 because of the
+// GHSA-3g33-6vg6-27m8 listener split — the public listener no longer hosts
+// those routes. The framework reads FISSION_INTERNAL_AUTH_SECRET at startup;
+// an empty secret leaves requests unsigned, which works against clusters
+// where internalAuth.enabled=false (the verifier short-circuits to
+// pass-through).
+type RouterClient struct {
+	baseURL  string
+	internal string
+	http     *http.Client
+}
+
+// Router returns an HTTP client targeting the router's public listener. The
+// shared underlying client resolves route names through the framework
+// registry and signs requests to /fission-function/... with the
+// ServiceRouterInternal key (when configured); other paths (HTTPTriggers,
+// /router-healthz) pass through unsigned to match end-user behaviour against
+// the public listener.
+func (f *Framework) Router(t *testing.T) *RouterClient {
+	t.Helper()
+	return &RouterClient{
+		baseURL:  portless.URL(RouterName, 0, ""),
+		internal: portless.URL(RouterInternalName, 0, ""),
+		http:     f.routerHTTP,
+	}
+}
+
+// BaseURL returns the router's public base URL. The host is a portless route
+// name, resolvable only by clients built from the framework (HTTPClient,
+// Router).
+func (r *RouterClient) BaseURL() string { return r.baseURL }
+
+// Get performs a single GET against `path` (joined to BaseURL) and returns the
+// body. Non-2xx is returned as an error.
+func (r *RouterClient) Get(ctx context.Context, path string) (status int, body string, err error) {
+	return r.do(ctx, http.MethodGet, path, "", nil, nil)
+}
+
+// GetWithRequestID performs a GET carrying a caller-supplied
+// X-Fission-Request-ID header. RFC-0015's correlation middleware honors an
+// inbound id, so the router's access record (RFC-0016) reports exactly this
+// value — letting a test assert an end-to-end, deterministic correlation id
+// without parsing the minted response header.
+func (r *RouterClient) GetWithRequestID(ctx context.Context, path, requestID string) (status int, body string, err error) {
+	return r.do(ctx, http.MethodGet, path, "", nil,
+		http.Header{correlation.HeaderRequestID: []string{requestID}})
+}
+
+// Post performs a single POST against `path` with the given content type and
+// body. Returns status, response body, and any transport-level error.
+func (r *RouterClient) Post(ctx context.Context, path, contentType string, body []byte) (status int, respBody string, err error) {
+	return r.do(ctx, http.MethodPost, path, contentType, body, nil)
+}
+
+func (r *RouterClient) do(ctx context.Context, method, path, contentType string, body []byte, header http.Header) (int, string, error) {
+	// /fission-function/... lives only on the internal listener after
+	// GHSA-3g33-6vg6-27m8; route to the internal base URL.
+	base := r.baseURL
+	p := ensureLeadingSlash(path)
+	if strings.HasPrefix(p, "/fission-function/") {
+		base = r.internal
+	}
+	url := base + p
+	var reqBody io.Reader
+	if body != nil {
+		reqBody = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, url, reqBody)
+	if err != nil {
+		return 0, "", err
+	}
+	for k, vs := range header {
+		for _, v := range vs {
+			req.Header.Add(k, v)
+		}
+	}
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
+	resp, err := r.http.Do(req)
+	if err != nil {
+		return 0, "", err
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return resp.StatusCode, "", err
+	}
+	return resp.StatusCode, string(b), nil
+}
+
+// routerPollTimeout is the budget GetEventually/PostEventually give for the
+// router to converge to the expected response. It must cover the slowest
+// reasonable case: JVM (Spring Boot) cold starts under parallel CI load, where
+// WebApplicationContext init alone can take 18-26s, and poolmgr pod recycling
+// (specialize → killed → re-specialize) can consume multiple cycles before a
+// pod survives long enough to serve. 180s gives ~3× headroom over the
+// typical ~60s convergence while remaining short enough that genuinely broken
+// tests still fail fast. EventuallyWithT returns on first success, so the
+// extra budget only costs wall time on actual failures.
+const routerPollTimeout = 180 * time.Second
+
+// GetEventually polls a GET until the response satisfies `check` or the
+// timeout elapses. Use this in place of bash's `curl --retry` after creating
+// a route. 1s tick. Returns the last response body.
+func (r *RouterClient) GetEventually(
+	t *testing.T,
+	ctx context.Context,
+	path string,
+	check ResponseCheck,
+) string {
+	t.Helper()
+	var lastBody string
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		status, body, err := r.Get(ctx, path)
+		if !assert.NoErrorf(c, err, "router GET %q", path) {
+			return
+		}
+		lastBody = body
+		assert.Truef(c, check(status, body),
+			"router GET %q: status=%d, body=%q did not satisfy check",
+			path, status, truncate(body, 200))
+	}, routerPollTimeout, 1*time.Second)
+	return lastBody
+}
+
+// PostEventually polls a POST until the response satisfies `check` or the
+// timeout elapses. The body bytes are reused on every retry.
+func (r *RouterClient) PostEventually(
+	t *testing.T,
+	ctx context.Context,
+	path, contentType string,
+	body []byte,
+	check ResponseCheck,
+) string {
+	t.Helper()
+	var lastBody string
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		status, respBody, err := r.Post(ctx, path, contentType, body)
+		if !assert.NoErrorf(c, err, "router POST %q", path) {
+			return
+		}
+		lastBody = respBody
+		assert.Truef(c, check(status, respBody),
+			"router POST %q: status=%d, body[:200]=%q did not satisfy check",
+			path, status, truncate(respBody, 200))
+	}, routerPollTimeout, 1*time.Second)
+	return lastBody
+}
+
+// ResponseCheck inspects a router response and returns true if the test should
+// stop polling.
+type ResponseCheck func(status int, body string) bool
+
+// BodyContains returns a ResponseCheck that succeeds when status is 2xx and the
+// body contains the substring (case-insensitive).
+func BodyContains(substr string) ResponseCheck {
+	low := strings.ToLower(substr)
+	return func(status int, body string) bool {
+		return status >= 200 && status < 300 && strings.Contains(strings.ToLower(body), low)
+	}
+}
+
+// LoadLoop fires GETs to path with a small inter-request gap until ctx is
+// cancelled. Used by tests that need to feed sustained traffic to the canary
+// controller while polling for its decisions to settle. Errors and non-2xx
+// responses are silently ignored — the goal is sustained traffic, not
+// measurement.
+//
+// Typical usage: spawn a goroutine, attach a t.Cleanup that cancels.
+//
+//	loadCtx, stopLoad := context.WithCancel(ctx)
+//	t.Cleanup(stopLoad)
+//	go f.Router(t).LoadLoop(loadCtx, "/myroute")
+//	ns.WaitForFunctionWeight(...)
+func (r *RouterClient) LoadLoop(ctx context.Context, path string) {
+	tk := time.NewTicker(100 * time.Millisecond)
+	defer tk.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tk.C:
+			_, _, _ = r.Get(ctx, path)
+		}
+	}
+}
+
+func ensureLeadingSlash(p string) string {
+	if strings.HasPrefix(p, "/") {
+		return p
+	}
+	return "/" + p
+}
+
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + fmt.Sprintf("...(%d more bytes)", len(s)-n)
+}

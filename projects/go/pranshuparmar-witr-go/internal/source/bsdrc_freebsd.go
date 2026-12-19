@@ -1,0 +1,162 @@
+//go:build freebsd
+
+package source
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+
+	"github.com/pranshuparmar/witr/pkg/model"
+)
+
+var (
+	shellCache     map[string]bool
+	shellCacheOnce sync.Once
+)
+
+// loadShellsFromEtc reads /etc/shells and returns a map of valid shells
+func loadShellsFromEtc() map[string]bool {
+	shells := make(map[string]bool)
+
+	// Fallback list in case /etc/shells is not readable
+	fallback := []string{"sh", "bash", "zsh", "csh", "tcsh", "ksh", "fish", "dash"}
+	for _, s := range fallback {
+		shells[s] = true
+	}
+
+	data, err := os.ReadFile("/etc/shells")
+	if err != nil {
+		return shells
+	}
+
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		shellName := filepath.Base(line)
+		shells[shellName] = true
+	}
+
+	return shells
+}
+
+func getShells() map[string]bool {
+	shellCacheOnce.Do(func() {
+		shellCache = loadShellsFromEtc()
+	})
+	return shellCache
+}
+
+func detectBsdRc(ancestry []model.Process) *model.Source {
+	// Priority 1: Check for explicit service detection via /var/run/*.pid
+	for _, p := range ancestry {
+		if p.Service != "" {
+			src := &model.Source{
+				Type: model.SourceBsdRc,
+				Name: p.Service,
+				Logs: bsdRcLogs,
+				Details: map[string]string{
+					"service": p.Service,
+				},
+			}
+
+			if path := resolveRcScript(p.Service); path != "" {
+				src.UnitFile = path
+				src.Description = readRcDescription(path)
+			}
+
+			return src
+		}
+	}
+
+	// Priority 2: a direct child of init with no shell above it, whose name
+	// is an rc.d script's. Anything else adopted by init (a nohup'd job, a
+	// daemon whose starter exited) is left to detectInit: without a script
+	// there's no service to name.
+	if len(ancestry) >= 2 {
+		target := ancestry[len(ancestry)-1]
+		shells := getShells()
+
+		hasShell := false
+		for i := 0; i < len(ancestry)-1; i++ {
+			if shells[filepath.Base(ancestry[i].Command)] {
+				hasShell = true
+				break
+			}
+		}
+
+		if target.PPID == 1 && !hasShell {
+			if path := resolveRcScript(target.Command); path != "" {
+				return &model.Source{
+					Type:        model.SourceBsdRc,
+					Name:        filepath.Base(path),
+					Logs:        bsdRcLogs,
+					UnitFile:    path,
+					Description: readRcDescription(path),
+				}
+			}
+		}
+	}
+
+	return nil
+}
+
+func readRcDescription(path string) string {
+	if path == "" {
+		return ""
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+
+	// Simple heuristic: look for "# description:" or similar
+	buf := make([]byte, 2048)
+	n, err := f.Read(buf)
+	if err != nil && n == 0 {
+		return ""
+	}
+	content := string(buf[:n])
+	lines := strings.Split(content, "\n")
+	for _, line := range lines {
+		line = strings.TrimSpace(line)
+		lower := strings.ToLower(line)
+		if strings.HasPrefix(lower, "# description:") {
+			return strings.TrimSpace(line[14:]) // len("# description:") is 14
+		}
+		if strings.HasPrefix(lower, "# desc:") {
+			return strings.TrimSpace(line[7:])
+		}
+	}
+	return ""
+}
+
+// rcDirs are where the base system and ports keep rc.d scripts.
+var rcDirs = []string{"/etc/rc.d", "/usr/local/etc/rc.d"}
+
+// resolveRcScript returns the rc.d script for serviceName, or "". Script
+// names are shell variable names (${name}_enable), so a program named with
+// "-" runs from a script named with "_" (local-unbound from local_unbound,
+// php-fpm from php_fpm).
+func resolveRcScript(serviceName string) string {
+	if serviceName == "" || strings.ContainsAny(serviceName, "/\x00") {
+		return ""
+	}
+	names := []string{serviceName}
+	if u := strings.ReplaceAll(serviceName, "-", "_"); u != serviceName {
+		names = append(names, u)
+	}
+	for _, n := range names {
+		for _, dir := range rcDirs {
+			path := dir + "/" + n
+			if fi, err := os.Stat(path); err == nil && fi.Mode().IsRegular() {
+				return path
+			}
+		}
+	}
+	return ""
+}

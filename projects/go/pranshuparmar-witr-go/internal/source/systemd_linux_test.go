@@ -1,0 +1,326 @@
+//go:build linux
+
+package source
+
+import (
+	"context"
+	"fmt"
+	"math"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"testing"
+	"time"
+
+	sd "github.com/coreos/go-systemd/v22/dbus"
+	"github.com/godbus/dbus/v5"
+
+	"github.com/pranshuparmar/witr/pkg/model"
+)
+
+func TestCalendarSpec(t *testing.T) {
+	// D-Bus delivers TimersCalendar as [][]interface{}{{base, spec, next}}.
+	v := [][]interface{}{{"OnCalendar", "*-*-* 06,18:00:00", uint64(123)}}
+	if got := calendarSpec(v); got != "*-*-* 06,18:00:00" {
+		t.Errorf("calendarSpec = %q, want the calendar expression", got)
+	}
+	if got := calendarSpec(nil); got != "" {
+		t.Errorf("calendarSpec(nil) = %q, want empty", got)
+	}
+}
+
+func TestMonotonicSpec(t *testing.T) {
+	day := uint64((24 * time.Hour) / time.Microsecond)
+	tests := []struct {
+		base string
+		want string
+	}{
+		{"OnUnitActiveUSec", "every 1d"},
+		{"OnBootUSec", "every boot + 1d"},
+		{"OnUnitInactiveUSec", "every 1d after idle"},
+	}
+	for _, tt := range tests {
+		v := [][]interface{}{{tt.base, day, uint64(0)}}
+		if got := monotonicSpec(v); got != tt.want {
+			t.Errorf("monotonicSpec(%s) = %q, want %q", tt.base, got, tt.want)
+		}
+	}
+	if got := monotonicSpec(nil); got != "" {
+		t.Errorf("monotonicSpec(nil) = %q, want empty", got)
+	}
+}
+
+func TestHumanDuration(t *testing.T) {
+	cases := map[time.Duration]string{
+		25 * time.Hour:   "1d 1h",
+		24 * time.Hour:   "1d",
+		90 * time.Minute: "1h 30min",
+		90 * time.Second: "1min 30s",
+		5 * time.Second:  "5s",
+	}
+	for d, want := range cases {
+		if got := humanDuration(d); got != want {
+			t.Errorf("humanDuration(%v) = %q, want %q", d, got, want)
+		}
+	}
+}
+
+func TestUsecToTime(t *testing.T) {
+	if !usecToTime(0).IsZero() {
+		t.Error("usecToTime(0) should be the zero time")
+	}
+	if !usecToTime(math.MaxUint64).IsZero() {
+		t.Error("usecToTime(MaxUint64) should be the zero time (systemd 'n/a' sentinel)")
+	}
+	got := usecToTime(uint64(time.Date(2024, 1, 2, 3, 4, 5, 0, time.UTC).UnixMicro()))
+	if got.IsZero() || got.UTC().Year() != 2024 {
+		t.Errorf("usecToTime(real value) = %v, want a 2024 time", got)
+	}
+}
+
+func TestFormatRelativeTime(t *testing.T) {
+	now := time.Now()
+	// Durations are buffered off the truncation boundaries so sub-second drift
+	// between now and the time.Since() call inside the function can't flip an
+	// "N min" bucket to "N-1".
+	cases := []struct {
+		d    time.Duration // offset from now; negative = past, positive = future
+		want string
+	}{
+		{-30 * time.Second, "<1 min ago"},
+		{-(5*time.Minute + 30*time.Second), "5 min ago"},
+		{-(3*time.Hour + 30*time.Minute), "3h ago"},
+		{-50 * time.Hour, "2d ago"},
+		{30 * time.Second, "in <1 min"},
+		{5*time.Minute + 30*time.Second, "in 5 min"},
+		{3*time.Hour + 30*time.Minute, "in 3h"},
+		{50 * time.Hour, "in 2d"},
+	}
+	for _, tc := range cases {
+		if got := formatRelativeTime(now.Add(tc.d)); got != tc.want {
+			t.Errorf("formatRelativeTime(now%+v) = %q, want %q", tc.d, got, tc.want)
+		}
+	}
+}
+
+// A process in the root cgroup (the LXD snap's daemon moves itself there) is
+// credited to the unit systemd tracks it or its nearest ancestor by; one
+// still in a unit's cgroup never needs to ask.
+func TestUnitOfEscapedProcess(t *testing.T) {
+	defer func(r func(int) (string, error), u func(int) string) { readCgroup, trackedUnit = r, u }(readCgroup, trackedUnit)
+	cgroups := map[int]string{
+		8178: "0::/\n", 8473: "0::/\n", 8634: "0::/\n", 8707: "0::/\n",
+		500: "0::/system.slice/foo.service\n", 600: "0::/\n",
+		700: "0::/user.slice/user-1000.slice/session-3.scope\n", 800: "0::/system.slice\n",
+	}
+	readCgroup = func(pid int) (string, error) {
+		if c, ok := cgroups[pid]; ok {
+			return c, nil
+		}
+		return "", os.ErrNotExist
+	}
+	var asked []int
+	trackedUnit = func(pid int) string {
+		asked = append(asked, pid)
+		if pid == 8178 {
+			return "snap.lxd.daemon.service"
+		}
+		return ""
+	}
+	chain := func(pids ...int) []model.Process {
+		ps := []model.Process{{PID: 1}}
+		for _, p := range pids {
+			ps = append(ps, model.Process{PID: p})
+		}
+		return ps
+	}
+	tests := []struct {
+		name  string
+		chain []model.Process
+		unit  string
+		asked int
+	}{
+		{"lxd's dnsmasq", chain(8178, 8473, 8634), "snap.lxd.daemon.service", 3},
+		{"service main process", chain(8178), "snap.lxd.daemon.service", 1},
+		{"adopted by init", chain(8707), "", 1},
+		{"parent still in its unit", chain(500, 600), "foo.service", 1},
+		{"session scope", chain(700), "session-3.scope", 0},
+		{"slice without a unit", chain(800), "", 0},
+		{"unreadable", chain(999), "", 0},
+	}
+	for _, tt := range tests {
+		asked = nil
+		unit, manager := unitOf(tt.chain)
+		if unit != tt.unit || manager != -1 || len(asked) != tt.asked {
+			t.Errorf("%s: unitOf = %q, %d after asking %v; want %q, -1 after %d", tt.name, unit, manager, asked, tt.unit, tt.asked)
+		}
+	}
+	if !inSnapService(chain(8178, 8473)) || inSnapService(chain(500)) {
+		t.Error("inSnapService: want lxd in its snap service, foo.service not")
+	}
+}
+
+func TestInRootCgroup(t *testing.T) {
+	for data, want := range map[string]bool{
+		"0::/\n":                                   true,
+		"0::/init.scope\n":                         false,
+		"12:cpu:/\n1:name=systemd:/\n0::/\n":       true,
+		"1:name=systemd:/system.slice/a.service\n": false,
+		"": false,
+	} {
+		if got := inRootCgroup(data); got != want {
+			t.Errorf("inRootCgroup(%q) = %v, want %v", data, got, want)
+		}
+	}
+}
+
+func TestUnitFromCgroupAndJournalLogs(t *testing.T) {
+	tests := []struct {
+		cgroup, unit string
+		manager      int
+		logs         string
+	}{
+		{"0::/system.slice/cron.service\n", "cron.service", -1, "journalctl -u cron.service"},
+		{"0::/user.slice/user-1000.slice/user@1000.service/app.slice/myapp.service\n", "myapp.service", 1000, "journalctl --user -u myapp.service"},
+		{"0::/user.slice/user-1000.slice/user@1000.service\n", "user@1000.service", -1, "journalctl -u user@1000.service"},
+		{"0::/user.slice/user-1000.slice/session-3.scope\n", "session-3.scope", -1, "journalctl -u session-3.scope"},
+		{"0::/init.scope\n", "init.scope", -1, ""},
+		{"12:pids:/\n0::/\n", "", -1, ""},
+	}
+	for _, tt := range tests {
+		unit, manager := unitFromCgroup(tt.cgroup)
+		if unit != tt.unit || manager != tt.manager {
+			t.Errorf("unitFromCgroup(%q) = %q, %d; want %q, %d", tt.cgroup, unit, manager, tt.unit, tt.manager)
+		}
+		if got := journalLogs(unit, manager >= 0); got != tt.logs {
+			t.Errorf("journalLogs(%q, %v) = %q, want %q", unit, manager >= 0, got, tt.logs)
+		}
+	}
+}
+
+func TestApplyUnitProperties(t *testing.T) {
+	tests := []struct {
+		name               string
+		unit               map[string]interface{}
+		wantDesc, wantFile string
+	}{
+		{"description and unit file", map[string]interface{}{"Description": "A high performance web server", "FragmentPath": "/lib/systemd/system/nginx.service", "SourcePath": "/etc/init.d/nginx"}, "A high performance web server", "/lib/systemd/system/nginx.service"},
+		{"generated from an init script", map[string]interface{}{"Description": "LSB: web server", "SourcePath": "/etc/init.d/nginx"}, "LSB: web server", "/etc/init.d/nginx"},
+		{"no description of its own", map[string]interface{}{"Description": "nginx.service"}, "", ""},
+		{"unexpected types", map[string]interface{}{"Description": 7, "FragmentPath": []byte("x")}, "", ""},
+	}
+	for _, tt := range tests {
+		src := &model.Source{}
+		applyUnitProperties(src, "nginx.service", tt.unit)
+		if src.Description != tt.wantDesc || src.UnitFile != tt.wantFile {
+			t.Errorf("%s: description %q, unit file %q; want %q, %q", tt.name, src.Description, src.UnitFile, tt.wantDesc, tt.wantFile)
+		}
+	}
+}
+
+func TestRestartCount(t *testing.T) {
+	if got := restartCount(map[string]interface{}{"NRestarts": uint32(7)}); got != "7" {
+		t.Errorf("restartCount = %q, want 7", got)
+	}
+	if got := restartCount(map[string]interface{}{}); got != "0" {
+		t.Errorf("restartCount without the property = %q, want 0", got)
+	}
+}
+
+// Root reads another user's units through a systemd-stdio-bridge run as that
+// user. The bridge is checked here as the current user, against its own bus;
+// running it as another user is CommandAsUID's part.
+func TestBridgedUserManager(t *testing.T) {
+	path := fmt.Sprintf("/run/user/%d/bus", os.Getuid())
+	bin, err := exec.LookPath("systemd-stdio-bridge")
+	if _, statErr := os.Stat(path); statErr != nil || err != nil {
+		t.Skip("needs a user bus and systemd-stdio-bridge")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), dbusTimeout)
+	defer cancel()
+	conn, err := sd.NewConnection(func() (*dbus.Conn, error) {
+		c, err := dialBridge(ctx, exec.CommandContext(ctx, bin, "--bus-path=unix:path="+path))
+		if err != nil {
+			return nil, err
+		}
+		return c, greet(c, true)
+	})
+	if err != nil {
+		t.Fatalf("connect through the bridge: %v", err)
+	}
+	defer conn.Close()
+	props, err := conn.GetUnitPropertiesContext(ctx, "default.target")
+	if err != nil || stringProp(props, "Id") != "default.target" {
+		t.Errorf("read a unit through the bridge: %v %v", err, props["Id"])
+	}
+}
+
+// --user reads the reader's own journal, so another user's unit is named by
+// that user's ID, whoever reads it; the unit's name is one shell word.
+func TestUnitLogs(t *testing.T) {
+	defer func(f func() int) { geteuid = f }(geteuid)
+	other := "journalctl _UID=1000 _SYSTEMD_USER_UNIT=app.service + _UID=1000 USER_UNIT=app.service"
+	for _, tt := range []struct {
+		euid    int
+		unit    string
+		manager int
+		want    string
+	}{
+		{1000, "app.service", 1000, "journalctl --user -u app.service"},
+		{0, "app.service", 1000, other},
+		{1001, "app.service", 1000, other},
+		{0, "app.service", 0, "journalctl --user -u app.service"},
+		{1000, "app.service", 0, "journalctl _UID=0 _SYSTEMD_USER_UNIT=app.service + _UID=0 USER_UNIT=app.service"},
+		{1000, "cron.service", -1, "journalctl -u cron.service"},
+		{1000, "init.scope", -1, ""},
+		{1000, "init.scope", 1000, ""}, // the reader's own systemd --user
+		{1000, "init.scope", 1001, ""}, // another user's systemd --user
+		{0, "init.scope", 1001, ""},
+		{1000, "", 1001, ""},
+		{1000, `myapp@foo\x2dbar.service`, -1, `journalctl -u 'myapp@foo\x2dbar.service'`},
+		{1000, `myapp@foo\x2dbar.service`, 1000, `journalctl --user -u 'myapp@foo\x2dbar.service'`},
+		{0, `myapp@foo\x2dbar.service`, 1000, `journalctl _UID=1000 '_SYSTEMD_USER_UNIT=myapp@foo\x2dbar.service' + _UID=1000 'USER_UNIT=myapp@foo\x2dbar.service'`},
+	} {
+		geteuid = func() int { return tt.euid }
+		if got := unitLogs(tt.unit, tt.manager); got != tt.want {
+			t.Errorf("euid %d, unitLogs(%q, %d) = %q, want %q", tt.euid, tt.unit, tt.manager, got, tt.want)
+		}
+	}
+}
+
+// The user manager's private socket is used only when it is a socket the user
+// owns: not a link, another user's socket or a plain file put in its place.
+func TestOwnSocket(t *testing.T) {
+	dir := t.TempDir()
+	sock := filepath.Join(dir, "private")
+	l, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Skipf("cannot listen on a unix socket: %v", err)
+	}
+	defer func() { _ = l.Close() }()
+	me := os.Getuid()
+	if !ownSocket(sock, me) {
+		t.Errorf("ownSocket(own socket, %d) = false", me)
+	}
+	if ownSocket(sock, me+1) {
+		t.Errorf("ownSocket(own socket, %d) = true for another uid", me+1)
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(sock, link); err != nil {
+		t.Fatal(err)
+	}
+	if ownSocket(link, me) {
+		t.Error("ownSocket follows a link")
+	}
+	file := filepath.Join(dir, "file")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if ownSocket(file, me) {
+		t.Error("ownSocket accepts a plain file")
+	}
+	if ownSocket(filepath.Join(dir, "missing"), me) {
+		t.Error("ownSocket accepts a missing path")
+	}
+}
