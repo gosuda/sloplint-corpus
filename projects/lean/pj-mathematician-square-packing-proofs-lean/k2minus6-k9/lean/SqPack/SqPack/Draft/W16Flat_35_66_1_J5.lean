@@ -1,0 +1,42 @@
+import SqPack.Draft.W16Flat_35_66_1_G13
+
+import SqPack.Draft.W16Flat_35_66_1_J4
+
+set_option maxRecDepth 60000
+set_option maxHeartbeats 0
+set_option Elab.async false
+set_option profiler true
+set_option profiler.threshold 50
+
+
+open SqPack.Funded.Tree
+namespace SqPack.Funded.W16.Tree.R19Flat.K_35_66_1.J5
+
+noncomputable def parent320 : Box := ⟨18612224,18743296,34996224,35127296,131072,524288⟩
+theorem join320 : RootGood parent320 := RootGood.of_split (code := 'T') (left := J4.parent319) (right := B324.box) (by decide +kernel) J4.join319 B324.good
+
+noncomputable def parent321 : Box := ⟨18612224,18743296,34865152,35127296,131072,524288⟩
+theorem join321 : RootGood parent321 := RootGood.of_split (code := 'Y') (left := B318.box) (right := parent320) (by decide +kernel) B318.good join320
+
+noncomputable def parent322 : Box := ⟨18743296,18874368,34996224,35127296,131072,327680⟩
+theorem join322 : RootGood parent322 := RootGood.of_split (code := 'X') (left := B326.box) (right := B327.box) (by decide +kernel) B326.good B327.good
+
+noncomputable def parent323 : Box := ⟨18743296,18874368,34996224,35127296,131072,524288⟩
+theorem join323 : RootGood parent323 := RootGood.of_split (code := 'T') (left := parent322) (right := B328.box) (by decide +kernel) join322 B328.good
+
+noncomputable def parent324 : Box := ⟨18743296,18874368,34865152,35127296,131072,524288⟩
+theorem join324 : RootGood parent324 := RootGood.of_split (code := 'Y') (left := B325.box) (right := parent323) (by decide +kernel) B325.good join323
+
+noncomputable def parent325 : Box := ⟨18612224,18874368,34865152,35127296,131072,524288⟩
+theorem join325 : RootGood parent325 := RootGood.of_split (code := 'X') (left := parent321) (right := parent324) (by decide +kernel) join321 join324
+
+noncomputable def parent326 : Box := ⟨18612224,18874368,34603008,35127296,131072,524288⟩
+theorem join326 : RootGood parent326 := RootGood.of_split (code := 'Y') (left := B317.box) (right := parent325) (by decide +kernel) B317.good join325
+
+noncomputable def parent327 : Box := ⟨18350080,18874368,34603008,35127296,131072,524288⟩
+theorem join327 : RootGood parent327 := RootGood.of_split (code := 'X') (left := J4.parent315) (right := parent326) (by decide +kernel) J4.join315 join326
+
+#print axioms join327
+
+end SqPack.Funded.W16.Tree.R19Flat.K_35_66_1.J5
+

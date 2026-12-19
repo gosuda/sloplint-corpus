@@ -1,0 +1,20 @@
+import SqPack.T2.Karakus75.R20NearTenF21d.S_32_88
+import SqPack.T2.Karakus75.R20NearTenF21d.S_32_89
+import SqPack.T2.Karakus75.R20NearTenF21d.S_33_88
+import SqPack.T2.Karakus75.R20NearTenF21d.S_33_89
+
+noncomputable section
+namespace SqPack.T2.Karakus75.R20NearTenF21d.K_16_44
+open FeeTree ShearTree ShearNine
+set_option maxRecDepth 160000
+set_option maxHeartbeats 0
+theorem paid : FoldMesh.Small 10 16 44 10 1999771417 DeWinter94.Dec16.All.data := by
+  apply ShearTen.root
+  intro horizontal vertical
+  cases horizontal <;> cases vertical
+  · exact S_32_88.paid
+  · exact S_32_89.paid
+  · exact S_33_88.paid
+  · exact S_33_89.paid
+#print axioms paid
+end SqPack.T2.Karakus75.R20NearTenF21d.K_16_44

@@ -1,0 +1,18 @@
+module
+
+public import Mettapedia.Computability.PNP.FiniteCoinPostprocessingFoundationExactCore
+public import Mettapedia.Computability.PNP.FiniteCoinPostprocessingFoundationExactInjective
+public import Mettapedia.Computability.PNP.FiniteCoinPostprocessingFoundationExactObservedLeftInverse
+public import Mettapedia.Computability.PNP.FiniteCoinPostprocessingFoundationExactObservedInjective
+public import Mettapedia.Computability.PNP.FiniteCoinPostprocessingFoundationExactTolerance
+public import Mettapedia.Computability.PNP.FiniteCoinPostprocessingFoundationExactCollision
+public import Mettapedia.Computability.PNP.FiniteCoinPostprocessingFoundationBias
+public import Mettapedia.Computability.PNP.FiniteCoinPostprocessingFoundationTolerance
+
+/-!
+# P vs NP grassroots: finite-coin postprocessing foundations
+
+Compatibility umbrella for the finite-coin postprocessing library.  Exact
+preservation, signed-bias accounting, and approximate tolerance/defect bounds
+live in the sibling semantic modules.
+-/

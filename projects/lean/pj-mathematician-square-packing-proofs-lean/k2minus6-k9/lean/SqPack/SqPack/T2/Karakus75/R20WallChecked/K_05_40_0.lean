@@ -1,0 +1,76 @@
+import SqPack.T2.Karakus75.R20WallChecked.K_05_40_0.A000
+import SqPack.T2.Karakus75.R20WallChecked.K_05_40_0.A001
+import SqPack.T2.Karakus75.R20WallChecked.K_05_40_0.B000
+import SqPack.T2.Karakus75.R20WallChecked.K_05_40_0.B001
+import SqPack.T2.Karakus75.R20WallChecked.K_05_40_0.B002
+import SqPack.T2.Karakus75.R20WallChecked.K_05_40_0.State
+
+set_option linter.style.longLine false
+
+noncomputable section
+namespace SqPack.T2.Karakus75.R20WallChecked.K_05_40_0
+open FeeTree TenAtlas
+set_option maxRecDepth 160000
+set_option maxHeartbeats 0
+theorem n0311 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨20971520,64,11030004,11251848,83886080,85458944,2,3⟩ State.av026 18122964 := (L108.paid State.av026)
+theorem n0315 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨83886080,64,44120016,45007392,341835776,342360064,2,3⟩ State.av027 20644402 := (L109.paid State.av027)
+theorem n0319 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨167772160,128,88240032,90014784,684720128,685244416,4,5⟩ State.av028 21229520 := (L110.paid State.av028)
+theorem n0321 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨167772160,2048,88240032,90014784,685244416,685768704,64,65⟩ State.av028 21229520 := (L111.paid State.av028)
+theorem n0322 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨167772160,2048,88240032,90014784,685244416,685768704,65,80⟩ State.av028 21229520 := (L112.paid State.av028)
+theorem n0320 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨167772160,128,88240032,90014784,685244416,685768704,4,5⟩ State.av028 21229520 := FitPieceTen.cutT 16 (by decide) 65 n0321 n0322
+theorem n0318 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨83886080,128,44120016,45007392,342360064,342884352,4,5⟩ State.av028 21229520 := FitPieceTen.cutY 2 (by decide) 685244416 n0319 n0320
+theorem n0323 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨83886080,128,44120016,45007392,342360064,342884352,5,6⟩ State.av028 21229520 := (L113.paid State.av028)
+theorem n0317 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨83886080,64,44120016,45007392,342360064,342884352,2,3⟩ State.av028 21229520 := FitPieceTen.cutT 2 (by decide) 5 n0318 n0323
+theorem n0316 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨83886080,64,44120016,45007392,342360064,342884352,2,3⟩ State.av027 20644402 := FitPieceTen.fee F028.valid n0317
+theorem n0314 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨41943040,64,22060008,22503696,170917888,171442176,2,3⟩ State.av027 20644402 := FitPieceTen.cutY 2 (by decide) 342360064 n0315 n0316
+theorem n0324 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨41943040,64,22060008,22503696,171442176,171966464,2,3⟩ State.av027 20644402 := (L114.paid State.av027)
+theorem n0313 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨20971520,64,11030004,11251848,85458944,85983232,2,3⟩ State.av027 20644402 := FitPieceTen.cutY 2 (by decide) 171442176 n0314 n0324
+theorem n0312 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨20971520,64,11030004,11251848,85458944,85983232,2,3⟩ State.av026 18122964 := FitPieceTen.fee F027.valid n0313
+theorem n0310 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨5242880,64,2757501,2812962,20971520,21495808,2,3⟩ State.av026 18122964 := FitPieceTen.cutY 4 (by decide) 85458944 n0311 n0312
+theorem n0309 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨5242880,64,2757501,2812962,20971520,21495808,2,3⟩ State.av001 15875994 := FitPieceTen.fee F026.valid n0310
+theorem n0006 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨2621440,64,1351020,1406481,10485760,10747904,2,3⟩ State.av001 15875994 := FitPieceTen.cutX 2 (by decide) 2757501 n0007 n0309
+theorem n0005 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨2621440,64,1351020,1406481,10485760,10747904,2,3⟩ State.av000 15340306 := FitPieceTen.fee F001.valid n0006
+theorem n0326 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨2621440,64,1370652,1406481,10485760,10747904,3,4⟩ State.av000 15340306 := FitPieceTen.fee F029.valid n0327
+theorem n0325 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨2621440,64,1351020,1406481,10485760,10747904,3,4⟩ State.av000 15340306 := FitPieceTen.clip (342663/655360) ⟨2621440,64,1370652,1406481,10485760,10747904,3,4⟩ C062.ok n0326
+theorem n0004 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨2621440,32,1351020,1406481,10485760,10747904,1,2⟩ State.av000 15340306 := FitPieceTen.cutT 2 (by decide) 3 n0005 n0325
+theorem n0590 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨5242880,32,2812962,2923884,20971520,21233664,1,2⟩ State.av055 19804920 := (L206.paid State.av055)
+theorem n0594 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨10485760,64,5625924,5847768,42467328,42729472,2,3⟩ State.av056 21956406 := (L207.paid State.av056)
+theorem n0595 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨10485760,64,5625924,5847768,42467328,42729472,3,4⟩ State.av056 21956406 := (L208.paid State.av056)
+theorem n0593 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨10485760,32,5625924,5847768,42467328,42729472,1,2⟩ State.av056 21956406 := FitPieceTen.cutT 2 (by decide) 3 n0594 n0595
+theorem n0599 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨41943040,64,22503696,23391072,170917888,171180032,2,3⟩ State.av056 21956406 := (L209.paid State.av056)
+theorem n0602 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨83886080,128,45007392,46782144,342360064,342622208,4,5⟩ State.av056 21956406 := (L210.paid State.av056)
+theorem n0603 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨83886080,128,45007392,46782144,342360064,342622208,5,6⟩ State.av056 21956406 := (L211.paid State.av056)
+theorem n0601 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨83886080,64,45007392,46782144,342360064,342622208,2,3⟩ State.av056 21956406 := FitPieceTen.cutT 2 (by decide) 5 n0602 n0603
+theorem n0604 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨83886080,64,45007392,46782144,342622208,342884352,2,3⟩ State.av056 21956406 := (L212.paid State.av056)
+theorem n0600 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨41943040,64,22503696,23391072,171180032,171442176,2,3⟩ State.av056 21956406 := FitPieceTen.cutY 2 (by decide) 342622208 n0601 n0604
+theorem n0598 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨20971520,64,11251848,11695536,85458944,85721088,2,3⟩ State.av056 21956406 := FitPieceTen.cutY 2 (by decide) 171180032 n0599 n0600
+theorem n0606 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨83886080,64,45007392,46782144,341835776,342097920,3,4⟩ State.av056 21956406 := (L213.paid State.av056)
+theorem n0607 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨83886080,64,45007392,46782144,342097920,342884352,3,4⟩ State.av056 21956406 := (L214.paid State.av056)
+theorem n0605 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨20971520,64,11251848,11695536,85458944,85721088,3,4⟩ State.av056 21956406 := FitPieceTen.cutY 4 (by decide) 342097920 n0606 n0607
+theorem n0597 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨20971520,32,11251848,11695536,85458944,85721088,1,2⟩ State.av056 21956406 := FitPieceTen.cutT 2 (by decide) 3 n0598 n0605
+theorem n0608 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨20971520,32,11251848,11695536,85721088,85983232,1,2⟩ State.av056 21956406 := (L215.paid State.av056)
+theorem n0596 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨10485760,32,5625924,5847768,42729472,42991616,1,2⟩ State.av056 21956406 := FitPieceTen.cutY 2 (by decide) 85721088 n0597 n0608
+theorem n0592 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨5242880,32,2812962,2923884,21233664,21495808,1,2⟩ State.av056 21956406 := FitPieceTen.cutY 2 (by decide) 42729472 n0593 n0596
+theorem n0591 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨5242880,32,2812962,2923884,21233664,21495808,1,2⟩ State.av055 19804920 := FitPieceTen.fee F056.valid n0592
+theorem n0589 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨2621440,32,1406481,1461942,10485760,10747904,1,2⟩ State.av055 19804920 := FitPieceTen.cutY 2 (by decide) 21233664 n0590 n0591
+theorem n0588 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨2621440,32,1406481,1461942,10485760,10747904,1,2⟩ State.av000 15340306 := FitPieceTen.fee F055.valid n0589
+theorem n0003 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨1310720,32,675510,730971,5242880,5373952,1,2⟩ State.av000 15340306 := FitPieceTen.cutX 2 (by decide) 1406481 n0004 n0588
+theorem n0611 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨5242880,32,2923884,3145728,20971520,21364736,1,2⟩ State.av057 23404140 := (L216.paid State.av057)
+theorem n0615 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨41943040,64,23391072,25165824,170917888,171311104,2,3⟩ State.av057 23404140 := (L217.paid State.av057)
+theorem n0616 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨41943040,64,23391072,25165824,171311104,171442176,2,3⟩ State.av057 23404140 := (L218.paid State.av057)
+theorem n0614 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨10485760,64,5847768,6291456,42729472,42860544,2,3⟩ State.av057 23404140 := FitPieceTen.cutY 4 (by decide) 171311104 n0615 n0616
+theorem n0618 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨10485760,128,5847768,6291456,42729472,42860544,6,7⟩ State.av057 23404140 := (L219.paid State.av057)
+theorem n0619 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨10485760,128,5847768,6291456,42729472,42860544,7,8⟩ State.av057 23404140 := (L220.paid State.av057)
+theorem n0617 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨10485760,64,5847768,6291456,42729472,42860544,3,4⟩ State.av057 23404140 := FitPieceTen.cutT 2 (by decide) 7 n0618 n0619
+theorem n0613 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨10485760,32,5847768,6291456,42729472,42860544,1,2⟩ State.av057 23404140 := FitPieceTen.cutT 2 (by decide) 3 n0614 n0617
+theorem n0620 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨10485760,32,5847768,6291456,42860544,42991616,1,2⟩ State.av057 23404140 := (L221.paid State.av057)
+theorem n0612 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨5242880,32,2923884,3145728,21364736,21495808,1,2⟩ State.av057 23404140 := FitPieceTen.cutY 2 (by decide) 42860544 n0613 n0620
+theorem n0610 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨1310720,32,730971,786432,5242880,5373952,1,2⟩ State.av057 23404140 := FitPieceTen.cutY 4 (by decide) 21364736 n0611 n0612
+theorem n0609 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨1310720,32,730971,786432,5242880,5373952,1,2⟩ State.av000 15340306 := FitPieceTen.fee F057.valid n0610
+theorem n0002 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨655360,32,337755,393216,2621440,2686976,1,2⟩ State.av000 15340306 := FitPieceTen.cutX 2 (by decide) 730971 n0003 n0609
+theorem n0001 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨655360,32,337755,393216,2621440,2686976,1,2⟩ State.initial 0 := FitPieceTen.fee F000.valid n0002
+theorem n0000 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨10,32,5,6,40,41,1,2⟩ State.initial 0 := FitPieceTen.clip (337755/655360) ⟨655360,32,337755,393216,2621440,2686976,1,2⟩ C000.ok n0001
+def key : Key := ⟨5,40,0⟩
+theorem paid : FitPieceTen.Good 1999920000 Runs10.All.table ⟨10,32,5,6,40,41,1,2⟩ (R19Ten.Physical.poolAt State.seeds State.images) 0 := n0000
+#print axioms paid
+end SqPack.T2.Karakus75.R20WallChecked.K_05_40_0

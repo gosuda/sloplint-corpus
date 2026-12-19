@@ -1,0 +1,28 @@
+module
+
+public import Mettapedia.FluidDynamics.NavierStokes.NavierStokesEnergyBasic
+public import Mettapedia.FluidDynamics.NavierStokes.NavierStokesEnergyPressureSchwartzMean
+public import Mettapedia.FluidDynamics.NavierStokes.NavierStokesEnergyPressureSchwartzLinear
+public import Mettapedia.FluidDynamics.NavierStokes.NavierStokesEnergyPressureSchwartzSmooth
+public import Mettapedia.FluidDynamics.NavierStokes.NavierStokesEnergyPressureSchwartzScalar
+public import Mettapedia.FluidDynamics.NavierStokes.NavierStokesEnergyPressureSchwartzSlice
+public import Mettapedia.FluidDynamics.NavierStokes.NavierStokesEnergyInterfaces
+public import Mettapedia.FluidDynamics.NavierStokes.NavierStokesEnergyIdentities
+public import Mettapedia.FluidDynamics.NavierStokes.NavierStokesEnergySchwartzDissipationViscous
+public import Mettapedia.FluidDynamics.NavierStokes.NavierStokesEnergySchwartzDissipationConvection
+public import Mettapedia.FluidDynamics.NavierStokes.NavierStokesEnergySchwartzDissipationBounded
+public import Mettapedia.FluidDynamics.NavierStokes.NavierStokesEnergyMeaningfulSchwartzCore
+public import Mettapedia.FluidDynamics.NavierStokes.NavierStokesEnergyMeaningfulSchwartzPressures
+public import Mettapedia.FluidDynamics.NavierStokes.NavierStokesEnergyMeaningfulSchwartzAffineScalar
+public import Mettapedia.FluidDynamics.NavierStokes.NavierStokesEnergyMeaningfulSchwartzInequalities
+public import Mettapedia.FluidDynamics.NavierStokes.NavierStokesEnergyMeaningfulSchwartzDivergenceFree
+public import Mettapedia.FluidDynamics.NavierStokes.NavierStokesEnergyZero
+public import Mettapedia.FluidDynamics.NavierStokes.NavierStokesEnergyConstantCounterexamples
+
+/-!
+# Energy Identity Reductions for Concrete Navier-Stokes
+
+Compatibility umbrella for the concrete energy-inequality lane on `ℝ × ℝ^3`.
+The implementation is split into semantic modules so downstream files can import
+only the energy layer they need while the historical import path remains valid.
+-/

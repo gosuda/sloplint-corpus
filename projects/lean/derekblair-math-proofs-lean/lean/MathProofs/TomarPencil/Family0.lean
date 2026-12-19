@@ -1,0 +1,120 @@
+import MathProofs.TomarPencil.Combine
+import MathProofs.TomarPencil.Atlas
+
+/-! Finite certificates for deficit profile 1. The three search trees
+store local panels. The group tables are indexed by edge masks.
+Bridges carry entire groups to representatives. Routes identify
+all triples at those representatives with charts in the atlas. -/
+namespace TomarPencil.Tiles.Family0
+
+set_option maxRecDepth 32768
+set_option maxHeartbeats 2000000000
+set_option Elab.async false
+
+variable {P L : Type*} [DecidableEq P] [DecidableEq L] (B : Board P L)
+
+def code : Columns.TypeCode := (1573958,25168065,2550143010)
+
+def local0 : Index :=
+  .fork 1257035293391410948243584
+    (.fork 1256889735573724396259360
+      (.fork 1256335686210896739172928 (.fork 1256335686210896705945664 (.fork 1256335686210896705912960 .nil .nil) .nil) (.fork 1256335686210896739205121 .nil .nil))
+      (.fork 1256889735573724404384260 (.fork 1256889735573724396273668 .nil .nil) (.fork 1256889735573724404385793 .nil .nil)))
+    (.fork 1257368414170918351538208
+      (.fork 1257035293391410981503552 (.fork 1257035293391410948276288 .nil .nil) (.fork 1257035293391410981535745 .nil .nil))
+      (.fork 1257368414170918359663108 (.fork 1257368414170918351552516 .nil .nil) (.fork 1257368414170918359664641 .nil .nil)))
+
+theorem listed0 : Listed code 0 1 4 local0 :=
+  ⟨by decide +kernel,by decide +kernel⟩
+
+def table0 : Groups :=
+  .node 114557600 [1256335686210896705945664,1256889735573724396273668]
+    (.node 95953028 [1257035293391410948243584,1257368414170918351538208] (.node 95946000 [1257035293391410981503552,1257368414170918359663108] (.node 95945888 [1257035293391410948276288,1257368414170918351552516] .nil .nil) .nil) (.node 95953154 [1257035293391410981535745,1257368414170918359664641] .nil .nil))
+    (.node 114561156 [1256335686210896705912960,1256889735573724396259360] (.node 114557712 [1256335686210896739172928,1256889735573724404384260] .nil .nil) (.node 114561282 [1256335686210896739205121,1256889735573724404385793] .nil .nil))
+
+theorem grouped0 : grouped local0 table0 = true := by decide +kernel
+
+def local1 : Index :=
+  .fork 1247482415117503037707360
+    (.fork 1219148217276082617062532
+      (.fork 1219148216435501682660484 (.fork 1219148216433306954434570 (.fork 1219148216433306954372228 .nil .nil) .nil) (.fork 1219148216435501682722826 .nil .nil))
+      (.fork 1219148218401978228937860 (.fork 1219148217276082617124874 .nil .nil) (.fork 1219148218401978229000202 .nil .nil)))
+    (.fork 1247482415187734342931552
+      (.fork 1247482415126007609824352 (.fork 1247482415117503037751306 .nil .nil) (.fork 1247482415126007609868298 .nil .nil))
+      (.fork 1247482419550579838948448 (.fork 1247482415187734342975498 .nil .nil) (.fork 1247482419550579838992394 .nil .nil)))
+
+theorem listed1 : Listed code 1 2 2 local1 :=
+  ⟨by decide +kernel,by decide +kernel⟩
+
+def table1 : Groups :=
+  .node 17545218 [1219148217276082617124874,1247482419550579838992394]
+    (.node 4700164 [1219148216435501682722826,1247482415117503037751306] (.node 2868768 [1219148216433306954372228,1247482415126007609824352] (.node 2865156 [1219148216433306954434570,1247482415126007609868298] .nil .nil) .nil) (.node 4703776 [1219148216435501682660484,1247482415117503037707360] .nil .nil))
+    (.node 34060290 [1219148218401978229000202,1247482415187734342975498] (.node 17548816 [1219148217276082617062532,1247482419550579838948448] .nil .nil) (.node 34063888 [1219148218401978228937860,1247482415187734342931552] .nil .nil))
+
+theorem grouped1 : grouped local1 table1 = true := by decide +kernel
+
+def local2 : Index :=
+  .fork 1208944338844028590146833
+    (.fork 38373840067578840029457
+      (.fork 11805988692499818923281 (.fork 9486240955501182502161 (.fork 9486238567636804879633 .nil .nil) .nil) (.fork 11805991080364196545809 .nil .nil))
+      (.fork 40141268734141136443665 (.fork 38373841682898860185873 .nil .nil) (.fork 40141270349461156600081 .nil .nil)))
+    (.fork 1209000760220673165039889
+      (.fork 1208962749559305280734481 (.fork 1208944341231892967769361 .nil .nil) (.fork 1208962751947169658357009 .nil .nil))
+      (.fork 1209516260248420501494033 (.fork 1209000761835993185196305 .nil .nil) (.fork 1209516261863740521650449 .nil .nil)))
+
+theorem listed2 : Listed code 2 0 0 local2 :=
+  ⟨by decide +kernel,by decide +kernel⟩
+
+def table2 : Groups :=
+  .node 16787803 [1208944338844028590146833,1209000761835993185196305]
+    (.node 4200685 [1208962751947169658357009,1209516260248420501494033] (.node 2114797 [11805991080364196545809,40141268734141136443665] (.node 2107629 [1208944341231892967769361,1209000760220673165039889] .nil .nil) .nil) (.node 4211437 [9486240955501182502161,38373840067578840029457] .nil .nil))
+    (.node 33560923 [1208962749559305280734481,1209516261863740521650449] (.node 16794971 [11805988692499818923281,40141270349461156600081] .nil .nil) (.node 33571675 [9486238567636804879633,38373841682898860185873] .nil .nil))
+
+theorem grouped2 : grouped local2 table2 = true := by decide +kernel
+
+def box0 : Box := three [1257035293391410948276288,1257368414170918351552516] [1219148216435501682722826,1247482415117503037751306] [9486238567636804879633,38373841682898860185873]
+
+def routes0 : List Route := [
+  ⟨0,⟨0,3,8865215316⟩,three 29 31 15⟩,
+  ⟨1,⟨0,3,8865215316⟩,three 29 31 20⟩,
+  ⟨1,⟨0,2,8865215316⟩,three 29 31 20⟩,
+  ⟨0,⟨0,2,8865215316⟩,three 29 31 15⟩,
+  ⟨1,⟨0,1,8865215316⟩,three 29 31 20⟩,
+  ⟨0,⟨0,1,8865215316⟩,three 29 31 15⟩,
+  ⟨0,⟨0,0,8865215316⟩,three 29 31 15⟩,
+  ⟨1,⟨0,0,8865215316⟩,three 29 31 20⟩]
+
+omit [DecidableEq P] [DecidableEq L] in
+theorem reaches0 : Reaches Atlas.charts B box0 :=
+  direct (w := routes0) (by decide +kernel)
+
+def boxes : List Box := [box0]
+
+omit [DecidableEq P] [DecidableEq L] in
+theorem reached : Reached Atlas.charts B boxes := by
+  intro b hb
+  simp only [boxes,List.mem_cons,List.not_mem_nil,or_false] at hb
+  rcases hb with rfl
+  · exact reaches0 B
+
+def bridges : Table (Option Bridge) :=
+  .node 15375660799997956 (some ⟨0,⟨0,0,36093309456⟩,three [0,0] [14,14] [0,0]⟩)
+    (.node 12878597417584160 (some ⟨0,⟨0,0,36344967681⟩,three [0,0] [0,0] [27,22]⟩) (.node 12877654164748290 (some ⟨0,⟨0,0,36343984656⟩,three [22,27] [0,0] [0,0]⟩) (.node 12877639103002628 (some ⟨0,⟨0,0,36344967696⟩,three [0,0] [0,0] [0,0]⟩) .nil .nil) .nil) (.node 12878614358378000 (some ⟨0,⟨0,0,36343984641⟩,three [22,27] [0,0] [27,22]⟩) .nil .nil))
+    (.node 15376138078242336 (some ⟨0,⟨0,0,36093309441⟩,three [0,0] [14,14] [27,22]⟩) (.node 15375675847063554 (some ⟨0,⟨0,0,36092326416⟩,three [22,27] [14,14] [0,0]⟩) .nil .nil) (.node 15376155004356112 (some ⟨0,⟨0,0,36092326401⟩,three [22,27] [14,14] [27,22]⟩) .nil .nil))
+
+def groups : Fin 3 → Groups := three table0 table1 table2
+def localTables : Fin 3 → Index := three local0 local1 local2
+
+theorem completeJoin : joined boxes bridges groups = true := by decide +kernel
+
+theorem covered : Covers P L Atlas.charts code := by
+  have matchings : ∀ i, grouped (localTables i) (groups i) = true := by
+    intro i
+    fin_cases i
+    · exact grouped0
+    · exact grouped1
+    exact grouped2
+  exact combine (s := code) (by decide +kernel) reached completeJoin matchings
+    listed0 listed1 listed2
+
+end TomarPencil.Tiles.Family0

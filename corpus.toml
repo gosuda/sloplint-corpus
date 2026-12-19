@@ -5785,5 +5785,9 @@ sha256 = "9a4e0473542ae6821b67fbb99fa653ba6e2e3bbef0d75a724de4d3ff295051bc"
 
 [[part]]
 path = "manifests/002-airbnb-lottie-android-java.toml"
-sha256 = "04eff3389ca283a65cb04ae1097ed4c7313cb0b5be33effda6c519fa662eef92"
+sha256 = "e773f8853313f3b9075314a2bc2975b5e0b31200090e85b951c692bdea1f4ca7"
+
+[[part]]
+path = "manifests/003-sapientropic-h0mework-lean.toml"
+sha256 = "6380c104fa8d37526daa056c62504de5c96de7d26ae101f5194f855428bbe4e4"
 

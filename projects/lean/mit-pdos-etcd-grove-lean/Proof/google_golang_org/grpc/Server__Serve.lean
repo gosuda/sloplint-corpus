@@ -1,0 +1,70 @@
+/-
+The proof of `Spec/google_golang_org/grpc/Server__Serve.lean`: a trust-boundary axiom (phase 7 S2's
+interface, 2026-11-24; per-type stage B, B1b, to then a theorem over the trusted model
+`Server.Serve.impl := model.Serve` and its leaves' axioms, `acceptRun`, `acceptRunConns`, `respond`,
+`finishStream`, now retired). Reviewed in `notes/axiom-review/s2-interface.md`.
+-/
+module
+
+public import Spec.google_golang_org.grpc.Server__Serve
+
+@[expose] public section
+
+noncomputable section
+
+namespace Perennial
+namespace EtcdGrove
+
+open Iris Iris.BI
+
+section proof
+variable [GooseExts] [GooseSemantics] [GooseInterp]
+variable [go_gctx : GoGlobalContext]
+variable {GF : BundledGFunctors} [hG : HeapGS HasLC.hasLC GF]
+variable [sem : go.Semantics]
+
+/-- **Trust boundary**. grpc-go v1.84's `Serve(lis)` (the model's
+`Serve` → `handleRawConn` → `serveStreams` → `HandleStreams` → `handleStream` → `processRPC`) serves
+every connection accepted on `lis`, and every byte it writes on a connection to `a` meets `a`'s
+acceptor protocol (`grpcSrvPI Svc`) given that the dialer met `grpcCliPI Svc`. (2026-12-01, the
+wildcard form `grpcServeTokOn`, quepaxa-plain plan §9 axiom 10: `lis` listens at `la`, a valid
+address or a wildcard such as `"0.0.0.0:p"`, and every valid address `b` it takes, `lisAccepts la b`,
+serves `Svc`, `grpcLisAt la Svc`; the claim is then on every connection to such a `b`, which is every
+connection `lis` accepts: grpc's `Serve` serves what `lis.Accept()` returns whatever local address it
+was dialed to, which it records only in the handler's `peer.LocalAddr` and in channelz's listener
+name, never dispatching on it; Go test `examples/stdlib/grpcwild`.) A unary call of a
+method with an entry `e` runs Go's handler for it (`grpcServes`) on the request the call's deposit
+holds, with the deposit `e.spec md m Φ Ψe` at the run's incoming metadata, and the reply's `Φ m'`
+(or `Ψe d` for a handler's description `d`) is what the attempt gets back; a method without an entry
+gets `Unimplemented`. A stream of a method with a
+stream entry `e` runs Go's stream handler for it (`grpcServes`' stream clause) as `ClientConn.NewStream`'s
+axiom pairs it: both ends share the stream's names `γ`; the dispatched metadata is an attempt's; the
+client learns the dispatch `(a, md)` with each response (`streamDispIs`), and the handler is given `md`
+through its context; the handler is given its specification at its content family, and its
+responses' content converts to the entry's `dn₀ md γ`, which the client receives; messages are
+delivered in order, intact, once; a server `SendMsg` after the status may return `nil` undelivered
+(R3). A unary call of a stream's name and a stream of a unary method's name are excluded by the kind
+clauses (C3 and its mirror). One run per deposit or stream: one stream per connection, dispatched
+once; transparent retry only of a refused, undispatched first attempt; no retry policy
+(`grpcResolverAt`). A head naming no entry is written only by `Invoke`/`NewStream`, which take an
+entry. Both protocols are opaque: no program but grpc's transport reads or writes a connection to `a`
+meaningfully, which is the model's claim "both ends run the model" (`models/README.md`). Under
+`grpcRepliesFit`, or (grpc-trusted-T, T9, 2026-11-24; retired by decision B's W3) with every reply a
+handler of `Svc` can send bounded by its registered model (`grpcRepliesBounded Svc`: a reply a handler
+sends is one its reply model's `send` holds of, `grpcServes`, `grpcRunOkMd`, the stream run's `SendMsg`;
+below `grpcReplyMax` it marshals). On a machine of at most `2 ^ 30` threads (the spec's
+`ThreadBoundLe GF (2 ^ 30)`, 2026-12-03, review r14: the model's `serveWG`/`handlersWG` counters stay
+below `2 ^ 31`, `handlersWG`'s since F4 (2026-12-04) because the run contracts give a run its token
+without the top level, which backs the goroutine's unit, `InvGrpcHandlersWG.lean`;
+`notes/specs-only/ledger.md`). (pinE grpcerr, 2026-12-16, #94) The errors grpc itself hands a handler
+or a stats handler carry their dynamic types: `dec`'s and the raw stream's `RecvMsg`/`SendMsg` errors
+are of `srvStreamErrTy`'s types (`*status.Error`, `*errors.errorString`, the model's
+`connectionError`), a stream error's tree is the error alone (`streamErr`), and `stats.End`'s error is
+a `*status.Error` (`rpcEvIs`); the model's file:line are in those definitions' docstrings and in
+`notes/axiom-review/pinE-grpcerr.md`. -/
+axiom grpc.Server.Serve.wp_proof [_root_.Perennial.context.Assumptions] [_root_.Perennial.google_golang_org.grpc.Assumptions] : grpc.Server.Serve.spec (GF := GF) (hG := hG)
+
+end proof
+
+end EtcdGrove
+end Perennial

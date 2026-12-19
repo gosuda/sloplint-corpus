@@ -1,0 +1,27 @@
+import SqPack.Draft.R19Flat_22_60_1_G0
+
+
+
+set_option maxRecDepth 60000
+set_option maxHeartbeats 0
+set_option Elab.async false
+set_option profiler true
+set_option profiler.threshold 50
+
+
+namespace SqPack.Funded.Tree.R19Flat.K_22_60_1
+
+
+
+
+
+theorem top : B0.box = standardBox 17 55 0 := by decide +kernel
+
+theorem good : RootGood (standardBox 17 55 0) := top ▸ B0.good
+
+#print axioms good
+
+
+
+end SqPack.Funded.Tree.R19Flat.K_22_60_1
+

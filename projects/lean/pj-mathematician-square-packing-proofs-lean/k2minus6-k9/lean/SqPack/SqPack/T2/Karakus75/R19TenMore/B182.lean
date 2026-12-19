@@ -1,0 +1,776 @@
+import SqPack.T2.Karakus75.R19Ten.Physical
+
+noncomputable section
+set_option linter.style.longLine false
+namespace SqPack.T2.Karakus75.R19TenMore.K_40_44_2
+open FeeTree TenAtlas
+set_option maxRecDepth 160000
+set_option maxHeartbeats 0
+namespace State
+def seeds : List ℕ := [4,12,11,17,3,2,16,31,4,0,31,1,3,75,23,38,11,22,25,41,0,63,3,3,0,22,28,12,19,31,21,0,13,31,14,9,1,49,25,4,12,45,10,12,58,1,5,36,26,1,6,41,22,3,12,28,22]
+def images : List ℕ := [4,7,0,6,3,3,7,7,7,7,0,6,7,7,7,7,7,7,7,3,3,7,7,7,7,7,3,3,3,3,7,7,7,7,7,7,3,3,7,7,7,7,7,7,7,3,3,7,3,3,7,7,3,3,7,7,7,7,3,3,7,7,7,7,3,3,7,7,7]
+noncomputable def initial := R19Ten.Physical.poolAt seeds images
+def p000 : List ℕ := [0,2,2,1,2,0,1,0,1,0,1,0,0,0,0,0,1,3,0,2,2,2,0,1,1,2,1,1,0,1,0,1,0,2,1,0,0]
+noncomputable def av000 := keep p000 initial
+def p001 : List ℕ := [2,0,6,0,0,2,0,0,3,1,3,1,0]
+noncomputable def av001 := keep p001 av000
+def p002 : List ℕ := [0,4,13]
+noncomputable def av002 := keep p002 av000
+def p003 : List ℕ := [1,0,3,0,0,0,0,3,0,4,1,1,1]
+noncomputable def av003 := keep p003 av002
+def p004 : List ℕ := [5,0,6,12,1]
+noncomputable def av004 := keep p004 av002
+def p005 : List ℕ := [1,0,8,0]
+noncomputable def av005 := keep p005 av004
+def p006 : List ℕ := [14,1]
+noncomputable def av006 := keep p006 av005
+def p007 : List ℕ := [3]
+noncomputable def av007 := keep p007 av006
+def p008 : List ℕ := [3,0,0,8]
+noncomputable def av008 := keep p008 av007
+def p009 : List ℕ := [0,5,0]
+noncomputable def av009 := keep p009 av007
+def p010 : List ℕ := [0,4,2,3]
+noncomputable def av010 := keep p010 av009
+def p011 : List ℕ := [3]
+noncomputable def av011 := keep p011 av005
+def p012 : List ℕ := [13,1]
+noncomputable def av012 := keep p012 av011
+def p013 : List ℕ := [4,0]
+noncomputable def av013 := keep p013 av011
+def p014 : List ℕ := [0,1]
+noncomputable def av014 := keep p014 av013
+def p015 : List ℕ := [5,8]
+noncomputable def av015 := keep p015 av011
+def p016 : List ℕ := [3,0]
+noncomputable def av016 := keep p016 av015
+def p017 : List ℕ := [0]
+noncomputable def av017 := keep p017 av016
+def p018 : List ℕ := [1,5]
+noncomputable def av018 := keep p018 av017
+def p019 : List ℕ := [1,5,6,0]
+noncomputable def av019 := keep p019 av002
+def p020 : List ℕ := [1,3,0,0,0,9,3]
+noncomputable def av020 := keep p020 av019
+def p021 : List ℕ := [8,5]
+noncomputable def av021 := keep p021 av020
+def p022 : List ℕ := [6]
+noncomputable def av022 := keep p022 av021
+end State
+namespace L000
+def region : Geom := ⟨80,16,320,324,352,354,2,3⟩
+noncomputable def hor := R19Ten.Physical.table [(78,14811136),(1,35184104178181),(1,268304384),(1,8588886016),(1,274827576320),(1,274835964096),(1,549751619584),(1,2199006478400),(1,4397946896642),(1,17169383424),(1,62914560),(1,17592186044420)]
+noncomputable def ver := R19Ten.Physical.table [(70,781684047872),(1,546010300416),(1,1099268530176),(1,273829330944),(1,532676608),(1,140465832198661),(1,264372224),(1,34292629504),(1,2198838707200),(1,1098454663360),(1,273846108160),(1,64)]
+set_option profiler true in
+theorem paid (avail : List Desc) : PieceTen.Good Runs10.All.table region avail 19395782 := PieceTen.leaf _ _ _ _ 1000000000 988012033 154376880 hor ver (by decide +kernel)
+end L000
+namespace L001
+def region : Geom := ⟨80,16,324,328,352,354,2,3⟩
+noncomputable def hor := R19Ten.Physical.table [(78,14811136),(1,140737220444677),(1,268042240),(1,17151557632),(1,274827576320),(1,274835964096),(1,549751619584),(1,2197932736576),(1,4397678461186),(1,17169383424),(1,62914560),(1,21990232555523)]
+noncomputable def ver := R19Ten.Physical.table [(70,17179869184),(1,545469235200),(1,1099268530176),(1,273829330944),(1,1069547520),(1,140465832198661),(1,264372224),(1,34292629504),(1,2198838707200),(1,1098454663360),(1,547616718848),(1,120846286912)]
+set_option profiler true in
+theorem paid (avail : List Desc) : PieceTen.Good Runs10.All.table region avail 19395782 := PieceTen.leaf _ _ _ _ 1000000000 988012033 154376880 hor ver (by decide +kernel)
+end L001
+namespace L002
+def region : Geom := ⟨80,32,320,324,354,356,4,5⟩
+noncomputable def hor := R19Ten.Physical.table [(78,2228224),(1,35184104178181),(1,268304384),(1,8588886016),(1,274827576320),(1,274835964096),(1,549751619584),(1,2197932736576),(1,4397678461186),(1,34349252608),(1,62914560),(1,58278411241476)]
+noncomputable def ver := R19Ten.Physical.table [(70,781684047872),(1,546010300416),(1,1099268530176),(1,273829330944),(1,1069547520),(1,140465832198661),(1,264372224),(1,34292629504),(1,2198838707200),(1,1098454663360),(1,548728209408),(1,553648192)]
+set_option profiler true in
+theorem paid (avail : List Desc) : PieceTen.Good Runs10.All.table region avail 19395782 := PieceTen.leaf _ _ _ _ 1000000000 990256578 139254831 hor ver (by decide +kernel)
+end L002
+namespace L003
+def region : Geom := ⟨80,32,320,324,354,356,5,6⟩
+noncomputable def hor := R19Ten.Physical.table [(78,2228224),(1,17591918133765),(1,268042240),(1,8588886016),(1,274827576320),(1,274835964096),(1,274873712640),(1,2197932736576),(1,4397946896642),(1,17169383424),(1,63963136),(1,139642273794068)]
+noncomputable def ver := R19Ten.Physical.table [(70,816043786240),(1,546006106112),(1,1099268530176),(1,273829330944),(1,1069547520),(1,140465832198661),(1,264372224),(1,34292629504),(1,2198838707200),(1,1098454663360),(1,272738811904),(1,64)]
+set_option profiler true in
+theorem paid (avail : List Desc) : PieceTen.Good Runs10.All.table region avail 19395782 := PieceTen.leaf _ _ _ _ 1000000000 985548890 169391215 hor ver (by decide +kernel)
+end L003
+namespace L004
+def region : Geom := ⟨80,16,324,328,354,356,2,3⟩
+noncomputable def hor := R19Ten.Physical.table [(78,10616832),(1,17591918133765),(1,268042240),(1,17151557632),(1,274827576320),(1,549713871040),(1,549751619584),(1,2197932736576),(1,4397678461186),(1,34349252608),(1,264241152),(1,58278413336580)]
+noncomputable def ver := R19Ten.Physical.table [(72,545469235200),(1,1099268530176),(1,273829330944),(1,1069547520),(1,140465832198661),(1,264372224),(1,34292629504),(1,2198838707200),(1,1098454663360),(1,1097410281472),(1,120846286912)]
+set_option profiler true in
+theorem paid (avail : List Desc) : PieceTen.Good Runs10.All.table region avail 19395782 := PieceTen.leaf _ _ _ _ 1000000000 988012033 154376880 hor ver (by decide +kernel)
+end L004
+namespace L005
+def region : Geom := ⟨80,16,320,324,352,354,3,4⟩
+noncomputable def hor := R19Ten.Physical.table [(78,14811136),(1,17591918133765),(1,268304384),(1,8588886016),(1,274827576320),(1,274835964096),(1,549751619584),(1,2197932736576),(1,4397946896642),(1,17169383424),(1,62914560),(1,69273529616407)]
+noncomputable def ver := R19Ten.Physical.table [(70,1090921693184),(1,546010300416),(1,1099268530176),(1,273829330944),(1,1069547520),(1,140465832198661),(1,264372224),(1,34292629504),(1,2198838707200),(1,548698849472),(1,272738811904),(1,17767071808)]
+set_option profiler true in
+theorem paid (avail : List Desc) : PieceTen.Good Runs10.All.table region avail 19395782 := PieceTen.leaf _ _ _ _ 1000000000 976900017 213696878 hor ver (by decide +kernel)
+end L005
+namespace L006
+def region : Geom := ⟨160,16,640,644,708,712,3,4⟩
+noncomputable def hor := R19Ten.Physical.table [(78,2228224),(1,4397778600453),(1,268304384),(1,8588886016),(1,274827576320),(1,274835964096),(1,549751619584),(1,2199006478400),(1,4397946896642),(1,17170432000),(1,66060288),(1,69273529616407)]
+noncomputable def ver := R19Ten.Physical.table [(68,77348208640),(1,1090921693184),(1,548426219520),(1,1099268530176),(1,548707237888),(1,1069547520),(1,140465832198661),(1,264372224),(1,34292629504),(1,2188101288960),(1,1098454663360),(1,547616718848),(1,587202624)]
+set_option profiler true in
+theorem paid (avail : List Desc) : PieceTen.Good Runs10.All.table region avail 19395782 := PieceTen.leaf _ _ _ _ 1000000000 976900017 213696878 hor ver (by decide +kernel)
+end L006
+namespace L007
+def region : Geom := ⟨160,16,644,648,708,712,3,4⟩
+noncomputable def hor := R19Ten.Physical.table [(78,2228224),(1,17591918133765),(1,268042240),(1,17178820608),(1,274827576320),(1,274835964096),(1,549751619584),(1,2197932736576),(1,4397946896642),(1,17169383424),(1,66060288),(1,139642273794071)]
+noncomputable def ver := R19Ten.Physical.table [(70,1056561954816),(1,545469235200),(1,1099268530176),(1,548707237888),(1,1069547520),(1,140465832198661),(1,264372224),(1,34292629504),(1,2198838707200),(1,1098454663360),(1,547616718848),(1,52126810176)]
+set_option profiler true in
+theorem paid (avail : List Desc) : PieceTen.Good Runs10.All.table region avail 19395782 := PieceTen.leaf _ _ _ _ 1000000000 976900017 213696878 hor ver (by decide +kernel)
+end L007
+namespace L008
+def region : Geom := ⟨40,16,162,164,176,178,3,4⟩
+noncomputable def hor := R19Ten.Physical.table [(78,12582912),(1,17591918133765),(1,268042240),(1,17151557632),(1,274827576320),(1,549713871040),(1,549751619584),(1,2197932736576),(1,4397946896642),(1,34349252608),(1,62914560),(1,139642273794071)]
+noncomputable def ver := R19Ten.Physical.table [(70,644245094400),(1,270591328256),(1,1098194788352),(1,273829330944),(1,532676608),(1,140465832198661),(1,266469376),(1,34292629504),(1,2198838707200),(1,1098454663360),(1,547650273280),(1,258285240384),(1,8589934850)]
+set_option profiler true in
+theorem paid (avail : List Desc) : PieceTen.Good Runs10.All.table region avail 19395782 := PieceTen.leaf _ _ _ _ 1000000000 976900017 213696878 hor ver (by decide +kernel)
+end L008
+namespace L009
+def region : Geom := ⟨160,16,640,644,712,716,2,3⟩
+noncomputable def hor := R19Ten.Physical.table [(78,2228224),(1,4397778600453),(1,268304384),(1,8588886016),(1,274827576320),(1,274835964096),(1,549751619584),(1,2199006478400),(1,4397946896642),(1,17169383424),(1,66584576),(1,139642273794071)]
+noncomputable def ver := R19Ten.Physical.table [(70,1090921693184),(1,1098182033408),(1,1098194788352),(1,548707237888),(1,1069547520),(1,140465832198661),(1,264372224),(1,34292629504),(1,2188101288960),(1,1098454663360),(1,547616718848),(1,50331712)]
+set_option profiler true in
+theorem paid (avail : List Desc) : PieceTen.Good Runs10.All.table region avail 20666756 := PieceTen.leaf _ _ _ _ 1000000000 988012033 154376880 hor ver (by decide +kernel)
+end L009
+namespace L010
+def region : Geom := ⟨160,16,644,648,712,716,2,3⟩
+noncomputable def hor := R19Ten.Physical.table [(78,2228224),(1,4397778600453),(1,268304384),(1,8588886016),(1,274827576320),(1,274835964096),(1,549751619584),(1,2197932736576),(1,4397678461186),(1,17169383424),(1,66584576),(1,139642273794071)]
+noncomputable def ver := R19Ten.Physical.table [(70,25769803776),(1,1095766114304),(1,1098194788352),(1,548707237888),(1,1069547520),(1,140465832198661),(1,264372224),(1,34292629504),(1,2188101288960),(1,1098454663360),(1,547616718848),(1,587202624)]
+set_option profiler true in
+theorem paid (avail : List Desc) : PieceTen.Good Runs10.All.table region avail 20666756 := PieceTen.leaf _ _ _ _ 1000000000 988012033 154376880 hor ver (by decide +kernel)
+end L010
+namespace L011
+def region : Geom := ⟨160,16,640,644,712,716,3,4⟩
+noncomputable def hor := R19Ten.Physical.table [(78,2228224),(1,1099243717125),(1,268304384),(1,8588886016),(1,274827576320),(1,274835964096),(1,549751619584),(1,2199006478400),(1,4397946896642),(1,17169383424),(1,66060288),(1,69273529616407)]
+noncomputable def ver := R19Ten.Physical.table [(68,94528077824),(1,1090921693184),(1,546010300416),(1,1099268530176),(1,548707237888),(1,1069547520),(1,140465832198661),(1,264372224),(1,34225520640),(1,2188101288960),(1,1098454663360),(1,547616718848),(1,33554496)]
+set_option profiler true in
+theorem paid (avail : List Desc) : PieceTen.Good Runs10.All.table region avail 20666756 := PieceTen.leaf _ _ _ _ 1000000000 976900017 213696878 hor ver (by decide +kernel)
+end L011
+namespace L012
+def region : Geom := ⟨160,16,644,648,712,716,3,4⟩
+noncomputable def hor := R19Ten.Physical.table [(78,2228224),(1,1099243717125),(1,268042240),(1,17178820608),(1,274827576320),(1,274835964096),(1,549751619584),(1,2199006478400),(1,4397946896642),(1,17169383424),(1,66060288),(1,139642273794071)]
+noncomputable def ver := R19Ten.Physical.table [(70,919123001344),(1,545469235200),(1,1099268530176),(1,548707237888),(1,1069547520),(1,140465832198661),(1,264372224),(1,34292629504),(1,2188101288960),(1,1098454663360),(1,547616718848),(1,52110032960)]
+set_option profiler true in
+theorem paid (avail : List Desc) : PieceTen.Good Runs10.All.table region avail 20666756 := PieceTen.leaf _ _ _ _ 1000000000 976900017 213696878 hor ver (by decide +kernel)
+end L012
+namespace L013
+def region : Geom := ⟨80,32,324,328,356,358,4,5⟩
+noncomputable def hor := R19Ten.Physical.table [(80,8795825111557),(1,268042240),(1,17151557632),(1,274827576320),(1,274835964096),(1,549751619584),(1,2197932736576),(1,4397678461186),(1,34349252608),(1,200802304),(1,139642273794071)]
+noncomputable def ver := R19Ten.Physical.table [(70,17179869184),(1,1086635114496),(1,1098194788352),(1,548707237888),(1,1069547520),(1,140465832198661),(1,264372224),(1,34292629504),(1,2188101288960),(1,1098454663360),(1,547616718848),(1,120846286912)]
+set_option profiler true in
+theorem paid (avail : List Desc) : PieceTen.Good Runs10.All.table region avail 20666756 := PieceTen.leaf _ _ _ _ 1000000000 990256578 139254831 hor ver (by decide +kernel)
+end L013
+namespace L014
+def region : Geom := ⟨80,32,324,328,356,358,5,6⟩
+noncomputable def hor := R19Ten.Physical.table [(78,2228224),(1,4397778600453),(1,268304384),(1,8580497408),(1,274827576320),(1,274835964096),(1,549751619584),(1,2197932736576),(1,4397678461186),(1,34349252608),(1,66060288),(1,139642273794071)]
+noncomputable def ver := R19Ten.Physical.table [(70,17179869184),(1,545469235200),(1,1099268530176),(1,548707237888),(1,1069547520),(1,140465832198661),(1,264372224),(1,34292629504),(1,2198838707200),(1,1098454663360),(1,547616718848),(1,172385894464)]
+set_option profiler true in
+theorem paid (avail : List Desc) : PieceTen.Good Runs10.All.table region avail 20666756 := PieceTen.leaf _ _ _ _ 1000000000 985548890 169391215 hor ver (by decide +kernel)
+end L014
+namespace L015
+def region : Geom := ⟨160,16,648,652,712,716,3,4⟩
+noncomputable def hor := R19Ten.Physical.table [(78,2228224),(1,4397778600453),(1,268042240),(1,17151557632),(1,274827576320),(1,274835964096),(1,549751619584),(1,2197932736576),(1,4397946896642),(1,17169383424),(1,66060288),(1,139642273794071)]
+noncomputable def ver := R19Ten.Physical.table [(70,644245094400),(1,545469235200),(1,1099268530176),(1,548707237888),(1,1069547520),(1,140465832198661),(1,264372224),(1,34292629504),(1,2188101288960),(1,1098454663360),(1,547616718848),(1,258285240384)]
+set_option profiler true in
+theorem paid (avail : List Desc) : PieceTen.Good Runs10.All.table region avail 20666756 := PieceTen.leaf _ _ _ _ 1000000000 976900017 213696878 hor ver (by decide +kernel)
+end L015
+namespace L016
+def region : Geom := ⟨160,16,652,656,712,716,3,4⟩
+noncomputable def hor := R19Ten.Physical.table [(80,4135785595397),(1,268042240),(1,17151557632),(1,274827576320),(1,549713871040),(1,549751619584),(1,2197932736576),(1,4397678461186),(1,34349252608),(1,66060288),(1,139642273794071)]
+noncomputable def ver := R19Ten.Physical.table [(70,85899345920),(1,545469235200),(1,1097926352896),(1,548707237888),(1,1069547520),(1,140465832198661),(1,264372224),(1,34292629504),(1,2188101288960),(1,1098454663360),(1,1097372532736),(1,2182430588992),(1,258)]
+set_option profiler true in
+theorem paid (avail : List Desc) : PieceTen.Good Runs10.All.table region avail 20666756 := PieceTen.leaf _ _ _ _ 1000000000 976900017 213696878 hor ver (by decide +kernel)
+end L016
+namespace L017
+def region : Geom := ⟨160,16,640,644,716,720,2,3⟩
+noncomputable def hor := R19Ten.Physical.table [(80,274609996293),(1,268304384),(1,8588886016),(1,274827576320),(1,274835964096),(1,549751619584),(1,2199006478400),(1,4397946896642),(1,17169383424),(1,66584576),(1,139642273794071)]
+noncomputable def ver := R19Ten.Physical.table [(70,2156073582592),(1,1095766114304),(1,1098194788352),(1,548707237888),(1,1069547520),(1,140465832198661),(1,264372224),(1,34225520640),(1,2188101288960),(1,1098454663360),(1,547616718848),(1,536870976)]
+set_option profiler true in
+theorem paid (avail : List Desc) : PieceTen.Good Runs10.All.table region avail 17308966 := PieceTen.leaf _ _ _ _ 1000000000 988012033 154376880 hor ver (by decide +kernel)
+end L017
+namespace L018
+def region : Geom := ⟨160,16,644,648,716,720,2,3⟩
+noncomputable def hor := R19Ten.Physical.table [(80,824365810181),(1,268304384),(1,8588886016),(1,274827576320),(1,274835964096),(1,549751619584),(1,2199006478400),(1,4397946896642),(1,17169383424),(1,66584576),(1,139642273794071)]
+noncomputable def ver := R19Ten.Physical.table [(70,678604832768),(1,1095766114304),(1,1098194788352),(1,548707237888),(1,1069547520),(1,140465832198661),(1,260046848),(1,34225520640),(1,2188101288960),(1,1098454663360),(1,547616718848),(1,587202624)]
+set_option profiler true in
+theorem paid (avail : List Desc) : PieceTen.Good Runs10.All.table region avail 17308966 := PieceTen.leaf _ _ _ _ 1000000000 988012033 154376880 hor ver (by decide +kernel)
+end L018
+namespace L019
+def region : Geom := ⟨160,32,640,644,716,720,6,7⟩
+noncomputable def hor := R19Ten.Physical.table [(78,2228224),(1,274609996293),(1,268304384),(1,8588886016),(1,274827576320),(1,274835964096),(1,549751619584),(1,2199006478400),(1,4397946896642),(1,17169383424),(1,66584576),(1,69273529616407)]
+noncomputable def ver := R19Ten.Physical.table [(70,1090921693184),(1,1095766114304),(1,1098194788352),(1,548707237888),(1,1069547520),(1,140465832198661),(1,264372224),(1,34225520640),(1,2188101288960),(1,1098454663360),(1,547616718848)]
+set_option profiler true in
+theorem paid (avail : List Desc) : PieceTen.Good Runs10.All.table region avail 20277376 := PieceTen.leaf _ _ _ _ 1000000000 979987319 199059924 hor ver (by decide +kernel)
+end L019
+namespace L020
+def region : Geom := ⟨320,32,1280,1288,1432,1436,7,8⟩
+noncomputable def hor := R19Ten.Physical.table [(78,2228224),(1,1099243717125),(1,268304384),(1,8588886016),(1,274827576320),(1,274835964096),(1,549751619584),(1,2199006478400),(1,4397946896642),(1,17169383424),(1,66584576),(1,69275677100055)]
+noncomputable def ver := R19Ten.Physical.table [(68,94528077824),(1,1090921693184),(1,1095766114304),(1,1099268530176),(1,548707237888),(1,1069547520),(1,140465832198661),(1,264372224),(1,34225520640),(1,2188101288960),(1,1098454663360),(1,547616718848),(1,33554496)]
+set_option profiler true in
+theorem paid (avail : List Desc) : PieceTen.Good Runs10.All.table region avail 22236936 := PieceTen.leaf _ _ _ _ 1000000000 973616310 228191322 hor ver (by decide +kernel)
+end L020
+namespace L021
+def region : Geom := ⟨640,32,2560,2568,2872,2880,7,8⟩
+noncomputable def hor := R19Ten.Physical.table [(78,2228224),(1,549487903237),(1,134086656),(1,8588886016),(1,274827576320),(1,274835964096),(1,549751619584),(1,2199006478400),(1,4397946896642),(1,17169383424),(1,66584576),(1,69275677100055)]
+noncomputable def ver := R19Ten.Physical.table [(68,94528077824),(1,1090921693184),(1,1095766114304),(1,1099268530176),(1,548707237888),(1,1069547520),(1,140465832198661),(1,264372224),(1,34225520640),(1,2188101288960),(1,1098454663360),(1,547616718848),(1,33554496)]
+set_option profiler true in
+theorem paid (avail : List Desc) : PieceTen.Good Runs10.All.table region avail 22865714 := PieceTen.leaf _ _ _ _ 1000000000 973616310 228191322 hor ver (by decide +kernel)
+end L021
+namespace L022
+def region : Geom := ⟨640,32,2568,2576,2872,2880,7,8⟩
+noncomputable def hor := R19Ten.Physical.table [(78,2228224),(1,274609996293),(1,133824512),(1,8588886016),(1,274827576320),(1,274835964096),(1,549751619584),(1,2199006478400),(1,4397946896642),(1,17169383424),(1,66060288),(1,139644421277719)]
+noncomputable def ver := R19Ten.Physical.table [(70,1090921693184),(1,545469235200),(1,1099268530176),(1,548707237888),(1,1069547520),(1,140465832198661),(1,260177920),(1,34225520640),(1,2188101288960),(1,1098454663360),(1,547616718848),(1,51573162048)]
+set_option profiler true in
+theorem paid (avail : List Desc) : PieceTen.Good Runs10.All.table region avail 21665298 := PieceTen.leaf _ _ _ _ 1000000000 973616310 228191322 hor ver (by decide +kernel)
+end L022
+namespace L023
+def region : Geom := ⟨320,32,1288,1292,1432,1440,6,7⟩
+noncomputable def hor := R19Ten.Physical.table [(80,274609996293),(1,268042240),(1,17178820608),(1,274827576320),(1,274835964096),(1,549751619584),(1,2197932736576),(1,4397946896642),(1,17169383424),(1,66584576),(1,139642273794071)]
+noncomputable def ver := R19Ten.Physical.table [(70,919123001344),(1,1095225049088),(1,1098194788352),(1,548707237888),(1,1069547520),(1,140465832198661),(1,260046848),(1,34225520640),(1,2188101288960),(1,1098454663360),(1,547616718848),(1,51573162048)]
+set_option profiler true in
+theorem paid (avail : List Desc) : PieceTen.Good Runs10.All.table region avail 20482310 := PieceTen.leaf _ _ _ _ 1000000000 979987319 199059924 hor ver (by decide +kernel)
+end L023
+namespace L024
+def region : Geom := ⟨640,32,2576,2584,2864,2872,7,8⟩
+noncomputable def hor := R19Ten.Physical.table [(78,2228224),(1,1099243717125),(1,268042240),(1,17178820608),(1,274827576320),(1,274835964096),(1,549751619584),(1,2197932736576),(1,4397946896642),(1,17169383424),(1,66584576),(1,139642273794071)]
+noncomputable def ver := R19Ten.Physical.table [(70,1056561954816),(1,1095225049088),(1,1098194788352),(1,548707237888),(1,1069547520),(1,140465832198661),(1,264372224),(1,34225520640),(1,2188101288960),(1,1098454663360),(1,547616718848),(1,52126810176)]
+set_option profiler true in
+theorem paid (avail : List Desc) : PieceTen.Good Runs10.All.table region avail 20265924 := PieceTen.leaf _ _ _ _ 1000000000 973616310 228191322 hor ver (by decide +kernel)
+end L024
+namespace L025
+def region : Geom := ⟨640,32,2576,2584,2872,2880,7,8⟩
+noncomputable def hor := R19Ten.Physical.table [(80,274609996293),(1,268042240),(1,17178820608),(1,274827576320),(1,274835964096),(1,549751619584),(1,2197932736576),(1,4397946896642),(1,17169383424),(1,66584576),(1,139644421277719)]
+noncomputable def ver := R19Ten.Physical.table [(70,1056561954816),(1,1095225049088),(1,1098194788352),(1,548707237888),(1,1069547520),(1,140465832198661),(1,260046848),(1,34225520640),(1,2188101288960),(1,1098454663360),(1,547616718848),(1,51573162048)]
+set_option profiler true in
+theorem paid (avail : List Desc) : PieceTen.Good Runs10.All.table region avail 21513702 := PieceTen.leaf _ _ _ _ 1000000000 973616310 228191322 hor ver (by decide +kernel)
+end L025
+namespace L026
+def region : Geom := ⟨320,32,1292,1296,1432,1440,6,7⟩
+noncomputable def hor := R19Ten.Physical.table [(78,2097152),(1,274609996293),(1,268042240),(1,17178820608),(1,274827576320),(1,274835964096),(1,549751619584),(1,2197932736576),(1,4397946896642),(1,17169383424),(1,66060288),(1,139642273794071)]
+noncomputable def ver := R19Ten.Physical.table [(70,644245094400),(1,545469235200),(1,1098194788352),(1,548707237888),(1,1069547520),(1,140465832198661),(1,264241152),(1,34225520640),(1,2188101288960),(1,1098454663360),(1,547616718848),(1,51573162048)]
+set_option profiler true in
+theorem paid (avail : List Desc) : PieceTen.Good Runs10.All.table region avail 20053720 := PieceTen.leaf _ _ _ _ 1000000000 979987319 199059924 hor ver (by decide +kernel)
+end L026
+namespace L027
+def region : Geom := ⟨640,32,2584,2592,2864,2872,7,8⟩
+noncomputable def hor := R19Ten.Physical.table [(78,2228224),(1,1099243717125),(1,268042240),(1,17151557632),(1,274827576320),(1,274835964096),(1,549751619584),(1,2197932736576),(1,4397946896642),(1,17169383424),(1,66060288),(1,139642273794071)]
+noncomputable def ver := R19Ten.Physical.table [(70,919123001344),(1,545469235200),(1,1099268530176),(1,548707237888),(1,1069547520),(1,140465832198661),(1,264372224),(1,34225520640),(1,2188101288960),(1,1098454663360),(1,547616718848),(1,120292638784)]
+set_option profiler true in
+theorem paid (avail : List Desc) : PieceTen.Good Runs10.All.table region avail 20866122 := PieceTen.leaf _ _ _ _ 1000000000 973616310 228191322 hor ver (by decide +kernel)
+end L027
+namespace L028
+def region : Geom := ⟨1280,32,5168,5184,5744,5752,7,8⟩
+noncomputable def hor := R19Ten.Physical.table [(78,2228224),(1,1099243717125),(1,268042240),(1,17178820608),(1,274827576320),(1,274835964096),(1,549751619584),(1,2199006478400),(1,4397946896642),(1,17169383424),(1,66060288),(1,139642273794071),(1,16777216)]
+noncomputable def ver := R19Ten.Physical.table [(70,678604832768),(1,545469235200),(1,1099268530176),(1,548707237888),(1,1069547520),(1,140465832198661),(1,264372224),(1,34225520640),(1,2188101288960),(1,1098454663360),(1,547616718848),(1,257731592256)]
+set_option profiler true in
+theorem paid (avail : List Desc) : PieceTen.Good Runs10.All.table region avail 21495232 := PieceTen.leaf _ _ _ _ 1000000000 973616310 228191322 hor ver (by decide +kernel)
+end L028
+namespace L029
+def region : Geom := ⟨1280,32,5168,5184,5752,5760,7,8⟩
+noncomputable def hor := R19Ten.Physical.table [(78,131072),(1,274609996293),(1,268042240),(1,17178820608),(1,274827576320),(1,274835964096),(1,549751619584),(1,2197932736576),(1,4397946896642),(1,17169383424),(1,66584576),(1,139642273794071)]
+noncomputable def ver := R19Ten.Physical.table [(70,919123001344),(1,1095225049088),(1,1098194788352),(1,548707237888),(1,1069547520),(1,140465832198661),(1,260046848),(1,34225520640),(1,2188101288960),(1,1098454663360),(1,547616718848),(1,189012115520)]
+set_option profiler true in
+theorem paid (avail : List Desc) : PieceTen.Good Runs10.All.table region avail 22583414 := PieceTen.leaf _ _ _ _ 1000000000 973616310 228191322 hor ver (by decide +kernel)
+end L029
+namespace L030
+def region : Geom := ⟨80,16,324,328,358,360,2,3⟩
+noncomputable def hor := R19Ten.Physical.table [(80,1099243717125),(1,268042240),(1,17151557632),(1,274827576320),(1,274835964096),(1,549751619584),(1,2197932736576),(1,4397678461186),(1,34349252608),(1,66584576),(1,139642273794071)]
+noncomputable def ver := R19Ten.Physical.table [(70,17179869184),(1,1095225049088),(1,1098194788352),(1,548707237888),(1,1069547520),(1,140465832198661),(1,260046848),(1,34225520640),(1,2188101288960),(1,1098454663360),(1,547616718848),(1,189565763648)]
+set_option profiler true in
+theorem paid (avail : List Desc) : PieceTen.Good Runs10.All.table region avail 17287354 := PieceTen.leaf _ _ _ _ 1000000000 988012033 154376880 hor ver (by decide +kernel)
+end L030
+namespace L031
+def region : Geom := ⟨160,16,648,652,716,720,3,4⟩
+noncomputable def hor := R19Ten.Physical.table [(78,131072),(1,1099243717125),(1,268042240),(1,17151557632),(1,274827576320),(1,274835964096),(1,549751619584),(1,2197932736576),(1,4397678461186),(1,34349252608),(1,66060288),(1,139642273794071),(1,50331648)]
+noncomputable def ver := R19Ten.Physical.table [(70,644245094400),(1,545469235200),(1,1098194788352),(1,548707237888),(1,1069547520),(1,140465832198661),(1,264372224),(1,34225520640),(1,2188101288960),(1,1098454663360),(1,547616718848),(1,257731592256)]
+set_option profiler true in
+theorem paid (avail : List Desc) : PieceTen.Good Runs10.All.table region avail 19827340 := PieceTen.leaf _ _ _ _ 1000000000 976900017 213696878 hor ver (by decide +kernel)
+end L031
+namespace L032
+def region : Geom := ⟨160,32,652,656,716,720,6,7⟩
+noncomputable def hor := R19Ten.Physical.table [(80,1099243717125),(1,268042240),(1,17151557632),(1,274827576320),(1,549445435584),(1,549751619584),(1,2197932736576),(1,4397678461186),(1,34349252608),(1,267911168),(1,280379762149399)]
+noncomputable def ver := R19Ten.Physical.table [(72,1086635114496),(1,1098194788352),(1,548707237888),(1,1069547520),(1,140465832198661),(1,264372224),(1,34225520640),(1,2188101288960),(1,1098454663360),(1,1097372532736),(1,2182430588992)]
+set_option profiler true in
+theorem paid (avail : List Desc) : PieceTen.Good Runs10.All.table region avail 20775130 := PieceTen.leaf _ _ _ _ 1000000000 979987319 199059924 hor ver (by decide +kernel)
+end L032
+namespace L033
+def region : Geom := ⟨320,32,1304,1308,1432,1440,7,8⟩
+noncomputable def hor := R19Ten.Physical.table [(80,1099243717125),(1,268042240),(1,17151557632),(1,274827576320),(1,549713871040),(1,549751619584),(1,2197932736576),(1,4397678461186),(1,34349252608),(1,267386880),(1,139642273794071),(1,50331648)]
+noncomputable def ver := R19Ten.Physical.table [(70,644245094400),(1,545469235200),(1,1098194788352),(1,548707237888),(1,1069547520),(1,140465832198661),(1,264372224),(1,34225520640),(1,2188101288960),(1,1098454663360),(1,1097372532736),(1,2181876940864)]
+set_option profiler true in
+theorem paid (avail : List Desc) : PieceTen.Good Runs10.All.table region avail 21122614 := PieceTen.leaf _ _ _ _ 1000000000 973616310 228191322 hor ver (by decide +kernel)
+end L033
+namespace L034
+def region : Geom := ⟨320,32,1308,1312,1432,1440,7,8⟩
+noncomputable def hor := R19Ten.Physical.table [(80,837250712069),(1,268042240),(1,17151557632),(1,274827576320),(1,549445435584),(1,549751619584),(1,2197932736576),(1,4397678461186),(1,34349252608),(1,267386880),(1,139642273794071),(1,50331648)]
+noncomputable def ver := R19Ten.Physical.table [(70,25769803776),(1,536879300608),(1,1096047304704),(1,548707237888),(1,1069547520),(1,140465832198661),(1,264372224),(1,34225520640),(1,2188101288960),(1,1098454663360),(1,1097372532736),(1,2181876940864)]
+set_option profiler true in
+theorem paid (avail : List Desc) : PieceTen.Good Runs10.All.table region avail 21122614 := PieceTen.leaf _ _ _ _ 1000000000 973616310 228191322 hor ver (by decide +kernel)
+end L034
+namespace G000
+set_option profiler true in
+theorem all : (PieceTen.feeOK ⟨10,8,40,41,44,45,1,2⟩ (388057/400000) (992277877/1000000000) (248069469/250000000) State.p000 State.initial 0 13745264 = true) ∧ (PieceTen.feeOK ⟨20,8,80,82,88,89,1,2⟩ (388057/400000) (992277877/1000000000) (248069469/250000000) State.p001 State.av000 13745264 19395782 = true) ∧ (PieceTen.feeOK ⟨20,8,80,82,89,90,1,2⟩ (388057/400000) (992277877/1000000000) (248069469/250000000) State.p002 State.av000 13745264 15462914 = true) ∧ (PieceTen.feeOK ⟨40,8,160,164,178,179,1,2⟩ (388057/400000) (992277877/1000000000) (248069469/250000000) State.p003 State.av002 15462914 20666756 = true) ∧ (PieceTen.feeOK ⟨80,8,320,324,358,360,1,2⟩ (388057/400000) (992277877/1000000000) (248069469/250000000) State.p004 State.av002 15462914 17308966 = true) ∧ (PieceTen.feeOK ⟨80,16,320,324,358,360,3,4⟩ (388057/400000) (982872187/1000000000) (491436093/500000000) State.p005 State.av004 17308966 19308682 = true) ∧ (PieceTen.feeOK ⟨160,16,640,644,716,720,3,4⟩ (388057/400000) (982872187/1000000000) (491436093/500000000) State.p006 State.av005 19308682 20277376 = true) ∧ (PieceTen.feeOK ⟨160,32,640,644,716,720,7,8⟩ (388057/400000) (488450009/500000000) (976900017/1000000000) State.p007 State.av006 20277376 20482310 = true) ∧ (PieceTen.feeOK ⟨320,32,1280,1288,1432,1436,7,8⟩ (388057/400000) (488450009/500000000) (976900017/1000000000) State.p008 State.av007 20482310 22236936 = true) ∧ (PieceTen.feeOK ⟨320,32,1280,1288,1436,1440,7,8⟩ (388057/400000) (488450009/500000000) (976900017/1000000000) State.p009 State.av007 20482310 21665298 = true) ∧ (PieceTen.feeOK ⟨640,32,2560,2568,2872,2880,7,8⟩ (388057/400000) (488450009/500000000) (976900017/1000000000) State.p010 State.av009 21665298 22865714 = true) ∧ (PieceTen.feeOK ⟨160,16,644,648,716,720,3,4⟩ (388057/400000) (982872187/1000000000) (491436093/500000000) State.p011 State.av005 19308682 19513616 = true) ∧ (PieceTen.feeOK ⟨320,32,1288,1292,1432,1440,6,7⟩ (976900017/1000000000) (982872187/1000000000) (491436093/500000000) State.p012 State.av011 19513616 20482310 = true) ∧ (PieceTen.feeOK ⟨320,32,1288,1292,1432,1440,7,8⟩ (388057/400000) (488450009/500000000) (976900017/1000000000) State.p013 State.av011 19513616 20265924 = true) := by decide +kernel
+end G000
+namespace F000
+theorem valid : PieceTen.feeOK ⟨10,8,40,41,44,45,1,2⟩ (388057/400000) (992277877/1000000000) (248069469/250000000) State.p000 State.initial 0 13745264 = true := And.left (G000.all)
+end F000
+namespace F001
+theorem valid : PieceTen.feeOK ⟨20,8,80,82,88,89,1,2⟩ (388057/400000) (992277877/1000000000) (248069469/250000000) State.p001 State.av000 13745264 19395782 = true := And.left (And.right (G000.all))
+end F001
+namespace F002
+theorem valid : PieceTen.feeOK ⟨20,8,80,82,89,90,1,2⟩ (388057/400000) (992277877/1000000000) (248069469/250000000) State.p002 State.av000 13745264 15462914 = true := And.left (And.right (And.right (G000.all)))
+end F002
+namespace F003
+theorem valid : PieceTen.feeOK ⟨40,8,160,164,178,179,1,2⟩ (388057/400000) (992277877/1000000000) (248069469/250000000) State.p003 State.av002 15462914 20666756 = true := And.left (And.right (And.right (And.right (G000.all))))
+end F003
+namespace F004
+theorem valid : PieceTen.feeOK ⟨80,8,320,324,358,360,1,2⟩ (388057/400000) (992277877/1000000000) (248069469/250000000) State.p004 State.av002 15462914 17308966 = true := And.left (And.right (And.right (And.right (And.right (G000.all)))))
+end F004
+namespace F005
+theorem valid : PieceTen.feeOK ⟨80,16,320,324,358,360,3,4⟩ (388057/400000) (982872187/1000000000) (491436093/500000000) State.p005 State.av004 17308966 19308682 = true := And.left (And.right (And.right (And.right (And.right (And.right (G000.all))))))
+end F005
+namespace F006
+theorem valid : PieceTen.feeOK ⟨160,16,640,644,716,720,3,4⟩ (388057/400000) (982872187/1000000000) (491436093/500000000) State.p006 State.av005 19308682 20277376 = true := And.left (And.right (And.right (And.right (And.right (And.right (And.right (G000.all)))))))
+end F006
+namespace F007
+theorem valid : PieceTen.feeOK ⟨160,32,640,644,716,720,7,8⟩ (388057/400000) (488450009/500000000) (976900017/1000000000) State.p007 State.av006 20277376 20482310 = true := And.left (And.right (And.right (And.right (And.right (And.right (And.right (And.right (G000.all))))))))
+end F007
+namespace F008
+theorem valid : PieceTen.feeOK ⟨320,32,1280,1288,1432,1436,7,8⟩ (388057/400000) (488450009/500000000) (976900017/1000000000) State.p008 State.av007 20482310 22236936 = true := And.left (And.right (And.right (And.right (And.right (And.right (And.right (And.right (And.right (G000.all)))))))))
+end F008
+namespace F009
+theorem valid : PieceTen.feeOK ⟨320,32,1280,1288,1436,1440,7,8⟩ (388057/400000) (488450009/500000000) (976900017/1000000000) State.p009 State.av007 20482310 21665298 = true := And.left (And.right (And.right (And.right (And.right (And.right (And.right (And.right (And.right (And.right (G000.all))))))))))
+end F009
+namespace F010
+theorem valid : PieceTen.feeOK ⟨640,32,2560,2568,2872,2880,7,8⟩ (388057/400000) (488450009/500000000) (976900017/1000000000) State.p010 State.av009 21665298 22865714 = true := And.left (And.right (And.right (And.right (And.right (And.right (And.right (And.right (And.right (And.right (And.right (G000.all)))))))))))
+end F010
+namespace F011
+theorem valid : PieceTen.feeOK ⟨160,16,644,648,716,720,3,4⟩ (388057/400000) (982872187/1000000000) (491436093/500000000) State.p011 State.av005 19308682 19513616 = true := And.left (And.right (And.right (And.right (And.right (And.right (And.right (And.right (And.right (And.right (And.right (And.right (G000.all))))))))))))
+end F011
+namespace F012
+theorem valid : PieceTen.feeOK ⟨320,32,1288,1292,1432,1440,6,7⟩ (976900017/1000000000) (982872187/1000000000) (491436093/500000000) State.p012 State.av011 19513616 20482310 = true := And.left (And.right (And.right (And.right (And.right (And.right (And.right (And.right (And.right (And.right (And.right (And.right (And.right (G000.all)))))))))))))
+end F012
+namespace F013
+theorem valid : PieceTen.feeOK ⟨320,32,1288,1292,1432,1440,7,8⟩ (388057/400000) (488450009/500000000) (976900017/1000000000) State.p013 State.av011 19513616 20265924 = true := And.right (And.right (And.right (And.right (And.right (And.right (And.right (And.right (And.right (And.right (And.right (And.right (And.right (G000.all)))))))))))))
+end F013
+namespace G001
+set_option profiler true in
+theorem all : (PieceTen.feeOK ⟨640,32,2576,2584,2872,2880,7,8⟩ (388057/400000) (488450009/500000000) (976900017/1000000000) State.p014 State.av013 20265924 21513702 = true) ∧ (PieceTen.feeOK ⟨320,16,1292,1296,1432,1440,3,4⟩ (388057/400000) (982872187/1000000000) (491436093/500000000) State.p015 State.av011 19513616 20053720 = true) ∧ (PieceTen.feeOK ⟨320,32,1292,1296,1432,1440,7,8⟩ (388057/400000) (488450009/500000000) (976900017/1000000000) State.p016 State.av015 20053720 20866122 = true) ∧ (PieceTen.feeOK ⟨640,32,2584,2592,2872,2880,7,8⟩ (388057/400000) (488450009/500000000) (976900017/1000000000) State.p017 State.av016 20866122 21495232 = true) ∧ (PieceTen.feeOK ⟨1280,32,5168,5184,5752,5760,7,8⟩ (388057/400000) (488450009/500000000) (976900017/1000000000) State.p018 State.av017 21495232 22583414 = true) ∧ (PieceTen.feeOK ⟨80,8,324,328,358,360,1,2⟩ (388057/400000) (992277877/1000000000) (248069469/250000000) State.p019 State.av002 15462914 17287354 = true) ∧ (PieceTen.feeOK ⟨80,16,324,328,358,360,3,4⟩ (388057/400000) (982872187/1000000000) (491436093/500000000) State.p020 State.av019 17287354 19827340 = true) ∧ (PieceTen.feeOK ⟨160,16,652,656,716,720,3,4⟩ (388057/400000) (982872187/1000000000) (491436093/500000000) State.p021 State.av020 19827340 20775130 = true) ∧ (PieceTen.feeOK ⟨160,32,652,656,716,720,7,8⟩ (388057/400000) (488450009/500000000) (976900017/1000000000) State.p022 State.av021 20775130 21122614 = true) := by decide +kernel
+end G001
+namespace F014
+theorem valid : PieceTen.feeOK ⟨640,32,2576,2584,2872,2880,7,8⟩ (388057/400000) (488450009/500000000) (976900017/1000000000) State.p014 State.av013 20265924 21513702 = true := And.left (G001.all)
+end F014
+namespace F015
+theorem valid : PieceTen.feeOK ⟨320,16,1292,1296,1432,1440,3,4⟩ (388057/400000) (982872187/1000000000) (491436093/500000000) State.p015 State.av011 19513616 20053720 = true := And.left (And.right (G001.all))
+end F015
+namespace F016
+theorem valid : PieceTen.feeOK ⟨320,32,1292,1296,1432,1440,7,8⟩ (388057/400000) (488450009/500000000) (976900017/1000000000) State.p016 State.av015 20053720 20866122 = true := And.left (And.right (And.right (G001.all)))
+end F016
+namespace F017
+theorem valid : PieceTen.feeOK ⟨640,32,2584,2592,2872,2880,7,8⟩ (388057/400000) (488450009/500000000) (976900017/1000000000) State.p017 State.av016 20866122 21495232 = true := And.left (And.right (And.right (And.right (G001.all))))
+end F017
+namespace F018
+theorem valid : PieceTen.feeOK ⟨1280,32,5168,5184,5752,5760,7,8⟩ (388057/400000) (488450009/500000000) (976900017/1000000000) State.p018 State.av017 21495232 22583414 = true := And.left (And.right (And.right (And.right (And.right (G001.all)))))
+end F018
+namespace F019
+theorem valid : PieceTen.feeOK ⟨80,8,324,328,358,360,1,2⟩ (388057/400000) (992277877/1000000000) (248069469/250000000) State.p019 State.av002 15462914 17287354 = true := And.left (And.right (And.right (And.right (And.right (And.right (G001.all))))))
+end F019
+namespace F020
+theorem valid : PieceTen.feeOK ⟨80,16,324,328,358,360,3,4⟩ (388057/400000) (982872187/1000000000) (491436093/500000000) State.p020 State.av019 17287354 19827340 = true := And.left (And.right (And.right (And.right (And.right (And.right (And.right (G001.all)))))))
+end F020
+namespace F021
+theorem valid : PieceTen.feeOK ⟨160,16,652,656,716,720,3,4⟩ (388057/400000) (982872187/1000000000) (491436093/500000000) State.p021 State.av020 19827340 20775130 = true := And.left (And.right (And.right (And.right (And.right (And.right (And.right (And.right (G001.all))))))))
+end F021
+namespace F022
+theorem valid : PieceTen.feeOK ⟨160,32,652,656,716,720,7,8⟩ (388057/400000) (488450009/500000000) (976900017/1000000000) State.p022 State.av021 20775130 21122614 = true := And.right (And.right (And.right (And.right (And.right (And.right (And.right (And.right (G001.all))))))))
+end F022
+theorem n0006 : PieceTen.Good Runs10.All.table ⟨80,16,320,324,352,354,2,3⟩ State.av001 19395782 := L000.paid State.av001
+theorem n0007 : PieceTen.Good Runs10.All.table ⟨80,16,324,328,352,354,2,3⟩ State.av001 19395782 := L001.paid State.av001
+theorem n0005 : PieceTen.Good Runs10.All.table ⟨40,16,160,164,176,177,2,3⟩ State.av001 19395782 := PieceTen.cutX 2 (by decide) 324 n0006 n0007
+theorem n0010 : PieceTen.Good Runs10.All.table ⟨80,32,320,324,354,356,4,5⟩ State.av001 19395782 := L002.paid State.av001
+theorem n0011 : PieceTen.Good Runs10.All.table ⟨80,32,320,324,354,356,5,6⟩ State.av001 19395782 := L003.paid State.av001
+theorem n0009 : PieceTen.Good Runs10.All.table ⟨80,16,320,324,354,356,2,3⟩ State.av001 19395782 := PieceTen.cutT 2 (by decide) 5 n0010 n0011
+theorem n0012 : PieceTen.Good Runs10.All.table ⟨80,16,324,328,354,356,2,3⟩ State.av001 19395782 := L004.paid State.av001
+theorem n0008 : PieceTen.Good Runs10.All.table ⟨40,16,160,164,177,178,2,3⟩ State.av001 19395782 := PieceTen.cutX 2 (by decide) 324 n0009 n0012
+theorem n0004 : PieceTen.Good Runs10.All.table ⟨20,16,80,82,88,89,2,3⟩ State.av001 19395782 := PieceTen.cutY 2 (by decide) 177 n0005 n0008
+theorem n0015 : PieceTen.Good Runs10.All.table ⟨80,16,320,324,352,354,3,4⟩ State.av001 19395782 := L005.paid State.av001
+theorem n0017 : PieceTen.Good Runs10.All.table ⟨160,16,640,644,708,712,3,4⟩ State.av001 19395782 := L006.paid State.av001
+theorem n0018 : PieceTen.Good Runs10.All.table ⟨160,16,644,648,708,712,3,4⟩ State.av001 19395782 := L007.paid State.av001
+theorem n0016 : PieceTen.Good Runs10.All.table ⟨80,16,320,324,354,356,3,4⟩ State.av001 19395782 := PieceTen.cutX 2 (by decide) 644 n0017 n0018
+theorem n0014 : PieceTen.Good Runs10.All.table ⟨40,16,160,162,176,178,3,4⟩ State.av001 19395782 := PieceTen.cutY 2 (by decide) 354 n0015 n0016
+theorem n0019 : PieceTen.Good Runs10.All.table ⟨40,16,162,164,176,178,3,4⟩ State.av001 19395782 := L008.paid State.av001
+theorem n0013 : PieceTen.Good Runs10.All.table ⟨20,16,80,82,88,89,3,4⟩ State.av001 19395782 := PieceTen.cutX 2 (by decide) 162 n0014 n0019
+theorem n0003 : PieceTen.Good Runs10.All.table ⟨20,8,80,82,88,89,1,2⟩ State.av001 19395782 := PieceTen.cutT 2 (by decide) 3 n0004 n0013
+theorem n0002 : PieceTen.Good Runs10.All.table ⟨20,8,80,82,88,89,1,2⟩ State.av000 13745264 := PieceTen.fee F001.valid n0003
+theorem n0026 : PieceTen.Good Runs10.All.table ⟨160,16,640,644,712,716,2,3⟩ State.av003 20666756 := L009.paid State.av003
+theorem n0027 : PieceTen.Good Runs10.All.table ⟨160,16,644,648,712,716,2,3⟩ State.av003 20666756 := L010.paid State.av003
+theorem n0025 : PieceTen.Good Runs10.All.table ⟨80,16,320,324,356,358,2,3⟩ State.av003 20666756 := PieceTen.cutX 2 (by decide) 644 n0026 n0027
+theorem n0029 : PieceTen.Good Runs10.All.table ⟨160,16,640,644,712,716,3,4⟩ State.av003 20666756 := L011.paid State.av003
+theorem n0030 : PieceTen.Good Runs10.All.table ⟨160,16,644,648,712,716,3,4⟩ State.av003 20666756 := L012.paid State.av003
+theorem n0028 : PieceTen.Good Runs10.All.table ⟨80,16,320,324,356,358,3,4⟩ State.av003 20666756 := PieceTen.cutX 2 (by decide) 644 n0029 n0030
+theorem n0024 : PieceTen.Good Runs10.All.table ⟨80,8,320,324,356,358,1,2⟩ State.av003 20666756 := PieceTen.cutT 2 (by decide) 3 n0025 n0028
+theorem n0033 : PieceTen.Good Runs10.All.table ⟨80,32,324,328,356,358,4,5⟩ State.av003 20666756 := L013.paid State.av003
+theorem n0034 : PieceTen.Good Runs10.All.table ⟨80,32,324,328,356,358,5,6⟩ State.av003 20666756 := L014.paid State.av003
+theorem n0032 : PieceTen.Good Runs10.All.table ⟨80,16,324,328,356,358,2,3⟩ State.av003 20666756 := PieceTen.cutT 2 (by decide) 5 n0033 n0034
+theorem n0036 : PieceTen.Good Runs10.All.table ⟨160,16,648,652,712,716,3,4⟩ State.av003 20666756 := L015.paid State.av003
+theorem n0037 : PieceTen.Good Runs10.All.table ⟨160,16,652,656,712,716,3,4⟩ State.av003 20666756 := L016.paid State.av003
+theorem n0035 : PieceTen.Good Runs10.All.table ⟨80,16,324,328,356,358,3,4⟩ State.av003 20666756 := PieceTen.cutX 2 (by decide) 652 n0036 n0037
+theorem n0031 : PieceTen.Good Runs10.All.table ⟨80,8,324,328,356,358,1,2⟩ State.av003 20666756 := PieceTen.cutT 2 (by decide) 3 n0032 n0035
+theorem n0023 : PieceTen.Good Runs10.All.table ⟨40,8,160,164,178,179,1,2⟩ State.av003 20666756 := PieceTen.cutX 2 (by decide) 324 n0024 n0031
+theorem n0022 : PieceTen.Good Runs10.All.table ⟨40,8,160,164,178,179,1,2⟩ State.av002 15462914 := PieceTen.fee F003.valid n0023
+theorem n0042 : PieceTen.Good Runs10.All.table ⟨160,16,640,644,716,720,2,3⟩ State.av004 17308966 := L017.paid State.av004
+theorem n0043 : PieceTen.Good Runs10.All.table ⟨160,16,644,648,716,720,2,3⟩ State.av004 17308966 := L018.paid State.av004
+theorem n0041 : PieceTen.Good Runs10.All.table ⟨80,16,320,324,358,360,2,3⟩ State.av004 17308966 := PieceTen.cutX 2 (by decide) 644 n0042 n0043
+theorem n0048 : PieceTen.Good Runs10.All.table ⟨160,32,640,644,716,720,6,7⟩ State.av006 20277376 := L019.paid State.av006
+theorem n0052 : PieceTen.Good Runs10.All.table ⟨320,32,1280,1288,1432,1436,7,8⟩ State.av008 22236936 := L020.paid State.av008
+theorem n0051 : PieceTen.Good Runs10.All.table ⟨320,32,1280,1288,1432,1436,7,8⟩ State.av007 20482310 := PieceTen.fee F008.valid n0052
+theorem n0056 : PieceTen.Good Runs10.All.table ⟨640,32,2560,2568,2872,2880,7,8⟩ State.av010 22865714 := L021.paid State.av010
+theorem n0055 : PieceTen.Good Runs10.All.table ⟨640,32,2560,2568,2872,2880,7,8⟩ State.av009 21665298 := PieceTen.fee F010.valid n0056
+theorem n0057 : PieceTen.Good Runs10.All.table ⟨640,32,2568,2576,2872,2880,7,8⟩ State.av009 21665298 := L022.paid State.av009
+theorem n0054 : PieceTen.Good Runs10.All.table ⟨320,32,1280,1288,1436,1440,7,8⟩ State.av009 21665298 := PieceTen.cutX 2 (by decide) 2568 n0055 n0057
+theorem n0053 : PieceTen.Good Runs10.All.table ⟨320,32,1280,1288,1436,1440,7,8⟩ State.av007 20482310 := PieceTen.fee F009.valid n0054
+theorem n0050 : PieceTen.Good Runs10.All.table ⟨160,32,640,644,716,720,7,8⟩ State.av007 20482310 := PieceTen.cutY 2 (by decide) 1436 n0051 n0053
+theorem n0049 : PieceTen.Good Runs10.All.table ⟨160,32,640,644,716,720,7,8⟩ State.av006 20277376 := PieceTen.fee F007.valid n0050
+theorem n0047 : PieceTen.Good Runs10.All.table ⟨160,16,640,644,716,720,3,4⟩ State.av006 20277376 := PieceTen.cutT 2 (by decide) 7 n0048 n0049
+theorem n0046 : PieceTen.Good Runs10.All.table ⟨160,16,640,644,716,720,3,4⟩ State.av005 19308682 := PieceTen.fee F006.valid n0047
+theorem n0062 : PieceTen.Good Runs10.All.table ⟨320,32,1288,1292,1432,1440,6,7⟩ State.av012 20482310 := L023.paid State.av012
+theorem n0061 : PieceTen.Good Runs10.All.table ⟨320,32,1288,1292,1432,1440,6,7⟩ State.av011 19513616 := PieceTen.fee F012.valid n0062
+theorem n0065 : PieceTen.Good Runs10.All.table ⟨640,32,2576,2584,2864,2872,7,8⟩ State.av013 20265924 := L024.paid State.av013
+theorem n0067 : PieceTen.Good Runs10.All.table ⟨640,32,2576,2584,2872,2880,7,8⟩ State.av014 21513702 := L025.paid State.av014
+theorem n0066 : PieceTen.Good Runs10.All.table ⟨640,32,2576,2584,2872,2880,7,8⟩ State.av013 20265924 := PieceTen.fee F014.valid n0067
+theorem n0064 : PieceTen.Good Runs10.All.table ⟨320,32,1288,1292,1432,1440,7,8⟩ State.av013 20265924 := PieceTen.cutY 2 (by decide) 2872 n0065 n0066
+theorem n0063 : PieceTen.Good Runs10.All.table ⟨320,32,1288,1292,1432,1440,7,8⟩ State.av011 19513616 := PieceTen.fee F013.valid n0064
+theorem n0060 : PieceTen.Good Runs10.All.table ⟨320,16,1288,1292,1432,1440,3,4⟩ State.av011 19513616 := PieceTen.cutT 2 (by decide) 7 n0061 n0063
+theorem n0070 : PieceTen.Good Runs10.All.table ⟨320,32,1292,1296,1432,1440,6,7⟩ State.av015 20053720 := L026.paid State.av015
+theorem n0073 : PieceTen.Good Runs10.All.table ⟨640,32,2584,2592,2864,2872,7,8⟩ State.av016 20866122 := L027.paid State.av016
+theorem n0076 : PieceTen.Good Runs10.All.table ⟨1280,32,5168,5184,5744,5752,7,8⟩ State.av017 21495232 := L028.paid State.av017
+theorem n0078 : PieceTen.Good Runs10.All.table ⟨1280,32,5168,5184,5752,5760,7,8⟩ State.av018 22583414 := L029.paid State.av018
+theorem n0077 : PieceTen.Good Runs10.All.table ⟨1280,32,5168,5184,5752,5760,7,8⟩ State.av017 21495232 := PieceTen.fee F018.valid n0078
+theorem n0075 : PieceTen.Good Runs10.All.table ⟨640,32,2584,2592,2872,2880,7,8⟩ State.av017 21495232 := PieceTen.cutY 2 (by decide) 5752 n0076 n0077
+theorem n0074 : PieceTen.Good Runs10.All.table ⟨640,32,2584,2592,2872,2880,7,8⟩ State.av016 20866122 := PieceTen.fee F017.valid n0075
+theorem n0072 : PieceTen.Good Runs10.All.table ⟨320,32,1292,1296,1432,1440,7,8⟩ State.av016 20866122 := PieceTen.cutY 2 (by decide) 2872 n0073 n0074
+theorem n0071 : PieceTen.Good Runs10.All.table ⟨320,32,1292,1296,1432,1440,7,8⟩ State.av015 20053720 := PieceTen.fee F016.valid n0072
+theorem n0069 : PieceTen.Good Runs10.All.table ⟨320,16,1292,1296,1432,1440,3,4⟩ State.av015 20053720 := PieceTen.cutT 2 (by decide) 7 n0070 n0071
+theorem n0068 : PieceTen.Good Runs10.All.table ⟨320,16,1292,1296,1432,1440,3,4⟩ State.av011 19513616 := PieceTen.fee F015.valid n0069
+theorem n0059 : PieceTen.Good Runs10.All.table ⟨160,16,644,648,716,720,3,4⟩ State.av011 19513616 := PieceTen.cutX 2 (by decide) 1292 n0060 n0068
+theorem n0058 : PieceTen.Good Runs10.All.table ⟨160,16,644,648,716,720,3,4⟩ State.av005 19308682 := PieceTen.fee F011.valid n0059
+theorem n0045 : PieceTen.Good Runs10.All.table ⟨80,16,320,324,358,360,3,4⟩ State.av005 19308682 := PieceTen.cutX 2 (by decide) 644 n0046 n0058
+theorem n0044 : PieceTen.Good Runs10.All.table ⟨80,16,320,324,358,360,3,4⟩ State.av004 17308966 := PieceTen.fee F005.valid n0045
+theorem n0040 : PieceTen.Good Runs10.All.table ⟨80,8,320,324,358,360,1,2⟩ State.av004 17308966 := PieceTen.cutT 2 (by decide) 3 n0041 n0044
+theorem n0039 : PieceTen.Good Runs10.All.table ⟨80,8,320,324,358,360,1,2⟩ State.av002 15462914 := PieceTen.fee F004.valid n0040
+theorem n0081 : PieceTen.Good Runs10.All.table ⟨80,16,324,328,358,360,2,3⟩ State.av019 17287354 := L030.paid State.av019
+theorem n0084 : PieceTen.Good Runs10.All.table ⟨160,16,648,652,716,720,3,4⟩ State.av020 19827340 := L031.paid State.av020
+theorem n0087 : PieceTen.Good Runs10.All.table ⟨160,32,652,656,716,720,6,7⟩ State.av021 20775130 := L032.paid State.av021
+theorem n0090 : PieceTen.Good Runs10.All.table ⟨320,32,1304,1308,1432,1440,7,8⟩ State.av022 21122614 := L033.paid State.av022
+theorem n0091 : PieceTen.Good Runs10.All.table ⟨320,32,1308,1312,1432,1440,7,8⟩ State.av022 21122614 := L034.paid State.av022
+theorem n0089 : PieceTen.Good Runs10.All.table ⟨160,32,652,656,716,720,7,8⟩ State.av022 21122614 := PieceTen.cutX 2 (by decide) 1308 n0090 n0091
+theorem n0088 : PieceTen.Good Runs10.All.table ⟨160,32,652,656,716,720,7,8⟩ State.av021 20775130 := PieceTen.fee F022.valid n0089
+theorem n0086 : PieceTen.Good Runs10.All.table ⟨160,16,652,656,716,720,3,4⟩ State.av021 20775130 := PieceTen.cutT 2 (by decide) 7 n0087 n0088
+theorem n0085 : PieceTen.Good Runs10.All.table ⟨160,16,652,656,716,720,3,4⟩ State.av020 19827340 := PieceTen.fee F021.valid n0086
+theorem n0083 : PieceTen.Good Runs10.All.table ⟨80,16,324,328,358,360,3,4⟩ State.av020 19827340 := PieceTen.cutX 2 (by decide) 652 n0084 n0085
+theorem n0082 : PieceTen.Good Runs10.All.table ⟨80,16,324,328,358,360,3,4⟩ State.av019 17287354 := PieceTen.fee F020.valid n0083
+theorem n0080 : PieceTen.Good Runs10.All.table ⟨80,8,324,328,358,360,1,2⟩ State.av019 17287354 := PieceTen.cutT 2 (by decide) 3 n0081 n0082
+theorem n0079 : PieceTen.Good Runs10.All.table ⟨80,8,324,328,358,360,1,2⟩ State.av002 15462914 := PieceTen.fee F019.valid n0080
+theorem n0038 : PieceTen.Good Runs10.All.table ⟨40,8,160,164,179,180,1,2⟩ State.av002 15462914 := PieceTen.cutX 2 (by decide) 324 n0039 n0079
+theorem n0021 : PieceTen.Good Runs10.All.table ⟨20,8,80,82,89,90,1,2⟩ State.av002 15462914 := PieceTen.cutY 2 (by decide) 179 n0022 n0038
+theorem n0020 : PieceTen.Good Runs10.All.table ⟨20,8,80,82,89,90,1,2⟩ State.av000 13745264 := PieceTen.fee F002.valid n0021
+theorem n0001 : PieceTen.Good Runs10.All.table ⟨10,8,40,41,44,45,1,2⟩ State.av000 13745264 := PieceTen.cutY 2 (by decide) 89 n0002 n0020
+theorem n0000 : PieceTen.Good Runs10.All.table ⟨10,8,40,41,44,45,1,2⟩ State.initial 0 := PieceTen.fee F000.valid n0001
+def key : Key := ⟨40,44,2⟩
+theorem paid : Covered key := by
+  exact R19Ten.Physical.root key ⟨10,8,40,41,44,45,1,2⟩ State.seeds State.images (by decide +kernel) n0000
+#print axioms paid
+end SqPack.T2.Karakus75.R19TenMore.K_40_44_2
+namespace SqPack.T2.Karakus75.R19TenMore.K_45_21_4
+open FeeTree TenAtlas
+set_option maxRecDepth 160000
+set_option maxHeartbeats 0
+namespace State
+def seeds : List ℕ := [12,5,7,28,2,14,6,17,50,18,16,0,20,19,25,17,1,11,6,29,7,32,12,0,0,8,35,21,10,25,1,21,7,10,10,6,0,7,14,6,34,1,43,2,56,5,5,0,4,22,9,40,2,7,7,8,15,18,9,15,9,31,8,7,20,33,8,32,23,18,4,14,23]
+def images : List ℕ := [0,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,1,5,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,1,5,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,1,5,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,11]
+noncomputable def initial := R19Ten.Physical.poolAt seeds images
+def p000 : List ℕ := [1,0,1,1,0,0,0,1,0,0,0,2,0,1,4,0,0,3,1,5,0,1,4,0,0,2,0,1,4,0,0,0,0,0,0,1,0,0,1,0,0,0]
+noncomputable def av000 := keep p000 initial
+def p001 : List ℕ := [2,0,0,0,0,0,0,0,5,0,4,2,1,1,0,1,0]
+noncomputable def av001 := keep p001 av000
+def p002 : List ℕ := [0,6,1,11,2,6,0]
+noncomputable def av002 := keep p002 av000
+def p003 : List ℕ := [0,0,0,0,0,0,0,1,3,0,1,5,0,0,0]
+noncomputable def av003 := keep p003 av002
+def p004 : List ℕ := [1,0,0,1,0,0,0,0,0]
+noncomputable def av004 := keep p004 av003
+def p005 : List ℕ := [0,0,0]
+noncomputable def av005 := keep p005 av004
+end State
+namespace L000
+def region : Geom := ⟨20,4,90,92,42,43,2,3⟩
+noncomputable def hor := R19Ten.Physical.table [(30,251658240),(1,266338304),(1,66584576),(1,100597760),(1,1069416448),(1,2250704599123991),(1,520093696),(1,16678912),(1,137423224832),(1,8573157376),(1,2143289344),(1,4261412864),(1,15838216192)]
+noncomputable def ver := R19Ten.Physical.table [(78,1280),(1,50070021),(1,16352),(1,32544),(1,262080),(1,524272),(1,2097120),(1,8388448),(1,8388546),(1,130216),(1,16320),(1,8199191),(1,960),(1,168)]
+set_option profiler true in
+theorem paid (avail : List Desc) : PieceTen.Good Runs10.All.table region avail 20604650 := PieceTen.leaf _ _ _ _ 1000000000 847998304 529998940 hor ver (by decide +kernel)
+end L000
+namespace L001
+def region : Geom := ⟨20,8,90,92,43,44,4,5⟩
+noncomputable def hor := R19Ten.Physical.table [(30,134217728),(1,266338304),(1,66060288),(1,33488896),(1,1061027840),(1,2250704599123991),(1,520093696),(1,16547840),(1,137289007104),(1,8584237056),(1,2143289344),(1,4261412864),(1,33018085376),(1,10670309376)]
+noncomputable def ver := R19Ten.Physical.table [(78,256),(1,66847237),(1,16352),(1,130592),(1,524224),(1,1048544),(1,2097120),(1,8388192),(1,25157570),(1,130216),(1,16320),(1,66919447),(1,960),(1,168)]
+set_option profiler true in
+theorem paid (avail : List Desc) : PieceTen.Good Runs10.All.table region avail 20604650 := PieceTen.leaf _ _ _ _ 1000000000 871575537 490261239 hor ver (by decide +kernel)
+end L001
+namespace L002
+def region : Geom := ⟨20,8,90,92,43,44,5,6⟩
+noncomputable def hor := R19Ten.Physical.table [(32,266338304),(1,66060288),(1,33488896),(1,1061027840),(1,561854738860055),(1,2130706432),(1,16678912),(1,137406447616),(1,8573157376),(1,2143289344),(1,4261412864),(1,15838216192),(1,6375342080)]
+noncomputable def ver := R19Ten.Physical.table [(78,1280),(1,33292805),(1,16320),(1,130592),(1,524224),(1,1048544),(1,2097120),(1,8388192),(1,16768962),(1,130216),(1,16320),(1,66919447),(1,2944)]
+set_option profiler true in
+theorem paid (avail : List Desc) : PieceTen.Good Runs10.All.table region avail 20604650 := PieceTen.leaf _ _ _ _ 1000000000 824041924 566528822 hor ver (by decide +kernel)
+end L002
+namespace L003
+def region : Geom := ⟨20,8,90,92,42,43,6,7⟩
+noncomputable def hor := R19Ten.Physical.table [(30,234881024),(1,534773760),(1,66060288),(1,33488896),(1,1069416448),(1,561856886343703),(1,2132279296),(1,16678912),(1,137272229888),(1,8573157376),(1,2143289344),(1,4261412864),(1,15838216192),(1,6375342080)]
+noncomputable def ver := R19Ten.Physical.table [(78,768),(1,16646661),(1,16352),(1,65056),(1,262080),(1,1048544),(1,2097120),(1,8388448),(1,4194242),(1,130216),(1,16320),(1,66919447)]
+set_option profiler true in
+theorem paid (avail : List Desc) : PieceTen.Good Runs10.All.table region avail 15626794 := PieceTen.leaf _ _ _ _ 1000000000 776114000 630592625 hor ver (by decide +kernel)
+end L003
+namespace L004
+def region : Geom := ⟨40,8,180,182,86,88,6,7⟩
+noncomputable def hor := R19Ten.Physical.table [(30,234881024),(1,266338304),(1,66060288),(1,33488896),(1,1061027840),(1,561854738860055),(1,521142272),(1,16678912),(1,137423224832),(1,8575848448),(1,2143289344),(1,4261412864),(1,16911958016),(1,8522825728),(1,16777216)]
+noncomputable def ver := R19Ten.Physical.table [(76,8192),(1,1792),(1,66847237),(1,16352),(1,130592),(1,524224),(1,1048544),(1,4194272),(1,8388192),(1,8380354),(1,130216),(1,16320),(1,66919447)]
+set_option profiler true in
+theorem paid (avail : List Desc) : PieceTen.Good Runs10.All.table region avail 15626794 := PieceTen.leaf _ _ _ _ 1000000000 776114000 630592625 hor ver (by decide +kernel)
+end L004
+namespace L005
+def region : Geom := ⟨40,8,182,184,86,88,6,7⟩
+noncomputable def hor := R19Ten.Physical.table [(30,201326592),(1,534773760),(1,66060288),(1,33488896),(1,1061027840),(1,561854738860055),(1,521142272),(1,67010560),(1,137272229888),(1,8573157376),(1,2143289344),(1,4261412864),(1,16911958016),(1,8522825728),(1,352321536)]
+noncomputable def ver := R19Ten.Physical.table [(78,768),(1,16515589),(1,16352),(1,130592),(1,524224),(1,1048544),(1,4194272),(1,8388448),(1,8388546),(1,130216),(1,16320),(1,268246039),(1,7168)]
+set_option profiler true in
+theorem paid (avail : List Desc) : PieceTen.Good Runs10.All.table region avail 15626794 := PieceTen.leaf _ _ _ _ 1000000000 776114000 630592625 hor ver (by decide +kernel)
+end L005
+namespace L006
+def region : Geom := ⟨20,16,90,91,42,44,14,15⟩
+noncomputable def hor := R19Ten.Physical.table [(28,196608),(1,234881024),(1,266338304),(1,66060288),(1,33488896),(1,1069416448),(1,561854738860055),(1,521666560),(1,16678912),(1,137272229888),(1,8573157376),(1,2143289344),(1,4261412864),(1,16911958016),(1,8522825728)]
+noncomputable def ver := R19Ten.Physical.table [(76,4096),(1,768),(1,16515589),(1,16352),(1,130848),(1,524224),(1,1048544),(1,4194272),(1,8388192),(1,4194242),(1,130216),(1,16320),(1,66919447),(1,320)]
+set_option profiler true in
+theorem paid (avail : List Desc) : PieceTen.Good Runs10.All.table region avail 26049912 := PieceTen.leaf _ _ _ _ 1000000000 740986951 671519424 hor ver (by decide +kernel)
+end L006
+namespace L007
+def region : Geom := ⟨20,16,90,91,42,44,15,16⟩
+noncomputable def hor := R19Ten.Physical.table [(30,201326592),(1,534773760),(1,66060288),(1,33488896),(1,1069416448),(1,561856886343703),(1,521142272),(1,16678912),(1,137272229888),(1,8573161472),(1,2143289344),(1,4261412864),(1,16911958016),(1,8522825728),(1,335544320)]
+noncomputable def ver := R19Ten.Physical.table [(76,4096),(1,1792),(1,16523781),(1,16352),(1,130592),(1,524224),(1,1048544),(1,4194272),(1,8388192),(1,4194242),(1,130216),(1,16320),(1,201137175)]
+set_option profiler true in
+theorem paid (avail : List Desc) : PieceTen.Good Runs10.All.table region avail 27150972 := PieceTen.leaf _ _ _ _ 1000000000 718240222 695795215 hor ver (by decide +kernel)
+end L007
+namespace L008
+def region : Geom := ⟨20,8,91,92,42,44,7,8⟩
+noncomputable def hor := R19Ten.Physical.table [(28,196608),(1,201326592),(1,534773760),(1,66060288),(1,33488896),(1,1061027840),(1,561854738860055),(1,521666560),(1,50233344),(1,137272229888),(1,8573157376),(1,2143289344),(1,4261412864),(1,16911958016),(1,6375342080)]
+noncomputable def ver := R19Ten.Physical.table [(80,1835525),(1,16352),(1,32288),(1,262080),(1,1048544),(1,2097120),(1,8388448),(1,4194242),(1,130216),(1,16320),(1,268246039),(1,64)]
+set_option profiler true in
+theorem paid (avail : List Desc) : PieceTen.Good Runs10.All.table region avail 22796248 := PieceTen.leaf _ _ _ _ 1000000000 729537204 683941128 hor ver (by decide +kernel)
+end L008
+namespace G000
+set_option profiler true in
+theorem all : (PieceTen.feeOK ⟨10,2,45,46,21,22,1,2⟩ (707106781/1000000000) (894427191/1000000000) (89442719/100000000) State.p000 State.initial 0 12315760 = true) ∧ (PieceTen.feeOK ⟨10,4,45,46,21,22,2,3⟩ (4/5) (894427191/1000000000) (89442719/100000000) State.p001 State.av000 12315760 20604650 = true) ∧ (PieceTen.feeOK ⟨10,4,45,46,21,22,3,4⟩ (707106781/1000000000) (4/5) (4/5) State.p002 State.av000 12315760 15626794 = true) ∧ (PieceTen.feeOK ⟨10,8,45,46,21,22,7,8⟩ (707106781/1000000000) (150515339/200000000) (376288347/500000000) State.p003 State.av002 15626794 22796248 = true) ∧ (PieceTen.feeOK ⟨20,8,90,91,42,44,7,8⟩ (707106781/1000000000) (150515339/200000000) (376288347/500000000) State.p004 State.av003 22796248 26049912 = true) ∧ (PieceTen.feeOK ⟨20,16,90,91,42,44,15,16⟩ (707106781/1000000000) (145907441/200000000) (182384301/250000000) State.p005 State.av004 26049912 27150972 = true) := by decide +kernel
+end G000
+namespace F000
+theorem valid : PieceTen.feeOK ⟨10,2,45,46,21,22,1,2⟩ (707106781/1000000000) (894427191/1000000000) (89442719/100000000) State.p000 State.initial 0 12315760 = true := And.left (G000.all)
+end F000
+namespace F001
+theorem valid : PieceTen.feeOK ⟨10,4,45,46,21,22,2,3⟩ (4/5) (894427191/1000000000) (89442719/100000000) State.p001 State.av000 12315760 20604650 = true := And.left (And.right (G000.all))
+end F001
+namespace F002
+theorem valid : PieceTen.feeOK ⟨10,4,45,46,21,22,3,4⟩ (707106781/1000000000) (4/5) (4/5) State.p002 State.av000 12315760 15626794 = true := And.left (And.right (And.right (G000.all)))
+end F002
+namespace F003
+theorem valid : PieceTen.feeOK ⟨10,8,45,46,21,22,7,8⟩ (707106781/1000000000) (150515339/200000000) (376288347/500000000) State.p003 State.av002 15626794 22796248 = true := And.left (And.right (And.right (And.right (G000.all))))
+end F003
+namespace F004
+theorem valid : PieceTen.feeOK ⟨20,8,90,91,42,44,7,8⟩ (707106781/1000000000) (150515339/200000000) (376288347/500000000) State.p004 State.av003 22796248 26049912 = true := And.left (And.right (And.right (And.right (And.right (G000.all)))))
+end F004
+namespace F005
+theorem valid : PieceTen.feeOK ⟨20,16,90,91,42,44,15,16⟩ (707106781/1000000000) (145907441/200000000) (182384301/250000000) State.p005 State.av004 26049912 27150972 = true := And.right (And.right (And.right (And.right (And.right (G000.all)))))
+end F005
+theorem n0004 : PieceTen.Good Runs10.All.table ⟨20,4,90,92,42,43,2,3⟩ State.av001 20604650 := L000.paid State.av001
+theorem n0006 : PieceTen.Good Runs10.All.table ⟨20,8,90,92,43,44,4,5⟩ State.av001 20604650 := L001.paid State.av001
+theorem n0007 : PieceTen.Good Runs10.All.table ⟨20,8,90,92,43,44,5,6⟩ State.av001 20604650 := L002.paid State.av001
+theorem n0005 : PieceTen.Good Runs10.All.table ⟨20,4,90,92,43,44,2,3⟩ State.av001 20604650 := PieceTen.cutT 2 (by decide) 5 n0006 n0007
+theorem n0003 : PieceTen.Good Runs10.All.table ⟨10,4,45,46,21,22,2,3⟩ State.av001 20604650 := PieceTen.cutY 2 (by decide) 43 n0004 n0005
+theorem n0002 : PieceTen.Good Runs10.All.table ⟨10,4,45,46,21,22,2,3⟩ State.av000 12315760 := PieceTen.fee F001.valid n0003
+theorem n0011 : PieceTen.Good Runs10.All.table ⟨20,8,90,92,42,43,6,7⟩ State.av002 15626794 := L003.paid State.av002
+theorem n0013 : PieceTen.Good Runs10.All.table ⟨40,8,180,182,86,88,6,7⟩ State.av002 15626794 := L004.paid State.av002
+theorem n0014 : PieceTen.Good Runs10.All.table ⟨40,8,182,184,86,88,6,7⟩ State.av002 15626794 := L005.paid State.av002
+theorem n0012 : PieceTen.Good Runs10.All.table ⟨20,8,90,92,43,44,6,7⟩ State.av002 15626794 := PieceTen.cutX 2 (by decide) 182 n0013 n0014
+theorem n0010 : PieceTen.Good Runs10.All.table ⟨10,8,45,46,21,22,6,7⟩ State.av002 15626794 := PieceTen.cutY 2 (by decide) 43 n0011 n0012
+theorem n0019 : PieceTen.Good Runs10.All.table ⟨20,16,90,91,42,44,14,15⟩ State.av004 26049912 := L006.paid State.av004
+theorem n0021 : PieceTen.Good Runs10.All.table ⟨20,16,90,91,42,44,15,16⟩ State.av005 27150972 := L007.paid State.av005
+theorem n0020 : PieceTen.Good Runs10.All.table ⟨20,16,90,91,42,44,15,16⟩ State.av004 26049912 := PieceTen.fee F005.valid n0021
+theorem n0018 : PieceTen.Good Runs10.All.table ⟨20,8,90,91,42,44,7,8⟩ State.av004 26049912 := PieceTen.cutT 2 (by decide) 15 n0019 n0020
+theorem n0017 : PieceTen.Good Runs10.All.table ⟨20,8,90,91,42,44,7,8⟩ State.av003 22796248 := PieceTen.fee F004.valid n0018
+theorem n0022 : PieceTen.Good Runs10.All.table ⟨20,8,91,92,42,44,7,8⟩ State.av003 22796248 := L008.paid State.av003
+theorem n0016 : PieceTen.Good Runs10.All.table ⟨10,8,45,46,21,22,7,8⟩ State.av003 22796248 := PieceTen.cutX 2 (by decide) 91 n0017 n0022
+theorem n0015 : PieceTen.Good Runs10.All.table ⟨10,8,45,46,21,22,7,8⟩ State.av002 15626794 := PieceTen.fee F003.valid n0016
+theorem n0009 : PieceTen.Good Runs10.All.table ⟨10,4,45,46,21,22,3,4⟩ State.av002 15626794 := PieceTen.cutT 2 (by decide) 7 n0010 n0015
+theorem n0008 : PieceTen.Good Runs10.All.table ⟨10,4,45,46,21,22,3,4⟩ State.av000 12315760 := PieceTen.fee F002.valid n0009
+theorem n0001 : PieceTen.Good Runs10.All.table ⟨10,2,45,46,21,22,1,2⟩ State.av000 12315760 := PieceTen.cutT 2 (by decide) 3 n0002 n0008
+theorem n0000 : PieceTen.Good Runs10.All.table ⟨10,2,45,46,21,22,1,2⟩ State.initial 0 := PieceTen.fee F000.valid n0001
+def key : Key := ⟨45,21,4⟩
+theorem paid : Covered key := by
+  exact R19Ten.Physical.root key ⟨10,2,45,46,21,22,1,2⟩ State.seeds State.images (by decide +kernel) n0000
+#print axioms paid
+end SqPack.T2.Karakus75.R19TenMore.K_45_21_4
+namespace SqPack.T2.Karakus75.R19TenMore.K_21_24_1
+open FeeTree TenAtlas
+set_option maxRecDepth 160000
+set_option maxHeartbeats 0
+namespace State
+def seeds : List ℕ := [0,6,19,28,15,52,30,59,16,10,46,8,24,45,7,13,36,13,25,7,52,59,13,41,29,45,26,4,52,23,31,37,32,22,18,9,8,34,22]
+def images : List ℕ := [4,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,3,3,7,7,7,7,7,7,7,3,3,7,7,7,7,7,7,7,3,3,7,7,7,7]
+noncomputable def initial := R19Ten.Physical.poolAt seeds images
+def p000 : List ℕ := [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+noncomputable def av000 := keep p000 initial
+end State
+namespace L000
+def region : Geom := ⟨40,16,84,86,96,98,1,2⟩
+noncomputable def hor := R19Ten.Physical.table [(40,536779799),(1,65512),(1,4092),(1,524224),(1,8160),(1,1016),(1,1020),(1,32704),(1,16380),(1,32752),(1,83886081)]
+noncomputable def ver := R19Ten.Physical.table [(32,11264),(1,4080),(1,2032),(1,16380),(1,1073519639),(1,262088),(1,8184),(1,523776),(1,32704),(1,8120),(1,992)]
+set_option profiler true in
+theorem paid (avail : List Desc) : PieceTen.Good Runs10.All.table region avail 26181902 := PieceTen.leaf _ _ _ _ 1000000000 995634226 93340708 hor ver (by decide +kernel)
+end L000
+namespace L001
+def region : Geom := ⟨80,32,168,172,196,198,2,3⟩
+noncomputable def hor := R19Ten.Physical.table [(40,67017751),(1,65512),(1,4092),(1,524224),(1,8160),(1,1016),(1,1020),(1,32704),(1,16380),(1,32752),(1,2622465)]
+noncomputable def ver := R19Ten.Physical.table [(32,11264),(1,4080),(1,2032),(1,16380),(1,1073519639),(1,262088),(1,8184),(1,523776),(1,32704),(1,16144),(1,992)]
+set_option profiler true in
+theorem paid (avail : List Desc) : PieceTen.Good Runs10.All.table region avail 26181902 := PieceTen.leaf _ _ _ _ 1000000000 996962141 77887667 hor ver (by decide +kernel)
+end L001
+namespace L002
+def region : Geom := ⟨80,32,168,172,196,198,3,4⟩
+noncomputable def hor := R19Ten.Physical.table [(40,134126615),(1,65512),(1,4092),(1,524224),(1,8160),(1,1016),(1,1020),(1,32704),(1,16380),(1,32752),(1,104334338)]
+noncomputable def ver := R19Ten.Physical.table [(32,11264),(1,4080),(1,2032),(1,16380),(1,1073519639),(1,262088),(1,8184),(1,523776),(1,32704),(1,8120),(1,992)]
+set_option profiler true in
+theorem paid (avail : List Desc) : PieceTen.Good Runs10.All.table region avail 26181902 := PieceTen.leaf _ _ _ _ 1000000000 994071691 108726591 hor ver (by decide +kernel)
+end L002
+namespace L003
+def region : Geom := ⟨80,16,168,172,198,200,1,2⟩
+noncomputable def hor := R19Ten.Physical.table [(40,33463319),(1,65512),(1,4092),(1,524224),(1,8160),(1,1016),(1,3068),(1,32704),(1,16380),(1,32752),(1,267912203)]
+noncomputable def ver := R19Ten.Physical.table [(32,11264),(1,4080),(1,2032),(1,16380),(1,1073519639),(1,262088),(1,8160),(1,523264),(1,32704),(1,16144),(1,992)]
+set_option profiler true in
+theorem paid (avail : List Desc) : PieceTen.Good Runs10.All.table region avail 26181902 := PieceTen.leaf _ _ _ _ 1000000000 995634226 93340708 hor ver (by decide +kernel)
+end L003
+namespace L004
+def region : Geom := ⟨40,16,86,88,96,98,1,2⟩
+noncomputable def hor := R19Ten.Physical.table [(38,24),(1,536779799),(1,65512),(1,4088),(1,524032),(1,8160),(1,1016),(1,16380),(1,32704),(1,16372),(1,32752),(1,9437185)]
+noncomputable def ver := R19Ten.Physical.table [(34,4032),(1,2032),(1,16380),(1,1073519639),(1,262088),(1,8184),(1,523776),(1,32704),(1,8120),(1,32736),(1,6912)]
+set_option profiler true in
+theorem paid (avail : List Desc) : PieceTen.Good Runs10.All.table region avail 26181902 := PieceTen.leaf _ _ _ _ 1000000000 995634226 93340708 hor ver (by decide +kernel)
+end L004
+namespace L005
+def region : Geom := ⟨80,16,172,176,196,198,1,2⟩
+noncomputable def hor := R19Ten.Physical.table [(40,134126615),(1,65512),(1,4092),(1,524224),(1,8160),(1,1016),(1,16380),(1,32704),(1,16372),(1,32752),(1,34078720)]
+noncomputable def ver := R19Ten.Physical.table [(34,3952),(1,2032),(1,16380),(1,1073519639),(1,262088),(1,8184),(1,523776),(1,32704),(1,8120),(1,16352)]
+set_option profiler true in
+theorem paid (avail : List Desc) : PieceTen.Good Runs10.All.table region avail 26181902 := PieceTen.leaf _ _ _ _ 1000000000 995634226 93340708 hor ver (by decide +kernel)
+end L005
+namespace L006
+def region : Geom := ⟨80,16,172,176,198,200,1,2⟩
+noncomputable def hor := R19Ten.Physical.table [(40,54434839),(1,65512),(1,4092),(1,524160),(1,8160),(1,1016),(1,16380),(1,32704),(1,16372),(1,32752),(1,267912203)]
+noncomputable def ver := R19Ten.Physical.table [(34,3936),(1,2032),(1,16380),(1,1073519639),(1,262088),(1,8160),(1,523264),(1,32704),(1,7992),(1,16352),(1,512)]
+set_option profiler true in
+theorem paid (avail : List Desc) : PieceTen.Good Runs10.All.table region avail 26181902 := PieceTen.leaf _ _ _ _ 1000000000 995634226 93340708 hor ver (by decide +kernel)
+end L006
+namespace G000
+set_option profiler true in
+theorem all : (PieceTen.feeOK ⟨10,16,21,22,24,25,1,2⟩ (248069469/250000000) (998052579/1000000000) (499026289/500000000) State.p000 State.initial 0 26181902 = true) := by decide +kernel
+end G000
+namespace F000
+theorem valid : PieceTen.feeOK ⟨10,16,21,22,24,25,1,2⟩ (248069469/250000000) (998052579/1000000000) (499026289/500000000) State.p000 State.initial 0 26181902 = true := G000.all
+end F000
+theorem n0003 : PieceTen.Good Runs10.All.table ⟨40,16,84,86,96,98,1,2⟩ State.av000 26181902 := L000.paid State.av000
+theorem n0006 : PieceTen.Good Runs10.All.table ⟨80,32,168,172,196,198,2,3⟩ State.av000 26181902 := L001.paid State.av000
+theorem n0007 : PieceTen.Good Runs10.All.table ⟨80,32,168,172,196,198,3,4⟩ State.av000 26181902 := L002.paid State.av000
+theorem n0005 : PieceTen.Good Runs10.All.table ⟨80,16,168,172,196,198,1,2⟩ State.av000 26181902 := PieceTen.cutT 2 (by decide) 3 n0006 n0007
+theorem n0008 : PieceTen.Good Runs10.All.table ⟨80,16,168,172,198,200,1,2⟩ State.av000 26181902 := L003.paid State.av000
+theorem n0004 : PieceTen.Good Runs10.All.table ⟨40,16,84,86,98,100,1,2⟩ State.av000 26181902 := PieceTen.cutY 2 (by decide) 198 n0005 n0008
+theorem n0002 : PieceTen.Good Runs10.All.table ⟨20,16,42,43,48,50,1,2⟩ State.av000 26181902 := PieceTen.cutY 2 (by decide) 98 n0003 n0004
+theorem n0010 : PieceTen.Good Runs10.All.table ⟨40,16,86,88,96,98,1,2⟩ State.av000 26181902 := L004.paid State.av000
+theorem n0012 : PieceTen.Good Runs10.All.table ⟨80,16,172,176,196,198,1,2⟩ State.av000 26181902 := L005.paid State.av000
+theorem n0013 : PieceTen.Good Runs10.All.table ⟨80,16,172,176,198,200,1,2⟩ State.av000 26181902 := L006.paid State.av000
+theorem n0011 : PieceTen.Good Runs10.All.table ⟨40,16,86,88,98,100,1,2⟩ State.av000 26181902 := PieceTen.cutY 2 (by decide) 198 n0012 n0013
+theorem n0009 : PieceTen.Good Runs10.All.table ⟨20,16,43,44,48,50,1,2⟩ State.av000 26181902 := PieceTen.cutY 2 (by decide) 98 n0010 n0011
+theorem n0001 : PieceTen.Good Runs10.All.table ⟨10,16,21,22,24,25,1,2⟩ State.av000 26181902 := PieceTen.cutX 2 (by decide) 43 n0002 n0009
+theorem n0000 : PieceTen.Good Runs10.All.table ⟨10,16,21,22,24,25,1,2⟩ State.initial 0 := PieceTen.fee F000.valid n0001
+def key : Key := ⟨21,24,1⟩
+theorem paid : Covered key := by
+  exact R19Ten.Physical.root key ⟨10,16,21,22,24,25,1,2⟩ State.seeds State.images (by decide +kernel) n0000
+#print axioms paid
+end SqPack.T2.Karakus75.R19TenMore.K_21_24_1
+namespace SqPack.T2.Karakus75.R19TenMore.K_28_39_2
+open FeeTree TenAtlas
+set_option maxRecDepth 160000
+set_option maxHeartbeats 0
+namespace State
+def seeds : List ℕ := [5,5,1,7,22,56,10,13,0,27,3,5,27,14,5,7,39,45,20,32,17,24,2,8,21,68,7,39,6,6,11,18,30,20,0,14,8,20,7,22,37,7,43,8,8,9,7,21,14,3,11,9,10,32,30,9,25,22,9,9,2,0,26]
+def images : List ℕ := [4,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7]
+noncomputable def initial := R19Ten.Physical.poolAt seeds images
+def p000 : List ℕ := [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+noncomputable def av000 := keep p000 initial
+end State
+namespace L000
+def region : Geom := ⟨10,8,28,29,39,40,1,2⟩
+noncomputable def hor := R19Ten.Physical.table [(68,1077760),(1,8093696),(1,1073688576),(1,134209536),(1,134213632),(1,524032),(1,17179607557),(1,65408),(1,2093056),(1,16745984),(1,32508384)]
+noncomputable def ver := R19Ten.Physical.table [(46,68157440),(1,267980800),(1,67043328),(1,536813568),(1,8588623872),(1,8589869056),(1,535822336),(1,140736952534027),(1,268337152),(1,8375296),(1,1069547520)]
+set_option profiler true in
+theorem paid (avail : List Desc) : PieceTen.Good Runs10.All.table region avail 25439678 := PieceTen.leaf _ _ _ _ 1000000000 982872186 184288535 hor ver (by decide +kernel)
+end L000
+namespace G000
+set_option profiler true in
+theorem all : (PieceTen.feeOK ⟨10,8,28,29,39,40,1,2⟩ (388057/400000) (992277877/1000000000) (248069469/250000000) State.p000 State.initial 0 25439678 = true) := by decide +kernel
+end G000
+namespace F000
+theorem valid : PieceTen.feeOK ⟨10,8,28,29,39,40,1,2⟩ (388057/400000) (992277877/1000000000) (248069469/250000000) State.p000 State.initial 0 25439678 = true := G000.all
+end F000
+theorem n0001 : PieceTen.Good Runs10.All.table ⟨10,8,28,29,39,40,1,2⟩ State.av000 25439678 := L000.paid State.av000
+theorem n0000 : PieceTen.Good Runs10.All.table ⟨10,8,28,29,39,40,1,2⟩ State.initial 0 := PieceTen.fee F000.valid n0001
+def key : Key := ⟨28,39,2⟩
+theorem paid : Covered key := by
+  exact R19Ten.Physical.root key ⟨10,8,28,29,39,40,1,2⟩ State.seeds State.images (by decide +kernel) n0000
+#print axioms paid
+end SqPack.T2.Karakus75.R19TenMore.K_28_39_2
+namespace SqPack.T2.Karakus75.R19TenMore.K_07_47_3
+open FeeTree TenAtlas
+set_option maxRecDepth 160000
+set_option maxHeartbeats 0
+namespace State
+def seeds : List ℕ := [250,52,231,150,78,68,215]
+def images : List ℕ := [4,7,7,7,7,7,0,6]
+noncomputable def initial := R19Ten.Physical.poolAt seeds images
+def p000 : List ℕ := [0,0,0,0,0,0,0,0]
+noncomputable def av000 := keep p000 initial
+end State
+namespace L000
+def region : Geom := ⟨10,8,7,8,47,48,2,3⟩
+noncomputable def hor := R19Ten.Physical.table [(86,3),(1,15),(1,31),(1,31),(1,511),(1,31),(1,15),(1,4095),(1,15),(1,31),(1,2)]
+noncomputable def ver := R19Ten.Physical.table [(12,192),(1,16128),(1,4161536),(1,137405399040),(1,36026606589841455),(1,516096),(1,30720)]
+set_option profiler true in
+theorem paid (avail : List Desc) : PieceTen.Good Runs10.All.table region avail 5430288 := PieceTen.leaf _ _ _ _ 1000000000 954479978 298274993 hor ver (by decide +kernel)
+end L000
+namespace L001
+def region : Geom := ⟨10,8,7,8,47,48,3,4⟩
+noncomputable def hor := R19Ten.Physical.table [(84,7),(1,7),(1,15),(1,31),(1,127),(1,511),(1,63),(1,15),(1,4095),(1,15),(1,31),(1,31)]
+noncomputable def ver := R19Ten.Physical.table [(12,192),(1,16256),(1,16760832),(1,274844352512),(1,18012208080359471),(1,516096),(1,31744),(1,98304)]
+set_option profiler true in
+theorem paid (avail : List Desc) : PieceTen.Good Runs10.All.table region avail 5430288 := PieceTen.leaf _ _ _ _ 1000000000 916157334 400818834 hor ver (by decide +kernel)
+end L001
+namespace G000
+set_option profiler true in
+theorem all : (PieceTen.feeOK ⟨10,4,7,8,47,48,1,2⟩ (89442719/100000000) (970142501/1000000000) (388057/400000) State.p000 State.initial 0 5430288 = true) := by decide +kernel
+end G000
+namespace F000
+theorem valid : PieceTen.feeOK ⟨10,4,7,8,47,48,1,2⟩ (89442719/100000000) (970142501/1000000000) (388057/400000) State.p000 State.initial 0 5430288 = true := G000.all
+end F000
+theorem n0002 : PieceTen.Good Runs10.All.table ⟨10,8,7,8,47,48,2,3⟩ State.av000 5430288 := L000.paid State.av000
+theorem n0003 : PieceTen.Good Runs10.All.table ⟨10,8,7,8,47,48,3,4⟩ State.av000 5430288 := L001.paid State.av000
+theorem n0001 : PieceTen.Good Runs10.All.table ⟨10,4,7,8,47,48,1,2⟩ State.av000 5430288 := PieceTen.cutT 2 (by decide) 3 n0002 n0003
+theorem n0000 : PieceTen.Good Runs10.All.table ⟨10,4,7,8,47,48,1,2⟩ State.initial 0 := PieceTen.fee F000.valid n0001
+def key : Key := ⟨7,47,3⟩
+theorem paid : Covered key := by
+  exact R19Ten.Physical.root key ⟨10,4,7,8,47,48,1,2⟩ State.seeds State.images (by decide +kernel) n0000
+#print axioms paid
+end SqPack.T2.Karakus75.R19TenMore.K_07_47_3
+namespace SqPack.T2.Karakus75.R19TenMore.B182
+def keys := (List.append (List.append [K_40_44_2.key] [K_45_21_4.key]) (List.append [K_21_24_1.key] (List.append [K_28_39_2.key] [K_07_47_3.key])))
+theorem cert : TenAtlas.Family keys := (TenAtlas.join (TenAtlas.join (TenAtlas.singleton K_40_44_2.key K_40_44_2.paid) (TenAtlas.singleton K_45_21_4.key K_45_21_4.paid)) (TenAtlas.join (TenAtlas.singleton K_21_24_1.key K_21_24_1.paid) (TenAtlas.join (TenAtlas.singleton K_28_39_2.key K_28_39_2.paid) (TenAtlas.singleton K_07_47_3.key K_07_47_3.paid))))
+#print axioms cert
+end SqPack.T2.Karakus75.R19TenMore.B182

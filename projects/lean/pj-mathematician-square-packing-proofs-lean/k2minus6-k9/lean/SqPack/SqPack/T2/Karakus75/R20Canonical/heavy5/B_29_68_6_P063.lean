@@ -1,0 +1,13 @@
+import SqPack.T2.Karakus75.R20Canonical.heavy5.B_29_68_6_S
+
+noncomputable section
+namespace SqPack.T2.Karakus75.R20Canonical.heavy5.B_29_68_6
+open FeeTree ShearTree ShearNine
+set_option maxRecDepth 180000
+set_option maxHeartbeats 0
+namespace V8
+theorem f425 : ShearPiece.feeOK r370 ⟨1000000000,16777216,1492187500,1500000000,3442187500,3450000000,0,524288⟩ (1000000000/1000488163) (1/1) (1000000000/1000000001) p371 a236 122928189 130610679 = true := by decide +kernel
+theorem f427 : ShearPiece.feeOK r234 ⟨1000000000,16777216,1484375000,1500000000,3442187500,3450000000,0,524288⟩ (1000000000/1000488163) (1/1) (1000000000/1000000001) p235 a2 122298464 122928189 = true := by decide +kernel
+theorem f429 : ShearPiece.feeOK r0 ⟨1000000000,16777216,1484375000,1500000000,3434375000,3450000000,0,524288⟩ (1000000000/1000488163) (1/1) (1000000000/1000000001) p1 a0 0 122298464 = true := by decide +kernel
+end V8
+end SqPack.T2.Karakus75.R20Canonical.heavy5.B_29_68_6

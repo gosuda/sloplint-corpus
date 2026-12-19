@@ -1,0 +1,38 @@
+import SqPack.T2.Karakus75.Small10.Pilot
+
+namespace SqPack.T2.Karakus75.Small10.B018
+open SqPack.T2.Karakus75 SqPack.T2.Karakus75.SmallRect
+set_option maxRecDepth 64000
+set_option maxHeartbeats 0
+namespace P30_09
+def key : Key := (30,9)
+theorem node4 : Covers SqPack.T2.DeWinter94.Dec16.All.data 1999920000 6000 6031 1800 1931 := patch _ _ _ _ _ _ 51 69 10 27 (by decide +kernel) (by decide +kernel)
+theorem node5 : Covers SqPack.T2.DeWinter94.Dec16.All.data 1999920000 6000 6031 1931 2000 := patch _ _ _ _ _ _ 51 69 11 29 (by decide +kernel) (by decide +kernel)
+theorem node3 : Covers SqPack.T2.DeWinter94.Dec16.All.data 1999920000 6000 6031 1800 2000 := splitY _ _ _ _ _ _ 1931 node4 node5
+theorem node6 : Covers SqPack.T2.DeWinter94.Dec16.All.data 1999920000 6031 6069 1800 2000 := patch _ _ _ _ _ _ 51 70 11 27 (by decide +kernel) (by decide +kernel)
+theorem node2 : Covers SqPack.T2.DeWinter94.Dec16.All.data 1999920000 6000 6069 1800 2000 := splitX _ _ _ _ _ _ 6031 node3 node6
+theorem node8 : Covers SqPack.T2.DeWinter94.Dec16.All.data 1999920000 6069 6131 1800 1931 := patch _ _ _ _ _ _ 52 70 10 27 (by decide +kernel) (by decide +kernel)
+theorem node9 : Covers SqPack.T2.DeWinter94.Dec16.All.data 1999920000 6069 6131 1931 2000 := patch _ _ _ _ _ _ 52 70 11 29 (by decide +kernel) (by decide +kernel)
+theorem node7 : Covers SqPack.T2.DeWinter94.Dec16.All.data 1999920000 6069 6131 1800 2000 := splitY _ _ _ _ _ _ 1931 node8 node9
+theorem node1 : Covers SqPack.T2.DeWinter94.Dec16.All.data 1999920000 6000 6131 1800 2000 := splitX _ _ _ _ _ _ 6069 node2 node7
+theorem node11 : Covers SqPack.T2.DeWinter94.Dec16.All.data 1999920000 6131 6169 1800 2000 := patch _ _ _ _ _ _ 52 71 11 27 (by decide +kernel) (by decide +kernel)
+theorem node14 : Covers SqPack.T2.DeWinter94.Dec16.All.data 1999920000 6169 6200 1800 1869 := patch _ _ _ _ _ _ 53 71 9 27 (by decide +kernel) (by decide +kernel)
+theorem node15 : Covers SqPack.T2.DeWinter94.Dec16.All.data 1999920000 6169 6200 1869 1931 := patch _ _ _ _ _ _ 53 71 10 28 (by decide +kernel) (by decide +kernel)
+theorem node13 : Covers SqPack.T2.DeWinter94.Dec16.All.data 1999920000 6169 6200 1800 1931 := splitY _ _ _ _ _ _ 1869 node14 node15
+theorem node16 : Covers SqPack.T2.DeWinter94.Dec16.All.data 1999920000 6169 6200 1931 2000 := patch _ _ _ _ _ _ 53 71 11 29 (by decide +kernel) (by decide +kernel)
+theorem node12 : Covers SqPack.T2.DeWinter94.Dec16.All.data 1999920000 6169 6200 1800 2000 := splitY _ _ _ _ _ _ 1931 node13 node16
+theorem node10 : Covers SqPack.T2.DeWinter94.Dec16.All.data 1999920000 6131 6200 1800 2000 := splitX _ _ _ _ _ _ 6169 node11 node12
+theorem node0 : Covers SqPack.T2.DeWinter94.Dec16.All.data 1999920000 6000 6200 1800 2000 := splitX _ _ _ _ _ _ 6131 node1 node10
+theorem covered : Root SqPack.T2.DeWinter94.Dec16.All.data 1999920000 200 key := node0
+#print axioms covered
+end P30_09
+namespace P08_10
+def key : Key := (8,10)
+theorem node0 : Covers SqPack.T2.DeWinter94.Dec16.All.data 1999920000 1600 1800 2000 2200 := patch _ _ _ _ _ _ 9 25 13 29 (by decide +kernel) (by decide +kernel)
+theorem covered : Root SqPack.T2.DeWinter94.Dec16.All.data 1999920000 200 key := node0
+#print axioms covered
+end P08_10
+def keys : List Key := ([P30_09.key] ++ [P08_10.key])
+theorem cert : Family SqPack.T2.DeWinter94.Dec16.All.data 1999920000 200 keys := (SmallRect.join (SmallRect.singleton P30_09.key P30_09.covered) (SmallRect.singleton P08_10.key P08_10.covered))
+#print axioms cert
+end SqPack.T2.Karakus75.Small10.B018

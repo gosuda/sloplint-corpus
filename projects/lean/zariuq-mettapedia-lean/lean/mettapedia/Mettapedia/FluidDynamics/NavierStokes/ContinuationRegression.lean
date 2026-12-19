@@ -1,0 +1,25 @@
+module
+
+public import Mettapedia.FluidDynamics.NavierStokes.ContinuationRegressionWindowedSeeded
+public import Mettapedia.FluidDynamics.NavierStokes.ContinuationRegressionWindowedSampleKernels
+public import Mettapedia.FluidDynamics.NavierStokes.ContinuationRegressionWindowedShiftKernels
+public import Mettapedia.FluidDynamics.NavierStokes.ContinuationRegressionWindowedSaturatedConstantMagnitude
+public import Mettapedia.FluidDynamics.NavierStokes.ContinuationRegressionWindowedSaturatedInvariantCandidate
+public import Mettapedia.FluidDynamics.NavierStokes.ContinuationRegressionWindowedSaturatedInvariantBridge
+public import Mettapedia.FluidDynamics.NavierStokes.ContinuationRegressionWindowedSaturatedVariants
+public import Mettapedia.FluidDynamics.NavierStokes.ContinuationRegressionZeroData
+public import Mettapedia.FluidDynamics.NavierStokes.ContinuationRegressionTargetTransfers
+public import Mettapedia.FluidDynamics.NavierStokes.ContinuationRegressionCounterexamplesBasic
+public import Mettapedia.FluidDynamics.NavierStokes.ContinuationRegressionCounterexamplesAffineShear
+public import Mettapedia.FluidDynamics.NavierStokes.ContinuationRegressionCounterexamplesHeatShearCore
+public import Mettapedia.FluidDynamics.NavierStokes.ContinuationRegressionCounterexamplesHeatShearDrifts
+public import Mettapedia.FluidDynamics.NavierStokes.ContinuationRegressionCounterexamplesHeatShearTransport
+
+/-!
+# Navier-Stokes continuation regression umbrella
+
+The continuation regression harness is split by semantic layer: windowed seeded
+frontiers, kernel frontiers, saturated invariant fronts, saturated variants,
+zero-data and finite-energy repair checks, target transfers, and counterexample
+families. This file preserves the historical import path.
+-/

@@ -1,0 +1,14 @@
+module
+
+public import Mettapedia.Computability.PNP.ApproximateDecorrelationFiniteCoinRegressionFiberCounts
+public import Mettapedia.Computability.PNP.ApproximateDecorrelationFiniteCoinRegressionBalanceBlockers
+public import Mettapedia.Computability.PNP.ApproximateDecorrelationFiniteCoinRegressionToleranceBounds
+public import Mettapedia.Computability.PNP.ApproximateDecorrelationFiniteCoinRegressionBalanceThresholds
+public import Mettapedia.Computability.PNP.ApproximateDecorrelationFiniteCoinRegressionZeroTolerance
+
+/-!
+# Regression wrappers for finite-coin cancellation and balance thresholds
+
+Compatibility hub preserving the historical module name while the regression surface
+lives in semantic submodules.
+-/

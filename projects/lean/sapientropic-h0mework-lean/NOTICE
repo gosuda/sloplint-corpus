@@ -1,0 +1,91 @@
+Copyright 2026 Sapientropic
+
+Original contributions to this repository (Lean formalizations, verification
+scripts, frozen evidence records and documentation) are licensed under the
+Apache License, Version 2.0.
+Exported Lean sources retain source declarations and proof text apart from
+the reversible import, resource-address, resource-digest, private-owner,
+local-instance and audit-observer transformations recorded in tools/export-map.json.
+Explicit source_origin records identify retained generated sources and
+committed proof supplements and explicit source-construction repairs; their original identities and
+historical source copies are preserved separately.
+The repository-level LICENSE and this notice govern those original contributions.
+
+The first-release paper texts, supplements and figures in papers/first-release/
+retain the CC BY 4.0 license recorded in their publication metadata. Their
+accompanying source code and reproduction tools retain Apache-2.0.
+
+The low-energy first-release paper snapshots in papers/low-energy-first-release/
+retain CC BY 4.0 as recorded in their individual publication metadata;
+their accompanying code retains its recorded license.
+
+Third-party material retains its authorship and applicable license:
+
+- Physlib and QuantumInfo, fixed upstream commit
+  19378fb29303cb3c4f7836a41b118411ea5d700b,
+  https://github.com/leanprover-community/physlib .
+  The selected complete import closure is vendored with its original copyright
+  and author headers. Its Apache-2.0 license is retained verbatim in
+  docs/licenses/Physlib-Apache-2.0.txt; source identities and reversible module
+  relocation are recorded in tools/export-map.json.
+
+- Mathlib4, Mathlib/Analysis/SpecialFunctions/Trigonometric/Arctan.lean,
+  copyright 2018 Chris Hughes; authors Chris Hughes, Abhimanyu Pallavi Sudhir,
+  Jean Lo, Calle Sönne and Benjamin Davidson. The original source and Apache
+  2.0 license are retained in evidence/first-release/mathlib/ for the fixed
+  NIST source-identity consumer. Its official repository, commit and SHA-256
+  are recorded in that directory's sources.json.
+
+- Bradley G. Christensen, Advanced tests of nonlocality with entangled photons,
+  University of Illinois Urbana-Champaign PhD thesis (2016), Appendix A and
+  Section 4.6.2. Copyright 2016 Bradley Christensen.
+  Source record: https://www.ideals.illinois.edu/items/92889
+  The excerpt is docs/source/physics/bell-nist/nist-real/nominal-replay/
+  christensen-appendix-a.txt. The selected pages document the apparatus model,
+  equations and polarization parameters examined by the research replay.
+  Author, page references and source PDF identity are retained. The excerpt
+  retains the author's copyright; the repository Apache license applies to
+  original contributions. Research quotation is described in
+  docs/source-materials.md.
+
+- L. K. Shalm et al., Strong Loophole-Free Test of Local Realism,
+  Physical Review Letters 115, 250402 (2015),
+  https://doi.org/10.1103/PhysRevLett.115.250402 . The published APS article
+  is licensed under CC BY 3.0: https://creativecommons.org/licenses/by/3.0/ .
+  The repository excerpt, shalm2015-channel-inputs.txt in the same directory,
+  was mechanically extracted from arXiv:1511.03189v2. Its three excerpt
+  blocks correspond in substantive text, numbers and formulas to the CC BY
+  published work, with grammatical and reference-format differences retained.
+  The version comparison is recorded in
+  docs/source-materials.md.
+
+- Mibuki Hayashi, Takashi Nishioka, Hidetaka Kasai and Eiji Nishibori,
+  Accurate temperature dependence of structure factors of L-alanine and taurine
+  for quantum crystallography, IUCrJ 12 (2025), 384-392,
+  https://doi.org/10.1107/S2052252525002647 .
+  Source article licensed under CC BY 4.0:
+  https://creativecommons.org/licenses/by/4.0/ .
+  Eiji Nishibori, Temperature dependence of X-ray diffraction data of
+  L-alanine and taurine (2025), https://doi.org/10.5281/zenodo.14688662 ,
+  licensed under CC BY 4.0. Source records and derived calculations are
+  retained under evidence/biomedical/.
+
+- Simon Storz, Bell_Test_ETHZ_2023_rawData (2023), ETH Research Collection,
+  https://doi.org/10.3929/ethz-b-000624026 . Original ZIP data licensed under
+  CC BY 4.0: https://creativecommons.org/licenses/by/4.0/ .
+  The byte-exact archive is retained in evidence/first-release/bell-inputs/.
+
+- W. Rosenfeld, D. Burchardt, R. Garthoff, K. Redeker, N. Ortegel, M. Rau
+  and H. Weinfurter, Experimental data and archived website material for
+  Event-Ready Bell Test Using Entangled Atoms Simultaneously Closing Detection
+  and Locality Loopholes, https://zenodo.org/records/22936124 .
+  The original Bell_2016-04-15.zip and Bell_2016-06-14.zip archives are
+  licensed under CC BY 4.0 and retained byte-exact in
+  evidence/first-release/bell-inputs/. File identities and official download
+  addresses are recorded in that directory's sources.json.
+
+- anatomy, an agent skill for isometric figures, fixed upstream commit
+  689dcf966e63d92be10a5d593c6e19e10acd4422,
+  https://github.com/wheresryan22/anatomy . Its drawing core is vendored in
+  site/figures/kit/ under the MIT License, retained verbatim in
+  site/figures/kit/LICENSE-anatomy.

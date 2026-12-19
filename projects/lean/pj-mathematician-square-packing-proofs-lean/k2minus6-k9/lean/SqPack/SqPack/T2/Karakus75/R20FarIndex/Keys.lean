@@ -1,0 +1,54 @@
+import SqPack.T2.Karakus75.R20FarIndex.Base
+import SqPack.T2.Karakus75.R20FarIndex.L0
+import SqPack.T2.Karakus75.R20FarIndex.L1
+import SqPack.T2.Karakus75.R20FarIndex.L2
+import SqPack.T2.Karakus75.R20FarIndex.L3
+import SqPack.T2.Karakus75.R20FarIndex.Split
+import SqPack.T2.Karakus75.R20FarIndex.P00
+import SqPack.T2.Karakus75.R20FarIndex.P01
+import SqPack.T2.Karakus75.R20FarIndex.P02
+import SqPack.T2.Karakus75.R20FarIndex.P03
+import SqPack.T2.Karakus75.R20FarIndex.P04
+import SqPack.T2.Karakus75.R20FarIndex.P05
+import SqPack.T2.Karakus75.R20FarIndex.P06
+import SqPack.T2.Karakus75.R20FarIndex.P07
+import SqPack.T2.Karakus75.R20FarIndex.P08
+import SqPack.T2.Karakus75.R20FarIndex.P09
+import SqPack.T2.Karakus75.R20FarIndex.P10
+import SqPack.T2.Karakus75.R20FarIndex.P11
+import SqPack.T2.Karakus75.R20FarIndex.P12
+import SqPack.T2.Karakus75.R20FarIndex.P13
+import SqPack.T2.Karakus75.R20FarIndex.P14
+import SqPack.T2.Karakus75.R20FarIndex.P15
+import SqPack.T2.Karakus75.R20FarIndex.P16
+import SqPack.T2.Karakus75.R20FarIndex.P17
+import SqPack.T2.Karakus75.R20FarIndex.P18
+import SqPack.T2.Karakus75.R20FarIndex.P19
+import SqPack.T2.Karakus75.R20FarIndex.P20
+import SqPack.T2.Karakus75.R20FarIndex.P21
+import SqPack.T2.Karakus75.R20FarIndex.P22
+import SqPack.T2.Karakus75.R20FarIndex.P23
+import SqPack.T2.Karakus75.R20FarIndex.P24
+import SqPack.T2.Karakus75.R20FarIndex.P25
+import SqPack.T2.Karakus75.R20FarIndex.P26
+import SqPack.T2.Karakus75.R20FarIndex.P27
+import SqPack.T2.Karakus75.R20FarIndex.P28
+import SqPack.T2.Karakus75.R20FarIndex.P29
+import SqPack.T2.Karakus75.R20FarIndex.P30
+import SqPack.T2.Karakus75.R20FarIndex.P31
+import SqPack.T2.Karakus75.R20FarIndex.P32
+import SqPack.T2.Karakus75.R20FarIndex.P33
+import SqPack.T2.Karakus75.R20FarIndex.P34
+import SqPack.T2.Karakus75.R20FarIndex.P35
+import SqPack.T2.Karakus75.R20FarIndex.P36
+import SqPack.T2.Karakus75.R20FarIndex.P37
+import SqPack.T2.Karakus75.R20FarIndex.P38
+import SqPack.T2.Karakus75.R20FarIndex.P39
+import SqPack.T2.Karakus75.R20FarIndex.Wall
+
+namespace SqPack.T2.Karakus75.R20FarIndex.Keys
+open NineRoot
+set_option maxRecDepth 400000
+set_option maxHeartbeats 0
+def keys := (List.append (List.append (List.append (List.append (List.append Base.keys L0.keys) (List.append L1.keys (List.append L2.keys L3.keys))) (List.append (List.append Split.keys (List.append P00.keys P01.keys)) (List.append P02.keys (List.append P03.keys P04.keys)))) (List.append (List.append (List.append P05.keys (List.append P06.keys P07.keys)) (List.append P08.keys (List.append P09.keys P10.keys))) (List.append (List.append P11.keys (List.append P12.keys P13.keys)) (List.append P14.keys (List.append P15.keys P16.keys))))) (List.append (List.append (List.append (List.append P17.keys (List.append P18.keys P19.keys)) (List.append P20.keys (List.append P21.keys P22.keys))) (List.append (List.append P23.keys (List.append P24.keys P25.keys)) (List.append P26.keys (List.append P27.keys P28.keys)))) (List.append (List.append (List.append P29.keys (List.append P30.keys P31.keys)) (List.append P32.keys (List.append P33.keys P34.keys))) (List.append (List.append P35.keys (List.append P36.keys P37.keys)) (List.append P38.keys (List.append P39.keys Wall.keys))))))
+end SqPack.T2.Karakus75.R20FarIndex.Keys

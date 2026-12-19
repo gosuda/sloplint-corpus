@@ -1,0 +1,9 @@
+import Mathlib.Data.List.Rotate
+import Mathlib.Data.List.Nodup
+import Mathlib.Data.List.FinRange
+import Mathlib.Data.Fintype.EquivFin
+import Mathlib.Data.Sym.Sym2
+import Mathlib.Data.Fintype.Card
+import Mathlib.Data.Fintype.Prod
+import Mathlib.Data.Finset.Card
+import Mathlib.Tactic.FinCases

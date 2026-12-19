@@ -1,0 +1,19 @@
+module
+
+public import Mettapedia.Computability.PNP.CruxSynthesisRegressionResidualGlobalAnchors
+public import Mettapedia.Computability.PNP.CruxSynthesisRegressionResidualCollisionMass
+public import Mettapedia.Computability.PNP.CruxSynthesisRegressionResidualCounterexamplesPure
+public import Mettapedia.Computability.PNP.CruxSynthesisRegressionResidualCounterexamplesOrbitInvisible
+public import Mettapedia.Computability.PNP.CruxSynthesisRegressionResidualCounterexamplesBalancedWitness
+public import Mettapedia.Computability.PNP.CruxSynthesisRegressionResidualCounterexamplesSupportedPackages
+public import Mettapedia.Computability.PNP.CruxSynthesisRegressionResidualExactPostSwitch
+public import Mettapedia.Computability.PNP.CruxSynthesisRegressionResidualAdvantageConsequences
+public import Mettapedia.Computability.PNP.CruxSynthesisRegressionResidualSupportedPackages
+
+/-!
+# Regression checks for PNP residual-side-information anchors
+
+Import-preserving hub for the decomposed residual-side-information anchor
+regression family.  The declarations live in focused sibling modules by
+mathematical role.
+-/

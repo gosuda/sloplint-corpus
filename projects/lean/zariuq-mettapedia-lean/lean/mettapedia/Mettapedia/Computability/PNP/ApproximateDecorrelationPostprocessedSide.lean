@@ -1,0 +1,19 @@
+module
+
+public import Mettapedia.Computability.PNP.ApproximateDecorrelationPostprocessedSideBalance
+public import Mettapedia.Computability.PNP.ApproximateDecorrelationPostprocessedSideImbalance
+public import Mettapedia.Computability.PNP.ApproximateDecorrelationPostprocessedSidePredicates
+public import Mettapedia.Computability.PNP.ApproximateDecorrelationPostprocessedSideDecoders
+public import Mettapedia.Computability.PNP.ApproximateDecorrelationPostprocessedSideRanges
+public import Mettapedia.Computability.PNP.ApproximateDecorrelationPostprocessedSideCollisions
+public import Mettapedia.Computability.PNP.ApproximateDecorrelationPostprocessedSideSkewMaps
+public import Mettapedia.Computability.PNP.ApproximateDecorrelationPostprocessedSideCoinEquiv
+public import Mettapedia.Computability.PNP.ApproximateDecorrelationPostprocessedSideSkewThresholds
+public import Mettapedia.Computability.PNP.ApproximateDecorrelationPostprocessedSideOutputEquiv
+
+/-!
+# PNP approximate decorrelation: postprocessed-side compatibility umbrella
+
+This module preserves the historical import path while the postprocessed-side
+argument is factored into semantic layers.
+-/

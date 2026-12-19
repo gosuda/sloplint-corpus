@@ -1,0 +1,15 @@
+module
+
+public import Mettapedia.Computability.PNP.ActualSwitchedLocalBoundedSampleMajorityObstructionRegressionPluginMajority
+public import Mettapedia.Computability.PNP.ActualSwitchedLocalBoundedSampleMajorityObstructionRegressionFallbackFamily
+public import Mettapedia.Computability.PNP.ActualSwitchedLocalBoundedSampleMajorityObstructionRegressionBitFallbackRadiusBounds
+public import Mettapedia.Computability.PNP.ActualSwitchedLocalBoundedSampleMajorityObstructionRegressionFallbackSurjectivity
+public import Mettapedia.Computability.PNP.ActualSwitchedLocalBoundedSampleMajorityObstructionRegressionBitFallbackPolynomialEnvelopes
+public import Mettapedia.Computability.PNP.ActualSwitchedLocalBoundedSampleMajorityObstructionRegressionExactConsequences
+
+/-!
+# Regression checks for the bounded-sample plug-in majority obstruction
+
+Compatibility hub preserving the historical module name while the anonymous
+regression examples live in semantic submodules.
+-/

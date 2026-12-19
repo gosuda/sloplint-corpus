@@ -1,0 +1,181 @@
+import SausageLean.Cert.TrkLeaf
+set_option maxHeartbeats 0
+set_option maxRecDepth 100000
+open Sausage.Cert.Trk
+namespace Sausage.Cert.Trk.Run
+/-- L 47 1 16 1 2.894485e-02 16 1:0 572379365141119:49 7:3 1:0 1:3 1:2 1:1 3:2 1:1 3:2 1:1 3:2 3:2 1:0 -/
+def r47_i9307_box : Box := ⟨⟨281474976710656, 286189682570560⟩, [⟨246290604621824, 281474976710656⟩, ⟨35184372088832, 70368744177664⟩, ⟨140737488355328, 211106232532992⟩, ⟨140737488355328, 211106232532992⟩, ⟨140737488355328, 211106232532992⟩, ⟨211106232532992, 281474976710656⟩]⟩
+theorem r47_i9307_c0 : chunkCheck 48 16 verts16 ((cells16.drop 0).take 128) r47_i9307_box true (Tv 48) (-241651550789697) (82340438665939) = true := by decide +kernel
+theorem r47_i9307_c1 : chunkCheck 48 16 verts16 ((cells16.drop 128).take 128) r47_i9307_box true (Tv 48) (685844610168301) (92558155187722) = true := by decide +kernel
+theorem r47_i9307_c2 : chunkCheck 48 16 verts16 ((cells16.drop 256).take 128) r47_i9307_box true (Tv 48) (1404960388378732) (95121462718993) = true := by decide +kernel
+theorem r47_i9307_c3 : chunkCheck 48 16 verts16 ((cells16.drop 384).take 128) r47_i9307_box true (Tv 48) (1981049557651035) (147349989425009) = true := by decide +kernel
+theorem r47_i9307_c4 : chunkCheck 48 16 verts16 ((cells16.drop 512).take 128) r47_i9307_box true (Tv 48) (1530304861492642) (97930585901018) = true := by decide +kernel
+theorem r47_i9307_c5 : chunkCheck 48 16 verts16 ((cells16.drop 640).take 128) r47_i9307_box true (Tv 48) (1273729713531998) (100985524733798) = true := by decide +kernel
+theorem r47_i9307_c6 : chunkCheck 48 16 verts16 ((cells16.drop 768).take 128) r47_i9307_box true (Tv 48) (1987948148945899) (155310080090634) = true := by decide +kernel
+theorem r47_i9307_c7 : chunkCheck 48 16 verts16 ((cells16.drop 896).take 128) r47_i9307_box true (Tv 48) (1011886104128250) (104286279217333) = true := by decide +kernel
+theorem r47_i9307_c8 : chunkCheck 48 16 verts16 ((cells16.drop 1024).take 128) r47_i9307_box true (Tv 48) (1905886602891429) (140389221514984) = true := by decide +kernel
+theorem r47_i9307_c9 : chunkCheck 48 16 verts16 ((cells16.drop 1152).take 128) r47_i9307_box true (Tv 48) (1188942101991158) (319513731066865) = true := by decide +kernel
+theorem r47_i9307_c10 : chunkCheck 48 16 verts16 ((cells16.drop 1280).take 128) r47_i9307_box true (Tv 48) (1137221289231137) (107832849351621) = true := by decide +kernel
+theorem r47_i9307_c11 : chunkCheck 48 16 verts16 ((cells16.drop 1408).take 128) r47_i9307_box true (Tv 48) (1727748801292546) (229641723152733) = true := by decide +kernel
+theorem r47_i9307_c12 : chunkCheck 48 16 verts16 ((cells16.drop 1536).take 128) r47_i9307_box true (Tv 48) (857035373582877) (386842181522626) = true := by decide +kernel
+theorem r47_i9307_c13 : chunkCheck 48 16 verts16 ((cells16.drop 1664).take 128) r47_i9307_box true (Tv 48) (976601080566059) (111625235136664) = true := by decide +kernel
+theorem r47_i9307_c14 : chunkCheck 48 16 verts16 ((cells16.drop 1792).take 128) r47_i9307_box true (Tv 48) (1826987224139371) (198657221352810) = true := by decide +kernel
+theorem r47_i9307_c15 : chunkCheck 48 16 verts16 ((cells16.drop 1920).take 128) r47_i9307_box true (Tv 48) (872230219040316) (395734804458074) = true := by decide +kernel
+theorem r47_i9307_c16 : chunkCheck 48 16 verts16 ((cells16.drop 2048).take 128) r47_i9307_box true (Tv 48) (509904373942158) (536693460985450) = true := by decide +kernel
+theorem r47_i9307_c17 : chunkCheck 48 16 verts16 ((cells16.drop 2176).take 128) r47_i9307_box true (Tv 48) (1569784170593212) (115663436572462) = true := by decide +kernel
+theorem r47_i9307_c18 : chunkCheck 48 16 verts16 ((cells16.drop 2304).take 128) r47_i9307_box true (Tv 48) (1377088937045543) (268302717095365) = true := by decide +kernel
+theorem r47_i9307_c19 : chunkCheck 48 16 verts16 ((cells16.drop 2432).take 128) r47_i9307_box true (Tv 48) (689936663185738) (437809418510654) = true := by decide +kernel
+theorem r47_i9307_c20 : chunkCheck 48 16 verts16 ((cells16.drop 2560).take 128) r47_i9307_box true (Tv 48) (419961472329015) (627799527527105) = true := by decide +kernel
+theorem r47_i9307_c21 : chunkCheck 48 16 verts16 ((cells16.drop 2688).take 128) r47_i9307_box true (Tv 48) (1145596526860538) (119947453659014) = true := by decide +kernel
+theorem r47_i9307_c22 : chunkCheck 48 16 verts16 ((cells16.drop 2816).take 128) r47_i9307_box true (Tv 48) (1608821113175159) (225583508966779) = true := by decide +kernel
+theorem r47_i9307_c23 : chunkCheck 48 16 verts16 ((cells16.drop 2944).take 128) r47_i9307_box true (Tv 48) (774703418311611) (413598773771908) = true := by decide +kernel
+theorem r47_i9307_c24 : chunkCheck 48 16 verts16 ((cells16.drop 3072).take 128) r47_i9307_box true (Tv 48) (461822026323929) (556613506242491) = true := by decide +kernel
+theorem r47_i9307_c25 : chunkCheck 48 16 verts16 ((cells16.drop 3200).take 128) r47_i9307_box true (Tv 48) (311240520659457) (727468999690017) = true := by decide +kernel
+theorem r47_i9307_c26 : chunkCheck 48 16 verts16 ((cells16.drop 3328).take 128) r47_i9307_box true (Tv 48) (1263595527018424) (124477286396320) = true := by decide +kernel
+theorem r47_i9307_c27 : chunkCheck 48 16 verts16 ((cells16.drop 3456).take 128) r47_i9307_box true (Tv 48) (1455575554490912) (258542710441450) = true := by decide +kernel
+theorem r47_i9307_c28 : chunkCheck 48 16 verts16 ((cells16.drop 3584).take 128) r47_i9307_box true (Tv 48) (718520643738177) (422240758395629) = true := by decide +kernel
+theorem r47_i9307_c29 : chunkCheck 48 16 verts16 ((cells16.drop 3712).take 128) r47_i9307_box true (Tv 48) (431681454044861) (569906508139117) = true := by decide +kernel
+theorem r47_i9307_c30 : chunkCheck 48 16 verts16 ((cells16.drop 3840).take 128) r47_i9307_box true (Tv 48) (295085039793239) (738167060256945) = true := by decide +kernel
+theorem r47_i9307_c31 : chunkCheck 48 16 verts16 ((cells16.drop 3968).take 128) r47_i9307_box true (Tv 48) (211092969679340) (937891352653019) = true := by decide +kernel
+theorem r47_i9307_final : leafFinal 48 4096 verts16 r47_i9307_box true (Tv 48) [-241651550789697, 685844610168301, 1404960388378732, 1981049557651035, 1530304861492642, 1273729713531998, 1987948148945899, 1011886104128250, 1905886602891429, 1188942101991158, 1137221289231137, 1727748801292546, 857035373582877, 976601080566059, 1826987224139371, 872230219040316, 509904373942158, 1569784170593212, 1377088937045543, 689936663185738, 419961472329015, 1145596526860538, 1608821113175159, 774703418311611, 461822026323929, 311240520659457, 1263595527018424, 1455575554490912, 718520643738177, 431681454044861, 295085039793239, 211092969679340] [82340438665939, 92558155187722, 95121462718993, 147349989425009, 97930585901018, 100985524733798, 155310080090634, 104286279217333, 140389221514984, 319513731066865, 107832849351621, 229641723152733, 386842181522626, 111625235136664, 198657221352810, 395734804458074, 536693460985450, 115663436572462, 268302717095365, 437809418510654, 627799527527105, 119947453659014, 225583508966779, 413598773771908, 556613506242491, 727468999690017, 124477286396320, 258542710441450, 422240758395629, 569906508139117, 738167060256945, 937891352653019] = true := by decide +kernel
+/-- L 47 1 16 0 1.180959e-02 16 1:0 572379365141119:49 5:3 3:2 1:3 1:2 3:2 1:0 1:1 3:2 1:1 3:2 3:2 1:0 -/
+def r47_i9308_box : Box := ⟨⟨281474976710656, 286189682570560⟩, [⟨175921860444160, 211106232532992⟩, ⟨35184372088832, 70368744177664⟩, ⟨211106232532992, 281474976710656⟩, ⟨140737488355328, 211106232532992⟩, ⟨140737488355328, 211106232532992⟩, ⟨211106232532992, 281474976710656⟩]⟩
+theorem r47_i9308_c0 : chunkCheck 48 16 verts16 ((cells16.drop 0).take 128) r47_i9308_box false (Tv 48) (-118378887293284) (82386178144684) = true := by decide +kernel
+theorem r47_i9308_c1 : chunkCheck 48 16 verts16 ((cells16.drop 128).take 128) r47_i9308_box false (Tv 48) (470976572834425) (91608307275269) = true := by decide +kernel
+theorem r47_i9308_c2 : chunkCheck 48 16 verts16 ((cells16.drop 256).take 128) r47_i9308_box false (Tv 48) (794415398200020) (94938520572425) = true := by decide +kernel
+theorem r47_i9308_c3 : chunkCheck 48 16 verts16 ((cells16.drop 384).take 128) r47_i9308_box false (Tv 48) (937711828609416) (165970747302580) = true := by decide +kernel
+theorem r47_i9308_c4 : chunkCheck 48 16 verts16 ((cells16.drop 512).take 128) r47_i9308_box false (Tv 48) (782336313576299) (98781074376835) = true := by decide +kernel
+theorem r47_i9308_c5 : chunkCheck 48 16 verts16 ((cells16.drop 640).take 128) r47_i9308_box false (Tv 48) (480782393950516) (103135968688501) = true := by decide +kernel
+theorem r47_i9308_c6 : chunkCheck 48 16 verts16 ((cells16.drop 768).take 128) r47_i9308_box false (Tv 48) (886182684537251) (172826379016469) = true := by decide +kernel
+theorem r47_i9308_c7 : chunkCheck 48 16 verts16 ((cells16.drop 896).take 128) r47_i9308_box false (Tv 48) (338146406505802) (108003203507420) = true := by decide +kernel
+theorem r47_i9308_c8 : chunkCheck 48 16 verts16 ((cells16.drop 1024).take 128) r47_i9308_box false (Tv 48) (918045264490010) (151918104129255) = true := by decide +kernel
+theorem r47_i9308_c9 : chunkCheck 48 16 verts16 ((cells16.drop 1152).take 128) r47_i9308_box false (Tv 48) (370378810478874) (341117550855236) = true := by decide +kernel
+theorem r47_i9308_c10 : chunkCheck 48 16 verts16 ((cells16.drop 1280).take 128) r47_i9308_box false (Tv 48) (647678278742613) (113382778833595) = true := by decide +kernel
+theorem r47_i9308_c11 : chunkCheck 48 16 verts16 ((cells16.drop 1408).take 128) r47_i9308_box false (Tv 48) (575205318284740) (242870395456971) = true := by decide +kernel
+theorem r47_i9308_c12 : chunkCheck 48 16 verts16 ((cells16.drop 1536).take 128) r47_i9308_box false (Tv 48) (259658434678553) (434180711123890) = true := by decide +kernel
+theorem r47_i9308_c13 : chunkCheck 48 16 verts16 ((cells16.drop 1664).take 128) r47_i9308_box false (Tv 48) (561330824998023) (119274694667024) = true := by decide +kernel
+theorem r47_i9308_c14 : chunkCheck 48 16 verts16 ((cells16.drop 1792).take 128) r47_i9308_box false (Tv 48) (601683564768799) (221840273652098) = true := by decide +kernel
+theorem r47_i9308_c15 : chunkCheck 48 16 verts16 ((cells16.drop 1920).take 128) r47_i9308_box false (Tv 48) (264080954457724) (431167633214411) = true := by decide +kernel
+theorem r47_i9308_c16 : chunkCheck 48 16 verts16 ((cells16.drop 2048).take 128) r47_i9308_box false (Tv 48) (149743947896530) (609413390971996) = true := by decide +kernel
+theorem r47_i9308_c17 : chunkCheck 48 16 verts16 ((cells16.drop 2176).take 128) r47_i9308_box false (Tv 48) (757619168276773) (125678951007709) = true := by decide +kernel
+theorem r47_i9308_c18 : chunkCheck 48 16 verts16 ((cells16.drop 2304).take 128) r47_i9308_box false (Tv 48) (427255383295889) (285968338277404) = true := by decide +kernel
+theorem r47_i9308_c19 : chunkCheck 48 16 verts16 ((cells16.drop 2432).take 128) r47_i9308_box false (Tv 48) (205003072916291) (475936837542136) = true := by decide +kernel
+theorem r47_i9308_c20 : chunkCheck 48 16 verts16 ((cells16.drop 2560).take 128) r47_i9308_box false (Tv 48) (122363792425160) (698511775441594) = true := by decide +kernel
+theorem r47_i9308_c21 : chunkCheck 48 16 verts16 ((cells16.drop 2688).take 128) r47_i9308_box false (Tv 48) (611875382566594) (132595547855647) = true := by decide +kernel
+theorem r47_i9308_c22 : chunkCheck 48 16 verts16 ((cells16.drop 2816).take 128) r47_i9308_box false (Tv 48) (509670294864510) (241504501397797) = true := by decide +kernel
+theorem r47_i9308_c23 : chunkCheck 48 16 verts16 ((cells16.drop 2944).take 128) r47_i9308_box false (Tv 48) (230214897307092) (460224909177181) = true := by decide +kernel
+theorem r47_i9308_c24 : chunkCheck 48 16 verts16 ((cells16.drop 3072).take 128) r47_i9308_box false (Tv 48) (134531283177688) (632493333233314) = true := by decide +kernel
+theorem r47_i9308_c25 : chunkCheck 48 16 verts16 ((cells16.drop 3200).take 128) r47_i9308_box false (Tv 48) (89570990277356) (828402528773759) = true := by decide +kernel
+theorem r47_i9308_c26 : chunkCheck 48 16 verts16 ((cells16.drop 3328).take 128) r47_i9308_box false (Tv 48) (662181777268217) (140024485210841) = true := by decide +kernel
+theorem r47_i9308_c27 : chunkCheck 48 16 verts16 ((cells16.drop 3456).take 128) r47_i9308_box false (Tv 48) (464388899517387) (286895375056904) = true := by decide +kernel
+theorem r47_i9308_c28 : chunkCheck 48 16 verts16 ((cells16.drop 3584).take 128) r47_i9308_box false (Tv 48) (211113320023493) (473997221089450) = true := by decide +kernel
+theorem r47_i9308_c29 : chunkCheck 48 16 verts16 ((cells16.drop 3712).take 128) r47_i9308_box false (Tv 48) (124967342178809) (644801815124855) = true := by decide +kernel
+theorem r47_i9308_c30 : chunkCheck 48 16 verts16 ((cells16.drop 3840).take 128) r47_i9308_box false (Tv 48) (84642354247880) (840772017474571) = true := by decide +kernel
+theorem r47_i9308_c31 : chunkCheck 48 16 verts16 ((cells16.drop 3968).take 128) r47_i9308_box false (Tv 48) (60148896147147) (1063432664968596) = true := by decide +kernel
+theorem r47_i9308_final : leafFinal 48 4096 verts16 r47_i9308_box false (Tv 48) [-118378887293284, 470976572834425, 794415398200020, 937711828609416, 782336313576299, 480782393950516, 886182684537251, 338146406505802, 918045264490010, 370378810478874, 647678278742613, 575205318284740, 259658434678553, 561330824998023, 601683564768799, 264080954457724, 149743947896530, 757619168276773, 427255383295889, 205003072916291, 122363792425160, 611875382566594, 509670294864510, 230214897307092, 134531283177688, 89570990277356, 662181777268217, 464388899517387, 211113320023493, 124967342178809, 84642354247880, 60148896147147] [82386178144684, 91608307275269, 94938520572425, 165970747302580, 98781074376835, 103135968688501, 172826379016469, 108003203507420, 151918104129255, 341117550855236, 113382778833595, 242870395456971, 434180711123890, 119274694667024, 221840273652098, 431167633214411, 609413390971996, 125678951007709, 285968338277404, 475936837542136, 698511775441594, 132595547855647, 241504501397797, 460224909177181, 632493333233314, 828402528773759, 140024485210841, 286895375056904, 473997221089450, 644801815124855, 840772017474571, 1063432664968596] = true := by decide +kernel
+/-- L 47 1 16 1 2.914207e-02 16 1:0 572379365141119:49 7:3 1:0 1:3 1:2 3:2 1:0 1:1 3:2 1:1 3:2 3:2 1:0 -/
+def r47_i9309_box : Box := ⟨⟨281474976710656, 286189682570560⟩, [⟨246290604621824, 281474976710656⟩, ⟨35184372088832, 70368744177664⟩, ⟨211106232532992, 281474976710656⟩, ⟨140737488355328, 211106232532992⟩, ⟨140737488355328, 211106232532992⟩, ⟨211106232532992, 281474976710656⟩]⟩
+theorem r47_i9309_c0 : chunkCheck 48 16 verts16 ((cells16.drop 0).take 128) r47_i9309_box true (Tv 48) (41177524142824) (82340438665939) = true := by decide +kernel
+theorem r47_i9309_c1 : chunkCheck 48 16 verts16 ((cells16.drop 128).take 128) r47_i9309_box true (Tv 48) (904913972559847) (92558155187722) = true := by decide +kernel
+theorem r47_i9309_c2 : chunkCheck 48 16 verts16 ((cells16.drop 256).take 128) r47_i9309_box true (Tv 48) (1514595031715459) (95121462718993) = true := by decide +kernel
+theorem r47_i9309_c3 : chunkCheck 48 16 verts16 ((cells16.drop 384).take 128) r47_i9309_box true (Tv 48) (1966269913095480) (159207012592905) = true := by decide +kernel
+theorem r47_i9309_c4 : chunkCheck 48 16 verts16 ((cells16.drop 512).take 128) r47_i9309_box true (Tv 48) (1584813226165404) (97930585901018) = true := by decide +kernel
+theorem r47_i9309_c5 : chunkCheck 48 16 verts16 ((cells16.drop 640).take 128) r47_i9309_box true (Tv 48) (1227964782895070) (100985524733798) = true := by decide +kernel
+theorem r47_i9309_c6 : chunkCheck 48 16 verts16 ((cells16.drop 768).take 128) r47_i9309_box true (Tv 48) (1956096091510252) (164532209221219) = true := by decide +kernel
+theorem r47_i9309_c7 : chunkCheck 48 16 verts16 ((cells16.drop 896).take 128) r47_i9309_box true (Tv 48) (955821996337726) (104286279217333) = true := by decide +kernel
+theorem r47_i9309_c8 : chunkCheck 48 16 verts16 ((cells16.drop 1024).take 128) r47_i9309_box true (Tv 48) (1932713883939308) (148293903626914) = true := by decide +kernel
+theorem r47_i9309_c9 : chunkCheck 48 16 verts16 ((cells16.drop 1152).take 128) r47_i9309_box true (Tv 48) (1123040505282241) (327418413178795) = true := by decide +kernel
+theorem r47_i9309_c10 : chunkCheck 48 16 verts16 ((cells16.drop 1280).take 128) r47_i9309_box true (Tv 48) (1184594809478796) (107832849351621) = true := by decide +kernel
+theorem r47_i9309_c11 : chunkCheck 48 16 verts16 ((cells16.drop 1408).take 128) r47_i9309_box true (Tv 48) (1663011528502871) (233264702454034) = true := by decide +kernel
+theorem r47_i9309_c12 : chunkCheck 48 16 verts16 ((cells16.drop 1536).take 128) r47_i9309_box true (Tv 48) (817789615517749) (396393672407875) = true := by decide +kernel
+theorem r47_i9309_c13 : chunkCheck 48 16 verts16 ((cells16.drop 1664).take 128) r47_i9309_box true (Tv 48) (988212554363390) (111625235136664) = true := by decide +kernel
+theorem r47_i9309_c14 : chunkCheck 48 16 verts16 ((cells16.drop 1792).take 128) r47_i9309_box true (Tv 48) (1780117153980712) (203927009427430) = true := by decide +kernel
+theorem r47_i9309_c15 : chunkCheck 48 16 verts16 ((cells16.drop 1920).take 128) r47_i9309_box true (Tv 48) (843724544757191) (403639486570005) = true := by decide +kernel
+theorem r47_i9309_c16 : chunkCheck 48 16 verts16 ((cells16.drop 2048).take 128) r47_i9309_box true (Tv 48) (491586768397857) (547233037134690) = true := by decide +kernel
+theorem r47_i9309_c17 : chunkCheck 48 16 verts16 ((cells16.drop 2176).take 128) r47_i9309_box true (Tv 48) (1577268284958684) (115663436572462) = true := by decide +kernel
+theorem r47_i9309_c18 : chunkCheck 48 16 verts16 ((cells16.drop 2304).take 128) r47_i9309_box true (Tv 48) (1342284330489387) (278183569735278) = true := by decide +kernel
+theorem r47_i9309_c19 : chunkCheck 48 16 verts16 ((cells16.drop 2432).take 128) r47_i9309_box true (Tv 48) (671583819842572) (451642612206532) = true := by decide +kernel
+theorem r47_i9309_c20 : chunkCheck 48 16 verts16 ((cells16.drop 2560).take 128) r47_i9309_box true (Tv 48) (410961700559659) (637680380167018) = true := by decide +kernel
+theorem r47_i9309_c21 : chunkCheck 48 16 verts16 ((cells16.drop 2688).take 128) r47_i9309_box true (Tv 48) (1142823529780078) (119947453659014) = true := by decide +kernel
+theorem r47_i9309_c22 : chunkCheck 48 16 verts16 ((cells16.drop 2816).take 128) r47_i9309_box true (Tv 48) (1585532481747017) (230853297041399) = true := by decide +kernel
+theorem r47_i9309_c23 : chunkCheck 48 16 verts16 ((cells16.drop 2944).take 128) r47_i9309_box true (Tv 48) (763247065492405) (418209838337201) = true := by decide +kernel
+theorem r47_i9309_c24 : chunkCheck 48 16 verts16 ((cells16.drop 3072).take 128) r47_i9309_box true (Tv 48) (454855106476055) (562542017826438) = true := by decide +kernel
+theorem r47_i9309_c25 : chunkCheck 48 16 verts16 ((cells16.drop 3200).take 128) r47_i9309_box true (Tv 48) (306529045851722) (734714958292620) = true := by decide +kernel
+theorem r47_i9309_c26 : chunkCheck 48 16 verts16 ((cells16.drop 3328).take 128) r47_i9309_box true (Tv 48) (1268718495384387) (124477286396320) = true := by decide +kernel
+theorem r47_i9309_c27 : chunkCheck 48 16 verts16 ((cells16.drop 3456).take 128) r47_i9309_box true (Tv 48) (1450033565131681) (259860157460105) = true := by decide +kernel
+theorem r47_i9309_c28 : chunkCheck 48 16 verts16 ((cells16.drop 3584).take 128) r47_i9309_box true (Tv 48) (714851607405274) (424875652432939) = true := by decide +kernel
+theorem r47_i9309_c29 : chunkCheck 48 16 verts16 ((cells16.drop 3712).take 128) r47_i9309_box true (Tv 48) (429563331077856) (573858849195082) = true := by decide +kernel
+theorem r47_i9309_c30 : chunkCheck 48 16 verts16 ((cells16.drop 3840).take 128) r47_i9309_box true (Tv 48) (293569128517977) (742119401312910) = true := by decide +kernel
+theorem r47_i9309_c31 : chunkCheck 48 16 verts16 ((cells16.drop 3968).take 128) r47_i9309_box true (Tv 48) (210255332563303) (942502417218312) = true := by decide +kernel
+theorem r47_i9309_final : leafFinal 48 4096 verts16 r47_i9309_box true (Tv 48) [41177524142824, 904913972559847, 1514595031715459, 1966269913095480, 1584813226165404, 1227964782895070, 1956096091510252, 955821996337726, 1932713883939308, 1123040505282241, 1184594809478796, 1663011528502871, 817789615517749, 988212554363390, 1780117153980712, 843724544757191, 491586768397857, 1577268284958684, 1342284330489387, 671583819842572, 410961700559659, 1142823529780078, 1585532481747017, 763247065492405, 454855106476055, 306529045851722, 1268718495384387, 1450033565131681, 714851607405274, 429563331077856, 293569128517977, 210255332563303] [82340438665939, 92558155187722, 95121462718993, 159207012592905, 97930585901018, 100985524733798, 164532209221219, 104286279217333, 148293903626914, 327418413178795, 107832849351621, 233264702454034, 396393672407875, 111625235136664, 203927009427430, 403639486570005, 547233037134690, 115663436572462, 278183569735278, 451642612206532, 637680380167018, 119947453659014, 230853297041399, 418209838337201, 562542017826438, 734714958292620, 124477286396320, 259860157460105, 424875652432939, 573858849195082, 742119401312910, 942502417218312] = true := by decide +kernel
+/-- L 47 1 16 0 1.169373e-02 16 1:0 572379365141119:49 5:3 3:2 1:3 1:2 1:1 3:2 3:2 1:0 1:1 3:2 3:2 1:0 -/
+def r47_i9310_box : Box := ⟨⟨281474976710656, 286189682570560⟩, [⟨175921860444160, 211106232532992⟩, ⟨35184372088832, 70368744177664⟩, ⟨140737488355328, 211106232532992⟩, ⟨211106232532992, 281474976710656⟩, ⟨140737488355328, 211106232532992⟩, ⟨211106232532992, 281474976710656⟩]⟩
+theorem r47_i9310_c0 : chunkCheck 48 16 verts16 ((cells16.drop 0).take 128) r47_i9310_box false (Tv 48) (-279660349941729) (82386178144684) = true := by decide +kernel
+theorem r47_i9310_c1 : chunkCheck 48 16 verts16 ((cells16.drop 128).take 128) r47_i9310_box false (Tv 48) (496917377144223) (91608307275269) = true := by decide +kernel
+theorem r47_i9310_c2 : chunkCheck 48 16 verts16 ((cells16.drop 256).take 128) r47_i9310_box false (Tv 48) (815635053357816) (94938520572425) = true := by decide +kernel
+theorem r47_i9310_c3 : chunkCheck 48 16 verts16 ((cells16.drop 384).take 128) r47_i9310_box false (Tv 48) (971309309709754) (157626916184432) = true := by decide +kernel
+theorem r47_i9310_c4 : chunkCheck 48 16 verts16 ((cells16.drop 512).take 128) r47_i9310_box false (Tv 48) (812408185956475) (98781074376835) = true := by decide +kernel
+theorem r47_i9310_c5 : chunkCheck 48 16 verts16 ((cells16.drop 640).take 128) r47_i9310_box false (Tv 48) (559096217883250) (103135968688501) = true := by decide +kernel
+theorem r47_i9310_c6 : chunkCheck 48 16 verts16 ((cells16.drop 768).take 128) r47_i9310_box false (Tv 48) (881876912733504) (168874037960504) = true := by decide +kernel
+theorem r47_i9310_c7 : chunkCheck 48 16 verts16 ((cells16.drop 896).take 128) r47_i9310_box false (Tv 48) (388674654373928) (108003203507420) = true := by decide +kernel
+theorem r47_i9310_c8 : chunkCheck 48 16 verts16 ((cells16.drop 1024).take 128) r47_i9310_box false (Tv 48) (927393727049264) (144013422017325) = true := by decide +kernel
+theorem r47_i9310_c9 : chunkCheck 48 16 verts16 ((cells16.drop 1152).take 128) r47_i9310_box false (Tv 48) (375368395641846) (359561809116407) = true := by decide +kernel
+theorem r47_i9310_c10 : chunkCheck 48 16 verts16 ((cells16.drop 1280).take 128) r47_i9310_box false (Tv 48) (661196744594412) (113382778833595) = true := by decide +kernel
+theorem r47_i9310_c11 : chunkCheck 48 16 verts16 ((cells16.drop 1408).take 128) r47_i9310_box false (Tv 48) (556185639438766) (264523228473742) = true := by decide +kernel
+theorem r47_i9310_c12 : chunkCheck 48 16 verts16 ((cells16.drop 1536).take 128) r47_i9310_box false (Tv 48) (262033012289556) (443402840254475) = true := by decide +kernel
+theorem r47_i9310_c13 : chunkCheck 48 16 verts16 ((cells16.drop 1664).take 128) r47_i9310_box false (Tv 48) (568127291501796) (119274694667024) = true := by decide +kernel
+theorem r47_i9310_c14 : chunkCheck 48 16 verts16 ((cells16.drop 1792).take 128) r47_i9310_box false (Tv 48) (575569962683819) (223499392142845) = true := by decide +kernel
+theorem r47_i9310_c15 : chunkCheck 48 16 verts16 ((cells16.drop 1920).take 128) r47_i9310_box false (Tv 48) (258423288724532) (458883259475878) = true := by decide +kernel
+theorem r47_i9310_c16 : chunkCheck 48 16 verts16 ((cells16.drop 2048).take 128) r47_i9310_box false (Tv 48) (151889345990111) (613804881034179) = true := by decide +kernel
+theorem r47_i9310_c17 : chunkCheck 48 16 verts16 ((cells16.drop 2176).take 128) r47_i9310_box false (Tv 48) (766660970942939) (125678951007709) = true := by decide +kernel
+theorem r47_i9310_c18 : chunkCheck 48 16 verts16 ((cells16.drop 2304).take 128) r47_i9310_box false (Tv 48) (400247390332315) (276087485637492) = true := by decide +kernel
+theorem r47_i9310_c19 : chunkCheck 48 16 verts16 ((cells16.drop 2432).take 128) r47_i9310_box false (Tv 48) (200754517811493) (464701983808271) = true := by decide +kernel
+theorem r47_i9310_c20 : chunkCheck 48 16 verts16 ((cells16.drop 2560).take 128) r47_i9310_box false (Tv 48) (121913631613704) (717834331715201) = true := by decide +kernel
+theorem r47_i9310_c21 : chunkCheck 48 16 verts16 ((cells16.drop 2688).take 128) r47_i9310_box false (Tv 48) (594206872328229) (132595547855647) = true := by decide +kernel
+theorem r47_i9310_c22 : chunkCheck 48 16 verts16 ((cells16.drop 2816).take 128) r47_i9310_box false (Tv 48) (485258779951339) (236234713323177) = true := by decide +kernel
+theorem r47_i9310_c23 : chunkCheck 48 16 verts16 ((cells16.drop 2944).take 128) r47_i9310_box false (Tv 48) (218414331068009) (471033048647918) = true := by decide +kernel
+theorem r47_i9310_c24 : chunkCheck 48 16 verts16 ((cells16.drop 3072).take 128) r47_i9310_box false (Tv 48) (131747151389585) (637616905006744) = true := by decide +kernel
+theorem r47_i9310_c25 : chunkCheck 48 16 verts16 ((cells16.drop 3200).take 128) r47_i9310_box false (Tv 48) (89413375458569) (836990553829872) = true := by decide +kernel
+theorem r47_i9310_c26 : chunkCheck 48 16 verts16 ((cells16.drop 3328).take 128) r47_i9310_box false (Tv 48) (609655288232186) (140024485210841) = true := by decide +kernel
+theorem r47_i9310_c27 : chunkCheck 48 16 verts16 ((cells16.drop 3456).take 128) r47_i9310_box false (Tv 48) (419583179915238) (289701104830260) = true := by decide +kernel
+theorem r47_i9310_c28 : chunkCheck 48 16 verts16 ((cells16.drop 3584).take 128) r47_i9310_box false (Tv 48) (198037705975319) (477876453994821) = true := by decide +kernel
+theorem r47_i9310_c29 : chunkCheck 48 16 verts16 ((cells16.drop 3712).take 128) r47_i9310_box false (Tv 48) (120456433448494) (644313927351573) = true := by decide +kernel
+theorem r47_i9310_c30 : chunkCheck 48 16 verts16 ((cells16.drop 3840).take 128) r47_i9310_box false (Tv 48) (83289298829366) (843541193172629) = true := by decide +kernel
+theorem r47_i9310_c31 : chunkCheck 48 16 verts16 ((cells16.drop 3968).take 128) r47_i9310_box false (Tv 48) (59870570462895) (1075558251457988) = true := by decide +kernel
+theorem r47_i9310_final : leafFinal 48 4096 verts16 r47_i9310_box false (Tv 48) [-279660349941729, 496917377144223, 815635053357816, 971309309709754, 812408185956475, 559096217883250, 881876912733504, 388674654373928, 927393727049264, 375368395641846, 661196744594412, 556185639438766, 262033012289556, 568127291501796, 575569962683819, 258423288724532, 151889345990111, 766660970942939, 400247390332315, 200754517811493, 121913631613704, 594206872328229, 485258779951339, 218414331068009, 131747151389585, 89413375458569, 609655288232186, 419583179915238, 198037705975319, 120456433448494, 83289298829366, 59870570462895] [82386178144684, 91608307275269, 94938520572425, 157626916184432, 98781074376835, 103135968688501, 168874037960504, 108003203507420, 144013422017325, 359561809116407, 113382778833595, 264523228473742, 443402840254475, 119274694667024, 223499392142845, 458883259475878, 613804881034179, 125678951007709, 276087485637492, 464701983808271, 717834331715201, 132595547855647, 236234713323177, 471033048647918, 637616905006744, 836990553829872, 140024485210841, 289701104830260, 477876453994821, 644313927351573, 843541193172629, 1075558251457988] = true := by decide +kernel
+/-- L 47 1 16 1 2.899314e-02 16 1:0 572379365141119:49 7:3 1:0 1:3 1:2 1:1 3:2 3:2 1:0 1:1 3:2 3:2 1:0 -/
+def r47_i9311_box : Box := ⟨⟨281474976710656, 286189682570560⟩, [⟨246290604621824, 281474976710656⟩, ⟨35184372088832, 70368744177664⟩, ⟨140737488355328, 211106232532992⟩, ⟨211106232532992, 281474976710656⟩, ⟨140737488355328, 211106232532992⟩, ⟨211106232532992, 281474976710656⟩]⟩
+theorem r47_i9311_c0 : chunkCheck 48 16 verts16 ((cells16.drop 0).take 128) r47_i9311_box true (Tv 48) (-202027031277868) (82340438665939) = true := by decide +kernel
+theorem r47_i9311_c1 : chunkCheck 48 16 verts16 ((cells16.drop 128).take 128) r47_i9311_box true (Tv 48) (780015602814925) (92558155187722) = true := by decide +kernel
+theorem r47_i9311_c2 : chunkCheck 48 16 verts16 ((cells16.drop 256).take 128) r47_i9311_box true (Tv 48) (1499186285543017) (95121462718993) = true := by decide +kernel
+theorem r47_i9311_c3 : chunkCheck 48 16 verts16 ((cells16.drop 384).take 128) r47_i9311_box true (Tv 48) (2025051301348052) (150637155696611) = true := by decide +kernel
+theorem r47_i9311_c4 : chunkCheck 48 16 verts16 ((cells16.drop 512).take 128) r47_i9311_box true (Tv 48) (1604321391496762) (97930585901018) = true := by decide +kernel
+theorem r47_i9311_c5 : chunkCheck 48 16 verts16 ((cells16.drop 640).take 128) r47_i9311_box true (Tv 48) (1335273982640935) (100985524733798) = true := by decide +kernel
+theorem r47_i9311_c6 : chunkCheck 48 16 verts16 ((cells16.drop 768).take 128) r47_i9311_box true (Tv 48) (1974808171699347) (160240829498037) = true := by decide +kernel
+theorem r47_i9311_c7 : chunkCheck 48 16 verts16 ((cells16.drop 896).take 128) r47_i9311_box true (Tv 48) (1045411511548154) (104286279217333) = true := by decide +kernel
+theorem r47_i9311_c8 : chunkCheck 48 16 verts16 ((cells16.drop 1024).take 128) r47_i9311_box true (Tv 48) (1976117973462197) (140389221514984) = true := by decide +kernel
+theorem r47_i9311_c9 : chunkCheck 48 16 verts16 ((cells16.drop 1152).take 128) r47_i9311_box true (Tv 48) (1152301412977318) (330033953390999) = true := by decide +kernel
+theorem r47_i9311_c10 : chunkCheck 48 16 verts16 ((cells16.drop 1280).take 128) r47_i9311_box true (Tv 48) (1292617639416131) (107832849351621) = true := by decide +kernel
+theorem r47_i9311_c11 : chunkCheck 48 16 verts16 ((cells16.drop 1408).take 128) r47_i9311_box true (Tv 48) (1667328748519158) (244433971374943) = true := by decide +kernel
+theorem r47_i9311_c12 : chunkCheck 48 16 verts16 ((cells16.drop 1536).take 128) r47_i9311_box true (Tv 48) (833821609899405) (399009212620078) = true := by decide +kernel
+theorem r47_i9311_c13 : chunkCheck 48 16 verts16 ((cells16.drop 1664).take 128) r47_i9311_box true (Tv 48) (1099937753069254) (111625235136664) = true := by decide +kernel
+theorem r47_i9311_c14 : chunkCheck 48 16 verts16 ((cells16.drop 1792).take 128) r47_i9311_box true (Tv 48) (1711408694388917) (211805886439218) = true := by decide +kernel
+theorem r47_i9311_c15 : chunkCheck 48 16 verts16 ((cells16.drop 1920).take 128) r47_i9311_box true (Tv 48) (831675518616891) (410200916563138) = true := by decide +kernel
+theorem r47_i9311_c16 : chunkCheck 48 16 verts16 ((cells16.drop 2048).take 128) r47_i9311_box true (Tv 48) (502873762562614) (546228823683111) = true := by decide +kernel
+theorem r47_i9311_c17 : chunkCheck 48 16 verts16 ((cells16.drop 2176).take 128) r47_i9311_box true (Tv 48) (1599719445485689) (115663436572462) = true := by decide +kernel
+theorem r47_i9311_c18 : chunkCheck 48 16 verts16 ((cells16.drop 2304).take 128) r47_i9311_box true (Tv 48) (1267006503786065) (268302717095365) = true := by decide +kernel
+theorem r47_i9311_c19 : chunkCheck 48 16 verts16 ((cells16.drop 2432).take 128) r47_i9311_box true (Tv 48) (661366268806714) (441918376350157) = true := by decide +kernel
+theorem r47_i9311_c20 : chunkCheck 48 16 verts16 ((cells16.drop 2560).take 128) r47_i9311_box true (Tv 48) (411430489947468) (637661026341911) = true := by decide +kernel
+theorem r47_i9311_c21 : chunkCheck 48 16 verts16 ((cells16.drop 2688).take 128) r47_i9311_box true (Tv 48) (1175304824363201) (119947453659014) = true := by decide +kernel
+theorem r47_i9311_c22 : chunkCheck 48 16 verts16 ((cells16.drop 2816).take 128) r47_i9311_box true (Tv 48) (1479549915018500) (225583508966779) = true := by decide +kernel
+theorem r47_i9311_c23 : chunkCheck 48 16 verts16 ((cells16.drop 2944).take 128) r47_i9311_box true (Tv 48) (725776115495298) (433002086559410) = true := by decide +kernel
+theorem r47_i9311_c24 : chunkCheck 48 16 verts16 ((cells16.drop 3072).take 128) r47_i9311_box true (Tv 48) (446680053566706) (573049337600502) = true := by decide +kernel
+theorem r47_i9311_c25 : chunkCheck 48 16 verts16 ((cells16.drop 3200).take 128) r47_i9311_box true (Tv 48) (307046493063177) (737330498504824) = true := by decide +kernel
+theorem r47_i9311_c26 : chunkCheck 48 16 verts16 ((cells16.drop 3328).take 128) r47_i9311_box true (Tv 48) (1310436229990567) (124477286396320) = true := by decide +kernel
+theorem r47_i9311_c27 : chunkCheck 48 16 verts16 ((cells16.drop 3456).take 128) r47_i9311_box true (Tv 48) (1329888939382523) (274006584723059) = true := by decide +kernel
+theorem r47_i9311_c28 : chunkCheck 48 16 verts16 ((cells16.drop 3584).take 128) r47_i9311_box true (Tv 48) (670086105135100) (443121360622842) = true := by decide +kernel
+theorem r47_i9311_c29 : chunkCheck 48 16 verts16 ((cells16.drop 3712).take 128) r47_i9311_box true (Tv 48) (413944437448330) (586342339497127) = true := by decide +kernel
+theorem r47_i9311_c30 : chunkCheck 48 16 verts16 ((cells16.drop 3840).take 128) r47_i9311_box true (Tv 48) (289026075407376) (752959308479155) = true := by decide +kernel
+theorem r47_i9311_c31 : chunkCheck 48 16 verts16 ((cells16.drop 3968).take 128) r47_i9311_box true (Tv 48) (209432954273776) (943643893628323) = true := by decide +kernel
+theorem r47_i9311_final : leafFinal 48 4096 verts16 r47_i9311_box true (Tv 48) [-202027031277868, 780015602814925, 1499186285543017, 2025051301348052, 1604321391496762, 1335273982640935, 1974808171699347, 1045411511548154, 1976117973462197, 1152301412977318, 1292617639416131, 1667328748519158, 833821609899405, 1099937753069254, 1711408694388917, 831675518616891, 502873762562614, 1599719445485689, 1267006503786065, 661366268806714, 411430489947468, 1175304824363201, 1479549915018500, 725776115495298, 446680053566706, 307046493063177, 1310436229990567, 1329888939382523, 670086105135100, 413944437448330, 289026075407376, 209432954273776] [82340438665939, 92558155187722, 95121462718993, 150637155696611, 97930585901018, 100985524733798, 160240829498037, 104286279217333, 140389221514984, 330033953390999, 107832849351621, 244433971374943, 399009212620078, 111625235136664, 211805886439218, 410200916563138, 546228823683111, 115663436572462, 268302717095365, 441918376350157, 637661026341911, 119947453659014, 225583508966779, 433002086559410, 573049337600502, 737330498504824, 124477286396320, 274006584723059, 443121360622842, 586342339497127, 752959308479155, 943643893628323] = true := by decide +kernel
+end Sausage.Cert.Trk.Run

@@ -1,0 +1,54 @@
+import SqPack.Draft.R19Flat_26_33_2_G0
+
+
+
+set_option maxRecDepth 60000
+set_option maxHeartbeats 0
+set_option Elab.async false
+set_option profiler true
+set_option profiler.threshold 50
+
+
+namespace SqPack.Funded.Tree.R19Flat.K_26_33_2
+
+
+
+noncomputable def parent0 : Box := ⟨13631488,13697024,17694720,17825792,1900544,2097152⟩
+theorem join0 : RootGood parent0 := RootGood.of_split (code := 'Y') (left := B5.box) (right := B6.box) (by decide +kernel) B5.good B6.good
+
+noncomputable def parent1 : Box := ⟨13631488,13762560,17694720,17825792,1900544,2097152⟩
+theorem join1 : RootGood parent1 := RootGood.of_split (code := 'X') (left := parent0) (right := B7.box) (by decide +kernel) join0 B7.good
+
+noncomputable def parent2 : Box := ⟨13631488,13762560,17694720,17825792,1703936,2097152⟩
+theorem join2 : RootGood parent2 := RootGood.of_split (code := 'T') (left := B4.box) (right := parent1) (by decide +kernel) B4.good join1
+
+noncomputable def parent3 : Box := ⟨13631488,13762560,17563648,17825792,1703936,2097152⟩
+theorem join3 : RootGood parent3 := RootGood.of_split (code := 'Y') (left := B3.box) (right := parent2) (by decide +kernel) B3.good join2
+
+noncomputable def parent4 : Box := ⟨13631488,13893632,17563648,17825792,1703936,2097152⟩
+theorem join4 : RootGood parent4 := RootGood.of_split (code := 'X') (left := parent3) (right := B8.box) (by decide +kernel) join3 B8.good
+
+noncomputable def parent5 : Box := ⟨13631488,13893632,17563648,17825792,1310720,2097152⟩
+theorem join5 : RootGood parent5 := RootGood.of_split (code := 'T') (left := B2.box) (right := parent4) (by decide +kernel) B2.good join4
+
+noncomputable def parent6 : Box := ⟨13631488,13893632,17301504,17825792,1310720,2097152⟩
+theorem join6 : RootGood parent6 := RootGood.of_split (code := 'Y') (left := B1.box) (right := parent5) (by decide +kernel) B1.good join5
+
+noncomputable def parent7 : Box := ⟨13631488,14155776,17301504,17825792,1310720,2097152⟩
+theorem join7 : RootGood parent7 := RootGood.of_split (code := 'X') (left := parent6) (right := B9.box) (by decide +kernel) join6 B9.good
+
+noncomputable def parent8 : Box := ⟨13631488,14155776,17301504,17825792,524288,2097152⟩
+theorem join8 : RootGood parent8 := RootGood.of_split (code := 'T') (left := B0.box) (right := parent7) (by decide +kernel) B0.good join7
+
+
+
+theorem top : parent8 = standardBox 21 28 1 := by decide +kernel
+
+theorem good : RootGood (standardBox 21 28 1) := top ▸ join8
+
+#print axioms good
+
+
+
+end SqPack.Funded.Tree.R19Flat.K_26_33_2
+

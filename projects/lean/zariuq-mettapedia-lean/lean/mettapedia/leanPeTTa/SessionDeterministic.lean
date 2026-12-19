@@ -1,0 +1,1 @@
+import Algorithms.MeTTa.Simple.Backend.SessionDeterministic

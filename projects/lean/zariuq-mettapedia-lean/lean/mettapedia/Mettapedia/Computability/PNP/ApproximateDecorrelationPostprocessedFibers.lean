@@ -1,0 +1,14 @@
+module
+
+public import Mettapedia.Computability.PNP.ApproximateDecorrelationPostprocessedFibersTrue
+public import Mettapedia.Computability.PNP.ApproximateDecorrelationPostprocessedFibersFalse
+public import Mettapedia.Computability.PNP.ApproximateDecorrelationPostprocessedFibersCoinwiseProduct
+public import Mettapedia.Computability.PNP.ApproximateDecorrelationPostprocessedFibersCoinwiseSourceBounds
+public import Mettapedia.Computability.PNP.ApproximateDecorrelationPostprocessedFibersCoinwiseSourceStrict
+public import Mettapedia.Computability.PNP.ApproximateDecorrelationPostprocessedFibersZeroTolerance
+
+/-!
+# Postprocessed fiber obstructions for approximate decorrelation
+
+Compatibility hub for the postprocessed-fiber obstruction library.
+-/

@@ -1,0 +1,12 @@
+module
+
+public import Mettapedia.ProbabilityTheory.HiddenMarkovModels.FiniteHiddenMarkovModel
+public import Mettapedia.ProbabilityTheory.HiddenMarkovModels.FiniteHiddenMarkovObservedInference
+public import Mettapedia.ProbabilityTheory.HiddenMarkovModels.ControlledFiniteHiddenMarkovModel
+public import Mettapedia.ProbabilityTheory.HiddenMarkovModels.ControlledFiniteHiddenMarkovObservedInference
+
+/-!
+# Hidden Markov models
+
+Finite and controlled hidden Markov model probability interfaces.
+-/

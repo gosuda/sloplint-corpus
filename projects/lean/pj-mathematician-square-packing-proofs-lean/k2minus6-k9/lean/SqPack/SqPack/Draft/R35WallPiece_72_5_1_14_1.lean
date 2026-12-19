@@ -1,0 +1,39 @@
+import SqPack.Draft.R34WallWindow72_5
+
+namespace SqPack.Funded.Crop.PackedWall.Cert
+
+open Tree
+set_option maxRecDepth 1000000
+set_option maxHeartbeats 0
+
+theorem c35_72_5_1_14_127 : Collar.PhysicalGood ⟨37748736, 37752832, 2663424, 2664448, 137216, 140288⟩ :=
+  Fast.good "TYEXTLLTLLYEXTLETLE" 72 5 Window72_5.horizontal Window72_5.vertical _ Window72_5.horizontal_eq Window72_5.vertical_eq Window72_5.horizontal_usable Window72_5.vertical_usable (by decide +kernel)
+
+theorem c35_72_5_1_14_146 : Collar.PhysicalGood ⟨37752832, 37756928, 2663424, 2664448, 137216, 140288⟩ :=
+  Fast.good "TYEXTLLTLLYEXTLETLE" 72 5 Window72_5.horizontal Window72_5.vertical _ Window72_5.horizontal_eq Window72_5.vertical_eq Window72_5.horizontal_usable Window72_5.vertical_usable (by decide +kernel)
+
+theorem c35_72_5_1_14_167 : Collar.PhysicalGood ⟨37748736, 37752832, 2664448, 2665472, 137216, 140288⟩ :=
+  Fast.good "TLYXTLLTLLL" 72 5 Window72_5.horizontal Window72_5.vertical _ Window72_5.horizontal_eq Window72_5.vertical_eq Window72_5.horizontal_usable Window72_5.vertical_usable (by decide +kernel)
+
+theorem c35_72_5_1_14_178 : Collar.PhysicalGood ⟨37752832, 37756928, 2664448, 2665472, 137216, 140288⟩ :=
+  Fast.good "TLYXTLLTLLL" 72 5 Window72_5.horizontal Window72_5.vertical _ Window72_5.horizontal_eq Window72_5.vertical_eq Window72_5.horizontal_usable Window72_5.vertical_usable (by decide +kernel)
+
+theorem c35_72_5_1_14_189 : Collar.PhysicalGood ⟨37748736, 37756928, 2665472, 2666496, 137216, 140288⟩ :=
+  Fast.good "L" 72 5 Window72_5.horizontal Window72_5.vertical _ Window72_5.horizontal_eq Window72_5.vertical_eq Window72_5.horizontal_usable Window72_5.vertical_usable (by decide +kernel)
+
+theorem c35_72_5_1_14_190 : Collar.PhysicalGood ⟨37748736, 37756928, 2666496, 2670592, 137216, 140288⟩ :=
+  Fast.good "L" 72 5 Window72_5.horizontal Window72_5.vertical _ Window72_5.horizontal_eq Window72_5.vertical_eq Window72_5.horizontal_usable Window72_5.vertical_usable (by decide +kernel)
+
+theorem c35_72_5_1_14_193 : Collar.PhysicalGood ⟨37748736, 37756928, 2662400, 2664448, 140288, 143360⟩ :=
+  Fast.good "E" 72 5 Window72_5.horizontal Window72_5.vertical _ Window72_5.horizontal_eq Window72_5.vertical_eq Window72_5.horizontal_usable Window72_5.vertical_usable (by decide +kernel)
+
+theorem c35_72_5_1_14_197 : Collar.PhysicalGood ⟨37748736, 37752832, 2664448, 2665472, 140288, 141824⟩ :=
+  Fast.good "YXTLETLEXTLLTLL" 72 5 Window72_5.horizontal Window72_5.vertical _ Window72_5.horizontal_eq Window72_5.vertical_eq Window72_5.horizontal_usable Window72_5.vertical_usable (by decide +kernel)
+
+theorem c35_72_5_1_14_212 : Collar.PhysicalGood ⟨37748736, 37752832, 2664448, 2665472, 141824, 143360⟩ :=
+  Fast.good "YEXTLETLE" 72 5 Window72_5.horizontal Window72_5.vertical _ Window72_5.horizontal_eq Window72_5.vertical_eq Window72_5.horizontal_usable Window72_5.vertical_usable (by decide +kernel)
+
+theorem c35_72_5_1_14_222 : Collar.PhysicalGood ⟨37752832, 37756928, 2664448, 2665472, 140288, 141824⟩ :=
+  Fast.good "YXTLETLEXTLLTLL" 72 5 Window72_5.horizontal Window72_5.vertical _ Window72_5.horizontal_eq Window72_5.vertical_eq Window72_5.horizontal_usable Window72_5.vertical_usable (by decide +kernel)
+
+end SqPack.Funded.Crop.PackedWall.Cert

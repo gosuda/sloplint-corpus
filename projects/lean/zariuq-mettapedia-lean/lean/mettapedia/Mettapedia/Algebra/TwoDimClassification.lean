@@ -1,0 +1,32 @@
+module
+
+public import Algebra.TwoDimClassification
+public import Mettapedia.Algebra.SplitComplex
+public import Mettapedia.Algebra.QuadraticPolynomialPresentation
+
+/-! The quadratic algebra construction and its preservation laws live in the
+standalone inference foundation. This module exposes that canonical API. -/
+
+@[expose] public section
+namespace Mettapedia.Algebra.TwoDimClassification
+export _root_.Algebra.TwoDimClassification
+  (GeneralBilinearAlgebra MuAlgebra MuAlgebra.conj MuAlgebra.conj.eq_1
+   MuAlgebra.conjNorm MuAlgebra.conjNorm.eq_1 MuAlgebra.conjNorm_can_be_negative MuAlgebra.conjNorm_def
+   MuAlgebra.conjNorm_eq_zero_iff MuAlgebra.conjNorm_mul MuAlgebra.conjNorm_nonneg MuAlgebra.conjNorm_zero_mu
+   MuAlgebra.conj_im MuAlgebra.conj_re MuAlgebra.mul_conj_eq_norm MuAlgebra.mul_im
+   TwoDimAlgebraClass TwoDimAlgebraClass.casesOn TwoDimAlgebraClass.complex TwoDimAlgebraClass.complex.elim
+   TwoDimAlgebraClass.complex.sizeOf_spec TwoDimAlgebraClass.ctorElim TwoDimAlgebraClass.ctorElimType TwoDimAlgebraClass.ctorIdx
+   TwoDimAlgebraClass.dual TwoDimAlgebraClass.dual.elim TwoDimAlgebraClass.dual.sizeOf_spec TwoDimAlgebraClass.noConfusion
+   TwoDimAlgebraClass.noConfusionType TwoDimAlgebraClass.ofNat TwoDimAlgebraClass.ofNat_ctorIdx TwoDimAlgebraClass.rec
+   TwoDimAlgebraClass.recOn TwoDimAlgebraClass.splitComplex TwoDimAlgebraClass.splitComplex.elim TwoDimAlgebraClass.splitComplex.sizeOf_spec
+   adjoinRootAlgEquivStandard bilinearProductDef bilinearProductDef.eq_1
+   classification_trichotomy classifyByMu classifyByMu.eq_1 completingSquareAlgEquiv
+   completingSquareAlgEquiv_im completingSquareAlgEquiv_re completingSquareAlgEquiv_shift complex_not_equiv_dual
+   dual_eps_ne_zero dual_not_equiv_split instDecidableEqTwoDimAlgebraClass instReprTwoDimAlgebraClass
+   instReprTwoDimAlgebraClass.repr ks_bilinearProduct_eq_muAlgebra muAlgebraAlgEquivStandard muAlgebraNegOneAlgEquivComplex
+   muAlgebraNegOneEquivComplex muAlgebraNegOneEquivComplex.eq_1 muAlgebraRescaleAlg muAlgebraRescaleAlgOfRatio
+   muAlgebraRescaleNegAlg muAlgebraZeroAlgEquivDual muAlgebra_eq_bilinearProductDef mu_algebra_equiv_iff
+   mu_algebra_real_classification normalizedSquareParameter normalizedSquareParameter.eq_1 parameter_value_not_invariant
+   selection_theorem split_not_equiv_complex split_square_eq_zero_iff standardForm
+   standardFormAlgebra standardFormCommRing standardForm_class_eq two_dimensional_classification)
+end Mettapedia.Algebra.TwoDimClassification

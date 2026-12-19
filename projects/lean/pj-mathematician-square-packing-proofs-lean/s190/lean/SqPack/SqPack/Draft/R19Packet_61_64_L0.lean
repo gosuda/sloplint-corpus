@@ -1,0 +1,171 @@
+import SqPack.Draft.R19Packet_61_64_S0
+
+set_option maxRecDepth 60000
+set_option maxHeartbeats 0
+set_option Elab.async false
+set_option profiler true
+set_option profiler.threshold 1
+
+namespace SqPack.Funded.Sliding.Move.Packet61_64
+
+theorem p0 : PanelGood 2048 0 1 v0 := v7.good v0 recterm2 recterm3 onterm2 onterm3 (by decide +kernel)
+
+theorem p1 : PanelGood 2048 0 1 v8 := v11.good v8 recterm2 recterm3 onterm2 onterm3 (by decide +kernel)
+
+theorem p2 : PanelGood 2048 0 1 v12 := v15.good v12 recterm6 recterm7 onterm6 onterm7 (by decide +kernel)
+
+theorem p3 : PanelGood 2048 0 1 v16 := v20.good v16 recterm10 recterm11 onterm10 onterm11 (by decide +kernel)
+
+theorem p4 : PanelGood 2048 0 1 v21 := v23.good v21 recterm10 recterm13 onterm10 onterm13 (by decide +kernel)
+
+theorem p5 : PanelGood 2048 0 1 v24 := v26.good v24 recterm15 recterm16 onterm15 onterm16 (by decide +kernel)
+
+theorem p6 : PanelGood 2048 0 1 v28 := v35.good v28 recterm20 recterm21 onterm20 onterm21 (by decide +kernel)
+
+theorem p7 : PanelGood 2048 0 1 v36 := v37.good v36 recterm23 recterm11 onterm23 onterm11 (by decide +kernel)
+
+theorem p9 : PanelGood 2048 0 1 v39 := v42.good v39 recterm26 recterm27 onterm26 onterm27 (by decide +kernel)
+
+theorem p10 : PanelGood 2048 0 1 v43 := v44.good v43 recterm23 recterm11 onterm23 onterm11 (by decide +kernel)
+
+theorem p12 : PanelGood 2048 0 1 v46 := v49.good v46 recterm31 recterm32 onterm31 onterm32 (by decide +kernel)
+
+theorem p13 : PanelGood 2048 0 1 v51 := v54.good v51 recterm34 recterm16 onterm34 onterm16 (by decide +kernel)
+
+theorem p14 : PanelGood 2048 0 1 v55 := v56.good v55 recterm36 recterm16 onterm36 onterm16 (by decide +kernel)
+
+theorem p18 : PanelGood 2048 1 2 v0 := v63.good v0 recterm2 recterm3 onterm2 onterm3 (by decide +kernel)
+
+theorem p19 : PanelGood 2048 1 2 v8 := v66.good v8 recterm2 recterm3 onterm2 onterm3 (by decide +kernel)
+
+theorem p20 : PanelGood 2048 1 2 v12 := v69.good v12 recterm6 recterm7 onterm6 onterm7 (by decide +kernel)
+
+theorem p21 : PanelGood 2048 1 2 v16 := v73.good v16 recterm10 recterm11 onterm10 onterm11 (by decide +kernel)
+
+theorem p22 : PanelGood 2048 1 2 v21 := v75.good v21 recterm10 recterm13 onterm10 onterm13 (by decide +kernel)
+
+theorem p23 : PanelGood 2048 1 2 v24 := v77.good v24 recterm48 recterm16 onterm48 onterm16 (by decide +kernel)
+
+theorem p24 : PanelGood 2048 1 2 v28 := v84.good v28 recterm20 recterm21 onterm20 onterm21 (by decide +kernel)
+
+theorem p25 : PanelGood 2048 1 2 v36 := v85.good v36 recterm53 recterm11 onterm53 onterm11 (by decide +kernel)
+
+theorem p27 : PanelGood 2048 1 2 v39 := v88.good v39 recterm26 recterm27 onterm26 onterm27 (by decide +kernel)
+
+theorem p28 : PanelGood 2048 1 2 v43 := v89.good v43 recterm53 recterm11 onterm53 onterm11 (by decide +kernel)
+
+theorem p30 : PanelGood 2048 1 2 v46 := v92.good v46 recterm59 recterm60 onterm59 onterm60 (by decide +kernel)
+
+theorem p31 : PanelGood 2048 1 2 v51 := v95.good v51 recterm62 recterm16 onterm62 onterm16 (by decide +kernel)
+
+theorem p32 : PanelGood 2048 1 2 v55 := v96.good v55 recterm64 recterm16 onterm64 onterm16 (by decide +kernel)
+
+theorem p36 : PanelGood 1024 1 2 v0 := v103.good v0 recterm2 recterm3 onterm2 onterm3 (by decide +kernel)
+
+theorem p37 : PanelGood 1024 1 2 v8 := v106.good v8 recterm2 recterm3 onterm2 onterm3 (by decide +kernel)
+
+theorem p38 : PanelGood 1024 1 2 v12 := v109.good v12 recterm6 recterm7 onterm6 onterm7 (by decide +kernel)
+
+theorem p39 : PanelGood 1024 1 2 v16 := v113.good v16 recterm23 recterm11 onterm23 onterm11 (by decide +kernel)
+
+theorem p40 : PanelGood 1024 1 2 v21 := v115.good v21 recterm23 recterm11 onterm23 onterm11 (by decide +kernel)
+
+theorem p41 : PanelGood 1024 1 2 v24 := v117.good v24 recterm76 recterm16 onterm76 onterm16 (by decide +kernel)
+
+theorem p42 : PanelGood 1024 1 2 v28 := v124.good v28 recterm80 recterm21 onterm80 onterm21 (by decide +kernel)
+
+theorem p43 : PanelGood 1024 1 2 v36 := v125.good v36 recterm82 recterm11 onterm82 onterm11 (by decide +kernel)
+
+theorem p45 : PanelGood 1024 1 2 v39 := v128.good v39 recterm85 recterm86 onterm85 onterm86 (by decide +kernel)
+
+theorem p46 : PanelGood 1024 1 2 v43 := v129.good v43 recterm82 recterm11 onterm82 onterm11 (by decide +kernel)
+
+theorem p48 : PanelGood 1024 1 2 v46 := v132.good v46 recterm90 recterm60 onterm90 onterm60 (by decide +kernel)
+
+theorem p49 : PanelGood 1024 1 2 v51 := v135.good v51 recterm92 recterm16 onterm92 onterm16 (by decide +kernel)
+
+theorem p50 : PanelGood 1024 1 2 v55 := v136.good v55 recterm94 recterm16 onterm94 onterm16 (by decide +kernel)
+
+theorem p54 : PanelGood 512 1 2 v0 := v143.good v0 recterm100 recterm3 onterm100 onterm3 (by decide +kernel)
+
+theorem p55 : PanelGood 512 1 2 v8 := v146.good v8 recterm100 recterm3 onterm100 onterm3 (by decide +kernel)
+
+theorem p56 : PanelGood 512 1 2 v12 := v149.good v12 recterm103 recterm7 onterm103 onterm7 (by decide +kernel)
+
+theorem p57 : PanelGood 512 1 2 v16 := v153.good v16 recterm106 recterm11 onterm106 onterm11 (by decide +kernel)
+
+theorem p58 : PanelGood 512 1 2 v21 := v155.good v21 recterm108 recterm13 onterm108 onterm13 (by decide +kernel)
+
+theorem p59 : PanelGood 512 1 2 v157 := v163.good v157 recterm111 recterm112 onterm111 onterm112 (by decide +kernel)
+
+theorem p60 : PanelGood 512 1 2 v164 := v166.good v164 recterm114 recterm16 onterm114 onterm16 (by decide +kernel)
+
+theorem p62 : PanelGood 512 1 2 v167 := v168.good v167 recterm117 recterm118 onterm117 onterm118 (by decide +kernel)
+
+theorem p64 : PanelGood 512 1 2 v28 := v175.good v28 recterm123 recterm21 onterm123 onterm21 (by decide +kernel)
+
+theorem p65 : PanelGood 512 1 2 v36 := v176.good v36 recterm125 recterm11 onterm125 onterm11 (by decide +kernel)
+
+theorem p67 : PanelGood 512 1 2 v39 := v179.good v39 recterm128 recterm86 onterm128 onterm86 (by decide +kernel)
+
+theorem p68 : PanelGood 512 1 2 v43 := v180.good v43 recterm130 recterm11 onterm130 onterm11 (by decide +kernel)
+
+theorem p70 : PanelGood 512 1 2 v46 := v183.good v46 recterm133 recterm60 onterm133 onterm60 (by decide +kernel)
+
+theorem p71 : PanelGood 512 1 2 v51 := v185.good v51 recterm135 recterm16 onterm135 onterm16 (by decide +kernel)
+
+theorem p72 : PanelGood 512 1 2 v55 := v186.good v55 recterm137 recterm16 onterm137 onterm16 (by decide +kernel)
+
+theorem p76 : PanelGood 512 2 3 v0 := v193.good v0 recterm143 recterm3 onterm143 onterm3 (by decide +kernel)
+
+theorem p77 : PanelGood 512 2 3 v8 := v196.good v8 recterm143 recterm3 onterm143 onterm3 (by decide +kernel)
+
+theorem p78 : PanelGood 512 2 3 v12 := v199.good v12 recterm103 recterm7 onterm103 onterm7 (by decide +kernel)
+
+theorem p79 : PanelGood 512 2 3 v16 := v203.good v16 recterm26 recterm13 onterm26 onterm13 (by decide +kernel)
+
+theorem p80 : PanelGood 512 2 3 v21 := v205.good v21 recterm26 recterm13 onterm26 onterm13 (by decide +kernel)
+
+theorem p81 : PanelGood 512 2 3 v24 := v207.good v24 recterm150 recterm16 onterm150 onterm16 (by decide +kernel)
+
+theorem p82 : PanelGood 512 2 3 v28 := v214.good v28 recterm123 recterm21 onterm123 onterm21 (by decide +kernel)
+
+theorem p83 : PanelGood 512 2 3 v36 := v215.good v36 recterm155 recterm13 onterm155 onterm13 (by decide +kernel)
+
+theorem p85 : PanelGood 512 2 3 v39 := v218.good v39 recterm158 recterm86 onterm158 onterm86 (by decide +kernel)
+
+theorem p86 : PanelGood 512 2 3 v43 := v219.good v43 recterm155 recterm11 onterm155 onterm11 (by decide +kernel)
+
+theorem p88 : PanelGood 512 2 3 v46 := v222.good v46 recterm133 recterm60 onterm133 onterm60 (by decide +kernel)
+
+theorem p89 : PanelGood 512 2 3 v51 := v225.good v51 recterm163 recterm16 onterm163 onterm16 (by decide +kernel)
+
+theorem p90 : PanelGood 512 2 3 v55 := v226.good v55 recterm165 recterm16 onterm165 onterm16 (by decide +kernel)
+
+theorem p94 : PanelGood 512 3 4 v0 := v233.good v0 recterm171 recterm3 onterm171 onterm3 (by decide +kernel)
+
+theorem p95 : PanelGood 512 3 4 v8 := v236.good v8 recterm171 recterm3 onterm171 onterm3 (by decide +kernel)
+
+theorem p96 : PanelGood 512 3 4 v12 := v239.good v12 recterm174 recterm7 onterm174 onterm7 (by decide +kernel)
+
+theorem p97 : PanelGood 512 3 4 v16 := v243.good v16 recterm177 recterm13 onterm177 onterm13 (by decide +kernel)
+
+theorem p98 : PanelGood 512 3 4 v21 := v245.good v21 recterm177 recterm13 onterm177 onterm13 (by decide +kernel)
+
+theorem p99 : PanelGood 512 3 4 v24 := v247.good v24 recterm180 recterm16 onterm180 onterm16 (by decide +kernel)
+
+theorem p100 : PanelGood 512 3 4 v28 := v254.good v28 recterm123 recterm21 onterm123 onterm21 (by decide +kernel)
+
+theorem p101 : PanelGood 512 3 4 v36 := v255.good v36 recterm185 recterm13 onterm185 onterm13 (by decide +kernel)
+
+theorem p103 : PanelGood 512 3 4 v39 := v258.good v39 recterm130 recterm86 onterm130 onterm86 (by decide +kernel)
+
+theorem p104 : PanelGood 512 3 4 v43 := v259.good v43 recterm185 recterm13 onterm185 onterm13 (by decide +kernel)
+
+theorem p106 : PanelGood 512 3 4 v46 := v262.good v46 recterm191 recterm60 onterm191 onterm60 (by decide +kernel)
+
+theorem p107 : PanelGood 512 3 4 v51 := v265.good v51 recterm193 recterm16 onterm193 onterm16 (by decide +kernel)
+
+theorem p108 : PanelGood 512 3 4 v55 := v266.good v55 recterm195 recterm16 onterm195 onterm16 (by decide +kernel)
+
+end SqPack.Funded.Sliding.Move.Packet61_64

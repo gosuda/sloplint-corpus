@@ -1,0 +1,108 @@
+import SqPack.T2.Karakus75.FitPieceTen
+import SqPack.T2.Karakus75.R19Ten.Physical
+
+set_option linter.style.longLine false
+
+noncomputable section
+namespace SqPack.T2.Karakus75.R20WallChecked.K_06_34_4
+open FeeTree TenAtlas
+set_option maxRecDepth 160000
+set_option maxHeartbeats 0
+namespace State
+def seeds : List ℕ := [9,21,20,14,8,23,17,17,9,4,23,29,3,19,2,12,18,17,6,12,14,23,16,7,17,22,28,10,12,11,24,21,42,8,27,30,10,28,61,4,22,17,0,24,8,35,23,9,8,25,35,1,33,43,5,31,13,18,4]
+def images : List ℕ := [4,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7]
+noncomputable def initial := R19Ten.Physical.poolAt seeds images
+def p000 : List ℕ := [1,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0]
+noncomputable def av000 := keep p000 initial
+def p001 : List ℕ := [0,0,0,0]
+noncomputable def av001 := keep p001 av000
+end State
+namespace C000
+theorem ok : FittedWindow.clipOK ⟨10,2,6,7,34,35,1,2⟩ ⟨655360,2,439628,458752,2228224,2293760,1,2⟩ 10 (439628/655360) = true := by decide +kernel
+end C000
+namespace L000
+def region : Geom := ⟨655360,16,439628,458752,2228224,2293760,8,9⟩
+noncomputable def hor := R19Ten.Physical.table [(58,1),(1,255),(1,3),(1,3),(1,63),(1,255),(1,511),(1,63),(1,31),(1,31),(1,3),(1,255)]
+noncomputable def ver := R19Ten.Physical.table [(6,6),(1,14),(1,7),(1,62),(1,127),(1,16256),(1,33522304),(1,2196879970351),(1,2032),(1,448)]
+set_option profiler true in
+theorem paid (avail : List Desc) : FitPieceTen.Good 1999920000 Runs10.All.table region avail 21634500 := FitPieceTen.leaf 1000000000 883115719 469155225 hor ver (by decide +kernel)
+end L000
+namespace C001
+theorem ok : FittedWindow.clipOK ⟨655360,16,439628,458752,2228224,2293760,9,10⟩ ⟨655360,16,446246,458752,2228224,2293760,9,10⟩ 10 (446246/655360) = true := by decide +kernel
+end C001
+namespace L001
+def region : Geom := ⟨655360,16,446246,458752,2228224,2293760,9,10⟩
+noncomputable def hor := R19Ten.Physical.table [(58,1),(1,255),(1,3),(1,3),(1,63),(1,255),(1,511),(1,63),(1,31),(1,31),(1,3),(1,255)]
+noncomputable def ver := R19Ten.Physical.table [(6,6),(1,14),(1,7),(1,62),(1,127),(1,16256),(1,33522304),(1,2196879970351),(1,2032),(1,448)]
+set_option profiler true in
+theorem paid (avail : List Desc) : FitPieceTen.Good 1999920000 Runs10.All.table region avail 21634500 := FitPieceTen.leaf 1000000000 859854743 510538754 hor ver (by decide +kernel)
+end L001
+namespace C002
+theorem ok : FittedWindow.clipOK ⟨655360,8,439628,458752,2228224,2293760,5,6⟩ ⟨655360,8,451542,458752,2228224,2293760,5,6⟩ 10 (451542/655360) = true := by decide +kernel
+end C002
+namespace L002
+def region : Geom := ⟨655360,16,451542,458752,2228224,2293760,10,11⟩
+noncomputable def hor := R19Ten.Physical.table [(60,255),(1,1),(1,3),(1,63),(1,255),(1,511),(1,127),(1,31),(1,31),(1,3),(1,127),(1,1)]
+noncomputable def ver := R19Ten.Physical.table [(6,4),(1,14),(1,7),(1,62),(1,254),(1,16256),(1,33488896),(1,2196879970351),(1,2000),(1,448)]
+set_option profiler true in
+theorem paid (avail : List Desc) : FitPieceTen.Good 1999920000 Runs10.All.table region avail 21634500 := FitPieceTen.leaf 1000000000 836047910 548656441 hor ver (by decide +kernel)
+end L002
+namespace C003
+theorem ok : FittedWindow.clipOK ⟨655360,16,451542,458752,2228224,2293760,11,12⟩ ⟨655360,16,455662,458752,2228224,2293760,11,12⟩ 10 (455662/655360) = true := by decide +kernel
+end C003
+namespace L003
+def region : Geom := ⟨655360,16,455662,458752,2228224,2293760,11,12⟩
+noncomputable def hor := R19Ten.Physical.table [(58,1),(1,255),(1,3),(1,3),(1,63),(1,255),(1,511),(1,63),(1,31),(1,31),(1,3),(1,127)]
+noncomputable def ver := R19Ten.Physical.table [(6,6),(1,14),(1,7),(1,62),(1,127),(1,16256),(1,33522304),(1,2196879970351),(1,2032),(1,448)]
+set_option profiler true in
+theorem paid (avail : List Desc) : FitPieceTen.Good 1999920000 Runs10.All.table region avail 21634500 := FitPieceTen.leaf 1000000000 812015371 583636048 hor ver (by decide +kernel)
+end L003
+namespace C004
+theorem ok : FittedWindow.clipOK ⟨655360,4,439628,458752,2228224,2293760,3,4⟩ ⟨655360,4,458752,458752,2228224,2293760,3,4⟩ 10 (458752/655360) = true := by decide +kernel
+end C004
+namespace L004
+def region : Geom := ⟨1310720,4,917504,917504,4456448,4521984,3,4⟩
+noncomputable def hor := R19Ten.Physical.table [(58,1),(1,511),(1,1),(1,3),(1,63),(1,255),(1,511),(1,127),(1,31),(1,31),(1,3),(1,127),(1,1)]
+noncomputable def ver := R19Ten.Physical.table [(6,4),(1,14),(1,7),(1,62),(1,127),(1,16256),(1,33522304),(1,2196879970351),(1,2000),(1,448)]
+set_option profiler true in
+theorem paid (avail : List Desc) : FitPieceTen.Good 1999920000 Runs10.All.table region avail 19667856 := FitPieceTen.leaf 1000000000 752576694 658504607 hor ver (by decide +kernel)
+end L004
+namespace L005
+def region : Geom := ⟨1310720,4,917504,917504,4521984,4587520,3,4⟩
+noncomputable def hor := R19Ten.Physical.table [(56,1),(1,1),(1,255),(1,1),(1,3),(1,63),(1,255),(1,511),(1,127),(1,31),(1,31),(1,3),(1,127),(1,1)]
+noncomputable def ver := R19Ten.Physical.table [(6,4),(1,14),(1,7),(1,62),(1,255),(1,16256),(1,33522304),(1,2196879970351),(1,2000),(1,448),(1,1024),(1,1792)]
+set_option profiler true in
+theorem paid (avail : List Desc) : FitPieceTen.Good 1999920000 Runs10.All.table region avail 19667856 := FitPieceTen.leaf 1000000000 752576694 658504607 hor ver (by decide +kernel)
+end L005
+namespace G000
+set_option profiler true in
+theorem all : (PieceTen.feeOK ⟨655360,2,439628,458752,2228224,2293760,1,2⟩ (707106781/1000000000) (894427191/1000000000) (89442719/100000000) State.p000 State.initial 0 19667856 = true) ∧ (PieceTen.feeOK ⟨655360,4,439628,458752,2228224,2293760,2,3⟩ (4/5) (894427191/1000000000) (89442719/100000000) State.p001 State.av000 19667856 21634500 = true) := by decide +kernel
+end G000
+namespace F000
+theorem valid : PieceTen.feeOK ⟨655360,2,439628,458752,2228224,2293760,1,2⟩ (707106781/1000000000) (894427191/1000000000) (89442719/100000000) State.p000 State.initial 0 19667856 = true := And.left (G000.all)
+end F000
+namespace F001
+theorem valid : PieceTen.feeOK ⟨655360,4,439628,458752,2228224,2293760,2,3⟩ (4/5) (894427191/1000000000) (89442719/100000000) State.p001 State.av000 19667856 21634500 = true := And.right (G000.all)
+end F001
+theorem n0006 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨655360,16,439628,458752,2228224,2293760,8,9⟩ State.av001 21634500 := (L000.paid State.av001)
+theorem n0008 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨655360,16,446246,458752,2228224,2293760,9,10⟩ State.av001 21634500 := (L001.paid State.av001)
+theorem n0007 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨655360,16,439628,458752,2228224,2293760,9,10⟩ State.av001 21634500 := FitPieceTen.clip (446246/655360) ⟨655360,16,446246,458752,2228224,2293760,9,10⟩ C001.ok n0008
+theorem n0005 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨655360,8,439628,458752,2228224,2293760,4,5⟩ State.av001 21634500 := FitPieceTen.cutT 2 (by decide) 9 n0006 n0007
+theorem n0011 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨655360,16,451542,458752,2228224,2293760,10,11⟩ State.av001 21634500 := (L002.paid State.av001)
+theorem n0013 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨655360,16,455662,458752,2228224,2293760,11,12⟩ State.av001 21634500 := (L003.paid State.av001)
+theorem n0012 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨655360,16,451542,458752,2228224,2293760,11,12⟩ State.av001 21634500 := FitPieceTen.clip (455662/655360) ⟨655360,16,455662,458752,2228224,2293760,11,12⟩ C003.ok n0013
+theorem n0010 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨655360,8,451542,458752,2228224,2293760,5,6⟩ State.av001 21634500 := FitPieceTen.cutT 2 (by decide) 11 n0011 n0012
+theorem n0009 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨655360,8,439628,458752,2228224,2293760,5,6⟩ State.av001 21634500 := FitPieceTen.clip (451542/655360) ⟨655360,8,451542,458752,2228224,2293760,5,6⟩ C002.ok n0010
+theorem n0004 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨655360,4,439628,458752,2228224,2293760,2,3⟩ State.av001 21634500 := FitPieceTen.cutT 2 (by decide) 5 n0005 n0009
+theorem n0003 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨655360,4,439628,458752,2228224,2293760,2,3⟩ State.av000 19667856 := FitPieceTen.fee F001.valid n0004
+theorem n0016 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨1310720,4,917504,917504,4456448,4521984,3,4⟩ State.av000 19667856 := (L004.paid State.av000)
+theorem n0017 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨1310720,4,917504,917504,4521984,4587520,3,4⟩ State.av000 19667856 := (L005.paid State.av000)
+theorem n0015 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨655360,4,458752,458752,2228224,2293760,3,4⟩ State.av000 19667856 := FitPieceTen.cutY 2 (by decide) 4521984 n0016 n0017
+theorem n0014 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨655360,4,439628,458752,2228224,2293760,3,4⟩ State.av000 19667856 := FitPieceTen.clip (458752/655360) ⟨655360,4,458752,458752,2228224,2293760,3,4⟩ C004.ok n0015
+theorem n0002 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨655360,2,439628,458752,2228224,2293760,1,2⟩ State.av000 19667856 := FitPieceTen.cutT 2 (by decide) 3 n0003 n0014
+theorem n0001 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨655360,2,439628,458752,2228224,2293760,1,2⟩ State.initial 0 := FitPieceTen.fee F000.valid n0002
+theorem n0000 : FitPieceTen.Good 1999920000 Runs10.All.table ⟨10,2,6,7,34,35,1,2⟩ State.initial 0 := FitPieceTen.clip (439628/655360) ⟨655360,2,439628,458752,2228224,2293760,1,2⟩ C000.ok n0001
+def key : Key := ⟨6,34,4⟩
+theorem paid : FitPieceTen.Good 1999920000 Runs10.All.table ⟨10,2,6,7,34,35,1,2⟩ (R19Ten.Physical.poolAt State.seeds State.images) 0 := n0000
+#print axioms paid
+end SqPack.T2.Karakus75.R20WallChecked.K_06_34_4

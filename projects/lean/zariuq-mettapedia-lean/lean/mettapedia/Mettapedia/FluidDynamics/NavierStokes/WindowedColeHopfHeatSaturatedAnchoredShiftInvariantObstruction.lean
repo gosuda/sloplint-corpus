@@ -1,0 +1,12 @@
+module
+
+public import Mettapedia.FluidDynamics.NavierStokes.WindowedColeHopfHeatSaturatedAnchoredShiftInvariantFrontier
+public import Mettapedia.FluidDynamics.NavierStokes.WindowedColeHopfHeatSaturatedAnchoredShiftInvariantObstructionCore
+public import Mettapedia.FluidDynamics.NavierStokes.WindowedColeHopfHeatSaturatedAnchoredShiftInvariantObstructionBridge
+public import Mettapedia.FluidDynamics.NavierStokes.WindowedColeHopfHeatSaturatedAnchoredShiftInvariantObstructionComponentwise
+
+/-!
+# Exactness of the Anchored Spatial Invariant Saturated Corridor
+
+Compatibility import for the split anchored candidate, top-down bridge, and componentwise-bound obstruction surfaces.
+-/

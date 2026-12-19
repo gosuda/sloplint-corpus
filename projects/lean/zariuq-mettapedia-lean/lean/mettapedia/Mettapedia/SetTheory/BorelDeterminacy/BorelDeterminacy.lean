@@ -1,0 +1,2 @@
+-- BorelDeterminacy stub
+module

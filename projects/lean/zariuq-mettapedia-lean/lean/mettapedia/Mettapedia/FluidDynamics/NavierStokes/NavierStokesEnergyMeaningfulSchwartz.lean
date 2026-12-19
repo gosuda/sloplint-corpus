@@ -1,0 +1,14 @@
+module
+
+public import Mettapedia.FluidDynamics.NavierStokes.NavierStokesEnergyMeaningfulSchwartzCore
+public import Mettapedia.FluidDynamics.NavierStokes.NavierStokesEnergyMeaningfulSchwartzPressures
+public import Mettapedia.FluidDynamics.NavierStokes.NavierStokesEnergyMeaningfulSchwartzAffineScalar
+public import Mettapedia.FluidDynamics.NavierStokes.NavierStokesEnergyMeaningfulSchwartzInequalities
+public import Mettapedia.FluidDynamics.NavierStokes.NavierStokesEnergyMeaningfulSchwartzDivergenceFree
+
+/-!
+# Navier-Stokes Energy: MeaningfulSchwartz
+
+Compatibility umbrella for bounded two-profile Schwartz energy identities,
+pressure lanes, energy inequalities, and divergence-free shortcuts.
+-/

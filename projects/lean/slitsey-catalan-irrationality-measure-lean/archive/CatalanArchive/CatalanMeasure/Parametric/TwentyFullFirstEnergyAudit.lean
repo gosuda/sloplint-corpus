@@ -1,0 +1,3 @@
+module
+public import CatalanArchive.CatalanMeasure.Parametric.TwentyFullFirstEnergy
+#print axioms CatalanMeasure.Parametric.twenty_full_first_energy_eventually

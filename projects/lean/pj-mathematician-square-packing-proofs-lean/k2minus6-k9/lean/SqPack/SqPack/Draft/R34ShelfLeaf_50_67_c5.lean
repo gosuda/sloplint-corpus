@@ -1,0 +1,184 @@
+import SqPack.Draft.R34CoarseShare
+import SqPack.Draft.R34GTab_10_12_24_26
+import SqPack.Draft.R34GTab_12_14_24_26
+import SqPack.Draft.R34GTab_14_17_24_26
+import SqPack.Draft.R34GTab_17_19_24_26
+import SqPack.Draft.R34GTab_19_22_24_26
+import SqPack.Draft.R34GTab_22_24_0_1
+import SqPack.Draft.R34GTab_22_24_1_3
+import SqPack.Draft.R34GTab_9_10_24_26
+import SqPack.Draft.R34GWin_50_67
+import SqPack.Draft.R34ShelfBounds
+import SqPack.Draft.R34ShelfFlat
+import SqPack.Draft.R34ShelfMoment_50_0_1
+import SqPack.Draft.R34ShelfMoment_50_1_3
+import SqPack.Draft.R34ShelfMoment_50_24_26
+import SqPack.Draft.R34ShelfPhysical
+
+set_option maxHeartbeats 0
+set_option maxRecDepth 1000000
+
+namespace SqPack.Funded.ThinAtlas.Coarse
+open Matrix
+
+namespace Shelf_50_67_9_10_24_26
+def panel : Panel := ⟨67,50,(Seg.span 9 9),Seg.tail⟩
+abbrev density := GWin_50_67.density
+def start : Fin 2 → Fin 11 → Fin 2 → ℤ := ![![![-3, -3], ![0, 10], ![0, 10], ![0, 10], ![-1, 9], ![-1, 9], ![-1, 9], ![-1, 9], ![-1, 9], ![-1, 9], ![-1, 9]], ![![3, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 3]]]
+def num (key : VertexPilot.Mark) : ℤ :=
+  if (key.2.2.2.val:ℤ)-2 ≤ start key.1 key.2.1 key.2.2.1 then 1
+  else 0
+def price : Prices := ⟨density, 1, num⟩
+
+theorem flat : panel.FlatCharge price GTab_9_10_24_26.tables (Panel.shelfSamples ShelfMoment_50_24_26.lower ShelfMoment_50_24_26.upper) :=
+  ⟨by decide +kernel,by decide +kernel,by decide +kernel,by decide +kernel⟩
+theorem floor (tile : USq) {turn : ℝ} (lo : 0 < turn) (hi : turn ≤ 1/128)
+    (cc : Real.cos tile.angle=circC turn) (ss : Real.sin tile.angle=circS turn) (west : 7 ≤ tile.x) (east : tile.x ≤ 8) (top : tile.y < 33/5) (hx : tile.x-(panel.alongBase:ℝ)/10-1/2 ∈ Set.Icc (panel.alongSeg.point turn 0) (panel.alongSeg.point turn 1))
+    (hy : tile.y-(panel.normalBase:ℝ)/10-1/2 ∈ Set.Icc (panel.normalSeg.point turn 0) (panel.normalSeg.point turn 1)) : (Periodic.unit:ENNReal) ≤ Upright.physical tile.closedSet := by
+  have limits := shelf_bounds (depth := 50) tail_inTenth (by decide) (Or.inl (by decide)) lo.le hi hy
+  exact panel.shelf_physical (Seg.span_valid 9 9 (by decide +kernel)) Seg.tail_valid price _ _ ShelfMoment_50_24_26.rows (panel.charged_of_flat price _ _ GTab_9_10_24_26.tabled.rebase flat)
+    (Panel.board_rebase GWin_50_67.board) tile lo hi cc ss west east top limits.1 limits.2 hx hy
+#print axioms floor
+end Shelf_50_67_9_10_24_26
+
+namespace Shelf_50_67_10_12_24_26
+def panel : Panel := ⟨67,50,(Seg.span 10 11),Seg.tail⟩
+abbrev density := GWin_50_67.density
+def start : Fin 2 → Fin 11 → Fin 2 → ℤ := ![![![-3, -3], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![-1, 9], ![-1, 9], ![-1, 9], ![-1, 9], ![-1, 9], ![-1, 9]], ![![4, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 4]]]
+def num (key : VertexPilot.Mark) : ℤ :=
+  if (key.2.2.2.val:ℤ)-2 ≤ start key.1 key.2.1 key.2.2.1 then 1
+  else 0
+def price : Prices := ⟨density, 1, num⟩
+
+theorem flat : panel.FlatCharge price GTab_10_12_24_26.tables (Panel.shelfSamples ShelfMoment_50_24_26.lower ShelfMoment_50_24_26.upper) :=
+  ⟨by decide +kernel,by decide +kernel,by decide +kernel,by decide +kernel⟩
+theorem floor (tile : USq) {turn : ℝ} (lo : 0 < turn) (hi : turn ≤ 1/128)
+    (cc : Real.cos tile.angle=circC turn) (ss : Real.sin tile.angle=circS turn) (west : 7 ≤ tile.x) (east : tile.x ≤ 8) (top : tile.y < 33/5) (hx : tile.x-(panel.alongBase:ℝ)/10-1/2 ∈ Set.Icc (panel.alongSeg.point turn 0) (panel.alongSeg.point turn 1))
+    (hy : tile.y-(panel.normalBase:ℝ)/10-1/2 ∈ Set.Icc (panel.normalSeg.point turn 0) (panel.normalSeg.point turn 1)) : (Periodic.unit:ENNReal) ≤ Upright.physical tile.closedSet := by
+  have limits := shelf_bounds (depth := 50) tail_inTenth (by decide) (Or.inl (by decide)) lo.le hi hy
+  exact panel.shelf_physical (Seg.span_valid 10 11 (by decide +kernel)) Seg.tail_valid price _ _ ShelfMoment_50_24_26.rows (panel.charged_of_flat price _ _ GTab_10_12_24_26.tabled.rebase flat)
+    (Panel.board_rebase GWin_50_67.board) tile lo hi cc ss west east top limits.1 limits.2 hx hy
+#print axioms floor
+end Shelf_50_67_10_12_24_26
+
+namespace Shelf_50_67_12_14_24_26
+def panel : Panel := ⟨67,50,(Seg.span 12 13),Seg.tail⟩
+abbrev density := GWin_50_67.density
+def start : Fin 2 → Fin 11 → Fin 2 → ℤ := ![![![-3, -3], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![-1, 9], ![-1, 9], ![-1, 9], ![-1, 9], ![-1, 9]], ![![5, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 5]]]
+def num (key : VertexPilot.Mark) : ℤ :=
+  if (key.2.2.2.val:ℤ)-2 ≤ start key.1 key.2.1 key.2.2.1 then 1
+  else 0
+def price : Prices := ⟨density, 1, num⟩
+
+theorem flat : panel.FlatCharge price GTab_12_14_24_26.tables (Panel.shelfSamples ShelfMoment_50_24_26.lower ShelfMoment_50_24_26.upper) :=
+  ⟨by decide +kernel,by decide +kernel,by decide +kernel,by decide +kernel⟩
+theorem floor (tile : USq) {turn : ℝ} (lo : 0 < turn) (hi : turn ≤ 1/128)
+    (cc : Real.cos tile.angle=circC turn) (ss : Real.sin tile.angle=circS turn) (west : 7 ≤ tile.x) (east : tile.x ≤ 8) (top : tile.y < 33/5) (hx : tile.x-(panel.alongBase:ℝ)/10-1/2 ∈ Set.Icc (panel.alongSeg.point turn 0) (panel.alongSeg.point turn 1))
+    (hy : tile.y-(panel.normalBase:ℝ)/10-1/2 ∈ Set.Icc (panel.normalSeg.point turn 0) (panel.normalSeg.point turn 1)) : (Periodic.unit:ENNReal) ≤ Upright.physical tile.closedSet := by
+  have limits := shelf_bounds (depth := 50) tail_inTenth (by decide) (Or.inl (by decide)) lo.le hi hy
+  exact panel.shelf_physical (Seg.span_valid 12 13 (by decide +kernel)) Seg.tail_valid price _ _ ShelfMoment_50_24_26.rows (panel.charged_of_flat price _ _ GTab_12_14_24_26.tabled.rebase flat)
+    (Panel.board_rebase GWin_50_67.board) tile lo hi cc ss west east top limits.1 limits.2 hx hy
+#print axioms floor
+end Shelf_50_67_12_14_24_26
+
+namespace Shelf_50_67_14_17_24_26
+def panel : Panel := ⟨67,50,(Seg.span 14 16),Seg.tail⟩
+abbrev density := GWin_50_67.density
+def start : Fin 2 → Fin 11 → Fin 2 → ℤ := ![![![-3, -3], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![-1, 9], ![-1, 9], ![-1, 9], ![-1, 9]], ![![6, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 6]]]
+def num (key : VertexPilot.Mark) : ℤ :=
+  if (key.2.2.2.val:ℤ)-2 ≤ start key.1 key.2.1 key.2.2.1 then 1
+  else 0
+def price : Prices := ⟨density, 1, num⟩
+
+theorem flat : panel.FlatCharge price GTab_14_17_24_26.tables (Panel.shelfSamples ShelfMoment_50_24_26.lower ShelfMoment_50_24_26.upper) :=
+  ⟨by decide +kernel,by decide +kernel,by decide +kernel,by decide +kernel⟩
+theorem floor (tile : USq) {turn : ℝ} (lo : 0 < turn) (hi : turn ≤ 1/128)
+    (cc : Real.cos tile.angle=circC turn) (ss : Real.sin tile.angle=circS turn) (west : 7 ≤ tile.x) (east : tile.x ≤ 8) (top : tile.y < 33/5) (hx : tile.x-(panel.alongBase:ℝ)/10-1/2 ∈ Set.Icc (panel.alongSeg.point turn 0) (panel.alongSeg.point turn 1))
+    (hy : tile.y-(panel.normalBase:ℝ)/10-1/2 ∈ Set.Icc (panel.normalSeg.point turn 0) (panel.normalSeg.point turn 1)) : (Periodic.unit:ENNReal) ≤ Upright.physical tile.closedSet := by
+  have limits := shelf_bounds (depth := 50) tail_inTenth (by decide) (Or.inl (by decide)) lo.le hi hy
+  exact panel.shelf_physical (Seg.span_valid 14 16 (by decide +kernel)) Seg.tail_valid price _ _ ShelfMoment_50_24_26.rows (panel.charged_of_flat price _ _ GTab_14_17_24_26.tabled.rebase flat)
+    (Panel.board_rebase GWin_50_67.board) tile lo hi cc ss west east top limits.1 limits.2 hx hy
+#print axioms floor
+end Shelf_50_67_14_17_24_26
+
+namespace Shelf_50_67_17_19_24_26
+def panel : Panel := ⟨67,50,(Seg.span 17 18),Seg.tail⟩
+abbrev density := GWin_50_67.density
+def start : Fin 2 → Fin 11 → Fin 2 → ℤ := ![![![-3, -3], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![-1, 9], ![-1, 9], ![-1, 9]], ![![7, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 7]]]
+def num (key : VertexPilot.Mark) : ℤ :=
+  if (key.2.2.2.val:ℤ)-2 ≤ start key.1 key.2.1 key.2.2.1 then 1
+  else 0
+def price : Prices := ⟨density, 1, num⟩
+
+theorem flat : panel.FlatCharge price GTab_17_19_24_26.tables (Panel.shelfSamples ShelfMoment_50_24_26.lower ShelfMoment_50_24_26.upper) :=
+  ⟨by decide +kernel,by decide +kernel,by decide +kernel,by decide +kernel⟩
+theorem floor (tile : USq) {turn : ℝ} (lo : 0 < turn) (hi : turn ≤ 1/128)
+    (cc : Real.cos tile.angle=circC turn) (ss : Real.sin tile.angle=circS turn) (west : 7 ≤ tile.x) (east : tile.x ≤ 8) (top : tile.y < 33/5) (hx : tile.x-(panel.alongBase:ℝ)/10-1/2 ∈ Set.Icc (panel.alongSeg.point turn 0) (panel.alongSeg.point turn 1))
+    (hy : tile.y-(panel.normalBase:ℝ)/10-1/2 ∈ Set.Icc (panel.normalSeg.point turn 0) (panel.normalSeg.point turn 1)) : (Periodic.unit:ENNReal) ≤ Upright.physical tile.closedSet := by
+  have limits := shelf_bounds (depth := 50) tail_inTenth (by decide) (Or.inl (by decide)) lo.le hi hy
+  exact panel.shelf_physical (Seg.span_valid 17 18 (by decide +kernel)) Seg.tail_valid price _ _ ShelfMoment_50_24_26.rows (panel.charged_of_flat price _ _ GTab_17_19_24_26.tabled.rebase flat)
+    (Panel.board_rebase GWin_50_67.board) tile lo hi cc ss west east top limits.1 limits.2 hx hy
+#print axioms floor
+end Shelf_50_67_17_19_24_26
+
+namespace Shelf_50_67_19_22_24_26
+def panel : Panel := ⟨67,50,(Seg.span 19 21),Seg.tail⟩
+abbrev density := GWin_50_67.density
+def start : Fin 2 → Fin 11 → Fin 2 → ℤ := ![![![-3, -3], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![-1, 9], ![-1, 9]], ![![8, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 8]]]
+def num (key : VertexPilot.Mark) : ℤ :=
+  if (key.2.2.2.val:ℤ)-2 ≤ start key.1 key.2.1 key.2.2.1 then 1
+  else 0
+def price : Prices := ⟨density, 1, num⟩
+
+theorem flat : panel.FlatCharge price GTab_19_22_24_26.tables (Panel.shelfSamples ShelfMoment_50_24_26.lower ShelfMoment_50_24_26.upper) :=
+  ⟨by decide +kernel,by decide +kernel,by decide +kernel,by decide +kernel⟩
+theorem floor (tile : USq) {turn : ℝ} (lo : 0 < turn) (hi : turn ≤ 1/128)
+    (cc : Real.cos tile.angle=circC turn) (ss : Real.sin tile.angle=circS turn) (west : 7 ≤ tile.x) (east : tile.x ≤ 8) (top : tile.y < 33/5) (hx : tile.x-(panel.alongBase:ℝ)/10-1/2 ∈ Set.Icc (panel.alongSeg.point turn 0) (panel.alongSeg.point turn 1))
+    (hy : tile.y-(panel.normalBase:ℝ)/10-1/2 ∈ Set.Icc (panel.normalSeg.point turn 0) (panel.normalSeg.point turn 1)) : (Periodic.unit:ENNReal) ≤ Upright.physical tile.closedSet := by
+  have limits := shelf_bounds (depth := 50) tail_inTenth (by decide) (Or.inl (by decide)) lo.le hi hy
+  exact panel.shelf_physical (Seg.span_valid 19 21 (by decide +kernel)) Seg.tail_valid price _ _ ShelfMoment_50_24_26.rows (panel.charged_of_flat price _ _ GTab_19_22_24_26.tabled.rebase flat)
+    (Panel.board_rebase GWin_50_67.board) tile lo hi cc ss west east top limits.1 limits.2 hx hy
+#print axioms floor
+end Shelf_50_67_19_22_24_26
+
+namespace Shelf_50_67_22_24_0_1
+def panel : Panel := ⟨67,50,(Seg.span 22 23),(Seg.span 0 0)⟩
+abbrev density := GWin_50_67.density
+def start : Fin 2 → Fin 11 → Fin 2 → ℤ := ![![![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![-3, -3]], ![![-3, -3], ![-1, 9], ![-1, 9], ![-1, 9], ![-1, 9], ![-1, 9], ![-1, 9], ![-1, 9], ![-1, 9], ![-1, 9], ![-1, 9]]]
+def num (key : VertexPilot.Mark) : ℤ :=
+  if (key.2.2.2.val:ℤ)-2 ≤ start key.1 key.2.1 key.2.2.1 then 1
+  else 0
+def price : Prices := ⟨density, 1, num⟩
+
+theorem flat : panel.FlatCharge price GTab_22_24_0_1.tables (Panel.shelfSamples ShelfMoment_50_0_1.lower ShelfMoment_50_0_1.upper) :=
+  ⟨by decide +kernel,by decide +kernel,by decide +kernel,by decide +kernel⟩
+theorem floor (tile : USq) {turn : ℝ} (lo : 0 < turn) (hi : turn ≤ 1/128)
+    (cc : Real.cos tile.angle=circC turn) (ss : Real.sin tile.angle=circS turn) (west : 7 ≤ tile.x) (east : tile.x ≤ 8) (top : tile.y < 33/5) (hx : tile.x-(panel.alongBase:ℝ)/10-1/2 ∈ Set.Icc (panel.alongSeg.point turn 0) (panel.alongSeg.point turn 1))
+    (hy : tile.y-(panel.normalBase:ℝ)/10-1/2 ∈ Set.Icc (panel.normalSeg.point turn 0) (panel.normalSeg.point turn 1)) : (Periodic.unit:ENNReal) ≤ Upright.physical tile.closedSet := by
+  have limits := shelf_bounds (depth := 50) (span_inTenth 0 0) (by decide) (Or.inl (by decide)) lo.le hi hy
+  exact panel.shelf_physical (Seg.span_valid 22 23 (by decide +kernel)) (Seg.span_valid 0 0 (by decide +kernel)) price _ _ ShelfMoment_50_0_1.rows (panel.charged_of_flat price _ _ GTab_22_24_0_1.tabled.rebase flat)
+    (Panel.board_rebase GWin_50_67.board) tile lo hi cc ss west east top limits.1 limits.2 hx hy
+#print axioms floor
+end Shelf_50_67_22_24_0_1
+
+namespace Shelf_50_67_22_24_1_3
+def panel : Panel := ⟨67,50,(Seg.span 22 23),(Seg.span 1 2)⟩
+abbrev density := GWin_50_67.density
+def start : Fin 2 → Fin 11 → Fin 2 → ℤ := ![![![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![-3, -3]], ![![-3, -3], ![-1, 9], ![-1, 9], ![-1, 9], ![-1, 9], ![-1, 9], ![-1, 9], ![-1, 9], ![-1, 9], ![-1, 9], ![-1, 9]]]
+def num (key : VertexPilot.Mark) : ℤ :=
+  if (key.2.2.2.val:ℤ)-2 ≤ start key.1 key.2.1 key.2.2.1 then 1
+  else 0
+def price : Prices := ⟨density, 1, num⟩
+
+theorem flat : panel.FlatCharge price GTab_22_24_1_3.tables (Panel.shelfSamples ShelfMoment_50_1_3.lower ShelfMoment_50_1_3.upper) :=
+  ⟨by decide +kernel,by decide +kernel,by decide +kernel,by decide +kernel⟩
+theorem floor (tile : USq) {turn : ℝ} (lo : 0 < turn) (hi : turn ≤ 1/128)
+    (cc : Real.cos tile.angle=circC turn) (ss : Real.sin tile.angle=circS turn) (west : 7 ≤ tile.x) (east : tile.x ≤ 8) (top : tile.y < 33/5) (hx : tile.x-(panel.alongBase:ℝ)/10-1/2 ∈ Set.Icc (panel.alongSeg.point turn 0) (panel.alongSeg.point turn 1))
+    (hy : tile.y-(panel.normalBase:ℝ)/10-1/2 ∈ Set.Icc (panel.normalSeg.point turn 0) (panel.normalSeg.point turn 1)) : (Periodic.unit:ENNReal) ≤ Upright.physical tile.closedSet := by
+  have limits := shelf_bounds (depth := 50) (span_inTenth 1 2) (by decide) (Or.inl (by decide)) lo.le hi hy
+  exact panel.shelf_physical (Seg.span_valid 22 23 (by decide +kernel)) (Seg.span_valid 1 2 (by decide +kernel)) price _ _ ShelfMoment_50_1_3.rows (panel.charged_of_flat price _ _ GTab_22_24_1_3.tabled.rebase flat)
+    (Panel.board_rebase GWin_50_67.board) tile lo hi cc ss west east top limits.1 limits.2 hx hy
+#print axioms floor
+end Shelf_50_67_22_24_1_3
+
+end SqPack.Funded.ThinAtlas.Coarse

@@ -1,0 +1,47 @@
+import Mathproofs
+import MathProofs.Erdos86.NonOdd682
+import MathProofs.Erdos86.NonOddVariants
+import MathProofs.Erdos86.Barriers.Cube
+import MathProofs.Erdos86.Barriers.Seeds
+import MathProofs.Erdos86.Barriers.Statements
+import MathProofs.Erdos86.Barriers.WeightBlocksExact
+import MathProofs.Erdos86.Barriers.LayerSeed
+import MathProofs.Erdos86.Barriers.LayerDensity
+import MathProofs.Erdos86.Barriers.WeightBlocksDensity
+import MathProofs.Erdos86.Barriers.C4Free
+import MathProofs.Erdos86.Barriers.TransitiveExact
+import MathProofs.Erdos86.Barriers.TournamentRank
+import MathProofs.Erdos86.Barriers.AffineCounting
+import MathProofs.Erdos86.Barriers.TournamentCounting
+import MathProofs.Erdos86.Barriers.BlockingSquares
+import MathProofs.Erdos86.Barriers.AffineStability
+import MathProofs.Erdos86.Barriers.CompleteBlocks
+import MathProofs.Erdos86.Barriers.BlockAffine
+import MathProofs.Erdos86.Barriers.BlockAffineStability
+import MathProofs.Erdos86.Barriers.SquareFreeAffine
+import MathProofs.Erdos86.Barriers.OutCliques
+import MathProofs.Erdos86.Barriers.AffineVariance
+import MathProofs.Erdos86.Barriers.GeneralAffineStability
+import MathProofs.Erdos86.Barriers.OrderedRamsey
+import MathProofs.Erdos86.Barriers.LinearForms
+import MathProofs.Erdos86.Barriers.HeavyDirections
+import MathProofs.Erdos86.Barriers.QuadraticBias
+import MathProofs.Erdos86.Barriers.QuadraticBarrier
+import MathProofs.Erdos86.Barriers.Supersaturation
+import MathProofs.Erdos86.Barriers.QuadraticApproximate
+import MathProofs.Erdos86.Barriers.SpectralCosets
+import MathProofs.Erdos86.Barriers.SpectralConditional
+import MathProofs.Erdos86.Barriers.WalshFourier
+import MathProofs.Erdos86.Barriers.AlmostInteger
+import MathProofs.Erdos86.Barriers.SubgroupConcentration
+import MathProofs.Erdos86.Barriers.GreenSandersTheorem
+import MathProofs.Erdos86.Barriers.GreenSandersSlices
+import MathProofs.Erdos86.Barriers.PathsOfLengthThree
+import MathProofs.Erdos86.Barriers.BalogSzemerediGowers
+import MathProofs.Erdos86.Barriers.ArithEnergy
+import MathProofs.Erdos86.Barriers.RuzsaSpan
+import MathProofs.Erdos86.Barriers.ArithConcentration
+import MathProofs.Erdos86.Barriers.SpectralTheorem
+
+def main : IO Unit :=
+  IO.println "Mathproofs: Erdős–Straus formalizations (ESIdentity, ESBarrier)."

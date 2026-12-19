@@ -1,0 +1,16 @@
+module
+
+public import Mettapedia.Computability.PNP.CruxSynthesisRegressionKpolyBoundedSampleBase
+public import Mettapedia.Computability.PNP.CruxSynthesisRegressionKpolyBoundedSampleFallbackFamily
+public import Mettapedia.Computability.PNP.CruxSynthesisRegressionKpolyBoundedSampleBitFallbackCovers
+public import Mettapedia.Computability.PNP.CruxSynthesisRegressionKpolyBoundedSampleBitFallbackZeroSample
+public import Mettapedia.Computability.PNP.CruxSynthesisRegressionKpolyBoundedSampleBitFallbackExactDecoderObstructions
+public import Mettapedia.Computability.PNP.CruxSynthesisRegressionKpolyBoundedSampleBitFallbackBudgets
+public import Mettapedia.Computability.PNP.CruxSynthesisRegressionKpolyBoundedSampleTerminalObstructions
+
+/-!
+# Regression checks for PNP Kpoly bounded-sample anchors
+
+Import-preserving hub for the decomposed bounded-sample Kpoly regression
+family.  The declarations live in focused sibling modules by mathematical role.
+-/

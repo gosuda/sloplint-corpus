@@ -1,0 +1,9 @@
+/-
+Re-export of `ReqContextInterimCore.lean` (etcd-grove#94 pinH H1v, 2026-12-16): the axiom with its pin-gate witness, so that every
+Lean run walking the axiom sees the witness (`etc/PinCheck.lean`, "G-6"; consistency-only: `Proof/net/http/Interp.lean`).
+Importers keep importing this module.
+-/
+module
+
+public import Proof.net.http.ReqContextInterimCore
+public import Proof.net.http.WitSrv

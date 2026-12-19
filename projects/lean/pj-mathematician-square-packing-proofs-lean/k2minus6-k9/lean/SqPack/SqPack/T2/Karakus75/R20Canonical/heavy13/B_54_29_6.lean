@@ -1,0 +1,110 @@
+import SqPack.T2.Karakus75.R20Canonical.heavy13.B_54_29_6_S
+import SqPack.T2.Karakus75.R20Canonical.heavy13.B_54_29_6_P000
+import SqPack.T2.Karakus75.R20Canonical.heavy13.B_54_29_6_P001
+import SqPack.T2.Karakus75.R20Canonical.heavy13.B_54_29_6_P002
+import SqPack.T2.Karakus75.R20Canonical.heavy13.B_54_29_6_P003
+import SqPack.T2.Karakus75.R20Canonical.heavy13.B_54_29_6_P004
+
+noncomputable section
+namespace SqPack.T2.Karakus75.R20Canonical.heavy13.B_54_29_6
+open FeeTree ShearTree ShearNine
+set_option maxRecDepth 180000
+set_option maxHeartbeats 0
+namespace V6
+theorem h4 : ShearPiece.Good Runs9.All.table 997387381 r0 a0 0 := ShearPiece.fee (geom := ⟨1000000000,16777216,2734375000,2750000000,1450000000,1465625000,0,524288⟩) (clo := (1000000000/1000488163)) (chi := (1/1)) (early := (1000000000/1000000001)) (picks := p1) (next := 121427499) f4 h3
+theorem paid : ShearCover.Pays Data.All.data 997387381 r0.real a0 0 := ShearPiece.pays _ _ Runs9.All.physical.le h4
+#print axioms paid
+end V6
+namespace V7
+theorem h7 : ShearPiece.Good Runs9.All.table 997387381 r3 a2 97982082 := ShearPiece.fee (geom := ⟨1000000000,16777216,2734375000,2750000000,1450000000,1475000000,0,524288⟩) (clo := (1000000000/1000488163)) (chi := (1/1)) (early := (1000000000/1000000001)) (picks := p4) (next := 119101791) f7 h6
+theorem h15 : ShearPiece.Good Runs9.All.table 997387381 r11 a10 110695696 := ShearPiece.fee (geom := ⟨1000000000,16777216,2734375000,2750000000,1475000000,1487500000,0,524288⟩) (clo := (1000000000/1000488163)) (chi := (1/1)) (early := (1000000000/1000000001)) (picks := p12) (next := 123309852) f15 h14
+theorem h24 : ShearPiece.Good Runs9.All.table 997387381 r20 a18 115012456 := ShearPiece.fee (geom := ⟨1000000000,16777216,2734375000,2750000000,1479687500,1493750000,0,524288⟩) (clo := (1000000000/1000488163)) (chi := (1/1)) (early := (1000000000/1000000001)) (picks := p21) (next := 124602161) f24 h23
+theorem h32 : ShearPiece.Good Runs9.All.table 997387381 r28 a27 116716776 := ShearPiece.fee (geom := ⟨1000000000,16777216,2742187500,2750000000,1487890625,1500000000,0,262144⟩) (clo := (1000000000/1000122063)) (chi := (1/1)) (early := (1000000000/1000000001)) (picks := p29) (next := 125792021) f32 h31
+theorem h37 : ShearPiece.Good Runs9.All.table 997387381 r33 a27 116716776 := ShearPiece.fee (geom := ⟨1000000000,16777216,2734375000,2746093750,1482031250,1492187500,262144,524288⟩) (clo := (1000000000/1000488163)) (chi := (500000000/500061031)) (early := (1000000000/1000122063)) (picks := p34) (next := 132256348) f37 h36
+theorem h38 : ShearPiece.Good Runs9.All.table 997387381 r25 a27 116716776 := ShearPiece.cutT (1/64) h32 h37
+theorem h39 : ShearPiece.Good Runs9.All.table 997387381 r25 a18 115012456 := ShearPiece.fee (geom := ⟨1000000000,16777216,2734375000,2750000000,1482031250,1500000000,0,524288⟩) (clo := (1000000000/1000488163)) (chi := (1/1)) (early := (1000000000/1000000001)) (picks := p26) (next := 116716776) f39 h38
+theorem h40 : ShearPiece.Good Runs9.All.table 997387381 r19 a18 115012456 := ShearPiece.cutY ((239/160),(-3/8)) h24 h39
+theorem h48 : ShearPiece.Good Runs9.All.table 997387381 r44 a43 117833610 := ShearPiece.fee (geom := ⟨1000000000,16777216,2742187500,2750000000,1479687500,1493750000,0,524288⟩) (clo := (1000000000/1000488163)) (chi := (1/1)) (early := (1000000000/1000000001)) (picks := p45) (next := 127423315) f48 h47
+theorem h56 : ShearPiece.Good Runs9.All.table 997387381 r52 a51 119145403 := ShearPiece.fee (geom := ⟨1000000000,16777216,2746093750,2750000000,1487890625,1500000000,0,262144⟩) (clo := (1000000000/1000122063)) (chi := (1/1)) (early := (1000000000/1000000001)) (picks := p53) (next := 126123852) f56 h55
+theorem h61 : ShearPiece.Good Runs9.All.table 997387381 r57 a51 119145403 := ShearPiece.fee (geom := ⟨1000000000,16777216,2742187500,2750000000,1482031250,1492187500,262144,524288⟩) (clo := (1000000000/1000488163)) (chi := (500000000/500061031)) (early := (1000000000/1000122063)) (picks := p58) (next := 132725542) f61 h60
+theorem h62 : ShearPiece.Good Runs9.All.table 997387381 r49 a51 119145403 := ShearPiece.cutT (1/64) h56 h61
+theorem h63 : ShearPiece.Good Runs9.All.table 997387381 r49 a43 117833610 := ShearPiece.fee (geom := ⟨1000000000,16777216,2742187500,2750000000,1482031250,1500000000,0,524288⟩) (clo := (1000000000/1000488163)) (chi := (1/1)) (early := (1000000000/1000000001)) (picks := p50) (next := 119145403) f63 h62
+theorem h64 : ShearPiece.Good Runs9.All.table 997387381 r41 a43 117833610 := ShearPiece.cutY ((239/160),(-3/8)) h48 h63
+theorem h65 : ShearPiece.Good Runs9.All.table 997387381 r41 a18 115012456 := ShearPiece.fee (geom := ⟨1000000000,16777216,2742187500,2750000000,1479687500,1500000000,0,524288⟩) (clo := (1000000000/1000488163)) (chi := (1/1)) (early := (1000000000/1000000001)) (picks := p42) (next := 117833610) f65 h64
+theorem h66 : ShearPiece.Good Runs9.All.table 997387381 r16 a18 115012456 := ShearPiece.cutX ((11/4),(-1/4)) h40 h65
+theorem h67 : ShearPiece.Good Runs9.All.table 997387381 r16 a10 110695696 := ShearPiece.fee (geom := ⟨1000000000,16777216,2734375000,2750000000,1479687500,1500000000,0,524288⟩) (clo := (1000000000/1000488163)) (chi := (1/1)) (early := (1000000000/1000000001)) (picks := p17) (next := 115012456) f67 h66
+theorem h68 : ShearPiece.Good Runs9.All.table 997387381 r8 a10 110695696 := ShearPiece.cutY ((119/80),(-1/4)) h15 h67
+theorem h69 : ShearPiece.Good Runs9.All.table 997387381 r8 a2 97982082 := ShearPiece.fee (geom := ⟨1000000000,16777216,2734375000,2750000000,1475000000,1500000000,0,524288⟩) (clo := (1000000000/1000488163)) (chi := (1/1)) (early := (1000000000/1000000001)) (picks := p9) (next := 110695696) f69 h68
+theorem h70 : ShearPiece.Good Runs9.All.table 997387381 r0 a2 97982082 := ShearPiece.cutY ((59/40),(0/1)) h7 h69
+theorem h71 : ShearPiece.Good Runs9.All.table 997387381 r0 a0 0 := ShearPiece.fee (geom := ⟨1000000000,16777216,2734375000,2750000000,1450000000,1500000000,0,524288⟩) (clo := (1000000000/1000488163)) (chi := (1/1)) (early := (1000000000/1000000001)) (picks := p1) (next := 97982082) f71 h70
+theorem paid : ShearCover.Pays Data.All.data 997387381 r0.real a0 0 := ShearPiece.pays _ _ Runs9.All.physical.le h71
+#print axioms paid
+end V7
+namespace V8
+theorem h14 : ShearPiece.Good Runs9.All.table 997387381 r10 a7 127774592 := ShearPiece.fee (geom := ⟨1000000000,16777216,2742187500,2750000000,1494140625,1500000000,0,262144⟩) (clo := (1000000000/1000122063)) (chi := (1/1)) (early := (1000000000/1000000001)) (picks := p11) (next := 133702157) f14 h13
+theorem h15 : ShearPiece.Good Runs9.All.table 997387381 r5 a7 127774592 := ShearPiece.cutY ((3/2),(-3/8)) h9 h14
+theorem h16 : ShearPiece.Good Runs9.All.table 997387381 r5 a2 119653906 := ShearPiece.fee (geom := ⟨1000000000,16777216,2742187500,2750000000,1492187500,1500000000,0,262144⟩) (clo := (1000000000/1000122063)) (chi := (1/1)) (early := (1000000000/1000000001)) (picks := p6) (next := 127774592) f16 h15
+theorem h24 : ShearPiece.Good Runs9.All.table 997387381 r20 a19 132763077 := ShearPiece.fee (geom := ⟨1000000000,16777216,2734375000,2746093750,1484375000,1494140625,262144,524288⟩) (clo := (1000000000/1000488163)) (chi := (500000000/500061031)) (early := (1000000000/1000122063)) (picks := p21) (next := 133596052) f24 h23
+theorem h29 : ShearPiece.Good Runs9.All.table 997387381 r25 a19 132763077 := ShearPiece.fee (geom := ⟨1000000000,16777216,2734375000,2746093750,1488281250,1496093750,262144,524288⟩) (clo := (1000000000/1000488163)) (chi := (500000000/500061031)) (early := (1000000000/1000122063)) (picks := p26) (next := 138779080) f29 h28
+theorem h30 : ShearPiece.Good Runs9.All.table 997387381 r17 a19 132763077 := ShearPiece.cutY ((3/2),(-3/8)) h24 h29
+theorem h31 : ShearPiece.Good Runs9.All.table 997387381 r17 a2 119653906 := ShearPiece.fee (geom := ⟨1000000000,16777216,2734375000,2746093750,1484375000,1496093750,262144,524288⟩) (clo := (1000000000/1000488163)) (chi := (500000000/500061031)) (early := (1000000000/1000122063)) (picks := p18) (next := 132763077) f31 h30
+theorem h32 : ShearPiece.Good Runs9.All.table 997387381 r4 a2 119653906 := ShearPiece.cutT (1/64) h16 h31
+theorem h45 : ShearPiece.Good Runs9.All.table 997387381 r41 a38 128106423 := ShearPiece.fee (geom := ⟨1000000000,16777216,2746093750,2750000000,1494140625,1500000000,0,262144⟩) (clo := (1000000000/1000122063)) (chi := (1/1)) (early := (1000000000/1000000001)) (picks := p42) (next := 134033988) f45 h44
+theorem h46 : ShearPiece.Good Runs9.All.table 997387381 r36 a38 128106423 := ShearPiece.cutY ((3/2),(-3/8)) h40 h45
+theorem h47 : ShearPiece.Good Runs9.All.table 997387381 r36 a35 121616580 := ShearPiece.fee (geom := ⟨1000000000,16777216,2746093750,2750000000,1492187500,1500000000,0,262144⟩) (clo := (1000000000/1000122063)) (chi := (1/1)) (early := (1000000000/1000000001)) (picks := p37) (next := 128106423) f47 h46
+theorem h55 : ShearPiece.Good Runs9.All.table 997387381 r51 a50 133094908 := ShearPiece.fee (geom := ⟨1000000000,16777216,2742187500,2750000000,1484375000,1494140625,262144,524288⟩) (clo := (1000000000/1000488163)) (chi := (500000000/500061031)) (early := (1000000000/1000122063)) (picks := p52) (next := 133927883) f55 h54
+theorem h60 : ShearPiece.Good Runs9.All.table 997387381 r56 a50 133094908 := ShearPiece.fee (geom := ⟨1000000000,16777216,2742187500,2750000000,1488281250,1496093750,262144,524288⟩) (clo := (1000000000/1000488163)) (chi := (500000000/500061031)) (early := (1000000000/1000122063)) (picks := p57) (next := 139345616) f60 h59
+theorem h61 : ShearPiece.Good Runs9.All.table 997387381 r48 a50 133094908 := ShearPiece.cutY ((3/2),(-3/8)) h55 h60
+theorem h62 : ShearPiece.Good Runs9.All.table 997387381 r48 a35 121616580 := ShearPiece.fee (geom := ⟨1000000000,16777216,2742187500,2750000000,1484375000,1496093750,262144,524288⟩) (clo := (1000000000/1000488163)) (chi := (500000000/500061031)) (early := (1000000000/1000122063)) (picks := p49) (next := 133094908) f62 h61
+theorem h63 : ShearPiece.Good Runs9.All.table 997387381 r33 a35 121616580 := ShearPiece.cutT (1/64) h47 h62
+theorem h64 : ShearPiece.Good Runs9.All.table 997387381 r33 a2 119653906 := ShearPiece.fee (geom := ⟨1000000000,16777216,2742187500,2750000000,1484375000,1500000000,0,524288⟩) (clo := (1000000000/1000488163)) (chi := (1/1)) (early := (1000000000/1000000001)) (picks := p34) (next := 121616580) f64 h63
+theorem h65 : ShearPiece.Good Runs9.All.table 997387381 r3 a2 119653906 := ShearPiece.cutX ((11/4),(-1/4)) h32 h64
+theorem h79 : ShearPiece.Good Runs9.All.table 997387381 r75 a72 139878165 := ShearPiece.fee (geom := ⟨1000000000,16777216,2746093750,2750000000,1498046875,1500000000,0,131072⟩) (clo := (500000000/500015259)) (chi := (1/1)) (early := (1000000000/1000000001)) (picks := p76) (next := 147273839) f79 h78
+theorem h84 : ShearPiece.Good Runs9.All.table 997387381 r80 a72 139878165 := ShearPiece.fee (geom := ⟨1000000000,16777216,2742187500,2747070313,1496093750,1499023438,131072,262144⟩) (clo := (1000000000/1000122063)) (chi := (1000000000/1000030517)) (early := (500000000/500015259)) (picks := p81) (next := 149678843) f84 h83
+theorem h85 : ShearPiece.Good Runs9.All.table 997387381 r74 a72 139878165 := ShearPiece.cutT (1/128) h79 h84
+theorem h93 : ShearPiece.Good Runs9.All.table 997387381 r89 a88 140209996 := ShearPiece.fee (geom := ⟨1000000000,16777216,2747070312,2750000000,1498046875,1500000000,0,131072⟩) (clo := (500000000/500015259)) (chi := (1/1)) (early := (1000000000/1000000001)) (picks := p90) (next := 147273839) f93 h92
+theorem h98 : ShearPiece.Good Runs9.All.table 997387381 r94 a88 140209996 := ShearPiece.fee (geom := ⟨1000000000,16777216,2744140625,2748046875,1496093750,1499023438,131072,262144⟩) (clo := (1000000000/1000122063)) (chi := (1000000000/1000030517)) (early := (500000000/500015259)) (picks := p95) (next := 149678843) f98 h97
+theorem h99 : ShearPiece.Good Runs9.All.table 997387381 r86 a88 140209996 := ShearPiece.cutT (1/128) h93 h98
+theorem h100 : ShearPiece.Good Runs9.All.table 997387381 r86 a72 139878165 := ShearPiece.fee (geom := ⟨1000000000,16777216,2744140625,2750000000,1496093750,1500000000,0,262144⟩) (clo := (1000000000/1000122063)) (chi := (1/1)) (early := (1000000000/1000000001)) (picks := p87) (next := 140209996) f100 h99
+theorem h101 : ShearPiece.Good Runs9.All.table 997387381 r73 a72 139878165 := ShearPiece.cutX ((11/4),(-3/8)) h85 h100
+theorem h110 : ShearPiece.Good Runs9.All.table 997387381 r106 a104 144812366 := ShearPiece.fee (geom := ⟨1000000000,16777216,2746093750,2750000000,1499023437,1500000000,0,131072⟩) (clo := (500000000/500015259)) (chi := (1/1)) (early := (1000000000/1000000001)) (picks := p107) (next := 149042696) f110 h109
+theorem h115 : ShearPiece.Good Runs9.All.table 997387381 r111 a104 144812366 := ShearPiece.fee (geom := ⟨1000000000,16777216,2742187500,2747070313,1498046875,1500000000,131072,262144⟩) (clo := (1000000000/1000122063)) (chi := (1000000000/1000030517)) (early := (500000000/500015259)) (picks := p112) (next := 151172989) f115 h114
+theorem h116 : ShearPiece.Good Runs9.All.table 997387381 r105 a104 144812366 := ShearPiece.cutT (1/128) h110 h115
+theorem h124 : ShearPiece.Good Runs9.All.table 997387381 r120 a119 145144197 := ShearPiece.fee (geom := ⟨1000000000,16777216,2747070312,2750000000,1499023437,1500000000,0,131072⟩) (clo := (500000000/500015259)) (chi := (1/1)) (early := (1000000000/1000000001)) (picks := p121) (next := 149042696) f124 h123
+theorem h129 : ShearPiece.Good Runs9.All.table 997387381 r125 a119 145144197 := ShearPiece.fee (geom := ⟨1000000000,16777216,2744140625,2748046875,1498046875,1500000000,131072,262144⟩) (clo := (1000000000/1000122063)) (chi := (1000000000/1000030517)) (early := (500000000/500015259)) (picks := p126) (next := 151172989) f129 h128
+theorem h130 : ShearPiece.Good Runs9.All.table 997387381 r117 a119 145144197 := ShearPiece.cutT (1/128) h124 h129
+theorem h131 : ShearPiece.Good Runs9.All.table 997387381 r117 a104 144812366 := ShearPiece.fee (geom := ⟨1000000000,16777216,2744140625,2750000000,1498046875,1500000000,0,262144⟩) (clo := (1000000000/1000122063)) (chi := (1/1)) (early := (1000000000/1000000001)) (picks := p118) (next := 145144197) f131 h130
+theorem h132 : ShearPiece.Good Runs9.All.table 997387381 r102 a104 144812366 := ShearPiece.cutX ((11/4),(-3/8)) h116 h131
+theorem h133 : ShearPiece.Good Runs9.All.table 997387381 r102 a72 139878165 := ShearPiece.fee (geom := ⟨1000000000,16777216,2742187500,2750000000,1498046875,1500000000,0,262144⟩) (clo := (1000000000/1000122063)) (chi := (1/1)) (early := (1000000000/1000000001)) (picks := p103) (next := 144812366) f133 h132
+theorem h134 : ShearPiece.Good Runs9.All.table 997387381 r70 a72 139878165 := ShearPiece.cutY ((3/2),(-1/8)) h101 h133
+theorem h135 : ShearPiece.Good Runs9.All.table 997387381 r70 a68 125743130 := ShearPiece.fee (geom := ⟨1000000000,16777216,2742187500,2750000000,1496093750,1500000000,0,262144⟩) (clo := (1000000000/1000122063)) (chi := (1/1)) (early := (1000000000/1000000001)) (picks := p71) (next := 139878165) f135 h134
+theorem h143 : ShearPiece.Good Runs9.All.table 997387381 r139 a138 142246323 := ShearPiece.fee (geom := ⟨1000000000,16777216,2734375000,2746093750,1492187500,1498046875,262144,524288⟩) (clo := (1000000000/1000488163)) (chi := (500000000/500061031)) (early := (1000000000/1000122063)) (picks := p140) (next := 145294792) f143 h142
+theorem h148 : ShearPiece.Good Runs9.All.table 997387381 r144 a138 142246323 := ShearPiece.fee (geom := ⟨1000000000,16777216,2734375000,2746093750,1496093750,1500000000,262144,524288⟩) (clo := (1000000000/1000488163)) (chi := (500000000/500061031)) (early := (1000000000/1000122063)) (picks := p145) (next := 149681528) f148 h147
+theorem h149 : ShearPiece.Good Runs9.All.table 997387381 r136 a138 142246323 := ShearPiece.cutY ((3/2),(-1/8)) h143 h148
+theorem h150 : ShearPiece.Good Runs9.All.table 997387381 r136 a68 125743130 := ShearPiece.fee (geom := ⟨1000000000,16777216,2734375000,2746093750,1492187500,1500000000,262144,524288⟩) (clo := (1000000000/1000488163)) (chi := (500000000/500061031)) (early := (1000000000/1000122063)) (picks := p137) (next := 142246323) f150 h149
+theorem h151 : ShearPiece.Good Runs9.All.table 997387381 r69 a68 125743130 := ShearPiece.cutT (1/64) h135 h150
+theorem h168 : ShearPiece.Good Runs9.All.table 997387381 r164 a162 145144197 := ShearPiece.fee (geom := ⟨1000000000,16777216,2748046875,2750000000,1499023437,1500000000,0,131072⟩) (clo := (500000000/500015259)) (chi := (1/1)) (early := (1000000000/1000000001)) (picks := p165) (next := 149042696) f168 h167
+theorem h173 : ShearPiece.Good Runs9.All.table 997387381 r169 a162 145144197 := ShearPiece.fee (geom := ⟨1000000000,16777216,2746093750,2749023438,1498046875,1500000000,131072,262144⟩) (clo := (1000000000/1000122063)) (chi := (1000000000/1000030517)) (early := (500000000/500015259)) (picks := p170) (next := 151173352) f173 h172
+theorem h174 : ShearPiece.Good Runs9.All.table 997387381 r163 a162 145144197 := ShearPiece.cutT (1/128) h168 h173
+theorem h182 : ShearPiece.Good Runs9.All.table 997387381 r178 a177 145144560 := ShearPiece.fee (geom := ⟨1000000000,16777216,2749023437,2750000000,1499023437,1500000000,0,131072⟩) (clo := (500000000/500015259)) (chi := (1/1)) (early := (1000000000/1000000001)) (picks := p179) (next := 149042696) f182 h181
+theorem h187 : ShearPiece.Good Runs9.All.table 997387381 r183 a177 145144560 := ShearPiece.fee (geom := ⟨1000000000,16777216,2748046875,2750000000,1498046875,1500000000,131072,262144⟩) (clo := (1000000000/1000122063)) (chi := (1000000000/1000030517)) (early := (500000000/500015259)) (picks := p184) (next := 151103794) f187 h186
+theorem h188 : ShearPiece.Good Runs9.All.table 997387381 r175 a177 145144560 := ShearPiece.cutT (1/128) h182 h187
+theorem h189 : ShearPiece.Good Runs9.All.table 997387381 r175 a162 145144197 := ShearPiece.fee (geom := ⟨1000000000,16777216,2748046875,2750000000,1498046875,1500000000,0,262144⟩) (clo := (1000000000/1000122063)) (chi := (1/1)) (early := (1000000000/1000000001)) (picks := p176) (next := 145144560) f189 h188
+theorem h190 : ShearPiece.Good Runs9.All.table 997387381 r160 a162 145144197 := ShearPiece.cutX ((11/4),(-1/8)) h174 h189
+theorem h191 : ShearPiece.Good Runs9.All.table 997387381 r160 a157 140209996 := ShearPiece.fee (geom := ⟨1000000000,16777216,2746093750,2750000000,1498046875,1500000000,0,262144⟩) (clo := (1000000000/1000122063)) (chi := (1/1)) (early := (1000000000/1000000001)) (picks := p161) (next := 145144197) f191 h190
+theorem h192 : ShearPiece.Good Runs9.All.table 997387381 r155 a157 140209996 := ShearPiece.cutY ((3/2),(-1/8)) h159 h191
+theorem h193 : ShearPiece.Good Runs9.All.table 997387381 r155 a154 127707138 := ShearPiece.fee (geom := ⟨1000000000,16777216,2746093750,2750000000,1496093750,1500000000,0,262144⟩) (clo := (1000000000/1000122063)) (chi := (1/1)) (early := (1000000000/1000000001)) (picks := p156) (next := 140209996) f193 h192
+theorem h201 : ShearPiece.Good Runs9.All.table 997387381 r197 a196 142620082 := ShearPiece.fee (geom := ⟨1000000000,16777216,2742187500,2750000000,1492187500,1498046875,262144,524288⟩) (clo := (1000000000/1000488163)) (chi := (500000000/500061031)) (early := (1000000000/1000122063)) (picks := p198) (next := 145722793) f201 h200
+theorem h206 : ShearPiece.Good Runs9.All.table 997387381 r202 a196 142620082 := ShearPiece.fee (geom := ⟨1000000000,16777216,2742187500,2750000000,1496093750,1500000000,262144,524288⟩) (clo := (1000000000/1000488163)) (chi := (500000000/500061031)) (early := (1000000000/1000122063)) (picks := p203) (next := 150013071) f206 h205
+theorem h207 : ShearPiece.Good Runs9.All.table 997387381 r194 a196 142620082 := ShearPiece.cutY ((3/2),(-1/8)) h201 h206
+theorem h208 : ShearPiece.Good Runs9.All.table 997387381 r194 a154 127707138 := ShearPiece.fee (geom := ⟨1000000000,16777216,2742187500,2750000000,1492187500,1500000000,262144,524288⟩) (clo := (1000000000/1000488163)) (chi := (500000000/500061031)) (early := (1000000000/1000122063)) (picks := p195) (next := 142620082) f208 h207
+theorem h209 : ShearPiece.Good Runs9.All.table 997387381 r152 a154 127707138 := ShearPiece.cutT (1/64) h193 h208
+theorem h210 : ShearPiece.Good Runs9.All.table 997387381 r152 a68 125743130 := ShearPiece.fee (geom := ⟨1000000000,16777216,2742187500,2750000000,1492187500,1500000000,0,524288⟩) (clo := (1000000000/1000488163)) (chi := (1/1)) (early := (1000000000/1000000001)) (picks := p153) (next := 127707138) f210 h209
+theorem h211 : ShearPiece.Good Runs9.All.table 997387381 r66 a68 125743130 := ShearPiece.cutX ((11/4),(-1/4)) h151 h210
+theorem h212 : ShearPiece.Good Runs9.All.table 997387381 r66 a2 119653906 := ShearPiece.fee (geom := ⟨1000000000,16777216,2734375000,2750000000,1492187500,1500000000,0,524288⟩) (clo := (1000000000/1000488163)) (chi := (1/1)) (early := (1000000000/1000000001)) (picks := p67) (next := 125743130) f212 h211
+theorem h213 : ShearPiece.Good Runs9.All.table 997387381 r0 a2 119653906 := ShearPiece.cutY ((3/2),(-1/4)) h65 h212
+theorem h214 : ShearPiece.Good Runs9.All.table 997387381 r0 a0 0 := ShearPiece.fee (geom := ⟨1000000000,16777216,2734375000,2750000000,1484375000,1500000000,0,524288⟩) (clo := (1000000000/1000488163)) (chi := (1/1)) (early := (1000000000/1000000001)) (picks := p1) (next := 119653906) f214 h213
+theorem paid : ShearCover.Pays Data.All.data 997387381 r0.real a0 0 := ShearPiece.pays _ _ Runs9.All.physical.le h214
+#print axioms paid
+end V8
+end SqPack.T2.Karakus75.R20Canonical.heavy13.B_54_29_6

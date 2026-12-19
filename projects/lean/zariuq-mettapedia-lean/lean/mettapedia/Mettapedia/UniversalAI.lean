@@ -1,0 +1,45 @@
+/-
+Universal AI (Hutter Chapters 2–7).
+
+This file is a convenience root module so `lake build Mettapedia.UniversalAI`
+rebuilds just the UniversalAI development.
+-/
+
+module
+
+public import Mettapedia.UniversalAI.SimplicityUncertainty
+public import Mettapedia.UniversalAI.SolomonoffPrior
+public import Mettapedia.UniversalAI.UniversalMachineBoundary
+public import Mettapedia.UniversalAI.PredictivePrivilege
+public import Mettapedia.UniversalAI.ZetaProgramPrior
+public import Mettapedia.UniversalAI.SolomonoffInduction
+public import Mettapedia.UniversalAI.SolomonoffMeasure
+public import Mettapedia.UniversalAI.UniversalPrediction
+public import Mettapedia.UniversalAI.UniversalPrediction.EffectiveWeights
+public import Mettapedia.UniversalAI.ReferenceMachineControls
+public import Mettapedia.UniversalAI.UniversalPrediction.SolomonoffBridge
+public import Mettapedia.UniversalAI.UniversalPredictionApproximation
+public import Mettapedia.UniversalAI.UniversalPredictionApproximationWMBridge
+public import Mettapedia.UniversalAI.UniversalPredictionConditionalWMBridge
+public import Mettapedia.UniversalAI.UniversalPredictionConditionalApproximation
+public import Mettapedia.UniversalAI.ControlledFiniteHiddenMarkovUniversalPredictionBridge
+public import Mettapedia.UniversalAI.SolomonoffExchangeable
+public import Mettapedia.UniversalAI.UniversalHyperprior
+public import Mettapedia.UniversalAI.UniversalHyperprior.DyadicApproximation
+public import Mettapedia.UniversalAI.BadUniversalPriors
+public import Mettapedia.UniversalAI.BayesianAgents
+public import Mettapedia.UniversalAI.BayesianAgents.CoreCompat
+public import Mettapedia.UniversalAI.BayesianAgents.InfiniteHistoryCompat
+public import Mettapedia.UniversalAI.InfiniteHistory
+public import Mettapedia.UniversalAI.ProblemClasses
+public import Mettapedia.UniversalAI.TimeBoundedAIXI
+public import Mettapedia.UniversalAI.TimeBoundedAIXI.Core
+public import Mettapedia.UniversalAI.TimeBoundedAIXI.CoreToPartrec
+public import Mettapedia.UniversalAI.TimeBoundedAIXI.CoreProvability
+public import Mettapedia.UniversalAI.UniversalAIBridge
+public import Mettapedia.UniversalAI.UniversalAIBridgeCore
+public import Mettapedia.UniversalAI.Intelligence.Basic
+public import Mettapedia.UniversalAI.SelfModification.ProofBackedImprovement
+public import Mettapedia.UniversalAI.Omega
+
+@[expose] public section

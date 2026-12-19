@@ -1,0 +1,183 @@
+import SqPack.Draft.R34GWin_40_70
+import SqPack.Draft.R34GTab_3_4_20_22
+import SqPack.Draft.R34GTab_3_5_19_20
+import SqPack.Draft.R34GTab_4_5_20_22
+import SqPack.Draft.R34GTab_5_7_19_22
+import SqPack.Draft.R34GTab_7_8_20_22
+import SqPack.Draft.R34GTab_7_9_17_19
+import SqPack.Draft.R34GTab_7_9_19_20
+import SqPack.Draft.R34GTab_8_9_20_22
+import SqPack.Draft.R34CoarseShare
+import SqPack.Draft.R34CoarsePhysical
+
+set_option maxHeartbeats 0
+set_option maxRecDepth 1000000
+set_option profiler true
+
+namespace SqPack.Funded.ThinAtlas.Coarse.GL_40_70_3_5_19_20
+
+def panel : Panel := ⟨70, 40, (Seg.span 3 4), (Seg.span 19 19)⟩
+def start : Fin 2 → Fin 11 → Fin 2 → ℤ := ![![![0, 1], ![-1, 9], ![-1, 9], ![-1, 9], ![-1, 9], ![-1, 9], ![-1, 9], ![-1, 9], ![-1, 9], ![-1, 9], ![0, 9]], ![![0, 9], ![-1, 9], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 0]]]
+def numerator (key : VertexPilot.Mark) : ℤ :=
+  if (key.2.2.2.val:ℤ)-2 ≤ start key.1 key.2.1 key.2.2.1 then 1
+  else 0
+def prices : Prices := ⟨GWin_40_70.density, 1, numerator⟩
+theorem flat : panel.FlatChecked prices GTab_3_5_19_20.tables := ⟨by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel⟩
+theorem cert : panel.Checked prices := Panel.checked_of_flat panel prices GTab_3_5_19_20.tables (Panel.Tabled.rebase GTab_3_5_19_20.tabled) flat
+theorem floor (tile : USq) {turn : ℝ} (lo : 0 < turn) (hi : turn ≤ 1/128)
+    (cc : Real.cos tile.angle=circC turn) (ss : Real.sin tile.angle=circS turn)
+    (hx : tile.x-(panel.alongBase:ℝ)/10-1/2 ∈ Set.Icc (panel.alongSeg.point turn 0) (panel.alongSeg.point turn 1))
+    (hy : tile.y-(panel.normalBase:ℝ)/10-1/2 ∈ Set.Icc (panel.normalSeg.point turn 0) (panel.normalSeg.point turn 1)) :
+    (Periodic.unit:ENNReal) ≤ Upright.physical tile.closedSet :=
+  panel.physical (Seg.span_valid 3 4 (by decide +kernel)) (Seg.span_valid 19 19 (by decide +kernel)) prices cert (Panel.board_rebase GWin_40_70.board) tile lo hi cc ss hx hy
+
+#print axioms floor
+
+end SqPack.Funded.ThinAtlas.Coarse.GL_40_70_3_5_19_20
+
+namespace SqPack.Funded.ThinAtlas.Coarse.GL_40_70_3_4_20_22
+
+def panel : Panel := ⟨70, 40, (Seg.span 3 3), (Seg.span 20 21)⟩
+def start : Fin 2 → Fin 11 → Fin 2 → ℤ := ![![![0, 0], ![-1, 9], ![-1, 9], ![-1, 9], ![-1, 9], ![-1, 9], ![-1, 9], ![-1, 9], ![-1, 9], ![-1, 9], ![-1, 9]], ![![0, 9], ![-1, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 0]]]
+def numerator (key : VertexPilot.Mark) : ℤ :=
+  if (key.2.2.2.val:ℤ)-2 ≤ start key.1 key.2.1 key.2.2.1 then 1
+  else 0
+def prices : Prices := ⟨GWin_40_70.density, 1, numerator⟩
+theorem flat : panel.FlatChecked prices GTab_3_4_20_22.tables := ⟨by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel⟩
+theorem cert : panel.Checked prices := Panel.checked_of_flat panel prices GTab_3_4_20_22.tables (Panel.Tabled.rebase GTab_3_4_20_22.tabled) flat
+theorem floor (tile : USq) {turn : ℝ} (lo : 0 < turn) (hi : turn ≤ 1/128)
+    (cc : Real.cos tile.angle=circC turn) (ss : Real.sin tile.angle=circS turn)
+    (hx : tile.x-(panel.alongBase:ℝ)/10-1/2 ∈ Set.Icc (panel.alongSeg.point turn 0) (panel.alongSeg.point turn 1))
+    (hy : tile.y-(panel.normalBase:ℝ)/10-1/2 ∈ Set.Icc (panel.normalSeg.point turn 0) (panel.normalSeg.point turn 1)) :
+    (Periodic.unit:ENNReal) ≤ Upright.physical tile.closedSet :=
+  panel.physical (Seg.span_valid 3 3 (by decide +kernel)) (Seg.span_valid 20 21 (by decide +kernel)) prices cert (Panel.board_rebase GWin_40_70.board) tile lo hi cc ss hx hy
+
+#print axioms floor
+
+end SqPack.Funded.ThinAtlas.Coarse.GL_40_70_3_4_20_22
+
+namespace SqPack.Funded.ThinAtlas.Coarse.GL_40_70_4_5_20_22
+
+def panel : Panel := ⟨70, 40, (Seg.span 4 4), (Seg.span 20 21)⟩
+def start : Fin 2 → Fin 11 → Fin 2 → ℤ := ![![![0, 0], ![-1, 10], ![-1, 9], ![-1, 9], ![-1, 9], ![-1, 9], ![-1, 9], ![-1, 9], ![-1, 9], ![-1, 9], ![-1, 9]], ![![0, 9], ![-1, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 1]]]
+def numerator (key : VertexPilot.Mark) : ℤ :=
+  if (key.2.2.2.val:ℤ)-2 ≤ start key.1 key.2.1 key.2.2.1 then 1
+  else 0
+def prices : Prices := ⟨GWin_40_70.density, 1, numerator⟩
+theorem flat : panel.FlatChecked prices GTab_4_5_20_22.tables := ⟨by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel⟩
+theorem cert : panel.Checked prices := Panel.checked_of_flat panel prices GTab_4_5_20_22.tables (Panel.Tabled.rebase GTab_4_5_20_22.tabled) flat
+theorem floor (tile : USq) {turn : ℝ} (lo : 0 < turn) (hi : turn ≤ 1/128)
+    (cc : Real.cos tile.angle=circC turn) (ss : Real.sin tile.angle=circS turn)
+    (hx : tile.x-(panel.alongBase:ℝ)/10-1/2 ∈ Set.Icc (panel.alongSeg.point turn 0) (panel.alongSeg.point turn 1))
+    (hy : tile.y-(panel.normalBase:ℝ)/10-1/2 ∈ Set.Icc (panel.normalSeg.point turn 0) (panel.normalSeg.point turn 1)) :
+    (Periodic.unit:ENNReal) ≤ Upright.physical tile.closedSet :=
+  panel.physical (Seg.span_valid 4 4 (by decide +kernel)) (Seg.span_valid 20 21 (by decide +kernel)) prices cert (Panel.board_rebase GWin_40_70.board) tile lo hi cc ss hx hy
+
+#print axioms floor
+
+end SqPack.Funded.ThinAtlas.Coarse.GL_40_70_4_5_20_22
+
+namespace SqPack.Funded.ThinAtlas.Coarse.GL_40_70_5_7_19_22
+
+def panel : Panel := ⟨70, 40, (Seg.span 5 6), (Seg.span 19 21)⟩
+def start : Fin 2 → Fin 11 → Fin 2 → ℤ := ![![![0, 0], ![0, 10], ![-1, 9], ![-1, 9], ![-1, 9], ![-1, 9], ![-1, 9], ![-1, 9], ![-1, 9], ![-1, 9], ![-1, 9]], ![![1, 9], ![-1, 9], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 1]]]
+def numerator (key : VertexPilot.Mark) : ℤ :=
+  if (key.2.2.2.val:ℤ)-2 ≤ start key.1 key.2.1 key.2.2.1 then 1
+  else 0
+def prices : Prices := ⟨GWin_40_70.density, 1, numerator⟩
+theorem flat : panel.FlatChecked prices GTab_5_7_19_22.tables := ⟨by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel⟩
+theorem cert : panel.Checked prices := Panel.checked_of_flat panel prices GTab_5_7_19_22.tables (Panel.Tabled.rebase GTab_5_7_19_22.tabled) flat
+theorem floor (tile : USq) {turn : ℝ} (lo : 0 < turn) (hi : turn ≤ 1/128)
+    (cc : Real.cos tile.angle=circC turn) (ss : Real.sin tile.angle=circS turn)
+    (hx : tile.x-(panel.alongBase:ℝ)/10-1/2 ∈ Set.Icc (panel.alongSeg.point turn 0) (panel.alongSeg.point turn 1))
+    (hy : tile.y-(panel.normalBase:ℝ)/10-1/2 ∈ Set.Icc (panel.normalSeg.point turn 0) (panel.normalSeg.point turn 1)) :
+    (Periodic.unit:ENNReal) ≤ Upright.physical tile.closedSet :=
+  panel.physical (Seg.span_valid 5 6 (by decide +kernel)) (Seg.span_valid 19 21 (by decide +kernel)) prices cert (Panel.board_rebase GWin_40_70.board) tile lo hi cc ss hx hy
+
+#print axioms floor
+
+end SqPack.Funded.ThinAtlas.Coarse.GL_40_70_5_7_19_22
+
+namespace SqPack.Funded.ThinAtlas.Coarse.GL_40_70_7_9_17_19
+
+def panel : Panel := ⟨70, 40, (Seg.span 7 8), (Seg.span 17 18)⟩
+def start : Fin 2 → Fin 11 → Fin 2 → ℤ := ![![![0, 1], ![0, 10], ![0, 10], ![-1, 9], ![-1, 9], ![-1, 9], ![-1, 9], ![-1, 9], ![-1, 9], ![-1, 9], ![1, 9]], ![![2, 9], ![-1, 9], ![-1, 9], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 2]]]
+def numerator (key : VertexPilot.Mark) : ℤ :=
+  if (key.2.2.2.val:ℤ)-2 ≤ start key.1 key.2.1 key.2.2.1 then 1
+  else 0
+def prices : Prices := ⟨GWin_40_70.density, 1, numerator⟩
+theorem flat : panel.FlatChecked prices GTab_7_9_17_19.tables := ⟨by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel⟩
+theorem cert : panel.Checked prices := Panel.checked_of_flat panel prices GTab_7_9_17_19.tables (Panel.Tabled.rebase GTab_7_9_17_19.tabled) flat
+theorem floor (tile : USq) {turn : ℝ} (lo : 0 < turn) (hi : turn ≤ 1/128)
+    (cc : Real.cos tile.angle=circC turn) (ss : Real.sin tile.angle=circS turn)
+    (hx : tile.x-(panel.alongBase:ℝ)/10-1/2 ∈ Set.Icc (panel.alongSeg.point turn 0) (panel.alongSeg.point turn 1))
+    (hy : tile.y-(panel.normalBase:ℝ)/10-1/2 ∈ Set.Icc (panel.normalSeg.point turn 0) (panel.normalSeg.point turn 1)) :
+    (Periodic.unit:ENNReal) ≤ Upright.physical tile.closedSet :=
+  panel.physical (Seg.span_valid 7 8 (by decide +kernel)) (Seg.span_valid 17 18 (by decide +kernel)) prices cert (Panel.board_rebase GWin_40_70.board) tile lo hi cc ss hx hy
+
+#print axioms floor
+
+end SqPack.Funded.ThinAtlas.Coarse.GL_40_70_7_9_17_19
+
+namespace SqPack.Funded.ThinAtlas.Coarse.GL_40_70_7_9_19_20
+
+def panel : Panel := ⟨70, 40, (Seg.span 7 8), (Seg.span 19 19)⟩
+def start : Fin 2 → Fin 11 → Fin 2 → ℤ := ![![![0, 1], ![0, 10], ![0, 10], ![-1, 9], ![-1, 9], ![-1, 9], ![-1, 9], ![-1, 9], ![-1, 9], ![-1, 9], ![0, 9]], ![![2, 9], ![-1, 9], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 2]]]
+def numerator (key : VertexPilot.Mark) : ℤ :=
+  if (key.2.2.2.val:ℤ)-2 ≤ start key.1 key.2.1 key.2.2.1 then 1
+  else 0
+def prices : Prices := ⟨GWin_40_70.density, 1, numerator⟩
+theorem flat : panel.FlatChecked prices GTab_7_9_19_20.tables := ⟨by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel⟩
+theorem cert : panel.Checked prices := Panel.checked_of_flat panel prices GTab_7_9_19_20.tables (Panel.Tabled.rebase GTab_7_9_19_20.tabled) flat
+theorem floor (tile : USq) {turn : ℝ} (lo : 0 < turn) (hi : turn ≤ 1/128)
+    (cc : Real.cos tile.angle=circC turn) (ss : Real.sin tile.angle=circS turn)
+    (hx : tile.x-(panel.alongBase:ℝ)/10-1/2 ∈ Set.Icc (panel.alongSeg.point turn 0) (panel.alongSeg.point turn 1))
+    (hy : tile.y-(panel.normalBase:ℝ)/10-1/2 ∈ Set.Icc (panel.normalSeg.point turn 0) (panel.normalSeg.point turn 1)) :
+    (Periodic.unit:ENNReal) ≤ Upright.physical tile.closedSet :=
+  panel.physical (Seg.span_valid 7 8 (by decide +kernel)) (Seg.span_valid 19 19 (by decide +kernel)) prices cert (Panel.board_rebase GWin_40_70.board) tile lo hi cc ss hx hy
+
+#print axioms floor
+
+end SqPack.Funded.ThinAtlas.Coarse.GL_40_70_7_9_19_20
+
+namespace SqPack.Funded.ThinAtlas.Coarse.GL_40_70_7_8_20_22
+
+def panel : Panel := ⟨70, 40, (Seg.span 7 7), (Seg.span 20 21)⟩
+def start : Fin 2 → Fin 11 → Fin 2 → ℤ := ![![![0, 0], ![0, 10], ![0, 10], ![-1, 9], ![-1, 9], ![-1, 9], ![-1, 9], ![-1, 9], ![-1, 9], ![-1, 9], ![-1, 9]], ![![2, 9], ![-1, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 2]]]
+def numerator (key : VertexPilot.Mark) : ℤ :=
+  if (key.2.2.2.val:ℤ)-2 ≤ start key.1 key.2.1 key.2.2.1 then 1
+  else 0
+def prices : Prices := ⟨GWin_40_70.density, 1, numerator⟩
+theorem flat : panel.FlatChecked prices GTab_7_8_20_22.tables := ⟨by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel⟩
+theorem cert : panel.Checked prices := Panel.checked_of_flat panel prices GTab_7_8_20_22.tables (Panel.Tabled.rebase GTab_7_8_20_22.tabled) flat
+theorem floor (tile : USq) {turn : ℝ} (lo : 0 < turn) (hi : turn ≤ 1/128)
+    (cc : Real.cos tile.angle=circC turn) (ss : Real.sin tile.angle=circS turn)
+    (hx : tile.x-(panel.alongBase:ℝ)/10-1/2 ∈ Set.Icc (panel.alongSeg.point turn 0) (panel.alongSeg.point turn 1))
+    (hy : tile.y-(panel.normalBase:ℝ)/10-1/2 ∈ Set.Icc (panel.normalSeg.point turn 0) (panel.normalSeg.point turn 1)) :
+    (Periodic.unit:ENNReal) ≤ Upright.physical tile.closedSet :=
+  panel.physical (Seg.span_valid 7 7 (by decide +kernel)) (Seg.span_valid 20 21 (by decide +kernel)) prices cert (Panel.board_rebase GWin_40_70.board) tile lo hi cc ss hx hy
+
+#print axioms floor
+
+end SqPack.Funded.ThinAtlas.Coarse.GL_40_70_7_8_20_22
+
+namespace SqPack.Funded.ThinAtlas.Coarse.GL_40_70_8_9_20_22
+
+def panel : Panel := ⟨70, 40, (Seg.span 8 8), (Seg.span 20 21)⟩
+def start : Fin 2 → Fin 11 → Fin 2 → ℤ := ![![![0, 0], ![0, 10], ![0, 10], ![-1, 10], ![-1, 9], ![-1, 9], ![-1, 9], ![-1, 9], ![-1, 9], ![-1, 9], ![-1, 9]], ![![2, 9], ![-1, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 10], ![0, 3]]]
+def numerator (key : VertexPilot.Mark) : ℤ :=
+  if (key.2.2.2.val:ℤ)-2 ≤ start key.1 key.2.1 key.2.2.1 then 1
+  else 0
+def prices : Prices := ⟨GWin_40_70.density, 1, numerator⟩
+theorem flat : panel.FlatChecked prices GTab_8_9_20_22.tables := ⟨by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel⟩
+theorem cert : panel.Checked prices := Panel.checked_of_flat panel prices GTab_8_9_20_22.tables (Panel.Tabled.rebase GTab_8_9_20_22.tabled) flat
+theorem floor (tile : USq) {turn : ℝ} (lo : 0 < turn) (hi : turn ≤ 1/128)
+    (cc : Real.cos tile.angle=circC turn) (ss : Real.sin tile.angle=circS turn)
+    (hx : tile.x-(panel.alongBase:ℝ)/10-1/2 ∈ Set.Icc (panel.alongSeg.point turn 0) (panel.alongSeg.point turn 1))
+    (hy : tile.y-(panel.normalBase:ℝ)/10-1/2 ∈ Set.Icc (panel.normalSeg.point turn 0) (panel.normalSeg.point turn 1)) :
+    (Periodic.unit:ENNReal) ≤ Upright.physical tile.closedSet :=
+  panel.physical (Seg.span_valid 8 8 (by decide +kernel)) (Seg.span_valid 20 21 (by decide +kernel)) prices cert (Panel.board_rebase GWin_40_70.board) tile lo hi cc ss hx hy
+
+#print axioms floor
+
+end SqPack.Funded.ThinAtlas.Coarse.GL_40_70_8_9_20_22

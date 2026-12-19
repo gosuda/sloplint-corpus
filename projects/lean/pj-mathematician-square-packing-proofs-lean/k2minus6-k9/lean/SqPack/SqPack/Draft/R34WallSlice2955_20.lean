@@ -1,0 +1,14 @@
+import SqPack.Draft.R34WallWindow78_15
+
+namespace SqPack.Funded.Crop.PackedWall.Cert
+open Tree
+set_option maxHeartbeats 0
+set_option maxRecDepth 1000000
+
+theorem p78_15_1_48136_s37 : Collar.PhysicalGood ⟨41140224, 41148416, 7913472, 7915520, 161792, 164864⟩ :=
+  Fast.good "YXTLLTLLXTLYLLTLYLL" 78 15 Window78_15.horizontal Window78_15.vertical _ Window78_15.horizontal_eq Window78_15.vertical_eq Window78_15.horizontal_usable Window78_15.vertical_usable (by decide +kernel)
+
+theorem p78_15_1_48136_s56 : Collar.PhysicalGood ⟨41140224, 41148416, 7913472, 7915520, 164864, 167936⟩ :=
+  Fast.good "YLXTLLTLL" 78 15 Window78_15.horizontal Window78_15.vertical _ Window78_15.horizontal_eq Window78_15.vertical_eq Window78_15.horizontal_usable Window78_15.vertical_usable (by decide +kernel)
+
+end SqPack.Funded.Crop.PackedWall.Cert

@@ -1,0 +1,235 @@
+import SqPack.Draft.W16FundedFlatGoodR17
+
+set_option maxRecDepth 60000
+set_option maxHeartbeats 0
+set_option Elab.async false
+set_option profiler true
+set_option profiler.threshold 50
+
+open SqPack.Funded.Tree
+namespace SqPack.Funded.W16.Tree.R19Flat.K_63_67_2.G11
+
+noncomputable def hs : Lines := [(35651584,[(27262976,30408704,18780880)]), (35651584,[(28311552,30408704,15752500)]), (36175872,[(28311552,30408704,1681100)]), (37224448,[(28311552,30408704,1681100)]), (36175872,[(28835840,30408704,8109340)]), (37224448,[(28835840,30408704,8109340)]), (36175872,[(29884416,30408704,9531150)]), (37224448,[(29884416,30408704,9531150)]), (36700160,[(1572864,30408704,24466440)]), (36700160,[(2097152,30408704,7158280)]), (36700160,[(5767168,30408704,24790690)]), (36700160,[(11010048,30408704,7445000)]), (36700160,[(16252928,30408704,31800220)]), (36700160,[(21495808,30408704,30259830)]), (36700160,[(26738688,30408704,13429550)])]
+theorem hPart : BoardPart Data.seeds hs := part_of_eq (gaps := [16314, 7, 231, 1, 1, 1, 5, 1, 7, 1, 13, 19, 19, 19, 19]) (by decide +kernel)
+noncomputable def vs : Lines := [(30408704,[(22020096,51380224,1277870)]), (30408704,[(30932992,42467328,25412530)]), (30408704,[(32505856,35651584,15772440)]), (30408704,[(36175872,37224448,28993360)])]
+theorem vPart : BoardPart Data.seeds vs := part_of_eq (gaps := [13928, 65, 9, 11]) (by decide +kernel)
+
+end SqPack.Funded.W16.Tree.R19Flat.K_63_67_2.G11
+
+namespace SqPack.Funded.W16.Tree.R19Flat.K_63_67_2.B264
+
+noncomputable def box : Box := ⟨33226752,33243136,35323904,35356672,819200,868352⟩
+noncomputable def cert : PieceCert := ⟨[],[1],"YTUUTUh"⟩
+theorem ok : flatPassed G11.hs G11.vs cert box = true := by decide +kernel
+theorem good : RootGood box := flatPassed_good G11.hPart G11.vPart cert box ok
+
+end SqPack.Funded.W16.Tree.R19Flat.K_63_67_2.B264
+
+namespace SqPack.Funded.W16.Tree.R19Flat.K_63_67_2.B265
+
+noncomputable def box : Box := ⟨33243136,33259520,35323904,35340288,819200,868352⟩
+noncomputable def cert : PieceCert := ⟨[],[0, 0],"TXYTggThhYTUhTUhXYTggTggYThhThh"⟩
+theorem ok : flatPassed G11.hs G11.vs cert box = true := by decide +kernel
+theorem good : RootGood box := flatPassed_good G11.hPart G11.vPart cert box ok
+
+end SqPack.Funded.W16.Tree.R19Flat.K_63_67_2.B265
+
+namespace SqPack.Funded.W16.Tree.R19Flat.K_63_67_2.B266
+
+noncomputable def box : Box := ⟨33243136,33259520,35340288,35356672,819200,868352⟩
+noncomputable def cert : PieceCert := ⟨[],[1],"TXYThhThhYTUhTUhXYThhThhYThhThh"⟩
+theorem ok : flatPassed G11.hs G11.vs cert box = true := by decide +kernel
+theorem good : RootGood box := flatPassed_good G11.hPart G11.vPart cert box ok
+
+end SqPack.Funded.W16.Tree.R19Flat.K_63_67_2.B266
+
+namespace SqPack.Funded.W16.Tree.R19Flat.K_63_67_2.B267
+
+noncomputable def box : Box := ⟨33226752,33259520,35323904,35356672,868352,917504⟩
+noncomputable def cert : PieceCert := ⟨[],[0, 0],"XYThhThhYTXUYThhThhUTXhYThhThgU"⟩
+theorem ok : flatPassed G11.hs G11.vs cert box = true := by decide +kernel
+theorem good : RootGood box := flatPassed_good G11.hPart G11.vPart cert box ok
+
+end SqPack.Funded.W16.Tree.R19Flat.K_63_67_2.B267
+
+namespace SqPack.Funded.W16.Tree.R19Flat.K_63_67_2.B268
+
+noncomputable def box : Box := ⟨33226752,33243136,35356672,35389440,819200,868352⟩
+noncomputable def cert : PieceCert := ⟨[],[1],"YTUUTUU"⟩
+theorem ok : flatPassed G11.hs G11.vs cert box = true := by decide +kernel
+theorem good : RootGood box := flatPassed_good G11.hPart G11.vPart cert box ok
+
+end SqPack.Funded.W16.Tree.R19Flat.K_63_67_2.B268
+
+namespace SqPack.Funded.W16.Tree.R19Flat.K_63_67_2.B269
+
+noncomputable def box : Box := ⟨33243136,33259520,35356672,35373056,819200,868352⟩
+noncomputable def cert : PieceCert := ⟨[],[0, 0],"TXYThhThhYTUhTUhXYThhThhYThhThh"⟩
+theorem ok : flatPassed G11.hs G11.vs cert box = true := by decide +kernel
+theorem good : RootGood box := flatPassed_good G11.hPart G11.vPart cert box ok
+
+end SqPack.Funded.W16.Tree.R19Flat.K_63_67_2.B269
+
+namespace SqPack.Funded.W16.Tree.R19Flat.K_63_67_2.B270
+
+noncomputable def box : Box := ⟨33243136,33259520,35373056,35389440,819200,868352⟩
+noncomputable def cert : PieceCert := ⟨[],[0, 0],"TXYThhThhYTUhTUhXYThhThhYThhThh"⟩
+theorem ok : flatPassed G11.hs G11.vs cert box = true := by decide +kernel
+theorem good : RootGood box := flatPassed_good G11.hPart G11.vPart cert box ok
+
+end SqPack.Funded.W16.Tree.R19Flat.K_63_67_2.B270
+
+namespace SqPack.Funded.W16.Tree.R19Flat.K_63_67_2.B271
+
+noncomputable def box : Box := ⟨33226752,33243136,35356672,35389440,868352,917504⟩
+noncomputable def cert : PieceCert := ⟨[],[0, 0],"YTUgTUh"⟩
+theorem ok : flatPassed G11.hs G11.vs cert box = true := by decide +kernel
+theorem good : RootGood box := flatPassed_good G11.hPart G11.vPart cert box ok
+
+end SqPack.Funded.W16.Tree.R19Flat.K_63_67_2.B271
+
+namespace SqPack.Funded.W16.Tree.R19Flat.K_63_67_2.B272
+
+noncomputable def box : Box := ⟨33243136,33259520,35356672,35389440,868352,917504⟩
+noncomputable def cert : PieceCert := ⟨[],[1],"YTXUYThgThgUTXUYThgThgU"⟩
+theorem ok : flatPassed G11.hs G11.vs cert box = true := by decide +kernel
+theorem good : RootGood box := flatPassed_good G11.hPart G11.vPart cert box ok
+
+end SqPack.Funded.W16.Tree.R19Flat.K_63_67_2.B272
+
+namespace SqPack.Funded.W16.Tree.R19Flat.K_63_67_2.B273
+
+noncomputable def box : Box := ⟨33259520,33292288,35323904,35356672,819200,868352⟩
+noncomputable def cert : PieceCert := ⟨[],[1],"XYTNXYTNUTNUNTNXYTNhTNhNN"⟩
+theorem ok : flatPassed G11.hs G11.vs cert box = true := by decide +kernel
+theorem good : RootGood box := flatPassed_good G11.hPart G11.vPart cert box ok
+
+end SqPack.Funded.W16.Tree.R19Flat.K_63_67_2.B273
+
+namespace SqPack.Funded.W16.Tree.R19Flat.K_63_67_2.B274
+
+noncomputable def box : Box := ⟨33259520,33275904,35323904,35340288,868352,917504⟩
+noncomputable def cert : PieceCert := ⟨[],[0, 0],"TXYTUhThhYTNUTNUXYThhThhYThhTUh"⟩
+theorem ok : flatPassed G11.hs G11.vs cert box = true := by decide +kernel
+theorem good : RootGood box := flatPassed_good G11.hPart G11.vPart cert box ok
+
+end SqPack.Funded.W16.Tree.R19Flat.K_63_67_2.B274
+
+namespace SqPack.Funded.W16.Tree.R19Flat.K_63_67_2.B275
+
+noncomputable def box : Box := ⟨33259520,33275904,35340288,35356672,868352,917504⟩
+noncomputable def cert : PieceCert := ⟨[],[1],"TXYThhThhYTNUTNUXYThhThhYThhThh"⟩
+theorem ok : flatPassed G11.hs G11.vs cert box = true := by decide +kernel
+theorem good : RootGood box := flatPassed_good G11.hPart G11.vPart cert box ok
+
+end SqPack.Funded.W16.Tree.R19Flat.K_63_67_2.B275
+
+namespace SqPack.Funded.W16.Tree.R19Flat.K_63_67_2.B276
+
+noncomputable def box : Box := ⟨33275904,33292288,35323904,35356672,868352,917504⟩
+noncomputable def cert : PieceCert := ⟨[],[],"N"⟩
+theorem ok : flatPassed G11.hs G11.vs cert box = true := by decide +kernel
+theorem good : RootGood box := flatPassed_good G11.hPart G11.vPart cert box ok
+
+end SqPack.Funded.W16.Tree.R19Flat.K_63_67_2.B276
+
+namespace SqPack.Funded.W16.Tree.R19Flat.K_63_67_2.B277
+
+noncomputable def box : Box := ⟨33259520,33292288,35356672,35389440,819200,868352⟩
+noncomputable def cert : PieceCert := ⟨[],[1],"XYTNXYTNUTNUNTNXYTNUTNUNN"⟩
+theorem ok : flatPassed G11.hs G11.vs cert box = true := by decide +kernel
+theorem good : RootGood box := flatPassed_good G11.hPart G11.vPart cert box ok
+
+end SqPack.Funded.W16.Tree.R19Flat.K_63_67_2.B277
+
+namespace SqPack.Funded.W16.Tree.R19Flat.K_63_67_2.B278
+
+noncomputable def box : Box := ⟨33259520,33275904,35356672,35373056,868352,917504⟩
+noncomputable def cert : PieceCert := ⟨[],[0, 0],"TXYThhTUhYTNUTNUXYTggTggYTUhThg"⟩
+theorem ok : flatPassed G11.hs G11.vs cert box = true := by decide +kernel
+theorem good : RootGood box := flatPassed_good G11.hPart G11.vPart cert box ok
+
+end SqPack.Funded.W16.Tree.R19Flat.K_63_67_2.B278
+
+namespace SqPack.Funded.W16.Tree.R19Flat.K_63_67_2.B279
+
+noncomputable def box : Box := ⟨33259520,33275904,35373056,35389440,868352,917504⟩
+noncomputable def cert : PieceCert := ⟨[],[0, 0],"TXYTUhThhYTNUTNUXYTggTggYThgTUh"⟩
+theorem ok : flatPassed G11.hs G11.vs cert box = true := by decide +kernel
+theorem good : RootGood box := flatPassed_good G11.hPart G11.vPart cert box ok
+
+end SqPack.Funded.W16.Tree.R19Flat.K_63_67_2.B279
+
+namespace SqPack.Funded.W16.Tree.R19Flat.K_63_67_2.B280
+
+noncomputable def box : Box := ⟨33275904,33292288,35356672,35389440,868352,917504⟩
+noncomputable def cert : PieceCert := ⟨[],[],"N"⟩
+theorem ok : flatPassed G11.hs G11.vs cert box = true := by decide +kernel
+theorem good : RootGood box := flatPassed_good G11.hPart G11.vPart cert box ok
+
+end SqPack.Funded.W16.Tree.R19Flat.K_63_67_2.B280
+
+namespace SqPack.Funded.W16.Tree.R19Flat.K_63_67_2.B281
+
+noncomputable def box : Box := ⟨33030144,33161216,35127296,35389440,917504,1310720⟩
+noncomputable def cert : PieceCert := ⟨[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],[0, 0, 0, 0],"YTXYghYTffTffXYhgYTffTffTXYTffTffYTgfTgfXYhTffYTfeTff"⟩
+theorem ok : flatPassed G11.hs G11.vs cert box = true := by decide +kernel
+theorem good : RootGood box := flatPassed_good G11.hPart G11.vPart cert box ok
+
+end SqPack.Funded.W16.Tree.R19Flat.K_63_67_2.B281
+
+namespace SqPack.Funded.W16.Tree.R19Flat.K_63_67_2.B282
+
+noncomputable def box : Box := ⟨33161216,33226752,35127296,35258368,917504,1114112⟩
+noncomputable def cert : PieceCert := ⟨[5, 1, 4, 0],[0, 0, 1],"YTXgYTggTggUTXgYTggTggXgYhTgg"⟩
+theorem ok : flatPassed G11.hs G11.vs cert box = true := by decide +kernel
+theorem good : RootGood box := flatPassed_good G11.hPart G11.vPart cert box ok
+
+end SqPack.Funded.W16.Tree.R19Flat.K_63_67_2.B282
+
+namespace SqPack.Funded.W16.Tree.R19Flat.K_63_67_2.B283
+
+noncomputable def box : Box := ⟨33226752,33259520,35127296,35192832,917504,1015808⟩
+noncomputable def cert : PieceCert := ⟨[],[0, 0, 1],"YTXhYThgTgghTXgYTggTggh"⟩
+theorem ok : flatPassed G11.hs G11.vs cert box = true := by decide +kernel
+theorem good : RootGood box := flatPassed_good G11.hPart G11.vPart cert box ok
+
+end SqPack.Funded.W16.Tree.R19Flat.K_63_67_2.B283
+
+namespace SqPack.Funded.W16.Tree.R19Flat.K_63_67_2.B284
+
+noncomputable def box : Box := ⟨33259520,33275904,35127296,35160064,917504,966656⟩
+noncomputable def cert : PieceCert := ⟨[5, 1],[0, 0, 1],"YTXhYThhThhhTXhYThhThhU"⟩
+theorem ok : flatPassed G11.hs G11.vs cert box = true := by decide +kernel
+theorem good : RootGood box := flatPassed_good G11.hPart G11.vPart cert box ok
+
+end SqPack.Funded.W16.Tree.R19Flat.K_63_67_2.B284
+
+namespace SqPack.Funded.W16.Tree.R19Flat.K_63_67_2.B285
+
+noncomputable def box : Box := ⟨33275904,33292288,35127296,35143680,917504,966656⟩
+noncomputable def cert : PieceCert := ⟨[],[0, 0],"TXYThhTUhNXYThhThhYTUhTUU"⟩
+theorem ok : flatPassed G11.hs G11.vs cert box = true := by decide +kernel
+theorem good : RootGood box := flatPassed_good G11.hPart G11.vPart cert box ok
+
+end SqPack.Funded.W16.Tree.R19Flat.K_63_67_2.B285
+
+namespace SqPack.Funded.W16.Tree.R19Flat.K_63_67_2.B286
+
+noncomputable def box : Box := ⟨33275904,33292288,35143680,35160064,917504,942080⟩
+noncomputable def cert : PieceCert := ⟨[],[1],"XYTUUTUUN"⟩
+theorem ok : flatPassed G11.hs G11.vs cert box = true := by decide +kernel
+theorem good : RootGood box := flatPassed_good G11.hPart G11.vPart cert box ok
+
+end SqPack.Funded.W16.Tree.R19Flat.K_63_67_2.B286
+
+namespace SqPack.Funded.W16.Tree.R19Flat.K_63_67_2.B287
+
+noncomputable def box : Box := ⟨33275904,33292288,35143680,35160064,942080,966656⟩
+noncomputable def cert : PieceCert := ⟨[],[0, 0],"XYTUhThhYTUUTUU"⟩
+theorem ok : flatPassed G11.hs G11.vs cert box = true := by decide +kernel
+theorem good : RootGood box := flatPassed_good G11.hPart G11.vPart cert box ok
+
+#print axioms good
+
+end SqPack.Funded.W16.Tree.R19Flat.K_63_67_2.B287

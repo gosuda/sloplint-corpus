@@ -1,0 +1,19 @@
+module
+
+public import Mettapedia.Computability.PNP.CruxSynthesisRegressionKpolySupportRuleObserved
+public import Mettapedia.Computability.PNP.CruxSynthesisRegressionKpolySupportRuleUniformSection
+public import Mettapedia.Computability.PNP.CruxSynthesisRegressionKpolySupportRuleExactDecoder
+public import Mettapedia.Computability.PNP.CruxSynthesisRegressionKpolySupportRulePropertyDecoder
+public import Mettapedia.Computability.PNP.CruxSynthesisRegressionKpolySupportRulePointQuery
+public import Mettapedia.Computability.PNP.CruxSynthesisRegressionKpolySupportRuleAdaptiveQuery
+public import Mettapedia.Computability.PNP.CruxSynthesisRegressionKpolySupportRuleCardinality
+public import Mettapedia.Computability.PNP.CruxSynthesisRegressionKpolySupportRuleOneBlock
+
+/-!
+# Regression checks for PNP Kpoly support-rule anchors
+
+Compatibility umbrella for support-full-rule and one-block-full-rule Kpoly
+anchor regressions. The theorem bodies live in the semantic modules imported
+above while preserving the historical `CruxSynthesisRegression` theorem
+namespace.
+-/

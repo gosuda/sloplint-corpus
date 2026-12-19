@@ -1,0 +1,83 @@
+module
+
+public import Mettapedia.Computability.PNP.CruxKpolySubrepairClassCoreAliases
+public import Mettapedia.Computability.PNP.CruxKpolySubrepairClassActualLocalAliases
+public import Mettapedia.Computability.PNP.CruxKpolySubrepairClassBitFallbackAliases
+public import Mettapedia.Computability.PNP.CruxKpolySubrepairClassRecoveryAliases
+public import Mettapedia.Computability.PNP.CruxKpolySubrepairClassFiniteImageAliases
+public import Mettapedia.Computability.PNP.CruxKpolySubrepairClassObservedSupportAliases
+
+/-!
+# PNP `Kpoly` bit-coded fallback subrepair coverage
+
+Bit-coded bounded-sample fallback boundaries and obstructions covered by the
+current stack.
+-/
+
+@[expose] public section
+
+namespace Mettapedia.Computability.PNP
+
+/-- Bit-coded fallback `Kpoly` subrepairs covered by the current stack. -/
+def currentPNPKpolyBitFallbackCoveredSubrepairs : List PNPKpolySubrepairClass :=
+  [.actualLocalBoundedSampleMajorityBitFallbackSparseThresholdERMVisibleBudgetBoundary,
+    .actualLocalBoundedSampleMajorityBitFallbackRadiusCoverBoundary,
+    .actualLocalBoundedSampleMajorityBitFallbackFinitePredictorCoverBoundary,
+    .actualLocalBoundedSampleMajorityBitFallbackRadiusCoverSurjectivityBoundary,
+    .actualLocalBoundedSampleMajorityBitFallbackPointwiseRadiusCoverSurjectivityBoundary,
+    .actualLocalBoundedSampleMajorityBitFallbackFullRadiusBoundary,
+    .actualLocalBoundedSampleMajorityBitFallbackZeroFallbackBitsDeficitObstruction,
+    .actualLocalBoundedSampleMajorityBitFallbackZeroFallbackBitsExactRadiusBoundary,
+    .actualLocalBoundedSampleMajorityBitFallbackRecoveryLightestPointBoundary,
+    .actualLocalBoundedSampleMajorityBitFallbackExactDecoderFullRuleBoundary,
+    .actualLocalBoundedSampleMajorityBitFallbackExactDecoderSparseThresholdERMVisibleBudgetBoundary,
+    .actualLocalBoundedSampleMajorityBitFallbackExactDecoderNoExtractorSparseThresholdERMVisibleBudgetBoundary,
+    .actualLocalBoundedSampleMajorityBitFallbackExactDecoderVisibleWidthBoundary,
+    .actualLocalBoundedSampleMajorityBitFallbackExactDecoderLightestPointBoundary,
+    .actualLocalBoundedSampleMajorityBitFallbackExactDecoderJointRecoveryBoundary,
+    .actualLocalBoundedSampleMajorityBitFallbackExactDecoderNoExtractorVisibleWidthBoundary,
+    .actualLocalBoundedSampleMajorityBitFallbackExactDecoderNoExtractorLightestPointBoundary,
+    .actualLocalBoundedSampleMajorityBitFallbackExactDecoderNoExtractorJointRecoveryBoundary,
+    .actualLocalBoundedSampleMajorityBitFallbackExactDecoderClockedPayloadObstruction,
+    .actualLocalBoundedSampleMajorityBitFallbackPolynomialEnvelopeBudgetBoundary,
+    .actualLocalBoundedSampleMajorityBitFallbackPolynomialEnvelopeSurjectivityObstruction,
+    .actualLocalBoundedSampleMajorityBitFallbackFactorBudgetBoundary,
+    .actualLocalBoundedSampleMajorityBitFallbackFactorSurjectivityObstruction,
+    .actualLocalBoundedSampleMajorityBitFallbackSuccessorFactorBudgetBoundary,
+    .actualLocalBoundedSampleMajorityBitFallbackSuccessorFactorSurjectivityObstruction,
+    .actualLocalBoundedSampleMajorityBitFallbackDoubleSuccessorFactorBudgetBoundary,
+    .actualLocalBoundedSampleMajorityBitFallbackDoubleSuccessorFactorSurjectivityObstruction,
+    .actualLocalBoundedSampleMajorityBitFallbackOneSampleBudgetBoundary,
+    .actualLocalBoundedSampleMajorityBitFallbackOneSampleSurjectivityObstruction,
+    .actualLocalBoundedSampleMajorityBitFallbackOneSampleSuccessorBudgetBoundary,
+    .actualLocalBoundedSampleMajorityBitFallbackOneSampleSuccessorSurjectivityObstruction,
+    .actualLocalBoundedSampleMajorityBitFallbackZeroSampleBudgetBoundary,
+    .actualLocalBoundedSampleMajorityBitFallbackZeroSampleSurjectivityObstruction,
+    .actualLocalBoundedSampleMajorityBitFallbackZeroSampleExactDecoderBoundary,
+    .actualLocalBoundedSampleMajorityBitFallbackZeroSampleExactDecoderFinitePredictorCoverObstruction,
+    .actualLocalBoundedSampleMajorityBitFallbackZeroSampleExactDecoderFiniteIndexRepresentativeCoverObstruction,
+    .actualLocalBoundedSampleMajorityBitFallbackZeroSampleExactDecoderFinitePredictorQuotientObstruction,
+    .actualLocalBoundedSampleMajorityBitFallbackZeroSampleExactDecoderExactVisibleCompressionObstruction,
+    .actualLocalBoundedSampleMajorityBitFallbackZeroSampleExactDecoderClockedRealizationObstruction,
+    .actualLocalBoundedSampleMajorityBitFallbackZeroSampleExactDecoderClockedPayloadObstruction,
+    .actualLocalBoundedSampleMajorityBitFallbackZeroSampleFallbackEquivalence,
+    .actualLocalBoundedSampleMajorityBitFallbackZeroSampleFinitePredictorCoverBoundary,
+    .actualLocalBoundedSampleMajorityBitFallbackZeroSampleFiniteIndexRepresentativeCoverBoundary,
+    .actualLocalBoundedSampleMajorityBitFallbackZeroSampleFinitePredictorQuotientBoundary,
+    .actualLocalBoundedSampleMajorityBitFallbackZeroSampleExactVisibleCompressionBoundary,
+    .actualLocalBoundedSampleMajorityBitFallbackZeroSampleClockedRealizationBoundary,
+    .actualLocalBoundedSampleMajorityBitFallbackZeroSampleClockedPayloadBoundary,
+    .actualLocalBoundedSampleMajorityBitFallbackOneSampleProductBoundary,
+    .actualLocalBoundedSampleMajorityBitFallbackOneSampleProductSurjectivityObstruction,
+    .actualLocalBoundedSampleMajorityBitFallbackTwoSampleQuadraticProductBoundary,
+    .actualLocalBoundedSampleMajorityBitFallbackTwoSampleQuadraticProductSurjectivityObstruction,
+    .actualLocalBoundedSampleMajorityBitFallbackTwoSampleQuadraticEnvelopeBudgetBoundary,
+    .actualLocalBoundedSampleMajorityBitFallbackTwoSampleQuadraticEnvelopeSurjectivityObstruction,
+    .actualLocalBoundedSampleMajorityBitFallbackSmallSubsetsProductBoundary,
+    .actualLocalBoundedSampleMajorityBitFallbackSmallSubsetsProductSurjectivityObstruction,
+    .actualLocalBoundedSampleMajorityBitFallbackSumChooseProductBoundary,
+    .actualLocalBoundedSampleMajorityBitFallbackSumChooseProductSurjectivityObstruction,
+    .actualLocalBoundedSampleMajorityBitFallbackSumChooseEnvelopeBudgetBoundary,
+    .actualLocalBoundedSampleMajorityBitFallbackSumChooseEnvelopeSurjectivityObstruction]
+
+end Mettapedia.Computability.PNP

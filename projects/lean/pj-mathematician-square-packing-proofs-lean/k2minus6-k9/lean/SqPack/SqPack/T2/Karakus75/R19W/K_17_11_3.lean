@@ -1,0 +1,47 @@
+import SqPack.T2.Karakus75.FitPiece
+import SqPack.T2.Karakus75.PieceCheck
+import SqPack.T2.Karakus75.R16Pack.Physical
+
+set_option linter.style.longLine false
+
+noncomputable section
+namespace SqPack.T2.Karakus75.R19W.K_17_11_3
+open FeeTree NineRoot R16Pack
+set_option maxRecDepth 160000
+set_option maxHeartbeats 0
+namespace State
+def seeds : List ℕ := []
+def images : List ℕ := []
+noncomputable def initial := Physical.poolAt seeds images
+end State
+namespace C000
+theorem ok : FittedWindow.clipOK ⟨20,8,17,18,11,12,1,2⟩ ⟨655360,8,557056,589824,365793,393216,1,2⟩ 9 (365793/655360) = true := by decide +kernel
+end C000
+namespace L000
+def region : Geom := ⟨655360,16,557056,589824,365793,393216,2,3⟩
+noncomputable def hor := Physical.table [(1,6),(0,31),(0,31),(0,31),(0,31),(0,15),(0,15),(0,31),(0,30),(0,31),(0,62),(0,253),(0,63),(0,127),(0,61),(0,255),(0,127),(0,16371),(0,130895),(0,402653039)]
+noncomputable def ver := Physical.table [(6,15),(0,15),(0,31),(0,31),(0,31),(0,63),(0,255),(0,63),(0,127),(0,63),(0,255),(0,127),(0,4095),(0,16383),(0,8388607),(3,3),(0,3)]
+set_option profiler true in
+theorem paid (avail : List Desc) : PieceCheck.Good Runs9.All.table region avail 0 := PieceCheck.leaf _ _ _ _ 1000000000 988012033 154376880 hor ver (by decide +kernel)
+end L000
+namespace C001
+theorem ok : FittedWindow.clipOK ⟨655360,16,557056,589824,365793,393216,3,4⟩ ⟨655360,16,557056,589824,382455,393216,3,4⟩ 9 (382455/655360) = true := by decide +kernel
+end C001
+namespace L001
+def region : Geom := ⟨655360,16,557056,589824,382455,393216,3,4⟩
+noncomputable def hor := Physical.table [(1,6),(0,31),(0,31),(0,31),(0,31),(0,15),(0,15),(0,31),(0,30),(0,31),(0,62),(0,253),(0,63),(0,127),(0,61),(0,255),(0,127),(0,16371),(0,130895),(0,134217583)]
+noncomputable def ver := Physical.table [(5,15),(0,15),(0,15),(0,31),(0,30),(0,31),(0,63),(0,255),(0,63),(0,127),(0,63),(0,255),(0,127),(0,4095),(0,16383),(0,16777215),(3,3),(0,3)]
+set_option profiler true in
+theorem paid (avail : List Desc) : PieceCheck.Good Runs9.All.table region avail 0 := PieceCheck.leaf _ _ _ _ 1000000000 976900017 213696878 hor ver (by decide +kernel)
+end L001
+theorem n0002 : FitPiece.Good Runs9.All.table ⟨655360,16,557056,589824,365793,393216,2,3⟩ State.initial 0 := FitPiece.plain (L000.paid State.initial)
+theorem n0004 : FitPiece.Good Runs9.All.table ⟨655360,16,557056,589824,382455,393216,3,4⟩ State.initial 0 := FitPiece.plain (L001.paid State.initial)
+theorem n0003 : FitPiece.Good Runs9.All.table ⟨655360,16,557056,589824,365793,393216,3,4⟩ State.initial 0 := FitPiece.clip (382455/655360) ⟨655360,16,557056,589824,382455,393216,3,4⟩ C001.ok n0004
+theorem n0001 : FitPiece.Good Runs9.All.table ⟨655360,8,557056,589824,365793,393216,1,2⟩ State.initial 0 := FitPiece.cutT 2 (by decide) 3 n0002 n0003
+theorem n0000 : FitPiece.Good Runs9.All.table ⟨20,8,17,18,11,12,1,2⟩ State.initial 0 := FitPiece.clip (365793/655360) ⟨655360,8,557056,589824,365793,393216,1,2⟩ C000.ok n0001
+def key : Key := ⟨17,11,3⟩
+theorem paid : Physical.FitsKey key := by
+  obtain ⟨tree,pass⟩ := n0000
+  exact Physical.fitted key State.seeds State.images tree (by decide +kernel) pass
+#print axioms paid
+end SqPack.T2.Karakus75.R19W.K_17_11_3

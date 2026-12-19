@@ -1,0 +1,48 @@
+import SqPack.Draft.R34WallWindow78_5
+
+namespace SqPack.Funded.Crop.PackedWall.Cert
+
+open Tree
+set_option maxRecDepth 1000000
+set_option maxHeartbeats 0
+
+theorem c35_78_5_1_33448_336 : Collar.PhysicalGood ⟨41123840, 41140224, 2695168, 2699264, 241664, 253952⟩ :=
+  Fast.good "TYXTLLTLLLYEXTLLTLL" 78 5 Window78_5.horizontal Window78_5.vertical _ Window78_5.horizontal_eq Window78_5.vertical_eq Window78_5.horizontal_usable Window78_5.vertical_usable (by decide +kernel)
+
+theorem c35_78_5_1_33448_355 : Collar.PhysicalGood ⟨41140224, 41156608, 2695168, 2699264, 241664, 253952⟩ :=
+  Fast.good "TYXTLLTLLLYEXTLLTLL" 78 5 Window78_5.horizontal Window78_5.vertical _ Window78_5.horizontal_eq Window78_5.vertical_eq Window78_5.horizontal_usable Window78_5.vertical_usable (by decide +kernel)
+
+theorem c35_78_5_1_33448_374 : Collar.PhysicalGood ⟨41123840, 41156608, 2699264, 2703360, 241664, 253952⟩ :=
+  Fast.good "L" 78 5 Window78_5.horizontal Window78_5.vertical _ Window78_5.horizontal_eq Window78_5.vertical_eq Window78_5.horizontal_usable Window78_5.vertical_usable (by decide +kernel)
+
+theorem c35_78_5_1_33448_375 : Collar.PhysicalGood ⟨41091072, 41156608, 2703360, 2719744, 229376, 253952⟩ :=
+  Fast.good "L" 78 5 Window78_5.horizontal Window78_5.vertical _ Window78_5.horizontal_eq Window78_5.vertical_eq Window78_5.horizontal_usable Window78_5.vertical_usable (by decide +kernel)
+
+theorem c35_78_5_1_33448_376 : Collar.PhysicalGood ⟨41091072, 41156608, 2719744, 2752512, 229376, 253952⟩ :=
+  Fast.good "L" 78 5 Window78_5.horizontal Window78_5.vertical _ Window78_5.horizontal_eq Window78_5.vertical_eq Window78_5.horizontal_usable Window78_5.vertical_usable (by decide +kernel)
+
+theorem c35_78_5_1_33448_380 : Collar.PhysicalGood ⟨41091072, 41156608, 2686976, 2695168, 253952, 278528⟩ :=
+  Fast.good "E" 78 5 Window78_5.horizontal Window78_5.vertical _ Window78_5.horizontal_eq Window78_5.vertical_eq Window78_5.horizontal_usable Window78_5.vertical_usable (by decide +kernel)
+
+theorem c35_78_5_1_33448_384 : Collar.PhysicalGood ⟨41091072, 41123840, 2695168, 2699264, 253952, 266240⟩ :=
+  Fast.good "E" 78 5 Window78_5.horizontal Window78_5.vertical _ Window78_5.horizontal_eq Window78_5.vertical_eq Window78_5.horizontal_usable Window78_5.vertical_usable (by decide +kernel)
+
+theorem c35_78_5_1_33448_386 : Collar.PhysicalGood ⟨41091072, 41107456, 2699264, 2703360, 253952, 266240⟩ :=
+  Fast.good "TYXTLLTLLLYEXTLLTLL" 78 5 Window78_5.horizontal Window78_5.vertical _ Window78_5.horizontal_eq Window78_5.vertical_eq Window78_5.horizontal_usable Window78_5.vertical_usable (by decide +kernel)
+
+theorem c35_78_5_1_33448_405 : Collar.PhysicalGood ⟨41107456, 41123840, 2699264, 2703360, 253952, 266240⟩ :=
+  Fast.good "TYXTLLTLLLYEXTLLTLL" 78 5 Window78_5.horizontal Window78_5.vertical _ Window78_5.horizontal_eq Window78_5.vertical_eq Window78_5.horizontal_usable Window78_5.vertical_usable (by decide +kernel)
+
+theorem c35_78_5_1_33448_425 : Collar.PhysicalGood ⟨41091072, 41123840, 2695168, 2699264, 266240, 278528⟩ :=
+  Fast.good "E" 78 5 Window78_5.horizontal Window78_5.vertical _ Window78_5.horizontal_eq Window78_5.vertical_eq Window78_5.horizontal_usable Window78_5.vertical_usable (by decide +kernel)
+
+theorem c35_78_5_1_33448_427 : Collar.PhysicalGood ⟨41091072, 41107456, 2699264, 2703360, 266240, 278528⟩ :=
+  Fast.good "TYEXTLETLEE" 78 5 Window78_5.horizontal Window78_5.vertical _ Window78_5.horizontal_eq Window78_5.vertical_eq Window78_5.horizontal_usable Window78_5.vertical_usable (by decide +kernel)
+
+theorem c35_78_5_1_33448_438 : Collar.PhysicalGood ⟨41107456, 41123840, 2699264, 2703360, 266240, 278528⟩ :=
+  Fast.good "TYEXTLETLEE" 78 5 Window78_5.horizontal Window78_5.vertical _ Window78_5.horizontal_eq Window78_5.vertical_eq Window78_5.horizontal_usable Window78_5.vertical_usable (by decide +kernel)
+
+theorem c35_78_5_1_33448_451 : Collar.PhysicalGood ⟨41123840, 41156608, 2695168, 2699264, 253952, 266240⟩ :=
+  Fast.good "E" 78 5 Window78_5.horizontal Window78_5.vertical _ Window78_5.horizontal_eq Window78_5.vertical_eq Window78_5.horizontal_usable Window78_5.vertical_usable (by decide +kernel)
+
+end SqPack.Funded.Crop.PackedWall.Cert

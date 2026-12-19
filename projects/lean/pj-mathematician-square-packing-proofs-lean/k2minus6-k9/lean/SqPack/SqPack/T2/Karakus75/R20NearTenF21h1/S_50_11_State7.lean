@@ -1,0 +1,17 @@
+import SqPack.T2.Karakus75.ShearTen
+import SqPack.T2.Karakus75.Runs10.All
+
+noncomputable section
+namespace SqPack.T2.Karakus75.R20NearTenF21h1.S_50_11
+open FeeTree ShearTree ShearNine
+set_option maxRecDepth 160000
+set_option maxHeartbeats 0
+namespace V7
+def seeds : List ℕ := [6,12,18,2,11,6,18,5,11,17,8,15,3,15,1,21,21,17,10,20,23,30,3,26,17,8,13,7,8,19,11,10,23,24,5,4,20,1,12,33,5,10,3,9,29,0,12,7,34,11,14,27,0,24,33,12,41,1,5,54,1,9,12,2,44,17,22,26,3,4,10,2,18,12,1,6]
+def images : List ℕ := [0,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,11,7,7]
+noncomputable def a0 := PackedTree.localPool DeWinter94.Dec16.All.data seeds images
+def r0 := ShearNine.region 50 11 .high .middle
+def p1 : List ℕ := [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+noncomputable def a2 := keep p1 a0
+end V7
+end SqPack.T2.Karakus75.R20NearTenF21h1.S_50_11

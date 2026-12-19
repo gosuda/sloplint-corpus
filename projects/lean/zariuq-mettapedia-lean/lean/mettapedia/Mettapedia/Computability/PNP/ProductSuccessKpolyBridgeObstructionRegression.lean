@@ -1,0 +1,13 @@
+module
+
+public import Mettapedia.Computability.PNP.ProductSuccessKpolyBridgeObstructionRegressionBridgeEquivalences
+public import Mettapedia.Computability.PNP.ProductSuccessKpolyBridgeObstructionRegressionSurjectiveCounterexamples
+public import Mettapedia.Computability.PNP.ProductSuccessKpolyBridgeObstructionRegressionEmptyCounterexamples
+public import Mettapedia.Computability.PNP.ProductSuccessKpolyBridgeObstructionRegressionBoolPairCounterexamples
+
+/-!
+# Regression tests for product-success/Kpoly bridge obstructions
+
+Compatibility hub preserving the historical module name while the regression surface
+lives in semantic submodules.
+-/

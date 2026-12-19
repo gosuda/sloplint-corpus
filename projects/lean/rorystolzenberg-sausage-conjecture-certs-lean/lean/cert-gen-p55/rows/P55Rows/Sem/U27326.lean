@@ -1,0 +1,56 @@
+import SausageLean.Small.P55Sound
+import SausageLean.Small.P55Node
+import SausageLean.Small.P55Xi
+import SausageLean.Small.P55PartsDefs
+import P55Rows.GridSem
+import P55Rows.Cert.U27326
+
+/-!
+# (5,5) certificate: unit U27326, semantic glue
+
+STATUS: GENERATED-ARTIFACT (regenerate with `python3 -u lean/cert-gen-p55/p55gen_v2.py`, do not edit) — lanes p55gen and p55prep, 2026-10-14. Generator content hash `63799a920f9100ec` (sha256 of `p55gen_v2.py`, `p55oracle.lean`, `p55tree.py` and the engine files they load, and the settings below; 16-hex prefix); inputs hash `6c096eb54e5c22d5` (the project modules the certificate's checks import, and the shipped rate table). Settings: floor tau 1 (scale 2^48), point-value grid family U, 5 nodes per node-run theorem, selection split rule cost1. Shared grid data `GridData.lean` sha256 `bb36de3644510f6c` (16-hex prefix).
+
+The semantic glue of unit U27326: per box, the leaf's soundness (`pv55ChkL_sound` with the evaluator's soundness `regionLayers_sound` and the grid's `PsiWeights`, or `rl55ChkL_sound` with `arcLayers_sound`, `lamTableChk` and the grid's `XiWeights`); then `boxFloor_of_cover` on the unit's walk. Every theorem takes the bundled hypotheses `P55Hyps` (`lem:layer-box`, `lem:region3`, the table's validity, the rate checker's soundness), discharged once at the root.
+-/
+
+
+namespace Sausage.Small.P55.Rows.U27326
+
+open Sausage.Cert Sausage.Cert.DI Sausage.Small.K4 Sausage.Small.P55 Sausage.Small.P55.Rows.Data
+
+theorem good924040 (H : P55Hyps 48 Sausage.Small.P55.Tab.tab (rate3Chk 48)) : BoxFloor 48 (1) box924040 :=
+  pv55ChkL_sound (fun _ => regionLayers_sound 48 24) H.layerBox H.tableValid psiW8 pv924040 gram924040
+    (nodeRunPsiXL_append n924040_0_0 n924040_0_1 rfl (by rw [mus8_len])) (nodeRunPsiXL_append n924040_1_0 n924040_1_1 rfl (by rw [mus8_len])) (nodeRunPsiXL_append n924040_2_0 n924040_2_1 rfl (by rw [mus8_len])) (nodeRunPsiXL_append n924040_3_0 n924040_3_1 rfl (by rw [mus8_len]))
+
+theorem good924042 (H : P55Hyps 48 Sausage.Small.P55.Tab.tab (rate3Chk 48)) : BoxFloor 48 (1) box924042 :=
+  pv55ChkL_sound (fun _ => regionLayers_sound 48 24) H.layerBox H.tableValid psiW7 pv924042 gram924042
+    (nodeRunPsiXL_append n924042_0_0 n924042_0_1 rfl (by rw [mus7_len])) (nodeRunPsiXL_append n924042_1_0 n924042_1_1 rfl (by rw [mus7_len])) (nodeRunPsiXL_append n924042_2_0 n924042_2_1 rfl (by rw [mus7_len])) (nodeRunPsiXL_append n924042_3_0 n924042_3_1 rfl (by rw [mus7_len]))
+
+theorem good924054 (H : P55Hyps 48 Sausage.Small.P55.Tab.tab (rate3Chk 48)) : BoxFloor 48 (1) box924054 :=
+  pv55ChkL_sound (fun _ => regionLayers_sound 48 24) H.layerBox H.tableValid psiW8 pv924054 gram924054
+    (nodeRunPsiXL_append n924054_0_0 n924054_0_1 rfl (by rw [mus8_len])) (nodeRunPsiXL_append n924054_1_0 n924054_1_1 rfl (by rw [mus8_len])) (nodeRunPsiXL_append n924054_2_0 n924054_2_1 rfl (by rw [mus8_len])) (nodeRunPsiXL_append n924054_3_0 n924054_3_1 rfl (by rw [mus8_len]))
+
+theorem good924044 (H : P55Hyps 48 Sausage.Small.P55.Tab.tab (rate3Chk 48)) : BoxFloor 48 (1) box924044 :=
+  pv55ChkL_sound (fun _ => regionLayers_sound 48 24) H.layerBox H.tableValid psiW7 pv924044 gram924044
+    (nodeRunPsiXL_append n924044_0_0 n924044_0_1 rfl (by rw [mus7_len])) (nodeRunPsiXL_append n924044_1_0 n924044_1_1 rfl (by rw [mus7_len])) (nodeRunPsiXL_append n924044_2_0 n924044_2_1 rfl (by rw [mus7_len])) (nodeRunPsiXL_append n924044_3_0 n924044_3_1 rfl (by rw [mus7_len]))
+
+theorem good924046 (H : P55Hyps 48 Sausage.Small.P55.Tab.tab (rate3Chk 48)) : BoxFloor 48 (1) box924046 :=
+  pv55ChkL_sound (fun _ => regionLayers_sound 48 24) H.layerBox H.tableValid psiW8 pv924046 gram924046
+    (nodeRunPsiXL_append n924046_0_0 n924046_0_1 rfl (by rw [mus8_len])) (nodeRunPsiXL_append n924046_1_0 n924046_1_1 rfl (by rw [mus8_len])) (nodeRunPsiXL_append n924046_2_0 n924046_2_1 rfl (by rw [mus8_len])) (nodeRunPsiXL_append n924046_3_0 n924046_3_1 rfl (by rw [mus8_len]))
+
+theorem good924048 (H : P55Hyps 48 Sausage.Small.P55.Tab.tab (rate3Chk 48)) : BoxFloor 48 (1) box924048 :=
+  pv55ChkL_sound (fun _ => regionLayers_sound 48 24) H.layerBox H.tableValid psiW7 pv924048 gram924048
+    (nodeRunPsiXL_append n924048_0_0 n924048_0_1 rfl (by rw [mus7_len])) (nodeRunPsiXL_append n924048_1_0 n924048_1_1 rfl (by rw [mus7_len])) (nodeRunPsiXL_append n924048_2_0 n924048_2_1 rfl (by rw [mus7_len])) (nodeRunPsiXL_append n924048_3_0 n924048_3_1 rfl (by rw [mus7_len]))
+
+theorem good416348 (H : P55Hyps 48 Sausage.Small.P55.Tab.tab (rate3Chk 48)) : BoxFloor 48 (1) box416348 :=
+  pv55ChkL_sound (fun _ => regionLayers_sound 48 24) H.layerBox H.tableValid psiW12 pv416348 gram416348
+    (nodeRunPsiXL_append (nodeRunPsiXL_append n416348_0_0 n416348_0_1 rfl rfl) n416348_0_2 rfl (by rw [mus12_len])) (nodeRunPsiXL_append (nodeRunPsiXL_append n416348_1_0 n416348_1_1 rfl rfl) n416348_1_2 rfl (by rw [mus12_len])) (nodeRunPsiXL_append (nodeRunPsiXL_append n416348_2_0 n416348_2_1 rfl rfl) n416348_2_2 rfl (by rw [mus12_len])) (nodeRunPsiXL_append (nodeRunPsiXL_append n416348_3_0 n416348_3_1 rfl rfl) n416348_3_2 rfl (by rw [mus12_len]))
+
+theorem good924052 (H : P55Hyps 48 Sausage.Small.P55.Tab.tab (rate3Chk 48)) : BoxFloor 48 (1) box924052 :=
+  pv55ChkL_sound (fun _ => regionLayers_sound 48 24) H.layerBox H.tableValid psiW7 pv924052 gram924052
+    (nodeRunPsiXL_append n924052_0_0 n924052_0_1 rfl (by rw [mus7_len])) (nodeRunPsiXL_append n924052_1_0 n924052_1_1 rfl (by rw [mus7_len])) (nodeRunPsiXL_append n924052_2_0 n924052_2_1 rfl (by rw [mus7_len])) (nodeRunPsiXL_append n924052_3_0 n924052_3_1 rfl (by rw [mus7_len]))
+
+theorem unit (H : P55Hyps 48 Sausage.Small.P55.Tab.tab (rate3Chk 48)) : BoxFloor 48 (1) root :=
+  boxFloor_of_cover cover (allFloors_cons (good924040 H) (allFloors_cons (good924042 H) (allFloors_cons (good924054 H) (allFloors_cons (good924044 H) (allFloors_cons (good924046 H) (allFloors_cons (good924048 H) (allFloors_cons (good416348 H) (allFloors_cons (good924052 H) allFloors_nil))))))))
+
+end Sausage.Small.P55.Rows.U27326

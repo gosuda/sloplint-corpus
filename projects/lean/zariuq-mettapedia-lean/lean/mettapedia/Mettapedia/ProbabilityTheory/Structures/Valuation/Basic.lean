@@ -1,0 +1,43 @@
+module
+
+public import ProbabilityTheory.Structures.Valuation.Basic
+
+/-! The canonical probability and valuation infrastructure is provided by the
+standalone inference foundation. This namespace exposes the same declarations
+to MeTTapedia consumers, without defining a second carrier or proof suite. -/
+
+@[expose] public section
+
+namespace Mettapedia.ProbabilityTheory.Common
+export _root_.ProbabilityTheory.Common
+  (AdditiveValuation AdditiveValuation.additive AdditiveValuation.additive_eq AdditiveValuation.casesOn AdditiveValuation.ctorIdx
+   AdditiveValuation.mk AdditiveValuation.mk.inj AdditiveValuation.mk.injEq AdditiveValuation.mk.noConfusion AdditiveValuation.mk.sizeOf_spec
+   AdditiveValuation.noConfusion AdditiveValuation.noConfusionType AdditiveValuation.rec AdditiveValuation.recOn AdditiveValuation.sup_bounded_above
+   AdditiveValuation.toNormalizedVal AdditiveValuation.toNormalizedValuation ComplementValuation ComplementValuation.add_compl ComplementValuation.casesOn
+   ComplementValuation.ctorIdx ComplementValuation.mk ComplementValuation.mk.inj ComplementValuation.mk.injEq ComplementValuation.mk.noConfusion
+   ComplementValuation.mk.sizeOf_spec ComplementValuation.noConfusion ComplementValuation.noConfusionType ComplementValuation.rec ComplementValuation.recOn
+   ComplementValuation.toNormalizedValuation ComplementValuation.val_compl ComplementValuation.val_compl_compl ConditionalValuation ConditionalValuation.casesOn
+   ConditionalValuation.cond ConditionalValuation.cond_def ConditionalValuation.cond_self ConditionalValuation.cond_top ConditionalValuation.ctorIdx
+   ConditionalValuation.mk ConditionalValuation.mk.inj ConditionalValuation.mk.injEq ConditionalValuation.mk.noConfusion ConditionalValuation.mk.sizeOf_spec
+   ConditionalValuation.noConfusion ConditionalValuation.noConfusionType ConditionalValuation.product_rule ConditionalValuation.rec ConditionalValuation.recOn
+   ConditionalValuation.toNormalizedValuation DualImpreciseValuation DualImpreciseValuation.casesOn DualImpreciseValuation.ctorIdx DualImpreciseValuation.duality
+   DualImpreciseValuation.lower_add_upper_compl DualImpreciseValuation.mk DualImpreciseValuation.mk.inj DualImpreciseValuation.mk.injEq DualImpreciseValuation.mk.noConfusion
+   DualImpreciseValuation.mk.sizeOf_spec DualImpreciseValuation.noConfusion DualImpreciseValuation.noConfusionType DualImpreciseValuation.rec DualImpreciseValuation.recOn
+   DualImpreciseValuation.toImpreciseValuation DualImpreciseValuation.upper_bot ImpreciseValuation ImpreciseValuation.IsPrecise ImpreciseValuation.casesOn
+   ImpreciseValuation.ctorIdx ImpreciseValuation.gap ImpreciseValuation.gap.eq_1 ImpreciseValuation.gap_nonneg ImpreciseValuation.lower
+   ImpreciseValuation.lower_le_upper ImpreciseValuation.mk ImpreciseValuation.mk.inj ImpreciseValuation.mk.injEq ImpreciseValuation.mk.noConfusion
+   ImpreciseValuation.mk.sizeOf_spec ImpreciseValuation.noConfusion ImpreciseValuation.noConfusionType ImpreciseValuation.precise_gap_zero ImpreciseValuation.rec
+   ImpreciseValuation.recOn ImpreciseValuation.toPrecise ImpreciseValuation.upper ImpreciseValuation.upper_top MonotoneValuation
+   MonotoneValuation.casesOn MonotoneValuation.ctorIdx MonotoneValuation.mk MonotoneValuation.mk.inj MonotoneValuation.mk.injEq
+   MonotoneValuation.mk.noConfusion MonotoneValuation.mk.sizeOf_spec MonotoneValuation.mono MonotoneValuation.noConfusion MonotoneValuation.noConfusionType
+   MonotoneValuation.preserves_le MonotoneValuation.rec MonotoneValuation.recOn MonotoneValuation.val MonotoneValuation.val_inf_le_left
+   MonotoneValuation.val_inf_le_right MonotoneValuation.val_le_sup_left MonotoneValuation.val_le_sup_right NormalizedValuation NormalizedValuation.bot_minimal
+   NormalizedValuation.bounded NormalizedValuation.casesOn NormalizedValuation.ctorIdx NormalizedValuation.le_one NormalizedValuation.mk
+   NormalizedValuation.mk.inj NormalizedValuation.mk.injEq NormalizedValuation.mk.noConfusion NormalizedValuation.mk.sizeOf_spec NormalizedValuation.noConfusion
+   NormalizedValuation.noConfusionType NormalizedValuation.nonneg NormalizedValuation.rec NormalizedValuation.recOn NormalizedValuation.toMonotoneValuation
+   NormalizedValuation.top_maximal NormalizedValuation.val_bot NormalizedValuation.val_top SumRuleValuation SumRuleValuation.additive_disjoint
+   SumRuleValuation.casesOn SumRuleValuation.ctorIdx SumRuleValuation.mk SumRuleValuation.mk.inj SumRuleValuation.mk.injEq
+   SumRuleValuation.mk.noConfusion SumRuleValuation.mk.sizeOf_spec SumRuleValuation.noConfusion SumRuleValuation.noConfusionType SumRuleValuation.rec
+   SumRuleValuation.recOn SumRuleValuation.sum_rule SumRuleValuation.toAdditive SumRuleValuation.toNormalizedValuation SumRuleValuation.to_additive_correct
+   belief_at_bot_eq_m_bot monotone_from_mass)
+end Mettapedia.ProbabilityTheory.Common

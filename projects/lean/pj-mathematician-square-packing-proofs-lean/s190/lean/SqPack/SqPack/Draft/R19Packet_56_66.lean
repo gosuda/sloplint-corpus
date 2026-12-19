@@ -1,0 +1,17 @@
+import SqPack.Draft.R19Packet_56_66_L0
+
+set_option maxRecDepth 60000
+set_option maxHeartbeats 0
+set_option Elab.async false
+set_option profiler true
+set_option profiler.threshold 1
+
+namespace SqPack.Funded.Sliding.Move.Packet56_66
+
+theorem p9 : RootsGood 128 0 1 [v0, v8, v12, v16, v21, v24, v27, v32, v35] (roots 56 66 ((1:ℚ)/128)).reverse := ⟨⟨by decide +kernel, p0⟩, ⟨by decide +kernel, p1⟩, ⟨by decide +kernel, p2⟩, ⟨by decide +kernel, p3⟩, ⟨by decide +kernel, p4⟩, ⟨by decide +kernel, p5⟩, ⟨by decide +kernel, p6⟩, ⟨by decide +kernel, p7⟩, ⟨by decide +kernel, p8⟩, True.intro⟩
+
+theorem actual : CellGood 56 66 := cell_good_of_bands 56 66 [⟨128, 0, 1, [v0, v8, v12, v16, v21, v24, v27, v32, v35]⟩] ⟨by decide +kernel, p9, by unfold BandsGood; decide +kernel⟩
+
+#print axioms actual
+
+end SqPack.Funded.Sliding.Move.Packet56_66

@@ -1,0 +1,59 @@
+module
+
+public import Mettapedia.Computability.PNP.CruxSynthesisRegression
+public import Mettapedia.Computability.PNP.CoarseProjectionObstructionRegression
+public import Mettapedia.Computability.PNP.KpolyQuantaleShortcutRemovalCanaryRegression
+public import Mettapedia.Computability.PNP.PNPv13AtomicBudgetLedgerAuditorCanariesRegression
+public import Mettapedia.Computability.PNP.PNPv13CDENFNormalizerCanariesRegression
+public import Mettapedia.Computability.PNP.PNPv13D8GlobalRecoveryBoundaryRegression
+public import Mettapedia.Computability.PNP.PNPv13NeutralSyntaxCouplingObstructionRegression
+public import Mettapedia.Computability.PNP.PNPv13ChargedPublicBudgetObstructionRegression
+public import Mettapedia.Computability.PNP.PNPv13FiniteGibbsDobrushinCanariesRegression
+public import Mettapedia.Computability.PNP.PNPv13FaithfulM4SpecRegression
+public import Mettapedia.Computability.PNP.PNPv13LinearLockCharacterizationRegression
+public import Mettapedia.Computability.PNP.PublicNeutralityRedTeamRegression
+public import Mettapedia.Computability.PNP.PNPv13SwitchedHistoryProductAuditorCanariesRegression
+public import Mettapedia.Computability.PNP.PNPv13TraceFactorizationCanariesRegression
+public import Mettapedia.Computability.PNP.PNPSteelmanConditionalRegression
+public import Mettapedia.Computability.PNP.V13ObserverLadderRegression
+public import Mettapedia.Computability.PNP.V13CDENFRegression
+public import Mettapedia.Computability.PNP.V13ConditionalClashRegression
+public import Mettapedia.Computability.PNP.V13EvidenceSpineRegression
+public import Mettapedia.Computability.PNP.V13FaithfulnessAuditRegression
+public import Mettapedia.Computability.PNP.V13FaithfulM4ConstructionRegression
+public import Mettapedia.Computability.PNP.V13FaithfulM4ClockedKpolyObstructionRegression
+public import Mettapedia.Computability.PNP.V13FaithfulQuantitativeFrontiersRegression
+public import Mettapedia.Computability.PNP.V13GaugeBufferedLockedInterfaceRegression
+public import Mettapedia.Computability.PNP.V13InterfaceBatteryRegression
+public import Mettapedia.Computability.PNP.V13PhaseEConcreteRegression
+public import Mettapedia.Computability.PNP.V13PhaseEScaledRegression
+public import Mettapedia.Computability.PNP.V13RealRungOneAdaptiveRowsRegression
+public import Mettapedia.Computability.PNP.V13RealRungOneLinearRegression
+public import Mettapedia.Computability.PNP.V13RealRungOneQRowBoundRegression
+public import Mettapedia.Computability.PNP.V13RealRungOneRowObserversRegression
+public import Mettapedia.Computability.PNP.V13RealRungOneStaticRowsRegression
+public import Mettapedia.Computability.PNP.V13RealRungThreeGaugeSwitchRegression
+public import Mettapedia.Computability.PNP.V13RealRungTwoBitJuntaRegression
+public import Mettapedia.Computability.PNP.V14ToyEndgameRegression
+public import Mettapedia.Computability.PNP.V14PublicReadToyRegression
+public import Mettapedia.Computability.PNP.V15RealEnsembleSpineRegression
+public import Mettapedia.Computability.PNP.V15RealLinearCNFEnsembleRegression
+public import Mettapedia.Computability.PNP.V15SmallSingleMessageCNFEnsembleRegression
+public import Mettapedia.Computability.PNP.WeaknessCalculusRegression
+public import Mettapedia.Computability.PNP.Barriers.Regression
+
+@[expose] public section
+
+/-!
+# PNP regression aggregator
+
+This is a non-default regression target for the PNP lane.  It imports the
+broad crux-synthesis regression umbrella while keeping the live PNP entrypoint
+focused on route surfaces and proof-state bookkeeping.
+-/
+
+namespace Mettapedia.Computability.PNP.Regression
+
+end Mettapedia.Computability.PNP.Regression
+
+end

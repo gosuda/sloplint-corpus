@@ -1,0 +1,19 @@
+module
+
+public import Mettapedia.FluidDynamics.NavierStokes.Scaling.CriticalNormCanaries
+public import Mettapedia.FluidDynamics.NavierStokes.Scaling.AveragedEquationCanaries
+public import Mettapedia.FluidDynamics.NavierStokes.Scaling.AveragedMomentumCanaries
+public import Mettapedia.FluidDynamics.NavierStokes.Scaling.ReynoldsStressClosureCanaries
+public import Mettapedia.FluidDynamics.NavierStokes.Scaling.EnergyInequalityTransportCanaries
+public import Mettapedia.FluidDynamics.NavierStokes.Scaling.CriticalScalingTransportCanaries
+public import Mettapedia.FluidDynamics.NavierStokes.Scaling.RegularityPromotionCanaries
+public import Mettapedia.FluidDynamics.NavierStokes.Scaling.ReynoldsStressObstruction
+public import Mettapedia.FluidDynamics.NavierStokes.Scaling.EnergyInequalityObstruction
+public import Mettapedia.FluidDynamics.NavierStokes.Scaling.CriticalScalingObstruction
+public import Mettapedia.FluidDynamics.NavierStokes.Scaling.AveragedEquationObstruction
+
+/-!
+# Navier-Stokes scaling layer
+
+Themed entrypoint for the Navier-Stokes scaling and no-go interfaces.
+-/

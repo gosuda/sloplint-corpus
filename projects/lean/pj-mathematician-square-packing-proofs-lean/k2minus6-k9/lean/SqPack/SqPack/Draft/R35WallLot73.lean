@@ -1,0 +1,324 @@
+import SqPack.Draft.R35WallMacro_79_40_1_0
+import SqPack.Draft.R35WallMacro_79_40_2_0
+import SqPack.Draft.R35WallMacro_79_40_3_0
+import SqPack.Draft.R35WallMacro_79_40_4_0
+import SqPack.Draft.R35WallMacro_79_41_1_0
+import SqPack.Draft.R35WallMacro_79_41_2_0
+import SqPack.Draft.R35WallMacro_79_41_3_0
+import SqPack.Draft.R35WallMacro_79_41_4_0
+import SqPack.Draft.R35WallMacro_79_42_1_0
+import SqPack.Draft.R35WallMacro_79_42_2_0
+import SqPack.Draft.R35WallMacro_79_42_3_0
+import SqPack.Draft.R35WallMacro_79_42_4_1581
+import SqPack.Draft.R35WallMacro_79_42_4_2648
+import SqPack.Draft.R35WallMacro_79_42_4_3241
+import SqPack.Draft.R35WallMacro_79_42_4_3716
+import SqPack.Draft.R35WallMacro_79_42_4_4
+import SqPack.Draft.R35WallMacro_79_42_4_553
+import SqPack.Draft.R35WallMacro_79_43_1_0
+import SqPack.Draft.R35WallMacro_79_43_2_0
+import SqPack.Draft.R35WallMacro_79_43_3_1
+import SqPack.Draft.R35WallMacro_79_43_3_640
+import SqPack.Draft.R35WallMacro_79_43_4_0
+import SqPack.Draft.R35WallMacro_79_44_1_0
+import SqPack.Draft.R35WallMacro_79_44_2_1
+import SqPack.Draft.R35WallMacro_79_44_2_1314
+import SqPack.Draft.R35WallMacro_79_44_3_0
+import SqPack.Draft.R35WallMacro_79_44_4_0
+import SqPack.Draft.R35WallMacro_79_45_1_10671
+import SqPack.Draft.R35WallMacro_79_45_1_11758
+import SqPack.Draft.R35WallMacro_79_45_1_13017
+import SqPack.Draft.R35WallMacro_79_45_1_13726
+import SqPack.Draft.R35WallMacro_79_45_1_1386
+import SqPack.Draft.R35WallMacro_79_45_1_14594
+import SqPack.Draft.R35WallMacro_79_45_1_15953
+import SqPack.Draft.R35WallMacro_79_45_1_16484
+import SqPack.Draft.R35WallMacro_79_45_1_17549
+import SqPack.Draft.R35WallMacro_79_45_1_17804
+import SqPack.Draft.R35WallMacro_79_45_1_18197
+import SqPack.Draft.R35WallMacro_79_45_1_1849
+import SqPack.Draft.R35WallMacro_79_45_1_1892
+import SqPack.Draft.R35WallMacro_79_45_1_19452
+import SqPack.Draft.R35WallMacro_79_45_1_19659
+import SqPack.Draft.R35WallMacro_79_45_1_19717
+import SqPack.Draft.R35WallMacro_79_45_1_20540
+import SqPack.Draft.R35WallMacro_79_45_1_2064
+import SqPack.Draft.R35WallMacro_79_45_1_3271
+import SqPack.Draft.R35WallMacro_79_45_1_4084
+import SqPack.Draft.R35WallMacro_79_45_1_4341
+import SqPack.Draft.R35WallMacro_79_45_1_5454
+import SqPack.Draft.R35WallMacro_79_45_1_5695
+import SqPack.Draft.R35WallMacro_79_45_1_6074
+import SqPack.Draft.R35WallMacro_79_45_1_6435
+import SqPack.Draft.R35WallMacro_79_45_1_7842
+import SqPack.Draft.R35WallMacro_79_45_1_7974
+import SqPack.Draft.R35WallMacro_79_45_1_8314
+import SqPack.Draft.R35WallMacro_79_45_1_8706
+import SqPack.Draft.R35WallMacro_79_45_1_8957
+import SqPack.Draft.R35WallMacro_79_45_1_9
+import SqPack.Draft.R35WallMacro_79_45_1_9822
+import SqPack.Draft.R35WallMacro_79_45_2_1
+import SqPack.Draft.R35WallMacro_79_45_2_1310
+import SqPack.Draft.R35WallMacro_79_45_3_0
+import SqPack.Draft.R35WallMacro_79_45_4_0
+import SqPack.Draft.R35WallMacro_79_46_1_0
+import SqPack.Draft.R35WallMacro_79_46_2_0
+import SqPack.Draft.R35WallMacro_79_46_3_0
+import SqPack.Draft.R35WallMacro_79_46_4_0
+import SqPack.Draft.R35WallMacro_79_47_1_0
+import SqPack.Draft.R35WallMacro_79_47_2_0
+import SqPack.Draft.R35WallMacro_79_47_3_0
+import SqPack.Draft.R35WallMacro_79_47_4_0
+
+namespace SqPack.Funded.Crop.PackedWall.Cert
+
+open Tree
+set_option maxRecDepth 1000000
+set_option maxHeartbeats 0
+
+theorem root_79_40_1 : Collar.PhysicalGood (Collar.wallRoot 79 40 131072 524288) := m35_79_40_1_0
+
+#print axioms root_79_40_1
+
+theorem root_79_40_2 : Collar.PhysicalGood (Collar.wallRoot 79 40 524288 2097152) := m35_79_40_2_0
+
+#print axioms root_79_40_2
+
+theorem root_79_40_3 : Collar.PhysicalGood (Collar.wallRoot 79 40 2097152 4194304) := m35_79_40_3_0
+
+#print axioms root_79_40_3
+
+theorem root_79_40_4 : Collar.PhysicalGood (Collar.wallRoot 79 40 4194304 7340032) := m35_79_40_4_0
+
+#print axioms root_79_40_4
+
+theorem root_79_41_1 : Collar.PhysicalGood (Collar.wallRoot 79 41 131072 524288) := m35_79_41_1_0
+
+#print axioms root_79_41_1
+
+theorem root_79_41_2 : Collar.PhysicalGood (Collar.wallRoot 79 41 524288 2097152) := m35_79_41_2_0
+
+#print axioms root_79_41_2
+
+theorem root_79_41_3 : Collar.PhysicalGood (Collar.wallRoot 79 41 2097152 4194304) := m35_79_41_3_0
+
+#print axioms root_79_41_3
+
+theorem root_79_41_4 : Collar.PhysicalGood (Collar.wallRoot 79 41 4194304 7340032) := m35_79_41_4_0
+
+#print axioms root_79_41_4
+
+theorem root_79_42_1 : Collar.PhysicalGood (Collar.wallRoot 79 42 131072 524288) := m35_79_42_1_0
+
+#print axioms root_79_42_1
+
+theorem root_79_42_2 : Collar.PhysicalGood (Collar.wallRoot 79 42 524288 2097152) := m35_79_42_2_0
+
+#print axioms root_79_42_2
+
+theorem root_79_42_3 : Collar.PhysicalGood (Collar.wallRoot 79 42 2097152 4194304) := m35_79_42_3_0
+
+#print axioms root_79_42_3
+
+theorem a35_79_42_4_3 : Collar.PhysicalGood ⟨41418752, 41943040, 22020096, 22544384, 4194304, 4587520⟩ :=
+  fork 'T' _ ⟨41418752, 41943040, 22020096, 22544384, 4194304, 4390912⟩ ⟨41418752, 41943040, 22020096, 22544384, 4390912, 4587520⟩ rfl m35_79_42_4_4 m35_79_42_4_553
+
+theorem a35_79_42_4_1580 : Collar.PhysicalGood ⟨41418752, 41943040, 22020096, 22544384, 4587520, 4980736⟩ :=
+  fork 'T' _ ⟨41418752, 41943040, 22020096, 22544384, 4587520, 4784128⟩ ⟨41418752, 41943040, 22020096, 22544384, 4784128, 4980736⟩ rfl m35_79_42_4_1581 m35_79_42_4_2648
+
+theorem a35_79_42_4_2 : Collar.PhysicalGood ⟨41418752, 41943040, 22020096, 22544384, 4194304, 4980736⟩ :=
+  fork 'T' _ ⟨41418752, 41943040, 22020096, 22544384, 4194304, 4587520⟩ ⟨41418752, 41943040, 22020096, 22544384, 4587520, 4980736⟩ rfl a35_79_42_4_3 a35_79_42_4_1580
+
+theorem a35_79_42_4_1 : Collar.PhysicalGood ⟨41418752, 41943040, 22020096, 22544384, 4194304, 5767168⟩ :=
+  fork 'T' _ ⟨41418752, 41943040, 22020096, 22544384, 4194304, 4980736⟩ ⟨41418752, 41943040, 22020096, 22544384, 4980736, 5767168⟩ rfl a35_79_42_4_2 m35_79_42_4_3241
+
+theorem a35_79_42_4_0 : Collar.PhysicalGood ⟨41418752, 41943040, 22020096, 22544384, 4194304, 7340032⟩ :=
+  fork 'T' _ ⟨41418752, 41943040, 22020096, 22544384, 4194304, 5767168⟩ ⟨41418752, 41943040, 22020096, 22544384, 5767168, 7340032⟩ rfl a35_79_42_4_1 m35_79_42_4_3716
+
+theorem root_79_42_4 : Collar.PhysicalGood (Collar.wallRoot 79 42 4194304 7340032) := a35_79_42_4_0
+
+#print axioms root_79_42_4
+
+theorem root_79_43_1 : Collar.PhysicalGood (Collar.wallRoot 79 43 131072 524288) := m35_79_43_1_0
+
+#print axioms root_79_43_1
+
+theorem root_79_43_2 : Collar.PhysicalGood (Collar.wallRoot 79 43 524288 2097152) := m35_79_43_2_0
+
+#print axioms root_79_43_2
+
+theorem a35_79_43_3_0 : Collar.PhysicalGood ⟨41418752, 41943040, 22544384, 23068672, 2097152, 4194304⟩ :=
+  fork 'T' _ ⟨41418752, 41943040, 22544384, 23068672, 2097152, 3145728⟩ ⟨41418752, 41943040, 22544384, 23068672, 3145728, 4194304⟩ rfl m35_79_43_3_1 m35_79_43_3_640
+
+theorem root_79_43_3 : Collar.PhysicalGood (Collar.wallRoot 79 43 2097152 4194304) := a35_79_43_3_0
+
+#print axioms root_79_43_3
+
+theorem root_79_43_4 : Collar.PhysicalGood (Collar.wallRoot 79 43 4194304 7340032) := m35_79_43_4_0
+
+#print axioms root_79_43_4
+
+theorem root_79_44_1 : Collar.PhysicalGood (Collar.wallRoot 79 44 131072 524288) := m35_79_44_1_0
+
+#print axioms root_79_44_1
+
+theorem a35_79_44_2_0 : Collar.PhysicalGood ⟨41418752, 41943040, 23068672, 23592960, 524288, 2097152⟩ :=
+  fork 'T' _ ⟨41418752, 41943040, 23068672, 23592960, 524288, 1310720⟩ ⟨41418752, 41943040, 23068672, 23592960, 1310720, 2097152⟩ rfl m35_79_44_2_1 m35_79_44_2_1314
+
+theorem root_79_44_2 : Collar.PhysicalGood (Collar.wallRoot 79 44 524288 2097152) := a35_79_44_2_0
+
+#print axioms root_79_44_2
+
+theorem root_79_44_3 : Collar.PhysicalGood (Collar.wallRoot 79 44 2097152 4194304) := m35_79_44_3_0
+
+#print axioms root_79_44_3
+
+theorem root_79_44_4 : Collar.PhysicalGood (Collar.wallRoot 79 44 4194304 7340032) := m35_79_44_4_0
+
+#print axioms root_79_44_4
+
+theorem a35_79_45_1_8 : Collar.PhysicalGood ⟨41418752, 41451520, 23592960, 23724032, 131072, 229376⟩ :=
+  fork 'T' _ ⟨41418752, 41451520, 23592960, 23724032, 131072, 180224⟩ ⟨41418752, 41451520, 23592960, 23724032, 180224, 229376⟩ rfl m35_79_45_1_9 m35_79_45_1_1386
+
+theorem a35_79_45_1_7 : Collar.PhysicalGood ⟨41418752, 41451520, 23592960, 23855104, 131072, 229376⟩ :=
+  fork 'Y' _ ⟨41418752, 41451520, 23592960, 23724032, 131072, 229376⟩ ⟨41418752, 41451520, 23724032, 23855104, 131072, 229376⟩ rfl a35_79_45_1_8 m35_79_45_1_1849
+
+theorem a35_79_45_1_2063 : Collar.PhysicalGood ⟨41451520, 41484288, 23625728, 23658496, 131072, 180224⟩ :=
+  fork 'T' _ ⟨41451520, 41484288, 23625728, 23658496, 131072, 155648⟩ ⟨41451520, 41484288, 23625728, 23658496, 155648, 180224⟩ rfl m35_79_45_1_2064 m35_79_45_1_3271
+
+theorem a35_79_45_1_1891 : Collar.PhysicalGood ⟨41451520, 41484288, 23592960, 23658496, 131072, 180224⟩ :=
+  fork 'Y' _ ⟨41451520, 41484288, 23592960, 23625728, 131072, 180224⟩ ⟨41451520, 41484288, 23625728, 23658496, 131072, 180224⟩ rfl m35_79_45_1_1892 a35_79_45_1_2063
+
+theorem a35_79_45_1_1890 : Collar.PhysicalGood ⟨41451520, 41484288, 23592960, 23724032, 131072, 180224⟩ :=
+  fork 'Y' _ ⟨41451520, 41484288, 23592960, 23658496, 131072, 180224⟩ ⟨41451520, 41484288, 23658496, 23724032, 131072, 180224⟩ rfl a35_79_45_1_1891 m35_79_45_1_4084
+
+theorem a35_79_45_1_1889 : Collar.PhysicalGood ⟨41451520, 41484288, 23592960, 23724032, 131072, 229376⟩ :=
+  fork 'T' _ ⟨41451520, 41484288, 23592960, 23724032, 131072, 180224⟩ ⟨41451520, 41484288, 23592960, 23724032, 180224, 229376⟩ rfl a35_79_45_1_1890 m35_79_45_1_4341
+
+theorem a35_79_45_1_1888 : Collar.PhysicalGood ⟨41451520, 41484288, 23592960, 23855104, 131072, 229376⟩ :=
+  fork 'Y' _ ⟨41451520, 41484288, 23592960, 23724032, 131072, 229376⟩ ⟨41451520, 41484288, 23724032, 23855104, 131072, 229376⟩ rfl a35_79_45_1_1889 m35_79_45_1_5454
+
+theorem a35_79_45_1_6 : Collar.PhysicalGood ⟨41418752, 41484288, 23592960, 23855104, 131072, 229376⟩ :=
+  fork 'X' _ ⟨41418752, 41451520, 23592960, 23855104, 131072, 229376⟩ ⟨41451520, 41484288, 23592960, 23855104, 131072, 229376⟩ rfl a35_79_45_1_7 a35_79_45_1_1888
+
+theorem a35_79_45_1_5 : Collar.PhysicalGood ⟨41418752, 41549824, 23592960, 23855104, 131072, 229376⟩ :=
+  fork 'X' _ ⟨41418752, 41484288, 23592960, 23855104, 131072, 229376⟩ ⟨41484288, 41549824, 23592960, 23855104, 131072, 229376⟩ rfl a35_79_45_1_6 m35_79_45_1_5695
+
+theorem a35_79_45_1_4 : Collar.PhysicalGood ⟨41418752, 41680896, 23592960, 23855104, 131072, 229376⟩ :=
+  fork 'X' _ ⟨41418752, 41549824, 23592960, 23855104, 131072, 229376⟩ ⟨41549824, 41680896, 23592960, 23855104, 131072, 229376⟩ rfl a35_79_45_1_5 m35_79_45_1_6074
+
+theorem a35_79_45_1_3 : Collar.PhysicalGood ⟨41418752, 41680896, 23592960, 23855104, 131072, 327680⟩ :=
+  fork 'T' _ ⟨41418752, 41680896, 23592960, 23855104, 131072, 229376⟩ ⟨41418752, 41680896, 23592960, 23855104, 229376, 327680⟩ rfl a35_79_45_1_4 m35_79_45_1_6435
+
+theorem a35_79_45_1_2 : Collar.PhysicalGood ⟨41418752, 41680896, 23592960, 24117248, 131072, 327680⟩ :=
+  fork 'Y' _ ⟨41418752, 41680896, 23592960, 23855104, 131072, 327680⟩ ⟨41418752, 41680896, 23855104, 24117248, 131072, 327680⟩ rfl a35_79_45_1_3 m35_79_45_1_7842
+
+theorem a35_79_45_1_8956 : Collar.PhysicalGood ⟨41877504, 41910272, 23625728, 23658496, 131072, 155648⟩ :=
+  fork 'T' _ ⟨41877504, 41910272, 23625728, 23658496, 131072, 143360⟩ ⟨41877504, 41910272, 23625728, 23658496, 143360, 155648⟩ rfl m35_79_45_1_8957 m35_79_45_1_9822
+
+theorem a35_79_45_1_8955 : Collar.PhysicalGood ⟨41877504, 41910272, 23625728, 23658496, 131072, 180224⟩ :=
+  fork 'T' _ ⟨41877504, 41910272, 23625728, 23658496, 131072, 155648⟩ ⟨41877504, 41910272, 23625728, 23658496, 155648, 180224⟩ rfl a35_79_45_1_8956 m35_79_45_1_10671
+
+theorem a35_79_45_1_11757 : Collar.PhysicalGood ⟨41910272, 41943040, 23625728, 23658496, 131072, 155648⟩ :=
+  fork 'T' _ ⟨41910272, 41943040, 23625728, 23658496, 131072, 143360⟩ ⟨41910272, 41943040, 23625728, 23658496, 143360, 155648⟩ rfl m35_79_45_1_11758 m35_79_45_1_13017
+
+theorem a35_79_45_1_11756 : Collar.PhysicalGood ⟨41910272, 41943040, 23625728, 23658496, 131072, 180224⟩ :=
+  fork 'T' _ ⟨41910272, 41943040, 23625728, 23658496, 131072, 155648⟩ ⟨41910272, 41943040, 23625728, 23658496, 155648, 180224⟩ rfl a35_79_45_1_11757 m35_79_45_1_13726
+
+theorem a35_79_45_1_8954 : Collar.PhysicalGood ⟨41877504, 41943040, 23625728, 23658496, 131072, 180224⟩ :=
+  fork 'X' _ ⟨41877504, 41910272, 23625728, 23658496, 131072, 180224⟩ ⟨41910272, 41943040, 23625728, 23658496, 131072, 180224⟩ rfl a35_79_45_1_8955 a35_79_45_1_11756
+
+theorem a35_79_45_1_14593 : Collar.PhysicalGood ⟨41877504, 41943040, 23625728, 23658496, 180224, 229376⟩ :=
+  fork 'T' _ ⟨41877504, 41943040, 23625728, 23658496, 180224, 204800⟩ ⟨41877504, 41943040, 23625728, 23658496, 204800, 229376⟩ rfl m35_79_45_1_14594 m35_79_45_1_15953
+
+theorem a35_79_45_1_8953 : Collar.PhysicalGood ⟨41877504, 41943040, 23625728, 23658496, 131072, 229376⟩ :=
+  fork 'T' _ ⟨41877504, 41943040, 23625728, 23658496, 131072, 180224⟩ ⟨41877504, 41943040, 23625728, 23658496, 180224, 229376⟩ rfl a35_79_45_1_8954 a35_79_45_1_14593
+
+theorem a35_79_45_1_8705 : Collar.PhysicalGood ⟨41811968, 41943040, 23625728, 23658496, 131072, 229376⟩ :=
+  fork 'X' _ ⟨41811968, 41877504, 23625728, 23658496, 131072, 229376⟩ ⟨41877504, 41943040, 23625728, 23658496, 131072, 229376⟩ rfl m35_79_45_1_8706 a35_79_45_1_8953
+
+theorem a35_79_45_1_8313 : Collar.PhysicalGood ⟨41680896, 41943040, 23625728, 23658496, 131072, 229376⟩ :=
+  fork 'X' _ ⟨41680896, 41811968, 23625728, 23658496, 131072, 229376⟩ ⟨41811968, 41943040, 23625728, 23658496, 131072, 229376⟩ rfl m35_79_45_1_8314 a35_79_45_1_8705
+
+theorem a35_79_45_1_7973 : Collar.PhysicalGood ⟨41680896, 41943040, 23592960, 23658496, 131072, 229376⟩ :=
+  fork 'Y' _ ⟨41680896, 41943040, 23592960, 23625728, 131072, 229376⟩ ⟨41680896, 41943040, 23625728, 23658496, 131072, 229376⟩ rfl m35_79_45_1_7974 a35_79_45_1_8313
+
+theorem a35_79_45_1_7972 : Collar.PhysicalGood ⟨41680896, 41943040, 23592960, 23724032, 131072, 229376⟩ :=
+  fork 'Y' _ ⟨41680896, 41943040, 23592960, 23658496, 131072, 229376⟩ ⟨41680896, 41943040, 23658496, 23724032, 131072, 229376⟩ rfl a35_79_45_1_7973 m35_79_45_1_16484
+
+theorem a35_79_45_1_7971 : Collar.PhysicalGood ⟨41680896, 41943040, 23592960, 23855104, 131072, 229376⟩ :=
+  fork 'Y' _ ⟨41680896, 41943040, 23592960, 23724032, 131072, 229376⟩ ⟨41680896, 41943040, 23724032, 23855104, 131072, 229376⟩ rfl a35_79_45_1_7972 m35_79_45_1_17549
+
+theorem a35_79_45_1_17803 : Collar.PhysicalGood ⟨41680896, 41943040, 23592960, 23724032, 229376, 327680⟩ :=
+  fork 'Y' _ ⟨41680896, 41943040, 23592960, 23658496, 229376, 327680⟩ ⟨41680896, 41943040, 23658496, 23724032, 229376, 327680⟩ rfl m35_79_45_1_17804 m35_79_45_1_18197
+
+theorem a35_79_45_1_17802 : Collar.PhysicalGood ⟨41680896, 41943040, 23592960, 23855104, 229376, 327680⟩ :=
+  fork 'Y' _ ⟨41680896, 41943040, 23592960, 23724032, 229376, 327680⟩ ⟨41680896, 41943040, 23724032, 23855104, 229376, 327680⟩ rfl a35_79_45_1_17803 m35_79_45_1_19452
+
+theorem a35_79_45_1_7970 : Collar.PhysicalGood ⟨41680896, 41943040, 23592960, 23855104, 131072, 327680⟩ :=
+  fork 'T' _ ⟨41680896, 41943040, 23592960, 23855104, 131072, 229376⟩ ⟨41680896, 41943040, 23592960, 23855104, 229376, 327680⟩ rfl a35_79_45_1_7971 a35_79_45_1_17802
+
+theorem a35_79_45_1_7969 : Collar.PhysicalGood ⟨41680896, 41943040, 23592960, 24117248, 131072, 327680⟩ :=
+  fork 'Y' _ ⟨41680896, 41943040, 23592960, 23855104, 131072, 327680⟩ ⟨41680896, 41943040, 23855104, 24117248, 131072, 327680⟩ rfl a35_79_45_1_7970 m35_79_45_1_19659
+
+theorem a35_79_45_1_1 : Collar.PhysicalGood ⟨41418752, 41943040, 23592960, 24117248, 131072, 327680⟩ :=
+  fork 'X' _ ⟨41418752, 41680896, 23592960, 24117248, 131072, 327680⟩ ⟨41680896, 41943040, 23592960, 24117248, 131072, 327680⟩ rfl a35_79_45_1_2 a35_79_45_1_7969
+
+theorem a35_79_45_1_19716 : Collar.PhysicalGood ⟨41418752, 41943040, 23592960, 24117248, 327680, 524288⟩ :=
+  fork 'X' _ ⟨41418752, 41680896, 23592960, 24117248, 327680, 524288⟩ ⟨41680896, 41943040, 23592960, 24117248, 327680, 524288⟩ rfl m35_79_45_1_19717 m35_79_45_1_20540
+
+theorem a35_79_45_1_0 : Collar.PhysicalGood ⟨41418752, 41943040, 23592960, 24117248, 131072, 524288⟩ :=
+  fork 'T' _ ⟨41418752, 41943040, 23592960, 24117248, 131072, 327680⟩ ⟨41418752, 41943040, 23592960, 24117248, 327680, 524288⟩ rfl a35_79_45_1_1 a35_79_45_1_19716
+
+theorem root_79_45_1 : Collar.PhysicalGood (Collar.wallRoot 79 45 131072 524288) := a35_79_45_1_0
+
+#print axioms root_79_45_1
+
+theorem a35_79_45_2_0 : Collar.PhysicalGood ⟨41418752, 41943040, 23592960, 24117248, 524288, 2097152⟩ :=
+  fork 'T' _ ⟨41418752, 41943040, 23592960, 24117248, 524288, 1310720⟩ ⟨41418752, 41943040, 23592960, 24117248, 1310720, 2097152⟩ rfl m35_79_45_2_1 m35_79_45_2_1310
+
+theorem root_79_45_2 : Collar.PhysicalGood (Collar.wallRoot 79 45 524288 2097152) := a35_79_45_2_0
+
+#print axioms root_79_45_2
+
+theorem root_79_45_3 : Collar.PhysicalGood (Collar.wallRoot 79 45 2097152 4194304) := m35_79_45_3_0
+
+#print axioms root_79_45_3
+
+theorem root_79_45_4 : Collar.PhysicalGood (Collar.wallRoot 79 45 4194304 7340032) := m35_79_45_4_0
+
+#print axioms root_79_45_4
+
+theorem root_79_46_1 : Collar.PhysicalGood (Collar.wallRoot 79 46 131072 524288) := m35_79_46_1_0
+
+#print axioms root_79_46_1
+
+theorem root_79_46_2 : Collar.PhysicalGood (Collar.wallRoot 79 46 524288 2097152) := m35_79_46_2_0
+
+#print axioms root_79_46_2
+
+theorem root_79_46_3 : Collar.PhysicalGood (Collar.wallRoot 79 46 2097152 4194304) := m35_79_46_3_0
+
+#print axioms root_79_46_3
+
+theorem root_79_46_4 : Collar.PhysicalGood (Collar.wallRoot 79 46 4194304 7340032) := m35_79_46_4_0
+
+#print axioms root_79_46_4
+
+theorem root_79_47_1 : Collar.PhysicalGood (Collar.wallRoot 79 47 131072 524288) := m35_79_47_1_0
+
+#print axioms root_79_47_1
+
+theorem root_79_47_2 : Collar.PhysicalGood (Collar.wallRoot 79 47 524288 2097152) := m35_79_47_2_0
+
+#print axioms root_79_47_2
+
+theorem root_79_47_3 : Collar.PhysicalGood (Collar.wallRoot 79 47 2097152 4194304) := m35_79_47_3_0
+
+#print axioms root_79_47_3
+
+theorem root_79_47_4 : Collar.PhysicalGood (Collar.wallRoot 79 47 4194304 7340032) := m35_79_47_4_0
+
+#print axioms root_79_47_4
+
+end SqPack.Funded.Crop.PackedWall.Cert

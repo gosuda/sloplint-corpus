@@ -1,0 +1,14 @@
+import SqPack.T2.Karakus75.Data.Join0_017
+import SqPack.T2.Karakus75.Runs9.Part034
+import SqPack.T2.Karakus75.Runs9.Part035
+
+namespace SqPack.T2.Karakus75.Runs9.Join0_017
+open SqPack.T2.Karakus75
+set_option maxRecDepth 12000
+set_option maxHeartbeats 0
+noncomputable def table : List (List Run) := SqPack.T2.Karakus75.Runs9.Part034.table ++ SqPack.T2.Karakus75.Runs9.Part035.table
+theorem same : SqPack.T2.Karakus75.Data.Join0_017.data.rows = table.map recover := by
+  change SqPack.T2.Karakus75.Data.Part034.data.rows ++ SqPack.T2.Karakus75.Data.Part035.data.rows = _
+  rw [SqPack.T2.Karakus75.Runs9.Part034.same, SqPack.T2.Karakus75.Runs9.Part035.same, table, List.map_append]
+#print axioms same
+end SqPack.T2.Karakus75.Runs9.Join0_017

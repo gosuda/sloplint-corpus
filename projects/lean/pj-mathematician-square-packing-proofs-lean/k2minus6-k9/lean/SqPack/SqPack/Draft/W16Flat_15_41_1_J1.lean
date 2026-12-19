@@ -1,0 +1,27 @@
+import SqPack.Draft.W16Flat_15_41_1_G2
+
+import SqPack.Draft.W16Flat_15_41_1_J0
+
+set_option maxRecDepth 60000
+set_option maxHeartbeats 0
+set_option Elab.async false
+set_option profiler true
+set_option profiler.threshold 50
+
+
+open SqPack.Funded.Tree
+namespace SqPack.Funded.W16.Tree.R19Flat.K_15_41_1.J1
+
+noncomputable def parent64 : Box := ⟨8126464,8388608,21757952,22020096,131072,524288⟩
+theorem join64 : RootGood parent64 := RootGood.of_split (code := 'X') (left := J0.parent61) (right := J0.parent63) (by decide +kernel) J0.join61 J0.join63
+
+noncomputable def parent65 : Box := ⟨8126464,8388608,21495808,22020096,131072,524288⟩
+theorem join65 : RootGood parent65 := RootGood.of_split (code := 'Y') (left := B60.box) (right := parent64) (by decide +kernel) B60.good join64
+
+noncomputable def parent66 : Box := ⟨7864320,8388608,21495808,22020096,131072,524288⟩
+theorem join66 : RootGood parent66 := RootGood.of_split (code := 'X') (left := J0.parent58) (right := parent65) (by decide +kernel) J0.join58 join65
+
+#print axioms join66
+
+end SqPack.Funded.W16.Tree.R19Flat.K_15_41_1.J1
+

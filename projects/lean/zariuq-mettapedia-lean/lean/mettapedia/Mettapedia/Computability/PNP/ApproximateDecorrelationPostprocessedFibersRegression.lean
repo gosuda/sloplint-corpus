@@ -1,0 +1,13 @@
+module
+
+public import Mettapedia.Computability.PNP.ApproximateDecorrelationPostprocessedFibersRegressionPostprocessedSide
+public import Mettapedia.Computability.PNP.ApproximateDecorrelationPostprocessedFibersRegressionCoinwiseOutput
+public import Mettapedia.Computability.PNP.ApproximateDecorrelationPostprocessedFibersRegressionCoinwiseSource
+public import Mettapedia.Computability.PNP.ApproximateDecorrelationPostprocessedFibersRegressionZeroTolerance
+
+/-!
+# Regression wrappers for postprocessed and coinwise fiber-level blockers
+
+Compatibility hub preserving the historical module name while the regression surface
+lives in semantic submodules.
+-/

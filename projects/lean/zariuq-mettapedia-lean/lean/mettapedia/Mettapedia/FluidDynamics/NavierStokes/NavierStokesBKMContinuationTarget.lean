@@ -1,0 +1,33 @@
+module
+
+public import Mettapedia.FluidDynamics.NavierStokes.NavierStokesBKMContinuationCore
+public import Mettapedia.FluidDynamics.NavierStokes.NavierStokesBKMVorticityStretching
+public import Mettapedia.FluidDynamics.NavierStokes.NavierStokesBKMVorticityEquation
+public import Mettapedia.FluidDynamics.NavierStokes.NavierStokesBKMVorticityGrowth
+public import Mettapedia.FluidDynamics.NavierStokes.NavierStokesBKMResidualCurlExpansion
+public import Mettapedia.FluidDynamics.NavierStokes.NavierStokesBKMLogSobolevControl
+public import Mettapedia.FluidDynamics.NavierStokes.NavierStokesBKMAnalyticReduction
+public import Mettapedia.FluidDynamics.NavierStokes.NavierStokesBKMHighNormContinuation
+public import Mettapedia.FluidDynamics.NavierStokes.NavierStokesBKMResidualCurlDifferentialIdentities
+public import Mettapedia.FluidDynamics.NavierStokes.NavierStokesBKMUniformBridges
+public import Mettapedia.FluidDynamics.NavierStokes.NavierStokesBKMConcreteEnvelopes
+public import Mettapedia.FluidDynamics.NavierStokes.NavierStokesBKMCandidatesConstant
+public import Mettapedia.FluidDynamics.NavierStokes.NavierStokesBKMCandidatesAffineShear
+public import Mettapedia.FluidDynamics.NavierStokes.NavierStokesBKMCandidatesHeatShear
+public import Mettapedia.FluidDynamics.NavierStokes.NavierStokesBKMCandidatesEnvelopeOperations
+public import Mettapedia.FluidDynamics.NavierStokes.NavierStokesBKMTargetTransfersApplications
+public import Mettapedia.FluidDynamics.NavierStokes.NavierStokesBKMTargetTransfersMillennium
+public import Mettapedia.FluidDynamics.NavierStokes.NavierStokesBKMTargetTransfersUniform
+public import Mettapedia.FluidDynamics.NavierStokes.NavierStokesBKMZeroOutput
+public import Mettapedia.FluidDynamics.NavierStokes.NavierStokesBKMInitialVelocityExamplesConstant
+public import Mettapedia.FluidDynamics.NavierStokes.NavierStokesBKMInitialVelocityExamplesAffineShear
+public import Mettapedia.FluidDynamics.NavierStokes.NavierStokesBKMInitialVelocityExamplesHeatShear
+
+/-!
+# Concrete BKM-style continuation target umbrella
+
+The BKM continuation library is split by semantic layer: envelope core,
+uniform-bound bridges, concrete field envelopes, candidate and witness
+packaging, target transfers, zero-output consequences, and initial-velocity
+examples. This file preserves the historical import path.
+-/

@@ -1,0 +1,27 @@
+module
+
+public import Mettapedia.FluidDynamics.NavierStokes.NavierStokesFiniteModeReconstructionCore
+public import Mettapedia.FluidDynamics.NavierStokes.NavierStokesFiniteModePolynomialPressurePrimitive
+public import Mettapedia.FluidDynamics.NavierStokes.NavierStokesFiniteModePolynomialPressureEvaluation
+public import Mettapedia.FluidDynamics.NavierStokes.NavierStokesFiniteModePolynomialPressureDefect
+public import Mettapedia.FluidDynamics.NavierStokes.NavierStokesFiniteModePolynomialPressureClosure
+public import Mettapedia.FluidDynamics.NavierStokes.NavierStokesFiniteModeShearAccelerationObstruction
+public import Mettapedia.FluidDynamics.NavierStokes.NavierStokesFiniteModeUniformAccelerationExample
+public import Mettapedia.FluidDynamics.NavierStokes.NavierStokesFiniteModePolynomialPressureMomentumClosure
+public import Mettapedia.FluidDynamics.NavierStokes.NavierStokesFiniteModeRadialLinearExamples
+public import Mettapedia.FluidDynamics.NavierStokes.NavierStokesFiniteModeLinearIncompressibleExamples
+public import Mettapedia.FluidDynamics.NavierStokes.NavierStokesFiniteModeLinearMatrixExamples
+public import Mettapedia.FluidDynamics.NavierStokes.NavierStokesFiniteModeLocalExistence
+
+/-!
+# Finite-mode spatial reconstruction umbrella
+
+The finite-mode reconstruction library is split by semantic layer: core
+reconstruction and pressure-gradient synthesis, polynomial pressure synthesis,
+the shear acceleration obstruction, uniform-acceleration example,
+polynomial-pressure momentum closure, radial and linear examples,
+linear-matrix examples, and local reconstructed existence. This file preserves
+the historical import path.
+-/
+
+@[expose] public section

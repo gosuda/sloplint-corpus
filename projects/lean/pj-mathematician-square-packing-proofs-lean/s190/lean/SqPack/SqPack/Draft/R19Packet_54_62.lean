@@ -1,0 +1,19 @@
+import SqPack.Draft.R19Packet_54_62_Data
+
+import SqPack.Draft.R19Packet_54_62_J0
+
+import SqPack.Draft.R19Packet_54_62_J1
+
+set_option maxRecDepth 60000
+set_option maxHeartbeats 0
+set_option Elab.async false
+set_option profiler true
+set_option profiler.threshold 1
+
+namespace SqPack.Funded.Sliding.Move.Packet54_62
+
+theorem actual : CellGood 54 62 := cell_good_of_bands 54 62 [⟨2048, 0, 1, [v0, v10, v16, v20, v50, v54, v90, v118, v122]⟩, ⟨2048, 1, 2, [v0, v10, v16, v20, v50, v54, v90, v118, v122]⟩, ⟨1024, 1, 2, [v0, v10, v16, v20, v50, v54, v90, v118, v122]⟩, ⟨512, 1, 2, [v0, v10, v16, v20, v50, v54, v90, v118, v122]⟩, ⟨256, 1, 2, [v0, v10, v16, v20, v50, v54, v90, v118, v122]⟩] ⟨by decide +kernel, p51, by decide +kernel, p105, by decide +kernel, p159, by decide +kernel, p213, by decide +kernel, p313, by unfold BandsGood; decide +kernel⟩
+
+#print axioms actual
+
+end SqPack.Funded.Sliding.Move.Packet54_62

@@ -1,0 +1,122 @@
+import SqPack.T2.Karakus75.ShearTen
+import SqPack.T2.Karakus75.Runs10.All
+
+noncomputable section
+namespace SqPack.T2.Karakus75.R20NearTenNext.S_28_97
+open FeeTree ShearTree ShearNine
+set_option maxRecDepth 160000
+set_option maxHeartbeats 0
+namespace V0
+def seeds : List ℕ := [3,41,48,63,19,71,39,58,0,23,28,2,50,8,37,18,6,4,29,23,5,10,5,24,37,10,13,15,32,9,54,15,3,19,34,10,13,7,59,5,24,12,1,13,4,2,81]
+def images : List ℕ := [4,0,6,0,6,7,7,0,6,0,6,0,6,0,6,0,6,7,0,6,0,6,0,6,7,0,6,7,0,6,0,6,7,7,7,0,6,0,6,7,0,6,0,6,7,7,0,6,7,7,0,6,0,6,7,7,0,6,7,0,6,7,7,7,7,7,7,0,6,0,2]
+noncomputable def a0 := PackedTree.localPool DeWinter94.Dec16.All.data seeds images
+def r0 := ShearNine.region 28 97 .low .low
+def p1 : List ℕ := [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+noncomputable def a2 := keep p1 a0
+theorem h3 : ShearTen.Good DeWinter94.Dec16.All.data 1999771417 r0 a2 29145490 := ShearTen.leaf Runs10.All.physical.le ⟨(1/1),(0/1),(99975597851/200000000000),(1/32),(1/1),(0/1),(500000000000/2000488162099),(1000488162099/1000000000000)⟩ (PackedTree.unpack [(88,16383),(1,8191),(1,16383),(1,131071),(1,4094),(1,510),(1,524287),(1,510),(1,4094),(1,131071)] Runs10.All.table) (PackedTree.unpack [(20,36026606589841455),(1,516096),(1,1047552),(1,2064384),(1,4161536),(1,8556380160),(1,68717379584),(1,1072693248),(1,536805376),(1,524156928)] Runs10.All.table) 1000000000000 2481416971 (by decide +kernel)
+theorem h4 : ShearTen.Good DeWinter94.Dec16.All.data 1999771417 r0 a0 0 := ShearTen.fee (geom := ⟨1000000000,16777216,1400000000,1415625000,4850000000,4865625000,0,524288⟩) (clo := (1000000000/1000488163)) (chi := (1/1)) (early := (1000000000/1000000001)) (picks := p1) (by decide +kernel) h3
+theorem paid : ShearTen.Good DeWinter94.Dec16.All.data 1999771417 r0 a0 0 := h4
+end V0
+namespace V1
+def seeds : List ℕ := [3,41,48,63,19,71,39,58,0,52,2,50,8,37,18,6,4,53,5,10,5,24,37,10,13,48,9,54,15,3,19,34,10,13,7,59,5,24,12,1,13,4,2]
+def images : List ℕ := [4,0,6,0,6,7,7,0,6,0,6,0,6,0,6,0,6,0,6,0,6,0,6,7,0,6,7,0,6,0,6,7,7,0,6,0,6,7,0,6,0,6,7,0,6,7,7,0,6,0,6,7,7,0,6,7,0,6,7,7,7,7,7,7,0,6,0]
+noncomputable def a0 := PackedTree.localPool DeWinter94.Dec16.All.data seeds images
+def r0 := ShearNine.region 28 97 .low .middle
+def p1 : List ℕ := [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+noncomputable def a2 := keep p1 a0
+theorem h3 : ShearTen.Good DeWinter94.Dec16.All.data 1999771417 r0 a2 28116462 := ShearTen.leaf Runs10.All.physical.le ⟨(1/1),(0/1),(99975597851/200000000000),(1/32),(1/1),(0/1),(500000000000/2000488162099),(1000488162099/1000000000000)⟩ (PackedTree.unpack [(88,16383),(1,8191),(1,16383),(1,131071),(1,4094),(1,510),(1,524287),(1,510),(1,4094),(1,131071)] Runs10.All.table) (PackedTree.unpack [(20,36026606589841455),(1,516096),(1,1046528),(1,2064384),(1,4161536),(1,8556380160),(1,68717379584),(1,1068498944),(1,536805376),(1,404488192)] Runs10.All.table) 1000000000000 2476314879 (by decide +kernel)
+theorem h4 : ShearTen.Good DeWinter94.Dec16.All.data 1999771417 r0 a0 0 := ShearTen.fee (geom := ⟨1000000000,16777216,1400000000,1415625000,4850000000,4900000000,0,524288⟩) (clo := (1000000000/1000488163)) (chi := (1/1)) (early := (1000000000/1000000001)) (picks := p1) (by decide +kernel) h3
+theorem paid : ShearTen.Good DeWinter94.Dec16.All.data 1999771417 r0 a0 0 := h4
+end V1
+namespace V2
+def seeds : List ℕ := [3,41,48,63,19,71,39,58,0,52,2,50,8,37,18,6,4,53,5,10,5,24,37,10,13,48,9,54,15,3,19,34,10,13,7,59,5,24,12,1,13,4,2]
+def images : List ℕ := [4,0,6,0,6,7,7,0,6,0,6,0,6,0,6,0,6,0,6,0,6,0,6,7,0,6,7,0,6,0,6,7,7,0,6,0,6,7,0,6,0,6,7,0,6,7,7,0,6,0,6,0,6,7,0,6,7,0,6,0,6,7,7,7,7,7,0,6,0]
+noncomputable def a0 := PackedTree.localPool DeWinter94.Dec16.All.data seeds images
+def r0 := ShearNine.region 28 97 .low .high
+def p1 : List ℕ := [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+noncomputable def a2 := keep p1 a0
+theorem h3 : ShearTen.Good DeWinter94.Dec16.All.data 1999771417 r0 a2 28453944 := ShearTen.leaf Runs10.All.physical.le ⟨(1/1),(0/1),(99975597851/200000000000),(1/32),(1/1),(0/1),(500000000000/2000488162099),(1000488162099/1000000000000)⟩ (PackedTree.unpack [(88,255),(1,8191),(1,16383),(1,131071),(1,4094),(1,510),(1,524287),(1,510),(1,4094),(1,131071)] Runs10.All.table) (PackedTree.unpack [(20,36026606589841455),(1,516096),(1,1046528),(1,2064384),(1,4161536),(1,8556380160),(1,68717379584),(1,1068498944),(1,536805376),(1,404488192)] Runs10.All.table) 1000000000000 2434450462 (by decide +kernel)
+theorem h4 : ShearTen.Good DeWinter94.Dec16.All.data 1999771417 r0 a0 0 := ShearTen.fee (geom := ⟨1000000000,16777216,1400000000,1415625000,4884375000,4900000000,0,524288⟩) (clo := (1000000000/1000488163)) (chi := (1/1)) (early := (1000000000/1000000001)) (picks := p1) (by decide +kernel) h3
+theorem paid : ShearTen.Good DeWinter94.Dec16.All.data 1999771417 r0 a0 0 := h4
+end V2
+namespace V3
+def seeds : List ℕ := [3,41,48,63,19,71,39,58,0,52,2,50,8,37,18,6,4,29,23,5,10,5,24,37,10,13,15,32,80,3,19,34,10,13,7,59,5,24,14,13,4,2,81]
+def images : List ℕ := [4,0,6,0,6,7,7,0,6,0,6,0,6,0,6,0,6,0,6,0,6,0,6,7,0,6,7,0,6,0,6,7,7,7,0,6,0,6,7,0,6,0,6,7,7,0,6,0,6,0,6,7,7,0,6,7,0,6,7,7,7,7,7,0,6,0,2]
+noncomputable def a0 := PackedTree.localPool DeWinter94.Dec16.All.data seeds images
+def r0 := ShearNine.region 28 97 .middle .low
+def p1 : List ℕ := [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+noncomputable def a2 := keep p1 a0
+theorem h3 : ShearTen.Good DeWinter94.Dec16.All.data 1999771417 r0 a2 27602788 := ShearTen.leaf Runs10.All.physical.le ⟨(1/1),(0/1),(99975597851/200000000000),(1/32),(1/1),(0/1),(500000000000/2000488162099),(1000488162099/1000000000000)⟩ (PackedTree.unpack [(88,16383),(1,8191),(1,16383),(1,131071),(1,4094),(1,510),(1,524287),(1,510),(1,4094),(1,131071)] Runs10.All.table) (PackedTree.unpack [(20,36026606589841455),(1,516096),(1,1047552),(1,2064384),(1,4161536),(1,8556380160),(1,68717379584),(1,1072693248),(1,536805376),(1,1061027840)] Runs10.All.table) 1000000000000 2270165407 (by decide +kernel)
+theorem h4 : ShearTen.Good DeWinter94.Dec16.All.data 1999771417 r0 a0 0 := ShearTen.fee (geom := ⟨1000000000,16777216,1400000000,1450000000,4850000000,4865625000,0,524288⟩) (clo := (1000000000/1000488163)) (chi := (1/1)) (early := (1000000000/1000000001)) (picks := p1) (by decide +kernel) h3
+theorem paid : ShearTen.Good DeWinter94.Dec16.All.data 1999771417 r0 a0 0 := h4
+end V3
+namespace V4
+def seeds : List ℕ := [3,41,48,63,19,71,39,58,0,52,2,50,8,37,18,6,4,53,5,10,5,24,37,10,13,48,80,3,19,34,10,13,7,59,5,24,14,13,4,2]
+def images : List ℕ := [4,0,6,0,6,7,7,0,6,0,6,0,6,0,6,0,6,0,6,0,6,0,6,7,0,6,7,0,6,0,6,7,7,0,6,0,6,7,0,6,0,6,7,0,6,0,6,0,6,7,7,0,6,7,0,6,7,7,7,7,7,0,6,0]
+noncomputable def a0 := PackedTree.localPool DeWinter94.Dec16.All.data seeds images
+def r0 := ShearNine.region 28 97 .middle .middle
+def p1 : List ℕ := [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+noncomputable def a2 := keep p1 a0
+theorem h3 : ShearTen.Good DeWinter94.Dec16.All.data 1999771417 r0 a2 26989848 := ShearTen.leaf Runs10.All.physical.le ⟨(1/1),(0/1),(99975597851/200000000000),(1/32),(1/1),(0/1),(500000000000/2000488162099),(1000488162099/1000000000000)⟩ (PackedTree.unpack [(88,16383),(1,8191),(1,16383),(1,131071),(1,4094),(1,510),(1,524287),(1,510),(1,4094),(1,131071)] Runs10.All.table) (PackedTree.unpack [(20,36026606589841455),(1,516096),(1,1046528),(1,2064384),(1,4161536),(1,8556380160),(1,68717379584),(1,1068498944),(1,536805376),(1,941359104)] Runs10.All.table) 1000000000000 2259726529 (by decide +kernel)
+theorem h4 : ShearTen.Good DeWinter94.Dec16.All.data 1999771417 r0 a0 0 := ShearTen.fee (geom := ⟨1000000000,16777216,1400000000,1450000000,4850000000,4900000000,0,524288⟩) (clo := (1000000000/1000488163)) (chi := (1/1)) (early := (1000000000/1000000001)) (picks := p1) (by decide +kernel) h3
+theorem paid : ShearTen.Good DeWinter94.Dec16.All.data 1999771417 r0 a0 0 := h4
+end V4
+namespace V5
+def seeds : List ℕ := [3,41,48,63,19,71,39,58,0,52,2,50,8,37,18,6,4,53,5,10,5,24,37,10,13,48,80,3,19,34,10,13,7,59,5,24,14,13,4,2]
+def images : List ℕ := [4,0,6,0,6,7,7,0,6,0,6,0,6,0,6,0,6,0,6,0,6,0,6,7,0,6,7,0,6,0,6,7,7,0,6,0,6,7,0,6,0,6,7,0,6,0,6,0,6,7,7,0,6,7,0,6,0,6,7,7,7,7,0,6,0]
+noncomputable def a0 := PackedTree.localPool DeWinter94.Dec16.All.data seeds images
+def r0 := ShearNine.region 28 97 .middle .high
+def p1 : List ℕ := [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+noncomputable def a2 := keep p1 a0
+theorem h3 : ShearTen.Good DeWinter94.Dec16.All.data 1999771417 r0 a2 27212258 := ShearTen.leaf Runs10.All.physical.le ⟨(1/1),(0/1),(99975597851/200000000000),(1/32),(1/1),(0/1),(500000000000/2000488162099),(1000488162099/1000000000000)⟩ (PackedTree.unpack [(88,255),(1,8191),(1,16383),(1,131071),(1,4094),(1,510),(1,524287),(1,510),(1,4094),(1,131071)] Runs10.All.table) (PackedTree.unpack [(20,36026606589841455),(1,516096),(1,1046528),(1,2064384),(1,4161536),(1,8556380160),(1,68717379584),(1,1068498944),(1,536805376),(1,941359104)] Runs10.All.table) 1000000000000 2240912217 (by decide +kernel)
+theorem h4 : ShearTen.Good DeWinter94.Dec16.All.data 1999771417 r0 a0 0 := ShearTen.fee (geom := ⟨1000000000,16777216,1400000000,1450000000,4884375000,4900000000,0,524288⟩) (clo := (1000000000/1000488163)) (chi := (1/1)) (early := (1000000000/1000000001)) (picks := p1) (by decide +kernel) h3
+theorem paid : ShearTen.Good DeWinter94.Dec16.All.data 1999771417 r0 a0 0 := h4
+end V5
+namespace V6
+def seeds : List ℕ := [3,41,48,9,53,19,71,39,58,0,52,2,50,8,37,18,6,4,29,23,5,10,5,24,37,10,13,15,32,80,3,19,34,10,13,7,59,5,24,14,13,4,2,81]
+def images : List ℕ := [4,0,6,0,6,7,0,6,7,0,6,0,6,0,6,0,6,0,6,0,6,0,6,0,6,7,0,6,7,0,6,0,6,7,7,7,0,6,0,6,7,0,6,0,6,7,7,0,6,0,6,0,6,7,7,0,6,7,0,6,7,7,7,7,7,0,6,0,2]
+noncomputable def a0 := PackedTree.localPool DeWinter94.Dec16.All.data seeds images
+def r0 := ShearNine.region 28 97 .high .low
+def p1 : List ℕ := [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+noncomputable def a2 := keep p1 a0
+theorem h3 : ShearTen.Good DeWinter94.Dec16.All.data 1999771417 r0 a2 28140612 := ShearTen.leaf Runs10.All.physical.le ⟨(1/1),(0/1),(99975597851/200000000000),(1/32),(1/1),(0/1),(500000000000/2000488162099),(1000488162099/1000000000000)⟩ (PackedTree.unpack [(88,32767),(1,8191),(1,16383),(1,262143),(1,8190),(1,1022),(1,1048575),(1,1022),(1,8190),(1,262143)] Runs10.All.table) (PackedTree.unpack [(20,36026606589841455),(1,516096),(1,1047552),(1,2064384),(1,4161536),(1,8556380160),(1,68717379584),(1,1072693248),(1,536805376),(1,1061027840)] Runs10.All.table) 1000000000000 2308554390 (by decide +kernel)
+theorem h4 : ShearTen.Good DeWinter94.Dec16.All.data 1999771417 r0 a0 0 := ShearTen.fee (geom := ⟨1000000000,16777216,1434375000,1450000000,4850000000,4865625000,0,524288⟩) (clo := (1000000000/1000488163)) (chi := (1/1)) (early := (1000000000/1000000001)) (picks := p1) (by decide +kernel) h3
+theorem paid : ShearTen.Good DeWinter94.Dec16.All.data 1999771417 r0 a0 0 := h4
+end V6
+namespace V7
+def seeds : List ℕ := [3,41,48,9,53,19,71,39,58,0,52,2,50,8,37,18,6,4,53,5,10,5,24,37,10,13,48,80,3,19,34,10,13,7,59,5,24,14,13,4,2]
+def images : List ℕ := [4,0,6,0,6,7,0,6,7,0,6,0,6,0,6,0,6,0,6,0,6,0,6,0,6,7,0,6,7,0,6,0,6,7,7,0,6,0,6,7,0,6,0,6,7,0,6,0,6,0,6,7,7,0,6,7,0,6,7,7,7,7,7,0,6,0]
+noncomputable def a0 := PackedTree.localPool DeWinter94.Dec16.All.data seeds images
+def r0 := ShearNine.region 28 97 .high .middle
+def p1 : List ℕ := [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+noncomputable def a2 := keep p1 a0
+theorem h3 : ShearTen.Good DeWinter94.Dec16.All.data 1999771417 r0 a2 27527672 := ShearTen.leaf Runs10.All.physical.le ⟨(1/1),(0/1),(99975597851/200000000000),(1/32),(1/1),(0/1),(500000000000/2000488162099),(1000488162099/1000000000000)⟩ (PackedTree.unpack [(88,32767),(1,8191),(1,16383),(1,262143),(1,8190),(1,1022),(1,1048575),(1,1022),(1,8190),(1,262143)] Runs10.All.table) (PackedTree.unpack [(20,36026606589841455),(1,516096),(1,1046528),(1,2064384),(1,4161536),(1,8556380160),(1,68717379584),(1,1068498944),(1,536805376),(1,941359104)] Runs10.All.table) 1000000000000 2298021675 (by decide +kernel)
+theorem h4 : ShearTen.Good DeWinter94.Dec16.All.data 1999771417 r0 a0 0 := ShearTen.fee (geom := ⟨1000000000,16777216,1434375000,1450000000,4850000000,4900000000,0,524288⟩) (clo := (1000000000/1000488163)) (chi := (1/1)) (early := (1000000000/1000000001)) (picks := p1) (by decide +kernel) h3
+theorem paid : ShearTen.Good DeWinter94.Dec16.All.data 1999771417 r0 a0 0 := h4
+end V7
+namespace V8
+def seeds : List ℕ := [3,41,48,9,53,19,71,39,58,0,52,2,50,8,37,18,6,4,53,5,10,5,24,37,10,13,48,80,3,19,34,10,13,7,59,5,24,14,13,4,2]
+def images : List ℕ := [4,0,6,0,6,7,0,6,7,0,6,0,6,0,6,0,6,0,6,0,6,0,6,0,6,7,0,6,7,0,6,0,6,7,7,0,6,0,6,7,0,6,0,6,7,0,6,0,6,0,6,7,7,0,6,7,0,6,0,6,7,7,7,7,0,6,0]
+noncomputable def a0 := PackedTree.localPool DeWinter94.Dec16.All.data seeds images
+def r0 := ShearNine.region 28 97 .high .high
+def p1 : List ℕ := [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+noncomputable def a2 := keep p1 a0
+theorem h3 : ShearTen.Good DeWinter94.Dec16.All.data 1999771417 r0 a2 27750082 := ShearTen.leaf Runs10.All.physical.le ⟨(1/1),(0/1),(99975597851/200000000000),(1/32),(1/1),(0/1),(500000000000/2000488162099),(1000488162099/1000000000000)⟩ (PackedTree.unpack [(88,255),(1,8191),(1,16383),(1,262143),(1,8190),(1,1022),(1,1048575),(1,1022),(1,8190),(1,262143)] Runs10.All.table) (PackedTree.unpack [(20,36026606589841455),(1,516096),(1,1046528),(1,2064384),(1,4161536),(1,8556380160),(1,68717379584),(1,1068498944),(1,536805376),(1,941359104)] Runs10.All.table) 1000000000000 2275534552 (by decide +kernel)
+theorem h4 : ShearTen.Good DeWinter94.Dec16.All.data 1999771417 r0 a0 0 := ShearTen.fee (geom := ⟨1000000000,16777216,1434375000,1450000000,4884375000,4900000000,0,524288⟩) (clo := (1000000000/1000488163)) (chi := (1/1)) (early := (1000000000/1000000001)) (picks := p1) (by decide +kernel) h3
+theorem paid : ShearTen.Good DeWinter94.Dec16.All.data 1999771417 r0 a0 0 := h4
+end V8
+theorem paid : FoldMesh.Small 20 28 97 10 1999771417 DeWinter94.Dec16.All.data := by
+  apply ShearTen.subRoot
+  intro horizontal vertical
+  cases horizontal <;> cases vertical
+  · exact ⟨V0.seeds,V0.images,V0.paid⟩
+  · exact ⟨V1.seeds,V1.images,V1.paid⟩
+  · exact ⟨V2.seeds,V2.images,V2.paid⟩
+  · exact ⟨V3.seeds,V3.images,V3.paid⟩
+  · exact ⟨V4.seeds,V4.images,V4.paid⟩
+  · exact ⟨V5.seeds,V5.images,V5.paid⟩
+  · exact ⟨V6.seeds,V6.images,V6.paid⟩
+  · exact ⟨V7.seeds,V7.images,V7.paid⟩
+  · exact ⟨V8.seeds,V8.images,V8.paid⟩
+#print axioms paid
+end SqPack.T2.Karakus75.R20NearTenNext.S_28_97

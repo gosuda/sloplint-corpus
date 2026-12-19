@@ -1,0 +1,27 @@
+import SqPack.Draft.FundedFlatGoodR17
+
+set_option maxRecDepth 60000
+set_option maxHeartbeats 0
+set_option Elab.async false
+set_option profiler true
+set_option profiler.threshold 50
+
+namespace SqPack.Funded.Tree.R19Flat.K_5_12_2.G0
+
+noncomputable def hs : Lines := [(5242880,[(1572864,5242880,19372960)]), (5242880,[(2097152,5242880,52638780)]), (5242880,[(2621440,5242880,261455700)]), (5242880,[(3145728,5242880,203093500)]), (5242880,[(3670016,5242880,144503170)]), (5242880,[(3670016,4194304,178858390)]), (5242880,[(4718592,5242880,1778444970)]), (7340032,[(4718592,5242880,177962170)]), (7864320,[(4718592,5242880,138253780)]), (8388608,[(4718592,5242880,150201780)])]
+theorem hPart : BoardPart Data.seeds hs := part_of_eq (gaps := [2098, 3, 3, 3, 3, 3, 3, 951, 229, 241]) (by decide +kernel)
+noncomputable def vs : Lines := [(4718592,[(7340032,9437184,41172740)]), (4718592,[(7340032,8912896,121383720)]), (4718592,[(7864320,8912896,70009680)]), (5242880,[(2621440,5242880,261455700)]), (5242880,[(3145728,5242880,203093500)]), (5242880,[(3670016,5242880,144503170)]), (5242880,[(4718592,5242880,1778444970)]), (5242880,[(5767168,67633152,36973840)]), (5242880,[(5767168,10485760,81349890)]), (5242880,[(6291456,10485760,115973330)]), (5242880,[(6815744,10485760,61875950)]), (5242880,[(6815744,8388608,134795030)])]
+theorem vPart : BoardPart Data.seeds vs := part_of_eq (gaps := [1904, 3, 3, 193, 3, 3, 7, 3, 1, 3, 3, 3]) (by decide +kernel)
+
+end SqPack.Funded.Tree.R19Flat.K_5_12_2.G0
+
+namespace SqPack.Funded.Tree.R19Flat.K_5_12_2.B0
+
+noncomputable def box : Box := ⟨2621440,3145728,6291456,6815744,524288,2097152⟩
+noncomputable def cert : PieceCert := ⟨[0, 0, 0, 0, 0, 0, 0, 0, 0, 0],[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],"TLL"⟩
+theorem ok : flatPassed G0.hs G0.vs cert box = true := by decide +kernel
+theorem good : RootGood box := flatPassed_good G0.hPart G0.vPart cert box ok
+
+#print axioms good
+
+end SqPack.Funded.Tree.R19Flat.K_5_12_2.B0

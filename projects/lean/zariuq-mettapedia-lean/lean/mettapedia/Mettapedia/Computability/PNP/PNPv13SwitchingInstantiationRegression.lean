@@ -1,0 +1,15 @@
+module
+
+public import Mettapedia.Computability.PNP.PNPv13SwitchingInstantiationRegressionPrefixConcrete
+public import Mettapedia.Computability.PNP.PNPv13SwitchingInstantiationRegressionFieldPrefix
+public import Mettapedia.Computability.PNP.PNPv13SwitchingInstantiationRegressionFieldedSwitching
+public import Mettapedia.Computability.PNP.PNPv13SwitchingInstantiationRegressionAfterPrefix
+public import Mettapedia.Computability.PNP.PNPv13SwitchingInstantiationRegressionSequential
+public import Mettapedia.Computability.PNP.PNPv13SwitchingInstantiationRegressionBoolPair
+
+/-!
+# Regression checks for the PNP v13 switching instantiation interface
+
+Compatibility umbrella preserving the historical regression import path while
+the checks are factored into semantic regression layers.
+-/

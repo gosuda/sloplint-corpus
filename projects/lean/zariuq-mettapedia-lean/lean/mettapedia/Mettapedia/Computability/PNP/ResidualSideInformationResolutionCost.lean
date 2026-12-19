@@ -1,0 +1,19 @@
+module
+
+public import Mettapedia.Computability.PNP.ResidualSideInformationResolutionCostInvariantPerfect
+public import Mettapedia.Computability.PNP.ResidualSideInformationResolutionCostAdvantageVisiblePair
+public import Mettapedia.Computability.PNP.ResidualSideInformationResolutionCostBalancingCollapse
+public import Mettapedia.Computability.PNP.ResidualSideInformationResolutionCostWitnessesCore
+public import Mettapedia.Computability.PNP.ResidualSideInformationResolutionCostWitnessesNoVisiblePairBalancing
+public import Mettapedia.Computability.PNP.ResidualSideInformationResolutionCostWitnessesObstructionPackages
+public import Mettapedia.Computability.PNP.ResidualSideInformationResolutionCostSupportedPackagesCore
+public import Mettapedia.Computability.PNP.ResidualSideInformationResolutionCostSupportedPackagesNoVisiblePairBalancing
+public import Mettapedia.Computability.PNP.ResidualSideInformationResolutionCostExactSuccessPackages
+public import Mettapedia.Computability.PNP.ResidualSideInformationResolutionCostExactSuccessEquivalences
+
+/-!
+# P vs NP crux: residual side-information resolution-cost compatibility umbrella
+
+This module preserves the historical import path while the resolution-cost
+argument is factored into semantic layers.
+-/

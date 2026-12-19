@@ -1,0 +1,46 @@
+module
+
+public import Mettapedia.PLN.RuleFamilies.HigherOrder.PLNContextGuardBridge
+public import Mettapedia.PLN.RuleFamilies.HigherOrder.PLNGWASHigherOrderBridge
+public import Mettapedia.PLN.RuleFamilies.HigherOrder.PLNGuardedHigherOrderSemantics
+public import Mettapedia.PLN.RuleFamilies.HigherOrder.PLNHigherOrderCalibrationContracts
+public import Mettapedia.PLN.RuleFamilies.HigherOrder.PLNHigherOrderCertifiedChainingRegression
+public import Mettapedia.PLN.RuleFamilies.HigherOrder.PLNHigherOrderCertifiedEstimates
+public import Mettapedia.PLN.RuleFamilies.HigherOrder.PLNHigherOrderChainBounds
+public import Mettapedia.PLN.RuleFamilies.HigherOrder.PLNHigherOrderChainingRegression
+public import Mettapedia.PLN.RuleFamilies.HigherOrder.PLNHigherOrderChainingTheorems
+public import Mettapedia.PLN.RuleFamilies.HigherOrder.PLNHigherOrderDecisionTheorems
+public import Mettapedia.PLN.RuleFamilies.HigherOrder.PLNHigherOrderIndependentChainBounds
+public import Mettapedia.PLN.RuleFamilies.HigherOrder.PLNHigherOrderInformationSets
+public import Mettapedia.PLN.RuleFamilies.HigherOrder.PLNHigherOrderNoGoBridge
+public import Mettapedia.PLN.RuleFamilies.HigherOrder.PLNHigherOrderPosteriorUpdate
+public import Mettapedia.PLN.RuleFamilies.HigherOrder.PLNHigherOrderVOITheorems
+public import Mettapedia.PLN.RuleFamilies.HigherOrder.PLNHigherOrderVarianceUpdate
+public import Mettapedia.PLN.RuleFamilies.HigherOrder.PLNMixedModeChainComposition
+public import Mettapedia.PLN.RuleFamilies.HigherOrder.PLNProbGuardedAdmissibility
+public import Mettapedia.PLN.RuleFamilies.HigherOrder.PLNProbGuardedAdmissibilityDemo
+public import Mettapedia.PLN.RuleFamilies.HigherOrder.PLNProbGuardedAdmissibilityRegression
+public import Mettapedia.PLN.RuleFamilies.HigherOrder.PLNProbHOLPlannerBridge
+public import Mettapedia.PLN.RuleFamilies.HigherOrder.PLNProbHOLPlannerBridgeRegression
+public import Mettapedia.PLN.RuleFamilies.HigherOrder.PLNProofCarryingContractionDemo
+public import Mettapedia.PLN.RuleFamilies.HigherOrder.PLNRegimeMixtureBenchmarkBridge
+public import Mettapedia.PLN.RuleFamilies.HigherOrder.PLNRegimeMixtureRegression
+public import Mettapedia.PLN.RuleFamilies.HigherOrder.PLNRegimeMixtureTheorems
+public import Mettapedia.PLN.RuleFamilies.HigherOrder.PLNRegimeUnderdetermination
+public import Mettapedia.PLN.RuleFamilies.HigherOrder.PLNTopologyCPTNoGo
+public import Mettapedia.PLN.RuleFamilies.HigherOrder.PLNUntrustedOracleAdapterRegression
+public import Mettapedia.PLN.RuleFamilies.HigherOrder.PLNUntrustedOracleAdapters
+public import Mettapedia.PLN.RuleFamilies.HigherOrder.PLNVarianceChainNoGo
+public import Mettapedia.PLN.RuleFamilies.HigherOrder.PLNWorldModelRegimeAdmissibility
+public import Mettapedia.PLN.RuleFamilies.HigherOrder.PLNWorldModelRegimeAdmissibilityRegression
+public import Mettapedia.PLN.RuleFamilies.HigherOrder.Reduction
+
+/-!
+# Higher-order PLN rule-family interfaces
+
+Higher-order PLN chaining, certification, decision, value-of-information, and
+variance/posterior update interfaces, together with their guarded admissibility,
+planner-shadow, regime-mixture, and no-go support interfaces.
+-/
+
+@[expose] public section

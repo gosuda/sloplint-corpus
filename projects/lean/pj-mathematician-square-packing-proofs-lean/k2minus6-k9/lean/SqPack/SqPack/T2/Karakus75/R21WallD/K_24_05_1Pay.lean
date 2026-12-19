@@ -1,0 +1,7 @@
+import SqPack.T2.Karakus75.R21WallD.K_24_05_1
+import SqPack.T2.Karakus75.R20WallCharge
+
+namespace SqPack.T2.Karakus75.R21WallD.K_24_05_1Pay
+theorem paid : R20WallCharge.Fits 1999771417 K_24_05_1.key := R20WallCharge.root 1999771417 K_24_05_1.key ⟨10,16,24,25,5,6,1,2⟩ K_24_05_1.State.seeds K_24_05_1.State.images (by decide +kernel) K_24_05_1.paid
+#print axioms paid
+end SqPack.T2.Karakus75.R21WallD.K_24_05_1Pay
