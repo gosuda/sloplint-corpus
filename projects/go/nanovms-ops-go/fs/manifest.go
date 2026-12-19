@@ -1,0 +1,496 @@
+package fs
+
+import (
+	"fmt"
+	"os"
+	"path"
+	"path/filepath"
+	"reflect"
+	"strings"
+)
+
+// link refers to a link filetype
+type link struct {
+	path string
+}
+
+// ManifestNetworkConfig has network configuration to set static IP
+type ManifestNetworkConfig struct {
+	IP      string
+	IPv6    string
+	Gateway string
+	NetMask string
+}
+
+// Manifest represent the filesystem.
+type Manifest struct {
+	root        map[string]any // root fs
+	boot        map[string]any // boot fs
+	targetRoot  string
+	klibHostDir string
+}
+
+// NewManifest init
+func NewManifest(targetRoot string) *Manifest {
+	m := &Manifest{
+		root:       mkFS(),
+		targetRoot: targetRoot,
+	}
+	m.root["arguments"] = make([]string, 0)
+	m.root["environment"] = make(map[string]any)
+	return m
+}
+
+// AddNetworkConfig adds network configuration
+func (m *Manifest) AddNetworkConfig(networkConfig *ManifestNetworkConfig) {
+	m.root["ipaddr"] = networkConfig.IP
+	m.root["netmask"] = networkConfig.NetMask
+	m.root["gateway"] = networkConfig.Gateway
+	m.root["ip6addr"] = networkConfig.IPv6
+}
+
+// b7 = 183 = arm; 3e = 62 = x86
+func archCheck(imgpath string) (string, error) {
+	f, err := os.Open(imgpath)
+	if err != nil {
+		fmt.Printf("archCheck open error: %s", err)
+		return "", err
+	}
+	defer f.Close()
+
+	h := make([]byte, 19)
+	_, err = f.Read(h)
+	if err != nil {
+		fmt.Printf("archCheck read error: %s", err)
+		return "", err
+	}
+	if h[18] == 183 {
+		return "arm", nil
+	}
+
+	return "amd64", nil
+}
+
+// AddUserProgram adds user program
+func (m *Manifest) AddUserProgram(imgpath string, arm bool) (err error) {
+	parts := strings.Split(imgpath, "/")
+	if parts[0] == "." {
+		parts = parts[1:]
+	}
+	program := path.Join("/", path.Join(parts...))
+
+	if filepath.IsAbs(imgpath) {
+		imgpath = filepath.Join(m.targetRoot, imgpath)
+	}
+
+	a, err := archCheck(imgpath)
+	if err != nil {
+		return err
+	}
+	if arm && a != "arm" || !arm && a == "arm" {
+		return fmt.Errorf("you are trying to mix %q [%s] with the wrong kernel, try re-creating the image with --arch=", imgpath, a)
+	}
+
+	err = m.AddFile(program, imgpath)
+	if err != nil {
+		return
+	}
+
+	m.SetProgram(program)
+
+	return
+}
+
+// SetProgram sets user program
+func (m *Manifest) SetProgram(program string) {
+	m.root["program"] = program
+}
+
+// SetKlibDir sets the host directory where kernel libs are located
+func (m *Manifest) SetKlibDir(dir string) {
+	m.klibHostDir = dir
+}
+
+// AddMount adds mount
+func (m *Manifest) AddMount(label, path string) {
+	dir := strings.TrimPrefix(path, "/")
+	dirparts := strings.Split(dir, ":")
+	mkDirPath(m.rootDir(), dirparts[0])
+	if m.root["mounts"] == nil {
+		m.root["mounts"] = make(map[string]any)
+	}
+	mounts := m.root["mounts"].(map[string]any)
+	mounts[label] = path
+}
+
+// AddEnvironmentVariable adds environment variables
+func (m *Manifest) AddEnvironmentVariable(name string, value string) {
+	env := m.root["environment"].(map[string]any)
+	env[name] = value
+}
+
+func (m *Manifest) hasklib(klibs []string, klib string) bool {
+	for k := 0; k < len(klibs); k++ {
+		if klibs[k] == klib {
+			return true
+		}
+	}
+
+	return false
+}
+
+// AddKlibs append klibs to manifest file if they don't exist
+func (m *Manifest) AddKlibs(klibs []string) {
+	if len(klibs) == 0 {
+		return
+	}
+	if m.boot == nil {
+		m.boot = mkFS()
+	}
+	klibDir := mkDir(m.bootDir(), "klib")
+	hostDir := m.klibHostDir
+
+	if m.hasklib(klibs, "cloud_init") && !m.hasklib(klibs, "tls") {
+		klibs = append(klibs, "tls")
+	}
+
+	for _, klib := range klibs {
+		klibPath := hostDir + "/" + klib
+		if _, err := os.Stat(klibPath); !os.IsNotExist(err) {
+			m.AddFileTo(klibDir, klib, klibPath)
+		} else {
+			fmt.Printf("Klib %q not found in directory %q\n", klib, hostDir)
+		}
+	}
+	m.root["klibs"] = "bootfs"
+}
+
+// AddArgument add commandline arguments to
+// user program
+func (m *Manifest) AddArgument(arg string) {
+	args := m.root["arguments"].([]string)
+	m.root["arguments"] = append(args, arg)
+}
+
+// AddDebugFlag enables debug flags
+func (m *Manifest) AddDebugFlag(name string, value rune) {
+	m.root[name] = string(value)
+}
+
+// AddNoTrace enables debug flags
+func (m *Manifest) AddNoTrace(name string) {
+	if m.root["notrace"] == nil {
+		m.root["notrace"] = make([]string, 0)
+	}
+	notrace := m.root["notrace"].([]string)
+	m.root["notrace"] = append(notrace, name)
+}
+
+// AddKernel the kernel to use
+func (m *Manifest) AddKernel(path string) {
+	if m.boot == nil {
+		m.boot = mkFS()
+	}
+	err := m.AddFileTo(m.bootDir(), "kernel", path)
+	if err != nil {
+		fmt.Println(err)
+	}
+}
+
+func resetPath(opath string) {
+	if err := os.Chdir(opath); err != nil {
+		fmt.Println(err)
+	}
+}
+
+// AddDirectory adds all files in dir to image
+//
+// If insidepkg is not set then strip path prefix
+// opath is currently passed in only because of this chdir call which
+// gets cleaned up afterwards; should look at removing that in the
+// future.
+func (m *Manifest) AddDirectory(dir string, workDir string, opath string, insidepkg bool) error {
+	// if we can just nuke this we should; calling AddDirectory multiple
+	// times w/a mix of abs/relative blows things up
+	if err := os.Chdir(workDir); err != nil {
+		return err
+	}
+	defer resetPath(opath)
+
+	err := filepath.Walk(dir, func(hostpath string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+
+		// if the path is relative then root it to image path
+		var vmpath string
+		vmpath = hostpath
+		if insidepkg {
+			s := strings.Split(vmpath, "sysroot/")
+			vmpath = s[1]
+		}
+
+		if (info.Mode() & os.ModeSymlink) != 0 {
+			info, err = os.Stat(hostpath)
+			if err != nil {
+				fmt.Printf("warning: %v\n", err)
+				// ignore invalid symlinks
+				return nil
+			}
+
+			// add link and continue on
+			err = m.AddLink(vmpath, hostpath)
+			if err != nil {
+				return err
+			}
+
+			return nil
+		}
+
+		if info.IsDir() {
+			parts := strings.FieldsFunc(vmpath, func(c rune) bool { return c == '/' })
+			node := m.rootDir()
+			for i := 0; i < len(parts); i++ {
+				if _, ok := node[parts[i]]; !ok {
+					node[parts[i]] = make(map[string]any)
+				}
+				if reflect.TypeOf(node[parts[i]]).Kind() == reflect.String {
+					return fmt.Errorf("directory %q is conflicting with an existing file", hostpath)
+				}
+				node = node[parts[i]].(map[string]any)
+			}
+		} else {
+			err = m.AddFile(vmpath, hostpath)
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+
+	})
+	return err
+}
+
+// AddRelativeDirectory adds all files in dir to image
+func (m *Manifest) AddRelativeDirectory(src string) error {
+	err := filepath.Walk(src, func(hostpath string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+
+		vmpath := "/" + strings.TrimPrefix(hostpath, src)
+
+		if (info.Mode() & os.ModeSymlink) != 0 {
+			info, err = os.Stat(hostpath)
+			if err != nil {
+				fmt.Printf("warning: %v\n", err)
+				// ignore invalid symlinks
+				return nil
+			}
+
+			// add link and continue on
+			err = m.AddLink(vmpath, hostpath)
+			if err != nil {
+				return err
+			}
+
+			return nil
+		}
+
+		if info.IsDir() {
+			parts := strings.FieldsFunc(vmpath, func(c rune) bool { return c == '/' })
+			node := m.rootDir()
+			for i := 0; i < len(parts); i++ {
+				if _, ok := node[parts[i]]; !ok {
+					node[parts[i]] = make(map[string]any)
+				}
+				if reflect.TypeOf(node[parts[i]]).Kind() == reflect.String {
+					return fmt.Errorf("directory %q is conflicting with an existing file", hostpath)
+				}
+				node = node[parts[i]].(map[string]any)
+			}
+		} else {
+			err = m.AddFile(vmpath, hostpath)
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	return err
+}
+
+// FileExists checks if file is present at path in manifest
+func (m *Manifest) FileExists(filepath string) bool {
+	parts := strings.FieldsFunc(filepath, func(c rune) bool { return c == '/' })
+	node := m.rootDir()
+	for i := 0; i < len(parts)-1; i++ {
+		if _, ok := node[parts[i]]; !ok {
+			return false
+		}
+		node = node[parts[i]].(map[string]any)
+	}
+	pathtest := node[parts[len(parts)-1]]
+	if pathtest != nil && reflect.TypeOf(pathtest).Kind() == reflect.String {
+		return true
+	}
+	return false
+}
+
+// AddLink to add a file to manifest
+func (m *Manifest) AddLink(filepath string, hostpath string) error {
+	parts := strings.FieldsFunc(filepath, func(c rune) bool { return c == '/' })
+	node := m.rootDir()
+
+	for i := 0; i < len(parts)-1; i++ {
+		if _, ok := node[parts[i]]; !ok {
+			node[parts[i]] = make(map[string]any)
+		}
+		node = node[parts[i]].(map[string]any)
+	}
+
+	pathtest := node[parts[len(parts)-1]]
+	if pathtest != nil && reflect.TypeOf(pathtest).Kind() != reflect.String {
+		fmt.Printf("warning: file %q overriding an existing directory\n", filepath)
+	}
+
+	if pathtest != nil && reflect.TypeOf(pathtest).Kind() == reflect.String && node[parts[len(parts)-1]] != hostpath {
+		fmt.Printf("warning: overwriting existing file %q hostpath old: %q new: %q\n", filepath, node[parts[len(parts)-1]], hostpath)
+	}
+
+	_, err := LookupFile(m.targetRoot, hostpath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return fmt.Errorf("file %q is missing: %w", hostpath, err)
+		}
+		return err
+	}
+
+	s, err := os.Readlink(hostpath)
+	if err != nil {
+		return fmt.Errorf("bad link: %w", err)
+	}
+
+	node[parts[len(parts)-1]] = link{path: s}
+	return nil
+}
+
+// AddFile to add a file to manifest
+func (m *Manifest) AddFile(filepath string, hostpath string) error {
+	return m.AddFileTo(m.rootDir(), filepath, hostpath)
+}
+
+// AddFileTo adds a file to a given directory
+func (m *Manifest) AddFileTo(dir map[string]any, filepath string, hostpath string) error {
+	parts := strings.FieldsFunc(filepath, func(c rune) bool { return c == '/' })
+	node := dir
+
+	for i := 0; i < len(parts)-1; i++ {
+		if _, ok := node[parts[i]]; !ok {
+			node[parts[i]] = make(map[string]any)
+		}
+		node = node[parts[i]].(map[string]any)
+	}
+
+	pathtest := node[parts[len(parts)-1]]
+	if pathtest != nil && reflect.TypeOf(pathtest).Kind() != reflect.String {
+		fmt.Printf("warning: file %q overriding an existing directory", filepath)
+	}
+
+	if pathtest != nil && reflect.TypeOf(pathtest).Kind() == reflect.String && pathtest != hostpath {
+		fmt.Printf("warning: overwriting existing file %q hostpath old: %s new: %q\n", filepath, pathtest, hostpath)
+	}
+
+	_, err := LookupFile(m.targetRoot, hostpath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return fmt.Errorf("file %q is missing: %v", hostpath, err)
+		}
+		return err
+	}
+
+	node[parts[len(parts)-1]] = hostpath
+	return nil
+}
+
+// AddPassthrough to add key, value directly to manifest
+func (m *Manifest) AddPassthrough(key string, value any) {
+	m.root[key] = value
+}
+
+func (m *Manifest) finalize() {
+}
+
+func (m *Manifest) bootDir() map[string]any {
+	return getRootDir(m.boot)
+}
+
+func (m *Manifest) rootDir() map[string]any {
+	return getRootDir(m.root)
+}
+
+// LookupFile look up file path in target root directory
+func LookupFile(targetRoot string, path string) (string, error) {
+	if targetRoot != "" {
+		var targetPath string
+		currentPath := path
+		for {
+			targetPath = filepath.Join(targetRoot, currentPath)
+			fi, err := os.Lstat(targetPath)
+			if err != nil {
+				if !os.IsNotExist(err) {
+					return path, err
+				}
+				// lookup on host
+				break
+			}
+
+			if fi.Mode()&os.ModeSymlink == 0 {
+				// not a symlink found in target root
+				return targetPath, nil
+			}
+
+			currentPath, err = os.Readlink(targetPath)
+			if err != nil {
+				return path, err
+			}
+
+			if currentPath[0] != '/' {
+				// relative symlinks are ok
+				path = targetPath
+				break
+			}
+
+			// absolute symlinks need to be resolved again
+		}
+	}
+
+	_, err := os.Stat(path)
+
+	return path, err
+}
+
+func mkDir(parent map[string]any, dir string) map[string]any {
+	subDir := parent[dir]
+	if subDir != nil {
+		return subDir.(map[string]any)
+	}
+	newDir := make(map[string]any)
+	parent[dir] = newDir
+	return newDir
+}
+
+// MkdirPath is mkDirPath() using root directory as parent
+func (m *Manifest) MkdirPath(path string) {
+	mkDirPath(m.rootDir(), path)
+}
+
+func mkDirPath(parent map[string]any, path string) map[string]any {
+	parts := strings.Split(path, "/")
+	for _, element := range parts {
+		if element != "" {
+			parent = mkDir(parent, element)
+		}
+	}
+	return parent
+}

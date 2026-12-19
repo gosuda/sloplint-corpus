@@ -1,0 +1,257 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path"
+	"slices"
+	"strings"
+	"time"
+
+	authpkg "github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/auth"
+	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/service"
+)
+
+func (h *CoordinationHandler) completionOperationState(ctx context.Context, e coordinationEvent) (string, error) {
+	key := canonicalNativeLedgerKey([]string{h.deps.Namespace, "worker", e.RecipientName, "task", e.StorageTeam, e.MainTaskID})
+	data, err := h.deps.OSS.GetObject(ctx, key)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	var operation canonicalNativeOperation
+	if err := json.Unmarshal(data, &operation); err != nil {
+		return "", err
+	}
+	if operation.Action == "complete" && operation.TaskID == e.MainTaskID && operation.Team == e.StorageTeam {
+		return operation.State, nil
+	}
+	return "", nil
+}
+
+// Use the exact attempt's durable execution record. Silence or elapsed time
+// alone cannot end an active phase or justify a retry.
+func (h *CoordinationHandler) recoverUnfinishedPhase(ctx context.Context, d *coordinationDelivery, e coordinationEvent) {
+	now := time.Now().UTC()
+	if e.Protocol != "task/v1" || !supportsInternalTaskWake(e.RecipientRuntime) || d.NativeStart == nil ||
+		now.Before(d.CompletionCheckAt) || !strings.HasPrefix(d.MatrixEventID, "$") || d.NativeID != "matrix:"+d.MatrixEventID || slices.Contains(d.PreviousNativeIDs, d.NativeID) {
+		return
+	}
+	d.CompletionCheckAt = now.Add(time.Minute)
+	worker, err := h.worker(ctx, e.RecipientName)
+	if err != nil {
+		return
+	}
+	store := service.WorkerMatrixStore{Storage: h.deps.OSS}
+	input, err := store.Input(ctx, worker.Spec.EffectiveWorkerName(worker.Name), service.WorkerMatrixEventKey(e.RoomID, d.MatrixEventID))
+	if err != nil {
+		return
+	}
+	var run taskExecution
+	if json.Unmarshal(input.Execution, &run) != nil ||
+		run.InstanceID != d.NativeStart.InstanceID || run.ProcessID != d.NativeStart.ProcessID || run.Runtime != d.NativeStart.Runtime {
+		return
+	}
+	cp := run.Checkpoint
+	if e.Kind == "handoff" && run.State == "failed" && run.RecoveryFailures > maxMatrixExecutionRetries {
+		d.Status = "failed"
+		d.Error = "队长启动任务失败，已耗尽执行重试。"
+		// A saved checkpoint may include a tool call with an unconfirmed
+		// outcome. Only reopen a single initial handoff with no checkpoint.
+		d.HandoffRetryable = len(e.Tasks) == 1 && cp == nil
+		if !d.HandoffRetryable {
+			d.Error += "请先核验已有的任务操作。"
+		}
+		return
+	}
+	if run.State != "active" && run.State != "completed" {
+		return
+	}
+	if cp == nil || cp.Delivery != "delivered" || cp.Result == nil || !strings.HasPrefix(cp.ReplyEvent, "$") || len(cp.RemainingSteps) > 0 || unresolvedOperation(cp) {
+		return
+	}
+	saved, err := time.Parse(time.RFC3339Nano, cp.SavedAt)
+	if err != nil {
+		return
+	}
+	if due := saved.Add(time.Minute); now.Before(due) {
+		d.CompletionCheckAt = due
+		return
+	}
+	if pending, err := h.coordinationPhasePending(ctx, d.Event); err == nil && pending {
+		d.queueNativeRetry()
+	}
+}
+
+// retryAfterNativeFailure is called only after the framework has ended a turn
+// with a retryable Task-tool error. Polling an unfinished task is not this fact.
+// The caller must persist the changed delivery with its original CAS condition.
+func (h *CoordinationHandler) retryAfterNativeFailure(ctx context.Context, d *coordinationDelivery, nativeID string) (bool, error) {
+	if d.Event.Protocol != "task/v1" || d.Transport != "matrix" ||
+		(d.Event.Kind != "handoff" && d.Event.Kind != "task_submitted" && d.Event.Kind != "main_task_ready") {
+		return false, fmt.Errorf("event does not support coordination-phase recovery")
+	}
+	if slices.Contains(d.PreviousNativeIDs, nativeID) {
+		return true, nil // A lost response must not restart a newer attempt.
+	}
+	if nativeID == "" || nativeID != d.NativeID {
+		return false, fmt.Errorf("native delivery attempt changed")
+	}
+	pending, err := h.coordinationPhasePending(ctx, d.Event)
+	if err != nil || !pending {
+		return false, err
+	}
+	return d.queueNativeRetry(), nil
+}
+
+func (d *coordinationDelivery) queueNativeRetry() bool {
+	if d.Replays >= maxMatrixExecutionRetries {
+		d.Status = "failed"
+		d.Error = "处理失败：多次尝试后仍未完成，已停止重试。"
+		d.NativeStart = nil
+		d.NextAttempt = time.Time{}
+		return false
+	}
+	d.queueNextNativeAttempt()
+	return true
+}
+
+func (d *coordinationDelivery) queueNextNativeAttempt() {
+	d.PreviousNativeIDs = append(d.PreviousNativeIDs, d.NativeID)
+	d.NativeID, d.MatrixEventID, d.Error = "", "", ""
+	d.NativeStart = nil
+	d.Status = "queued"
+	d.HandoffCheckAt = time.Time{}
+	d.CompletionCheckAt = time.Time{}
+	d.Replays++
+	d.HandoffRetryable = false
+	d.NextAttempt = time.Now().UTC().Add(2 * time.Second)
+}
+
+// Allow a cold consumer to finish its initial sync. This is a receipt
+// deadline, never a deadline on a Leader's planning turn.
+const handoffReceiptTimeout = 2 * time.Minute
+
+func (h *CoordinationHandler) recoverMissingHandoff(ctx context.Context, d *coordinationDelivery, e coordinationEvent) {
+	if d.NativeStart != nil || !supportsInternalTaskWake(e.RecipientRuntime) {
+		return
+	}
+	now := time.Now().UTC()
+	if d.HandoffCheckAt.IsZero() {
+		// Older receipts have no send timestamp. Give them a full interval.
+		d.HandoffCheckAt = now.Add(handoffReceiptTimeout)
+		return
+	}
+	if now.Before(d.HandoffCheckAt) {
+		return
+	}
+	eventID, ok := strings.CutPrefix(d.NativeID, "matrix:")
+	if !ok || !strings.HasPrefix(eventID, "$") {
+		return
+	}
+	worker, err := h.worker(ctx, e.RecipientName)
+	if err != nil {
+		d.Error = "handoff recipient unavailable"
+		return
+	}
+	store := service.WorkerMatrixStore{Storage: h.deps.OSS}
+	input, err := store.Input(ctx, worker.Spec.EffectiveWorkerName(worker.Name), service.WorkerMatrixEventKey(e.RoomID, eventID))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		d.Error = "handoff inbox unavailable"
+		return
+	}
+	if input != nil && input.Intent != "context" {
+		// A durable input can still be waiting behind another turn.
+		d.HandoffCheckAt = now.Add(handoffReceiptTimeout)
+		return
+	}
+	// The outbox CAS fences a concurrent NativePhase begin on this receipt.
+	d.queueNativeRetry()
+}
+
+func (h *CoordinationHandler) coordinationPhasePending(ctx context.Context, event coordinationEvent) (bool, error) {
+	e, err := h.resolve(ctx, event, &authpkg.CallerIdentity{
+		Role: event.ActorRole, Username: event.ActorName, Team: event.Team,
+	})
+	if errors.Is(err, errCoordinationRejected) {
+		return false, nil // Cancellation/reassignment invalidates the old work.
+	}
+	if err != nil {
+		return false, err
+	}
+	if e.Recipient != event.Recipient {
+		return false, nil
+	}
+	main, task, err := h.state(ctx, e)
+	if err != nil {
+		return false, err
+	}
+	pending := false
+	switch e.Kind {
+	case "handoff":
+		pending, err = h.handoffNeedsPlan(ctx, e)
+		if err != nil {
+			return false, err
+		}
+	case "task_submitted":
+		state := coordinationString(main, "status")
+		pending = state != "cancelled" && state != "completed" && state != "blocked" &&
+			coordinationString(task, "status") == "submitted" && coordinationString(task, "submission_id") == e.SubmissionID
+	case "main_task_ready":
+		state := coordinationString(main, "status")
+		pending = (state == "in_progress" || state == "submitted") && coordinationReady(main)
+	}
+	return pending, nil
+}
+
+func (h *CoordinationHandler) handoffNeedsPlan(ctx context.Context, e coordinationEvent) (bool, error) {
+	ids, err := h.handoffPendingTaskIDs(ctx, e)
+	return len(ids) > 0, err
+}
+
+func (h *CoordinationHandler) handoffPendingTaskIDs(ctx context.Context, e coordinationEvent) ([]string, error) {
+	var pending []string
+	for _, request := range e.Tasks {
+		current, err := h.read(ctx, path.Join("teams", e.StorageTeam, "shared/tasks", request.TaskID, "meta.json"))
+		if err != nil {
+			return nil, err
+		}
+		state := coordinationString(current, "status")
+		if current["task_plan"] == nil && state != "cancelled" && state != "completed" && state != "blocked" {
+			pending = append(pending, request.TaskID)
+		}
+	}
+	return pending, nil
+}
+
+func (d coordinationDelivery) matrixTransactionID() string {
+	if d.Replays > 0 {
+		return fmt.Sprintf("%s-retry-%d", d.Event.ID, d.Replays)
+	}
+	return d.Event.ID
+}
+
+func (h *CoordinationHandler) recoverChangedNativeStart(ctx context.Context, d *coordinationDelivery) (bool, error) {
+	if d.NativeStart == nil || d.NativeID == "" {
+		return false, nil
+	}
+	worker, err := h.worker(ctx, d.Event.RecipientName)
+	if err != nil {
+		return false, err
+	}
+	store := service.WorkerMatrixStore{Storage: h.deps.OSS}
+	state, _, err := store.Load(ctx, worker.Spec.EffectiveWorkerName(worker.Name))
+	if err != nil {
+		return false, err
+	}
+	if state.ActiveStart.InstanceID == "" || state.ActiveStart.ProcessID == "" || state.ActiveStart == *d.NativeStart {
+		return false, nil
+	}
+	queued, err := h.retryAfterNativeFailure(ctx, d, d.NativeID)
+	return queued || d.Status == "failed", err
+}

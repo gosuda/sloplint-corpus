@@ -1,0 +1,206 @@
+package providers
+
+import (
+	"fmt"
+	"net/url"
+	"regexp"
+	"strings"
+	"sync"
+
+	dnsv2 "codeberg.org/miekg/dns"
+	"github.com/DNSControl/dnscontrol/v5/pkg/privatetypes"
+)
+
+type typeSelector struct {
+	source   string
+	name     string
+	pattern  *regexp.Regexp
+	priority int
+	note     DocumentationNote
+}
+
+func (d *Definition) compileTypeSelectors() error {
+	selectors := d.SupportedTypes
+	if selectors == nil {
+		selectors = []string{"Basic8"}
+	}
+	for _, source := range selectors {
+		name, status, suffixed := strings.Cut(source, ":")
+		name = strings.ToUpper(name)
+		s := typeSelector{source: source, name: name, priority: 3, note: DocumentationNote{HasFeature: true}}
+		if name == "" || strings.Trim(name, "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_*") != "" {
+			return fmt.Errorf("provider %q: malformed SupportedTypes selector %q", d.TypeName, source)
+		}
+		if suffixed {
+			var reason string
+			var hasReason bool
+			status, reason, hasReason = strings.Cut(status, ":")
+			if hasReason {
+				if i := strings.LastIndex(reason, ": http"); i >= 0 && strings.LastIndexByte(reason, ' ') == i+1 {
+					link := reason[i+2:]
+					parsed, err := url.Parse(link)
+					if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+						return fmt.Errorf("provider %q: invalid SupportedTypes URL in %q", d.TypeName, source)
+					}
+					s.note.Link = link
+					reason = reason[:i]
+				}
+				s.note.Comment = strings.TrimSpace(reason)
+				if s.note.Comment == "" {
+					return fmt.Errorf("provider %q: empty SupportedTypes reason in %q", d.TypeName, source)
+				}
+			}
+			switch status {
+			case "Can":
+			case "Cannot":
+				s.note.HasFeature = false
+			case "Unimplemented":
+				s.note.HasFeature, s.note.Unimplemented = false, true
+			default:
+				return fmt.Errorf("provider %q: invalid SupportedTypes status in %q", d.TypeName, source)
+			}
+		}
+		switch {
+		case name == "BASIC8" || name == "RFC":
+			if suffixed {
+				return fmt.Errorf("provider %q: category %q cannot have a status suffix", d.TypeName, source)
+			}
+		case strings.Contains(name, "*"):
+			// Only '*' is special: it matches zero or more characters in a
+			// whole type name. Other glob syntax is intentionally rejected.
+			s.pattern = regexp.MustCompile("^" + strings.ReplaceAll(regexp.QuoteMeta(name), `\*`, ".*") + "$")
+			if suffixed {
+				s.priority = 2
+			}
+		default:
+			s.priority = 1
+		}
+		d.typeSelectors = append(d.typeSelectors, s)
+	}
+	return nil
+}
+
+func (s typeSelector) matches(typ privatetypes.RecordType) bool {
+	switch s.name {
+	case "BASIC8":
+		switch typ.Name {
+		case "A", "AAAA", "CAA", "CNAME", "MX", "NS", "SRV", "TXT":
+			return true
+		}
+		return false
+	case "RFC":
+		return !typ.Pseudo
+	}
+	if s.pattern != nil {
+		return s.pattern.MatchString(typ.Name)
+	}
+	return s.name == typ.Name
+}
+
+func sameTypeStatus(a, b DocumentationNote) bool {
+	return a.HasFeature == b.HasFeature && a.Unimplemented == b.Unimplemented
+}
+
+func (d *Definition) resolveType(typ privatetypes.RecordType) (DocumentationNote, error) {
+	priority := 4
+	var result DocumentationNote
+	// Find the winning priority first. An exact declaration may resolve
+	// conflicts between lower-priority patterns, regardless of input order.
+	for _, s := range d.typeSelectors {
+		if s.priority < priority && s.matches(typ) {
+			priority = s.priority
+		}
+	}
+	var previous string
+	for _, s := range d.typeSelectors {
+		if s.priority != priority || !s.matches(typ) {
+			continue
+		}
+		if previous != "" && !sameTypeStatus(result, s.note) {
+			return DocumentationNote{}, fmt.Errorf("provider %q: conflicting SupportedTypes for %s: %q and %q", d.TypeName, typ.Name, previous, s.source)
+		}
+		previous, result = s.source, s.note
+	}
+	return result, nil
+}
+
+// RecordTypeSupport returns the effective status and annotation.
+// Unknown types are unsupported, including when '*' is declared.
+func (d *Definition) RecordTypeSupport(name string) DocumentationNote {
+	typ, ok := privatetypes.LookupRecordType(strings.ToUpper(name))
+	if !ok {
+		return DocumentationNote{}
+	}
+	note, err := d.resolveType(typ)
+	if err != nil {
+		panic(err) // Finalize detects conflicts before consumers read definitions.
+	}
+	return note
+}
+
+// RecordTypeSupported reports whether DNS provider type pType can serve a
+// record of type typeNum at label (a short name, "@" for the apex). Unknown
+// provider types (such as "-") are not checked and always report true.
+//
+// label only matters for DS records: a provider with CanUseDSForChildren but
+// without general DS support may publish DS records on delegated subdomains,
+// but not at the apex. For all other types label is ignored.
+func RecordTypeSupported(pType string, typeNum uint16, label string) bool {
+	def, ok := GetDefinition(pType)
+	if !ok {
+		return true
+	}
+	if name, ok := dnsv2.TypeToString[typeNum]; ok && def.RecordTypeSupport(name).HasFeature {
+		return true
+	}
+	return typeNum == dnsv2.TypeDS && label != "@" &&
+		def.CanUseDSForChildren != nil && def.CanUseDSForChildren.HasFeature
+}
+
+var (
+	finalizeMu           sync.Mutex
+	definitionGeneration uint64
+	finalizedGeneration  uint64
+	finalizedCatalog     uint64
+)
+
+// Finalize validates selectors against the complete record catalog. Call after
+// package registration and before concurrent reads. The _all package does this
+// at startup; accessors also ensure finalization for programs/tests importing
+// individual providers.
+//
+// Register and private-type registration invalidate the result. Tests adding
+// either must finish registration before reading again. Repeated calls without
+// registrations do not mutate definitions. Registration concurrent with reads
+// remains unsupported.
+func Finalize() error {
+	finalizeMu.Lock()
+	defer finalizeMu.Unlock()
+	catalogVersion := privatetypes.CatalogVersion()
+	if finalizedGeneration == definitionGeneration && finalizedCatalog == catalogVersion {
+		return nil
+	}
+	catalog := privatetypes.RecordTypes()
+	for _, d := range allDefinitions() {
+		for _, s := range d.typeSelectors {
+			if s.priority == 1 {
+				if _, ok := privatetypes.LookupRecordType(s.name); !ok {
+					return fmt.Errorf("provider %q: unknown record type in SupportedTypes selector %q", d.TypeName, s.source)
+				}
+			}
+		}
+		for _, typ := range catalog {
+			if _, err := d.resolveType(typ); err != nil {
+				return err
+			}
+		}
+	}
+	finalizedGeneration, finalizedCatalog = definitionGeneration, catalogVersion
+	return nil
+}
+
+func mustFinalize() {
+	if err := Finalize(); err != nil {
+		panic(err)
+	}
+}

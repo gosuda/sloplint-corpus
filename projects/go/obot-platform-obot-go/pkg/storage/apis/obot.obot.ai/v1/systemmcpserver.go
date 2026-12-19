@@ -1,0 +1,66 @@
+package v1
+
+import (
+	"github.com/obot-platform/obot/apiclient/types"
+	"github.com/obot-platform/obot/pkg/system"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+)
+
+var (
+	_ DeleteRefs = (*SystemMCPServer)(nil)
+)
+
+// +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
+
+type SystemMCPServer struct {
+	metav1.TypeMeta   `json:",inline"`
+	metav1.ObjectMeta `json:"metadata"`
+
+	Spec   SystemMCPServerSpec   `json:"spec"`
+	Status SystemMCPServerStatus `json:"status"`
+}
+
+type SystemMCPServerSpec struct {
+	// Manifest contains the server configuration
+	Manifest types.SystemMCPServerManifest `json:"manifest"`
+	// WebhookValidationName is the name of the associated MCPWebhookValidation resource
+	WebhookValidationName string `json:"webhookValidationName,omitempty"`
+}
+
+type SystemMCPServerStatus struct {
+	// DeploymentStatus indicates overall status (Available, Progressing, Unavailable, Needs Attention, Shutdown, Unknown)
+	DeploymentStatus string `json:"deploymentStatus,omitempty"`
+	// DeploymentAvailableReplicas is the number of available replicas
+	DeploymentAvailableReplicas *int32 `json:"deploymentAvailableReplicas,omitempty"`
+	// DeploymentReadyReplicas is the number of ready replicas
+	DeploymentReadyReplicas *int32 `json:"deploymentReadyReplicas,omitempty"`
+	// DeploymentReplicas is the desired number of replicas
+	DeploymentReplicas *int32 `json:"deploymentReplicas,omitempty"`
+	// DeploymentConditions contains deployment health conditions
+	DeploymentConditions []DeploymentCondition `json:"deploymentConditions,omitempty"`
+	// K8sSettingsHash contains the hash of K8s settings this was deployed with
+	K8sSettingsHash string `json:"k8sSettingsHash,omitempty"`
+}
+
+// +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
+
+type SystemMCPServerList struct {
+	metav1.TypeMeta `json:",inline"`
+	metav1.ListMeta `json:"metadata"`
+
+	Items []SystemMCPServer `json:"items"`
+}
+
+func (in *SystemMCPServer) ValidConnectURLs(base string) []string {
+	return []string{system.MCPConnectURL(base, in.Name)}
+}
+
+func (in *SystemMCPServer) DeleteRefs() []Ref {
+	if in.Spec.WebhookValidationName != "" {
+		return []Ref{{
+			ObjType: new(MCPWebhookValidation),
+			Name:    in.Spec.WebhookValidationName,
+		}}
+	}
+	return nil
+}

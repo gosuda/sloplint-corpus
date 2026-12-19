@@ -1,0 +1,182 @@
+/* Copyright 2025 Dnote Authors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package database
+
+import (
+	"fmt"
+	"io/fs"
+	"sort"
+	"strings"
+
+	"github.com/dnote/dnote/pkg/server/database/migrations"
+	"github.com/dnote/dnote/pkg/server/log"
+
+	"gorm.io/gorm"
+)
+
+type migrationFile struct {
+	filename string
+	version  int
+}
+
+// validateMigrationFilename checks if filename follows format: NNN-description.sql
+func validateMigrationFilename(name string) error {
+	// Check .sql extension
+	if !strings.HasSuffix(name, ".sql") {
+		return fmt.Errorf("invalid migration filename: must end with .sql")
+	}
+
+	name = strings.TrimSuffix(name, ".sql")
+	parts := strings.SplitN(name, "-", 2)
+	if len(parts) != 2 {
+		return fmt.Errorf("invalid migration filename: must be NNN-description.sql")
+	}
+
+	version, description := parts[0], parts[1]
+
+	// Validate version is 3 digits
+	if len(version) != 3 {
+		return fmt.Errorf("invalid migration filename: version must be 3 digits, got %s", version)
+	}
+	for _, c := range version {
+		if c < '0' || c > '9' {
+			return fmt.Errorf("invalid migration filename: version must be numeric, got %s", version)
+		}
+	}
+
+	// Validate description is not empty
+	if description == "" {
+		return fmt.Errorf("invalid migration filename: description is required")
+	}
+
+	return nil
+}
+
+// Migrate runs the migrations using the embedded migration files
+func Migrate(db *gorm.DB) error {
+	return migrate(db, migrations.Files)
+}
+
+// getMigrationFiles reads, validates, and sorts migration files
+func getMigrationFiles(fsys fs.FS) ([]migrationFile, error) {
+	entries, err := fs.ReadDir(fsys, ".")
+	if err != nil {
+		return nil, fmt.Errorf("reading migration directory: %w", err)
+	}
+
+	var migrations []migrationFile
+	seen := make(map[int]string)
+	for _, e := range entries {
+		name := e.Name()
+
+		if err := validateMigrationFilename(name); err != nil {
+			return nil, err
+		}
+
+		// Parse version
+		var v int
+		fmt.Sscanf(name, "%d", &v)
+
+		// Check for duplicate version numbers
+		if existing, found := seen[v]; found {
+			return nil, fmt.Errorf("duplicate migration version %d: %s and %s", v, existing, name)
+		}
+		seen[v] = name
+
+		migrations = append(migrations, migrationFile{
+			filename: name,
+			version:  v,
+		})
+	}
+
+	// Sort by version
+	sort.Slice(migrations, func(i, j int) bool {
+		return migrations[i].version < migrations[j].version
+	})
+
+	return migrations, nil
+}
+
+// migrate runs migrations from the provided filesystem
+func migrate(db *gorm.DB, fsys fs.FS) error {
+	if err := db.Exec(`
+			CREATE TABLE IF NOT EXISTS schema_migrations (
+					version INTEGER PRIMARY KEY,
+					applied_at DATETIME DEFAULT CURRENT_TIMESTAMP
+			)
+	`).Error; err != nil {
+		return fmt.Errorf("initializing migration table: %w", err)
+	}
+
+	// Get current version
+	var version int
+	if err := db.Raw("SELECT COALESCE(MAX(version), 0) FROM schema_migrations").Scan(&version).Error; err != nil {
+		return fmt.Errorf("reading current version: %w", err)
+	}
+
+	// Read and validate migration files
+	migrations, err := getMigrationFiles(fsys)
+	if err != nil {
+		return err
+	}
+
+	var filenames []string
+	for _, m := range migrations {
+		filenames = append(filenames, m.filename)
+	}
+
+	log.WithFields(log.Fields{
+		"version": version,
+	}).Info("Database schema version.")
+
+	log.WithFields(log.Fields{
+		"files": filenames,
+	}).Debug("Database migration files.")
+
+	// Apply pending migrations
+	for _, m := range migrations {
+		if m.version <= version {
+			continue
+		}
+
+		log.WithFields(log.Fields{
+			"file": m.filename,
+		}).Info("Applying migration.")
+
+		sql, err := fs.ReadFile(fsys, m.filename)
+		if err != nil {
+			return fmt.Errorf("reading migration file %s: %w", m.filename, err)
+		}
+
+		if len(strings.TrimSpace(string(sql))) == 0 {
+			return fmt.Errorf("migration file %s is empty", m.filename)
+		}
+
+		if err := db.Exec(string(sql)).Error; err != nil {
+			return fmt.Errorf("migration %s failed: %w", m.filename, err)
+		}
+
+		if err := db.Exec("INSERT INTO schema_migrations (version) VALUES (?)", m.version).Error; err != nil {
+			return fmt.Errorf("recording migration %s: %w", m.filename, err)
+		}
+
+		log.WithFields(log.Fields{
+			"file": m.filename,
+		}).Info("Migrate success.")
+	}
+
+	return nil
+}

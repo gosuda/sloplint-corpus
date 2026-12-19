@@ -1,0 +1,309 @@
+// Copyright 2025 Supabase, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package command
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/multigres/multigres/go/cmd/pgctld/testutil"
+	"github.com/multigres/multigres/go/common/constants"
+	"github.com/multigres/multigres/go/services/pgctld"
+)
+
+func TestPgIsReadyTimeoutSecs(t *testing.T) {
+	tests := []struct {
+		name     string
+		ctx      func() context.Context
+		expected int
+	}{
+		{
+			name:     "no deadline uses default",
+			ctx:      context.Background,
+			expected: int(pgIsReadyDefaultTimeout.Seconds()), // 3
+		},
+		{
+			name: "deadline well beyond default returns default",
+			ctx: func() context.Context {
+				ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(10*time.Second))
+				t.Cleanup(cancel)
+				return ctx
+			},
+			expected: int(pgIsReadyDefaultTimeout.Seconds()), // 3
+		},
+		{
+			name: "deadline tighter than default uses remaining minus buffer",
+			ctx: func() context.Context {
+				// 4.5 s remaining: 4.5 - 1 (buffer) = 3.5 → truncated to 3
+				ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(4*time.Second+500*time.Millisecond))
+				t.Cleanup(cancel)
+				return ctx
+			},
+			expected: 3,
+		},
+		{
+			name: "very tight deadline is clamped to minimum 1",
+			ctx: func() context.Context {
+				// 1.5 s remaining: 1.5 - 1 (buffer) = 0.5 → truncated to 0 → clamped to 1
+				ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(1*time.Second+500*time.Millisecond))
+				t.Cleanup(cancel)
+				return ctx
+			},
+			expected: 1,
+		},
+		{
+			name: "deadline already at buffer boundary is clamped to minimum 1",
+			ctx: func() context.Context {
+				// 1.1 s remaining: 1.1 - 1 (buffer) = 0.1 s → truncated to 0 → clamped to 1
+				ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(1*time.Second+100*time.Millisecond))
+				t.Cleanup(cancel)
+				return ctx
+			},
+			expected: 1,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := pgIsReadyTimeoutSecs(tt.ctx())
+			assert.Equal(t, tt.expected, got)
+		})
+	}
+}
+
+func TestRunStatus(t *testing.T) {
+	baseDir, cleanup := testutil.TempDir(t, "pgctld_status_test")
+	defer cleanup()
+
+	// Set PGDATA to the expected data directory location (may not exist yet for not_initialized test)
+	t.Setenv(constants.PgDataDirEnvVar, filepath.Join(baseDir, "pg_data"))
+
+	// Setup mock binaries
+	binDir := filepath.Join(baseDir, "bin")
+	require.NoError(t, os.MkdirAll(binDir, 0o755))
+	testutil.CreateMockPostgreSQLBinaries(t, binDir)
+
+	originalPath := os.Getenv("PATH")
+	os.Setenv("PATH", binDir+":"+originalPath)
+	defer os.Setenv("PATH", originalPath)
+
+	// Helper function to capture command output
+	runStatusCommand := func() (string, error) {
+		oldStdout := os.Stdout
+		r, w, _ := os.Pipe()
+		os.Stdout = w
+
+		// Create a fresh root command for each test
+		cmd, _ := GetRootCommand()
+		cmd.SetArgs([]string{"status", "--pooler-dir", baseDir})
+		err := cmd.Execute()
+
+		w.Close()
+		os.Stdout = oldStdout
+
+		var buf bytes.Buffer
+		_, readErr := io.Copy(&buf, r)
+		require.NoError(t, readErr)
+		return buf.String(), err
+	}
+
+	// Test 1: Not initialized (no data directory exists yet)
+	t.Run("not_initialized", func(t *testing.T) {
+		_, err := runStatusCommand()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "data directory not initialized")
+	})
+
+	// Test 2: Stopped (initialized but no PID file)
+	t.Run("stopped", func(t *testing.T) {
+		testutil.CreateDataDir(t, baseDir, true)
+		output, err := runStatusCommand()
+		require.NoError(t, err)
+		assert.Contains(t, output, "Status: Stopped")
+	})
+
+	// Test 3: Running (initialized with PID file)
+	t.Run("running", func(t *testing.T) {
+		// Generate PostgreSQL config and create PID file to simulate running
+		dataDir := testutil.CreateDataDir(t, baseDir, true)
+		testutil.CreatePIDFile(t, dataDir, 12345)
+
+		output, err := runStatusCommand()
+		t.Logf("output: %s", output)
+		require.NoError(t, err)
+		assert.Contains(t, output, "Status: Running")
+		assert.Contains(t, output, "PID:")
+		assert.Contains(t, output, "Port: 5432")
+	})
+
+	// Test 4: Process running but pg_isready fails (simulates SIGSTOP / cgroup freeze)
+	t.Run("running_but_unresponsive", func(t *testing.T) {
+		// Override pg_isready to fail so that the process-exists-but-frozen path is exercised
+		unresponsiveBinDir := filepath.Join(baseDir, "bin_unresponsive")
+		require.NoError(t, os.MkdirAll(unresponsiveBinDir, 0o755))
+		testutil.CreateMockPostgreSQLBinaries(t, unresponsiveBinDir)
+		testutil.MockBinary(t, unresponsiveBinDir, "pg_isready", "exit 1")
+
+		originalPath := os.Getenv("PATH")
+		os.Setenv("PATH", unresponsiveBinDir+":"+originalPath)
+		defer os.Setenv("PATH", originalPath)
+
+		dataDir := testutil.CreateDataDir(t, baseDir, true)
+		testutil.CreatePIDFile(t, dataDir, 0 /* pid unused, real pid is used internally */)
+
+		output, err := runStatusCommand()
+		t.Logf("output: %s", output)
+		require.NoError(t, err)
+		assert.Contains(t, output, "Status: Stopped")
+	})
+
+	// Test 5: No pooler directory - should get an error
+	t.Run("no_pooler_dir", func(t *testing.T) {
+		cmd, _ := GetRootCommand()
+		cmd.SetArgs([]string{"status", "--pooler-dir", ""})
+		err := cmd.Execute()
+
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "pooler-dir needs to be set")
+	})
+}
+
+func TestClassifyPgIsReady(t *testing.T) {
+	tests := []struct {
+		name        string
+		exitCode    int
+		runErr      error
+		wantRunning bool
+		wantReady   bool
+		wantErr     bool
+	}{
+		{name: "exit 0: accepting", exitCode: 0, wantRunning: true, wantReady: true},
+		{name: "exit 1: rejecting", exitCode: 1, wantRunning: true, wantReady: false},
+		{name: "exit 2: no response", exitCode: 2, wantRunning: false, wantReady: false},
+		{name: "exit 3: no attempt made", exitCode: 3, wantErr: true},
+		{name: "pg_isready could not be run at all", runErr: errors.New("exec: not found"), wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			running, ready, err := classifyPgIsReady(tt.exitCode, tt.runErr)
+			if tt.wantErr {
+				assert.Error(t, err)
+			} else {
+				assert.NoError(t, err)
+			}
+			assert.Equal(t, tt.wantRunning, running)
+			assert.Equal(t, tt.wantReady, ready)
+		})
+	}
+}
+
+func TestGetServerVersion(t *testing.T) {
+	tests := []struct {
+		name           string
+		setupBinary    func(string)
+		expectedOutput string
+	}{
+		{
+			name: "successful version retrieval",
+			setupBinary: func(binDir string) {
+				testutil.CreateMockPostgreSQLBinaries(t, binDir)
+			},
+			expectedOutput: "PostgreSQL 15.0",
+		},
+		{
+			name: "version command fails",
+			setupBinary: func(binDir string) {
+				testutil.MockBinary(t, binDir, "psql", "exit 1")
+			},
+			expectedOutput: "",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			baseDir, cleanup := testutil.TempDir(t, "pgctld_version_test")
+			defer cleanup()
+
+			binDir := filepath.Join(baseDir, "bin")
+			require.NoError(t, os.MkdirAll(binDir, 0o755))
+			tt.setupBinary(binDir)
+
+			// Create initialized data directory with postgresql.conf
+			testutil.CreateDataDir(t, baseDir, true)
+
+			originalPath := os.Getenv("PATH")
+			os.Setenv("PATH", binDir+":"+originalPath)
+			defer os.Setenv("PATH", originalPath)
+
+			// Create config directly for the test
+			config, err := pgctld.NewPostgresCtlConfig(
+				5432,
+				"postgres",
+				"postgres",
+				30,
+				pgctld.PostgresDataDir(),
+				pgctld.PostgresConfigFile(),
+				baseDir,
+				"localhost",
+				pgctld.PostgresSocketDir(baseDir),
+			)
+			require.NoError(t, err)
+
+			result := getServerVersionWithConfig(t.Context(), config)
+			if tt.expectedOutput != "" {
+				assert.Contains(t, result, tt.expectedOutput)
+			} else {
+				assert.Empty(t, result)
+			}
+		})
+	}
+}
+
+func TestGetServerUptime(t *testing.T) {
+	t.Run("calculates uptime from PID file", func(t *testing.T) {
+		baseDir, cleanup := testutil.TempDir(t, "pgctld_uptime_test")
+		defer cleanup()
+
+		dataDir := testutil.CreateDataDir(t, baseDir, true)
+		testutil.CreatePIDFile(t, dataDir, 12345)
+
+		result := getServerUptime(dataDir)
+
+		// Should return some uptime value (exact value depends on timing)
+		assert.NotEmpty(t, result)
+		assert.Contains(t, result, "minute") // Should show some time unit
+	})
+
+	t.Run("returns empty for missing PID file", func(t *testing.T) {
+		baseDir, cleanup := testutil.TempDir(t, "pgctld_uptime_test")
+		defer cleanup()
+
+		dataDir := testutil.CreateDataDir(t, baseDir, true)
+		// No PID file created
+
+		result := getServerUptime(dataDir)
+		assert.Empty(t, result)
+	})
+}

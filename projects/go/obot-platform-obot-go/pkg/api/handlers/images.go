@@ -1,0 +1,100 @@
+package handlers
+
+import (
+	"fmt"
+	"io"
+
+	"github.com/obot-platform/obot/pkg/api"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+)
+
+const (
+	maxUploadSize = 2 * 1024 * 1024 // 2MB
+)
+
+var (
+	allowedUploadedImageMIMETypes = map[string]bool{
+		"image/svg+xml": true,
+		"image/png":     true,
+		"image/jpeg":    true,
+		"image/webp":    true,
+	}
+)
+
+type (
+	ImageHandler struct{}
+
+	imageResponse struct {
+		ImageURL string `json:"imageUrl"`
+	}
+)
+
+func NewImageHandler() *ImageHandler {
+	return nil
+}
+
+func (*ImageHandler) UploadImage(req api.Context) error {
+	file, header, err := req.FormFile("image")
+	if err != nil {
+		return apierrors.NewBadRequest("failed to retrieve image file")
+	}
+	defer file.Close()
+
+	// Validate file size
+	if header.Size > maxUploadSize {
+		return apierrors.NewRequestEntityTooLargeError(fmt.Sprintf("file size exceeds 2MB limit: %d bytes", header.Size))
+	}
+
+	// Validate MIME type
+	mimeType := header.Header.Get("Content-Type")
+	if !allowedUploadedImageMIMETypes[mimeType] {
+		return apierrors.NewBadRequest(fmt.Sprintf("unsupported file type: %s", mimeType))
+	}
+
+	// Read file data
+	data, err := io.ReadAll(io.LimitReader(file, maxUploadSize))
+	if err != nil {
+		return apierrors.NewInternalError(fmt.Errorf("failed to read image data: %w", err))
+	}
+
+	// Store image in gateway
+	stored, err := req.GatewayClient.CreateImage(req.Context(), data, mimeType)
+	if err != nil {
+		return apierrors.NewInternalError(fmt.Errorf("failed to store uploaded image: %w", err))
+	}
+
+	return req.Write(&imageResponse{
+		ImageURL: fmt.Sprintf("/api/image/%s", stored.ID),
+	})
+}
+
+func (*ImageHandler) GetImage(req api.Context) error {
+	id := req.PathValue("id")
+	if id == "" {
+		return apierrors.NewBadRequest("id is required")
+	}
+
+	image, err := req.GatewayClient.GetImage(req.Context(), id)
+	if err != nil {
+		return apierrors.NewNotFound(schema.GroupResource{}, id)
+	}
+
+	if image.Data == nil {
+		return apierrors.NewInternalError(fmt.Errorf("image data is empty"))
+	}
+
+	if image.MIMEType == "" {
+		return apierrors.NewInternalError(fmt.Errorf("image mime type is empty"))
+	}
+
+	req.ResponseWriter.Header().Set("Content-Type", image.MIMEType)
+	req.ResponseWriter.Header().Set("Content-Length", fmt.Sprintf("%d", len(image.Data)))
+	req.ResponseWriter.Header().Set("Cache-Control", "public, max-age=31536000") // 1 year
+
+	if _, err := req.ResponseWriter.Write(image.Data); err != nil {
+		return apierrors.NewInternalError(fmt.Errorf("failed to write image data: %w", err))
+	}
+
+	return nil
+}

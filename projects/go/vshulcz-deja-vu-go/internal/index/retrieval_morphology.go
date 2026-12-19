@@ -1,0 +1,639 @@
+package index
+
+import (
+	"sort"
+	"strings"
+	"sync/atomic"
+	"unicode/utf8"
+
+	"github.com/vshulcz/deja-vu/internal/query"
+)
+
+func stemSearch(dir string, m Manifest, o query.Options) (SearchResult, error) {
+	return stemSearchFor(dir, m, o, 0)
+}
+
+// loneWordSearch is the stem rung for a two-word question one of whose words
+// no session holds: "kafka queue" against a store that only ever said queue.
+// A longer question drops such a word and keeps the AND over the rest; two
+// words had no rest to keep, so a typo, a synonym or a translated word emptied
+// the page (#5711). It runs only when every other rung came back empty, and
+// answers only when the word left standing is informative and the caller
+// asked for it (o.LoneWord, agent recall).
+func loneWordSearch(dir string, m Manifest, o query.Options) (SearchResult, error) {
+	if !o.LoneWord || len(m.Sessions) == 0 {
+		return SearchResult{}, nil
+	}
+	if terms, _ := query.QueryParts(o.Query); len(terms) != 2 {
+		return SearchResult{}, nil
+	}
+	res, err := stemSearchFor(dir, m, o, len(m.Sessions))
+	res.LoneWord = res.Stemmed
+	return res, err
+}
+
+// stemSearchFor is the stem rung; sessions > 0 lets a two-word question fall
+// back to its one informative word (stemPostingsFor).
+func stemSearchFor(dir string, m Manifest, o query.Options, sessions int) (SearchResult, error) {
+	terms, phrases := query.QueryParts(o.Query)
+	posts, variants, err := stemPostingsDead(dir, terms, phrases, sessions, m.DeadRecords)
+	if err != nil || len(posts) == 0 {
+		return SearchResult{}, err
+	}
+	posts = cutPostingsBySession(posts, m, o)
+	if len(posts) == 0 {
+		return SearchResult{}, nil
+	}
+	ss, err := scanRecordsWithVariants(dir, m, o, postingOffsets(posts), variants)
+	if err != nil || len(ss) == 0 {
+		return SearchResult{}, err
+	}
+	return SearchResult{Sessions: ss, Stemmed: true, Variants: variants, Tier: query.TierClose}, nil
+}
+
+// loneWordInforms is whether the one word left of a two-word question may
+// answer for it: not filler, and rare by the bar the co-occurrence rung holds
+// its words to, so the page is the sessions about that word, not the store.
+func loneWordInforms(term string, set map[int64]posting, sessions int) bool {
+	if query.IsStopWord(term) {
+		return false
+	}
+	in := map[uint32]bool{}
+	for _, p := range set {
+		in[p.Sid] = true
+	}
+	return len(in) <= 2 || rankIDF(sessions, len(in)) >= dejaVuIDFFloor
+}
+
+// stemPostingsFor is stemPostings that, given the store's session count, also
+// lets a two-word question fall back to its one informative word.
+func stemPostingsFor(dir string, terms, phrases []string, sessions int) ([]posting, map[string][]string, error) {
+	return stemPostingsDead(dir, terms, phrases, sessions, deadRecordsOf(dir))
+}
+
+func stemPostingsDead(dir string, terms, phrases []string, sessions int, dead []int64) ([]posting, map[string][]string, error) {
+	lone := sessions > 0 && len(terms) == 2
+	if !lone && !hasStemToken(terms) {
+		return nil, nil, nil
+	}
+	catalog, err := tokenIndexCached(dir)
+	if err != nil {
+		return nil, nil, err
+	}
+	matchesPer := make([][]string, len(terms))
+	for i, term := range terms {
+		matchesPer[i] = stemMatches(term, catalog)
+	}
+	// Whatever the catalog has no whole word for gets one pass looking for the
+	// word inside a token that glued it to something else. One pass for all of
+	// them: the catalog is millions of tokens on a real store, which is the
+	// walk the fuzzy tier goes out of its way not to do per term.
+	fillGluedMatches(terms, matchesPer, catalog)
+	anchored := 0
+	for i := range terms {
+		if len(matchesPer[i]) > 0 {
+			anchored++
+		}
+	}
+	if anchored == 0 {
+		return nil, nil, nil
+	}
+	// A token with no occurrences anywhere in the corpus cannot anchor the
+	// AND — natural-language queries are full of them. Drop such tokens when
+	// at least two anchored terms remain; the empty-string variant marks the
+	// token optional for the scan-time matcher.
+	variants := map[string][]string{}
+	type anchor struct {
+		term string
+		set  map[int64]posting
+	}
+	anchors := make([]anchor, 0, len(terms))
+	for i, term := range terms {
+		if len(matchesPer[i]) == 0 {
+			if anchored < 2 && !lone {
+				return nil, nil, nil
+			}
+			variants[term] = []string{""}
+			continue
+		}
+		variants[term] = matchesPer[i]
+		set := map[int64]posting{}
+		for _, variant := range matchesPer[i] {
+			posts, err := postingsForDead(dir, "t"+variant, dead)
+			if err != nil {
+				return nil, nil, err
+			}
+			for _, p := range posts {
+				set[p.Off] = p
+			}
+		}
+		anchors = append(anchors, anchor{term: term, set: set})
+	}
+	_ = phrases
+	if lone && len(anchors) == 1 {
+		if !loneWordInforms(anchors[0].term, anchors[0].set, sessions) {
+			return nil, nil, nil
+		}
+		return intersectPostingMaps([]map[int64]posting{anchors[0].set}), variants, nil
+	}
+	sets := func(skip map[int]bool) []map[int64]posting {
+		out := make([]map[int64]posting, 0, len(anchors))
+		for i, a := range anchors {
+			if !skip[i] {
+				out = append(out, a.set)
+			}
+		}
+		return out
+	}
+	if posts := intersectPostingMaps(sets(nil)); len(posts) > 0 {
+		return posts, variants, nil
+	}
+	// Best-effort AND: no single session holds every anchored token. Natural
+	// queries carry filler ("why", "let") — try dropping up to two tokens,
+	// shortest first, and keep the first combination that matches anything.
+	if len(anchors) < 3 {
+		return nil, variants, nil
+	}
+	order := make([]int, len(anchors))
+	for i := range order {
+		order[i] = i
+	}
+	sort.SliceStable(order, func(a, b int) bool {
+		return len(anchors[order[a]].term) < len(anchors[order[b]].term)
+	})
+	for _, i := range order {
+		if posts := intersectPostingMaps(sets(map[int]bool{i: true})); len(posts) > 0 {
+			variants[anchors[i].term] = []string{""}
+			return posts, variants, nil
+		}
+	}
+	if len(anchors) >= 4 {
+		for x := range order {
+			for y := x + 1; y < len(order); y++ {
+				i, j := order[x], order[y]
+				if posts := intersectPostingMaps(sets(map[int]bool{i: true, j: true})); len(posts) > 0 {
+					variants[anchors[i].term] = []string{""}
+					variants[anchors[j].term] = []string{""}
+					return posts, variants, nil
+				}
+			}
+		}
+	}
+	return nil, variants, nil
+}
+
+func hasStemToken(terms []string) bool {
+	for _, term := range terms {
+		if len([]rune(term)) >= 5 {
+			return true
+		}
+	}
+	return false
+}
+
+// gluedCompared counts the tokens the glued step held up against a form, for
+// the test that pins it to the question rather than the catalog (#5386).
+var gluedCompared atomic.Int64
+
+// fillGluedMatches finds a term's other forms inside tokens that glued the
+// word to something else: "k8sнастройки" holds "настройки" and is one token,
+// so nothing splits it and stemMatches, which asks the catalog for whole
+// words, comes back empty. The reader then has to type the case the transcript
+// used, in the one place deja normally spares them that (#2145).
+//
+// Only when the whole-word lookup found nothing, only at the ends of the
+// token, only for forms of four runes or more, and only for Cyrillic terms.
+// That last one is the point rather than caution: Russian is where a word has
+// a dozen endings and the reader cannot be expected to guess which one the
+// transcript used, while in Latin the same rule reaches "latest" from "tests"
+// and "preserve" from "press". English compounds have their own road — the
+// indexer splits them into parts — and this one would only add coincidences.
+func fillGluedMatches(terms []string, matchesPer [][]string, catalog *tokenIndex) {
+	formsPer := make([][]string, len(terms))
+	want := false
+	for i, term := range terms {
+		if len(matchesPer[i]) > 0 || len([]rune(term)) < 5 || !isCyrToken(term) {
+			continue
+		}
+		for _, f := range append(stemMatchForms(term), term) {
+			// Four runes is the floor: a shorter fragment at the end of a long
+			// token is a coincidence more often than a word.
+			if len([]rune(f)) >= 4 {
+				formsPer[i] = append(formsPer[i], f)
+				want = true
+			}
+		}
+	}
+	if !want {
+		return
+	}
+	// The token has to be the word plus something, and the something is what
+	// makes this rung necessary — so the length is measured against the form,
+	// not against the term, which is the longer of the two when the query is
+	// in a case with a long ending. A token that starts or ends with the form
+	// and is longer in bytes is longer in runes too, since the form ends on a
+	// whole rune.
+	//
+	// Looked up by the form's first and last four runes rather than by walking
+	// the catalog once per form: the walk counted the runes of every token in
+	// the store for each of a Cyrillic term's hundred-odd forms, which was most
+	// of a recall's time on a 12k-session store and grew with it (#5386).
+	glued := catalog.gluedKeys()
+	found := make([]map[string]bool, len(terms))
+	for i, forms := range formsPer {
+		for _, f := range forms {
+			if isASCIIString(f) || !utf8.ValidString(f) {
+				// The keys are taken over non-ASCII tokens by whole runes,
+				// which is no way to find an ASCII form or a broken one;
+				// those are walked for under the old rule.
+				catalog.each(func(tok string) {
+					gluedCompared.Add(1)
+					if len([]rune(tok)) > len([]rune(f)) && (strings.HasPrefix(tok, f) || strings.HasSuffix(tok, f)) {
+						if found[i] == nil {
+							found[i] = map[string]bool{}
+						}
+						found[i][tok] = true
+					}
+				})
+				continue
+			}
+			heads, tails := glued.head[runeHead(f, gluedKeyRunes)], glued.tail[runeTail(f, gluedKeyRunes)]
+			gluedCompared.Add(int64(len(heads) + len(tails)))
+			for _, tok := range heads {
+				if len(tok) > len(f) && strings.HasPrefix(tok, f) {
+					if found[i] == nil {
+						found[i] = map[string]bool{}
+					}
+					found[i][tok] = true
+				}
+			}
+			for _, tok := range tails {
+				if len(tok) > len(f) && strings.HasSuffix(tok, f) {
+					if found[i] == nil {
+						found[i] = map[string]bool{}
+					}
+					found[i][tok] = true
+				}
+			}
+		}
+	}
+	for i, set := range found {
+		if len(set) == 0 {
+			continue
+		}
+		out := make([]string, 0, len(set))
+		for tok := range set {
+			out = append(out, tok)
+		}
+		sort.Strings(out)
+		if len(out) > 8 {
+			out = out[:8]
+		}
+		for j, tok := range out {
+			out[j] = strings.Clone(tok) // a result outlives the catalog it came from
+		}
+		matchesPer[i] = out
+	}
+}
+
+func stemCandidateForms(term string) []string {
+	var forms []string
+	if len([]rune(term)) < 5 {
+		for _, form := range []string{term, term + "s", term + "es", strings.TrimSuffix(term, "s")} {
+			if len(form) >= 3 {
+				forms = append(forms, form)
+			}
+		}
+		forms = append(forms, doubledForms(term)...)
+	} else {
+		forms = suffixForms(term)
+	}
+	forms = append(forms, devSynonyms[term]...)
+	forms = append(forms, cyrSuffixForms(term)...)
+	return forms
+}
+
+func stemMatchesWith(term string, has func(string) (bool, error)) ([]string, error) {
+	matches := make([]string, 0, 8)
+	seen := map[string]bool{}
+	for _, form := range stemCandidateForms(term) {
+		if seen[form] {
+			continue
+		}
+		seen[form] = true
+		ok, err := has(form)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			matches = append(matches, form)
+			if len(matches) == 8 {
+				break
+			}
+		}
+	}
+	return matches, nil
+}
+
+func stemMatches(term string, catalog *tokenIndex) []string {
+	matches, _ := stemMatchesWith(term, func(form string) (bool, error) {
+		return catalog.has(form), nil
+	})
+	return matches
+}
+
+// devSynonyms is a small reviewed fold table for the abbreviations developers
+// actually type. Deterministic and shipped in the repo — no embeddings, no
+// guessing. Applied only in the stem tier (exact matches never consult it)
+// and narrated like any other variant.
+var devSynonyms = func() map[string][]string {
+	pairs := [][2]string{
+		{"auth", "authentication"}, {"auth", "authorization"},
+		{"db", "database"}, {"k8s", "kubernetes"},
+		{"env", "environment"}, {"config", "configuration"},
+		{"cfg", "config"}, {"repo", "repository"},
+		{"perm", "permission"}, {"cert", "certificate"},
+		{"dir", "directory"}, {"msg", "message"},
+		{"deps", "dependencies"}, {"prod", "production"},
+		{"param", "parameter"}, {"arg", "argument"},
+		{"docs", "documentation"}, {"err", "error"},
+		{"regex", "regexp"}, {"spec", "specification"},
+	}
+	m := map[string][]string{}
+	for _, p := range pairs {
+		m[p[0]] = append(m[p[0]], p[1])
+		m[p[1]] = append(m[p[1]], p[0])
+	}
+	return m
+}()
+
+// cyrEndings are common Russian inflection endings, longest first so the
+// stem strips greedily. A bounded fold, not a morphology engine.
+var cyrEndings = []string{
+	"иями", "ями", "ами", "ией", "иях", "ях", "ах", "ов", "ев", "ей",
+	"ой", "ий", "ия", "ию", "ии", "ие", "ый", "ая", "ое", "ые",
+	"ью", "ям", "ем", "ом",
+	"ть", "л", "ла", "ло", "ли", "а", "я", "у", "ю", "ы", "и", "е", "о", "ь",
+}
+
+// endsInfinitive reports whether a ть-final term is shaped like a verb: the
+// rune before "ть" is a vowel. Consonant-stem infinitives (лезть, сесть,
+// класть) are misread as nouns and lose the verb branch — 11 reachable pairs
+// across a 20k frequency list, against closing часть -> час and весть -> вес,
+// which are common words landing on a different lemma entirely.
+func endsInfinitive(term string) bool {
+	if !strings.HasSuffix(term, "ть") {
+		return false
+	}
+	runes := []rune(term)
+	if len(runes) < 3 {
+		return false
+	}
+	switch runes[len(runes)-3] {
+	case 'а', 'е', 'ё', 'и', 'о', 'у', 'ы', 'э', 'ю', 'я':
+		return true
+	}
+	return false
+}
+
+// cyrSoftEndings is the third-declension feminine paradigm, and the only set
+// that may attach to a stem exposed by stripping a soft sign. Attaching the
+// hard adjective endings there is what folded цель onto целая and верь onto
+// вера: сеть->сети needs "и", цель->целая needs "ая", so keeping the two
+// tables apart separates shapes that look identical by length alone.
+var cyrSoftEndings = []string{"и", "ью", "ям", "ях", "ями", "ей", "е", "я", "ю", "ем"}
+
+// cyrVerbEndings are the infinitive and past-tense endings.
+var cyrVerbEndings = map[string]bool{"ть": true, "л": true, "ла": true, "ло": true, "ли": true}
+
+// cyrVerbEndingList is what a ь-final infinitive's stem takes back: the past
+// tense plus the present-tense vowels, so знать reaches both знал and знаю.
+var cyrVerbEndingList = []string{"ть", "л", "ла", "ло", "ли", "ю", "у", "а", "я", "е", "и", "ем"}
+
+// cyrNominalEndings are unambiguously noun-case: a stem exposed by stripping
+// one of these came from a noun, so verb endings must not attach to it —
+// весом strips to вес, and вес+ть is весть. Endings a verb can also carry
+// (ю, у, а, и ...) stay out of this set, so знаю -> зна -> знать survives.
+var cyrNominalEndings = map[string]bool{
+	"иями": true, "ями": true, "ами": true, "ией": true, "иях": true,
+	"ях": true, "ах": true, "ов": true, "ев": true, "ей": true, "ой": true,
+	"ий": true, "ия": true, "ию": true, "ии": true, "ие": true,
+	"ый": true, "ая": true, "ое": true, "ые": true, "ом": true,
+}
+
+// cyrMatchForms folds a Russian term onto its inflection family for the
+// relevance tier: strip a known ending, then re-attach the endings that
+// belong to the same paradigm. Four runes is the floor — below it the
+// three-letter function words (что, как, его) would fan out for nothing.
+//
+// The tier has no catalog gate, so whatever this invents is looked up for
+// real and can surface a session. That is why stripping and re-attaching use
+// different tables: one shared table folded цель onto целая.
+func cyrMatchForms(term string) []string {
+	runes := []rune(term)
+	if len(runes) < 4 {
+		return nil
+	}
+	seen := map[string]bool{term: true}
+	forms := make([]string, 0, len(cyrEndings)+1)
+	add := func(f string) {
+		if !seen[f] {
+			seen[f] = true
+			forms = append(forms, f)
+		}
+	}
+	if before, ok := strings.CutSuffix(term, "ь"); ok {
+		// Soft stem — the third-declension nouns: сеть, жизнь, ночь, очередь.
+		if base := before; len([]rune(base)) >= 3 {
+			// The bare stem is deliberately not emitted: a third-declension
+			// noun's stem is not a word on its own (сеть -> сет), while for a
+			// ь-final imperative it is — борись would recall Борис.
+			for _, end := range cyrSoftEndings {
+				add(base + end)
+			}
+		}
+		// A ь-final infinitive is a verb, not a noun: знать -> знал. But a
+		// noun can end in "ть" too, and часть taking the verb branch reaches
+		// час — a different lemma entirely. Infinitives are vowel + ть
+		// (де-лать, зна-ть, ви-деть); ть-final nouns are consonant + ть
+		// (час-ть, вес-ть, лес-ть, кос-ть). That also closes весть -> вес,
+		// which was the surviving inverse of весом -> весть.
+		if strings.HasSuffix(term, "ть") && endsInfinitive(term) {
+			if base := strings.TrimSuffix(term, "ть"); len([]rune(base)) >= 3 {
+				add(base)
+				for _, end := range cyrVerbEndingList {
+					add(base + end)
+				}
+			}
+		}
+		return forms
+	}
+	base, stripped := term, ""
+	for _, end := range cyrEndings {
+		if strings.HasSuffix(term, end) && len(runes)-len([]rune(end)) >= 3 {
+			base, stripped = strings.TrimSuffix(term, end), end
+			break
+		}
+	}
+	if base != term {
+		add(base)
+	}
+	nominal := cyrNominalEndings[stripped]
+	for _, end := range cyrEndings {
+		if nominal && cyrVerbEndings[end] {
+			continue
+		}
+		add(base + end)
+	}
+	return forms
+}
+
+// cyrSuffixForms bridges Russian inflection: strip the longest known ending,
+// then re-attach each — миграция matches миграции and миграцию. ASCII terms
+// return nothing.
+func cyrSuffixForms(term string) []string {
+	if !isCyrToken(term) {
+		return nil
+	}
+	// Both tiers fold Russian the same way. This one used to strip and
+	// re-attach from one shared table, which is the цель->целая shape the
+	// relevance tier was fixed for — it survived here one tier over, letting
+	// пусть recall a session that only says пустой. The catalog gate and the
+	// 8-match cap made it milder, not correct.
+	return cyrMatchForms(term)
+}
+
+func suffixForms(word string) []string {
+	seen := map[string]bool{word: true}
+	type candidate struct {
+		word  string
+		depth int
+	}
+	queue := []candidate{{word: word}}
+	for len(queue) > 0 {
+		current := queue[0]
+		queue = queue[1:]
+		if current.depth == 2 {
+			continue
+		}
+		for _, form := range oneSuffixStep(current.word) {
+			if form != "" && !seen[form] {
+				seen[form] = true
+				queue = append(queue, candidate{word: form, depth: current.depth + 1})
+			}
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for form := range seen {
+		out = append(out, form)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func oneSuffixStep(word string) []string {
+	var out []string
+	add := func(form string) {
+		if len(form) >= 3 && form != word {
+			out = append(out, form)
+		}
+	}
+	switch {
+	case strings.HasSuffix(word, "tion"):
+		add(strings.TrimSuffix(word, "tion") + "te")
+	case strings.HasSuffix(word, "ing"):
+		base := strings.TrimSuffix(word, "ing")
+		add(base)
+		add(base + "e")
+		add(undoubled(base))
+	case strings.HasSuffix(word, "ies"):
+		// retries -> retry. Ahead of the "es" and "s" cases, which reduce it
+		// to "retri" and stop there: neither a consonant+y word nor its
+		// plural could reach the other, so "retry" found nothing in a store
+		// full of "retries" (#1079).
+		add(strings.TrimSuffix(word, "ies") + "y")
+		add(strings.TrimSuffix(word, "es"))
+		// And the plain "s", for the reason the "es" case below takes it:
+		// "movies" is neither "movy" nor "movi", and nothing further down
+		// strips it again (#2137).
+		add(strings.TrimSuffix(word, "s"))
+	case strings.HasSuffix(word, "ied"):
+		add(strings.TrimSuffix(word, "ied") + "y")
+	case strings.HasSuffix(word, "ed"):
+		base := strings.TrimSuffix(word, "ed")
+		add(base)
+		add(base + "e")
+		add(undoubled(base))
+	case strings.HasSuffix(word, "ment"):
+		base := strings.TrimSuffix(word, "ment")
+		add(base)
+		add(base + "e")
+	case strings.HasSuffix(word, "es"):
+		// Both strips, because the switch stops here and the plain "s" case
+		// below never runs for these words: "boxes" needs the "es" gone and
+		// "pipelines" needs only the "s", and a plural of every noun ending in
+		// "e" reached the stub "pipelin" and no further. Whichever form the
+		// store does not hold falls out at the catalog, which every lookup
+		// goes through; the relevance keys take the forms unfiltered, and there
+		// the extra one is the real singular (#2137).
+		add(strings.TrimSuffix(word, "es"))
+		add(strings.TrimSuffix(word, "s"))
+	case strings.HasSuffix(word, "s"):
+		add(strings.TrimSuffix(word, "s"))
+	}
+	if before, ok := strings.CutSuffix(word, "e"); ok {
+		base := before
+		add(base + "ing")
+		add(base + "ed")
+		add(strings.TrimSuffix(word, "te") + "tion")
+	}
+	// expansions: fail->fails, fail->failing/failed. The catalog filter keeps
+	// nonsense forms from ever reaching a lookup.
+	if base, ok := consonantY(word); ok {
+		// retry -> retries, retried. The plain +s below gives "retrys", which
+		// no transcript contains (#1079).
+		add(base + "ies")
+		add(base + "ied")
+	}
+	if !strings.HasSuffix(word, "s") {
+		add(word + "s")
+	}
+	if !strings.HasSuffix(word, "e") && !strings.HasSuffix(word, "ing") && !strings.HasSuffix(word, "ed") {
+		add(word + "ing")
+		add(word + "ed")
+		// commit -> committing, committed. Forms no transcript holds fall out
+		// at the catalog.
+		for _, form := range doubledForms(word) {
+			add(form)
+		}
+	}
+	return out
+}
+
+// undoubled is base without the consonant English doubles before -ing and -ed
+// (logg -> log, pinn -> pin). Not -er: logger is log's, but letter, matter and
+// summer are not let's, mat's and sum's, and the spelling cannot tell them apart, or "" when base does not end in one. Asked
+// about "structured logging", recall missed the session that only says "log"
+// and "logs": logging stripped to logg and stopped there (#4785).
+func undoubled(base string) string {
+	n := len(base)
+	if n < 4 || base[n-1] != base[n-2] || !isConsonant(base[n-1]) {
+		return ""
+	}
+	return base[:n-1]
+}
+
+// doubledForms is the other direction for a word ending
+// consonant-vowel-consonant: log -> logging, logged.
+func doubledForms(word string) []string {
+	n := len(word)
+	if n < 3 || !isConsonant(word[n-1]) || isConsonant(word[n-2]) || !isConsonant(word[n-3]) || strings.ContainsRune("wxy", rune(word[n-1])) {
+		return nil
+	}
+	d := word + word[n-1:]
+	return []string{d + "ing", d + "ed"}
+}
+
+func isConsonant(c byte) bool {
+	return c >= 'a' && c <= 'z' && !strings.ContainsRune("aeiou", rune(c))
+}

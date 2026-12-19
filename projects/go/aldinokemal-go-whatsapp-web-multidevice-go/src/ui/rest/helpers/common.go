@@ -1,0 +1,36 @@
+package helpers
+
+import (
+	"context"
+	"time"
+
+	domainApp "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/app"
+	"github.com/sirupsen/logrus"
+)
+
+// Restore paired sessions once. whatsmeow owns reconnects after startup.
+func SetAutoConnectAfterBooting(ctx context.Context, service domainApp.IAppUsecase) {
+	select {
+	case <-ctx.Done():
+		return
+	case <-time.After(2 * time.Second):
+	}
+	devices, err := service.FetchDevices(ctx)
+	if err != nil || len(devices) == 0 {
+		logrus.Warn("auto-connect skipped: no devices available")
+		return
+	}
+	for _, device := range devices {
+		if ctx.Err() != nil {
+			return
+		}
+		if device.JID == "" {
+			continue
+		}
+		if err := service.Reconnect(ctx, device.Device); err != nil {
+			logrus.Warnf("auto-connect failed for device %s: %v", device.Device, err)
+		} else {
+			logrus.Infof("auto-connected device %s", device.Device)
+		}
+	}
+}

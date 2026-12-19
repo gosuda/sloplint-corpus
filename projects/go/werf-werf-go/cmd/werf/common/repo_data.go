@@ -1,0 +1,357 @@
+package common
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"strings"
+
+	"github.com/samber/lo"
+	"github.com/spf13/cobra"
+
+	"github.com/werf/werf/v3/pkg/container_backend"
+	"github.com/werf/werf/v3/pkg/docker_registry"
+	"github.com/werf/werf/v3/pkg/storage"
+)
+
+func CreateDockerRegistry(ctx context.Context, addr string, insecureRegistry, skipTlsVerifyRegistry bool, insecureRegistryHosts []string) (docker_registry.Interface, error) {
+	regOpts := docker_registry.DockerRegistryOptions{
+		InsecureRegistry:      insecureRegistry,
+		SkipTlsVerifyRegistry: skipTlsVerifyRegistry,
+		InsecureRegistryHosts: insecureRegistryHosts,
+	}
+
+	dockerRegistry, err := docker_registry.NewDockerRegistry(ctx, addr, "", regOpts)
+	if err != nil {
+		return nil, fmt.Errorf("error creating container registry accessor for repo %q: %w", addr, err)
+	}
+
+	return dockerRegistry, nil
+}
+
+func (repoData *RepoData) CreateDockerRegistry(ctx context.Context, insecureRegistry, skipTlsVerifyRegistry bool, insecureRegistryHosts []string) (docker_registry.Interface, error) {
+	addr, err := repoData.GetAddress()
+	if err != nil {
+		return nil, err
+	}
+
+	cr := repoData.GetContainerRegistry(ctx)
+	if err := ValidateRepoContainerRegistry(cr); err != nil {
+		return nil, err
+	}
+
+	regOpts := repoData.GetDockerRegistryOptions(insecureRegistry, skipTlsVerifyRegistry, insecureRegistryHosts)
+	dockerRegistry, err := docker_registry.NewDockerRegistry(ctx, addr, cr, regOpts)
+	if err != nil {
+		return nil, fmt.Errorf("error creating container registry accessor for repo %q: %w", addr, err)
+	}
+
+	return dockerRegistry, nil
+}
+
+type CreateStagesStorageOptions struct {
+	ContainerBackend               container_backend.ContainerBackend
+	InsecureRegistry               bool
+	SkipTlsVerifyRegistry          bool
+	InsecureRegistryHosts          []string
+	CleanupDisabled                bool
+	GitHistoryBasedCleanupDisabled bool
+	SkipMetaCheck                  bool
+}
+
+func (repoData *RepoData) CreateStagesStorage(ctx context.Context, opts *CreateStagesStorageOptions) (storage.PrimaryStagesStorage, error) {
+	addr, err := repoData.GetAddress()
+	if err != nil {
+		return nil, err
+	}
+
+	if addr == storage.LocalStorageAddress {
+		return storage.NewLocalStagesStorage(opts.ContainerBackend), nil
+	} else {
+		dockerRegistry, err := repoData.CreateDockerRegistry(ctx, opts.InsecureRegistry, opts.SkipTlsVerifyRegistry, opts.InsecureRegistryHosts)
+		if err != nil {
+			return nil, err
+		}
+		return storage.NewRepoStagesStorage(&storage.NewRepoStagesStorageOptions{
+			RepoAddress:                    addr,
+			ContainerBackend:               opts.ContainerBackend,
+			DockerRegistry:                 dockerRegistry,
+			CleanupDisabled:                opts.CleanupDisabled,
+			GitHistoryBasedCleanupDisabled: opts.GitHistoryBasedCleanupDisabled,
+			SkipMetaCheck:                  opts.SkipMetaCheck,
+		}), nil
+	}
+}
+
+type RepoData struct {
+	Name string
+
+	Address           *string
+	Addresses         []string
+	Implementation    *string // legacy
+	ContainerRegistry *string
+	DockerHubUsername *string
+	DockerHubPassword *string
+	DockerHubToken    *string
+	GitHubToken       *string
+	HarborUsername    *string
+	HarborPassword    *string
+	QuayToken         *string
+
+	RepoDataOptions
+}
+
+type RepoDataOptions struct {
+	OnlyAddress       bool
+	OptionalRepo      bool
+	MultipleAddresses bool
+}
+
+func NewRepoData(name string, opts RepoDataOptions) *RepoData {
+	return &RepoData{Name: name, RepoDataOptions: opts}
+}
+
+func (d *RepoData) GetAddress() (string, error) {
+	var addr string
+	if d.MultipleAddresses {
+		if len(d.Addresses) > 0 {
+			addr = d.Addresses[0]
+		}
+	} else {
+		addr = *d.Address
+	}
+	if addr == "" {
+		addr = storage.LocalStorageAddress
+	}
+	if !d.OptionalRepo && addr == storage.LocalStorageAddress {
+		return "", fmt.Errorf("--%s=ADDRESS param required", d.Name)
+	}
+	return addr, nil
+}
+
+func (d *RepoData) GetContainerRegistry(ctx context.Context) string {
+	if d.OnlyAddress {
+		return ""
+	}
+
+	if *d.ContainerRegistry != "" {
+		return *d.ContainerRegistry
+	}
+
+	return ""
+}
+
+func (d *RepoData) GetDockerRegistryOptions(insecureRegistry, skipTlsVerifyRegistry bool, insecureRegistryHosts []string) docker_registry.DockerRegistryOptions {
+	opts := docker_registry.DockerRegistryOptions{
+		InsecureRegistry:      insecureRegistry,
+		SkipTlsVerifyRegistry: skipTlsVerifyRegistry,
+		InsecureRegistryHosts: insecureRegistryHosts,
+	}
+
+	if !d.OnlyAddress {
+		opts.DockerHubUsername = lo.FromPtr(d.DockerHubUsername)
+		opts.DockerHubPassword = lo.FromPtr(d.DockerHubPassword)
+		opts.DockerHubToken = lo.FromPtr(d.DockerHubToken)
+		opts.GitHubToken = lo.FromPtr(d.GitHubToken)
+		opts.HarborUsername = lo.FromPtr(d.HarborUsername)
+		opts.HarborPassword = lo.FromPtr(d.HarborPassword)
+		opts.QuayToken = lo.FromPtr(d.QuayToken)
+	}
+
+	return opts
+}
+
+func (repoData *RepoData) SetupCmd(cmd *cobra.Command) {
+	repoNameUpper := strings.ToUpper(strings.ReplaceAll(repoData.Name, "-", "_"))
+	repoData.SetupAddressForRepoData(cmd, repoData.Name, []string{fmt.Sprintf("WERF_%s", repoNameUpper)})
+	if repoData.OnlyAddress {
+		return
+	}
+
+	repoData.SetupContainerRegistryForRepoData(cmd, repoData.Name+"-container-registry", []string{fmt.Sprintf("WERF_%s_CONTAINER_REGISTRY", repoNameUpper)})
+}
+
+func (repoData *RepoData) SetupDeleteCredentials(ctx context.Context, cmd *cobra.Command) {
+	repoNameUpper := strings.ToUpper(strings.ReplaceAll(repoData.Name, "-", "_"))
+	makeEnvVar := func(variableSuffix string) string {
+		return fmt.Sprintf("WERF_%s_%s", repoNameUpper, variableSuffix)
+	}
+	makeOpt := func(optSuffix string) string {
+		return fmt.Sprintf("%s-%s", repoData.Name, optSuffix)
+	}
+
+	repoData.SetupDockerHubUsernameForRepoData(cmd, makeOpt("docker-hub-username"), []string{makeEnvVar("DOCKER_HUB_USERNAME")})
+	repoData.SetupDockerHubPasswordForRepoData(cmd, makeOpt("docker-hub-password"), []string{makeEnvVar("DOCKER_HUB_PASSWORD")})
+	repoData.SetupDockerHubTokenForRepoData(cmd, makeOpt("docker-hub-token"), []string{makeEnvVar("DOCKER_HUB_TOKEN")})
+	repoData.SetupGithubTokenForRepoData(cmd, makeOpt("github-token"), []string{makeEnvVar("GITHUB_TOKEN")})
+	repoData.SetupHarborUsernameForRepoData(cmd, makeOpt("harbor-username"), []string{makeEnvVar("HARBOR_USERNAME")})
+	repoData.SetupHarborPasswordForRepoData(cmd, makeOpt("harbor-password"), []string{makeEnvVar("HARBOR_PASSWORD")})
+	repoData.SetupQuayTokenForRepoData(cmd, makeOpt("quay-token"), []string{makeEnvVar("QUAY_TOKEN")})
+}
+
+func (repoData *RepoData) SetupAddressForRepoData(cmd *cobra.Command, paramName string, paramEnvNames []string) {
+	usage := fmt.Sprintf("Container registry storage address (default %s)", strings.Join(getParamEnvNamesForUsageDescription(paramEnvNames), ", "))
+	if repoData.MultipleAddresses {
+		var defaults []string
+		for _, envName := range paramEnvNames {
+			defaults = append(defaults, GetEnvValues(cmd.Context(), EnvValuesOptions{
+				Name:                 envName,
+				NumberedSuffixesOnly: true,
+			})...)
+		}
+		cmd.Flags().StringArrayVar(&repoData.Addresses, paramName, defaults, usage+". Can be specified multiple times; the first repo is used in the build report. Also accepts numbered environment variables, e.g. $WERF_FINAL_REPO_1, $WERF_FINAL_REPO_2. Flags override environment values.")
+		return
+	}
+
+	repoData.Address = new(string)
+	cmd.Flags().StringVarP(
+		repoData.Address,
+		paramName,
+		"",
+		getDefaultValueByParamEnvNames(paramEnvNames),
+		usage,
+	)
+}
+
+func (repoData *RepoData) SetupContainerRegistryForRepoData(cmd *cobra.Command, paramName string, paramEnvNames []string) {
+	usageTitle := fmt.Sprintf("Choose %s container registry implementation", repoData.Name)
+
+	repoData.ContainerRegistry = new(string)
+	cmd.Flags().StringVarP(
+		repoData.ContainerRegistry,
+		paramName,
+		"",
+		getDefaultValueByParamEnvNames(paramEnvNames),
+		fmt.Sprintf(`%s.
+The following container registries are supported: %s.
+Default %s or auto mode (detect container registry by repo address).`,
+			usageTitle,
+			strings.Join(docker_registry.ImplementationList(), ", "),
+			strings.Join(getParamEnvNamesForUsageDescription(paramEnvNames), ", "),
+		),
+	)
+}
+
+func (repoData *RepoData) SetupDockerHubUsernameForRepoData(cmd *cobra.Command, paramName string, paramEnvNames []string) {
+	usage := fmt.Sprintf("%s Docker Hub username (default %s)", repoData.Name, strings.Join(getParamEnvNamesForUsageDescription(paramEnvNames), ", "))
+
+	repoData.DockerHubUsername = new(string)
+	cmd.Flags().StringVarP(
+		repoData.DockerHubUsername,
+		paramName,
+		"",
+		getDefaultValueByParamEnvNames(paramEnvNames),
+		usage,
+	)
+}
+
+func (repoData *RepoData) SetupDockerHubPasswordForRepoData(cmd *cobra.Command, paramName string, paramEnvNames []string) {
+	usage := fmt.Sprintf("%s Docker Hub password (default %s)", repoData.Name, strings.Join(getParamEnvNamesForUsageDescription(paramEnvNames), ", "))
+
+	repoData.DockerHubPassword = new(string)
+	cmd.Flags().StringVarP(
+		repoData.DockerHubPassword,
+		paramName,
+		"",
+		getDefaultValueByParamEnvNames(paramEnvNames),
+		usage,
+	)
+}
+
+func (repoData *RepoData) SetupDockerHubTokenForRepoData(cmd *cobra.Command, paramName string, paramEnvNames []string) {
+	usage := fmt.Sprintf("%s Docker Hub token (default %s)", repoData.Name, strings.Join(getParamEnvNamesForUsageDescription(paramEnvNames), ", "))
+
+	repoData.DockerHubToken = new(string)
+	cmd.Flags().StringVarP(
+		repoData.DockerHubToken,
+		paramName,
+		"",
+		getDefaultValueByParamEnvNames(paramEnvNames),
+		usage,
+	)
+}
+
+func (repoData *RepoData) SetupGithubTokenForRepoData(cmd *cobra.Command, paramName string, paramEnvNames []string) {
+	usage := fmt.Sprintf("%s GitHub token (default %s)", repoData.Name, strings.Join(getParamEnvNamesForUsageDescription(paramEnvNames), ", "))
+
+	repoData.GitHubToken = new(string)
+	cmd.Flags().StringVarP(
+		repoData.GitHubToken,
+		paramName,
+		"",
+		getDefaultValueByParamEnvNames(paramEnvNames),
+		usage,
+	)
+}
+
+func (repoData *RepoData) SetupHarborUsernameForRepoData(cmd *cobra.Command, paramName string, paramEnvNames []string) {
+	usage := fmt.Sprintf("%s Harbor username (default %s)", repoData.Name, strings.Join(getParamEnvNamesForUsageDescription(paramEnvNames), ", "))
+
+	repoData.HarborUsername = new(string)
+	cmd.Flags().StringVarP(
+		repoData.HarborUsername,
+		paramName,
+		"",
+		getDefaultValueByParamEnvNames(paramEnvNames),
+		usage,
+	)
+}
+
+func (repoData *RepoData) SetupHarborPasswordForRepoData(cmd *cobra.Command, paramName string, paramEnvNames []string) {
+	usage := fmt.Sprintf("%s Harbor password (default %s)", repoData.Name, strings.Join(getParamEnvNamesForUsageDescription(paramEnvNames), ", "))
+
+	repoData.HarborPassword = new(string)
+	cmd.Flags().StringVarP(
+		repoData.HarborPassword,
+		paramName,
+		"",
+		getDefaultValueByParamEnvNames(paramEnvNames),
+		usage,
+	)
+}
+
+func (repoData *RepoData) SetupQuayTokenForRepoData(cmd *cobra.Command, paramName string, paramEnvNames []string) {
+	usage := fmt.Sprintf("%s quay.io token (default %s)", repoData.Name, strings.Join(getParamEnvNamesForUsageDescription(paramEnvNames), ", "))
+
+	repoData.QuayToken = new(string)
+	cmd.Flags().StringVarP(
+		repoData.QuayToken,
+		paramName,
+		"",
+		getDefaultValueByParamEnvNames(paramEnvNames),
+		usage,
+	)
+}
+
+func getDefaultValueByParamEnvNames(paramEnvNames []string) string {
+	var defaultValue string
+	for _, paramEnvName := range paramEnvNames {
+		value := os.Getenv(paramEnvName)
+		if value != "" {
+			defaultValue = value
+			break
+		}
+	}
+	return defaultValue
+}
+
+func getParamEnvNamesForUsageDescription(paramEnvNames []string) []string {
+	paramEnvNamesWithDollar := []string{}
+	for _, paramEnvName := range paramEnvNames {
+		paramEnvNamesWithDollar = append(paramEnvNamesWithDollar, "$"+paramEnvName)
+	}
+	return paramEnvNamesWithDollar
+}
+
+func ValidateRepoContainerRegistry(containerRegistry string) error {
+	supportedValues := docker_registry.ImplementationList()
+	supportedValues = append(supportedValues, "auto", "")
+
+	for _, supportedContainerRegistry := range supportedValues {
+		if supportedContainerRegistry == containerRegistry {
+			return nil
+		}
+	}
+
+	return fmt.Errorf("specified container registry %q is not supported", containerRegistry)
+}

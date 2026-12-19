@@ -1,0 +1,30 @@
+package cmd
+
+import (
+	"github.com/carapace-sh/carapace"
+	"github.com/carapace-sh/carapace-bin/completers/common/git_completer/cmd/common"
+	"github.com/carapace-sh/carapace-bin/pkg/actions/tools/git"
+	"github.com/spf13/cobra"
+)
+
+var diffIndexCmd = &cobra.Command{
+	Use:     "diff-index",
+	Short:   "Compare a tree to the working tree or index",
+	Run:     func(cmd *cobra.Command, args []string) {},
+	GroupID: groups[group_low_level_interrogator].ID,
+}
+
+func init() {
+	carapace.Gen(diffIndexCmd).Standalone()
+
+	diffIndexCmd.Flags().StringS("G", "G", "", "look for differences whose patch text contains added/removed lines that match <regex>")
+	diffIndexCmd.Flags().BoolS("m", "m", false, "make git diff-index say that all non-checked-out files are up to date")
+	diffIndexCmd.Flags().Bool("merge-base", false, "use the merge base between <tree-ish> and HEAD")
+	common.AddDiffFlags(diffIndexCmd)
+	rootCmd.AddCommand(diffIndexCmd)
+
+	carapace.Gen(diffIndexCmd).PositionalCompletion(
+		git.ActionRefs(git.RefOption{}.Default()),
+		carapace.ActionFiles(),
+	)
+}

@@ -1,0 +1,288 @@
+//go:build !no_logs
+
+package config
+
+import (
+	"fmt"
+	"math"
+	"time"
+
+	"github.com/IBM/sarama"
+
+	logsconfig "flashcat.cloud/categraf/config/logs"
+	"flashcat.cloud/categraf/pkg/tls"
+)
+
+const (
+	Docker                  = "docker"
+	Kubernetes              = "kubernetes"
+	DefaultFileCloseTimeout = 60
+)
+
+type (
+	Logs struct {
+		APIKey                string                       `json:"api_key" toml:"api_key"`
+		Enable                bool                         `json:"enable" toml:"enable"`
+		SendTo                string                       `json:"send_to" toml:"send_to"`
+		SendType              string                       `json:"send_type" toml:"send_type"`
+		UseCompression        bool                         `json:"use_compression" toml:"use_compression"`
+		CompressionLevel      int                          `json:"compression_level" toml:"compression_level"`
+		SendWithTLS           bool                         `json:"send_with_tls" toml:"send_with_tls"`
+		BatchWait             int                          `json:"batch_wait" toml:"batch_wait"`
+		RunPath               string                       `json:"run_path" toml:"run_path"`
+		OpenFilesLimit        int                          `json:"open_files_limit" toml:"open_files_limit"`
+		MaxTraverseLimit      int                          `json:"max_traverse_limit" toml:"max_traverse_limit"`
+		MaxDepthLimit         int                          `json:"max_depth_limit" toml:"max_depth_limit"`
+		ScanPeriod            int                          `json:"scan_period" toml:"scan_period"`
+		FrameSize             int                          `json:"frame_size" toml:"frame_size"`
+		CollectContainerAll   bool                         `json:"collect_container_all" toml:"collect_container_all"`
+		ContainerInclude      []string                     `json:"container_include" toml:"container_include"`
+		ContainerExclude      []string                     `json:"container_exclude" toml:"container_exclude"`
+		GlobalProcessingRules []*logsconfig.ProcessingRule `json:"processing_rules" toml:"processing_rules"`
+		Items                 []*logsconfig.LogsConfig     `json:"items" toml:"items"`
+		Tags                  []string                     `json:"tags" toml:"tags"`
+		Accuracy              string                       `toml:"accuracy" json:"accuracy"`
+		KafkaConfig
+		KubeConfig
+
+		ChanSize            int `toml:"chan_size" json:"chan_size"`
+		Pipeline            int `toml:"pipeline" json:"pipeline"`
+		BatchMaxSize        int `toml:"batch_max_size" json:"batch_max_size"`
+		BatchMaxContentSize int `toml:"batch_max_content_size" json:"batch_max_content_size"`
+		BatchConcurrence    int `toml:"batch_max_concurrence" json:"batch_max_concurrence"`
+		ProducerTimeout     int `toml:"producer_timeout" json:"producer_timeout"`
+		FileCloseTimeout    int `json:"file_close_timeout" toml:"file_close_timeout"`
+
+		EnableCollectContainer bool `json:"enable_collect_container" toml:"enable_collect_container"`
+	}
+	KafkaConfig struct {
+		Topic   string   `json:"topic" toml:"topic"`
+		Brokers []string `json:"brokers" toml:"brokers"`
+		*sarama.Config
+
+		CompressionCodec string `json:"compression_codec" toml:"compression_codec"`
+
+		KafkaVersion     string `toml:"kafka_version"`
+		SaslEnable       bool   `toml:"sasl_enable"`
+		SaslMechanism    string `toml:"sasl_mechanism"`
+		SaslVersion      int16  `toml:"sasl_version"`
+		SaslHandshake    bool   `toml:"sasl_handshake"`
+		SaslUser         string `toml:"sasl_user"`
+		SaslPassword     string `toml:"sasl_password"`
+		SaslAuthIdentity string `toml:"sasl_auth_identity"`
+
+		CertificateAuth []string `toml:"certificate_authorities"`
+		tls.ClientConfig
+		PartitionStrategy string `toml:"partition_strategy"`
+	}
+	KubeConfig struct {
+		KubeletHTTPPort  int    `json:"kubernetes_http_kubelet_port" toml:"kubernetes_http_kubelet_port"`
+		KubeletHTTPSPort int    `json:"kubernetes_https_kubelet_port" toml:"kubernetes_https_kubelet_port"`
+		KubeletTokenPath string `json:"kubelet_auth_token_path" toml:"kubelet_auth_token_path"`
+		KubeletCAPath    string `json:"kubelet_client_ca" toml:"kubelet_client_ca"`
+	}
+)
+
+// NewLogSourceWithGlobalTags captures the global tags for a configured or discovered source.
+func NewLogSourceWithGlobalTags(name string, cfg *logsconfig.LogsConfig) *logsconfig.LogSource {
+	source := logsconfig.NewLogSource(name, cfg)
+	if c := Config.Load(); c != nil {
+		source.SetGlobalTags(c.Logs.Tags)
+	}
+	return source
+}
+
+func GetLogRunPath() string {
+	c := Config.Load()
+	if len(c.Logs.RunPath) == 0 {
+		return "/opt/categraf/run"
+	}
+	return c.Logs.RunPath
+}
+func GetLogReadTimeout() int {
+	return 30
+}
+
+func OpenLogsLimit() int {
+	c := Config.Load()
+	if c.Logs.OpenFilesLimit == 0 {
+		return 100
+	}
+	return c.Logs.OpenFilesLimit
+}
+
+func MaxTraverseLimit() int {
+	c := Config.Load()
+	if c.Logs.MaxTraverseLimit <= 0 {
+		return 100000
+	}
+	return c.Logs.MaxTraverseLimit
+}
+
+func MaxDepthLimit() int {
+	c := Config.Load()
+	if c.Logs.MaxDepthLimit <= 0 {
+		return 15
+	}
+	return c.Logs.MaxDepthLimit
+}
+
+func FileScanPeriod() int {
+	c := Config.Load()
+	if c.Logs.ScanPeriod == 0 {
+		return 10
+	}
+	return c.Logs.ScanPeriod
+}
+
+// Validate checks top-level logs configuration values when logs collection is enabled.
+func (l *Logs) Validate() error {
+	if l == nil || !l.Enable {
+		return nil
+	}
+	if l.FileCloseTimeout < 0 {
+		return fmt.Errorf("logs.file_close_timeout must be non-negative, got %d", l.FileCloseTimeout)
+	}
+	if int64(l.FileCloseTimeout) > math.MaxInt64/int64(time.Second) {
+		return fmt.Errorf("logs.file_close_timeout %d overflows duration", l.FileCloseTimeout)
+	}
+	return nil
+}
+
+// FileCloseTimeout returns the grace duration before stopping tailers force-release blocked resources.
+func FileCloseTimeout() time.Duration {
+	c := Config.Load()
+	if c == nil || c.Logs.FileCloseTimeout <= 0 {
+		return time.Duration(DefaultFileCloseTimeout) * time.Second
+	}
+	return time.Duration(c.Logs.FileCloseTimeout) * time.Second
+}
+
+func LogFrameSize() int {
+	c := Config.Load()
+	if c.Logs.FrameSize == 0 {
+		return 9000
+	}
+	return c.Logs.FrameSize
+}
+func NumberOfPipelines() int {
+	c := Config.Load()
+	if c.Logs.Pipeline == 0 {
+		return 4
+	}
+	return c.Logs.Pipeline
+}
+
+func ChanSize() int {
+	c := Config.Load()
+	if c.Logs.ChanSize == 0 {
+		return 100
+	}
+	return c.Logs.ChanSize
+}
+
+func BatchMaxSize() int {
+	l := Config.Load().Logs
+	size := l.BatchMaxSize
+	if size == 0 {
+		size = 100
+	}
+	return max(size, l.ChanSize)
+}
+
+func BatchMaxContentSize() int {
+	c := Config.Load()
+	if c.Logs.BatchMaxContentSize == 0 {
+		return 1000000
+	}
+	return c.Logs.BatchMaxContentSize
+}
+
+func BatchConcurrence() int {
+	return Config.Load().Logs.BatchConcurrence
+}
+
+func ClientTimeout() int {
+	c := Config.Load()
+	if c.Logs.ProducerTimeout == 0 {
+		return 10
+	}
+	return c.Logs.ProducerTimeout
+}
+
+func ValidatePodContainerID() bool {
+	return false
+}
+
+func IsFeaturePresent(t string) bool {
+	return false
+}
+
+func EnableCollectContainer() bool {
+	c := Config.Load()
+	if Version < "v0.3.58" {
+		return c.Logs.CollectContainerAll
+	}
+	return c.Logs.EnableCollectContainer
+}
+
+func GetContainerCollectAll() bool {
+	return Config.Load().Logs.CollectContainerAll
+}
+
+func GetContainerIncludeList() []string {
+	c := Config.Load()
+	if c.Logs.ContainerInclude == nil {
+		return []string{}
+	}
+	return c.Logs.ContainerInclude
+}
+
+func GetContainerExcludeList() []string {
+	c := Config.Load()
+	if c.Logs.ContainerExclude == nil {
+		return []string{}
+	}
+	return c.Logs.ContainerExclude
+}
+
+func (l Logs) Enabled() bool {
+	return l.Enable && (len(l.Items) > 0 || l.EnableCollectContainer)
+}
+
+func (l *Logs) defaults() {
+	if !l.Enable {
+		return
+	}
+	if l.SendType == "kafka" && l.SendWithTLS {
+		l.UseTLS = true
+	}
+	if l.RunPath == "" {
+		l.RunPath = "/opt/categraf/run"
+	}
+	if l.OpenFilesLimit == 0 {
+		l.OpenFilesLimit = 100
+	}
+	if l.ScanPeriod == 0 {
+		l.ScanPeriod = 10
+	}
+	if l.FrameSize == 0 {
+		l.FrameSize = 9000
+	}
+	if l.Pipeline == 0 {
+		l.Pipeline = 4
+	}
+	if l.ChanSize == 0 {
+		l.ChanSize = 100
+	}
+	if l.BatchMaxSize == 0 {
+		l.BatchMaxSize = 100
+	}
+	l.BatchMaxSize = max(l.BatchMaxSize, l.ChanSize)
+	if l.BatchMaxContentSize == 0 {
+		l.BatchMaxContentSize = 1000000
+	}
+	if l.ProducerTimeout == 0 {
+		l.ProducerTimeout = 10
+	}
+}

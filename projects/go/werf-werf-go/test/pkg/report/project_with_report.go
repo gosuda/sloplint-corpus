@@ -1,0 +1,88 @@
+package report
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+
+	. "github.com/onsi/gomega"
+
+	"github.com/werf/nelm/v2/pkg/action"
+	"github.com/werf/werf/v3/pkg/build"
+	werftest "github.com/werf/werf/v3/test/pkg/werf"
+)
+
+type Project struct {
+	*werftest.Project
+}
+
+func NewProjectWithReport(p *werftest.Project) *Project {
+	return &Project{Project: p}
+}
+
+func (p *Project) BuildWithReport(ctx context.Context, buildReportPath string, opts *werftest.WithReportOptions) (string, build.ImagesReport) {
+	if opts == nil {
+		opts = &werftest.WithReportOptions{}
+	}
+
+	args := append([]string{"build", "--save-build-report", "--build-report-path", buildReportPath}, opts.ExtraArgs...)
+	out := p.RunCommand(ctx, args, opts.CommonOptions)
+	buildReportRaw, err := os.ReadFile(buildReportPath)
+	Expect(err).NotTo(HaveOccurred())
+
+	var buildReport build.ImagesReport
+	Expect(json.Unmarshal(buildReportRaw, &buildReport)).To(Succeed())
+
+	return out, buildReport
+}
+
+func (p *Project) ConvergeWithReport(ctx context.Context, deployReportPath string, opts *werftest.WithReportOptions) (combinedOut string, report action.ReleaseReportV3) {
+	if opts == nil {
+		opts = &werftest.WithReportOptions{}
+	}
+
+	args := append([]string{"converge", "--save-deploy-report", "--deploy-report-path", deployReportPath}, opts.ExtraArgs...)
+	out := p.RunCommand(ctx, args, opts.CommonOptions)
+
+	deployReportRaw, err := os.ReadFile(deployReportPath)
+	Expect(err).NotTo(HaveOccurred())
+
+	var deployReport action.ReleaseReportV3
+	Expect(json.Unmarshal(deployReportRaw, &deployReport)).To(Succeed())
+
+	return out, deployReport
+}
+
+func (p *Project) BundlePublishWithReport(ctx context.Context, buildReportPath string, opts *werftest.WithReportOptions) (string, build.ImagesReport) {
+	if opts == nil {
+		opts = &werftest.WithReportOptions{}
+	}
+
+	args := append([]string{"bundle", "publish", "--save-build-report", "--build-report-path", buildReportPath}, opts.ExtraArgs...)
+	out := p.RunCommand(ctx, args, opts.CommonOptions)
+
+	buildReportRaw, err := os.ReadFile(buildReportPath)
+	Expect(err).NotTo(HaveOccurred())
+
+	var buildReport build.ImagesReport
+	Expect(json.Unmarshal(buildReportRaw, &buildReport)).To(Succeed())
+
+	return out, buildReport
+}
+
+func (p *Project) BundleApplyWithReport(ctx context.Context, releaseName, namespace, deployReportPath string, opts *werftest.WithReportOptions) (string, action.ReleaseReportV3) {
+	if opts == nil {
+		opts = &werftest.WithReportOptions{}
+	}
+
+	args := append([]string{"bundle", "apply", "--release", releaseName, "--namespace", namespace, "--save-deploy-report", "--deploy-report-path", deployReportPath}, opts.ExtraArgs...)
+	out := p.RunCommand(ctx, args, opts.CommonOptions)
+
+	deployReportRaw, err := os.ReadFile(deployReportPath)
+	Expect(err).NotTo(HaveOccurred())
+
+	var deployReport action.ReleaseReportV3
+	Expect(json.Unmarshal(deployReportRaw, &deployReport)).To(Succeed())
+
+	return out, deployReport
+}

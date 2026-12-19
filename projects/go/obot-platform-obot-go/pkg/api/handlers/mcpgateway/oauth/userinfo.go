@@ -1,0 +1,84 @@
+package oauth
+
+import (
+	"cmp"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"slices"
+	"strings"
+
+	"github.com/obot-platform/obot/pkg/api"
+)
+
+// UserInfoResponse represents the OpenID Connect UserInfo response
+type UserInfoResponse struct {
+	// Required claim - subject identifier
+	Sub string `json:"sub"`
+
+	// Profile scope claims
+	Name              string `json:"name,omitempty"`
+	PreferredUsername string `json:"preferred_username,omitempty"`
+	Picture           string `json:"picture,omitempty"`
+	Zoneinfo          string `json:"zoneinfo,omitempty"`
+	UpdatedAt         int64  `json:"updated_at,omitempty"`
+
+	// Email scope claims
+	Email string `json:"email,omitempty"`
+}
+
+func (h *handler) userInfo(req api.Context) error {
+	scope := cmp.Or(req.User.GetExtra()["oauthScope"]...)
+	if !slices.Contains(strings.Fields(scope), "profile") {
+		slog.Info("Denied OAuth userinfo request due to insufficient scope", "userID", req.User.GetUID())
+		return h.writeUserInfoError(req, http.StatusUnauthorized,
+			"invalid_scope", "Insufficient scope")
+	}
+
+	userID := req.User.GetUID()
+	user, err := req.GatewayClient.UserByID(req.Context(), userID)
+	if err != nil {
+		// Don't reveal whether user exists - return generic error
+		slog.Info("Denied OAuth userinfo request due to invalid token user context", "userID", userID)
+		return h.writeUserInfoError(req, http.StatusForbidden, "invalid_token", "Invalid token")
+	}
+
+	response := &UserInfoResponse{
+		Sub:               userID,
+		PreferredUsername: user.Username,
+		Picture:           user.IconURL,
+		Zoneinfo:          user.Timezone,
+		Email:             user.Email,
+	}
+
+	// Use DisplayName as name, fallback to Username if DisplayName is empty
+	if user.DisplayName != "" {
+		response.Name = user.DisplayName
+	} else {
+		response.Name = user.Username
+	}
+	slog.Info("Returned OAuth userinfo response", "userID", userID)
+
+	return req.Write(response)
+}
+
+// writeUserInfoError writes an OAuth 2.0 Bearer token error response per RFC 6750
+func (h *handler) writeUserInfoError(req api.Context, statusCode int, errorCode, description string) error {
+	// Set WWW-Authenticate header for 401 responses
+	if statusCode == http.StatusUnauthorized {
+		wwwAuth := fmt.Sprintf(`Bearer error="%s"`, errorCode)
+		if description != "" {
+			wwwAuth += fmt.Sprintf(`, error_description="%s"`, description)
+		}
+		req.ResponseWriter.Header().Set("WWW-Authenticate", wwwAuth)
+	}
+
+	// Return JSON error response
+	req.ResponseWriter.Header().Set("Content-Type", "application/json")
+	req.WriteHeader(statusCode)
+
+	return req.Write(map[string]string{
+		"error":             errorCode,
+		"error_description": description,
+	})
+}

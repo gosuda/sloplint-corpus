@@ -1,0 +1,28 @@
+package cmd
+
+import (
+	"github.com/carapace-sh/carapace"
+	"github.com/spf13/cobra"
+)
+
+var rootCmd = &cobra.Command{
+	Use:   "pamac",
+	Short: "package manager utility",
+	Long:  "https://wiki.manjaro.org/index.php/Pamac",
+	Run:   func(cmd *cobra.Command, args []string) {},
+}
+
+func Execute() error {
+	return rootCmd.Execute()
+}
+func init() {
+	carapace.Gen(rootCmd).Standalone()
+
+	rootCmd.Flags().StringP("help", "h", "", "show help")
+	rootCmd.Flags().Bool("version", false, "show version")
+
+	carapace.Gen(rootCmd).FlagCompletion(carapace.ActionMap{
+		"help": carapace.ActionValues("build", "checkupdates", "clean", "clone", "info", "install", "list", "reinstall", "remove", "search", "update", "upgrade"),
+	})
+
+}

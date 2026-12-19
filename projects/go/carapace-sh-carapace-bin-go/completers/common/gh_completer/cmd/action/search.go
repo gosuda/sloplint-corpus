@@ -1,0 +1,71 @@
+package action
+
+import (
+	"strings"
+
+	"github.com/carapace-sh/carapace"
+	"github.com/spf13/cobra"
+)
+
+// ActionSearchMultiRepo handles the stringslice `repo` flag of the search commands.
+// For each repo given function is invoked with a fake repo flag and the return values are merged.
+func ActionSearchMultiRepo(cmd *cobra.Command, f func(cmd *cobra.Command) carapace.Action) carapace.Action {
+	return carapace.ActionCallback(func(c carapace.Context) carapace.Action {
+		repos, err := cmd.Flags().GetStringSlice("repo")
+		if err != nil {
+			return carapace.ActionMessage(err.Error())
+		}
+
+		if len(repos) == 0 {
+			repos = append(repos, "")
+		}
+
+		batch := carapace.Batch()
+		for _, repo := range repos {
+			name := repo
+			batch = append(batch, carapace.ActionCallback(func(c carapace.Context) carapace.Action {
+				dummyCmd := &cobra.Command{}
+				dummyCmd.Flags().String("repo", name, "fake repo flag")
+				if name != "" {
+					dummyCmd.Flag("repo").Changed = true
+				}
+				return f(dummyCmd)
+			}))
+		}
+		return batch.ToA()
+	})
+}
+
+// ActionSearchRange completes dates and ranges for search qualifiers
+func ActionSearchRange(a carapace.Action) carapace.Action {
+	return carapace.ActionCallback(func(c carapace.Context) carapace.Action {
+		prefix := ""
+		if strings.HasPrefix(c.Value, "<=") || strings.HasPrefix(c.Value, ">=") {
+			prefix = c.Value[:2]
+		} else if strings.HasPrefix(c.Value, "<") || strings.HasPrefix(c.Value, ">") {
+			prefix = c.Value[:1]
+		}
+
+		return carapace.Batch(
+			carapace.ActionValuesDescribed(
+				"<", "before",
+				"<=", "on or before",
+				">", "after",
+				">=", "on or after",
+			),
+			carapace.ActionCallback(func(c carapace.Context) carapace.Action {
+				if prefix != "" {
+					c.Value = strings.TrimPrefix(c.Value, prefix)
+					return a.Invoke(c).Prefix(prefix).ToA()
+
+				}
+				return carapace.ActionMultiParts("..", func(c carapace.Context) carapace.Action {
+					if len(c.Parts) > 1 {
+						return carapace.ActionValues()
+					}
+					return a.NoSpace()
+				})
+			}),
+		).ToA()
+	})
+}

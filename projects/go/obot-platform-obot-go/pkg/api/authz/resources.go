@@ -1,0 +1,265 @@
+package authz
+
+import (
+	"net/http"
+
+	"github.com/obot-platform/obot/apiclient/types"
+	v1 "github.com/obot-platform/obot/pkg/storage/apis/obot.obot.ai/v1"
+)
+
+var (
+	apiResources = map[string][]string{
+		types.GroupAPI: {
+			"GET    /api/all-mcps/servers/{mcpserver_id}",
+			"GET    /api/all-mcps/servers/{mcpserver_id}/tools",
+			"GET    /api/all-mcps/servers/{mcpserver_id}/resources",
+			"GET    /api/all-mcps/servers/{mcpserver_id}/resources/{resource_uri}",
+			"GET    /api/all-mcps/servers/{mcpserver_id}/prompts",
+			"GET    /api/all-mcps/servers/{mcpserver_id}/prompts/{prompt_name}",
+			"GET    /api/all-mcps/entries/{entry_id}",
+			"GET    /oauth/callback/{oauth_request_id}",
+			"GET    /oauth/callback/{oauth_request_id}/{mcp_id}",
+			"GET    /oauth/mcp/callback",
+			"GET    /oauth/consent/{oauth_request_id}",
+			"POST   /oauth/consent/{oauth_request_id}/approve",
+			"POST   /oauth/consent/{oauth_request_id}/cancel",
+			"GET    /oauth/complete/{oauth_request_id}",
+			"GET    /api/oauth/vmcp/{mcp_id}",
+			"GET    /api/oauth/vmcp/{mcp_id}/components/{component_mcp_id}",
+			"GET    /api/mcp-stats/{mcp_id}",
+			"GET    /api/mcp-audit-logs/{mcp_id}",
+			"GET    /api/mcp-server-instances",
+			"GET    /api/mcp-server-instances/{mcp_server_instance_id}",
+			"GET    /api/vmcps",
+			"POST   /api/vmcps",
+			"GET    /api/vmcps/{vmcp_id}",
+			"POST   /api/vmcps/{vmcp_id}/launch",
+			"GET    /api/vmcps/{vmcp_id}/oauth-url",
+			"DELETE /api/vmcps/{vmcp_id}/oauth",
+			"GET    /api/vmcps/{vmcp_id}/oauth-status",
+			"DELETE /api/vmcps/{vmcp_id}/components/{component_id}/oauth",
+			"GET    /api/vmcps/{vmcp_id}/tools",
+			"GET    /api/vmcps/{vmcp_id}/resources",
+			"GET    /api/vmcps/{vmcp_id}/resources/{resource_uri}",
+			"GET    /api/vmcps/{vmcp_id}/prompts",
+			"GET    /api/vmcps/{vmcp_id}/prompts/{prompt_name}",
+			"PUT    /api/vmcps/{vmcp_id}",
+			"POST   /api/vmcps/{vmcp_id}/trigger-update",
+			"POST   /api/vmcps/{vmcp_id}/reveal",
+			"POST   /api/vmcps/{vmcp_id}/deconfigure",
+			"DELETE /api/vmcps/{vmcp_id}",
+			"POST   /api/vmcps/{vmcp_id}/components/{component_id}/generate-tool-previews",
+			"POST   /api/vmcps/{vmcp_id}/components/{component_id}/generate-tool-previews/oauth-url",
+			"GET    /api/vmcp-instances",
+			"POST   /api/vmcp-instances",
+			"GET    /api/vmcp-instances/{vmcp_instance_id}",
+			"POST   /api/vmcp-instances/{vmcp_instance_id}/tester/chat",
+			"PUT    /api/vmcp-instances/{vmcp_instance_id}",
+			"DELETE /api/vmcp-instances/{vmcp_instance_id}",
+			"POST   /api/vmcp-instances/{vmcp_instance_id}/configure",
+			"POST   /api/vmcp-instances/{vmcp_instance_id}/reveal",
+			"POST   /api/vmcp-instances/{vmcp_instance_id}/deconfigure",
+			"GET    /api/mcp-servers",
+			"GET    /api/mcp-servers/{mcpserver_id}",
+			"GET    /api/mcp-servers/{mcpserver_id}/oauth-url",
+			"GET    /api/mcp-servers/{mcpserver_id}/logs",
+			"POST   /api/mcp-servers/{mcpserver_id}/restart",
+			"GET    /api/users/{user_id}",
+			"DELETE /api/users/{user_id}",
+			"PATCH  /api/users/{user_id}",
+			"GET    /api/users/{user_id}/activities",
+			"GET    /api/users/{user_id}/token-usage",
+			"GET    /api/users/{user_id}/total-token-usage",
+			"GET    /api/workspaces",
+			"DELETE /api/me/agent-delegations/{delegation_id}",
+			// What the user set up through the agent of one of their delegations (checkAgentDelegation). The vMCP's path
+			// value is not vmcp_id, so that checkVMCP does not apply: the user reaches the vMCP through the agent,
+			// whatever they may reach on their own.
+			"GET    /api/me/agent-delegations/{delegation_id}/setup",
+			"PUT    /api/me/agent-delegations/{delegation_id}/setup/vmcps/{setup_vmcp_id}/configuration",
+			"POST   /api/me/agent-delegations/{delegation_id}/setup/vmcps/{setup_vmcp_id}/components/{component_id}/oauth",
+			"DELETE /api/me/agent-delegations/{delegation_id}/setup/vmcps/{setup_vmcp_id}/components/{component_id}/oauth",
+		},
+		types.GroupPowerUser: {
+			"GET    /api/workspaces/{workspace_id}",
+			"GET    /api/workspaces/{workspace_id}/entries",
+			"POST   /api/workspaces/{workspace_id}/entries",
+			"DELETE /api/workspaces/{workspace_id}/entries/{entry_id}",
+			"GET    /api/workspaces/{workspace_id}/entries/{entry_id}",
+			"PUT    /api/workspaces/{workspace_id}/entries/{entry_id}",
+			"POST   /api/workspaces/{workspace_id}/entries/{entry_id}/reveal",
+			"GET    /api/workspaces/{workspace_id}/entries/{entry_id}/servers",
+			"GET    /api/workspaces/{workspace_id}/entries/{entry_id}/servers/{mcpserver_id}",
+			"POST   /api/workspaces/{workspace_id}/entries/{entry_id}/generate-tool-previews",
+			"POST   /api/workspaces/{workspace_id}/entries/{entry_id}/generate-tool-previews/oauth-url",
+			"GET    /api/workspaces/{workspace_id}/entries/{entry_id}/servers/{mcpserver_id}/details",
+			"GET    /api/workspaces/{workspace_id}/entries/{entry_id}/servers/{mcpserver_id}/logs",
+			"POST   /api/workspaces/{workspace_id}/entries/{entry_id}/servers/{mcpserver_id}/restart",
+			"GET    /api/workspaces/{workspace_id}/entries/{entry_id}/oauth-credentials",
+			"POST   /api/workspaces/{workspace_id}/entries/{entry_id}/oauth-credentials",
+			"DELETE /api/workspaces/{workspace_id}/entries/{entry_id}/oauth-credentials",
+		},
+		types.GroupPowerUserPlus: {
+			"GET    /api/workspaces/{workspace_id}/servers",
+			"GET    /api/workspaces/{workspace_id}/servers/{mcp_server_id}",
+			"GET    /api/workspaces/{workspace_id}/servers/{mcp_server_id}/oauth-url",
+			"GET    /api/workspaces/{workspace_id}/servers/{mcp_server_id}/instances",
+			"GET    /api/workspaces/{workspace_id}/servers/{mcp_server_id}/details",
+			"GET    /api/workspaces/{workspace_id}/servers/{mcp_server_id}/logs",
+			"POST   /api/workspaces/{workspace_id}/servers/{mcp_server_id}/restart",
+			"GET    /api/workspaces/{workspace_id}/access-control-rules",
+			"POST   /api/workspaces/{workspace_id}/access-control-rules",
+			"DELETE /api/workspaces/{workspace_id}/access-control-rules/{access_control_rule_id}",
+			"GET    /api/workspaces/{workspace_id}/access-control-rules/{access_control_rule_id}",
+			"PUT    /api/workspaces/{workspace_id}/access-control-rules/{access_control_rule_id}",
+		},
+		types.GroupMCP: {
+			"GET    /mcp-connect/{mcp_id}",
+			"POST   /mcp-connect/{mcp_id}",
+			"DELETE /mcp-connect/{mcp_id}",
+		},
+		types.GroupClaudeEnvironment: {
+			// Runners poll component OAuth with the same current-user and MCP scope checks as connecting.
+			"GET    /api/oauth/vmcp/{mcp_id}",
+		},
+		types.GroupCompositeMCP: {
+			"GET    /mcp-connect-composite/{mcp_id}",
+			"POST   /mcp-connect-composite/{mcp_id}",
+			"DELETE /mcp-connect-composite/{mcp_id}",
+		},
+		// A public vMCP request forwarded to its connection's owner arrives on the composite route.
+		types.GroupVMCPHandoff: {
+			"GET    /mcp-connect-composite/{mcp_id}",
+			"POST   /mcp-connect-composite/{mcp_id}",
+			"DELETE /mcp-connect-composite/{mcp_id}",
+		},
+		types.GroupSkills: {
+			"GET /api/skills/{skill_id}",
+			"GET /api/skills/{skill_id}/download",
+			"GET /api/skills/{skill_id}/preview",
+		},
+		types.GroupDeviceScans: {
+			"GET    /api/devices/scans/{scan_id}",
+		},
+		UnauthenticatedGroup: {
+			// Allow unauthenticated access to MCP connect endpoints.
+			// This allows the authorization to pass, but the handler will issue the 401 with the WWW-Authenticate header.
+			"/mcp-connect/",
+		},
+	}
+)
+
+type Resources struct {
+	MCPServerID             string
+	MCPServerInstanceID     string
+	MCPServerCatalogEntryID string
+	VMCPComponentMCPID      string
+	VMCPID                  string
+	VMCPInstanceID          string
+	// MCPID identifies a vMCP, vMCP instance, or migrated alias. Internal requests may identify component servers or instances.
+	MCPID              string
+	WorkspaceID        string
+	SkillID            string
+	DeviceScanID       string
+	OAuthAuthRequestID string
+	// AgentDelegationID is a user's approval for an agent to act on their behalf, which only the user reaches.
+	AgentDelegationID string
+	Authorizated      ResourcesAuthorized
+}
+
+type ResourcesAuthorized struct {
+	MCPServer             *v1.MCPServer
+	MCPServerInstance     *v1.MCPServerInstance
+	MCPServerCatalogEntry *v1.MCPServerCatalogEntry
+	VMCP                  *v1.VMCP
+	VMCPInstance          *v1.VMCPInstance
+	PowerUserWorkspace    *v1.PowerUserWorkspace
+	Skill                 *v1.Skill
+}
+
+func (a *Authorizer) evaluateResources(req *http.Request, vars GetVar, user User) (bool, error) {
+	resources := Resources{
+		MCPServerID:             vars("mcpserver_id"),
+		MCPServerInstanceID:     vars("mcp_server_instance_id"),
+		MCPServerCatalogEntryID: vars("entry_id"),
+		VMCPComponentMCPID:      vars("component_mcp_id"),
+		VMCPID:                  vars("vmcp_id"),
+		VMCPInstanceID:          vars("vmcp_instance_id"),
+		MCPID:                   vars("mcp_id"),
+		WorkspaceID:             vars("workspace_id"),
+		SkillID:                 vars("skill_id"),
+		DeviceScanID:            vars("scan_id"),
+		OAuthAuthRequestID:      vars("oauth_request_id"),
+		AgentDelegationID:       vars("delegation_id"),
+	}
+
+	if !a.checkUser(user, vars("user_id")) {
+		return false, nil
+	}
+
+	if ok, err := a.checkPowerUserWorkspace(req, &resources, user); !ok || err != nil {
+		return false, err
+	}
+
+	if ok, err := a.checkMCPServer(req, &resources, user); !ok || err != nil {
+		return false, err
+	}
+
+	if ok, err := a.checkMCPServerInstance(req, &resources, user); !ok || err != nil {
+		return false, err
+	}
+
+	if ok, err := a.checkVMCP(req, &resources, user); !ok || err != nil {
+		return false, err
+	}
+
+	if ok, err := a.checkVMCPInstance(req, &resources, user); !ok || err != nil {
+		return false, err
+	}
+
+	if ok, err := a.checkCatalogEntry(req, &resources, user); !ok || err != nil {
+		return false, err
+	}
+
+	if ok, err := a.checkMCPID(req, &resources, user); !ok || err != nil {
+		return false, err
+	}
+
+	if ok, err := a.checkVMCPComponent(req, &resources, user); !ok || err != nil {
+		return false, err
+	}
+
+	if ok, err := a.checkSkill(req, &resources, user); !ok || err != nil {
+		return false, err
+	}
+
+	if ok, err := a.checkDeviceScan(req, &resources, user); !ok || err != nil {
+		return false, err
+	}
+
+	if ok, err := a.checkOAuthAuthRequest(req, &resources, user); !ok || err != nil {
+		return false, err
+	}
+
+	if ok, err := a.checkAgentDelegation(req, &resources, user); !ok || err != nil {
+		return false, err
+	}
+
+	return true, nil
+}
+
+func (a *Authorizer) authorizeAPIResources(req *http.Request, user User) bool {
+	for _, group := range user.GetGroups() {
+		vars, matches := a.apiResources[group].Match(req)
+		if !matches {
+			continue
+		}
+
+		ok, err := a.evaluateResources(req, vars, user)
+		if err == nil && ok {
+			return true
+		}
+	}
+
+	return false
+}

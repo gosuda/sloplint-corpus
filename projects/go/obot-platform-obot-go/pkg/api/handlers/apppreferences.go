@@ -1,0 +1,82 @@
+package handlers
+
+import (
+	"github.com/obot-platform/obot/apiclient/types"
+	"github.com/obot-platform/obot/pkg/api"
+	v1 "github.com/obot-platform/obot/pkg/storage/apis/obot.obot.ai/v1"
+	"github.com/obot-platform/obot/pkg/system"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	kclient "sigs.k8s.io/controller-runtime/pkg/client"
+)
+
+type AppPreferencesHandler struct{}
+
+func NewAppPreferencesHandler() *AppPreferencesHandler {
+	return nil
+}
+
+func (*AppPreferencesHandler) Get(req api.Context) error {
+	var prefs v1.AppPreferences
+	err := req.Storage.Get(req.Context(), kclient.ObjectKey{
+		Namespace: req.Namespace(),
+		Name:      system.AppPreferencesName,
+	}, &prefs)
+
+	if apierrors.IsNotFound(err) {
+		// Return empty preferences if not yet configured
+		return req.Write(types.AppPreferences{})
+	}
+	if err != nil {
+		return err
+	}
+
+	converted := convertAppPreferences(prefs)
+	return req.Write(converted)
+}
+
+func (*AppPreferencesHandler) Update(req api.Context) error {
+	var input types.AppPreferences
+	if err := req.Read(&input); err != nil {
+		return err
+	}
+
+	var prefs v1.AppPreferences
+	err := req.Get(&prefs, system.AppPreferencesName)
+
+	if apierrors.IsNotFound(err) {
+		// Create new preferences
+		prefs = v1.AppPreferences{
+			Name:      system.AppPreferencesName,
+			Namespace: req.Namespace(),
+			Spec: v1.AppPreferencesSpec{
+				Logos: input.Logos,
+				Theme: input.Theme,
+			},
+		}
+
+		if err := req.Create(&prefs); err != nil {
+			return err
+		}
+	} else if err != nil {
+		return err
+	} else {
+		// Update existing preferences
+		prefs.Spec.Logos = input.Logos
+		prefs.Spec.Theme = input.Theme
+
+		if err := req.Update(&prefs); err != nil {
+			return err
+		}
+	}
+
+	converted := convertAppPreferences(prefs)
+	return req.Write(converted)
+}
+
+func convertAppPreferences(prefs v1.AppPreferences) types.AppPreferences {
+	return types.AppPreferences{
+		Logos:    prefs.Spec.Logos,
+		Theme:    prefs.Spec.Theme,
+		Metadata: MetadataFrom(&prefs),
+	}
+}

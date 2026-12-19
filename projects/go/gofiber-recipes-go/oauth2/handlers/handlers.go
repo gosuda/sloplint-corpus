@@ -1,0 +1,34 @@
+package handlers
+
+import (
+	"oauth2/models"
+
+	"github.com/gofiber/fiber/v3"
+)
+
+// HTMLPages will render and return "public" pages
+func HTMLPages(c fiber.Ctx) error {
+	models.SYSLOG.Debug("entering HTMLPages", "url", c.OriginalURL())
+	defer models.SYSLOG.Debug("exiting HTMLPages")
+
+	p := c.Path()
+	switch p {
+	case "/index.html":
+		return c.Render("index", fiber.Map{})
+
+	case "/welcome.html":
+		sessData, err := models.MySessionStore.Get(c)
+		if err != nil {
+			return c.Redirect().Status(fiber.StatusInternalServerError).To("/errpage.html")
+		}
+
+		return c.Render("welcome", fiber.Map{
+			"tokenValue": sessData.Get("oauth-token"),
+		})
+
+	case "/errpage.html":
+		return c.Render("errpage", fiber.Map{})
+	}
+
+	return c.Next()
+}

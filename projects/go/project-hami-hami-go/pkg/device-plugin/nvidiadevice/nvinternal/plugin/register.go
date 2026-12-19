@@ -1,0 +1,460 @@
+/*
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * The HAMi Contributors require contributions made to
+ * this file be licensed under the Apache-2.0 license or a
+ * compatible open source license.
+ */
+
+/*
+ * Licensed to NVIDIA CORPORATION under one or more contributor
+ * license agreements. See the NOTICE file distributed with
+ * this work for additional information regarding copyright
+ * ownership. NVIDIA CORPORATION licenses this file to you under
+ * the Apache License, Version 2.0 (the "License"); you may
+ * not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+/*
+ * Modifications Copyright The HAMi Authors. See
+ * GitHub history for details.
+ */
+
+package plugin
+
+import (
+	"bytes"
+	"cmp"
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/NVIDIA/go-nvml/pkg/nvml"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/klog/v2"
+
+	"github.com/Project-HAMi/HAMi/pkg/device"
+	"github.com/Project-HAMi/HAMi/pkg/device/nvidia"
+	"github.com/Project-HAMi/HAMi/pkg/util"
+)
+
+// int8Slice wraps an []int8 with more functions.
+type int8Slice []int8
+
+// String turns a nil terminated int8Slice into a string
+func (s int8Slice) String() string {
+	var b []byte
+	for _, c := range s {
+		if c == 0 {
+			break
+		}
+		b = append(b, byte(c))
+	}
+	return string(b)
+}
+
+// GetNumaNode returns the NUMA node associated with the GPU device
+func GetNumaNode(d nvml.Device) (bool, int, error) {
+	info, ret := d.GetPciInfo()
+	if ret != nvml.SUCCESS {
+		return false, 0, fmt.Errorf("error getting PCI Bus Info of device: %v", ret)
+	}
+	// Discard leading zeros.
+	busID := strings.ToLower(strings.TrimPrefix(int8Slice(info.BusId[:]).String(), "0000"))
+	b, err := os.ReadFile(fmt.Sprintf("/sys/bus/pci/devices/%s/numa_node", busID))
+	if err != nil {
+		return false, 0, err
+	}
+	node, err := strconv.Atoi(string(bytes.TrimSpace(b)))
+	if err != nil {
+		return false, 0, fmt.Errorf("error parsing value for NUMA node: %v", err)
+	}
+	if node < 0 {
+		return false, 0, nil
+	}
+	return true, node, nil
+}
+
+// nvmlInit is overridable in tests to simulate NVML init failures without a real driver.
+var nvmlInit = nvml.Init
+
+// calculateGPUScore is overridable in tests to simulate topology-score calculation failures.
+var calculateGPUScore = nvidia.CalculateGPUScore
+
+func (plugin *NvidiaDevicePlugin) getAPIDevices() (*[]*device.DeviceInfo, error) {
+	devs := plugin.Devices()
+	klog.V(5).InfoS("getAPIDevices", "devices", devs)
+	getHandle := nvml.DeviceGetHandleByUUID
+	// Remote Start leaves the MIG manager inactive; registration uses its own NVML session.
+	if plugin.migMgr != nil && plugin.operatingMode != nvidia.RemoteMode {
+		done, err := plugin.migMgr.beginOperation()
+		if err != nil {
+			return nil, fmt.Errorf("query GPU inventory (operating mode %q): %w", plugin.operatingMode, err)
+		}
+		defer done()
+		getHandle = plugin.migMgr.nvmllib.DeviceGetHandleByUUID
+	} else if plugin.operatingMode == nvidia.MigMode {
+		return nil, fmt.Errorf("MIG manager is not configured")
+	} else {
+		if ret := nvmlInit(); ret != nvml.SUCCESS {
+			return nil, fmt.Errorf("nvml init failed: %v", ret)
+		}
+		defer nvml.Shutdown()
+	}
+	res := make([]*device.DeviceInfo, 0, len(devs))
+
+	// Log mode-related warnings once per scan instead of per device
+	isMigMode := plugin.operatingMode == nvidia.MigMode
+	if isMigMode {
+		klog.V(3).Info("MIG mode enabled: memory scaling and core scaling are not applied")
+	}
+
+	for UUID, dev := range devs {
+		ndev, ret := getHandle(UUID)
+		if ret != nvml.SUCCESS {
+			klog.Errorf("skipping device uuid=%s: nvml DeviceGetHandleByUUID failed: %v", UUID, ret)
+			continue
+		}
+		idx, ret := ndev.GetIndex()
+		if ret != nvml.SUCCESS {
+			klog.Errorf("skipping device uuid=%s: nvml GetIndex failed: %v", UUID, ret)
+			continue
+		}
+		memoryTotal := 0
+		memory, ret := ndev.GetMemoryInfo()
+		switch ret {
+		case nvml.SUCCESS:
+			memoryTotal = int(memory.Total)
+		case nvml.ERROR_NOT_SUPPORTED:
+			// Unified memory architecture GPUs (e.g., NVIDIA GB10/DGX Spark) don't support
+			// traditional memory queries. Use PreConfiguredDeviceMemory from config as fallback.
+			if plugin.schedulerConfig.PreConfiguredDeviceMemory != nil && *plugin.schedulerConfig.PreConfiguredDeviceMemory > 0 {
+				memoryTotal = int(*plugin.schedulerConfig.PreConfiguredDeviceMemory) * 1024 * 1024
+				klog.Warningf("GetMemoryInfo not supported for device %s, using configured PreConfiguredDeviceMemory: %d MB",
+					UUID, *plugin.schedulerConfig.PreConfiguredDeviceMemory)
+			} else {
+				klog.Errorf("GetMemoryInfo not supported for device %s (unified memory architecture) "+
+					"and PreConfiguredDeviceMemory not configured. Skipping this device. "+
+					"Set 'preConfiguredDeviceMemory' in nvidia config to the total GPU memory in MB.", UUID)
+				continue
+			}
+		default:
+			klog.Errorf("skipping device uuid=%s: nvml GetMemoryInfo failed: %v", UUID, ret)
+			continue
+		}
+		Model, ret := ndev.GetName()
+		if ret != nvml.SUCCESS {
+			klog.Errorf("skipping device uuid=%s: nvml GetName failed: %v", UUID, ret)
+			continue
+		}
+
+		registeredmem := int64(memoryTotal / 1024 / 1024)
+		if plugin.schedulerConfig.DeviceMemoryScaling != nil && *plugin.schedulerConfig.DeviceMemoryScaling != 1 && !isMigMode {
+			registeredmem = int64(float64(registeredmem) * *plugin.schedulerConfig.DeviceMemoryScaling)
+			klog.V(3).Infof("Device id=%v: MemoryScaling=%v, registeredmem=%v", idx, *plugin.schedulerConfig.DeviceMemoryScaling, registeredmem)
+		}
+		// when NVIDIA-Tesla P4, the device info is : ID:GPU-e290caca-2f0c-9582-acab-67a142b61ffa,Health:Healthy,Topology:nil,
+		// it is more reasonable to think of healthy as case-insensitive
+		health := strings.EqualFold(dev.Health, "healthy")
+		ok, numa, err := GetNumaNode(ndev)
+		if !ok {
+			klog.ErrorS(err, "failed to get numa information from sysfs", "idx", idx)
+		}
+		Model = nvidia.NormalizeDeviceModel(Model)
+		devcore := int64(100)
+		if !isMigMode && plugin.schedulerConfig.DeviceCoreScaling != nil {
+			devcore = int64(*plugin.schedulerConfig.DeviceCoreScaling * 100)
+		}
+		deviceSplitCount := uint(10)
+		if plugin.schedulerConfig.DeviceSplitCount != nil {
+			deviceSplitCount = *plugin.schedulerConfig.DeviceSplitCount
+		}
+
+		info := &device.DeviceInfo{
+			ID:      UUID,
+			Index:   uint(idx),
+			Count:   int64(deviceSplitCount),
+			Devmem:  registeredmem,
+			Devcore: devcore,
+			Type:    Model,
+			Numa:    numa,
+			Mode:    plugin.operatingMode,
+			Health:  health,
+		}
+		if plugin.mpsV3 != nil {
+			info.Health = info.Health && plugin.mpsV3.gpuHealthy(UUID)
+			info.CustomInfo = plugin.mpsV3.deviceInfo(UUID)
+		}
+		if isMigMode {
+			info.MIGProfiles = plugin.discoverMigProfiles(ndev, Model)
+			if len(info.MIGProfiles) == 0 {
+				klog.InfoS("skip MIG device with no discovered profile capacity", "id", UUID, "model", Model)
+				continue
+			}
+			plugin.rememberMigCard(UUID, registeredmem, info.MIGProfiles)
+			info.Count = 0
+			for _, profile := range info.MIGProfiles {
+				if int64(profile.InstanceCount) > info.Count {
+					info.Count = int64(profile.InstanceCount)
+				}
+			}
+		}
+		res = append(res, info)
+		klog.V(3).Infof("Registered device id=%v, memory=%vMB, type=%v, numa=%v, health=%v", idx, registeredmem, Model, numa, health)
+	}
+	// devs is a map, so sort the result. RegisterInAnnotation compares the
+	// encoded list with deviceCache to decide whether to patch the node.
+	slices.SortFunc(res, func(a, b *device.DeviceInfo) int {
+		return cmp.Or(cmp.Compare(a.Index, b.Index), strings.Compare(a.ID, b.ID))
+	})
+	return &res, nil
+}
+
+func (plugin *NvidiaDevicePlugin) discoverMigProfiles(dev nvml.Device, model string) []device.MigProfile {
+	out := make([]device.MigProfile, 0)
+	var fullGPUMultiprocessors uint32
+	for _, profileID := range profileNameToGIProfileID {
+		profileInfo, ret := dev.GetGpuInstanceProfileInfo(profileID)
+		if ret == nvml.SUCCESS && profileInfo.MultiprocessorCount > fullGPUMultiprocessors {
+			fullGPUMultiprocessors = profileInfo.MultiprocessorCount
+		}
+	}
+	for _, allowed := range plugin.schedulerConfig.MigProfileAllowlist {
+		if !containsModel(model, allowed.Models) {
+			continue
+		}
+		klog.InfoS("discovering MIG profile capabilities", "model", model, "profiles", allowed.Profiles)
+		for _, profileName := range allowed.Profiles {
+			profileID, ok := profileNameToGIProfileID[profileSliceKey(profileName)]
+			if !ok {
+				continue
+			}
+			profileInfo, ret := dev.GetGpuInstanceProfileInfo(profileID)
+			if ret != nvml.SUCCESS {
+				klog.InfoS("skip MIG profile placement discovery", "profile", profileName, "step", "profile-info", "err", nvml.ErrorString(ret))
+				continue
+			}
+			placements, ret := dev.GetGpuInstancePossiblePlacements(&profileInfo)
+			if ret != nvml.SUCCESS {
+				klog.InfoS("skip MIG profile placement discovery", "profile", profileName, "step", "possible-placements", "err", nvml.ErrorString(ret))
+				continue
+			}
+			profile := device.MigProfile{
+				Name: profileName, MemoryMB: int64(profileInfo.MemorySizeMB),
+				SliceCount: profileInfo.SliceCount, InstanceCount: profileInfo.InstanceCount,
+			}
+			if fullGPUMultiprocessors > 0 {
+				profile.Core = int64((profileInfo.MultiprocessorCount*100 + fullGPUMultiprocessors - 1) / fullGPUMultiprocessors)
+			}
+			for _, placement := range placements {
+				profile.Placements = append(profile.Placements, device.MigPlacement{Start: placement.Start, Size: placement.Size})
+			}
+			out = append(out, profile)
+		}
+		break
+	}
+	klog.InfoS("discovered MIG profile capabilities", "model", model, "profiles", out)
+	return out
+}
+
+// RegisterInAnnotation scans devices and patches node annotations.
+// Returns (changed, error) where changed indicates whether the annotation was actually updated.
+func (plugin *NvidiaDevicePlugin) RegisterInAnnotation() (bool, error) {
+	devices, err := plugin.getAPIDevices()
+	if err != nil {
+		klog.ErrorS(err, "failed to get API devices", "operatingMode", plugin.operatingMode)
+		return false, err
+	}
+
+	// Log compact summary at V(3); full details at V(5)
+	klog.V(3).Infof("Discovered %d device(s) for registration", len(*devices))
+	klog.V(5).InfoS("Device details", "devices", devices)
+
+	annos := make(map[string]string)
+	node, err := util.GetNodeWithContext(plugin.operationContext(), util.NodeName)
+	if err != nil {
+		klog.Errorln("get node error", err.Error())
+		return false, err
+	}
+	if plugin.schedulerConfig.ReportNodeCapacity != nil && *plugin.schedulerConfig.ReportNodeCapacity {
+		var totalMemory int64
+		var totalCores int64
+		for _, dev := range *devices {
+			if dev.Health {
+				totalMemory += dev.Devmem
+				totalCores += dev.Devcore
+			}
+		}
+		memName := plugin.schedulerConfig.ResourceMemoryName
+		if memName == "" {
+			memName = "nvidia.com/gpumem"
+		}
+		coreName := plugin.schedulerConfig.ResourceCoreName
+		if coreName == "" {
+			coreName = "nvidia.com/gpucores"
+		}
+		resList := corev1.ResourceList{
+			corev1.ResourceName(memName):  *resource.NewQuantity(totalMemory, resource.DecimalSI),
+			corev1.ResourceName(coreName): *resource.NewQuantity(totalCores, resource.DecimalSI),
+		}
+		klog.Infof("Updating node status capacity with memory/core resources: %v", resList)
+		if patchErr := util.PatchNodeStatusCapacityWithContext(plugin.operationContext(), node, resList); patchErr != nil {
+			klog.Errorf("failed to patch node status capacity: %v", patchErr)
+		}
+	}
+
+	var encodeddevices string
+	if plugin.operatingMode == nvidia.MpsV3Mode {
+		data, err := json.Marshal(*devices)
+		if err != nil {
+			return false, fmt.Errorf("marshal MPS v3 device registration: %w", err)
+		}
+		encodeddevices = string(data)
+	} else {
+		encodeddevices = device.MarshalNodeDevices(*devices)
+	}
+	topologyEnabled := os.Getenv("ENABLE_TOPOLOGY_SCORE") == "true"
+	// The score annotation is patched with the inventory, so it can be deleted
+	// or overwritten the same way. Compare it with the last score this plugin
+	// patched rather than recomputing it on every pass.
+	scoreCurrent := !topologyEnabled || plugin.topologyScoreCache == "" ||
+		node.Annotations[nvidia.RegisterGPUPairScore] == plugin.topologyScoreCache
+	if encodeddevices == plugin.deviceCache && node.Annotations[nvidia.RegisterAnnos] == encodeddevices && scoreCurrent {
+		klog.V(3).Info("Device info unchanged, skipping annotation update")
+		return false, nil
+	}
+
+	var data []byte
+	if topologyEnabled {
+		gpuScore, hasAsymmetry, err := plugin.topologyScore(device.GetDevicesUUIDList(*devices))
+		if err != nil {
+			klog.ErrorS(err, "calculate gpu topo score error")
+			return false, err
+		}
+		if hasAsymmetry {
+			util.EmitNodeWarningEventWithContext(plugin.operationContext(), node, "AsymmetricGPUP2PLink",
+				"One or more GPU pairs on this node have asymmetric P2P link data; "+
+					"affected pairs scored 0 (possible NVLink hardware or driver issue)",
+				time.Hour)
+		}
+		data, err = json.Marshal(gpuScore)
+		if err != nil {
+			klog.ErrorS(err, "marshal gpu score error.")
+			return false, err
+		}
+	}
+	klog.V(4).InfoS("patch nvidia topo score to node", "hami.io/node-nvidia-score", string(data))
+	annos[nvidia.RegisterAnnos] = encodeddevices
+	if len(data) > 0 {
+		annos[nvidia.RegisterGPUPairScore] = string(data)
+	}
+	klog.Infof("Updating node annotations with %d device(s)", len(*devices))
+	klog.V(3).Infof("Annotation content: %v", annos)
+	err = util.PatchNodeAnnotationsWithContext(plugin.operationContext(), node, annos)
+	if err != nil {
+		klog.Errorln("patch node error", err.Error())
+		util.EmitNodeWarningEventWithContext(plugin.operationContext(), node, "RegistrationFailed",
+			fmt.Sprintf("Failed to patch node annotation: %v", err),
+			10*time.Minute)
+		return true, err
+	}
+	plugin.deviceCache = encodeddevices
+	plugin.topologyScoreCache = string(data)
+	return true, nil
+}
+
+func (plugin *NvidiaDevicePlugin) WatchAndRegister(disableNVML <-chan bool, ackDisableWatchAndRegister chan<- bool) {
+	ctx := plugin.operationContext()
+	klog.Info("Starting WatchAndRegister")
+	errorSleepInterval := time.Second * 5
+	successSleepInterval := time.Second * 30
+	var disableWatchAndRegister bool
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case disable := <-disableNVML:
+			if disable {
+				// when received disableNVML signal, stop the watch and register all the time
+				klog.Info("Received disableNVML signal, stopping WatchAndRegister")
+				disableWatchAndRegister = true
+			} else {
+				// when received enableNVML signal, start the watch and register again
+				klog.Info("Received enableNVML signal, resuming WatchAndRegister")
+				disableWatchAndRegister = false
+			}
+
+		default:
+		}
+		if disableWatchAndRegister {
+			klog.V(3).Info("WatchAndRegister is disabled, sleeping")
+			select {
+			case ackDisableWatchAndRegister <- true:
+			case <-ctx.Done():
+				return
+			}
+			if !waitForRegistration(ctx, successSleepInterval) {
+				return
+			}
+			continue
+		}
+		changed, err := plugin.RegisterInAnnotation()
+		if err != nil {
+			klog.Errorf("Failed to register annotation: %v. Retrying in %v...", err, errorSleepInterval)
+			if !waitForRegistration(ctx, errorSleepInterval) {
+				return
+			}
+		} else {
+			if changed {
+				klog.Infof("Successfully updated node annotation. Next check in %v...", successSleepInterval)
+			} else {
+				klog.V(3).Infof("No device changes detected. Next check in %v...", successSleepInterval)
+			}
+			if !waitForRegistration(ctx, successSleepInterval) {
+				return
+			}
+		}
+	}
+}
+
+func (plugin *NvidiaDevicePlugin) topologyScore(available []string) (nvidia.ListDeviceScore, bool, error) {
+	if plugin.migMgr != nil && plugin.operatingMode != nvidia.RemoteMode {
+		done, err := plugin.migMgr.beginOperation()
+		if err != nil {
+			return nil, false, fmt.Errorf("query GPU topology (operating mode %q): %w", plugin.operatingMode, err)
+		}
+		defer done()
+		return nvidia.CalculateGPUScoreWithNVML(plugin.migMgr.nvmllib, available)
+	}
+	if plugin.operatingMode == nvidia.MigMode {
+		return nil, false, fmt.Errorf("MIG manager is not configured")
+	}
+	return calculateGPUScore(available)
+}
+
+func waitForRegistration(ctx context.Context, interval time.Duration) bool {
+	timer := time.NewTimer(interval)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}

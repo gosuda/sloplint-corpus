@@ -1,0 +1,66 @@
+package basic_test
+
+import (
+	"testing"
+
+	"github.com/werf/werf/v3/test/pkg/suite_init"
+)
+
+type setupEnvOptions struct {
+	ContainerBackendMode        string
+	WithLocalRepo               bool
+	WithStagedDockerfileBuilder bool
+	State                       string
+}
+
+func TestSuite(t *testing.T) {
+	requiredTools := []string{"docker", "git"}
+	suite_init.MakeTestSuiteEntrypointFunc("Build/mutate suite", suite_init.TestSuiteEntrypointFuncOptions{
+		RequiredSuiteTools: requiredTools,
+	})(t)
+}
+
+var SuiteData = struct {
+	suite_init.SuiteData
+
+	WerfRepo string
+}{}
+
+var (
+	_ = SuiteData.SetupStubs(suite_init.NewStubsData())
+	_ = SuiteData.SetupSynchronizedSuiteCallbacks(suite_init.NewSynchronizedSuiteCallbacksData())
+	_ = SuiteData.SetupWerfBinary(suite_init.NewWerfBinaryData(SuiteData.SynchronizedSuiteCallbacksData))
+	_ = SuiteData.SetupProjectName(suite_init.NewProjectNameData(SuiteData.StubsData))
+	_ = SuiteData.SetupTmp(suite_init.NewTmpDirData())
+
+	_ = SuiteData.SetupProjectCleanup()
+)
+
+func setupEnv(opts setupEnvOptions) {
+	SuiteData.SetContainerBackendMode(opts.ContainerBackendMode)
+
+	if opts.WithLocalRepo {
+		SuiteData.Stubs.SetEnv(
+			"WERF_REPO",
+			suite_init.TestRepo(SuiteData.ProjectName),
+		)
+	} else {
+		SuiteData.Stubs.UnsetEnv("WERF_REPO")
+	}
+
+	if opts.WithLocalRepo {
+		SuiteData.Stubs.SetEnv("WERF_INSECURE_REGISTRY", "1")
+		SuiteData.Stubs.SetEnv("WERF_SKIP_TLS_VERIFY_REGISTRY", "1")
+	} else {
+		SuiteData.Stubs.UnsetEnv("WERF_INSECURE_REGISTRY")
+		SuiteData.Stubs.UnsetEnv("WERF_SKIP_TLS_VERIFY_REGISTRY")
+	}
+
+	if opts.WithStagedDockerfileBuilder {
+		SuiteData.Stubs.SetEnv("WERF_FORCE_STAGED_DOCKERFILE", "1")
+	} else {
+		SuiteData.Stubs.UnsetEnv("WERF_FORCE_STAGED_DOCKERFILE")
+	}
+
+	SuiteData.Stubs.SetEnv("ENV_SECRET", "WERF_BUILD_SECRET")
+}

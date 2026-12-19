@@ -1,0 +1,1095 @@
+// Package messages 提供 Claude Messages API 的处理器
+package messages
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log"
+	"net/http"
+	"net/url"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/BenedictKing/ccx/internal/config"
+	"github.com/BenedictKing/ccx/internal/copilot"
+	"github.com/BenedictKing/ccx/internal/handlers/common"
+	"github.com/BenedictKing/ccx/internal/httpclient"
+	"github.com/BenedictKing/ccx/internal/keypool"
+	"github.com/BenedictKing/ccx/internal/metrics"
+	"github.com/BenedictKing/ccx/internal/middleware"
+	"github.com/BenedictKing/ccx/internal/scheduler"
+	"github.com/BenedictKing/ccx/internal/utils"
+	"github.com/gin-gonic/gin"
+)
+
+const (
+	modelsRequestTimeout    = 5 * time.Second
+	modelsMaxAttempts       = 3
+	modelsMaxKeysPerChannel = 5
+	modelsDiscoveryCacheTTL = 10 * time.Second
+)
+
+var errNoChannelWithDisabledKeys = errors.New("no channel with disabled keys")
+
+// copilotTokenResolver 解析 Copilot runtime token；测试可替换以注入 mock，避免真实 GitHub 调用。
+var copilotTokenResolver = copilot.ResolveTokenWithProxy
+
+// ModelsResponse OpenAI 兼容的 models 响应格式
+type ModelsResponse struct {
+	Object  string       `json:"object"`
+	Data    []ModelEntry `json:"data"`
+	HasMore bool         `json:"has_more"`
+	FirstID string       `json:"first_id,omitempty"`
+	LastID  string       `json:"last_id,omitempty"`
+}
+
+// ModelEntry 单个模型条目
+type ModelEntry struct {
+	ID                  string   `json:"id"`
+	Name                string   `json:"name,omitempty"`
+	Object              string   `json:"object"`
+	Type                string   `json:"type,omitempty"`
+	Created             int64    `json:"created"`
+	CreatedAt           string   `json:"created_at,omitempty"`
+	OwnedBy             string   `json:"owned_by"`
+	DisplayName         string   `json:"display_name,omitempty"`
+	LabelOverride       string   `json:"labelOverride,omitempty"`
+	Supports1M          bool     `json:"supports1m,omitempty"`
+	ContextWindow       int      `json:"context_window,omitempty"`
+	MaxOutputTokens     int      `json:"max_output_tokens,omitempty"`
+	AnthropicFamilyTier string   `json:"anthropicFamilyTier,omitempty"`
+	IsFamilyDefault     bool     `json:"isFamilyDefault,omitempty"`
+	InputModalities     []string `json:"input_modalities,omitempty"`
+}
+
+// ModelsHandler 合并近期常用渠道的模型列表和已知的配置、原生测试模型。
+func ModelsHandler(envCfg *config.EnvConfig, cfgManager *config.ConfigManager, routingStore *metrics.RoutingStore, nativeModels func(string, *config.UpstreamConfig) []string) gin.HandlerFunc {
+	cache := newModelsDiscoveryCache()
+
+	return func(c *gin.Context) {
+		middleware.ProxyAuthMiddleware(envCfg)(c)
+		if c.IsAborted() {
+			return
+		}
+
+		req := modelsCollectionRequest{
+			ctx:          c.Request.Context(),
+			cfgManager:   cfgManager,
+			cfg:          cfgManager.GetConfig(),
+			nativeModels: nativeModels,
+			routePrefix:  c.Param("routePrefix"),
+			channelName:  c.GetHeader("X-Channel"),
+		}
+		if req.channelName == "" {
+			ctx, cancel := context.WithTimeout(req.ctx, modelsUsageQueryTimeout)
+			now := time.Now()
+			usage, err := routingStore.RecentChannelSuccesses(ctx, now.Add(-modelsUsageWindow), now)
+			cancel()
+			if err != nil {
+				log.Printf("[Models] 读取近期渠道用量失败，使用内存记录: %v", err)
+			}
+			req.usage = usage
+		}
+		cacheKey := modelsDiscoveryCacheKey{
+			routePrefix: req.routePrefix,
+			channelName: req.channelName,
+		}
+
+		results := collectModelsFromAllKinds(req)
+		liveLists := make([][]ModelEntry, 0, len(results))
+		modelLists := make([][]ModelEntry, 0, len(results)+1)
+		modelCounts := make(map[scheduler.ChannelKind]int, len(results))
+		hasCandidate := false
+		for _, kind := range modelsChannelKinds {
+			result := results[kind]
+			if len(result.live) > 0 {
+				liveLists = append(liveLists, result.live)
+			}
+			models := mergeModels(result.live, result.supplement)
+			modelLists = append(modelLists, models)
+			modelCounts[kind] = len(models)
+			hasCandidate = hasCandidate || result.hasCandidate
+		}
+		if len(liveLists) > 0 {
+			// 测试模型和配置回退每次重新计算，不写入实时列表缓存。
+			cache.Set(cacheKey, mergeModels(liveLists...))
+		} else if cached, ok := cache.Get(cacheKey); ok {
+			log.Printf("[Models] 实时发现失败，合入缓存: routePrefix=%q, channel=%q, cached=%d",
+				req.routePrefix, req.channelName, len(cached))
+			modelLists = append(modelLists, cached)
+		}
+
+		mergedModels := mergeModels(modelLists...)
+		if len(mergedModels) == 0 {
+			if hasCandidate {
+				c.JSON(http.StatusServiceUnavailable, gin.H{
+					"error": gin.H{
+						"message": "models endpoint temporarily unavailable from configured upstreams",
+						"type":    "upstream_unavailable",
+					},
+				})
+				return
+			}
+			c.JSON(http.StatusNotFound, gin.H{
+				"error": gin.H{
+					"message": "models endpoint not available from any upstream",
+					"type":    "not_found_error",
+				},
+			})
+			return
+		}
+
+		log.Printf("[Models] 合并完成: messages=%d, responses=%d, chat=%d, gemini=%d, images=%d, vectors=%d, merged=%d",
+			modelCounts[scheduler.ChannelKindMessages], modelCounts[scheduler.ChannelKindResponses], modelCounts[scheduler.ChannelKindChat],
+			modelCounts[scheduler.ChannelKindGemini], modelCounts[scheduler.ChannelKindImages], modelCounts[scheduler.ChannelKindVectors], len(mergedModels))
+
+		c.JSON(http.StatusOK, buildModelsResponse(mergedModels))
+	}
+}
+
+type modelsDiscoveryCacheKey struct {
+	routePrefix string
+	channelName string
+}
+
+type modelsDiscoveryCacheEntry struct {
+	models    []ModelEntry
+	expiresAt time.Time
+}
+
+type modelsDiscoveryCache struct {
+	mu      sync.RWMutex
+	entries map[modelsDiscoveryCacheKey]modelsDiscoveryCacheEntry
+}
+
+func newModelsDiscoveryCache() *modelsDiscoveryCache {
+	return &modelsDiscoveryCache{
+		entries: make(map[modelsDiscoveryCacheKey]modelsDiscoveryCacheEntry),
+	}
+}
+
+func (cache *modelsDiscoveryCache) Get(key modelsDiscoveryCacheKey) ([]ModelEntry, bool) {
+	now := time.Now()
+
+	cache.mu.RLock()
+	entry, ok := cache.entries[key]
+	if !ok || now.After(entry.expiresAt) {
+		cache.mu.RUnlock()
+		return nil, false
+	}
+	models := cloneModelEntries(entry.models)
+	cache.mu.RUnlock()
+
+	return models, true
+}
+
+func (cache *modelsDiscoveryCache) Set(key modelsDiscoveryCacheKey, models []ModelEntry) {
+	now := time.Now()
+
+	cache.mu.Lock()
+	for cachedKey, entry := range cache.entries {
+		if now.After(entry.expiresAt) {
+			delete(cache.entries, cachedKey)
+		}
+	}
+	cache.entries[key] = modelsDiscoveryCacheEntry{
+		models:    cloneModelEntries(models),
+		expiresAt: now.Add(modelsDiscoveryCacheTTL),
+	}
+	cache.mu.Unlock()
+}
+
+func cloneModelEntries(models []ModelEntry) []ModelEntry {
+	cloned := append([]ModelEntry(nil), models...)
+	for i := range cloned {
+		cloned[i].InputModalities = append([]string(nil), cloned[i].InputModalities...)
+	}
+	return cloned
+}
+
+// ModelsDetailHandler 处理 /v1/models/:model 请求，转发到上游
+func ModelsDetailHandler(envCfg *config.EnvConfig, cfgManager *config.ConfigManager, channelScheduler *scheduler.ChannelScheduler) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		middleware.ProxyAuthMiddleware(envCfg)(c)
+		if c.IsAborted() {
+			return
+		}
+
+		modelID := c.Param("model")
+		if modelID == "" {
+			c.JSON(http.StatusBadRequest, gin.H{
+				"error": gin.H{
+					"message": "model id is required",
+					"type":    "invalid_request_error",
+				},
+			})
+			return
+		}
+
+		for _, kind := range []scheduler.ChannelKind{
+			scheduler.ChannelKindMessages,
+			scheduler.ChannelKindResponses,
+			scheduler.ChannelKindChat,
+			scheduler.ChannelKindGemini,
+			scheduler.ChannelKindImages,
+			scheduler.ChannelKindVectors,
+		} {
+			if body, upstream, ok := tryModelsRequest(c, cfgManager, channelScheduler, "GET", "/"+modelID, kind); ok {
+				var model ModelEntry
+				if json.Unmarshal(body, &model) == nil && model.MaxOutputTokens == 0 {
+					if model.ID == "" {
+						model.ID = modelID
+					}
+					model = normalizeModelEntry(model, upstream, cfgManager.GetConfig().UpstreamModelCapabilities)
+					if model.MaxOutputTokens > 0 {
+						// 详情仍保留上游所有字段，只补缺失的输出上限。
+						var fields map[string]json.RawMessage
+						if json.Unmarshal(body, &fields) == nil && fields != nil {
+							fields["max_output_tokens"], _ = json.Marshal(model.MaxOutputTokens)
+							if enriched, err := json.Marshal(fields); err == nil {
+								body = enriched
+							}
+						}
+					}
+				}
+				c.Data(http.StatusOK, "application/json", body)
+				return
+			}
+		}
+
+		c.JSON(http.StatusNotFound, gin.H{
+			"error": gin.H{
+				"message": "model not found",
+				"type":    "not_found_error",
+			},
+		})
+	}
+}
+
+type modelsAPIKeyCandidate struct {
+	apiKey           string
+	disabledFallback bool
+}
+
+func parseModelsResponseForKind(body []byte, upstream *config.UpstreamConfig, globalCapabilities map[string]config.UpstreamModelCapability, kind scheduler.ChannelKind) []ModelEntry {
+	// Gemini 渠道或 serviceType=gemini 的渠道返回 {"models": [...]} 格式
+	if kind == scheduler.ChannelKindGemini {
+		models := parseGeminiModelsResponse(body)
+		if len(models) == 0 {
+			return nil
+		}
+		return enrichModelsForUpstream(models, upstream, globalCapabilities)
+	}
+
+	// 尝试 OpenAI 格式解析
+	var resp ModelsResponse
+	if err := json.Unmarshal(body, &resp); err != nil {
+		log.Printf("[%s-Models] 解析渠道响应失败: %v", channelKindLabel(kind), err)
+		return nil
+	}
+
+	// data 为空时尝试 {"models": [...]} 格式（Codex 模型目录的 slug，或 Responses 渠道中 serviceType=gemini 的 name）
+	if len(resp.Data) == 0 {
+		resp.Data = parseModelsListFallback(body, kind)
+		if len(resp.Data) == 0 {
+			return nil
+		}
+	}
+
+	return enrichModelsForUpstream(resp.Data, upstream, globalCapabilities)
+}
+
+func parseModelsListFallback(body []byte, kind scheduler.ChannelKind) []ModelEntry {
+	items, err := common.ParseModelsListItems(body)
+	if err != nil {
+		log.Printf("[%s-Models] 渠道响应不是模型列表: %v", channelKindLabel(kind), err)
+		return nil
+	}
+	entries := make([]ModelEntry, 0, len(items))
+	for _, item := range items {
+		entries = append(entries, ModelEntry{ID: item.ID, Object: "model", DisplayName: item.DisplayName})
+	}
+	return entries
+}
+
+func enrichModelModalitiesForUpstream(models []ModelEntry, upstream *config.UpstreamConfig) []ModelEntry {
+	return enrichModelsForUpstream(models, upstream, nil)
+}
+
+func enrichModelsForUpstream(models []ModelEntry, upstream *config.UpstreamConfig, globalCapabilities map[string]config.UpstreamModelCapability) []ModelEntry {
+	if upstream == nil {
+		return normalizeModelEntries(models, nil, globalCapabilities)
+	}
+
+	enriched := make([]ModelEntry, 0, len(models)+1)
+	seen := make(map[string]int, len(models)+1)
+	addOrUpdate := func(model ModelEntry) {
+		model = normalizeModelEntry(model, upstream, globalCapabilities)
+		if model.ID == "" {
+			return
+		}
+		if idx, exists := seen[model.ID]; exists {
+			enriched[idx] = mergeModelEntryMetadata(enriched[idx], model)
+			return
+		}
+		seen[model.ID] = len(enriched)
+		enriched = append(enriched, model)
+	}
+
+	for _, model := range models {
+		modelID := strings.TrimSpace(model.ID)
+		if modelID == "" {
+			modelID = strings.TrimSpace(model.Name)
+		}
+		if _, isRequestModel := upstream.ModelMapping[modelID]; isRequestModel {
+			model.InputModalities = inputModalitiesForRequestModel(upstream, modelID)
+		} else {
+			model.InputModalities = inputModalitiesForActualModel(upstream, modelID)
+		}
+		addOrUpdate(model)
+	}
+
+	if fallback := strings.TrimSpace(upstream.VisionFallbackModel); fallback != "" && !upstream.NoVision {
+		addOrUpdate(ModelEntry{
+			ID:              fallback,
+			Object:          "model",
+			InputModalities: inputModalitiesForActualModel(upstream, fallback),
+		})
+	}
+
+	return enriched
+}
+
+func normalizeModelEntries(models []ModelEntry, upstream *config.UpstreamConfig, globalCapabilities map[string]config.UpstreamModelCapability) []ModelEntry {
+	normalized := make([]ModelEntry, 0, len(models))
+	for _, model := range models {
+		model = normalizeModelEntry(model, upstream, globalCapabilities)
+		if model.ID != "" {
+			normalized = append(normalized, model)
+		}
+	}
+	return normalized
+}
+
+func normalizeModelEntry(model ModelEntry, upstream *config.UpstreamConfig, globalCapabilities map[string]config.UpstreamModelCapability) ModelEntry {
+	model.ID = strings.TrimSpace(model.ID)
+	model.Name = strings.TrimSpace(model.Name)
+	if model.ID == "" {
+		model.ID = model.Name
+	}
+	if model.Name == "" {
+		model.Name = model.ID
+	}
+	if model.Object == "" {
+		model.Object = "model"
+	}
+	if model.Type == "" {
+		model.Type = "model"
+	}
+	if model.CreatedAt == "" && model.Created > 0 {
+		model.CreatedAt = time.Unix(model.Created, 0).UTC().Format(time.RFC3339)
+	}
+
+	resolved := config.ResolveUpstreamCapability(model.ID, upstream, globalCapabilities)
+	if model.DisplayName == "" {
+		model.DisplayName = resolved.Capability.DisplayName
+	}
+	if model.LabelOverride == "" {
+		model.LabelOverride = model.DisplayName
+	}
+	if !model.Supports1M && resolved.Capability.ContextWindowTokens >= 1000000 {
+		model.Supports1M = true
+	}
+	if model.ContextWindow == 0 {
+		model.ContextWindow = resolved.Capability.ContextWindowTokens
+	}
+	if model.MaxOutputTokens == 0 {
+		model.MaxOutputTokens = resolved.Capability.MaxOutputTokens
+	}
+	if model.AnthropicFamilyTier == "" {
+		model.AnthropicFamilyTier = anthropicFamilyTierForModel(model.ID, resolved.ActualModel, resolved.Capability.DisplayName)
+	}
+
+	return model
+}
+
+func mergeModelEntryMetadata(existing, incoming ModelEntry) ModelEntry {
+	existing.InputModalities = mergeInputModalities(existing.InputModalities, incoming.InputModalities)
+	if existing.Name == "" {
+		existing.Name = incoming.Name
+	}
+	if existing.Object == "" {
+		existing.Object = incoming.Object
+	}
+	if existing.Type == "" {
+		existing.Type = incoming.Type
+	}
+	if existing.Created == 0 {
+		existing.Created = incoming.Created
+	}
+	if existing.CreatedAt == "" {
+		existing.CreatedAt = incoming.CreatedAt
+	}
+	if existing.OwnedBy == "" {
+		existing.OwnedBy = incoming.OwnedBy
+	}
+	if existing.DisplayName == "" {
+		existing.DisplayName = incoming.DisplayName
+	}
+	if existing.LabelOverride == "" {
+		existing.LabelOverride = incoming.LabelOverride
+	}
+	existing.Supports1M = existing.Supports1M || incoming.Supports1M
+	if existing.ContextWindow == 0 {
+		existing.ContextWindow = incoming.ContextWindow
+	}
+	if existing.MaxOutputTokens == 0 {
+		existing.MaxOutputTokens = incoming.MaxOutputTokens
+	}
+	if existing.AnthropicFamilyTier == "" {
+		existing.AnthropicFamilyTier = incoming.AnthropicFamilyTier
+	}
+	existing.IsFamilyDefault = existing.IsFamilyDefault || incoming.IsFamilyDefault
+	return existing
+}
+
+func buildModelsResponse(models []ModelEntry) ModelsResponse {
+	markAnthropicFamilyDefaults(models)
+	resp := ModelsResponse{
+		Object:  "list",
+		Data:    models,
+		HasMore: false,
+	}
+	if len(models) > 0 {
+		resp.FirstID = models[0].ID
+		resp.LastID = models[len(models)-1].ID
+	}
+	return resp
+}
+
+func markAnthropicFamilyDefaults(models []ModelEntry) {
+	seen := make(map[string]bool)
+	for i := range models {
+		tier := models[i].AnthropicFamilyTier
+		if tier == "" {
+			continue
+		}
+		if seen[tier] {
+			models[i].IsFamilyDefault = false
+			continue
+		}
+		models[i].IsFamilyDefault = true
+		seen[tier] = true
+	}
+}
+
+func anthropicFamilyTierForModel(requestModel, actualModel, displayName string) string {
+	for _, value := range []string{requestModel, actualModel, displayName} {
+		lower := strings.ToLower(value)
+		switch {
+		case strings.Contains(lower, "fable"):
+			return "fable"
+		case strings.Contains(lower, "mythos"):
+			return "mythos"
+		case strings.Contains(lower, "opus"):
+			return "opus"
+		case strings.Contains(lower, "sonnet"):
+			return "sonnet"
+		case strings.Contains(lower, "haiku"):
+			return "haiku"
+		}
+	}
+	return ""
+}
+
+func inputModalitiesForActualModel(upstream *config.UpstreamConfig, modelID string) []string {
+	if actualModelSupportsImageInput(upstream, modelID) {
+		return []string{"text", "image"}
+	}
+	return []string{"text"}
+}
+
+func inputModalitiesForRequestModel(upstream *config.UpstreamConfig, modelID string) []string {
+	if requestModelSupportsImageInput(upstream, modelID) {
+		return []string{"text", "image"}
+	}
+	return []string{"text"}
+}
+
+func requestModelSupportsImageInput(upstream *config.UpstreamConfig, modelID string) bool {
+	if upstream == nil || upstream.NoVision {
+		return false
+	}
+
+	actualModel := config.RedirectModel(modelID, upstream)
+	if actualModelSupportsImageInput(upstream, actualModel) {
+		return true
+	}
+
+	fallback := strings.TrimSpace(upstream.VisionFallbackModel)
+	return fallback != "" && actualModelSupportsImageInput(upstream, fallback)
+}
+
+func actualModelSupportsImageInput(upstream *config.UpstreamConfig, modelID string) bool {
+	if upstream == nil || upstream.NoVision {
+		return false
+	}
+
+	for _, noVisionModel := range upstream.NoVisionModels {
+		if noVisionModel == modelID {
+			return false
+		}
+	}
+	return true
+}
+
+func mergeInputModalities(a, b []string) []string {
+	if hasInputModality(a, "image") || hasInputModality(b, "image") {
+		return []string{"text", "image"}
+	}
+	if len(a) > 0 || len(b) > 0 {
+		return []string{"text"}
+	}
+	return nil
+}
+
+func hasInputModality(modalities []string, modality string) bool {
+	for _, item := range modalities {
+		if item == modality {
+			return true
+		}
+	}
+	return false
+}
+
+// parseGeminiModelsResponse 解析 Gemini 格式的模型列表响应
+func parseGeminiModelsResponse(body []byte) []ModelEntry {
+	var geminiResp struct {
+		Models []struct {
+			Name string `json:"name"`
+		} `json:"models"`
+	}
+	if err := json.Unmarshal(body, &geminiResp); err != nil {
+		log.Printf("[Gemini-Models] 解析响应失败: %v", err)
+		return nil
+	}
+
+	entries := make([]ModelEntry, 0, len(geminiResp.Models))
+	for _, m := range geminiResp.Models {
+		id := m.Name
+		if idx := strings.LastIndex(m.Name, "/"); idx >= 0 {
+			id = m.Name[idx+1:]
+		}
+		entries = append(entries, ModelEntry{ID: id, Object: "model"})
+	}
+	return entries
+}
+
+// modelSortKey 返回模型的排序键，用于智能排序
+// Claude 系列模型按能力排序，其他模型按字母序
+func modelSortKey(id string) string {
+	lowerID := strings.ToLower(id)
+
+	// Claude 原生模型排序（按能力从高到低）
+	claudeModels := map[string]string{
+		"claude-fable-5":             "001-fable",
+		"claude-mythos-5":            "002-mythos",
+		"claude-opus-4-8":            "003-opus-4-8",
+		"claude-opus-4-7":            "004-opus-4-7",
+		"claude-opus-4-6":            "005-opus-4-6",
+		"claude-sonnet-4-6":          "006-sonnet-4-6",
+		"claude-haiku-4-5-20251001":  "007-haiku-4-5",
+		"claude-3-5-sonnet-20241022": "008-sonnet-3-5",
+		"claude-3-5-haiku-20241022":  "009-haiku-3-5",
+		"claude-3-opus-20240229":     "010-opus-3",
+		"claude-3-sonnet-20240229":   "011-sonnet-3",
+		"claude-3-haiku-20240307":    "012-haiku-3",
+	}
+	if key, ok := claudeModels[lowerID]; ok {
+		return key
+	}
+
+	// 通用 Claude tier 匹配（用于自定义名称）
+	if strings.Contains(lowerID, "fable") {
+		return "001-fable-" + lowerID
+	}
+	if strings.Contains(lowerID, "mythos") {
+		return "002-mythos-" + lowerID
+	}
+	if strings.Contains(lowerID, "opus") {
+		return "003-opus-" + lowerID
+	}
+	if strings.Contains(lowerID, "sonnet") {
+		return "006-sonnet-" + lowerID
+	}
+	if strings.Contains(lowerID, "haiku") {
+		return "007-haiku-" + lowerID
+	}
+
+	// Kimi 系列排序（按能力从高到低）
+	kimiModels := map[string]string{
+		"kimi-for-coding": "100-kimi-for-coding",
+		"kimi-k2.7":       "101-kimi-k2.7",
+		"kimi-k2.6":       "102-kimi-k2.6",
+		"kimi-k2.5":       "103-kimi-k2.5",
+		"kimi-k2":         "104-kimi-k2",
+	}
+	if key, ok := kimiModels[lowerID]; ok {
+		return key
+	}
+
+	// DeepSeek 系列排序
+	deepseekModels := map[string]string{
+		"deepseek-v4-pro":   "200-deepseek-v4-pro",
+		"deepseek-v4-flash": "201-deepseek-v4-flash",
+		"deepseek-v3":       "202-deepseek-v3",
+	}
+	if key, ok := deepseekModels[lowerID]; ok {
+		return key
+	}
+
+	// GLM 系列排序
+	if strings.HasPrefix(lowerID, "glm-5") {
+		return "300-glm-5-" + lowerID
+	}
+	if strings.HasPrefix(lowerID, "glm-4") {
+		return "301-glm-4-" + lowerID
+	}
+
+	// MiMo 系列排序：V2.6 为现行型号（含 pro-ultraspeed），V2.5 已于 2026-10-21 下线，排在其后
+	if strings.HasPrefix(lowerID, "mimo-v2.6-pro") {
+		return "400-" + lowerID
+	}
+	if strings.HasPrefix(lowerID, "mimo-v2.6-flash") {
+		return "401-" + lowerID
+	}
+	if strings.HasPrefix(lowerID, "mimo-v2.5-pro") {
+		return "402-mimo-v2.5-pro"
+	}
+	if strings.HasPrefix(lowerID, "mimo-v2.5") {
+		return "403-mimo-v2.5"
+	}
+
+	// GPT 系列排序
+	gptModels := map[string]string{
+		"gpt-4o":      "500-gpt-4o",
+		"gpt-4-turbo": "501-gpt-4-turbo",
+		"gpt-4":       "502-gpt-4",
+		"gpt-3.5":     "503-gpt-3.5",
+	}
+	if key, ok := gptModels[lowerID]; ok {
+		return key
+	}
+
+	// 其他模型按原始 ID 字母序
+	return "999-" + lowerID
+}
+
+// mergeModels 合并多个模型列表并去重（按 ID），然后按智能规则排序
+func mergeModels(modelLists ...[]ModelEntry) []ModelEntry {
+	seen := make(map[string]int)
+	var result []ModelEntry
+
+	for _, models := range modelLists {
+		for _, m := range models {
+			if idx, exists := seen[m.ID]; exists {
+				result[idx] = mergeModelEntryMetadata(result[idx], m)
+			} else {
+				seen[m.ID] = len(result)
+				result = append(result, m)
+			}
+		}
+	}
+
+	// 按智能排序键排序
+	sort.Slice(result, func(i, j int) bool {
+		return modelSortKey(result[i].ID) < modelSortKey(result[j].ID)
+	})
+
+	return result
+}
+
+// tryModelsRequest 使用调度器选择渠道，按故障转移顺序尝试请求 models 端点
+func tryModelsRequest(c *gin.Context, cfgManager *config.ConfigManager, channelScheduler *scheduler.ChannelScheduler, method, suffix string, kind scheduler.ChannelKind) ([]byte, *config.UpstreamConfig, bool) {
+	failedChannels := make(map[int]bool)
+	channelType := channelKindLabel(kind)
+
+	for attempt := 0; attempt < modelsMaxAttempts; attempt++ {
+		selection, err := channelScheduler.SelectChannel(c.Request.Context(), "", failedChannels, kind, "", c.Param("routePrefix"), c.GetHeader("X-Channel"))
+		if err != nil {
+			fallbackSelection, fallbackErr := selectChannelWithDisabledKeys(cfgManager, failedChannels, kind, c.Param("routePrefix"))
+			if fallbackErr != nil {
+				log.Printf("[%s-Models] 渠道无可用: %v", channelType, err)
+				break
+			}
+			selection = fallbackSelection
+			log.Printf("[%s-Models] 活跃渠道不可用，回退到挂起渠道查询模型: channel=%s, reason=%s", channelType, selection.Upstream.Name, selection.Reason)
+		}
+
+		body, ok := requestModelsFromUpstream(c.Request.Context(), cfgManager, selection.Upstream, method, suffix, kind, selection.Reason)
+		if ok {
+			return body, selection.Upstream, true
+		}
+		failedChannels[selection.ChannelIndex] = true
+	}
+
+	log.Printf("[%s-Models] 所有渠道均失败: method=%s, suffix=%s", channelType, method, suffix)
+	return nil, nil, false
+}
+
+func requestModelsFromUpstream(ctx context.Context, cfgManager *config.ConfigManager, upstream *config.UpstreamConfig, method, suffix string, kind scheduler.ChannelKind, reason string) ([]byte, bool) {
+	channelType := channelKindLabel(kind)
+
+	var candidateURLs []string
+	var copilotRuntimeToken string
+	if upstream.ServiceType == "copilot" {
+		keyCandidates := selectModelsAPIKeyCandidates(cfgManager, upstream, channelType)
+		if len(keyCandidates) == 0 {
+			log.Printf("[Models-Copilot] 获取 API Key 失败: channel=%s, error=没有可用于模型探测的密钥", upstream.Name)
+			return nil, false
+		}
+		proxyURL := strings.TrimSpace(upstream.ProxyURL)
+		rt, baseURL, err := copilotTokenResolver(ctx, keyCandidates[0].apiKey, proxyURL)
+		if err != nil {
+			log.Printf("[Models-Copilot] Copilot token exchange 失败: channel=%s, error=%v", upstream.Name, err)
+			return nil, false
+		}
+		copilotRuntimeToken = rt
+		targetBaseURL := strings.TrimSuffix(strings.TrimSuffix(upstream.BaseURL, "#"), "/")
+		if baseURL != "" {
+			targetBaseURL = strings.TrimRight(baseURL, "/")
+		}
+		candidateURLs = []string{targetBaseURL + "/models" + suffix}
+	} else if upstream.ServiceType == "gemini" || kind == scheduler.ChannelKindGemini {
+		candidateURLs = []string{buildGeminiModelsURL(upstream.BaseURL) + suffix}
+	} else if kind == scheduler.ChannelKindMessages {
+		bases := buildClaudeCompatibleModelsURLs(upstream.BaseURL)
+		candidateURLs = make([]string, len(bases))
+		for i, b := range bases {
+			candidateURLs[i] = b + suffix
+		}
+	} else {
+		candidateURLs = []string{buildModelsURL(upstream.BaseURL) + suffix}
+	}
+
+	client := httpclient.GetManager().GetStandardClient(modelsRequestTimeout, upstream.InsecureSkipVerify, upstream.ProxyURL)
+
+	keyCandidates := selectModelsAPIKeyCandidates(cfgManager, upstream, channelType)
+	if len(keyCandidates) == 0 {
+		log.Printf("[%s-Models] 获取 API Key 失败: channel=%s, error=没有可用于模型探测的密钥", channelType, upstream.Name)
+		return nil, false
+	}
+
+	type requestResult struct {
+		body []byte
+		ok   bool
+	}
+
+	keyCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	resultCh := make(chan requestResult, len(keyCandidates))
+	for _, candidate := range keyCandidates {
+		candidate := candidate
+		go func() {
+			body, ok := requestModelsWithKey(keyCtx, client, candidateURLs, upstream, method, kind, reason, candidate, copilotRuntimeToken)
+			resultCh <- requestResult{body: body, ok: ok}
+		}()
+	}
+
+	for range keyCandidates {
+		select {
+		case result := <-resultCh:
+			if result.ok {
+				cancel()
+				return result.body, true
+			}
+		case <-ctx.Done():
+			return nil, false
+		}
+	}
+
+	return nil, false
+}
+
+func selectModelsAPIKeyCandidates(cfgManager *config.ConfigManager, upstream *config.UpstreamConfig, apiType string) []modelsAPIKeyCandidate {
+	if upstream == nil {
+		return nil
+	}
+
+	seen := make(map[string]bool, modelsMaxKeysPerChannel)
+	active := make([]modelsAPIKeyCandidate, 0, min(modelsMaxKeysPerChannel, len(upstream.APIKeys)))
+	for _, candidate := range keypool.CandidatesForModel(upstream, nil, "") {
+		key := strings.TrimSpace(candidate.APIKey)
+		if key == "" || seen[key] || cfgManager.IsKeyFailed(key, apiType) {
+			continue
+		}
+		seen[key] = true
+		active = append(active, modelsAPIKeyCandidate{apiKey: key})
+		if len(active) >= modelsMaxKeysPerChannel {
+			return active
+		}
+	}
+	if len(active) > 0 {
+		return active
+	}
+
+	// 只要渠道仍配置了正常 APIKeys，就不借用已拉黑 key。
+	for _, key := range upstream.APIKeys {
+		if strings.TrimSpace(key) != "" {
+			return nil
+		}
+	}
+
+	disabled := make([]modelsAPIKeyCandidate, 0, min(modelsMaxKeysPerChannel, len(upstream.DisabledAPIKeys)))
+	for _, disabledKey := range upstream.DisabledAPIKeys {
+		key := strings.TrimSpace(disabledKey.Key)
+		if key == "" || seen[key] {
+			continue
+		}
+		seen[key] = true
+		disabled = append(disabled, modelsAPIKeyCandidate{apiKey: key, disabledFallback: true})
+		if len(disabled) >= modelsMaxKeysPerChannel {
+			break
+		}
+	}
+	return disabled
+}
+
+func requestModelsWithKey(ctx context.Context, client *http.Client, candidateURLs []string, upstream *config.UpstreamConfig, method string, kind scheduler.ChannelKind, reason string, candidate modelsAPIKeyCandidate, copilotRuntimeToken string) ([]byte, bool) {
+	channelType := channelKindLabel(kind)
+	apiKey := candidate.apiKey
+	if candidate.disabledFallback {
+		log.Printf("[%s-Models] 使用已拉黑密钥查询模型列表: channel=%s, key=%s", channelType, upstream.Name, utils.MaskAPIKey(apiKey))
+	}
+
+	for _, candidateURL := range candidateURLs {
+		req, err := http.NewRequestWithContext(ctx, method, candidateURL, nil)
+		if err != nil {
+			log.Printf("[%s-Models] 创建请求失败: channel=%s, url=%s, error=%v", channelType, upstream.Name, candidateURL, err)
+			continue
+		}
+		if upstream.ServiceType == "copilot" {
+			copilot.ApplyRuntimeHeaders(req.Header, copilotRuntimeToken)
+		} else if (upstream.ServiceType == "gemini" || kind == scheduler.ChannelKindGemini) && !utils.HasAuthenticationHeaderOverride(upstream.AuthHeader) {
+			utils.SetGeminiAuthenticationHeader(req.Header, apiKey)
+		} else {
+			utils.SetAuthenticationHeaderWithOverride(req.Header, apiKey, upstream.AuthHeader)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if upstream.ServiceType == "copilot" {
+			utils.ApplyCustomHeadersProtected(req.Header, upstream.CustomHeaders, utils.CopilotProtectedHeaders)
+		} else {
+			utils.ApplyCustomHeaders(req.Header, upstream.CustomHeaders)
+		}
+
+		resp, err := client.Do(req)
+		if err != nil {
+			log.Printf("[%s-Models] 请求失败: channel=%s, key=%s, url=%s, error=%v",
+				channelType, upstream.Name, utils.MaskAPIKey(apiKey), candidateURL, err)
+			continue
+		}
+
+		if resp.StatusCode == http.StatusOK {
+			body, err := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if err != nil {
+				log.Printf("[%s-Models] 读取响应失败: channel=%s, error=%v", channelType, upstream.Name, err)
+				continue
+			}
+			log.Printf("[%s-Models] 请求成功: method=%s, channel=%s, key=%s, url=%s, reason=%s",
+				channelType, method, upstream.Name, utils.MaskAPIKey(apiKey), candidateURL, reason)
+			return body, true
+		}
+
+		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+			log.Printf("[%s-Models] 上游认证失败: channel=%s, key=%s, status=%d, url=%s",
+				channelType, upstream.Name, utils.MaskAPIKey(apiKey), resp.StatusCode, candidateURL)
+			resp.Body.Close()
+			break
+		}
+
+		log.Printf("[%s-Models] 上游返回非 200: channel=%s, key=%s, status=%d, url=%s",
+			channelType, upstream.Name, utils.MaskAPIKey(apiKey), resp.StatusCode, candidateURL)
+		resp.Body.Close()
+	}
+
+	return nil, false
+}
+
+func channelKindLabel(kind scheduler.ChannelKind) string {
+	switch kind {
+	case scheduler.ChannelKindResponses:
+		return "Responses"
+	case scheduler.ChannelKindChat:
+		return "Chat"
+	case scheduler.ChannelKindGemini:
+		return "Gemini"
+	case scheduler.ChannelKindImages:
+		return "Images"
+	case scheduler.ChannelKindVectors:
+		return "Vectors"
+	default:
+		return "Messages"
+	}
+}
+
+func selectChannelWithDisabledKeys(cfgManager *config.ConfigManager, failedChannels map[int]bool, kind scheduler.ChannelKind, routePrefix string) (*scheduler.SelectionResult, error) {
+	cfg := cfgManager.GetConfig()
+
+	var upstreams []config.UpstreamConfig
+	switch kind {
+	case scheduler.ChannelKindResponses:
+		upstreams = cfg.ResponsesUpstream
+	case scheduler.ChannelKindGemini:
+		upstreams = cfg.GeminiUpstream
+	case scheduler.ChannelKindChat:
+		upstreams = cfg.ChatUpstream
+	case scheduler.ChannelKindImages:
+		upstreams = cfg.ImagesUpstream
+	case scheduler.ChannelKindVectors:
+		upstreams = cfg.VectorsUpstream
+	default:
+		upstreams = cfg.Upstream
+	}
+
+	type candidate struct {
+		index    int
+		upstream config.UpstreamConfig
+		priority int
+	}
+
+	candidates := make([]candidate, 0)
+	for i, upstream := range upstreams {
+		if failedChannels[i] {
+			continue
+		}
+		if config.GetChannelStatus(&upstream) == "disabled" {
+			continue
+		}
+		if len(upstream.APIKeys) > 0 || len(upstream.DisabledAPIKeys) == 0 {
+			continue
+		}
+		if routePrefix != "" {
+			if upstream.RoutePrefix != routePrefix {
+				continue
+			}
+		} else if upstream.RoutePrefix != "" {
+			continue
+		}
+		candidates = append(candidates, candidate{
+			index:    i,
+			upstream: upstream,
+			priority: config.GetChannelPriority(&upstream, i),
+		})
+	}
+
+	if len(candidates) == 0 {
+		return nil, errNoChannelWithDisabledKeys
+	}
+
+	sort.Slice(candidates, func(i, j int) bool {
+		return candidates[i].priority < candidates[j].priority
+	})
+
+	selected := candidates[0]
+	upstreamCopy := selected.upstream
+	return &scheduler.SelectionResult{
+		Upstream:     &upstreamCopy,
+		ChannelIndex: selected.index,
+		Reason:       "disabled_key_fallback",
+	}, nil
+}
+
+// buildModelsURL 构建 models 端点的 URL
+func buildModelsURL(baseURL string) string {
+	skipVersionPrefix := strings.HasSuffix(baseURL, "#")
+	if skipVersionPrefix {
+		baseURL = strings.TrimSuffix(baseURL, "#")
+	}
+	baseURL = strings.TrimSuffix(baseURL, "/")
+
+	versionPattern := regexp.MustCompile(`/v\d+[a-z]*$`)
+	hasVersionSuffix := versionPattern.MatchString(baseURL)
+
+	endpoint := "/models"
+	if !hasVersionSuffix && !skipVersionPrefix {
+		endpoint = "/v1" + endpoint
+	}
+
+	return baseURL + endpoint
+}
+
+// buildGeminiModelsURL 构建 Gemini models 端点的 URL（使用 v1beta 前缀）
+func buildGeminiModelsURL(baseURL string) string {
+	skipVersionPrefix := strings.HasSuffix(baseURL, "#")
+	if skipVersionPrefix {
+		baseURL = strings.TrimSuffix(baseURL, "#")
+	}
+	baseURL = strings.TrimSuffix(baseURL, "/")
+
+	versionPattern := regexp.MustCompile(`/v\d+[a-z]*$`)
+	hasVersionSuffix := versionPattern.MatchString(baseURL)
+
+	endpoint := "/models"
+	if !hasVersionSuffix && !skipVersionPrefix {
+		endpoint = "/v1beta" + endpoint
+	}
+
+	return baseURL + endpoint
+}
+
+// claudeCompatProtocolSuffixes 是 Claude/Messages 兼容协议常见的路径尾段
+var claudeCompatProtocolSuffixes = []string{"anthropic", "claude", "messages"}
+
+// buildClaudeCompatibleModelsURLs 为 messages/claude 渠道构建候选模型列表 URL（去重）
+// 顺序：1) 当前逻辑 2) 剔除协议尾段后 3) 纯域名根路径
+func buildClaudeCompatibleModelsURLs(baseURL string) []string {
+	candidates := make([]string, 0, 3)
+	seen := make(map[string]bool, 3)
+
+	add := func(u string) {
+		if u != "" && !seen[u] {
+			seen[u] = true
+			candidates = append(candidates, u)
+		}
+	}
+
+	// 第一次：当前逻辑
+	add(buildModelsURL(baseURL))
+
+	// 规范化：去掉 # 和尾部 /
+	normalized := strings.TrimSuffix(baseURL, "#")
+	normalized = strings.TrimSuffix(normalized, "/")
+
+	// 剥离尾部版本段
+	versionPattern := regexp.MustCompile(`/v\d+[a-z]*$`)
+	stripped := versionPattern.ReplaceAllString(normalized, "")
+
+	// 第二次：如果最后一段是已知协议前缀，剔除后构建
+	lastSlash := strings.LastIndex(stripped, "/")
+	if lastSlash > 0 {
+		lastSeg := strings.ToLower(stripped[lastSlash+1:])
+		for _, suffix := range claudeCompatProtocolSuffixes {
+			if lastSeg == suffix {
+				strippedBase := stripped[:lastSlash]
+				add(buildModelsURL(strippedBase))
+
+				// 第三次：如果剔除后仍不是纯域名，用纯域名
+				parsed, err := url.Parse(strippedBase)
+				if err == nil && parsed.Path != "" && parsed.Path != "/" {
+					origin := parsed.Scheme + "://" + parsed.Host
+					add(buildModelsURL(origin))
+				}
+				break
+			}
+		}
+	}
+
+	return candidates
+}

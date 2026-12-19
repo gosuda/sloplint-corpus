@@ -1,0 +1,115 @@
+package config
+
+import (
+	"crypto"
+	"crypto/x509"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/foxboron/sbctl/logging"
+	"github.com/go-piv/piv-go/v2/piv"
+)
+
+// A type to wrap piv.Yubikey to manage the yubikey handle
+type YubikeyReader struct {
+	key       *piv.YubiKey
+	Overwrite bool
+}
+
+func (y *YubikeyReader) GetPIVKeyCert() (*x509.Certificate, error) {
+	if err := y.connectToYubikey(); err != nil {
+		return nil, err
+	}
+	return y.key.Attest(piv.SlotSignature)
+}
+
+func (y *YubikeyReader) GenerateKey(key []byte, slot piv.Slot, opts piv.Key) (crypto.PublicKey, error) {
+	if err := y.connectToYubikey(); err != nil {
+		return nil, err
+	}
+	return y.key.GenerateKey(key, slot, opts)
+}
+
+func (y *YubikeyReader) PrivateKey(slot piv.Slot, public crypto.PublicKey, auth piv.KeyAuth) (crypto.PrivateKey, error) {
+	if err := y.connectToYubikey(); err != nil {
+		return nil, err
+	}
+	return y.key.PrivateKey(slot, public, auth)
+}
+
+func connectToYubikeyWithTimeout(waitTime time.Duration) (*piv.YubiKey, error) {
+	logging.Print("Please connect yubikey! Waiting %v seconds...\n", int(waitTime.Seconds()))
+
+	timeout := time.After(waitTime)
+	ticker := time.NewTicker(500 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ticker.C:
+			cards, err := piv.Cards()
+			if err != nil {
+				logging.Error(err)
+				continue
+			}
+
+			if len(cards) == 0 {
+				// No smartcards at all, keep waiting
+				continue
+			}
+
+			// Filter out non-yubikeys for users that have other smartcard readers
+			var yubicards []string
+			for _, card := range cards {
+				if strings.Contains(strings.ToLower(card), "yubikey") {
+					yubicards = append(yubicards, card)
+				}
+			}
+
+			switch len(yubicards) {
+			case 0:
+				// No yubikeys yet, keep waiting
+				continue
+
+			case 1:
+				logging.Print("YubiKey found: %s\n", yubicards[0])
+
+				var yk *piv.YubiKey
+				if yk, err = piv.Open(yubicards[0]); err != nil || yk == nil {
+					return nil, fmt.Errorf("error opening yubikey: %v", err)
+				}
+				return yk, nil
+
+			default:
+				return nil, fmt.Errorf("error, %d yubikeys connected", len(yubicards))
+
+			}
+
+		case <-timeout:
+			return nil, fmt.Errorf("timeout waiting for yubikey")
+
+		}
+	}
+}
+
+func (y *YubikeyReader) connectToYubikey() error {
+	if y.key != nil {
+		return nil
+	}
+
+	yk, err := connectToYubikeyWithTimeout(90 * time.Second)
+	if err != nil {
+		return err
+	}
+
+	y.key = yk
+	return nil
+}
+
+func (y *YubikeyReader) Close() error {
+	if y.key != nil {
+		return y.key.Close()
+	}
+	return nil
+}

@@ -1,0 +1,151 @@
+package v1
+
+import (
+	"github.com/obot-platform/nah/pkg/fields"
+	obot_platform_ai "github.com/obot-platform/obot/pkg/storage/apis/obot.obot.ai"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+)
+
+const (
+	Version = "v1"
+)
+
+var (
+	SchemeGroupVersion = schema.GroupVersion{
+		Group:   obot_platform_ai.Group,
+		Version: Version,
+	}
+)
+
+func AddToScheme(scheme *runtime.Scheme) error {
+	return AddToSchemeWithGV(scheme, SchemeGroupVersion)
+}
+
+func AddToSchemeWithGV(scheme *runtime.Scheme, schemeGroupVersion schema.GroupVersion) error {
+	if err := fields.AddKnownTypesWithFieldConversion(scheme, schemeGroupVersion,
+		&Alias{},
+		&AliasList{},
+		&MCPServer{},
+		&MCPServerList{},
+		&MCPTunnel{},
+		&MCPTunnelList{},
+		&MCPNetworkPolicy{},
+		&MCPNetworkPolicyList{},
+		&MCPServerInstance{},
+		&MCPServerInstanceList{},
+		&VMCP{},
+		&VMCPList{},
+		&VMCPInstance{},
+		&VMCPInstanceList{},
+		&MCPClientSession{},
+		&MCPClientSessionList{},
+		&MCPHookCorrelation{},
+		&MCPHookCorrelationList{},
+		&MCPServerCatalogEntry{},
+		&MCPServerCatalogEntryList{},
+		&Model{},
+		&ModelList{},
+		&DefaultModelAlias{},
+		&DefaultModelAliasList{},
+		&UserDelete{},
+		&UserDeleteList{},
+		&AgentIdentityChange{},
+		&AgentIdentityChangeList{},
+		&AgentIdentityDelete{},
+		&AgentIdentityDeleteList{},
+		&AuthProviderCleanup{},
+		&AuthProviderCleanupList{},
+		&ProviderConfigurationChange{},
+		&ProviderConfigurationChangeList{},
+		&ProviderSync{},
+		&LLMGatewayProvider{}, &LLMGatewayProviderList{},
+		&LLMGatewayRoutingRule{}, &LLMGatewayRoutingRuleList{},
+		&LLMGatewayConfig{}, &LLMGatewayConfigList{},
+		&ProviderSyncList{},
+		&UserRoleChange{},
+		&UserRoleChangeList{},
+		&VMCPUpdate{},
+		&VMCPUpdateList{},
+		&UserGroupChange{},
+		&UserGroupChangeList{},
+		&GroupRoleChange{},
+		&GroupRoleChangeList{},
+		&MCPCatalog{},
+		&MCPCatalogList{},
+		&SystemMCPCatalog{},
+		&SystemMCPCatalogList{},
+		&SystemMCPServerCatalogEntry{},
+		&SystemMCPServerCatalogEntryList{},
+		&SkillRepository{},
+		&SkillRepositoryList{},
+		&Skill{},
+		&SkillList{},
+		&MDMAssetSource{},
+		&MDMAssetSourceList{},
+		&MDMAsset{},
+		&MDMAssetList{},
+		&SkillAccessRule{},
+		&SkillAccessRuleList{},
+		&OAuthClient{},
+		&OAuthClientList{},
+		&OAuthAuthRequest{},
+		&OAuthAuthRequestList{},
+		&OAuthToken{},
+		&OAuthTokenList{},
+		&AccessControlRule{},
+		&AccessControlRuleList{},
+		&MCPWebhookValidation{},
+		&MCPWebhookValidationList{},
+		&PowerUserWorkspace{},
+		&PowerUserWorkspaceList{},
+		&UserDefaultRoleSetting{},
+		&UserDefaultRoleSettingList{},
+		&K8sSettings{},
+		&K8sSettingsList{},
+		&ImagePullSecret{},
+		&ImagePullSecretList{},
+		&GitCredential{},
+		&GitCredentialList{},
+		&AppPreferences{},
+		&AppPreferencesList{},
+		&AppNotification{},
+		&AppNotificationList{},
+		&AuditLogExport{},
+		&AuditLogExportList{},
+		&ScheduledAuditLogExport{},
+		&ScheduledAuditLogExportList{},
+		&SystemMCPServer{},
+		&SystemMCPServerList{},
+		&ModelAccessPolicy{},
+		&ModelAccessPolicyList{},
+		&MessagePolicy{},
+		&MessagePolicyList{},
+		&AgentInstance{},
+		&AgentInstanceList{},
+		&AuthProvider{},
+		&AuthProviderList{},
+		&ModelProvider{},
+		&ModelProviderList{},
+		&ModelInfoSource{},
+		&ModelInfoSourceList{},
+		&ModelInfo{},
+		&ModelInfoList{},
+		&Subscription{},
+		&SubscriptionList{},
+		&EntitlementUsage{},
+		&EntitlementUsageList{},
+	); err != nil {
+		return err
+	}
+
+	// Add common types
+	scheme.AddKnownTypes(schemeGroupVersion, &metav1.Status{})
+
+	if schemeGroupVersion == SchemeGroupVersion {
+		// Add the watch version that applies
+		metav1.AddToGroupVersion(scheme, schemeGroupVersion)
+	}
+	return nil
+}

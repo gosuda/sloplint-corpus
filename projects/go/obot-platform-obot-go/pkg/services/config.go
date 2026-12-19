@@ -1,0 +1,1589 @@
+package services
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"math"
+	"net/mail"
+	"net/url"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"time"
+
+	"github.com/adrg/xdg"
+	"github.com/glebarez/sqlite"
+	kinmdb "github.com/obot-platform/kinm/pkg/db"
+	"github.com/obot-platform/nah"
+	"github.com/obot-platform/nah/pkg/apply"
+	"github.com/obot-platform/nah/pkg/leader"
+	"github.com/obot-platform/nah/pkg/router"
+	apiclienttypes "github.com/obot-platform/obot/apiclient/types"
+	"github.com/obot-platform/obot/pkg/accesscontrolrule"
+	"github.com/obot-platform/obot/pkg/agentdelegation"
+	"github.com/obot-platform/obot/pkg/api/authn"
+	"github.com/obot-platform/obot/pkg/api/authz"
+	"github.com/obot-platform/obot/pkg/api/handlers"
+	"github.com/obot-platform/obot/pkg/api/server"
+	"github.com/obot-platform/obot/pkg/api/server/audit"
+	"github.com/obot-platform/obot/pkg/api/server/ratelimiter"
+	"github.com/obot-platform/obot/pkg/billing"
+	"github.com/obot-platform/obot/pkg/bootstrap"
+	"github.com/obot-platform/obot/pkg/encryption"
+	"github.com/obot-platform/obot/pkg/gateway/client"
+	"github.com/obot-platform/obot/pkg/gateway/db"
+	gserver "github.com/obot-platform/obot/pkg/gateway/server"
+	"github.com/obot-platform/obot/pkg/gateway/server/dispatcher"
+	otime "github.com/obot-platform/obot/pkg/gateway/time"
+	"github.com/obot-platform/obot/pkg/gateway/types"
+	"github.com/obot-platform/obot/pkg/guardrails"
+	"github.com/obot-platform/obot/pkg/hash"
+	"github.com/obot-platform/obot/pkg/imagepullsecrets"
+	"github.com/obot-platform/obot/pkg/imageregistry"
+	"github.com/obot-platform/obot/pkg/jwt/persistent"
+	"github.com/obot-platform/obot/pkg/license"
+	llmcoreclient "github.com/obot-platform/obot/pkg/llmcore/client"
+	"github.com/obot-platform/obot/pkg/llmengine"
+	"github.com/obot-platform/obot/pkg/localauth"
+	"github.com/obot-platform/obot/pkg/logutil"
+	"github.com/obot-platform/obot/pkg/mcp"
+	"github.com/obot-platform/obot/pkg/mcptester"
+	"github.com/obot-platform/obot/pkg/modelaccesspolicy"
+	"github.com/obot-platform/obot/pkg/modeldata"
+	"github.com/obot-platform/obot/pkg/otel"
+	"github.com/obot-platform/obot/pkg/producttelemetry"
+	"github.com/obot-platform/obot/pkg/proxy"
+	"github.com/obot-platform/obot/pkg/recovery"
+	"github.com/obot-platform/obot/pkg/scim"
+	scimsetup "github.com/obot-platform/obot/pkg/scim/setup"
+	"github.com/obot-platform/obot/pkg/serviceaccounts"
+	"github.com/obot-platform/obot/pkg/skillaccessrule"
+	"github.com/obot-platform/obot/pkg/storage"
+	v1 "github.com/obot-platform/obot/pkg/storage/apis/obot.obot.ai/v1"
+	storageauthn "github.com/obot-platform/obot/pkg/storage/authn"
+	"github.com/obot-platform/obot/pkg/storage/scheme"
+	storageservices "github.com/obot-platform/obot/pkg/storage/services"
+	"github.com/obot-platform/obot/pkg/substrate"
+	"github.com/obot-platform/obot/pkg/system"
+	"github.com/obot-platform/obot/pkg/tunnel"
+	"github.com/obot-platform/obot/pkg/upgrade"
+	"github.com/obot-platform/obot/pkg/vmcp"
+	"gorm.io/gorm"
+	gormlogger "gorm.io/gorm/logger"
+	coordinationv1 "k8s.io/api/coordination/v1"
+	corev1 "k8s.io/api/core/v1"
+	kvalidation "k8s.io/apimachinery/pkg/util/validation"
+	"k8s.io/apiserver/pkg/authentication/request/union"
+	"k8s.io/apiserver/pkg/server/options/encryptionconfig"
+	k8sscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/rest"
+	gocache "k8s.io/client-go/tools/cache"
+	"k8s.io/client-go/tools/clientcmd"
+	"k8s.io/client-go/util/homedir"
+	crcache "sigs.k8s.io/controller-runtime/pkg/cache"
+	kclient "sigs.k8s.io/controller-runtime/pkg/client"
+)
+
+const (
+	leaderElectionRequestTimeout = 15 * time.Second
+
+	mcpCatalogGitHubURL       = "https://github.com/obot-platform/mcp-catalog"
+	systemMCPCatalogGitHubURL = "https://github.com/obot-platform/system-mcp-catalog"
+
+	// systemMCPCatalogImagePath is the copy of the system MCP catalog the image ships.
+	systemMCPCatalogImagePath = "/system-mcp-catalog"
+
+	// defaultModelDataURL is LLMGatewayModelDataURL's default; keep them in sync.
+	defaultModelDataURL = "https://upgrade-server.obot.ai/v1/model-data"
+)
+
+type (
+	GatewayConfig     gserver.Options
+	AuditConfig       audit.Options
+	RateLimiterConfig ratelimiter.Options
+	EncryptionConfig  encryption.Options
+	MCPConfig         mcp.Options
+	LicenseConfig     license.Config
+	RecoveryConfig    recovery.Config
+)
+
+type Config struct {
+	GitMaxRepoSizeMB                               int      `usage:"Maximum git repository size in MB" default:"100" name:"git-max-repo-size-mb"`
+	ModelProxyURL                                  string   `usage:"MCP Tester model proxy base URL; empty disables the model proxy" default:"https://model-service.obot.ai"`
+	BillingURL                                     string   `usage:"Obot Cloud billing service URL" default:"https://billing.obot.ai" hidden:"true"`
+	BillingKey                                     string   `usage:"This environment's Obot Cloud billing key; billing is off unless it's set" hidden:"true"`
+	HTTPListenPort                                 int      `usage:"HTTP port to listen on" default:"8080" name:"http-listen-port"`
+	AllowedOrigin                                  string   `usage:"Allowed origin for CORS"`
+	ProviderRegistries                             []string `usage:"Local filesystem paths to provider registries (directories) to load providers from"`
+	EnableAuthentication                           bool     `usage:"Enable authentication" default:"false"`
+	LocalAuthInitialOwnerEmail                     string   `usage:"Email address for the initial local-auth owner" env:"OBOT_SERVER_LOCAL_AUTH_INITIAL_OWNER_EMAIL"`
+	LocalAuthInitialOwnerSetupToken                string   `usage:"High-entropy setup token for the initial local-auth owner" env:"OBOT_SERVER_LOCAL_AUTH_INITIAL_OWNER_SETUP_TOKEN"`
+	LocalAuthInitialOwnerSetupTokenExpirationHours int      `usage:"Hours the initial local-auth owner setup link remains valid" default:"168" env:"OBOT_SERVER_LOCAL_AUTH_INITIAL_OWNER_SETUP_TOKEN_EXPIRATION_HOURS"`
+	TunnelPeerID                                   string   `usage:"Unique Pod UID of this Obot replica for tunnel peering"`
+	TunnelPeerToken                                string   `usage:"Shared internal credential for tunnel peering"`
+
+	MCPOAuthClientExpiration       string                `usage:"The expiration time in dynamically registered MCP OAuth clients, must be a valid duration string and may include days, hours, or minutes" default:"30d"`
+	MCPOAuthClientNativeExceptions []string              `usage:"Additional Client ID Metadata Document URLs that default to the native application type when application_type is omitted"`
+	ForceDynamicClient             bool                  `usage:"Force Dynamic Client Registration for MCP OAuth instead of Client ID Metadata Documents"`
+	ProductAnalyticsMode           producttelemetry.Mode `usage:"Product analytics mode: consent, on, or off" default:"consent" env:"OBOT_SERVER_PRODUCT_ANALYTICS_MODE"`
+	Airgap                         bool                  `usage:"Air-gapped installation: never contact Obot's services (product analytics, update checks, model price downloads, the MCP Tester model proxy, and license keys, so only a license file licenses it), and set up new installations without Obot's MCP catalog and with the system MCP catalog that ships in the image" default:"false" env:"OBOT_SERVER_AIRGAP"`
+	ImageRegistry                  string                `usage:"Registry that mirrors Obot's images, such as registry.example.com/mirror; Obot pulls the MCP base, Claude runner, Substrate worker, and system MCP catalog images under ghcr.io/obot-platform from there instead" env:"OBOT_SERVER_IMAGE_REGISTRY"`
+
+	DevMode              bool   `usage:"Enable development mode" default:"false" name:"dev-mode" env:"OBOT_DEV_MODE"`
+	DevUIPort            int    `usage:"The port on localhost running the dev instance of the UI" default:"5174"`
+	UserUIPort           int    `usage:"The port on localhost running the user production instance of the UI" env:"OBOT_SERVER_USER_UI_PORT"`
+	ElectionFile         string `usage:"Use this file for leader election instead of database leases"`
+	ForceEnableBootstrap bool   `usage:"Enables the bootstrap user even if other admin users have been created" default:"false"`
+	MetricsBearerToken   string `usage:"Bearer token for metrics endpoint authentication" name:"metrics-bearer-token"`
+
+	DefaultMCPCatalogPath       string `usage:"The path to the default MCP catalog (accessible to all users)" default:""`
+	DefaultSystemMCPCatalogPath string `usage:"The path to the default System MCP catalog" default:""`
+	MDMAssetSource              string `usage:"The source for MDM assets (a local directory, a tar archive path, or an HTTP(S) tarball URL)" default:"https://github.com/obot-platform/obot-sentry/releases/download/v0.1.16/mdm-assets.tar.gz" env:"OBOT_SERVER_MDM_ASSET_SOURCE"`
+	DefaultSkillRepoURL         string `usage:"The default skill repository URL (must be HTTPS GitHub URL)" default:"https://github.com/obot-platform/skills" env:"OBOT_DEFAULT_SKILL_REPO_URL"`
+	DefaultSkillRepoRef         string `usage:"The ref (branch/tag) for the default skill repository" default:"" env:"OBOT_DEFAULT_SKILL_REPO_REF"`
+	DisableUpdateCheck          bool   `usage:"Disable Obot server update checks"`
+	HideK8sDetails              bool   `usage:"Hide Kubernetes configuration details such as the Server Scheduling page from the UI" default:"false"`
+	EgressAuditLogRetentionDays int    `usage:"Days to retain egress audit logs (0 disables cleanup)." default:"90"`
+	LLMAuditLogRetentionDays    int    `usage:"Number of days to retain LLM audit logs (0 to disable cleanup)." default:"90"`
+	DisableLLMAuditLog          bool   `usage:"Disable LLM gateway audit logging" default:"false"`
+	DisableMCPAuditLog          bool   `usage:"Disable MCP audit logging (MCP gateway traffic and local-agent tool calls reported by managed devices)" default:"false"`
+	LLMGatewayDataDir           string `usage:"Directory for LLM gateway model pricing and capability files (default: $XDG_DATA_HOME/obot/llm-gateway)" name:"llm-gateway-data-dir" env:"OBOT_SERVER_LLM_GATEWAY_DATA_DIR"`
+	LLMGatewayLogLevel          string `usage:"Log level for the embedded LLM gateway (debug, info, warn, error)" name:"llm-gateway-log-level" default:"warn" env:"OBOT_SERVER_LLM_GATEWAY_LOG_LEVEL"`
+	LLMGatewayModelDataURL      string `usage:"Where the LLM gateway refreshes model prices and capabilities from, every 6 hours. Set to off to use only the prices bundled with Obot" name:"llm-gateway-model-data-url" default:"https://upgrade-server.obot.ai/v1/model-data" env:"OBOT_SERVER_LLM_GATEWAY_MODEL_DATA_URL"`
+	DeviceScanRetentionDays     int    `usage:"Number of days to retain submitted device scans (0 to disable cleanup)." default:"90"`
+	SubstrateRunnerImage        string `usage:"Default digest-pinned Claude runner image for new environments" default:"ghcr.io/obot-platform/obot-claude-runner@sha256:3fc6fde0409805b8878c364bc4f14da9dc7aff54cb2a07094a61a688f6183b72"`
+	SubstrateWorkerImage        string `usage:"Default Substrate worker image for new environments"`
+	SubstrateWorkerNodeSelector string `usage:"JSON node selector applied to all Substrate workers" default:"{\"kubernetes.io/os\":\"linux\"}"`
+	SubstrateWorkerTolerations  string `usage:"JSON tolerations applied to all Substrate workers, e.g. [{\"key\":\"workload\",\"operator\":\"Equal\",\"value\":\"agents\",\"effect\":\"NoSchedule\"}]" default:"[]"`
+	SubstrateNamespace          string `usage:"Namespace for Claude environment worker pools" default:"obot-agents"`
+	SubstrateAddress            string `usage:"Substrate gRPC address; empty disables Claude environments"`
+	SubstrateSnapshotLocation   string `usage:"Substrate snapshot bucket URI"`
+	SubstrateObotURL            string `usage:"Obot URL reachable from actors; defaults to server URL"`
+
+	MCPNetworkPolicyProviderChartRepo    string `usage:"Helm repository URL for the network policy provider chart"`
+	MCPNetworkPolicyProviderChartName    string `usage:"Helm chart name for the network policy provider chart"`
+	MCPNetworkPolicyProviderChartVersion string `usage:"Helm chart version for the network policy provider chart"`
+	MCPNetworkPolicyProviderChartPath    string `usage:"Local filesystem path to the network policy provider chart"`
+	MCPNetworkPolicyProviderValues       string `usage:"YAML or JSON values blob merged into the network policy provider chart values"`
+	MCPDefaultDenyAllEgress              bool   `usage:"Default new MCP servers to deny all egress when network policy enforcement is enabled" default:"false"`
+
+	GatewayConfig
+	EncryptionConfig
+	AuditConfig
+	RateLimiterConfig
+	MCPConfig
+	LicenseConfig
+	RecoveryConfig
+	storageservices.Config
+}
+
+type Services struct {
+	GitMaxRepoSizeMB      int
+	EncryptionConfig      *encryptionconfig.EncryptionConfiguration
+	StorageClient         storage.Client
+	StorageDB             *kinmdb.Factory
+	Router                *router.Router
+	PersistentTokenServer *persistent.TokenService
+	APIServer             *server.Server
+	GatewayClient         *client.Client
+	ProxyManager          *proxy.Manager
+	ProviderDispatcher    *dispatcher.Dispatcher
+	Otel                  *otel.Otel
+	AuditLogger           audit.Logger
+	DSN                   string
+	ServerURL             string
+	// LocalServerURL is Obot's address as Obot itself can reach it, which differs
+	// from ServerURL when the public port is mapped by a Service or ingress.
+	LocalServerURL    string
+	MCPSessionManager *mcp.SessionManager
+	TunnelManager     *tunnel.Manager
+	// NotifyVMCPToolsChanged tells the open sessions of a vMCP connection that their tools changed.
+	// The API router sets it once the MCP gateway exists; it is nil before then.
+	NotifyVMCPToolsChanged func(connectionID, userID string)
+	OAuthServerConfig      handlers.OAuthAuthorizationServerConfig
+
+	// Global token storage client for MCP OAuth
+	MCPOAuthTokenStorage         mcp.GlobalTokenStore
+	MCPSecretBindingAllowedLabel string
+
+	PostgresDSN           string
+	ProviderRegistryPaths []string
+	DevUIPort             int
+	DevMode               bool
+	UserUIPort            int
+	GatewayServer         *gserver.Server
+	Bootstrapper          *bootstrap.Bootstrap
+	LocalAuthProvider     *localauth.Provider
+	RecoveryService       *recovery.Service
+	// BifrostEngine is the embedded LLM gateway.
+	BifrostEngine *llmengine.Engine
+	// GuardrailEngine checks LLM gateway traffic and MCP tool calls.
+	GuardrailEngine             *guardrails.Engine
+	AuthEnabled                 bool
+	DefaultMCPCatalogPath       string
+	DefaultSystemMCPCatalogPath string
+	ImageRegistry               string
+	MDMAssetSource              string
+	DefaultSkillRepoURL         string
+	DefaultSkillRepoRef         string
+	// EgressAuditLogRetentionDays is how long egress audit logs are kept. 0 keeps them forever.
+	EgressAuditLogRetentionDays int
+
+	// VMCPPreconfiguredOAuth stores the OAuth grants that administrators preconfigure for the remote components of
+	// shared vMCPs, which every user and agent of the vMCP uses for the component.
+	VMCPPreconfiguredOAuth *vmcp.PreconfiguredOAuthStore
+
+	// AgentDelegationCleanup removes what users set up through agents when a delegation is revoked, and when an agent
+	// or a user is deleted.
+	AgentDelegationCleanup agentdelegation.Cleanup
+
+	// Used for indexed lookups of access control rules.
+	AccessControlRuleHelper *accesscontrolrule.Helper
+
+	// Used for indexed lookups of model access policies.
+	ModelAccessPolicyHelper *modelaccesspolicy.Helper
+
+	// Used for indexed lookups of skill access rules.
+	SkillAccessRuleHelper *skillaccessrule.Helper
+
+	MCPOAuthClientSecretExpiration time.Duration
+	MCPOAuthClientNativeExceptions []string
+	ForceDynamicClient             bool
+	ProductTelemetryConsent        *producttelemetry.Consent
+	ProductTelemetryPublisher      *producttelemetry.Publisher
+
+	// LocalK8sClient is a kclient for the local Kubernetes cluster — the
+	// cluster the obot pod runs in, where source Secrets for
+	// secretBindings live. Nil on the docker backend.
+	LocalK8sClient            kclient.Client
+	LocalRouter               *router.Router
+	K8SEveryReplicaRouter     *router.Router
+	EveryReplicaRouter        *router.Router
+	MCPServerNamespace        string
+	ServiceAccountIssuerURL   string
+	ServiceAccountIssuerError string
+	MCPClusterDomain          string
+	ServiceName               string
+	ServiceNamespace          string
+	ServiceAccountName        string
+	StorageListenPort         int
+
+	// ObotNamespace is the Kubernetes namespace in which the obot server
+	// runs; mcp.MergeBoundCreds reads source Secrets from here.
+	ObotNamespace string
+
+	// Parsed settings from Helm for k8s to pass to controller
+	// PodSchedulingSettingsFromHelm contains affinity, tolerations, resources, runtimeClassName
+	// when explicitly set via Helm. If non-nil, SetViaHelm=true and UI cannot modify these.
+	PodSchedulingSettingsFromHelm *v1.K8sSettingsSpec
+	// PSASettingsFromHelm contains Pod Security Admission settings, always sourced from
+	// environment/Helm config and not modifiable via UI.
+	PSASettingsFromHelm *v1.PodSecurityAdmissionSettings
+
+	HideK8sDetails                       bool
+	MCPRuntimeBackend                    string
+	MCPImagePullSecrets                  []string
+	MCPHTTPWebhookBaseImage              string
+	MCPNetworkPolicyEnabled              bool
+	MCPDefaultDenyAllEgress              bool
+	Substrate                            *substrate.Client
+	MCPNetworkPolicyProviderChartRepo    string
+	MCPNetworkPolicyProviderChartName    string
+	MCPNetworkPolicyProviderChartVersion string
+	MCPNetworkPolicyProviderChartPath    string
+	MCPNetworkPolicyProviderValues       string
+	SingleUserIdleServerShutdownInterval time.Duration
+	MultiUserIdleServerShutdownInterval  time.Duration
+
+	LicenseProvider *license.Provider
+	// BillingProvider is the environment's subscription, or nil when the environment isn't billed.
+	BillingProvider *billing.Provider
+	// EntitlementProvider provides what the environment may do: BillingProvider when it's billed, otherwise
+	// LicenseProvider.
+	EntitlementProvider client.EntitlementProvider
+	VersionChecker      *upgrade.VersionChecker
+
+	ModelProxyConfiguredURL string
+	ModelProxyURL           *url.URL
+}
+
+// BuildLocalK8sConfig creates a Kubernetes config for local cluster access
+func BuildLocalK8sConfig() (*rest.Config, error) {
+	cfg, err := rest.InClusterConfig()
+	if err == nil {
+		return cfg, nil
+	}
+	kubeconfig := filepath.Join(homedir.HomeDir(), ".kube", "config")
+	if k := os.Getenv("KUBECONFIG"); k != "" {
+		kubeconfig = k
+	}
+	return clientcmd.BuildConfigFromFlags("", kubeconfig)
+}
+
+// unmarshalJSONStrict unmarshals JSON with strict validation that rejects unknown fields
+func unmarshalJSONStrict(data []byte, v any) error {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	return decoder.Decode(v)
+}
+
+// parsePSASettingsFromHelm parses Pod Security Admission settings from environment/Helm options.
+// PSA settings are always managed via Helm/environment and cannot be modified via UI.
+func parsePSASettingsFromHelm(opts mcp.Options) (*v1.PodSecurityAdmissionSettings, error) {
+	// Check if any PSA options were explicitly set via Helm/environment
+	hasPSASettings := opts.MCPPodSecurityEnabled ||
+		opts.MCPPodSecurityEnforce != "" ||
+		opts.MCPPodSecurityAudit != "" ||
+		opts.MCPPodSecurityWarn != ""
+
+	if !hasPSASettings {
+		return nil, nil
+	}
+
+	// Validate PSA level values early to fail fast with clear error messages
+	if opts.MCPPodSecurityEnforce != "" && !mcp.ValidatePSALevel(opts.MCPPodSecurityEnforce) {
+		return nil, fmt.Errorf("invalid PSA enforce level %q: must be one of %v", opts.MCPPodSecurityEnforce, mcp.ValidPSALevels)
+	}
+	if opts.MCPPodSecurityAudit != "" && !mcp.ValidatePSALevel(opts.MCPPodSecurityAudit) {
+		return nil, fmt.Errorf("invalid PSA audit level %q: must be one of %v", opts.MCPPodSecurityAudit, mcp.ValidPSALevels)
+	}
+	if opts.MCPPodSecurityWarn != "" && !mcp.ValidatePSALevel(opts.MCPPodSecurityWarn) {
+		return nil, fmt.Errorf("invalid PSA warn level %q: must be one of %v", opts.MCPPodSecurityWarn, mcp.ValidPSALevels)
+	}
+
+	return &v1.PodSecurityAdmissionSettings{
+		Enabled:        opts.MCPPodSecurityEnabled,
+		Enforce:        opts.MCPPodSecurityEnforce,
+		EnforceVersion: opts.MCPPodSecurityEnforceVersion,
+		Audit:          opts.MCPPodSecurityAudit,
+		AuditVersion:   opts.MCPPodSecurityAuditVersion,
+		Warn:           opts.MCPPodSecurityWarn,
+		WarnVersion:    opts.MCPPodSecurityWarnVersion,
+	}, nil
+}
+
+// parsePodSchedulingSettingsFromHelm parses MCP pod scheduling settings (affinity, tolerations,
+// resources, runtimeClassName, etc.) from Helm-populated mcp.Options env vars.
+// If this returns non-nil, SetViaHelm will be true and the UI cannot modify these settings.
+func parsePodSchedulingSettingsFromHelm(opts mcp.Options) (*v1.K8sSettingsSpec, error) {
+	hasPodSettings := (opts.MCPK8sSettingsAffinity != "" && opts.MCPK8sSettingsAffinity != "{}") ||
+		(opts.MCPK8sSettingsTolerations != "" && opts.MCPK8sSettingsTolerations != "[]") ||
+		(opts.MCPK8sSettingsResources != "" && opts.MCPK8sSettingsResources != "{}") ||
+		opts.MCPK8sSettingsRuntimeClassName != ""
+	hasMaximums := opts.MCPK8sMaxCPURequest != "" ||
+		opts.MCPK8sMaxCPULimit != "" ||
+		opts.MCPK8sMaxMemoryRequest != "" ||
+		opts.MCPK8sMaxMemoryLimit != ""
+
+	if !hasPodSettings && !hasMaximums {
+		return nil, nil
+	}
+
+	affinity, tolerations, resources, runtimeClassName, err := parsePodSchedulingJSONFields(
+		opts.MCPK8sSettingsAffinity,
+		opts.MCPK8sSettingsTolerations,
+		opts.MCPK8sSettingsResources,
+		opts.MCPK8sSettingsRuntimeClassName,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	spec := &v1.K8sSettingsSpec{
+		Affinity:           affinity,
+		Tolerations:        tolerations,
+		Resources:          resources,
+		RuntimeClassName:   runtimeClassName,
+		SetViaHelm:         hasPodSettings,
+		MaximumsSetViaHelm: hasMaximums,
+	}
+	maximums, err := mcp.ParseResourceMaximums(opts)
+	if err != nil {
+		return nil, err
+	}
+	spec.MaxCPURequest = maximums.CPURequest
+	spec.MaxCPULimit = maximums.CPULimit
+	spec.MaxMemoryRequest = maximums.MemoryRequest
+	spec.MaxMemoryLimit = maximums.MemoryLimit
+
+	return spec, nil
+}
+
+func parsePodSchedulingJSONFields(affinityJSON, tolerationsJSON, resourcesJSON, runtimeClassName string) (
+	*corev1.Affinity,
+	[]corev1.Toleration,
+	*corev1.ResourceRequirements,
+	*string,
+	error,
+) {
+	var (
+		affinity              *corev1.Affinity
+		tolerations           []corev1.Toleration
+		resources             *corev1.ResourceRequirements
+		runtimeClassNameValue *string
+	)
+
+	if affinityJSON != "" && affinityJSON != "{}" {
+		affinity = new(corev1.Affinity)
+		if err := unmarshalJSONStrict([]byte(affinityJSON), affinity); err != nil {
+			return nil, nil, nil, nil, fmt.Errorf("failed to parse affinity from Helm: %w", err)
+		}
+	}
+
+	if tolerationsJSON != "" && tolerationsJSON != "[]" {
+		if err := unmarshalJSONStrict([]byte(tolerationsJSON), &tolerations); err != nil {
+			return nil, nil, nil, nil, fmt.Errorf("failed to parse tolerations from Helm: %w", err)
+		}
+	}
+
+	if resourcesJSON != "" && resourcesJSON != "{}" {
+		resources = new(corev1.ResourceRequirements)
+		if err := unmarshalJSONStrict([]byte(resourcesJSON), resources); err != nil {
+			return nil, nil, nil, nil, fmt.Errorf("failed to parse resources from Helm: %w", err)
+		}
+	}
+
+	if runtimeClassName != "" {
+		runtimeClassNameValue = &runtimeClassName
+	}
+
+	return affinity, tolerations, resources, runtimeClassNameValue, nil
+}
+
+// applyAirgap turns off everything that contacts Obot's services. license.Config.WithAirgap handles licensing.
+// The default catalogs only apply to new installations, since they're created at first startup.
+func applyAirgap(config Config) Config {
+	if !config.Airgap {
+		return config
+	}
+
+	config.ProductAnalyticsMode = producttelemetry.ModeOff
+	config.ModelProxyURL = ""
+	config.DisableUpdateCheck = true
+	// Obot bundles the model data. Keep any other URL, which is the operator's own mirror.
+	if strings.TrimRight(strings.TrimSpace(config.LLMGatewayModelDataURL), "/") == defaultModelDataURL {
+		config.LLMGatewayModelDataURL = "off"
+	}
+	if isGitHubCatalog(config.DefaultMCPCatalogPath, mcpCatalogGitHubURL) {
+		config.DefaultMCPCatalogPath = ""
+	}
+	if config.DefaultSystemMCPCatalogPath == "" || isGitHubCatalog(config.DefaultSystemMCPCatalogPath, systemMCPCatalogGitHubURL) {
+		config.DefaultSystemMCPCatalogPath = systemMCPCatalogImagePath
+	}
+	return config
+}
+
+func isGitHubCatalog(path, repoURL string) bool {
+	path = strings.TrimRight(path, "/")
+	return path == repoURL || strings.HasPrefix(path, repoURL+"/")
+}
+
+// ImageSettings returns the Config fields ending in Image. The mirror rewrite and the release's image list both use it.
+func ImageSettings() []reflect.StructField {
+	var settings []reflect.StructField
+	for _, field := range reflect.VisibleFields(reflect.TypeFor[Config]()) {
+		if field.Type.Kind() == reflect.String && strings.HasSuffix(field.Name, "Image") {
+			settings = append(settings, field)
+		}
+	}
+	return settings
+}
+
+func applyImageRegistry(config Config) Config {
+	value := reflect.ValueOf(&config).Elem()
+	for _, setting := range ImageSettings() {
+		image := value.FieldByIndex(setting.Index)
+		image.SetString(imageregistry.Rewrite(image.String(), config.ImageRegistry))
+	}
+	return config
+}
+
+func New(ctx context.Context, config Config) (*Services, error) {
+	if err := imageregistry.Validate(config.ImageRegistry); err != nil {
+		return nil, err
+	}
+	config = applyImageRegistry(applyAirgap(config))
+	if config.GitMaxRepoSizeMB <= 0 || int64(config.GitMaxRepoSizeMB) > math.MaxInt64/(1024*1024) {
+		return nil, fmt.Errorf("git-max-repo-size-mb must be positive and no greater than %d", int64(math.MaxInt64)/(1024*1024))
+	}
+	if err := config.ProductAnalyticsMode.Validate(); err != nil {
+		return nil, err
+	}
+	modelProxyURL, err := mcptester.ParseModelProxyURL(config.ModelProxyURL, config.DevMode)
+	if err != nil {
+		return nil, err
+	}
+
+	initialOwnerConfigured := config.LocalAuthInitialOwnerEmail != "" || config.LocalAuthInitialOwnerSetupToken != ""
+	if initialOwnerConfigured {
+		if !config.EnableAuthentication {
+			return nil, errors.New("initial local auth owner requires authentication to be enabled")
+		}
+		if config.LocalAuthInitialOwnerEmail == "" || config.LocalAuthInitialOwnerSetupToken == "" {
+			return nil, errors.New("initial local auth owner email and setup token must be set together")
+		}
+		parsedEmail, err := mail.ParseAddress(client.NormalizeEmail(config.LocalAuthInitialOwnerEmail))
+		if err != nil {
+			return nil, fmt.Errorf("invalid initial local auth owner email: %w", err)
+		}
+		config.LocalAuthInitialOwnerEmail = client.NormalizeEmail(parsedEmail.Address)
+		if config.LocalAuthInitialOwnerSetupTokenExpirationHours <= 0 {
+			return nil, errors.New("initial local auth owner setup token expiration must be greater than zero")
+		}
+	}
+
+	// Setup Otel first so other services can use it.
+	otel, err := otel.New(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("failed to bootstrap OTel SDK: %w", err)
+	}
+
+	devPort, config := configureDevMode(config)
+
+	// Just a common mistake where you put the wrong prefix for the DSN. This seems to be inconsistent across things
+	// that use postgres
+	config.DSN = strings.Replace(config.DSN, "postgresql://", "postgres://", 1)
+
+	oauthClientExpiration, err := otime.ParseDuration(config.MCPOAuthClientExpiration)
+	if err != nil {
+		return nil, fmt.Errorf("invalid MCP OAuth client expiration: %w", err)
+	}
+	if oauthClientExpiration < time.Minute {
+		return nil, fmt.Errorf("invalid MCP OAuth client expiration: must be at least 1 minute")
+	}
+
+	runtimeIsK8s := mcp.IsKubernetesBackend(config.MCPRuntimeBackend)
+	if runtimeIsK8s && config.StorageListenPort == 0 {
+		config.StorageListenPort = 8443
+	}
+
+	// Validate network policy provider configuration
+	mcpNetworkPolicyEnabled := config.MCPNetworkPolicyProviderChartPath != "" || config.MCPNetworkPolicyProviderChartName != ""
+	if mcpNetworkPolicyEnabled && !runtimeIsK8s {
+		return nil, fmt.Errorf("network policy provider requires MCP runtime backend to be kubernetes")
+	}
+	if !mcpNetworkPolicyEnabled {
+		config.MCPNetworkPolicyProviderChartRepo = ""
+		config.MCPNetworkPolicyProviderChartName = ""
+		config.MCPNetworkPolicyProviderChartVersion = ""
+		config.MCPNetworkPolicyProviderChartPath = ""
+		config.MCPNetworkPolicyProviderValues = ""
+	} else {
+		if config.MCPNetworkPolicyProviderChartPath != "" &&
+			(config.MCPNetworkPolicyProviderChartRepo != "" ||
+				config.MCPNetworkPolicyProviderChartName != "" ||
+				config.MCPNetworkPolicyProviderChartVersion != "") {
+			return nil, fmt.Errorf("network policy provider chart path cannot be combined with chart repo, name, or version")
+		}
+		if config.MCPNetworkPolicyProviderChartPath == "" && config.MCPNetworkPolicyProviderChartRepo == "" {
+			return nil, fmt.Errorf("network policy provider requires chart repo when using a remote chart")
+		}
+	}
+
+	// Sanitize DSN for logging (remove credentials)
+	sanitizedDSN := logutil.SanitizeDSN(config.DSN)
+	slog.Info("Connecting to database", "dsn", sanitizedDSN)
+	storageClient, restConfig, dbAccess, storageServices, err := storage.Start(ctx, storageservices.Config{
+		StorageListenPort: config.StorageListenPort,
+		StorageToken:      config.StorageToken,
+		DSN:               config.DSN,
+	})
+	if err != nil {
+		slog.Error("Failed to connect to database", "dsn", sanitizedDSN, "error", err)
+		return nil, err
+	}
+	slog.Info("Successfully connected to database", "dsn", sanitizedDSN)
+
+	// For now, always auto-migrate.
+	slog.Info("Initializing gateway database connection")
+	gatewayDB, err := db.New(dbAccess.DB, dbAccess.SQLDB, true)
+	if err != nil {
+		slog.Error("Failed to initialize gateway database", "error", err)
+		return nil, err
+	}
+	slog.Info("Running database migrations")
+	if err := gatewayDB.AutoMigrate(); err != nil {
+		slog.Error("Failed to run database migrations", "error", err)
+		return nil, err
+	}
+	slog.Info("Database migrations completed successfully")
+
+	encryptionConfig, err := encryption.Init(ctx, encryption.Options(config.EncryptionConfig))
+	if err != nil {
+		return nil, err
+	}
+
+	if config.DevMode {
+		startDevMode(ctx, storageClient)
+	}
+
+	if config.Hostname == "" {
+		config.Hostname = fmt.Sprintf("http://localhost:%d", config.HTTPListenPort)
+	}
+	config.Hostname = withURLScheme(config.Hostname)
+	if config.UIHostname == "" {
+		config.UIHostname = config.Hostname
+	}
+	config.UIHostname = withURLScheme(config.UIHostname)
+
+	var electionConfig *leader.ElectionConfig
+	if config.ElectionFile != "" {
+		electionConfig = leader.NewFileElectionConfig(config.ElectionFile)
+	} else {
+		electionConfig = leader.NewSQLElectionConfig("obot-controller", dbAccess.SQLDB).
+			WithLegacyLeaseLock("", leaderElectionRESTConfig(restConfig))
+	}
+	r, err := nah.NewRouter("obot-controller", &nah.Options{
+		RESTConfig:     restConfig,
+		Scheme:         scheme.Scheme,
+		ElectionConfig: electionConfig,
+		HealthzPort:    -1,
+	})
+	if err != nil {
+		return nil, err
+	}
+	// This router intentionally has no leader election: its handlers maintain
+	// process-local state, so every replica must run them.
+	everyReplicaRouter, err := nah.NewRouter("obot-every-replica", &nah.Options{
+		RESTConfig:     restConfig,
+		Scheme:         scheme.Scheme,
+		Namespace:      system.DefaultNamespace,
+		ElectionConfig: nil,
+		HealthzPort:    -1,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to create every replica router: %w", err)
+	}
+
+	gatewayClient := client.New(
+		ctx,
+		gatewayDB,
+		storageClient,
+		encryptionConfig,
+		func(ctx context.Context, mcpID string) error {
+			return r.Backend().Trigger(ctx, v1.SchemeGroupVersion.WithKind("MCPServer"), mcpID, 0)
+		},
+		time.Duration(config.MCPAuditLogPersistIntervalSeconds)*time.Second,
+		config.MCPAuditLogsPersistBatchSize,
+		config.MCPAuditLogRetentionDays,
+		config.LLMAuditLogRetentionDays,
+		config.DeviceScanRetentionDays,
+		!config.DisableLLMAuditLog,
+	)
+	if config.DisableMCPAuditLog {
+		gatewayClient.DisableMCPAuditLog()
+	}
+	go scimsetup.RunGroupSubjectCleanups(ctx, gatewayClient, storageClient)
+
+	if err := migrateGPTScriptCredentials(ctx, gatewayClient, gatewayDB, config.DSN); err != nil {
+		return nil, fmt.Errorf("failed to migrate GPTScript credentials: %w", err)
+	}
+	if err := gatewayClient.MigrateToolReferenceCredentialContexts(ctx); err != nil {
+		return nil, fmt.Errorf("failed to migrate ToolReference credential contexts: %w", err)
+	}
+
+	storageServices.Authn.SetServiceAccountValidator(func(ctx context.Context, token string) (string, error) {
+		apiKey, err := gatewayClient.ValidateStorageServiceAccountToken(ctx, token)
+		if err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return "", storageauthn.ErrInvalidServiceAccountToken
+			}
+			return "", err
+		}
+		account, ok := serviceaccounts.Get(apiKey.ServiceAccountName)
+		if !ok || !serviceaccounts.Enabled(account, config.MCPRuntimeBackend, mcpNetworkPolicyEnabled) {
+			return "", fmt.Errorf("%w: service account %q disabled for backend %q or network policy provider enabled=%t", storageauthn.ErrInvalidServiceAccountToken, apiKey.ServiceAccountName, config.MCPRuntimeBackend, mcpNetworkPolicyEnabled)
+		}
+		return apiKey.ServiceAccountName, nil
+	})
+
+	// Build local Kubernetes config for deployment monitoring and, when Obot
+	// has multiple replicas, EndpointSlice-based tunnel peer discovery.
+	var (
+		localK8sConfig            *rest.Config
+		tunnelPeerConfig          tunnel.PeerConfig
+		serviceAccountIssuerURL   string
+		serviceAccountIssuerError string
+	)
+	if mcp.IsKubernetesBackend(config.MCPRuntimeBackend) {
+		localK8sConfig, err = BuildLocalK8sConfig()
+		if err != nil {
+			return nil, fmt.Errorf("failed to build local Kubernetes config: %w", err)
+		}
+	}
+	if localK8sConfig != nil && mcp.IsKubernetesBackend(config.MCPRuntimeBackend) {
+		serviceAccountIssuerURL, err = imagepullsecrets.DiscoverServiceAccountIssuer(ctx, localK8sConfig)
+		if err != nil {
+			serviceAccountIssuerError = err.Error()
+			slog.Warn("Failed to discover Kubernetes service account issuer URL", "error", err)
+		}
+
+		tunnelPeerConfig = tunnel.PeerConfig{
+			ID:               strings.TrimSpace(config.TunnelPeerID),
+			Token:            strings.TrimSpace(config.TunnelPeerToken),
+			ServiceName:      strings.TrimSpace(config.ServiceName),
+			ServiceNamespace: strings.TrimSpace(config.ServiceNamespace),
+		}
+		if err := tunnelPeerConfig.Validate(); err != nil {
+			return nil, fmt.Errorf("invalid tunnel peer configuration: %w", err)
+		}
+	}
+
+	tunnelManager, err := tunnel.NewManager(ctx, fmt.Sprintf("http://127.0.0.1:%d", config.HTTPListenPort), storageClient, tunnelPeerConfig)
+	if err != nil {
+		return nil, fmt.Errorf("failed to initialize tunnel manager: %w", err)
+	}
+
+	// Parse Helm K8s settings - PSA settings and pod scheduling settings are handled separately
+	// PSA settings are always sourced from Helm/environment and cannot be modified via UI.
+	var (
+		psaSettings           *v1.PodSecurityAdmissionSettings
+		podSchedulingSettings *v1.K8sSettingsSpec
+	)
+	if mcp.IsKubernetesBackend(config.MCPRuntimeBackend) {
+		psaSettings, err = parsePSASettingsFromHelm(mcp.Options(config.MCPConfig))
+		if err != nil {
+			return nil, err
+		}
+		podSchedulingSettings, err = parsePodSchedulingSettingsFromHelm(mcp.Options(config.MCPConfig))
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	var postgresDSN string
+	if strings.HasPrefix(config.DSN, "postgres://") {
+		postgresDSN = config.DSN
+	}
+
+	// The token service issues and authenticates tokens for agents as for users.
+	persistentTokenServer, err := persistent.NewTokenService(config.Hostname, gatewayClient)
+	if err != nil {
+		return nil, fmt.Errorf("failed to setup persistent token service: %w", err)
+	}
+
+	// Set up MCPWebhookValidation indexer
+	mcpWebhookValidationGVK, err := r.Backend().GroupVersionKindFor(&v1.MCPWebhookValidation{})
+	if err != nil {
+		return nil, err
+	}
+
+	mcpWebhookValidationInformer, err := r.Backend().GetInformerForKind(ctx, mcpWebhookValidationGVK)
+	if err != nil {
+		return nil, err
+	}
+
+	if err = mcpWebhookValidationInformer.AddIndexers(map[string]gocache.IndexFunc{
+		"server-names": func(obj any) ([]string, error) {
+			mcpWebhookValidation := obj.(*v1.MCPWebhookValidation)
+			var results []string
+			for _, resource := range mcpWebhookValidation.Spec.Manifest.Resources {
+				if resource.Type == apiclienttypes.ResourceTypeMCPServer {
+					results = append(results, resource.ID)
+				}
+			}
+			return results, nil
+		},
+		"selectors": func(obj any) ([]string, error) {
+			mcpWebhookValidation := obj.(*v1.MCPWebhookValidation)
+			var results []string
+			for _, resource := range mcpWebhookValidation.Spec.Manifest.Resources {
+				if resource.Type == apiclienttypes.ResourceTypeSelector {
+					results = append(results, resource.ID)
+				}
+			}
+			return results, nil
+		},
+		"catalog-entry-names": func(obj any) ([]string, error) {
+			mcpWebhookValidation := obj.(*v1.MCPWebhookValidation)
+			var results []string
+			for _, resource := range mcpWebhookValidation.Spec.Manifest.Resources {
+				if resource.Type == apiclienttypes.ResourceTypeMCPServerCatalogEntry {
+					results = append(results, resource.ID)
+				}
+			}
+			return results, nil
+		},
+		"catalog-names": func(obj any) ([]string, error) {
+			mcpWebhookValidation := obj.(*v1.MCPWebhookValidation)
+			var results []string
+			for _, resource := range mcpWebhookValidation.Spec.Manifest.Resources {
+				if resource.Type == apiclienttypes.ResourceTypeMcpCatalog {
+					results = append(results, resource.ID)
+				}
+			}
+			return results, nil
+		},
+	}); err != nil {
+		return nil, err
+	}
+
+	var (
+		apiLocalK8sClient kclient.WithWatch
+		localCacheClient  kclient.WithWatch
+		localRouter       *router.Router
+		tunnelPeerRouter  *router.Router
+	)
+	if mcp.IsKubernetesBackend(config.MCPRuntimeBackend) {
+		apiLocalK8sClient, err = kclient.NewWithWatch(localK8sConfig, kclient.Options{Scheme: k8sscheme.Scheme})
+		if err != nil {
+			return nil, fmt.Errorf("failed to build local k8s client for API server: %w", err)
+		}
+
+		// Create a scheme that includes the types we need to watch
+		localRouter, err = nah.NewRouter("obot-local-k8s", &nah.Options{
+			RESTConfig: localK8sConfig,
+			Scheme:     k8sscheme.Scheme,
+			Namespace:  config.MCPNamespace,
+			// The router is scoped to the MCP namespace, but the managed provider token
+			// secret lives in Obot's runtime namespace.
+			ByObject:       localK8sCacheByObject(config.MCPNamespace, config.ServiceNamespace),
+			ElectionConfig: leader.NewDefaultElectionConfig(config.MCPNamespace, "obot-local-controller", leaderElectionRESTConfig(localK8sConfig)),
+			HealthzPort:    -1, // Disable healthz port
+		})
+		if err != nil {
+			return nil, fmt.Errorf("failed to create local Kubernetes router: %w", err)
+		}
+
+		localCacheClient = localRouter.Backend()
+	}
+	if tunnelManager.Enabled() {
+		tunnelPeerRouter, err = nah.NewRouter("obot-tunnel-peers", &nah.Options{
+			RESTConfig:     localK8sConfig,
+			Scheme:         k8sscheme.Scheme,
+			Namespace:      tunnelManager.ServiceNamespace,
+			ElectionConfig: nil,
+			HealthzPort:    -1,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("failed to create tunnel peer Kubernetes router: %w", err)
+		}
+	}
+
+	webhookHelper := mcp.NewWebhookHelper(mcpWebhookValidationInformer.GetIndexer(), config.Hostname)
+
+	mcpOAuthTokenStorage := mcp.NewGlobalTokenStore(gatewayClient)
+	// Grants of components whose URL comes from the vMCP's fixed configuration are bound to the URL it resolves to, and
+	// grants the vMCP controller deletes with a removed component or vMCP are audited as the system's.
+	vmcpPreconfiguredOAuth := vmcp.NewPreconfiguredOAuthStore(gatewayClient, mcp.NewComponentTargets(gatewayClient), func(ctx context.Context, vmcpID, componentID, reason string) {
+		gatewayClient.RecordAdminAuditEvent(ctx, client.AdminAuditEventInput{
+			Actor:        types.AdminAuditActorSystem,
+			Action:       types.AdminAuditActionVMCPPreconfiguredOAuthDelete,
+			ResourceKind: types.AdminAuditResourceVMCP,
+			ResourceID:   vmcpID,
+			Details:      map[string]any{"componentID": componentID, "reason": reason},
+		})
+	})
+	mcpSessionManager, err := mcp.NewSessionManager(ctx, config.EnableAuthentication, config.DevMode, mcpOAuthTokenStorage, persistentTokenServer, config.Hostname, config.HTTPListenPort, mcp.Options(config.MCPConfig), webhookHelper, localK8sConfig, apiLocalK8sClient, localCacheClient, storageClient, gatewayClient, config.ServiceNamespace, tunnelManager, vmcpPreconfiguredOAuth, r.Backend())
+	if err != nil {
+		return nil, err
+	}
+
+	acrGVK, err := r.Backend().GroupVersionKindFor(&v1.AccessControlRule{})
+	if err != nil {
+		return nil, err
+	}
+
+	acrInformer, err := r.Backend().GetInformerForKind(ctx, acrGVK)
+	if err != nil {
+		return nil, err
+	}
+
+	if err = acrInformer.AddIndexers(map[string]gocache.IndexFunc{
+		"user-ids": func(obj any) ([]string, error) {
+			acr := obj.(*v1.AccessControlRule)
+			var results []string
+			for _, subject := range acr.Spec.Manifest.Subjects {
+				if subject.Type == apiclienttypes.SubjectTypeUser {
+					results = append(results, subject.ID)
+				}
+			}
+			return results, nil
+		},
+		"catalog-entry-names": func(obj any) ([]string, error) {
+			acr := obj.(*v1.AccessControlRule)
+			var results []string
+			for _, resource := range acr.Spec.Manifest.Resources {
+				if resource.Type == apiclienttypes.ResourceTypeMCPServerCatalogEntry {
+					results = append(results, resource.ID)
+				}
+			}
+			return results, nil
+		},
+		"server-names": func(obj any) ([]string, error) {
+			acr := obj.(*v1.AccessControlRule)
+			var results []string
+			for _, resource := range acr.Spec.Manifest.Resources {
+				if resource.Type == apiclienttypes.ResourceTypeMCPServer {
+					results = append(results, resource.ID)
+				}
+			}
+			return results, nil
+		},
+		"selectors": func(obj any) ([]string, error) {
+			acr := obj.(*v1.AccessControlRule)
+			var results []string
+			for _, resource := range acr.Spec.Manifest.Resources {
+				if resource.Type == apiclienttypes.ResourceTypeSelector {
+					results = append(results, resource.ID)
+				}
+			}
+			return results, nil
+		},
+	}); err != nil {
+		return nil, err
+	}
+
+	acrHelper := accesscontrolrule.NewAccessControlRuleHelper(acrInformer.GetIndexer(), r.Backend())
+
+	skillAccessRuleGVK, err := r.Backend().GroupVersionKindFor(&v1.SkillAccessRule{})
+	if err != nil {
+		return nil, err
+	}
+
+	skillAccessRuleInformer, err := r.Backend().GetInformerForKind(ctx, skillAccessRuleGVK)
+	if err != nil {
+		return nil, err
+	}
+
+	if err = skillAccessRuleInformer.AddIndexers(skillaccessrule.Indexers()); err != nil {
+		return nil, err
+	}
+
+	skillAccessRuleHelper := skillaccessrule.NewHelper(skillAccessRuleInformer.GetIndexer())
+
+	mapHelper, err := modelaccesspolicy.NewHelper(ctx, r.Backend())
+	if err != nil {
+		return nil, err
+	}
+
+	licenseProvider, err := license.NewProvider(ctx, gatewayClient, license.Config(config.LicenseConfig).WithAirgap(config.Airgap))
+	if err != nil {
+		return nil, fmt.Errorf("failed to create license provider: %w", err)
+	}
+	// The environment is billed when a billing key is set. Its subscription then provides the entitlements in place
+	// of the license, it can be restricted, and storage admits writes that use compute within its limits. A license
+	// doesn't limit compute.
+	var (
+		billingProvider     *billing.Provider
+		entitlementProvider client.EntitlementProvider = licenseProvider
+		restriction         authn.Restriction
+	)
+	if config.BillingKey != "" {
+		billingProvider = billing.NewProvider(billing.NewClient(config.BillingURL, config.BillingKey), r.Backend(), storageClient)
+		entitlementProvider, restriction = billingProvider, billingProvider
+		storageServices.Admission.Set(mcp.NewComputeAdmitter(storageClient, billingProvider, gatewayClient.WithComputeLock))
+	}
+
+	providerDispatcher := dispatcher.New(mcpSessionManager, storageClient, gatewayClient, licenseProvider, config.Hostname, system.LocalServerURL(config.HTTPListenPort), postgresDSN)
+
+	bifrostEngine := llmengine.New()
+	providerDispatcher.RegisterBuiltinModelProvider(system.DefaultNamespace, system.LLMGatewayModelProvider, bifrostEngine)
+
+	// LLM judge guardrails use the configured default models through the gateway.
+	judge := guardrails.NewJudge(storageClient, bifrostEngine)
+	guardrailEngine := guardrails.New(gatewayClient, judge)
+	go backfillIdentityGroupLookupIDHashes(ctx, gatewayClient)
+	go func() {
+		// LLM gateway traffic is governed by budgets rather than the daily token quota, so
+		// carry the configured daily limits over as budgets, once. This runs first so the
+		// profiles the message policy conversion creates, which grant no models, don't get one.
+		migrateDailyTokenLimits(ctx, storageClient, gatewayClient, config.DailyUserInputTokenLimit, config.DailyUserOutputTokenLimit)
+		migrateMessagePolicies(ctx, storageClient, gatewayClient, guardrailEngine)
+	}()
+	{
+		guardrailInput, guardrailOutput := guardrailEngine.Plugins()
+		dataDir := config.LLMGatewayDataDir
+		if dataDir == "" {
+			dataDir = filepath.Join(xdg.DataHome, "obot", "llm-gateway")
+		}
+		// Bootstrapping contacts configured providers to list their models, so it runs in
+		// the background; requests made before it finishes get a 503.
+		go func() {
+			coreStore, err := llmcoreclient.New(storageClient, gatewayClient)
+			if err != nil {
+				bifrostEngine.Fail(err)
+				return
+			}
+
+			if err := gatewayClient.MigrateLLMGatewaySubscriptions(ctx, coreStore); err != nil {
+				bifrostEngine.Fail(err)
+				return
+			}
+
+			modelDataURL, err := modeldata.RefreshURL(config.LLMGatewayModelDataURL)
+			if err != nil {
+				bifrostEngine.Fail(err)
+				return
+			}
+			_ = bifrostEngine.Start(ctx, llmengine.Options{
+				DataDir: dataDir,
+				Store:   coreStore,
+				TriggerModelSync: func(ctx context.Context) error {
+					return llmengine.TriggerModelSync(ctx, storageClient)
+				},
+				LogLevel:     config.LLMGatewayLogLevel,
+				ModelDataURL: modelDataURL,
+				// Guardrails are part of the gateway: it doesn't serve until they're in place.
+				FirstPlugin: guardrailInput,
+				LastPlugin:  guardrailOutput,
+			})
+		}()
+	}
+
+	apply.AddValidOwnerChange("otto-controller", "obot-controller")
+	apply.AddValidOwnerChange("mcpcatalogentries", "catalog-default")
+
+	var proxyManager *proxy.Manager
+	if initialOwnerConfigured && os.Getenv("OBOT_BOOTSTRAP_TOKEN") != "" {
+		slog.Warn("OBOT_BOOTSTRAP_TOKEN is ignored because initial local auth owner provisioning disables bootstrap authentication")
+	}
+	bootstrapper, err := bootstrap.New(ctx, config.Hostname, gatewayClient, providerDispatcher, config.EnableAuthentication, config.ForceEnableBootstrap, initialOwnerConfigured)
+	if err != nil {
+		return nil, err
+	}
+
+	gatewayServer, err := gserver.New(gatewayDB, persistentTokenServer, providerDispatcher, acrHelper, mapHelper, gserver.Options(config.GatewayConfig))
+	if err != nil {
+		return nil, err
+	}
+	gatewayServer.SetLLMGateway(bifrostEngine)
+
+	authenticators := gserver.NewGatewayTokenReviewer(gatewayClient, providerDispatcher)
+	var (
+		localAuthProvider *localauth.Provider
+		recoveryService   *recovery.Service
+	)
+	if config.EnableAuthentication {
+		proxyManager = proxy.NewProxyManager(providerDispatcher, config.Hostname, config.UIHostname)
+
+		// The local auth provider runs in-process, rather than as a daemon launched from the
+		// provider registry, so that it can use Obot's own database for users and sessions.
+		localAuthProvider, err = localauth.New(gatewayClient, config.Hostname, config.UIHostname)
+		if err != nil {
+			return nil, err
+		}
+
+		localAuthProviderURL, err := localAuthProvider.Start(ctx)
+		if err != nil {
+			return nil, err
+		}
+		providerDispatcher.RegisterBuiltinAuthProvider(system.DefaultNamespace, localauth.ProviderName, localAuthProviderURL)
+
+		if initialOwnerConfigured {
+			configuredProvider, err := providerDispatcher.GetConfiguredAuthProvider(ctx)
+			if err != nil {
+				return nil, fmt.Errorf("failed to check configured auth provider before provisioning initial owner: %w", err)
+			}
+			if configuredProvider != "" && configuredProvider != localauth.ProviderName {
+				slog.Info("Skipping initial local auth owner provisioning because another auth provider is configured", "authProvider", configuredProvider)
+			} else {
+				expiresAt := time.Now().Add(time.Duration(config.LocalAuthInitialOwnerSetupTokenExpirationHours) * time.Hour)
+				if err := localAuthProvider.EnsureInitialOwner(ctx, config.LocalAuthInitialOwnerEmail, config.LocalAuthInitialOwnerSetupToken, expiresAt); err != nil {
+					return nil, fmt.Errorf("failed to provision initial local auth owner: %w", err)
+				}
+			}
+		}
+
+		// Token Auth + OAuth auth
+		authenticators = union.NewFailOnError(authenticators, proxyManager)
+		// Add gateway user info
+		authenticators = client.NewUserDecorator(authenticators, gatewayClient, entitlementProvider)
+		// Tunnel credentials are non-user principals and must be handled after
+		// the user decorator. Authorization restricts them to tunnel setup only.
+		authenticators = union.New(authenticators, tunnel.NewTunnelAuthenticator(storageClient))
+		// API Key authentication (for MCP server access) - restricted to GroupAPIKey only
+		// Must come after UserDecorator since it handles its own user lookup
+		authenticators = union.New(authenticators, gserver.NewAPIKeyAuthenticator(gatewayClient))
+		// Device enrollment tokens (ode1-) and device access JWTs. Both yield
+		// non-user principals, so they must come after the UserDecorator.
+		authenticators = union.New(authenticators, gserver.NewDeviceEnrollmentAuthenticator(gatewayClient))
+		authenticators = union.New(authenticators, gserver.NewDeviceAuthenticator(gatewayClient))
+		// Tokens with which an agent acts on behalf of a user, on the routes that accept them only. It runs ahead of
+		// the token service, which refuses those tokens everywhere.
+		authenticators = union.New(authenticators, gserver.NewDelegatedTokenAuthenticator(gatewayClient, persistentTokenServer))
+		// Persistent Token Auth
+		authenticators = union.New(authenticators, persistentTokenServer)
+		// Add bootstrap auth
+		authenticators = union.NewFailOnError(authenticators, bootstrapper)
+		if config.MetricsBearerToken != "" {
+			// Add metrics auth
+			authenticators = union.New(authenticators, authn.NewToken(config.MetricsBearerToken, "metrics", authz.MetricsGroup))
+		}
+		// Add anonymous user authenticator
+		authenticators = union.NewFailOnError(authenticators, authn.Anonymous{})
+		// Support recovery heads the chain when there are keys to verify its grants with. A recovery session's cookie
+		// must win over any other sign-in in the same browser, such as the staged provider's during a switch.
+		recoveryService, err = recovery.NewService(gatewayClient, config.Hostname, config.RecoveryPublicKeys)
+		if err != nil {
+			return nil, err
+		}
+		if recoveryService != nil {
+			authenticators = union.NewFailOnError(recoveryService, authenticators)
+		}
+
+		// Clean up "nobody" user from previous "Authentication Disabled" runs.
+		// This reduces the chance that someone could authenticate as "nobody" and get admin access once authentication
+		// is enabled. The user is found through its identity, which authn.NoAuth created with the provider user ID
+		// "nobody" and no auth provider (the empty name and namespace here), never by username, so a real user who
+		// renamed themself to "nobody" is not deleted.
+		if id, err := gatewayClient.RemoveIdentityAndUser(ctx, &types.Identity{
+			HashedProviderUserID: hash.String("nobody"),
+		}); err != nil {
+			return nil, fmt.Errorf(`failed to remove "nobody" user and identity from database: %w`, err)
+		} else if id != 0 {
+			// Create this UserDelete object so that their stuff gets deleted.
+			if err = storageClient.Create(ctx, &v1.UserDelete{
+				Namespace:    system.DefaultNamespace,
+				GenerateName: system.UserDeletePrefix,
+				Spec: v1.UserDeleteSpec{
+					UserID: id,
+				},
+			}); err != nil {
+				return nil, fmt.Errorf(`failed to create "nobody" user delete object: %w`, err)
+			}
+		}
+	} else {
+		// "Authentication Disabled" flow. Every request that no credential below authenticates is the "nobody" owner's.
+		// Agents still authenticate with their API keys or issued tokens; users' API keys are not checked here.
+
+		// Add gateway user info if token auth worked
+		authenticators = client.NewUserDecorator(authenticators, gatewayClient, entitlementProvider)
+
+		// Tunnel authenticator
+		authenticators = union.New(authenticators, tunnel.NewTunnelAuthenticator(storageClient))
+
+		// Tokens with which an agent acts on behalf of a user, on the routes that accept them only, ahead of the token
+		// service, which refuses them everywhere. A refused one never reaches the "nobody" owner (see WithNoAuth).
+		authenticators = union.New(authenticators, gserver.NewDelegatedTokenAuthenticator(gatewayClient, persistentTokenServer))
+
+		// Persistent Token Auth
+		authenticators = union.New(authenticators, persistentTokenServer)
+
+		// Device enrollment tokens (ode1-) and device access JWTs. Both yield
+		// non-user principals, so they must come after the UserDecorator.
+		authenticators = union.New(authenticators, gserver.NewDeviceEnrollmentAuthenticator(gatewayClient))
+		authenticators = union.New(authenticators, gserver.NewDeviceAuthenticator(gatewayClient))
+
+		// Add no auth authenticator. Agents' credentials fail closed ahead of it: a refused agent API key or token is
+		// never the "nobody" owner's (see WithNoAuth).
+		authenticators = gserver.WithNoAuth(authenticators, gatewayClient, persistentTokenServer)
+	}
+
+	// Bridge requests use a non-user principal and can also carry the remote
+	// server's Authorization header, so recognize them before all user-facing
+	// authenticators and outside the user decorator.
+	authenticators = union.New(tunnelManager, authenticators)
+
+	// SCIM routes authenticate only with a SCIM connection's bearer token. The SCIM authenticator runs ahead of every
+	// other authenticator and ends the chain on SCIM routes whatever its answer, so no cookie, credential, redirect, or
+	// just-in-time user creation applies there. Off SCIM routes, it declines.
+	authenticators = union.NewFailOnError(scim.NewAuthenticator(gatewayClient), authenticators)
+
+	// A vMCP handoff token authenticates only on the owner's tunnel, whichever authenticator accepted it.
+	authenticators = tunnelManager.RequireOwnerTunnelForHandoffs(authenticators)
+
+	// Deny disabled and deleted users whichever credential they present, and while the environment is restricted,
+	// users who aren't admins or owners. This wraps the complete chain so that it runs once per request, after
+	// authentication and before authorization.
+	authenticators = authn.NewAdmissionCheck(authenticators, restriction)
+
+	auditLogger, err := audit.New(ctx, audit.Options(config.AuditConfig))
+	if err != nil {
+		return nil, fmt.Errorf("failed to create audit logger: %w", err)
+	}
+
+	rateLimiter, err := ratelimiter.New(ratelimiter.Options(config.RateLimiterConfig))
+	if err != nil {
+		return nil, fmt.Errorf("failed to create rate limiter: %w", err)
+	}
+
+	secretBindingAllowedLabel := strings.TrimSpace(config.MCPSecretBindingAllowedLabel)
+	if errs := kvalidation.IsQualifiedName(secretBindingAllowedLabel); len(errs) > 0 {
+		return nil, fmt.Errorf("invalid MCP secret binding allowed label %q: %s", secretBindingAllowedLabel, strings.Join(errs, "; "))
+	}
+
+	oauthServerConfig := handlers.OAuthAuthorizationServerConfig{
+		Issuer:                            config.Hostname,
+		AuthorizationEndpoint:             fmt.Sprintf("%s/oauth/authorize", config.Hostname),
+		TokenEndpoint:                     fmt.Sprintf("%s/oauth/token", config.Hostname),
+		RegistrationEndpoint:              fmt.Sprintf("%s/oauth/register", config.Hostname),
+		JWKSURI:                           config.Hostname + "/oauth/jwks.json",
+		ScopesSupported:                   []string{"profile"},
+		ResponseTypesSupported:            []string{"code"},
+		GrantTypesSupported:               []string{"authorization_code", "refresh_token"},
+		CodeChallengeMethodsSupported:     []string{"S256", "plain"},
+		TokenEndpointAuthMethodsSupported: []string{"client_secret_basic", "client_secret_post", "private_key_jwt", "none"},
+		TokenEndpointAuthSigningAlgValuesSupported: []string{"RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512", "EdDSA"},
+		UserInfoEndpoint:                  fmt.Sprintf("%s/oauth/userinfo", config.Hostname),
+		ClientIDMetadataDocumentSupported: true,
+	}
+
+	authorizer := authz.NewAuthorizer(gatewayClient, r.Backend(), storageClient, config.DevMode, acrHelper, skillAccessRuleHelper, gatewayClient, config.Hostname, config.UIHostname)
+
+	versionChecker, err := upgrade.NewVersionChecker(ctx, upgrade.VersionCheckerOptions{
+		GatewayClient:      gatewayClient,
+		DisableUpdateCheck: config.DisableUpdateCheck,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	telemetryConsent := producttelemetry.NewConsent(gatewayClient, config.ProductAnalyticsMode)
+
+	// For now, always auto-migrate the gateway database
+	svcs := &Services{
+		EncryptionConfig:      encryptionConfig,
+		ServerURL:             config.Hostname,
+		LocalServerURL:        system.LocalServerURL(config.HTTPListenPort),
+		StorageClient:         storageClient,
+		StorageDB:             dbAccess,
+		Router:                r,
+		PersistentTokenServer: persistentTokenServer,
+		APIServer: server.NewServer(
+			storageClient,
+			gatewayClient,
+			// Request handlers only read bound Secrets, so serve them from the cache.
+			localCacheClient,
+			config.ServiceNamespace,
+			authn.NewAuthenticator(authenticators),
+			authorizer,
+			proxyManager,
+			auditLogger,
+			rateLimiter,
+			config.Hostname,
+			config.UIHostname,
+			oauthServerConfig.ScopesSupported,
+			entitlementProvider,
+		),
+		GatewayClient:                gatewayClient,
+		ProxyManager:                 proxyManager,
+		ProviderDispatcher:           providerDispatcher,
+		ModelProxyURL:                modelProxyURL,
+		ModelProxyConfiguredURL:      config.ModelProxyURL,
+		Otel:                         otel,
+		AuditLogger:                  auditLogger,
+		MCPSessionManager:            mcpSessionManager,
+		TunnelManager:                tunnelManager,
+		OAuthServerConfig:            oauthServerConfig,
+		MCPOAuthTokenStorage:         mcpOAuthTokenStorage,
+		MCPSecretBindingAllowedLabel: secretBindingAllowedLabel,
+		DSN:                          config.DSN,
+		PostgresDSN:                  postgresDSN,
+		ObotNamespace:                config.ServiceNamespace,
+		DevUIPort:                    devPort,
+		DevMode:                      config.DevMode,
+		UserUIPort:                   config.UserUIPort,
+		EgressAuditLogRetentionDays:  config.EgressAuditLogRetentionDays,
+		ProviderRegistryPaths:        config.ProviderRegistries,
+		GatewayServer:                gatewayServer,
+		AuthEnabled:                  config.EnableAuthentication,
+		VMCPPreconfiguredOAuth:       vmcpPreconfiguredOAuth,
+		AgentDelegationCleanup:       vmcp.NewDelegatedSetupCleanup(storageClient, gatewayClient),
+		Bootstrapper:                 bootstrapper,
+		LocalAuthProvider:            localAuthProvider,
+		RecoveryService:              recoveryService,
+		BifrostEngine:                bifrostEngine,
+		GuardrailEngine:              guardrailEngine,
+
+		DefaultMCPCatalogPath:          config.DefaultMCPCatalogPath,
+		GitMaxRepoSizeMB:               config.GitMaxRepoSizeMB,
+		MDMAssetSource:                 config.MDMAssetSource,
+		DefaultSystemMCPCatalogPath:    config.DefaultSystemMCPCatalogPath,
+		ImageRegistry:                  config.ImageRegistry,
+		DefaultSkillRepoURL:            config.DefaultSkillRepoURL,
+		DefaultSkillRepoRef:            config.DefaultSkillRepoRef,
+		MCPOAuthClientSecretExpiration: oauthClientExpiration,
+		MCPOAuthClientNativeExceptions: config.MCPOAuthClientNativeExceptions,
+		ForceDynamicClient:             config.ForceDynamicClient,
+		ProductTelemetryConsent:        telemetryConsent,
+		ProductTelemetryPublisher:      producttelemetry.NewPublisher(ctx, telemetryConsent, gatewayClient, storageClient, entitlementProvider, config.MCPRuntimeBackend),
+		AccessControlRuleHelper:        acrHelper,
+		ModelAccessPolicyHelper:        mapHelper,
+
+		SkillAccessRuleHelper:                skillAccessRuleHelper,
+		LocalK8sClient:                       apiLocalK8sClient,
+		LocalRouter:                          localRouter,
+		K8SEveryReplicaRouter:                tunnelPeerRouter,
+		EveryReplicaRouter:                   everyReplicaRouter,
+		MCPServerNamespace:                   config.MCPNamespace,
+		ServiceAccountIssuerURL:              serviceAccountIssuerURL,
+		ServiceAccountIssuerError:            serviceAccountIssuerError,
+		MCPClusterDomain:                     config.MCPClusterDomain,
+		ServiceName:                          config.ServiceName,
+		ServiceNamespace:                     config.ServiceNamespace,
+		ServiceAccountName:                   config.ServiceAccountName,
+		StorageListenPort:                    config.StorageListenPort,
+		PodSchedulingSettingsFromHelm:        podSchedulingSettings,
+		PSASettingsFromHelm:                  psaSettings,
+		HideK8sDetails:                       config.HideK8sDetails,
+		MCPRuntimeBackend:                    config.MCPRuntimeBackend,
+		MCPImagePullSecrets:                  config.MCPImagePullSecrets,
+		MCPHTTPWebhookBaseImage:              config.MCPHTTPWebhookBaseImage,
+		SingleUserIdleServerShutdownInterval: time.Duration(config.SingleUserIdleServerShutdownHours) * time.Hour,
+		MultiUserIdleServerShutdownInterval:  time.Duration(config.MultiUserIdleServerShutdownHours) * time.Hour,
+		MCPNetworkPolicyEnabled:              mcpNetworkPolicyEnabled,
+		MCPDefaultDenyAllEgress:              config.MCPDefaultDenyAllEgress,
+		MCPNetworkPolicyProviderChartRepo:    config.MCPNetworkPolicyProviderChartRepo,
+		MCPNetworkPolicyProviderChartName:    config.MCPNetworkPolicyProviderChartName,
+		MCPNetworkPolicyProviderChartVersion: config.MCPNetworkPolicyProviderChartVersion,
+		MCPNetworkPolicyProviderChartPath:    config.MCPNetworkPolicyProviderChartPath,
+		MCPNetworkPolicyProviderValues:       config.MCPNetworkPolicyProviderValues,
+		LicenseProvider:                      licenseProvider,
+		BillingProvider:                      billingProvider,
+		EntitlementProvider:                  entitlementProvider,
+		VersionChecker:                       versionChecker,
+	}
+
+	obotURL := config.SubstrateObotURL
+	if obotURL == "" {
+		obotURL = svcs.ServerURL
+	}
+	workerNodeSelector := map[string]string{}
+	var workerTolerations []corev1.Toleration
+	if config.SubstrateAddress != "" {
+		if config.SubstrateWorkerNodeSelector != "" {
+			if err := unmarshalJSONStrict([]byte(config.SubstrateWorkerNodeSelector), &workerNodeSelector); err != nil {
+				return nil, fmt.Errorf("invalid Substrate worker node selector: %w", err)
+			}
+		}
+		if config.SubstrateWorkerTolerations != "" {
+			if err := unmarshalJSONStrict([]byte(config.SubstrateWorkerTolerations), &workerTolerations); err != nil {
+				return nil, fmt.Errorf("invalid Substrate worker tolerations: %w", err)
+			}
+		}
+	}
+
+	svcs.Substrate, err = substrate.New(ctx, substrate.Config{
+		WorkerNodeSelector: workerNodeSelector,
+		WorkerTolerations:  workerTolerations,
+		Address:            config.SubstrateAddress,
+		WorkerImage:        config.SubstrateWorkerImage,
+		RunnerImage:        config.SubstrateRunnerImage,
+		Namespace:          config.SubstrateNamespace,
+		CAFile:             "/run/substrate/ca.pem",
+		TokenFile:          "/run/substrate/token",
+		SnapshotLocation:   config.SubstrateSnapshotLocation,
+		ObotURL:            obotURL,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	if svcs.Substrate != nil {
+		svcs.Substrate.Kube = svcs.LocalK8sClient
+	}
+	if config.DevMode {
+		svcs.APIServer.ServeDevUI()
+	}
+	if recoveryService != nil {
+		svcs.APIServer.EnableRecovery()
+	}
+
+	return svcs, nil
+}
+
+func migrateGPTScriptCredentials(ctx context.Context, gatewayClient *client.Client, gatewayDB *db.DB, dsn string) error {
+	if strings.HasPrefix(dsn, "postgres://") {
+		return gatewayClient.MigrateGPTScriptCredentials(ctx, gatewayDB.WithContext(ctx))
+	}
+
+	if !strings.HasPrefix(dsn, "sqlite://") {
+		return nil
+	}
+
+	dbFile, ok := strings.CutPrefix(dsn, "sqlite://file:")
+	if !ok {
+		return fmt.Errorf("invalid sqlite dsn, must start with sqlite://file: %s", dsn)
+	}
+	dbFile, _, _ = strings.Cut(dbFile, "?")
+
+	if !strings.HasSuffix(dbFile, ".db") {
+		return fmt.Errorf("invalid sqlite dsn, file must end in .db: %s", dsn)
+	}
+
+	credentialDBFile := strings.TrimSuffix(dbFile, ".db") + "-credentials.db"
+
+	if _, err := os.Stat(credentialDBFile); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return fmt.Errorf("failed to stat GPTScript credential database %q: %w", credentialDBFile, err)
+	}
+
+	oldDB, err := gorm.Open(sqlite.Open(credentialDBFile), &gorm.Config{
+		Logger: gormlogger.Default.LogMode(gormlogger.Silent),
+	})
+	if err != nil {
+		return fmt.Errorf("failed to open GPTScript credential database %q: %w", credentialDBFile, err)
+	}
+	sqlDB, err := oldDB.DB()
+	if err != nil {
+		return fmt.Errorf("failed to get GPTScript credential database handle: %w", err)
+	}
+	defer sqlDB.Close()
+
+	return gatewayClient.MigrateGPTScriptCredentials(ctx, oldDB)
+}
+
+func configureDevMode(config Config) (int, Config) {
+	if !config.DevMode {
+		return 0, config
+	}
+
+	if config.StorageListenPort == 0 {
+		if config.HTTPListenPort == 8080 {
+			config.StorageListenPort = 8443
+		} else {
+			config.StorageListenPort = config.HTTPListenPort + 1
+		}
+	}
+	if config.StorageToken == "" {
+		config.StorageToken = "adminpass"
+	}
+	_ = os.Setenv("NAH_DEV_MODE", "true")
+	_ = os.Setenv("WORKSPACE_PROVIDER_IGNORE_WORKSPACE_NOT_FOUND", "true")
+	return config.DevUIPort, config
+}
+
+func leaderElectionRESTConfig(config *rest.Config) *rest.Config {
+	config = rest.CopyConfig(config)
+	if config.Timeout == 0 || config.Timeout > leaderElectionRequestTimeout {
+		config.Timeout = leaderElectionRequestTimeout
+	}
+	return config
+}
+
+func startDevMode(ctx context.Context, storageClient storage.Client) {
+	_ = storageClient.Delete(ctx, &coordinationv1.Lease{
+		Name:      "obot-controller",
+		Namespace: "kube-system",
+	})
+}
+
+func localK8sCacheByObject(mcpServerNamespace, runtimeNamespace string) map[kclient.Object]crcache.ByObject {
+	secretNamespaces := map[string]crcache.Config{}
+	if mcpServerNamespace != "" {
+		secretNamespaces[mcpServerNamespace] = crcache.Config{}
+	}
+	if runtimeNamespace != "" {
+		secretNamespaces[runtimeNamespace] = crcache.Config{}
+	}
+	if len(secretNamespaces) == 0 {
+		return nil
+	}
+
+	return map[kclient.Object]crcache.ByObject{
+		&corev1.Secret{}: {
+			Namespaces: secretNamespaces,
+		},
+	}
+}
+
+// backfillIdentityGroupLookupIDHashes stores the hashed group lookup IDs of identities written without them, once. It
+// runs in the background because it reads every identity, and retries until it succeeds.
+func backfillIdentityGroupLookupIDHashes(ctx context.Context, gatewayClient *client.Client) {
+	for {
+		err := gatewayClient.BackfillIdentityGroupLookupIDHashes(ctx)
+		if err == nil {
+			return
+		}
+		slog.Warn("failed to backfill the hashed identity group lookup IDs; retrying", "error", err)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(10 * time.Second):
+		}
+	}
+}
+
+// migrateDailyTokenLimits carries the daily token limits over as a budget on every profile,
+// once. It retries until storage is ready.
+func migrateDailyTokenLimits(ctx context.Context, storageClient kclient.Client, gatewayClient *client.Client, input, output int) {
+	for {
+		err := gatewayClient.CarryOverDailyTokenLimits(ctx, func(ctx context.Context) ([]string, error) {
+			return modelaccesspolicy.EnsureProfiles(ctx, storageClient)
+		}, input, output)
+		if err == nil {
+			return
+		}
+		slog.Warn("failed to carry the daily token limits over as LLM gateway budgets; retrying", "error", err)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(10 * time.Second):
+		}
+	}
+}
+
+// messagePolicyProfile returns the gateway profile a converted message policy's guardrail policy belongs
+// to: the everyone profile if the policy applied to everyone, otherwise a profile named after
+// the policy with its subjects and no models. A policy that applied to no one gets a profile
+// with no subjects, so its guardrail policy still applies to no one if an administrator enables it.
+func messagePolicyProfile(storageClient kclient.Client) guardrails.ProfileFor {
+	return func(ctx context.Context, p guardrails.LegacyPolicy) (string, error) {
+		subjects := p.Manifest.Subjects
+		if modelaccesspolicy.AppliesToEveryone(subjects) {
+			return modelaccesspolicy.EnsureEveryoneProfile(ctx, storageClient)
+		}
+		name := system.ModelAccessPolicyPrefix + "-" + p.ID
+		displayName := p.Manifest.DisplayName
+		if displayName == "" {
+			displayName = p.ID
+		}
+		return name, modelaccesspolicy.EnsureProfile(ctx, storageClient, name, displayName+" (message policy)", subjects)
+	}
+}
+
+// migrateMessagePolicies converts message policies into guardrails, once. MessagePolicy
+// resources are left in place, unenforced, so the conversion can be reviewed.
+func migrateMessagePolicies(ctx context.Context, storageClient kclient.Client, gatewayClient *client.Client, engine *guardrails.Engine) {
+	for {
+		err := gatewayClient.MigrateKinmIfNotRun(ctx, "guardrails_message_policies", func() error {
+			var list v1.MessagePolicyList
+			if err := storageClient.List(ctx, &list, kclient.InNamespace(system.DefaultNamespace)); err != nil {
+				return err
+			}
+			policies := make([]guardrails.LegacyPolicy, 0, len(list.Items))
+			for _, p := range list.Items {
+				if p.DeletionTimestamp.IsZero() {
+					policies = append(policies, guardrails.LegacyPolicy{ID: p.Name, Manifest: p.Spec.Manifest})
+				}
+			}
+			if err := guardrails.MigrateMessagePolicies(ctx, gatewayClient, policies, messagePolicyProfile(storageClient)); err != nil {
+				return err
+			}
+			if len(policies) > 0 {
+				slog.Info("converted message policies into guardrails", "count", len(policies))
+			}
+			return nil
+		})
+		if err == nil {
+			engine.Invalidate()
+			return
+		}
+		slog.Warn("failed to convert message policies into guardrails; retrying", "error", err)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(10 * time.Second):
+		}
+	}
+}
+
+// withURLScheme returns hostname as a URL: unchanged if it has an http:// or https:// scheme, with http for localhost, and
+// with https otherwise.
+func withURLScheme(hostname string) string {
+	switch {
+	case strings.HasPrefix(hostname, "http://"), strings.HasPrefix(hostname, "https://"):
+		return hostname
+	case strings.HasPrefix(hostname, "localhost"), strings.HasPrefix(hostname, "127.0.0.1"):
+		return "http://" + hostname
+	default:
+		return "https://" + hostname
+	}
+}

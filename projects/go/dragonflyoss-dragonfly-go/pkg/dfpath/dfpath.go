@@ -1,0 +1,103 @@
+/*
+ *     Copyright 2020 The Dragonfly Authors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+//go:generate mockgen -destination mocks/dfpath_mock.go -source dfpath.go -package mocks
+
+package dfpath
+
+import (
+	"errors"
+	"io/fs"
+	"os"
+	"sync"
+)
+
+// Dfpath is the interface used for init project path.
+type Dfpath interface {
+	LogDir() string
+	PluginDir() string
+}
+
+// Dfpath provides init project path function.
+type dfpath struct {
+	logDir    string
+	pluginDir string
+}
+
+// Cache of the dfpath.
+var cache struct {
+	sync.Once
+	d   *dfpath
+	err error
+}
+
+// Option is a functional option for configuring the dfpath.
+type Option func(d *dfpath)
+
+// WithLogDir set the log directory.
+func WithLogDir(dir string) Option {
+	return func(d *dfpath) {
+		d.logDir = dir
+	}
+}
+
+// WithPluginDir set plugin directory.
+func WithPluginDir(dir string) Option {
+	return func(d *dfpath) {
+		d.pluginDir = dir
+	}
+}
+
+// New returns a new dfpath interface.
+func New(options ...Option) (Dfpath, error) {
+	cache.Do(func() {
+		d := &dfpath{
+			logDir:    DefaultLogDir,
+			pluginDir: DefaultPluginDir,
+		}
+
+		for _, opt := range options {
+			opt(d)
+		}
+
+		// Create log directory.
+		if err := os.MkdirAll(d.logDir, fs.FileMode(0700)); err != nil {
+			cache.err = errors.Join(cache.err, err)
+		}
+
+		// Create plugin directory.
+		if err := os.MkdirAll(d.pluginDir, fs.FileMode(0700)); err != nil {
+			cache.err = errors.Join(cache.err, err)
+		}
+
+		cache.d = d
+	})
+
+	if cache.err != nil {
+		return nil, cache.err
+	}
+
+	d := *cache.d
+	return &d, nil
+}
+
+func (d *dfpath) LogDir() string {
+	return d.logDir
+}
+
+func (d *dfpath) PluginDir() string {
+	return d.pluginDir
+}

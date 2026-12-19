@@ -1,0 +1,573 @@
+package mcpserver
+
+import (
+	"cmp"
+	"errors"
+	"fmt"
+	"log/slog"
+	"maps"
+	"reflect"
+	"slices"
+	"time"
+
+	"github.com/obot-platform/nah/pkg/router"
+	"github.com/obot-platform/obot/apiclient/types"
+	gateway "github.com/obot-platform/obot/pkg/gateway/client"
+	"github.com/obot-platform/obot/pkg/mcp"
+	v1 "github.com/obot-platform/obot/pkg/storage/apis/obot.obot.ai/v1"
+	"github.com/obot-platform/obot/pkg/system"
+	"gorm.io/gorm"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/fields"
+	kclient "sigs.k8s.io/controller-runtime/pkg/client"
+)
+
+const (
+	oauthMetadataSyncInterval = time.Hour
+)
+
+type Handler struct {
+	gatewayClient                *gateway.Client
+	mcpSessionManager            *mcp.SessionManager
+	tokenStore                   mcp.GlobalTokenStore
+	networkPolicyProviderEnabled bool
+	defaultDenyAllEgress         bool
+	singleUserIdleShutdownDelay  time.Duration
+	multiUserIdleShutdownDelay   time.Duration
+	baseURL                      string
+	mcpRuntimeBackend            string
+	mcpImagePullSecrets          []string
+}
+
+func effectiveDenyAllEgress(v *bool, domains []string, defaultWhenEmpty bool) bool {
+	if v != nil {
+		return *v
+	}
+	return defaultWhenEmpty && len(domains) == 0
+}
+
+func New(gatewayClient *gateway.Client, mcpSessionManager *mcp.SessionManager, tokenStore mcp.GlobalTokenStore, networkPolicyProviderEnabled, defaultDenyAllEgress bool, singleUserIdleShutdownDelay, multiUserIdleShutdownDelay time.Duration, baseURL string, mcpRuntimeBackend string, mcpImagePullSecrets []string) *Handler {
+	return &Handler{
+		gatewayClient:                gatewayClient,
+		mcpSessionManager:            mcpSessionManager,
+		tokenStore:                   tokenStore,
+		networkPolicyProviderEnabled: networkPolicyProviderEnabled,
+		defaultDenyAllEgress:         defaultDenyAllEgress,
+		singleUserIdleShutdownDelay:  singleUserIdleShutdownDelay,
+		multiUserIdleShutdownDelay:   multiUserIdleShutdownDelay,
+		baseURL:                      baseURL,
+		mcpRuntimeBackend:            mcpRuntimeBackend,
+		mcpImagePullSecrets:          mcpImagePullSecrets,
+	}
+}
+
+func (h *Handler) EnsureMCPNetworkPolicy(req router.Request, _ router.Response) error {
+	server := req.Object.(*v1.MCPServer)
+
+	if !h.networkPolicyProviderEnabled {
+		return h.deleteMCPNetworkPolicy(req, server.Namespace, server.Name)
+	}
+
+	var egressDomains []string
+	var denyAllEgress bool
+	switch server.Spec.Manifest.Runtime {
+	case types.RuntimeNPX:
+		if server.Spec.Manifest.NPXConfig != nil {
+			egressDomains = server.Spec.Manifest.NPXConfig.EgressDomains
+			denyAllEgress = effectiveDenyAllEgress(server.Spec.Manifest.NPXConfig.DenyAllEgress, egressDomains, h.defaultDenyAllEgress)
+		}
+	case types.RuntimeUVX:
+		if server.Spec.Manifest.UVXConfig != nil {
+			egressDomains = server.Spec.Manifest.UVXConfig.EgressDomains
+			denyAllEgress = effectiveDenyAllEgress(server.Spec.Manifest.UVXConfig.DenyAllEgress, egressDomains, h.defaultDenyAllEgress)
+		}
+	case types.RuntimeContainerized:
+		if server.Spec.Manifest.ContainerizedConfig != nil {
+			egressDomains = server.Spec.Manifest.ContainerizedConfig.EgressDomains
+			denyAllEgress = effectiveDenyAllEgress(server.Spec.Manifest.ContainerizedConfig.DenyAllEgress, egressDomains, h.defaultDenyAllEgress)
+		}
+	case types.RuntimeOpenAPI:
+		if server.Spec.Manifest.OpenAPIConfig != nil {
+			egressDomains = server.Spec.Manifest.OpenAPIConfig.EgressDomains
+			denyAllEgress = effectiveDenyAllEgress(server.Spec.Manifest.OpenAPIConfig.DenyAllEgress, egressDomains, h.defaultDenyAllEgress)
+		}
+	default:
+		return h.deleteMCPNetworkPolicy(req, server.Namespace, server.Name)
+	}
+
+	egressDomains = slices.Clone(egressDomains)
+	slices.Sort(egressDomains)
+
+	var policies v1.MCPNetworkPolicyList
+	if err := req.List(&policies, &kclient.ListOptions{
+		Namespace:     server.Namespace,
+		FieldSelector: fields.OneTermEqualSelector("spec.mcpServerName", server.Name),
+	}); err != nil {
+		return err
+	}
+
+	if len(policies.Items) == 0 {
+		return req.Client.Create(req.Ctx, &v1.MCPNetworkPolicy{
+			GenerateName: system.MCPNetworkPolicyPrefix,
+			Namespace:    server.Namespace,
+			Spec: v1.MCPNetworkPolicySpec{
+				MCPServerName: server.Name,
+				PodSelector: map[string]string{
+					"app": server.Name,
+				},
+				EgressDomains: egressDomains,
+				DenyAllEgress: denyAllEgress,
+			},
+		})
+	}
+
+	slices.SortFunc(policies.Items, func(left, right v1.MCPNetworkPolicy) int {
+		if c := left.CreationTimestamp.Compare(right.CreationTimestamp.Time); c != 0 {
+			return c
+		}
+		return cmp.Compare(left.Name, right.Name)
+	})
+
+	policy := &policies.Items[0]
+	for i := 1; i < len(policies.Items); i++ {
+		if err := req.Client.Delete(req.Ctx, &policies.Items[i]); err != nil && !apierrors.IsNotFound(err) {
+			return err
+		}
+	}
+
+	if policy.Spec.MCPServerName == server.Name &&
+		maps.Equal(policy.Spec.PodSelector, map[string]string{"app": server.Name}) &&
+		slices.Equal(sortedClone(policy.Spec.EgressDomains), egressDomains) &&
+		policy.Spec.DenyAllEgress == denyAllEgress {
+		return nil
+	}
+
+	policy.Spec.MCPServerName = server.Name
+	policy.Spec.PodSelector = map[string]string{
+		"app": server.Name,
+	}
+	policy.Spec.EgressDomains = egressDomains
+	policy.Spec.DenyAllEgress = denyAllEgress
+	return req.Client.Update(req.Ctx, policy)
+}
+
+func sortedClone(values []string) []string {
+	cloned := slices.Clone(values)
+	slices.Sort(cloned)
+	return cloned
+}
+
+func (h *Handler) deleteMCPNetworkPolicy(req router.Request, namespace, name string) error {
+	var policies v1.MCPNetworkPolicyList
+	if err := req.List(&policies, &kclient.ListOptions{
+		Namespace:     namespace,
+		FieldSelector: fields.OneTermEqualSelector("spec.mcpServerName", name),
+	}); err != nil {
+		return err
+	}
+
+	for i := range policies.Items {
+		if err := req.Client.Delete(req.Ctx, &policies.Items[i]); err != nil && !apierrors.IsNotFound(err) {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// DetectK8sSettingsDrift detects when a server needs redeployment with new
+// K8s settings, including managed image pull secrets.
+// PSA compliance checking is handled separately in the deployment handler since it
+// requires access to the actual Deployment object to inspect container security contexts.
+func (h *Handler) DetectK8sSettingsDrift(req router.Request, _ router.Response) error {
+	server := req.Object.(*v1.MCPServer)
+
+	// Skip if server doesn't have K8s settings hash (not yet deployed)
+	if server.Status.K8sSettingsHash == "" {
+		return nil
+	}
+
+	// Get current K8s settings
+	var k8sSettings v1.K8sSettings
+	if err := req.Get(&k8sSettings, server.Namespace, system.K8sSettingsName); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("failed to get K8s settings: %w", err)
+	}
+
+	imagePullSecretNames, err := mcp.CurrentImagePullSecretNames(req.Ctx, req.Client, h.mcpRuntimeBackend, h.mcpImagePullSecrets)
+	if err != nil {
+		return err
+	}
+
+	resources, err := mcp.CoreResourceRequirements(server.Spec.Manifest.Resources)
+	if err != nil {
+		return fmt.Errorf("failed to compute core resource requirements: %w", err)
+	}
+
+	currentHash := mcp.ComputeK8sSettingsHash(
+		k8sSettings.Spec,
+		resources,
+		server.Spec.Manifest.Runtime,
+		imagePullSecretNames,
+	)
+	shouldSetNeedsK8sUpdate := server.Status.K8sSettingsHash != currentHash && !server.Status.NeedsK8sUpdate
+
+	if shouldSetNeedsK8sUpdate {
+		slog.Info("MCP server requires K8s redeploy due to K8s settings drift", "server", server.Name, "previousHash", server.Status.K8sSettingsHash, "newHash", currentHash)
+		server.Status.NeedsK8sUpdate = true
+		return req.Client.Status().Update(req.Ctx, server)
+	}
+
+	return nil
+}
+
+// EnsureMCPServerInstanceUserCount ensures that mcp server instance user count for multi-user MCP servers is up to date.
+func (*Handler) EnsureMCPServerInstanceUserCount(req router.Request, _ router.Response) error {
+	server := req.Object.(*v1.MCPServer)
+	if server.Spec.IsSingleUser() {
+		// Server is not multi-user, ensure we're not tracking the instance user count
+		if server.Status.MCPServerInstanceUserCount == nil {
+			return nil
+		}
+
+		// Corrupt state, drop the field to fix it
+		server.Status.MCPServerInstanceUserCount = nil
+		return req.Client.Status().Update(req.Ctx, server)
+	}
+
+	// Get the set of unique users with server instances pointing to this MCP server
+	var mcpServerInstances v1.MCPServerInstanceList
+	if err := req.List(&mcpServerInstances, &kclient.ListOptions{
+		FieldSelector: fields.OneTermEqualSelector("spec.mcpServerName", server.Name),
+		Namespace:     system.DefaultNamespace,
+	}); err != nil {
+		return fmt.Errorf("failed to list MCP server instances: %w", err)
+	}
+
+	uniqueUsers := make(map[string]struct{}, len(mcpServerInstances.Items))
+	for _, instance := range mcpServerInstances.Items {
+		if userID := instance.Spec.UserID; userID != "" && instance.DeletionTimestamp.IsZero() {
+			uniqueUsers[userID] = struct{}{}
+		}
+	}
+
+	if oldUserCount, newUserCount := server.Status.MCPServerInstanceUserCount, len(uniqueUsers); oldUserCount == nil || *oldUserCount != newUserCount {
+		slog.Info("Updated MCP server instance user count", "server", server.Name, "newCount", newUserCount)
+		server.Status.MCPServerInstanceUserCount = &newUserCount
+		return req.Client.Status().Update(req.Ctx, server)
+	}
+
+	return nil
+}
+
+func (h *Handler) DeleteServersWithoutRuntime(req router.Request, _ router.Response) error {
+	server := req.Object.(*v1.MCPServer)
+	if string(server.Spec.Manifest.Runtime) == "" {
+		slog.Info("Deleting MCP server with empty runtime", "server", server.Name)
+		return req.Client.Delete(req.Ctx, server)
+	}
+
+	return nil
+}
+
+func (h *Handler) DeleteServersForAnonymousUser(req router.Request, _ router.Response) error {
+	server := req.Object.(*v1.MCPServer)
+	if server.Spec.UserID == "anonymous" {
+		slog.Info("Deleting MCP server for anonymous user", "server", server.Name)
+		return req.Client.Delete(req.Ctx, server)
+	}
+
+	return nil
+}
+
+func (h *Handler) EnsureMCPCatalogID(req router.Request, _ router.Response) error {
+	server := req.Object.(*v1.MCPServer)
+
+	if (server.Status.MCPCatalogID == "" || server.Status.MCPCatalogID == server.Spec.MCPServerCatalogEntryName) && server.Spec.MCPCatalogID == "" && server.Spec.MCPServerCatalogEntryName != "" {
+		var mcpCatalogEntry v1.MCPServerCatalogEntry
+		if err := req.Get(&mcpCatalogEntry, server.Namespace, server.Spec.MCPServerCatalogEntryName); err != nil {
+			// Don't return an error here if the entry isn't found.
+			// This will prevent the MCPServer from being requeued repeatedly when the catalog entry doesn't exist.
+			return kclient.IgnoreNotFound(err)
+		}
+
+		// Workspace-scoped entries carry no catalog name, so fall back to the workspace
+		// they belong to. Recording the scope while the entry still exists is what keeps
+		// it available to snapshot-backed servers after the entry is deleted.
+		catalogID := mcpCatalogEntry.Spec.MCPCatalogName
+		if catalogID == "" {
+			catalogID = mcpCatalogEntry.Spec.PowerUserWorkspaceID
+		}
+		if catalogID == "" || catalogID == server.Status.MCPCatalogID {
+			return nil
+		}
+
+		server.Status.MCPCatalogID = catalogID
+		slog.Info("Resolved MCP catalog ID for server", "server", server.Name, "catalogEntry", server.Spec.MCPServerCatalogEntryName, "catalogID", server.Status.MCPCatalogID)
+		return req.Client.Status().Update(req.Ctx, server)
+	}
+
+	return nil
+}
+
+func (h *Handler) MigrateSharedWithinMCPCatalogName(req router.Request, _ router.Response) error {
+	server := req.Object.(*v1.MCPServer)
+
+	if server.Spec.SharedWithinMCPCatalogName != "" && server.Spec.MCPCatalogID == "" {
+		server.Spec.MCPCatalogID = server.Spec.SharedWithinMCPCatalogName
+		server.Spec.SharedWithinMCPCatalogName = ""
+		slog.Info("Migrating MCP server shared catalog field to MCPCatalogID", "server", server.Name, "catalogID", server.Spec.MCPCatalogID)
+		return req.Client.Update(req.Ctx, server)
+	}
+
+	return nil
+}
+
+// SyncOAuthCredentialStatus syncs the OAuthCredentialConfigured status from the catalog entry.
+// This replaces the push-based propagation logic with a pull-based approach where each MCP server
+// is responsible for syncing its own status from its parent catalog entry.
+func (h *Handler) SyncOAuthCredentialStatus(req router.Request, _ router.Response) error {
+	server := req.Object.(*v1.MCPServer)
+	if server.Spec.VMCPID != "" || server.Spec.VMCPInstanceID != "" {
+		return h.syncVMCPOAuthCredentialStatus(req, server)
+	}
+
+	// Only relevant for servers created from catalog entries
+	if server.Spec.MCPServerCatalogEntryName == "" {
+		return clearOAuthStatusIfSet(req, server)
+	}
+
+	// Look up the catalog entry
+	var catalogEntry v1.MCPServerCatalogEntry
+	if err := req.Get(&catalogEntry, server.Namespace, server.Spec.MCPServerCatalogEntryName); err != nil {
+		if apierrors.IsNotFound(err) {
+			// Catalog entry deleted, this server itself will soon be cleaned up
+			return nil
+		}
+		return fmt.Errorf("failed to get catalog entry: %w", err)
+	}
+
+	// Check if catalog entry requires static OAuth
+	requiresStaticOAuth := catalogEntry.Spec.Manifest.Runtime == types.RuntimeRemote &&
+		catalogEntry.Spec.Manifest.RemoteConfig != nil &&
+		catalogEntry.Spec.Manifest.RemoteConfig.StaticOAuthRequired
+
+	if !requiresStaticOAuth {
+		return clearOAuthStatusIfSet(req, server)
+	}
+
+	// Sync status from catalog entry
+	if server.Status.OAuthCredentialConfigured != catalogEntry.Status.OAuthCredentialConfigured {
+		server.Status.OAuthCredentialConfigured = catalogEntry.Status.OAuthCredentialConfigured
+		slog.Info("Updated MCP server OAuth credential status from catalog entry", "server", server.Name, "catalogEntry", catalogEntry.Name, "configured", server.Status.OAuthCredentialConfigured)
+		return req.Client.Status().Update(req.Ctx, server)
+	}
+
+	return nil
+}
+
+func (h *Handler) SyncOAuthMetadata(req router.Request, _ router.Response) error {
+	server := req.Object.(*v1.MCPServer)
+	if server.Status.Idle != nil && *server.Status.Idle {
+		// Server is idle, don't do anything.
+		return nil
+	}
+
+	if server.Spec.Manifest.Runtime != types.RuntimeRemote || server.Spec.Manifest.RemoteConfig == nil {
+		return setOAuthMetadata(req, server, new(v1.OAuthMetadata), nil)
+	}
+
+	if err := server.Spec.Manifest.RemoteConfig.ValidateRequiredTunnel(); err != nil {
+		// Wait for a tunnel assignment, dropping metadata that was discovered over the direct route.
+		slog.Debug("Remote MCP server requires a tunnel, not checking OAuth metadata", "server", server.Name, "error", err)
+		return setOAuthMetadata(req, server, new(v1.OAuthMetadata), nil)
+	}
+
+	blockingConfig := h.mcpSessionManager.RemoteMCPURLValidationConfig()
+
+	if server.Spec.Manifest.RemoteConfig.TunnelName == "" {
+		if err := mcp.ValidateRemoteMCPURL(req.Ctx, server.Spec.Manifest.RemoteConfig.URL, blockingConfig); err != nil {
+			// If the URL doesn't pass validation, then don't do anything so that we sync as soon as the configuration is updated.
+			slog.Info("Remote MCP URL validation failed, not checking OAuth metadata", "server", server.Name, "error", err)
+			return nil
+		}
+	}
+
+	if !shouldSyncOAuthMetadata(server, time.Now()) {
+		return nil
+	}
+
+	cred, err := h.gatewayClient.RevealCredential(req.Ctx, []string{server.CredentialContext(server.Spec.UserID)}, server.Name)
+	if err != nil && !errors.As(err, &gateway.CredentialNotFoundError{}) {
+		return fmt.Errorf("failed to reveal credential: %w", err)
+	}
+
+	resolvedServer, err := mcp.ResolveServerStaticConfiguration(req.Ctx, h.gatewayClient, *server)
+	if err != nil {
+		return err
+	}
+
+	serverConfig, missingConfig, err := mcp.ServerToServerConfig(resolvedServer, server.ValidConnectURLs(h.baseURL), server.Spec.UserID, server.Name, server.Status.MCPCatalogID, cred.Secrets, h.mcpSessionManager.ValidationOptions().DevMode)
+	if err != nil {
+		return fmt.Errorf("failed to convert MCP server to server config: %w", err)
+	} else if len(missingConfig) > 0 {
+		return nil
+	}
+
+	metadata, err := h.mcpSessionManager.GetOAuthMetadata(req.Ctx, serverConfig,
+		"Obot Test MCP OAuth Client", system.MCPOAuthCallbackURL(h.baseURL), mcp.RequiresStaticOAuth(*server))
+	if err != nil {
+		return fmt.Errorf("failed to get OAuth metadata: %w", err)
+	}
+
+	syncTime := metav1.Now()
+	return setOAuthMetadata(req, server, mcp.OAuthMetadataStatus(metadata), &syncTime)
+}
+
+func (h *Handler) SyncThirdPartyAuthStatus(req router.Request, _ router.Response) error {
+	server := req.Object.(*v1.MCPServer)
+	if server.Spec.Manifest.Runtime != types.RuntimeRemote || server.Spec.Manifest.RemoteConfig == nil {
+		return nil
+	}
+
+	if server.Spec.VMCPComponentID != "" && server.Spec.VMCPInstanceID == "" {
+		// A shared component server backs every user of a multi-user VMCP, each of whom
+		// authenticates separately, so a single flag cannot describe it. Spec.UserID is only
+		// the VMCP's creator.
+		return nil
+	}
+
+	token, err := h.gatewayClient.GetMCPOAuthToken(req.Ctx, server.Spec.UserID, server.Name, server.Spec.Manifest.RemoteConfig.URL, server.Spec.Manifest.RemoteConfig.TunnelName)
+	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		return err
+	}
+
+	if hasAuthed := (token != nil && token.AccessToken != ""); server.Status.UserHasAuthenticated != hasAuthed {
+		server.Status.UserHasAuthenticated = hasAuthed
+		return req.Client.Status().Update(req.Ctx, server)
+	}
+
+	return nil
+}
+
+func shouldSyncOAuthMetadata(server *v1.MCPServer, now time.Time) bool {
+	lastSync := server.Status.LastOAuthMetadataSync
+	if server.Status.LastRequestTime.IsZero() || !server.Status.LastRequestTime.After(lastSync.Time) {
+		return false
+	}
+
+	return lastSync.IsZero() || now.Sub(lastSync.Time) >= oauthMetadataSyncInterval
+}
+
+func setOAuthMetadata(req router.Request, server *v1.MCPServer, statusMetadata *v1.OAuthMetadata, syncTime *metav1.Time) error {
+	metadataChanged := !reflect.DeepEqual(server.Status.OAuthMetadata, statusMetadata)
+	syncTimeChanged := syncTime != nil && !server.Status.LastOAuthMetadataSync.Equal(syncTime)
+	if metadataChanged || syncTimeChanged {
+		server.Status.OAuthMetadata = statusMetadata
+		if syncTime != nil {
+			server.Status.LastOAuthMetadataSync = *syncTime
+		}
+		slog.Info("Updated MCP server OAuth metadata", "server", server.Name)
+		return req.Client.Status().Update(req.Ctx, server)
+	}
+
+	return nil
+}
+
+func (h *Handler) ShutdownIdleServers(req router.Request, resp router.Response) error {
+	mcpServer := req.Object.(*v1.MCPServer)
+	if mcpServer.Status.LastRequestTime.IsZero() {
+		if time.Since(mcpServer.CreationTimestamp.Time) > time.Minute {
+			// Set the time if it is zero so we don't shutdown servers that were just created.
+			mcpServer.Status.LastRequestTime = metav1.Now()
+			return req.Client.Status().Update(req.Ctx, mcpServer)
+		}
+
+		// Give things some time to settle.
+		resp.RetryAfter(time.Minute)
+		return nil
+	}
+
+	idleInterval := time.Duration(mcpServer.Spec.Manifest.IdleShutdownIntervalHours) * time.Hour
+	if idleInterval == 0 {
+		idleInterval = h.singleUserIdleShutdownDelay
+		if !mcpServer.Spec.IsSingleUser() {
+			idleInterval = h.multiUserIdleShutdownDelay
+		}
+	}
+
+	if idleInterval < 0 {
+		// If the idleInterval is negative, then shutdown is disabled for this server.
+		if mcpServer.Status.Idle != nil {
+			mcpServer.Status.Idle = nil
+			if err := req.Client.Status().Update(req.Ctx, mcpServer); err != nil {
+				return fmt.Errorf("failed to update idle status for server %s: %w", mcpServer.Name, err)
+			}
+		}
+		return nil
+	}
+
+	if since := time.Since(mcpServer.Status.LastRequestTime.Time); since > idleInterval {
+		// If the server is already stopped, then no need to shutdown.
+		if mcpServer.Status.Idle == nil || !*mcpServer.Status.Idle {
+			// Mark the shutdown as begun first, so the gateway refuses a watch that reconnects as the server stops.
+			// A failed stop leaves it false, and the retry stops the server again.
+			if mcpServer.Status.Idle == nil {
+				mcpServer.Status.Idle = new(false)
+				if err := req.Client.Status().Update(req.Ctx, mcpServer); err != nil {
+					return fmt.Errorf("failed to update idle status for server %s: %w", mcpServer.Name, err)
+				}
+			}
+
+			if err := h.mcpSessionManager.ShutdownIdleServer(req.Ctx, mcpServer.Name); err != nil {
+				return fmt.Errorf("failed to shutdown idle server %s: %w", mcpServer.Name, err)
+			}
+
+			mcpServer.Status.Idle = new(true)
+			if err := req.Client.Status().Update(req.Ctx, mcpServer); err != nil {
+				return fmt.Errorf("failed to update idle status for server %s: %w", mcpServer.Name, err)
+			}
+		}
+	} else {
+		if mcpServer.Status.Idle != nil {
+			mcpServer.Status.Idle = nil
+			if err := req.Client.Status().Update(req.Ctx, mcpServer); err != nil {
+				return fmt.Errorf("failed to update idle status for server %s: %w", mcpServer.Name, err)
+			}
+		}
+
+		if retry := idleInterval - since; retry < 10*time.Hour {
+			// All objects are retried every 10 hours. If we should retry sooner, then trigger a retry.
+			resp.RetryAfter(retry)
+		}
+	}
+
+	return nil
+}
+
+// SetNonDeployServerStatus sets the deployment status for servers that don't have a corresponding deployment.
+func (h *Handler) SetNonDeployServerStatus(req router.Request, _ router.Response) error {
+	mcpServer := req.Object.(*v1.MCPServer)
+	if mcpServer.Spec.Manifest.Runtime == types.RuntimeRemote || mcpServer.Spec.Manifest.Runtime == types.RuntimeBuiltin {
+		mcpServer.Status.DeploymentStatus = "Available"
+		mcpServer.Status.DeploymentAvailableReplicas = nil
+		mcpServer.Status.DeploymentReadyReplicas = nil
+		mcpServer.Status.DeploymentReplicas = nil
+		mcpServer.Status.DeploymentConditions = nil
+	}
+
+	return nil
+}
+
+// clearOAuthStatusIfSet clears the OAuthCredentialConfigured status if it is currently set.
+func clearOAuthStatusIfSet(req router.Request, server *v1.MCPServer) error {
+	if server.Status.OAuthCredentialConfigured {
+		server.Status.OAuthCredentialConfigured = false
+		slog.Info("Cleared MCP server OAuth credential status", "server", server.Name)
+		return req.Client.Status().Update(req.Ctx, server)
+	}
+	return nil
+}

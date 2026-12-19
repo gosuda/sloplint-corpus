@@ -1,0 +1,172 @@
+/* Copyright 2025 Dnote Authors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package views
+
+import (
+	"errors"
+	"fmt"
+	"maps"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/dnote/dnote/pkg/server/app"
+	"github.com/dnote/dnote/pkg/server/buildinfo"
+	"html/template"
+)
+
+func initHelpers(c Config, a *app.App) template.FuncMap {
+	ctx := newViewCtx(c)
+
+	ret := template.FuncMap{
+		"css":              ctx.css,
+		"js":               ctx.js,
+		"title":            ctx.title,
+		"headerTemplate":   ctx.headerTemplate,
+		"rootURL":          ctx.rootURL,
+		"getFullMonthName": ctx.getFullMonthName,
+		"toDateTime":       ctx.toDateTime,
+		"excerpt":          ctx.excerpt,
+		"timeAgo":          ctx.timeAgo,
+		"timeFormat":       ctx.timeFormat,
+		"toISOString":      ctx.toISOString,
+		"dict":             ctx.dict,
+		"defaultValue":     ctx.defaultValue,
+		"add":              ctx.add,
+		"assetBaseURL": func() string {
+			return a.AssetBaseURL
+		},
+	}
+
+	// extend with helpers that are defined specific to a view
+	if c.HelperFuncs != nil {
+		maps.Copy(ret, c.HelperFuncs)
+	}
+
+	return ret
+}
+
+func (v viewCtx) css() []string {
+	return strings.Split(buildinfo.CSSFiles, ",")
+}
+
+func (v viewCtx) js() []string {
+	return strings.Split(buildinfo.JSFiles, ",")
+}
+
+func (v viewCtx) title(pageTitle string) string {
+	if pageTitle == "" {
+		pageTitle = v.Config.Title
+	}
+	if pageTitle != "" {
+		return fmt.Sprintf("%s | %s", pageTitle, siteTitle)
+	}
+
+	return siteTitle
+}
+
+func (v viewCtx) headerTemplate() string {
+	return v.Config.HeaderTemplate
+}
+
+func (v viewCtx) toDateTime(year, month int) string {
+	sb := strings.Builder{}
+
+	sb.WriteString(strconv.Itoa(year))
+	sb.WriteString("-")
+
+	if month < 10 {
+		sb.WriteString("0")
+		sb.WriteString(strconv.Itoa(month))
+	} else {
+		sb.WriteString(strconv.Itoa(month))
+	}
+
+	return sb.String()
+}
+
+func (v viewCtx) getFullMonthName(month int) string {
+	return time.Month(month).String()
+}
+
+func (v viewCtx) rootURL() string {
+	return buildinfo.RootURL
+}
+
+// excerpt trims the given string up to the last word that makes the string
+// exceed the maxLength, and attaches ellipses at the end. If the string is
+// shorter than the given maxLength, it returns the original string.
+func (v viewCtx) excerpt(s string, maxLength int) string {
+	if len(s) < maxLength {
+		return s
+	}
+
+	ret := s[0:maxLength]
+	ret = s[0:min(len(ret), max(0, strings.LastIndex(ret, " ")))]
+	ret += "..."
+
+	return ret
+}
+
+func (v viewCtx) timeFormat(t time.Time, format string) string {
+	return t.Format(format)
+}
+
+func (v viewCtx) timeAgo(t time.Time) string {
+	now := v.Clock.Now()
+	diff := relativeTimeDiff(now, t)
+
+	if diff.tense == "past" {
+		return fmt.Sprintf("%s ago", diff.text)
+	}
+
+	if diff.tense == "future" {
+		return fmt.Sprintf("in %s", diff.text)
+	}
+
+	return diff.text
+}
+
+func (v viewCtx) toISOString(t time.Time) string {
+	return t.Format(time.RFC3339)
+}
+
+func (v viewCtx) dict(values ...any) (map[string]any, error) {
+	if len(values)%2 != 0 {
+		return nil, errors.New("invalid dict call")
+	}
+	dict := make(map[string]any, len(values)/2)
+	for i := 0; i < len(values); i += 2 {
+		key, ok := values[i].(string)
+		if !ok {
+			return nil, errors.New("dict keys must be strings")
+		}
+		dict[key] = values[i+1]
+	}
+	return dict, nil
+}
+
+func (v viewCtx) defaultValue(value, fallback any) any {
+	if value == nil {
+		return fallback
+	}
+
+	return value
+}
+
+func (v viewCtx) add(a, b int) any {
+	return a + b
+}

@@ -1,0 +1,36 @@
+package render
+
+import (
+	uv "github.com/charmbracelet/ultraviolet"
+	"github.com/charmbracelet/x/ansi"
+)
+
+var widthMethod = ansi.WcWidth
+
+// SetWidthMethod updates the render width method.
+func SetWidthMethod(m ansi.Method) {
+	widthMethod = m
+}
+
+// StringWidth returns the display width of a string.
+func StringWidth(s string) int {
+	return widthMethod.StringWidth(s)
+}
+
+// NewScreenBuffer creates a screen buffer using the current width method.
+func NewScreenBuffer(w, h int) uv.ScreenBuffer {
+	buf := uv.NewScreenBuffer(w, h)
+	buf.Method = widthMethod
+	return buf
+}
+
+// ReuseScreenBuffer returns buf cleared for the next frame, or a new buffer
+// when there is none yet or the size changed.
+func ReuseScreenBuffer(buf uv.ScreenBuffer, w, h int) uv.ScreenBuffer {
+	if buf.RenderBuffer == nil || buf.Width() != w || buf.Height() != h {
+		return NewScreenBuffer(w, h)
+	}
+	buf.Clear()
+	buf.Method = widthMethod
+	return buf
+}

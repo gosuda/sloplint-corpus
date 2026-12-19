@@ -1,0 +1,274 @@
+package render
+
+import (
+	"image"
+
+	tea "charm.land/bubbletea/v2"
+	"github.com/idursun/jjui/internal/ui/layout"
+)
+
+// viewPort defines the visible window of the list in list-line coordinates.
+type viewPort struct {
+	ViewRect  layout.Box // screen-space list box
+	StartLine int        // list-line index at top of the viewport
+}
+
+// measureRequest is passed to items to ask how many lines they want to render.
+type measureRequest struct {
+	Index int
+}
+
+// measureResult reports the desired line count for an item.
+type measureResult struct {
+	DesiredLine int // item would like to render this many lines
+	MinLine     int // minimum number of lines the item can render
+}
+
+// span is the visible slice of an item mapped onto the screen.
+type span struct {
+	Index      int
+	Rect       layout.Rectangle
+	LineOffset int
+	LineCount  int
+	ItemStart  int
+	ItemEnd    int
+}
+
+type RenderItemFunc func(dl *DisplayContext, index int, rect layout.Rectangle)
+
+type ClickMessageFunc func(index int, mouse tea.Mouse) tea.Msg
+
+type ListRenderer struct {
+	ScrollMsgFn func(tea.MouseMsg) tea.Msg
+	Z           int // Interaction z-index; default is 0.
+
+	startLine     int
+	firstRowIndex int
+	lastRowIndex  int
+}
+
+func NewListRenderer(scrollMsgFn func(tea.MouseMsg) tea.Msg) *ListRenderer {
+	return &ListRenderer{
+		ScrollMsgFn:   scrollMsgFn,
+		firstRowIndex: -1,
+		lastRowIndex:  -1,
+	}
+}
+
+// Render renders visible items to the DisplayContext.
+// Note: Scroll interaction registration is the caller's responsibility.
+func (r *ListRenderer) Render(
+	dl *DisplayContext,
+	viewRect layout.Box,
+	itemCount int,
+	cursor int,
+	ensureCursorVisible bool,
+	measure func(index int) int,
+	render RenderItemFunc,
+	clickMsg ClickMessageFunc,
+) {
+	if itemCount <= 0 {
+		return
+	}
+
+	viewHeight := viewRect.R.Dy()
+	totalLines := 0
+	for i := range itemCount {
+		totalLines += measure(i)
+	}
+	r.startLine = ClampStartLine(r.startLine, viewHeight, totalLines)
+
+	viewport := viewPort{
+		StartLine: r.startLine,
+		ViewRect:  viewRect,
+	}
+
+	if ensureCursorVisible && cursor >= 0 && cursor < itemCount {
+		r.ensureCursorVisible(cursor, itemCount, viewRect.R.Dy(), measure)
+		viewport.StartLine = r.startLine
+	}
+
+	measureAdapter := func(req measureRequest) measureResult {
+		if req.Index >= itemCount {
+			return measureResult{DesiredLine: 0, MinLine: 0}
+		}
+		height := measure(req.Index)
+		return measureResult{
+			DesiredLine: height,
+			MinLine:     height,
+		}
+	}
+
+	spans, _ := layoutAll(viewport, itemCount, measureAdapter)
+	if len(spans) > 0 {
+		r.firstRowIndex = spans[0].Index
+		r.lastRowIndex = spans[len(spans)-1].Index
+	} else {
+		r.firstRowIndex = -1
+		r.lastRowIndex = -1
+	}
+
+	for _, span := range spans {
+		if span.Index >= itemCount {
+			continue
+		}
+		itemHeight := span.ItemEnd - span.ItemStart
+		renderVisibleSpan(dl, span, itemHeight, r.Z, func(itemDL *DisplayContext, rect layout.Rectangle) {
+			render(itemDL, span.Index, rect)
+		})
+		idx := span.Index
+		dl.AddInteractionFn(span.Rect, func(mouseMsg tea.MouseMsg) tea.Msg {
+			return clickMsg(idx, mouseMsg.Mouse())
+		}, InteractionClick, r.Z)
+	}
+
+}
+
+func (r *ListRenderer) ensureCursorVisible(
+	cursor int,
+	itemCount int,
+	viewportHeight int,
+	measure func(index int) int,
+) {
+	if cursor < 0 || cursor >= itemCount || viewportHeight <= 0 {
+		return
+	}
+
+	cursorStart := 0
+	for i := 0; i < cursor && i < itemCount; i++ {
+		cursorStart += measure(i)
+	}
+
+	cursorHeight := measure(cursor)
+	cursorEnd := cursorStart + cursorHeight
+
+	start := max(r.startLine, 0)
+
+	viewportEnd := start + viewportHeight
+
+	if cursorStart < start {
+		r.startLine = cursorStart
+	} else if cursorEnd > viewportEnd {
+		r.startLine = max(cursorEnd-viewportHeight, 0)
+	}
+}
+
+func (r *ListRenderer) SetScrollOffset(offset int) {
+	r.startLine = offset
+}
+
+func (r *ListRenderer) ScrollOffset() int {
+	return r.startLine
+}
+
+func (r *ListRenderer) FirstRowIndex() int {
+	return r.firstRowIndex
+}
+
+func (r *ListRenderer) LastRowIndex() int {
+	return r.lastRowIndex
+}
+
+// RegisterScroll registers a scroll interaction for the given view rect.
+// Call this after Render if you want to enable mouse wheel scrolling.
+func (r *ListRenderer) RegisterScroll(dl *DisplayContext, viewRect layout.Box) {
+	if r.ScrollMsgFn == nil {
+		return
+	}
+	dl.AddInteractionFn(
+		viewRect.R,
+		r.ScrollMsgFn,
+		InteractionScroll,
+		r.Z,
+	)
+}
+
+// layoutAll computes visible spans for list items and returns the total list height.
+// Measure is called for all items in order so dynamic heights can be accounted for.
+func layoutAll(
+	viewport viewPort,
+	itemCount int,
+	measure func(measureRequest) measureResult,
+) ([]span, int) {
+	if itemCount <= 0 || viewport.ViewRect.R.Dy() <= 0 {
+		return nil, 0
+	}
+
+	spans := make([]span, 0, 8)
+	viewStart := viewport.StartLine
+	viewEnd := viewport.StartLine + viewport.ViewRect.R.Dy()
+	listY := 0
+
+	for i := range itemCount {
+		result := measure(measureRequest{
+			Index: i,
+		})
+
+		height := max(max(result.DesiredLine, result.MinLine), 0)
+
+		itemStart := listY
+		itemEnd := listY + height
+
+		if itemEnd > viewStart && itemStart < viewEnd {
+			overlapStart := max(itemStart, viewStart)
+			overlapEnd := min(itemEnd, viewEnd)
+			visible := overlapEnd - overlapStart
+			if visible > 0 {
+				y := viewport.ViewRect.R.Min.Y + (overlapStart - viewStart)
+				rect := layout.Rect(
+					viewport.ViewRect.R.Min.X,
+					y,
+					viewport.ViewRect.R.Dx(),
+					visible,
+				)
+				spans = append(spans, span{
+					Index:      i,
+					Rect:       rect,
+					LineOffset: overlapStart - itemStart,
+					LineCount:  visible,
+					ItemStart:  itemStart,
+					ItemEnd:    itemEnd,
+				})
+			}
+		}
+
+		listY = itemEnd
+	}
+
+	return spans, listY
+}
+
+// ClampStartLine constrains a scroll start line to valid bounds.
+// totalLines is the sum of all item heights; viewHeight is the visible area height.
+func ClampStartLine(startLine, viewHeight, totalLines int) int {
+	if startLine < 0 {
+		startLine = 0
+	}
+	maxStart := max(totalLines-viewHeight, 0)
+	if startLine > maxStart {
+		startLine = maxStart
+	}
+	return startLine
+}
+
+func renderVisibleSpan(
+	dl *DisplayContext,
+	span span,
+	itemHeight int,
+	z int,
+	render func(dl *DisplayContext, rect layout.Rectangle),
+) {
+	if span.Rect.Dx() <= 0 || span.Rect.Dy() <= 0 || itemHeight <= 0 {
+		return
+	}
+
+	if span.LineOffset == 0 {
+		render(dl, span.Rect)
+		return
+	}
+
+	child := NewDisplayContext()
+	render(child, layout.Rect(0, 0, span.Rect.Dx(), itemHeight))
+
+	dl.AddChild(child, span.Rect, image.Pt(0, span.LineOffset), z)
+}

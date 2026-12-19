@@ -1,0 +1,99 @@
+package scheduler
+
+import (
+	"fmt"
+	"slices"
+
+	"github.com/BenedictKing/ccx/internal/config"
+	"github.com/BenedictKing/ccx/internal/conversation"
+)
+
+// restoreSubagentContinuation 固定成功来源；密文不能通过普通故障转移换上游。
+func (s *ChannelScheduler) restoreSubagentContinuation(cfg *config.Config, opts *SelectionOptions) (bool, error) {
+	if opts.Kind != ChannelKindResponses || !opts.ApplySubagentRouting || !opts.PreserveTraceAffinity {
+		return false, nil
+	}
+	failure := func(reason string) (bool, error) {
+		return false, fmt.Errorf("子代理加密续聊无法恢复成功来源（%s），请恢复原渠道配置或新建任务", reason)
+	}
+	if s.conversationTracker == nil {
+		return failure("缺少成功记录")
+	}
+	source, ok := s.conversationTracker.GetSuccessfulChannel("responses", opts.UserID, opts.AgentRole)
+	if !ok || source.ChannelUID == "" || source.Model == "" || source.RequestModel == "" {
+		return failure("缺少实际成功模型或渠道 UID")
+	}
+	// 普通池退回的成功来源不受子代理参与开关限制，但同样必须固定到该来源。
+	if !source.RegularPoolFallback && (opts.SubagentRouting == nil ||
+		!slices.ContainsFunc(opts.SubagentRouting.Channels, func(entry config.SubagentRoutingChannel) bool {
+			return entry.ChannelUID == source.ChannelUID && entry.Enabled
+		})) {
+		return failure("来源已关闭")
+	}
+	for index := range cfg.ResponsesUpstream {
+		upstream := &cfg.ResponsesUpstream[index]
+		if upstream.ChannelUID != source.ChannelUID {
+			continue
+		}
+		if opts.FailedChannels[index] || config.GetChannelStatus(upstream) != "active" || len(upstream.APIKeys) == 0 {
+			return failure("来源不可用")
+		}
+		if opts.ChannelName != "" && opts.ChannelName != upstream.Name {
+			return failure("指定渠道与成功来源不一致")
+		}
+		if source.ServiceType != "" && source.ServiceType != upstream.ServiceType {
+			return failure("来源协议已改变")
+		}
+		if source.BaseURL != "" && !slices.Contains(upstream.GetAllBaseURLs(), source.BaseURL) {
+			return failure("来源地址已改变")
+		}
+		pinned := upstream.Clone()
+		if pinned.ModelMapping == nil {
+			pinned.ModelMapping = make(map[string]string)
+		}
+		// 本轮请求模型与上一轮请求模型都固定到成功来源的实际模型，密文不改发其他模型。
+		pinned.ModelMapping[source.RequestModel] = source.Model
+		pinned.ModelMapping[source.Model] = source.Model
+		if opts.Model != "" {
+			pinned.ModelMapping[opts.Model] = source.Model
+		}
+		if source.BaseURL != "" {
+			pinned.BaseURL, pinned.BaseURLs = source.BaseURL, nil
+		}
+		if !s.channelIsRuntimeAvailable(pinned, opts.Kind) {
+			return failure("来源不可用")
+		}
+		cfg.ResponsesUpstream = append([]config.UpstreamConfig(nil), cfg.ResponsesUpstream...)
+		cfg.ResponsesUpstream[index] = *pinned
+		opts.SubagentRouting = &config.SubagentRoutingPolicy{
+			Channels: []config.SubagentRoutingChannel{{ChannelUID: source.ChannelUID, Enabled: true}},
+		}
+		return source.RegularPoolFallback, nil
+	}
+	return failure("来源已删除")
+}
+
+func (s *ChannelScheduler) ConfigSnapshot() config.Config {
+	return s.configManager.GetConfig()
+}
+
+func (s *ChannelScheduler) RecordSuccessfulResponse(userID, model, agentRole string, index int, upstream *config.UpstreamConfig, actualModel, baseURL string, regularPoolFallback bool) {
+	if s.conversationTracker == nil || upstream == nil {
+		return
+	}
+	s.conversationTracker.RecordSuccessfulChannel("responses", userID, agentRole, conversation.SuccessfulChannel{
+		ChannelEntry: conversation.ChannelEntry{ChannelIndex: index, ChannelName: upstream.Name},
+		ChannelUID:   upstream.ChannelUID, RequestModel: model,
+		Model: actualModel, BaseURL: baseURL, ServiceType: upstream.ServiceType,
+		RegularPoolFallback: regularPoolFallback,
+	})
+}
+
+func (s *ChannelScheduler) ResolveSubagentRouting(kind ChannelKind, agentRole, confidence string) (*config.SubagentRoutingPolicy, bool) {
+	return config.ResolveSubagentRouting(s.configManager.GetConfig(), string(kind), agentRole, confidence)
+}
+
+func (s *ChannelScheduler) HasSubagentRouting(kind ChannelKind, agentRole, confidence string) bool {
+	policy, apply := s.ResolveSubagentRouting(kind, agentRole, confidence)
+	return policy != nil && apply
+}

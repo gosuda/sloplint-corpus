@@ -1,0 +1,205 @@
+/* Copyright 2025 Dnote Authors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package middleware
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"github.com/dnote/dnote/pkg/assert"
+	"github.com/dnote/dnote/pkg/server/database"
+	"github.com/dnote/dnote/pkg/server/testutils"
+)
+
+func TestGuestOnly(t *testing.T) {
+	db := testutils.InitMemoryDB(t)
+
+	handler := func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}
+
+	server := httptest.NewServer(GuestOnly(db, handler))
+	defer server.Close()
+
+	t.Run("guest", func(t *testing.T) {
+		req := testutils.MakeReq(server.URL, "GET", "/", "")
+		res := testutils.HTTPDo(t, req)
+
+		assert.Equal(t, res.StatusCode, http.StatusOK, "status code mismatch")
+	})
+
+	t.Run("logged in", func(t *testing.T) {
+		user := testutils.SetupUserData(db, "user@test.com", "password123")
+		req := testutils.MakeReq(server.URL, "GET", "/", "")
+		res := testutils.HTTPAuthDo(t, db, req, user)
+
+		assert.Equal(t, res.StatusCode, http.StatusFound, "status code mismatch")
+		assert.Equal(t, res.Header.Get("Location"), "/", "location mismatch")
+	})
+
+	t.Run("error getting credential", func(t *testing.T) {
+		req := testutils.MakeReq(server.URL, "GET", "/", "")
+		req.Header.Set("Authorization", "InvalidFormat")
+		res := testutils.HTTPDo(t, req)
+
+		assert.Equal(t, res.StatusCode, http.StatusOK, "status code mismatch")
+	})
+}
+
+func TestAuth(t *testing.T) {
+	db := testutils.InitMemoryDB(t)
+
+	user := testutils.SetupUserData(db, "alice@test.com", "pass1234")
+
+	session := database.Session{
+		Key:       "A9xgggqzTHETy++GDi1NpDNe0iyqosPm9bitdeNGkJU=",
+		UserID:    user.ID,
+		ExpiresAt: time.Now().Add(time.Hour * 24),
+	}
+	testutils.MustExec(t, db.Save(&session), "preparing session")
+	expiredSession := database.Session{
+		Key:       "Vvgm3eBXfXGEFWERI7faiRJ3DAzJw+7DdT9J1LEyNfI=",
+		UserID:    user.ID,
+		ExpiresAt: time.Now().Add(-time.Hour * 24),
+	}
+	testutils.MustExec(t, db.Save(&expiredSession), "preparing expired session")
+
+	handler := func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}
+
+	t.Run("valid session with header", func(t *testing.T) {
+		server := httptest.NewServer(Auth(db, handler, nil))
+		defer server.Close()
+
+		req := testutils.MakeReq(server.URL, "GET", "/", "")
+		req.Header.Set("Authorization", "Bearer "+session.Key)
+		res := testutils.HTTPDo(t, req)
+
+		assert.Equal(t, res.StatusCode, http.StatusOK, "status code mismatch")
+	})
+
+	t.Run("updates last used time", func(t *testing.T) {
+		server := httptest.NewServer(Auth(db, handler, nil))
+		defer server.Close()
+
+		req := testutils.MakeReq(server.URL, "GET", "/", "")
+		req.Header.Set("Authorization", "Bearer "+session.Key)
+		res := testutils.HTTPDo(t, req)
+		assert.Equal(t, res.StatusCode, http.StatusOK, "status code mismatch")
+
+		var got database.Session
+		testutils.MustExec(t, db.Where("id = ?", session.ID).First(&got), "finding session")
+		if time.Since(got.LastUsedAt) > time.Minute {
+			t.Fatalf("last used time was not updated: %v", got.LastUsedAt)
+		}
+	})
+
+	t.Run("expired session with header", func(t *testing.T) {
+		server := httptest.NewServer(Auth(db, handler, nil))
+		defer server.Close()
+
+		req := testutils.MakeReq(server.URL, "GET", "/", "")
+		req.Header.Set("Authorization", "Bearer "+expiredSession.Key)
+		res := testutils.HTTPDo(t, req)
+
+		assert.Equal(t, res.StatusCode, http.StatusUnauthorized, "status code mismatch")
+	})
+
+	t.Run("invalid session with header", func(t *testing.T) {
+		server := httptest.NewServer(Auth(db, handler, nil))
+		defer server.Close()
+
+		req := testutils.MakeReq(server.URL, "GET", "/", "")
+		req.Header.Set("Authorization", "Bearer someInvalidSessionKey=")
+		res := testutils.HTTPDo(t, req)
+
+		assert.Equal(t, res.StatusCode, http.StatusUnauthorized, "status code mismatch")
+	})
+
+	t.Run("valid session with cookie", func(t *testing.T) {
+		server := httptest.NewServer(Auth(db, handler, nil))
+		defer server.Close()
+
+		req := testutils.MakeReq(server.URL, "GET", "/", "")
+		req.AddCookie(&http.Cookie{
+			Name:     "id",
+			Value:    session.Key,
+			HttpOnly: true,
+		})
+		res := testutils.HTTPDo(t, req)
+
+		assert.Equal(t, res.StatusCode, http.StatusOK, "status code mismatch")
+	})
+
+	t.Run("expired session with cookie", func(t *testing.T) {
+		server := httptest.NewServer(Auth(db, handler, nil))
+		defer server.Close()
+
+		req := testutils.MakeReq(server.URL, "GET", "/", "")
+		req.AddCookie(&http.Cookie{
+			Name:     "id",
+			Value:    expiredSession.Key,
+			HttpOnly: true,
+		})
+		res := testutils.HTTPDo(t, req)
+
+		assert.Equal(t, res.StatusCode, http.StatusUnauthorized, "status code mismatch")
+	})
+
+	t.Run("no auth", func(t *testing.T) {
+		server := httptest.NewServer(Auth(db, handler, nil))
+		defer server.Close()
+
+		req := testutils.MakeReq(server.URL, "GET", "/", "")
+		res := testutils.HTTPDo(t, req)
+
+		assert.Equal(t, res.StatusCode, http.StatusUnauthorized, "status code mismatch")
+	})
+
+	t.Run("redirect guests to login", func(t *testing.T) {
+		server := httptest.NewServer(Auth(db, handler, &AuthParams{RedirectGuestsToLogin: true}))
+		defer server.Close()
+
+		req := testutils.MakeReq(server.URL, "GET", "/settings", "")
+		res := testutils.HTTPDo(t, req)
+
+		assert.Equal(t, res.StatusCode, http.StatusFound, "status code mismatch")
+		assert.Equal(t, res.Header.Get("Location"), "/login?referrer=%2Fsettings", "location mismatch")
+	})
+}
+
+func TestWithAccount(t *testing.T) {
+	db := testutils.InitMemoryDB(t)
+
+	handler := func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}
+
+	t.Run("authenticated user", func(t *testing.T) {
+		user := testutils.SetupUserData(db, "alice@test.com", "pass1234")
+
+		server := httptest.NewServer(Auth(db, handler, nil))
+		defer server.Close()
+
+		req := testutils.MakeReq(server.URL, "GET", "/", "")
+		res := testutils.HTTPAuthDo(t, db, req, user)
+
+		assert.Equal(t, res.StatusCode, http.StatusOK, "status code mismatch")
+	})
+}

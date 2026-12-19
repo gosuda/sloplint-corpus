@@ -1,0 +1,333 @@
+package gidinet
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+
+	dnsv2 "codeberg.org/miekg/dns"
+	"github.com/DNSControl/dnscontrol/v5/models"
+	"github.com/DNSControl/dnscontrol/v5/pkg/diff2"
+	"github.com/DNSControl/dnscontrol/v5/pkg/printer"
+	"github.com/DNSControl/dnscontrol/v5/pkg/providers"
+)
+
+/*
+Gidinet DNS API provider:
+
+Info required in `creds.json`:
+   - username
+   - password
+
+Note on Registrar functionality:
+   The registrar API (for managing nameservers via NAMESERVER()) requires
+   API reseller account credentials. Regular customer API credentials can
+   only manage DNS records, not domain registration settings.
+
+   TODO: Test with customer API credentials to document the specific error
+   returned when attempting to set NS records, and provide a clearer message.
+*/
+
+func init() {
+	providers.Register[*gidinetProvider]("GIDINET", providers.Definition{
+		FriendlyName: "Gidinet",
+		Maintainer:   "@zupolgec",
+		SupportedTypes: []string{
+			"Basic8",
+			"CAA:Cannot:Only premium service",
+		},
+		CreateDomainsReason: "Must be created via web UI",
+		CredFields: []providers.CredsField{
+			{
+				Key:      "username",
+				Label:    "Username",
+				Help:     "Your Gidinet account username (same as the control-panel login).",
+				Required: true,
+			},
+			{
+				Key:      "password",
+				Label:    "API password",
+				Help:     "The \"API password\" generated at https://www.gidinet.com/modules/private/account_password/ — not your normal login password.",
+				Secret:   true,
+				Required: true,
+			},
+		},
+		PortalURL: "https://www.gidinet.com/modules/private/account_password/",
+		Notes:     "The username is your usual Gidinet account username, but the password must be the dedicated \"API password\" generated in the Gidinet control panel — not your normal login password.",
+	})
+}
+
+// Initialize initializes a fresh provider instance.
+func (c *gidinetProvider) Initialize(m map[string]string, _ json.RawMessage, _ *providers.CreateOptions) error {
+	if m["username"] == "" {
+		return errors.New("missing Gidinet username")
+	}
+	if m["password"] == "" {
+		return errors.New("missing Gidinet password")
+	}
+
+	c.initializeClient(m["username"], m["password"])
+	return nil
+}
+
+// GetNameservers returns the static Gidinet DNS nameservers used by every
+// zone hosted on the platform. Returning them here lets dnscontrol suggest
+// the correct delegation to the registrar without requiring an explicit
+// NAMESERVER() in the zone file.
+func (c *gidinetProvider) GetNameservers(domain string) ([]*models.Nameserver, error) {
+	return models.ToNameservers([]string{
+		"dnsl1.gidinet.com",
+		"dnsl2.gidinet.com",
+	})
+}
+
+// GetZoneRecords gets the records of a zone and returns them in RecordConfig format.
+func (c *gidinetProvider) GetZoneRecords(dc *models.DomainConfig) (models.Records, error) {
+	domain := dc.Name
+
+	records, err := c.recordGetList(domain)
+	if err != nil {
+		return nil, err
+	}
+
+	var existingRecords models.Records
+	for _, r := range records {
+		// Skip read-only records (usually NS records at apex managed by registrar)
+		if r.ReadOnly {
+			continue
+		}
+		// Skip suspended records
+		if r.Suspended {
+			continue
+		}
+
+		rc, err := toRecordConfig(dc, r)
+		if err != nil {
+			return nil, err
+		}
+		existingRecords = append(existingRecords, rc)
+	}
+
+	return existingRecords, nil
+}
+
+// GetZoneRecordsCorrections returns a list of corrections that will turn existing records into dc.Records.
+func (c *gidinetProvider) GetZoneRecordsCorrections(dc *models.DomainConfig, existingRecords models.Records) ([]*models.Correction, int, error) {
+	var corrections []*models.Correction
+
+	// Filter out apex NS records - they are managed by the registrar, not the DNS provider
+	filterApexNS(dc)
+
+	// Normalize TTL values to allowed Gidinet values
+	for _, record := range dc.Records {
+		record.TTL = fixTTL(record.TTL)
+	}
+
+	instructions, actualChangeCount, err := diff2.ByRecord(existingRecords, dc, nil)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	for _, inst := range instructions {
+		switch inst.Type {
+		case diff2.REPORT:
+			corrections = append(corrections,
+				&models.Correction{
+					Msg: inst.MsgsJoined,
+				})
+			continue
+
+		case diff2.CREATE:
+			rec := inst.New[0]
+			dnsRec := toGidinetRecord(dc.Name, rec)
+			corrections = append(corrections, &models.Correction{
+				Msg: inst.MsgsJoined,
+				F: func() error {
+					return c.recordAdd(dnsRec)
+				},
+			})
+
+		case diff2.CHANGE:
+			oldRec := inst.Old[0]
+			newRec := inst.New[0]
+			oldDNS := oldRec.Original.(*DNSRecordListItem)
+			oldGidinet := &DNSRecord{
+				DomainName: oldDNS.DomainName,
+				HostName:   oldDNS.HostName,
+				RecordType: oldDNS.RecordType,
+				Data:       oldDNS.Data,
+				TTL:        oldDNS.TTL,
+				Priority:   oldDNS.Priority,
+			}
+			newGidinet := toGidinetRecord(dc.Name, newRec)
+			corrections = append(corrections, &models.Correction{
+				Msg: inst.MsgsJoined,
+				F: func() error {
+					return c.recordUpdate(oldGidinet, newGidinet)
+				},
+			})
+
+		case diff2.DELETE:
+			oldRec := inst.Old[0]
+			oldDNS := oldRec.Original.(*DNSRecordListItem)
+			dnsRec := &DNSRecord{
+				DomainName: oldDNS.DomainName,
+				HostName:   oldDNS.HostName,
+				RecordType: oldDNS.RecordType,
+				Data:       oldDNS.Data,
+				TTL:        oldDNS.TTL,
+				Priority:   oldDNS.Priority,
+			}
+			corrections = append(corrections, &models.Correction{
+				Msg: inst.MsgsJoined,
+				F: func() error {
+					return c.recordDelete(dnsRec)
+				},
+			})
+
+		default:
+			panic(fmt.Sprintf("unhandled inst.Type %s", inst.Type))
+		}
+	}
+
+	return corrections, actualChangeCount, nil
+}
+
+// toRecordConfig converts a Gidinet DNS record to a RecordConfig.
+func toRecordConfig(dc *models.DomainConfig, r *DNSRecordListItem) (*models.RecordConfig, error) {
+	// Set the label from the hostname
+	// Gidinet returns full hostnames like "www.domain.com"
+	label := fromFQDN(r.HostName, dc.Name)
+
+	// Handle different record types
+	var rc *models.RecordConfig
+	var err error
+	switch r.RecordType {
+	case "MX":
+		// MX target should be FQDN with trailing dot
+		target := r.Data
+		if !strings.HasSuffix(target, ".") {
+			target += "."
+		}
+		rc, err = dc.NewRecordConfig(label, uint32(r.TTL), r.RecordType, r.Priority, target)
+
+	case "SRV":
+		// SRV records in Gidinet: Data contains "priority weight port target"
+		// The Priority field is only for MX records, not SRV
+		parts := strings.Fields(r.Data)
+		if len(parts) >= 4 {
+			priority, _ := strconv.ParseUint(parts[0], 10, 16)
+			weight, _ := strconv.ParseUint(parts[1], 10, 16)
+			port, _ := strconv.ParseUint(parts[2], 10, 16)
+			target := parts[3]
+			if !strings.HasSuffix(target, ".") {
+				target = target + "."
+			}
+			rc, err = dc.NewRecordConfig(label, uint32(r.TTL), r.RecordType, uint16(priority), uint16(weight), uint16(port), target)
+		} else {
+			return nil, fmt.Errorf("invalid SRV data format: %q (expected: priority weight port target)", r.Data)
+		}
+
+	case "CNAME", "NS":
+		target := r.Data
+		if !strings.HasSuffix(target, ".") {
+			target += "."
+		}
+		rc, err = dc.NewRecordConfig(label, uint32(r.TTL), r.RecordType, target)
+
+	case "TXT":
+		// Gidinet may return TXT values in chunked format: "chunk1" "chunk2"
+		// Use unchunkTXT to parse back to a single string
+		txtData := unchunkTXT(r.Data)
+		rc, err = dc.NewRecordConfig(label, uint32(r.TTL), r.RecordType, txtData)
+
+	default: // A, AAAA, etc.
+		rc, err = dc.NewRecordConfig(label, uint32(r.TTL), r.RecordType, r.Data)
+	}
+	if err != nil {
+		return nil, err
+	}
+	rc.Original = r
+
+	return rc, nil
+}
+
+// toGidinetRecord converts a RecordConfig to a Gidinet DNS record.
+func toGidinetRecord(domain string, rc *models.RecordConfig) *DNSRecord {
+	rec := &DNSRecord{
+		DomainName: domain,
+		HostName:   toFQDN(rc.GetLabel(), domain),
+		RecordType: rc.Type,
+		TTL:        int(rc.TTL),
+		Priority:   0,
+	}
+
+	switch rc.TypeNum {
+	case dnsv2.TypeMX:
+		f := rc.AsMX()
+		rec.Priority = int(f.Preference)
+		// Remove trailing dot from target
+		target := f.Mx
+		rec.Data = strings.TrimSuffix(target, ".")
+
+	case dnsv2.TypeSRV:
+		// SRV Data format: priority weight port target (with trailing dot per Gidinet spec)
+		// The Priority field is only for MX records
+		f := rc.AsSRV()
+		rec.Priority = 0
+		target := f.Target
+		if !strings.HasSuffix(target, ".") {
+			target = target + "."
+		}
+		rec.Data = fmt.Sprintf("%d %d %d %s", f.Priority, f.Weight, f.Port, target)
+
+	case dnsv2.TypeCNAME:
+		// Remove trailing dot from target
+		target := rc.AsCNAME().Target
+		rec.Data = strings.TrimSuffix(target, ".")
+
+	case dnsv2.TypeNS:
+		// Remove trailing dot from target
+		target := rc.AsNS().Ns
+		rec.Data = strings.TrimSuffix(target, ".")
+
+	case dnsv2.TypeTXT:
+		// Chunk long TXT values into quoted segments for the API
+		rec.Data = chunkTXT(rc.GetTargetTXTJoined())
+
+	default:
+		rec.Data = rc.GetRDATA().String()
+	}
+
+	return rec
+}
+
+// filterApexNS removes NS records at the apex from dc.Records.
+// Gidinet does not support modifying apex NS records via the DNS API - they are
+// managed by the registrar. Apex NS records synthesized from dc.Nameservers
+// (auto-injected by GetNameservers or declared via NAMESERVER()) are dropped
+// silently since they are handled by the registrar side. Any other apex NS
+// record is dropped with a warning because it cannot be honored by the
+// Gidinet DNS API.
+func filterApexNS(dc *models.DomainConfig) {
+	expected := make(map[string]bool, len(dc.Nameservers))
+	for _, ns := range dc.Nameservers {
+		expected[strings.TrimSuffix(ns.Name, ".")] = true
+	}
+
+	newList := make(models.Records, 0, len(dc.Records))
+	for _, rec := range dc.Records {
+		if rec.Type == "NS" && rec.GetLabelFQDN() == dc.Name {
+			ns := rec.AsNS().Ns
+			target := strings.TrimSuffix(ns, ".")
+			if !expected[target] {
+				printer.Warnf("GIDINET does not support modifying NS records at apex. %s will not be added.\n", ns)
+			}
+			continue
+		}
+		newList = append(newList, rec)
+	}
+	dc.Records = newList
+}

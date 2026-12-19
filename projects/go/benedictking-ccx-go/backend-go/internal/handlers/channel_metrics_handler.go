@@ -1,0 +1,1057 @@
+package handlers
+
+import (
+	"fmt"
+	"log"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/BenedictKing/ccx/internal/channeladmin"
+	"github.com/BenedictKing/ccx/internal/config"
+	"github.com/BenedictKing/ccx/internal/handlers/common"
+	"github.com/BenedictKing/ccx/internal/metrics"
+	"github.com/BenedictKing/ccx/internal/scheduler"
+	"github.com/BenedictKing/ccx/internal/transitions"
+	"github.com/BenedictKing/ccx/internal/utils"
+	"github.com/gin-gonic/gin"
+)
+
+func channelHistoricalAPIKeys(upstream config.UpstreamConfig) []string {
+	seen := make(map[string]struct{})
+	var result []string
+	add := func(key string) {
+		if key == "" {
+			return
+		}
+		if _, exists := seen[key]; exists {
+			return
+		}
+		seen[key] = struct{}{}
+		result = append(result, key)
+	}
+
+	for _, key := range upstream.HistoricalAPIKeys {
+		add(key)
+	}
+	for _, dk := range upstream.DisabledAPIKeys {
+		add(dk.Key)
+	}
+	return result
+}
+
+func channelStatsAPIKeys(upstream config.UpstreamConfig) []string {
+	seen := make(map[string]struct{})
+	var result []string
+	add := func(key string) {
+		if key == "" {
+			return
+		}
+		if _, exists := seen[key]; exists {
+			return
+		}
+		seen[key] = struct{}{}
+		result = append(result, key)
+	}
+
+	for _, key := range upstream.APIKeys {
+		add(key)
+	}
+	for _, key := range upstream.HistoricalAPIKeys {
+		add(key)
+	}
+	for _, dk := range upstream.DisabledAPIKeys {
+		add(dk.Key)
+	}
+	return result
+}
+
+func channelUpstreamsByKind(cfg config.Config, kind scheduler.ChannelKind) []config.UpstreamConfig {
+	switch kind {
+	case scheduler.ChannelKindResponses:
+		return cfg.ResponsesUpstream
+	case scheduler.ChannelKindGemini:
+		return cfg.GeminiUpstream
+	case scheduler.ChannelKindChat:
+		return cfg.ChatUpstream
+	case scheduler.ChannelKindImages:
+		return cfg.ImagesUpstream
+	case scheduler.ChannelKindVectors:
+		return cfg.VectorsUpstream
+	default:
+		return cfg.Upstream
+	}
+}
+
+func buildChannelMetricsResult(metricsManager *metrics.MetricsManager, upstreams []config.UpstreamConfig, kind scheduler.ChannelKind, includeRuntimeState bool) []gin.H {
+	result := make([]gin.H, 0, len(upstreams))
+	for i, upstream := range upstreams {
+		resp := metricsManager.ToResponseMultiURL(i, upstream.GetAllBaseURLs(), upstream.APIKeys, scheduler.NormalizedMetricsServiceType(kind, upstream.ServiceType), 0, channelHistoricalAPIKeys(upstream))
+
+		item := gin.H{
+			"channelIndex":        i,
+			"channelName":         upstream.Name,
+			"requestCount":        resp.RequestCount,
+			"successCount":        resp.SuccessCount,
+			"failureCount":        resp.FailureCount,
+			"successRate":         resp.SuccessRate,
+			"errorRate":           resp.ErrorRate,
+			"consecutiveFailures": resp.ConsecutiveFailures,
+			"latency":             resp.Latency,
+			"circuitState":        resp.CircuitState,
+			"halfOpenSuccesses":   resp.HalfOpenSuccesses,
+			"breakerFailureRate":  resp.BreakerFailureRate,
+			"keyMetrics":          resp.KeyMetrics,
+			"timeWindows":         resp.TimeWindows,
+		}
+		if includeRuntimeState {
+			item["runtimeState"] = resp.CircuitState
+		}
+		if resp.LastSuccessAt != nil {
+			item["lastSuccessAt"] = *resp.LastSuccessAt
+		}
+		if resp.LastFailureAt != nil {
+			item["lastFailureAt"] = *resp.LastFailureAt
+		}
+		if resp.CircuitBrokenAt != nil {
+			item["circuitBrokenAt"] = *resp.CircuitBrokenAt
+		}
+		if resp.NextRetryAt != nil {
+			item["nextRetryAt"] = *resp.NextRetryAt
+		}
+
+		result = append(result, item)
+	}
+	return result
+}
+
+// RegisterMetricsRoutes 按协议绑定指标管理器和恢复入口。
+func RegisterMetricsRoutes(api *gin.RouterGroup, cfgManager *config.ConfigManager, sch *scheduler.ChannelScheduler) {
+	register := func(kind scheduler.ChannelKind, mm *metrics.MetricsManager) {
+		protocol := api.Group("/" + string(kind))
+		channels := protocol.Group("/channels")
+		registerChannelMetricsRoutes(channels, mm, cfgManager, kind)
+		channels.POST("/:id/resume", ResumeChannel(sch, cfgManager, kind))
+		protocol.GET("/global/stats/history", GetGlobalStatsHistory(mm, cfgManager, kind))
+		protocol.GET("/models/stats/history", GetModelStatsHistory(mm))
+	}
+	register(scheduler.ChannelKindMessages, sch.GetMessagesMetricsManager())
+	register(scheduler.ChannelKindResponses, sch.GetResponsesMetricsManager())
+	register(scheduler.ChannelKindGemini, sch.GetGeminiMetricsManager())
+	register(scheduler.ChannelKindChat, sch.GetChatMetricsManager())
+	register(scheduler.ChannelKindImages, sch.GetImagesMetricsManager())
+	register(scheduler.ChannelKindVectors, sch.GetVectorsMetricsManager())
+}
+
+func registerChannelMetricsRoutes(channels *gin.RouterGroup, metricsManager *metrics.MetricsManager, cfgManager *config.ConfigManager, kind scheduler.ChannelKind) {
+	channels.GET("/metrics", func(c *gin.Context) {
+		upstreams := channelUpstreamsByKind(cfgManager.GetConfig(), kind)
+		// 独立指标接口沿用各协议的字段集合，dashboard 始终包含 runtimeState。
+		includeRuntimeState := kind == scheduler.ChannelKindChat || kind == scheduler.ChannelKindImages || kind == scheduler.ChannelKindVectors
+		c.JSON(200, buildChannelMetricsResult(metricsManager, upstreams, kind, includeRuntimeState))
+	})
+	channels.GET("/metrics/history", channelMetricsHistory(metricsManager, cfgManager, kind))
+	channels.GET("/:id/keys/metrics/history", channelKeyMetricsHistory(metricsManager, cfgManager, kind))
+}
+
+// 三个早期协议拒绝无效的 duration，其他协议回退到各自的默认窗口。
+func rejectsInvalidHistoryDuration(kind scheduler.ChannelKind) bool {
+	return kind == scheduler.ChannelKindMessages || kind == scheduler.ChannelKindResponses || kind == scheduler.ChannelKindGemini
+}
+
+// GetSchedulerStats 获取调度器统计信息
+func GetSchedulerStats(sch *scheduler.ChannelScheduler) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		queryType := strings.ToLower(c.Query("type"))
+
+		var kind scheduler.ChannelKind
+		var metricsManager *metrics.MetricsManager
+
+		switch queryType {
+		case "responses":
+			kind = scheduler.ChannelKindResponses
+			metricsManager = sch.GetResponsesMetricsManager()
+		case "chat":
+			kind = scheduler.ChannelKindChat
+			metricsManager = sch.GetChatMetricsManager()
+		case "gemini":
+			kind = scheduler.ChannelKindGemini
+			metricsManager = sch.GetGeminiMetricsManager()
+		case "images":
+			kind = scheduler.ChannelKindImages
+			metricsManager = sch.GetImagesMetricsManager()
+		case "vectors":
+			kind = scheduler.ChannelKindVectors
+			metricsManager = sch.GetVectorsMetricsManager()
+		default:
+			kind = scheduler.ChannelKindMessages
+			metricsManager = sch.GetMessagesMetricsManager()
+		}
+
+		stats := gin.H{
+			"multiChannelMode":                      sch.IsMultiChannelMode(kind),
+			"activeChannelCount":                    sch.GetActiveChannelCount(kind),
+			"traceAffinityCount":                    sch.GetTraceAffinityManager().Size(),
+			"traceAffinityTTL":                      sch.GetTraceAffinityManager().GetTTL().String(),
+			"failureThreshold":                      metricsManager.GetFailureThreshold() * 100,
+			"windowSize":                            metricsManager.GetWindowSize(),
+			"circuitRecoveryTime":                   metricsManager.GetCircuitRecoveryTime().String(),
+			"consecutiveRetryableFailuresThreshold": metricsManager.GetConsecutiveRetryableFailuresThreshold(),
+			"halfOpenSuccessTarget":                 metricsManager.GetHalfOpenSuccessTarget(),
+			"circuitBackoffBase":                    metricsManager.GetCircuitBackoffBase().String(),
+			"circuitBackoffMax":                     metricsManager.GetCircuitBackoffMax().String(),
+		}
+
+		c.JSON(200, stats)
+	}
+}
+
+// MetricsHistoryResponse 历史指标响应
+type MetricsHistoryResponse struct {
+	ChannelIndex int                        `json:"channelIndex"`
+	ChannelName  string                     `json:"channelName"`
+	DataPoints   []metrics.HistoryDataPoint `json:"dataPoints"`
+	Summary      metrics.GlobalStatsSummary `json:"summary"`
+}
+
+const maxMetricsHistoryDuration = 366 * 24 * time.Hour
+
+func channelMetricsHistory(metricsManager *metrics.MetricsManager, cfgManager *config.ConfigManager, kind scheduler.ChannelKind) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		var duration time.Duration
+		var interval time.Duration
+		var err error
+
+		if rejectsInvalidHistoryDuration(kind) {
+			durationStr := c.DefaultQuery("duration", "24h")
+			duration, err = parseExtendedDuration(durationStr)
+			if err != nil || duration <= 0 {
+				c.JSON(400, gin.H{"error": "Invalid duration parameter"})
+				return
+			}
+			duration = min(duration, maxMetricsHistoryDuration)
+			interval = selectIntervalForDuration(c.Query("interval"), duration)
+		} else {
+			duration, interval = parseHistoryDuration(c)
+		}
+
+		// 24 小时粒度的长期趋势按请求时区分日，与全局统计和 CSV 报表共用同一套时区口径。
+		location := reportLocationOrReject(c)
+		if location == nil {
+			return
+		}
+		durationLabel := c.DefaultQuery("duration", "24h")
+		upstreams := channelUpstreamsByKind(cfgManager.GetConfig(), kind)
+
+		if duration > 24*time.Hour {
+			store := metricsManager.GetPersistenceStore()
+			if store == nil {
+				c.JSON(400, gin.H{"error": "长时间范围查询需要启用 SQLite 持久化存储"})
+				return
+			}
+			apiType := metricsManager.GetAPIType()
+			since := time.Now().Add(-duration)
+			intervalSec := int64(interval.Seconds())
+
+			result := make([]MetricsHistoryResponse, 0, len(upstreams))
+			for i, upstream := range upstreams {
+				channelBuckets := filterBucketsByURLs(store, apiType, since, intervalSec, upstream.GetAllBaseURLs(), channelStatsAPIKeys(upstream), scheduler.NormalizedMetricsServiceType(kind, upstream.ServiceType), location)
+				points := convertBucketsToDataPoints(channelBuckets)
+				summary := summarizeAggregatedBuckets(durationLabel, channelBuckets)
+				summary.IntervalSeconds = intervalSec
+				result = append(result, MetricsHistoryResponse{
+					ChannelIndex: i,
+					ChannelName:  upstream.Name,
+					DataPoints:   points,
+					Summary:      summary,
+				})
+			}
+			c.JSON(200, result)
+			return
+		}
+
+		result := make([]MetricsHistoryResponse, 0, len(upstreams))
+		for i, upstream := range upstreams {
+			dataPoints := metricsManager.GetHistoricalStatsMultiURL(upstream.GetAllBaseURLs(), channelStatsAPIKeys(upstream), scheduler.NormalizedMetricsServiceType(kind, upstream.ServiceType), duration, interval)
+			summary := summarizeHistoryDataPoints(durationLabel, dataPoints)
+			summary.IntervalSeconds = int64(interval.Seconds())
+			result = append(result, MetricsHistoryResponse{
+				ChannelIndex: i,
+				ChannelName:  upstream.Name,
+				DataPoints:   dataPoints,
+				Summary:      summary,
+			})
+		}
+
+		c.JSON(200, result)
+	}
+}
+
+// ChannelKeyMetricsHistoryResponse Key 级别历史指标响应
+type ChannelKeyMetricsHistoryResponse struct {
+	ChannelIndex int                        `json:"channelIndex"`
+	ChannelName  string                     `json:"channelName"`
+	Keys         []KeyMetricsHistoryResult  `json:"keys"`
+	Summary      metrics.GlobalStatsSummary `json:"summary"`
+}
+
+// KeyMetricsHistoryResult 单个 Key+Model 组合的历史数据
+type KeyMetricsHistoryResult struct {
+	KeyMask    string                        `json:"keyMask"`
+	Model      string                        `json:"model,omitempty"` // 模型名（空表示聚合所有模型）
+	Color      string                        `json:"color"`
+	DataPoints []metrics.KeyHistoryDataPoint `json:"dataPoints"`
+}
+
+// Key 颜色配置（与前端一致）
+var keyColors = []string{
+	"#3b82f6", // Blue - Primary
+	"#f97316", // Orange - Backup 1
+	"#10b981", // Emerald - Backup 2
+	"#8b5cf6", // Violet - Fallback
+	"#ec4899", // Pink - Canary
+}
+
+func channelKeyMetricsHistory(metricsManager *metrics.MetricsManager, cfgManager *config.ConfigManager, kind scheduler.ChannelKind) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		var duration time.Duration
+		var interval time.Duration
+		var err error
+
+		if rejectsInvalidHistoryDuration(kind) {
+			durationStr := c.DefaultQuery("duration", "6h")
+			duration, err = parseExtendedDuration(durationStr)
+			if err != nil {
+				c.JSON(400, gin.H{"error": "Invalid duration parameter. Use: 1h, 6h, 24h, today, 7d, or 30d"})
+				return
+			}
+			interval = selectIntervalForDuration(c.Query("interval"), duration)
+		} else {
+			duration, interval = parseKeyHistoryDuration(c)
+		}
+
+		duration = min(duration, maxMetricsHistoryDuration)
+
+		// 24 小时粒度的长期趋势按请求时区分日，与全局统计和 CSV 报表共用同一套时区口径。
+		location := reportLocationOrReject(c)
+		if location == nil {
+			return
+		}
+
+		durationLabel := c.DefaultQuery("duration", "6h")
+
+		channelID, err := strconv.Atoi(c.Param("id"))
+		if err != nil {
+			c.JSON(400, gin.H{"error": "Invalid channel ID"})
+			return
+		}
+
+		cfg := cfgManager.GetConfig()
+		upstreams := channelUpstreamsByKind(cfg, kind)
+		if channelID < 0 || channelID >= len(upstreams) {
+			c.JSON(400, gin.H{"error": "Channel not found"})
+			return
+		}
+
+		upstream := upstreams[channelID]
+		allKeyInfos := metricsManager.GetChannelKeyUsageInfoMultiURL(upstream.GetAllBaseURLs(), channelStatsAPIKeys(upstream), scheduler.NormalizedMetricsServiceType(kind, upstream.ServiceType))
+		displayKeys := metrics.SelectTopKeys(allKeyInfos, 10)
+
+		result := ChannelKeyMetricsHistoryResponse{
+			ChannelIndex: channelID,
+			ChannelName:  upstream.Name,
+			Keys:         make([]KeyMetricsHistoryResult, 0),
+		}
+
+		serviceType := scheduler.NormalizedMetricsServiceType(kind, upstream.ServiceType)
+
+		if duration > 24*time.Hour {
+			// 长时间范围走 SQLite 聚合
+			store := metricsManager.GetPersistenceStore()
+			if store == nil {
+				c.JSON(400, gin.H{"error": "长时间范围查询需要启用 SQLite 持久化存储"})
+				return
+			}
+			apiType := metricsManager.GetAPIType()
+			since := time.Now().Add(-duration)
+			intervalSec := int64(interval.Seconds())
+
+			// 整个渠道的汇总
+			channelBuckets := filterBucketsByURLs(store, apiType, since, intervalSec, upstream.GetAllBaseURLs(), channelStatsAPIKeys(upstream), serviceType, location)
+			result.Summary = summarizeAggregatedBuckets(durationLabel, channelBuckets)
+			result.Summary.IntervalSeconds = intervalSec
+			channelModelBuckets := filterModelBucketsByURLs(store, apiType, since, intervalSec, upstream.GetAllBaseURLs(), channelStatsAPIKeys(upstream), serviceType, location)
+			calculateCost := costCalculatorForUpstreams([]config.UpstreamConfig{upstream}, kind, cfg.UpstreamModelCapabilities)
+			for _, b := range channelModelBuckets {
+				result.Summary.TotalCostUSD += calculateCost(b.MetricsKey, b.Model, b.UsageTokens())
+			}
+
+			// 逐 key 按模型生成曲线
+			colorIndex := 0
+			for _, keyInfo := range displayKeys {
+				keyMask := truncateKeyMask(keyInfo.KeyMask, 8)
+				keyModelBuckets := filterModelBucketsByURLs(store, apiType, since, intervalSec, upstream.GetAllBaseURLs(), []string{keyInfo.APIKey}, serviceType, location)
+
+				// 按 (timestamp, model) 聚合，复用 AggregatedBucket 作为 key 级合并
+				// 同一模型可能来自多个指标身份（多 URL），按时间桶合并；保留 1 小时缓存写入量用于计费。
+				bucketByModel := make(map[string]map[int64]*metrics.ModelAggregatedBucket)
+				for _, b := range keyModelBuckets {
+					ts := b.Timestamp.Unix()
+					if bucketByModel[b.Model] == nil {
+						bucketByModel[b.Model] = make(map[int64]*metrics.ModelAggregatedBucket)
+					}
+					if existing, ok := bucketByModel[b.Model][ts]; ok {
+						existing.TotalRequests += b.TotalRequests
+						existing.SuccessCount += b.SuccessCount
+						existing.InputTokens += b.InputTokens
+						existing.OutputTokens += b.OutputTokens
+						existing.CacheCreationTokens += b.CacheCreationTokens
+						existing.CacheCreation1hTokens += b.CacheCreation1hTokens
+						existing.CacheReadTokens += b.CacheReadTokens
+					} else {
+						merged := b
+						bucketByModel[b.Model][ts] = &merged
+					}
+				}
+
+				if len(bucketByModel) == 0 {
+					result.Keys = append(result.Keys, KeyMetricsHistoryResult{
+						KeyMask:    keyMask,
+						Color:      keyColors[colorIndex%len(keyColors)],
+						DataPoints: []metrics.KeyHistoryDataPoint{},
+					})
+					colorIndex++
+					continue
+				}
+
+				models := make([]string, 0, len(bucketByModel))
+				for model := range bucketByModel {
+					models = append(models, model)
+				}
+				sort.Strings(models)
+
+				for _, model := range models {
+					bucketMap := bucketByModel[model]
+					dataPoints := make([]metrics.KeyHistoryDataPoint, 0, len(bucketMap))
+					for _, b := range bucketMap {
+						var successRate float64
+						if b.TotalRequests > 0 {
+							successRate = float64(b.SuccessCount) / float64(b.TotalRequests) * 100
+						}
+						dataPoints = append(dataPoints, metrics.KeyHistoryDataPoint{
+							Timestamp:                b.Timestamp,
+							RequestCount:             b.TotalRequests,
+							SuccessCount:             b.SuccessCount,
+							FailureCount:             b.TotalRequests - b.SuccessCount,
+							SuccessRate:              successRate,
+							InputTokens:              b.InputTokens,
+							OutputTokens:             b.OutputTokens,
+							CacheCreationInputTokens: b.CacheCreationTokens,
+							CacheReadInputTokens:     b.CacheReadTokens,
+							CostUSD:                  metrics.CalculateTokenCostUSDForChannel(model, &upstream, cfg.UpstreamModelCapabilities, b.UsageTokens()),
+						})
+					}
+					sort.Slice(dataPoints, func(i, j int) bool {
+						return dataPoints[i].Timestamp.Before(dataPoints[j].Timestamp)
+					})
+					result.Keys = append(result.Keys, KeyMetricsHistoryResult{
+						KeyMask:    keyMask,
+						Model:      model,
+						Color:      keyColors[colorIndex%len(keyColors)],
+						DataPoints: dataPoints,
+					})
+					colorIndex++
+				}
+			}
+
+			result.Summary.TotalCostCNY = metrics.CostCNYForChannel(result.Summary.TotalCostUSD, &upstream)
+			c.JSON(200, result)
+			return
+		}
+
+		// 短时间范围走内存
+		colorIndex := 0
+		for _, keyInfo := range displayKeys {
+			keyMask := truncateKeyMask(keyInfo.KeyMask, 8)
+			fullDataPoints := metricsManager.GetKeyHistoricalStatsMultiURL(upstream.GetAllBaseURLs(), keyInfo.APIKey, serviceType, duration, interval)
+			modelData := metricsManager.GetKeyModelHistoricalStatsMultiURL(upstream.GetAllBaseURLs(), keyInfo.APIKey, serviceType, duration, interval)
+
+			// 没有任何模型时 fallback 到跨模型聚合数据（不计算 CostUSD，因为无模型定价依据）
+			if len(modelData) == 0 {
+				result.Keys = append(result.Keys, KeyMetricsHistoryResult{
+					KeyMask:    keyMask,
+					Color:      keyColors[colorIndex%len(keyColors)],
+					DataPoints: fullDataPoints,
+				})
+				colorIndex++
+				continue
+			}
+
+			// 1 个或多个模型都走 per-model 路径，确保单模型 key 也能填入 CostUSD
+			// 与 SQLite 长时范围路径行为保持一致
+			models := make([]string, 0, len(modelData))
+			for model := range modelData {
+				models = append(models, model)
+			}
+			sort.Strings(models)
+
+			for _, model := range models {
+				points := modelData[model]
+				dataPoints := make([]metrics.KeyHistoryDataPoint, len(points))
+				for i, p := range points {
+					dataPoints[i] = metrics.KeyHistoryDataPoint{
+						Timestamp:                p.Timestamp,
+						RequestCount:             p.RequestCount,
+						SuccessCount:             p.SuccessCount,
+						FailureCount:             p.FailureCount,
+						InputTokens:              p.InputTokens,
+						OutputTokens:             p.OutputTokens,
+						CacheCreationInputTokens: p.CacheCreationInputTokens,
+						CacheReadInputTokens:     p.CacheReadInputTokens,
+						CostUSD:                  metrics.CalculateTokenCostUSDForChannel(model, &upstream, cfg.UpstreamModelCapabilities, p.UsageTokens()),
+					}
+				}
+				result.Keys = append(result.Keys, KeyMetricsHistoryResult{
+					KeyMask:    keyMask,
+					Model:      model,
+					Color:      keyColors[colorIndex%len(keyColors)],
+					DataPoints: dataPoints,
+				})
+				colorIndex++
+			}
+		}
+
+		// 内存路径的 summary：从整个渠道所有 key 聚合（而非仅 top 10 展示 keys）
+		channelDataPoints := metricsManager.GetHistoricalStatsMultiURL(upstream.GetAllBaseURLs(), channelStatsAPIKeys(upstream), serviceType, duration, interval)
+		result.Summary = summarizeHistoryDataPoints(durationLabel, channelDataPoints)
+		result.Summary.IntervalSeconds = int64(interval.Seconds())
+		// 按渠道所有 key+model 计算所选时间段总花费
+		for _, apiKey := range channelStatsAPIKeys(upstream) {
+			channelModelData := metricsManager.GetKeyModelHistoricalStatsMultiURL(upstream.GetAllBaseURLs(), apiKey, serviceType, duration, interval)
+			for model, points := range channelModelData {
+				for _, p := range points {
+					result.Summary.TotalCostUSD += metrics.CalculateTokenCostUSDForChannel(model, &upstream, cfg.UpstreamModelCapabilities, p.UsageTokens())
+				}
+			}
+		}
+
+		result.Summary.TotalCostCNY = metrics.CostCNYForChannel(result.Summary.TotalCostUSD, &upstream)
+		c.JSON(200, result)
+	}
+}
+
+// truncateKeyMask 截取 keyMask 的前 N 个字符
+func truncateKeyMask(keyMask string, maxLen int) string {
+	if len(keyMask) <= maxLen {
+		return keyMask
+	}
+	return keyMask[:maxLen]
+}
+
+// GetChannelDashboard 获取渠道仪表盘数据（合并 channels + metrics + stats）
+// GET /api/channels/dashboard?type=messages|responses|chat|gemini|images|vectors
+// 将原本需要 3 个请求的数据合并为 1 个请求，减少网络开销
+func GetChannelDashboard(cfgManager *config.ConfigManager, sch *scheduler.ChannelScheduler) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		// 获取 type 参数，默认为 messages
+		channelType := strings.ToLower(c.Query("type"))
+		if channelType == "" {
+			channelType = "messages"
+		}
+
+		cfg := cfgManager.GetConfig()
+		var upstreams []config.UpstreamConfig
+		var metricsManager *metrics.MetricsManager
+		var kind scheduler.ChannelKind
+
+		switch channelType {
+		case "responses":
+			upstreams = cfg.ResponsesUpstream
+			metricsManager = sch.GetResponsesMetricsManager()
+			kind = scheduler.ChannelKindResponses
+		case "chat":
+			upstreams = cfg.ChatUpstream
+			metricsManager = sch.GetChatMetricsManager()
+			kind = scheduler.ChannelKindChat
+		case "images":
+			upstreams = cfg.ImagesUpstream
+			metricsManager = sch.GetImagesMetricsManager()
+			kind = scheduler.ChannelKindImages
+		case "vectors":
+			upstreams = cfg.VectorsUpstream
+			metricsManager = sch.GetVectorsMetricsManager()
+			kind = scheduler.ChannelKindVectors
+		case "gemini":
+			upstreams = cfg.GeminiUpstream
+			metricsManager = sch.GetGeminiMetricsManager()
+			kind = scheduler.ChannelKindGemini
+		default: // messages
+			upstreams = cfg.Upstream
+			metricsManager = sch.GetMessagesMetricsManager()
+			kind = scheduler.ChannelKindMessages
+		}
+
+		// 1. 构建 channels 数据
+		channels := make([]gin.H, len(upstreams))
+		for i, up := range upstreams {
+			channel := common.BuildChannelView(up, i)
+
+			if channelType == "gemini" {
+				channel["injectDummyThoughtSignature"] = up.InjectDummyThoughtSignature
+				channel["stripThoughtSignature"] = up.StripThoughtSignature
+			}
+
+			if channelType == "messages" {
+				channel["passbackReasoningContent"] = up.PassbackReasoningContent
+				channel["passbackThinkingBlocks"] = up.PassbackThinkingBlocks
+				channel["stripEmptyTextBlocks"] = up.StripEmptyTextBlocks
+				channel["stripImageGenerationTool"] = up.IsStripImageGenerationToolEnabled()
+				channel["injectDummyThoughtSignature"] = up.InjectDummyThoughtSignature
+				channel["stripThoughtSignature"] = up.StripThoughtSignature
+			}
+
+			if channelType == "chat" {
+				channel["passbackReasoningContent"] = up.PassbackReasoningContent
+				channel["passbackThinkingBlocks"] = up.PassbackThinkingBlocks
+				channel["stripImageGenerationTool"] = up.IsStripImageGenerationToolEnabled()
+				channel["injectDummyThoughtSignature"] = up.InjectDummyThoughtSignature
+				channel["stripThoughtSignature"] = up.StripThoughtSignature
+			}
+
+			if channelType == "responses" {
+				channel["passbackReasoningContent"] = up.PassbackReasoningContent
+				channel["passbackThinkingBlocks"] = up.PassbackThinkingBlocks
+				channel["stripImageGenerationTool"] = up.IsStripImageGenerationToolEnabled()
+				channel["injectDummyThoughtSignature"] = up.InjectDummyThoughtSignature
+				channel["stripThoughtSignature"] = up.StripThoughtSignature
+			}
+
+			channels[i] = channel
+		}
+
+		// 2. 构建 metrics 数据（附带 Key 级运行态限制，供编排列表区分可调度 Key）
+		metricsResult := buildChannelMetricsResult(metricsManager, upstreams, kind, true)
+		now := time.Now()
+		for i, upstream := range upstreams {
+			metricsResult[i]["keyStates"] = sch.KeyRuntimeStates(kind, upstream, now)
+			if until, cooling := sch.ChannelCooldownUntil(kind, upstream.ChannelUID, now); cooling {
+				metricsResult[i]["cooldownUntil"] = until.Format(time.RFC3339)
+			}
+		}
+
+		// 3. 构建 stats 数据
+		stats := gin.H{
+			"multiChannelMode":                      sch.IsMultiChannelMode(kind),
+			"activeChannelCount":                    sch.GetActiveChannelCount(kind),
+			"traceAffinityCount":                    sch.GetTraceAffinityManager().Size(),
+			"traceAffinityTTL":                      sch.GetTraceAffinityManager().GetTTL().String(),
+			"failureThreshold":                      metricsManager.GetFailureThreshold() * 100,
+			"windowSize":                            metricsManager.GetWindowSize(),
+			"circuitRecoveryTime":                   metricsManager.GetCircuitRecoveryTime().String(),
+			"consecutiveRetryableFailuresThreshold": metricsManager.GetConsecutiveRetryableFailuresThreshold(),
+			"halfOpenSuccessTarget":                 metricsManager.GetHalfOpenSuccessTarget(),
+			"circuitBackoffBase":                    metricsManager.GetCircuitBackoffBase().String(),
+			"circuitBackoffMax":                     metricsManager.GetCircuitBackoffMax().String(),
+		}
+
+		// 4. 构建 recentActivity 数据（最近 15 分钟分段活跃度）
+		// 子代理页只展示经子代理渠道池路由的请求，单独返回 subagentRecentActivity（仅文本协议）
+		supportsSubagent := kind == scheduler.ChannelKindMessages || kind == scheduler.ChannelKindChat || kind == scheduler.ChannelKindResponses || kind == scheduler.ChannelKindGemini
+		recentActivity := make([]*metrics.ChannelRecentActivity, len(upstreams))
+		var subagentRecentActivity []*metrics.ChannelRecentActivity
+		if supportsSubagent {
+			subagentRecentActivity = make([]*metrics.ChannelRecentActivity, len(upstreams))
+		}
+		for i, upstream := range upstreams {
+			baseURLs, apiKeys := upstream.GetAllBaseURLs(), channelStatsAPIKeys(upstream)
+			serviceType := scheduler.NormalizedMetricsServiceType(kind, upstream.ServiceType)
+			recentActivity[i] = metricsManager.GetRecentActivityMultiURL(i, baseURLs, apiKeys, serviceType)
+			if supportsSubagent {
+				subagentRecentActivity[i] = metricsManager.GetSubagentRecentActivityMultiURL(i, baseURLs, apiKeys, serviceType)
+			}
+		}
+
+		// 5. 当前渠道索引（最近一次运行态调度选择；无请求记录时回退首个活跃渠道）
+		currentChannel := sch.GetCurrentChannelIndex(kind)
+
+		// 返回合并数据
+		c.JSON(200, gin.H{
+			"channels":               channels,
+			"current":                currentChannel,
+			"metrics":                metricsResult,
+			"stats":                  stats,
+			"recentActivity":         recentActivity,
+			"subagentRecentActivity": subagentRecentActivity,
+		})
+	}
+}
+
+// ResumeChannel 手动恢复指定类型的渠道：重置渠道熔断状态（保留历史统计），恢复因余额、配额等
+// 允许自动恢复的原因及 authentication_error 被拉黑的 Key。认证错误仅响应显式手动恢复；人工暂停、权限错误和远端删除的 Key 不在此恢复。
+// 接受可选查询参数 expectedChannelUid，与下标渠道不一致时返回 409。
+func ResumeChannel(sch *scheduler.ChannelScheduler, cfgManager *config.ConfigManager, kind scheduler.ChannelKind) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		id, err := strconv.Atoi(c.Param("id"))
+		if err != nil {
+			c.JSON(400, gin.H{"error": "Invalid channel ID"})
+			return
+		}
+
+		apiType := "Messages"
+		switch kind {
+		case scheduler.ChannelKindResponses:
+			apiType = "Responses"
+		case scheduler.ChannelKindGemini:
+			apiType = "Gemini"
+		case scheduler.ChannelKindChat:
+			apiType = "Chat"
+		case scheduler.ChannelKindImages:
+			apiType = "Images"
+		case scheduler.ChannelKindVectors:
+			apiType = "Vectors"
+		}
+
+		result, err := transitions.RestoreAllAndReset(
+			func() (int, error) {
+				return cfgManager.ResumeChannelKeys(apiType, id, channeladmin.ExpectedChannelUID(c)...)
+			},
+			func() { sch.ResetChannelMetrics(id, kind) },
+		)
+		if channeladmin.RejectChannelUIDConflict(c, err) {
+			return
+		}
+		if err != nil {
+			c.JSON(400, gin.H{"error": err.Error()})
+			return
+		}
+		restoredCount := result.RestoredCount
+
+		message := "渠道已恢复，熔断状态已重置（历史统计保留）"
+		if restoredCount > 0 {
+			message = fmt.Sprintf("渠道已恢复，熔断状态已重置，同时恢复了 %d 个可自动恢复的被拉黑 Key", restoredCount)
+		}
+
+		c.JSON(200, gin.H{"success": true, "message": message, "restoredKeys": restoredCount})
+	}
+}
+
+// parseHistoryDuration 解析历史数据查询参数
+func parseHistoryDuration(c *gin.Context) (time.Duration, time.Duration) {
+	durationStr := c.DefaultQuery("duration", "24h")
+	duration, err := parseExtendedDuration(durationStr)
+	if err != nil || duration <= 0 {
+		duration = 24 * time.Hour
+	}
+	duration = min(duration, maxMetricsHistoryDuration)
+	return duration, selectIntervalForDuration(c.Query("interval"), duration)
+}
+
+// parseKeyHistoryDuration 解析 Key 历史数据查询参数（支持 today）
+func parseKeyHistoryDuration(c *gin.Context) (time.Duration, time.Duration) {
+	durationStr := c.DefaultQuery("duration", "6h")
+	duration, err := parseExtendedDuration(durationStr)
+	if err != nil || duration < time.Minute {
+		duration = 6 * time.Hour // 回退到默认值
+	}
+	duration = min(duration, maxMetricsHistoryDuration)
+	return duration, selectIntervalForDuration(c.Query("interval"), duration)
+}
+
+// selectIntervalForDuration 解析或自动选择 interval
+func selectIntervalForDuration(intervalStr string, duration time.Duration) time.Duration {
+	if intervalStr != "" {
+		interval, err := time.ParseDuration(intervalStr)
+		if err == nil && interval >= time.Minute {
+			return interval
+		}
+	}
+	switch {
+	case duration <= time.Hour:
+		return time.Minute
+	case duration <= 6*time.Hour:
+		return 5 * time.Minute
+	case duration <= 24*time.Hour:
+		return 15 * time.Minute
+	case duration <= 7*24*time.Hour:
+		return time.Hour
+	case duration <= 30*24*time.Hour:
+		return 4 * time.Hour
+	case duration <= 90*24*time.Hour:
+		return 12 * time.Hour
+	case duration <= 180*24*time.Hour:
+		return 24 * time.Hour
+	default:
+		return 48 * time.Hour
+	}
+}
+
+// parseExtendedDuration 解析扩展的时间范围字符串
+// 支持标准 Go duration (1h, 6h, 24h) 和扩展格式 (7d, 30d, 90d, 180d, 365d, today, thisyear)
+func parseExtendedDuration(s string) (time.Duration, error) {
+	if s == "today" {
+		d := metrics.CalculateTodayDuration()
+		if d < time.Minute {
+			d = time.Minute
+		}
+		return d, nil
+	}
+	if s == "thisyear" {
+		// 计算从今年 1 月 1 日 00:00:00 到现在的时长
+		now := time.Now()
+		startOfYear := time.Date(now.Year(), 1, 1, 0, 0, 0, 0, now.Location())
+		d := now.Sub(startOfYear)
+		if d < time.Minute {
+			d = time.Minute
+		}
+		return d, nil
+	}
+	// 尝试天数格式: 7d, 30d, 90d, 180d, 365d
+	if strings.HasSuffix(s, "d") {
+		dayStr := strings.TrimSuffix(s, "d")
+		days, err := strconv.Atoi(dayStr)
+		if err != nil {
+			return 0, err
+		}
+		if days <= 0 {
+			return 0, fmt.Errorf("invalid duration: days must be positive, got %d", days)
+		}
+		return time.Duration(days) * 24 * time.Hour, nil
+	}
+	// 标准 Go duration
+	return time.ParseDuration(s)
+}
+
+// filterBucketsByURLs 按渠道的 URL 和 Key 过滤 SQLite 聚合数据。
+// 返回值会按 [since, now] 区间按 intervalSec 对齐补齐空桶，
+// 防止前端图表把缺失时段挤压成"只有最近数据"的失真比例。
+// location 仅在 24 小时粒度下决定日历日边界，为 nil 时取服务进程 time.Local。
+func filterBucketsByURLs(store metrics.PersistenceStore, apiType string, since time.Time, intervalSec int64, baseURLs []string, apiKeys []string, serviceType string, location *time.Location) []metrics.AggregatedBucket {
+	// SQLite 里的聚合记录是按 metrics_key(baseURL + apiKey) 归属的。
+	// 因此这里必须按当前渠道的 URL+Key 组合逐个查询并汇总，
+	// 不能只按 baseURL 过滤，否则多个共用 baseURL 的渠道会串数据。
+	bucketMap := make(map[int64]*metrics.AggregatedBucket)
+
+	queriedMetricsKeys := make(map[string]struct{})
+	for _, baseURL := range baseURLs {
+		for _, apiKey := range apiKeys {
+			lookupKeys := []string{metrics.GenerateMetricsIdentityKey(baseURL, apiKey, serviceType)}
+			for _, variant := range utils.EquivalentBaseURLVariants(baseURL, serviceType) {
+				lookupKey := metrics.GenerateMetricsKey(variant, apiKey)
+				if lookupKey == lookupKeys[0] {
+					continue
+				}
+				lookupKeys = append(lookupKeys, lookupKey)
+			}
+
+			for _, metricsKey := range lookupKeys {
+				if _, exists := queriedMetricsKeys[metricsKey]; exists {
+					continue
+				}
+				queriedMetricsKeys[metricsKey] = struct{}{}
+
+				buckets, err := store.QueryAggregatedHistory(apiType, since, intervalSec, metricsKey, "", location)
+				if err != nil {
+					log.Printf("[Metrics-History] 查询 metricsKey %s 失败(baseURL=%s): %v", metricsKey, baseURL, err)
+					continue
+				}
+
+				for _, b := range buckets {
+					ts := b.Timestamp.Unix()
+					if existing, ok := bucketMap[ts]; ok {
+						existing.TotalRequests += b.TotalRequests
+						existing.SuccessCount += b.SuccessCount
+						existing.InputTokens += b.InputTokens
+						existing.OutputTokens += b.OutputTokens
+						existing.CacheCreationTokens += b.CacheCreationTokens
+						existing.CacheReadTokens += b.CacheReadTokens
+					} else {
+						copy := b
+						bucketMap[ts] = &copy
+					}
+				}
+			}
+		}
+	}
+
+	return fillEmptyBuckets(bucketMap, since, time.Now(), intervalSec, location)
+}
+
+// filterModelBucketsByURLs 按 baseURL+apiKey 组合查询按模型聚合的历史桶。
+// location 仅在 24 小时粒度下决定日历日边界，为 nil 时取服务进程 time.Local。
+func filterModelBucketsByURLs(store metrics.PersistenceStore, apiType string, since time.Time, intervalSec int64, baseURLs []string, apiKeys []string, serviceType string, location *time.Location) []metrics.ModelAggregatedBucket {
+	queriedMetricsKeys := make(map[string]struct{})
+	var results []metrics.ModelAggregatedBucket
+	for _, baseURL := range baseURLs {
+		for _, apiKey := range apiKeys {
+			lookupKeys := []string{metrics.GenerateMetricsIdentityKey(baseURL, apiKey, serviceType)}
+			for _, variant := range utils.EquivalentBaseURLVariants(baseURL, serviceType) {
+				lookupKey := metrics.GenerateMetricsKey(variant, apiKey)
+				if lookupKey == lookupKeys[0] {
+					continue
+				}
+				lookupKeys = append(lookupKeys, lookupKey)
+			}
+
+			for _, metricsKey := range lookupKeys {
+				if _, exists := queriedMetricsKeys[metricsKey]; exists {
+					continue
+				}
+				queriedMetricsKeys[metricsKey] = struct{}{}
+
+				buckets, err := store.QueryModelAggregatedHistory(apiType, since, intervalSec, metricsKey, "", location)
+				if err != nil {
+					log.Printf("[Metrics-History] 查询模型聚合 metricsKey %s 失败(baseURL=%s): %v", metricsKey, baseURL, err)
+					continue
+				}
+				results = append(results, buckets...)
+			}
+		}
+	}
+	return results
+}
+
+// fillEmptyBuckets 按 SQL 桶对齐规则 (timestamp/intervalSec)*intervalSec
+// 在 [since, now] 区间内生成完整时间序列，缺失时段以零值桶填充。
+// 这与内存路径 GetHistoricalStatsMultiURL 的行为保持一致。
+// 24 小时粒度的日桶按 location 的日历日对齐（见 fillEmptyDayBuckets），不能按 86400 秒步进。
+func fillEmptyBuckets(bucketMap map[int64]*metrics.AggregatedBucket, since, now time.Time, intervalSec int64, location *time.Location) []metrics.AggregatedBucket {
+	if intervalSec <= 0 {
+		// 异常参数：退化为只返回真实数据，避免死循环
+		result := make([]metrics.AggregatedBucket, 0, len(bucketMap))
+		for _, b := range bucketMap {
+			result = append(result, *b)
+		}
+		sort.Slice(result, func(i, j int) bool {
+			return result[i].Timestamp.Before(result[j].Timestamp)
+		})
+		return result
+	}
+	if intervalSec == 24*60*60 {
+		return fillEmptyDayBuckets(bucketMap, since, now, location)
+	}
+
+	startBucket := (since.Unix() / intervalSec) * intervalSec
+	endBucket := (now.Unix() / intervalSec) * intervalSec
+
+	estimatedSize := int((endBucket-startBucket)/intervalSec) + 1
+	if estimatedSize < 0 {
+		estimatedSize = 0
+	}
+	result := make([]metrics.AggregatedBucket, 0, estimatedSize)
+	for ts := startBucket; ts <= endBucket; ts += intervalSec {
+		if b, ok := bucketMap[ts]; ok {
+			result = append(result, *b)
+		} else {
+			result = append(result, metrics.AggregatedBucket{Timestamp: time.Unix(ts, 0)})
+		}
+	}
+	return result
+}
+
+// fillEmptyDayBuckets 按 location 的日历日在 [since, now] 区间内补齐日桶。
+// 日历日零点不一定是 UTC 整秒对齐（非整点时区），一天也可能不是 24 小时（夏令时），
+// 因此必须用 AddDate 逐日推进，否则补零序列与 store 返回的日桶错位，真实数据会被全部丢弃。
+// location 为 nil 时取服务进程 time.Local。
+func fillEmptyDayBuckets(bucketMap map[int64]*metrics.AggregatedBucket, since, now time.Time, location *time.Location) []metrics.AggregatedBucket {
+	if location == nil {
+		location = time.Local
+	}
+	firstY, firstM, firstD := since.In(location).Date()
+	lastY, lastM, lastD := now.In(location).Date()
+	first := time.Date(firstY, firstM, firstD, 0, 0, 0, 0, time.UTC)
+	last := time.Date(lastY, lastM, lastD, 0, 0, 0, 0, time.UTC)
+	result := make([]metrics.AggregatedBucket, 0, int(last.Sub(first)/(24*time.Hour))+1)
+	// 以 UTC 迭代日期标签，不迭代本地的具体时刻，否则午夜不存在的那天会打乱后续日桶边界。
+	for date := first; !date.After(last); date = date.AddDate(0, 0, 1) {
+		year, month, dayOfMonth := date.Date()
+		localNoon := time.Date(year, month, dayOfMonth, 12, 0, 0, 0, location)
+		if localNoon.Day() != dayOfMonth {
+			continue // 时区规则可能跳过整个日期。
+		}
+		day := metrics.CalendarDayStart(localNoon, location)
+		if b, ok := bucketMap[day.Unix()]; ok {
+			result = append(result, *b)
+			continue
+		}
+		result = append(result, metrics.AggregatedBucket{Timestamp: day})
+	}
+	return result
+}
+
+// convertBucketsToDataPoints 将 SQLite 聚合桶转为 HistoryDataPoint 格式
+func convertBucketsToDataPoints(buckets []metrics.AggregatedBucket) []metrics.HistoryDataPoint {
+	points := make([]metrics.HistoryDataPoint, 0, len(buckets))
+	for _, b := range buckets {
+		var successRate float64
+		if b.TotalRequests > 0 {
+			successRate = float64(b.SuccessCount) / float64(b.TotalRequests) * 100
+		}
+		points = append(points, metrics.HistoryDataPoint{
+			Timestamp:           b.Timestamp,
+			RequestCount:        b.TotalRequests,
+			SuccessCount:        b.SuccessCount,
+			FailureCount:        b.TotalRequests - b.SuccessCount,
+			SuccessRate:         successRate,
+			InputTokens:         b.InputTokens,
+			OutputTokens:        b.OutputTokens,
+			CacheCreationTokens: b.CacheCreationTokens,
+			CacheReadTokens:     b.CacheReadTokens,
+		})
+	}
+	return points
+}
+
+func summarizeHistoryDataPoints(duration string, points []metrics.HistoryDataPoint) metrics.GlobalStatsSummary {
+	var s metrics.GlobalStatsSummary
+	s.Duration = duration
+	for _, p := range points {
+		s.TotalRequests += p.RequestCount
+		s.TotalSuccess += p.SuccessCount
+		s.TotalFailure += p.FailureCount
+		s.TotalInputTokens += p.InputTokens
+		s.TotalOutputTokens += p.OutputTokens
+		s.TotalCacheCreationTokens += p.CacheCreationTokens
+		s.TotalCacheReadTokens += p.CacheReadTokens
+	}
+	if s.TotalRequests > 0 {
+		s.AvgSuccessRate = float64(s.TotalSuccess) / float64(s.TotalRequests) * 100
+	}
+	return s
+}
+
+func summarizeKeyHistoryDataPoints(duration string, points []metrics.KeyHistoryDataPoint) metrics.GlobalStatsSummary {
+	var s metrics.GlobalStatsSummary
+	s.Duration = duration
+	for _, p := range points {
+		s.TotalRequests += p.RequestCount
+		s.TotalSuccess += p.SuccessCount
+		s.TotalFailure += p.FailureCount
+		s.TotalInputTokens += p.InputTokens
+		s.TotalOutputTokens += p.OutputTokens
+		s.TotalCacheCreationTokens += p.CacheCreationInputTokens
+		s.TotalCacheReadTokens += p.CacheReadInputTokens
+	}
+	if s.TotalRequests > 0 {
+		s.AvgSuccessRate = float64(s.TotalSuccess) / float64(s.TotalRequests) * 100
+	}
+	return s
+}
+
+func summarizeAggregatedBuckets(duration string, buckets []metrics.AggregatedBucket) metrics.GlobalStatsSummary {
+	var s metrics.GlobalStatsSummary
+	s.Duration = duration
+	for _, b := range buckets {
+		s.TotalRequests += b.TotalRequests
+		s.TotalSuccess += b.SuccessCount
+		s.TotalFailure += b.TotalRequests - b.SuccessCount
+		s.TotalInputTokens += b.InputTokens
+		s.TotalOutputTokens += b.OutputTokens
+		s.TotalCacheCreationTokens += b.CacheCreationTokens
+		s.TotalCacheReadTokens += b.CacheReadTokens
+	}
+	if s.TotalRequests > 0 {
+		s.AvgSuccessRate = float64(s.TotalSuccess) / float64(s.TotalRequests) * 100
+	}
+	return s
+}

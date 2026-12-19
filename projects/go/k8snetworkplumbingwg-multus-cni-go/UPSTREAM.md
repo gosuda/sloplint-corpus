@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/k8snetworkplumbingwg/multus-cni
+rev: 1259c1a2ad04978766d502dae4b35200b523942f
+retrieved: 2026-12-19
+spdx: Apache-2.0
+subset: cmd/cert-approver/main.go, cmd/install_multus/main.go, cmd/kubeconfig_generator/main.go, cmd/kubeconfig_generator/main_test.go, cmd/multus-daemon/main.go, cmd/multus-daemon/main_test.go, cmd/passthru-cni/main.go, cmd/thin_entrypoint/main.go, cmd/thin_entrypoint/main_test.go, pkg/checkpoint/checkpoint.go, pkg/checkpoint/checkpoint_test.go, pkg/checkpoint/doc.go, pkg/cmdutils/cmdutils_suite_test.go, pkg/cmdutils/utils.go, pkg/cmdutils/utils_test.go, pkg/draclient/draclient.go, pkg/draclient/draclient_suite_test.go, pkg/draclient/draclient_test.go, pkg/k8sclient/doc.go, pkg/k8sclient/k8sclient.go, pkg/k8sclient/k8sclient_test.go, pkg/k8sclient/kubeconfig.go, pkg/k8sclient/kubeconfig_test.go, pkg/kubeletclient/doc.go, pkg/kubeletclient/kubeletclient.go, pkg/kubeletclient/kubeletclient_test.go, pkg/logging/doc.go, pkg/logging/logging.go, pkg/logging/logging_test.go, pkg/multus/doc.go, pkg/multus/multus_cni020_test.go, pkg/multus/multus_cni040_test.go, pkg/multus/multus_cni100_test.go, pkg/multus/multus_suite_test.go, pkg/netutils/doc.go, pkg/netutils/netutils.go, pkg/netutils/netutils_test.go, pkg/server/api/api.go, pkg/server/api/api_test.go, pkg/server/api/doc.go, pkg/server/api/shim.go, pkg/server/api/socket.go, pkg/server/api/types.go, pkg/server/config/config_suite_test.go, pkg/server/config/doc.go, pkg/server/config/generator.go, pkg/server/config/generator_test.go, pkg/server/config/manager.go, pkg/server/config/manager_readiness_test.go, pkg/server/config/manager_test.go, pkg/server/doc.go, pkg/server/exec_chroot.go, pkg/server/exec_chroot_test.go, pkg/server/server.go, pkg/server/server_suite_test.go, pkg/server/server_test.go, pkg/server/thick_cni_test.go, pkg/server/types.go, pkg/signals/signals.go, pkg/testing/doc.go, pkg/testing/testing.go, pkg/types/conf_test.go, pkg/types/doc.go, pkg/types/types.go
+added_by: sloplint-corpus
+reason: k8snetworkplumbingwg/multus-cni go source for syntax and diagnostic coverage
+modifications: unmodified subset copy

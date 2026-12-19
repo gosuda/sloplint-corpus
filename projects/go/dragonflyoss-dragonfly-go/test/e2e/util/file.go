@@ -1,0 +1,123 @@
+/*
+ *     Copyright 2025 The Dragonfly Authors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package util
+
+import (
+	"bufio"
+	"crypto/sha256"
+	"fmt"
+	"io"
+	"os"
+	"path"
+
+	"d7y.io/dragonfly/v2/pkg/idgen"
+	nethttp "d7y.io/dragonfly/v2/pkg/net/http"
+)
+
+type FileSize = uint64
+
+const (
+	// FileSize1MiB represents the size of 1MiB.
+	FileSize1MiB FileSize = 1024 * 1024
+
+	// FileSize10MiB represents the size of 10MiB.
+	FileSize10MiB FileSize = 10 * FileSize1MiB
+
+	// FileSize100MiB represents the size of 100MiB.
+	FileSize100MiB FileSize = 100 * FileSize1MiB
+
+	// FileSize500MiB represents the size of 500MiB.
+	FileSize500MiB FileSize = 500 * FileSize1MiB
+
+	// FileSize1GiB represents the size of 1GiB.
+	FileSize1GiB FileSize = 1024 * FileSize1MiB
+)
+
+// File represents a file.
+type File struct {
+	// info is the local file info.
+	info os.FileInfo
+
+	// localPath is the local path of the file.
+	localPath string
+
+	// downloadURL is the download URL of the file from remote file server.
+	downloadURL string
+}
+
+// GetInfo returns the file info.
+func (f *File) GetInfo() os.FileInfo {
+	return f.info
+}
+
+// GetSha256 returns the sha256 of the file content.
+func (f *File) GetSha256() string {
+	// the file name is the sha256 of the file content
+	return f.info.Name()
+}
+
+// GetRangeSha256 returns the sha256 of the range part of the file content.
+func (f *File) GetRangeSha256(r string, fileSize int64) (string, error) {
+	parsedRange, err := nethttp.ParseRange(fmt.Sprintf("bytes=%s", r), fileSize)
+	if err != nil {
+		return "", err
+	}
+
+	start, end := parsedRange[0].Start, parsedRange[0].Start+parsedRange[0].Length-1
+	file, err := os.Open(f.localPath)
+	if err != nil {
+		return "", err
+	}
+	defer file.Close()
+
+	if _, err = file.Seek(start, 0); err != nil {
+		return "", err
+	}
+
+	limitedReader := io.LimitReader(file, end-start+1)
+	bufferedReader := bufio.NewReader(limitedReader)
+
+	hash := sha256.New()
+	if _, err = io.Copy(hash, bufferedReader); err != nil {
+		return "", err
+	}
+
+	return fmt.Sprintf("%x", hash.Sum(nil)), nil
+}
+
+// GetDownloadURL returns the download URL of the file from remote file server.
+func (f *File) GetDownloadURL() string {
+	return f.downloadURL
+}
+
+// GetTaskID returns the task id of the file.
+func (f *File) GetTaskID(opts ...TaskIDOption) string {
+	taskIDOptions := &taskID{
+		url: f.downloadURL,
+	}
+
+	for _, opt := range opts {
+		opt(taskIDOptions)
+	}
+
+	return idgen.TaskIDV2ByURLBased(taskIDOptions.url, taskIDOptions.pieceLength, taskIDOptions.tag, taskIDOptions.application, taskIDOptions.filteredQueryParams, "")
+}
+
+// GetOutputPath returns the output path of the file.
+func (f *File) GetOutputPath() string {
+	return path.Join("/tmp", f.info.Name())
+}
