@@ -1,0 +1,305 @@
+// Copyright 2019 Yunion
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package storageman
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io/fs"
+	"os"
+	"path"
+	"sync"
+	"syscall"
+	"time"
+
+	"yunion.io/x/cloudmux/pkg/cloudprovider"
+	"yunion.io/x/log"
+	"yunion.io/x/pkg/errors"
+	"yunion.io/x/pkg/util/httputils"
+
+	"yunion.io/x/onecloud/pkg/apis"
+	api "yunion.io/x/onecloud/pkg/apis/compute"
+	"yunion.io/x/onecloud/pkg/hostman/hostutils"
+	"yunion.io/x/onecloud/pkg/hostman/storageman/remotefile"
+	"yunion.io/x/onecloud/pkg/mcclient/auth"
+	modules "yunion.io/x/onecloud/pkg/mcclient/modules/compute"
+	"yunion.io/x/onecloud/pkg/util/fileutils2"
+)
+
+const (
+	CHECK_TIMEOUT = 3600 * time.Second
+)
+
+type SLocalImageCache struct {
+	imageId string
+	Manager IImageCacheManger
+	Size    int64
+	Desc    *remotefile.SImageDesc
+
+	consumerCount int
+	cond          *sync.Cond
+	lastCheckTime time.Time
+
+	remoteFile    *remotefile.SRemoteFile
+	accessDirLock sync.Mutex
+}
+
+func NewLocalImageCache(imageId string, imagecacheManager IImageCacheManger) *SLocalImageCache {
+	imageCache := new(SLocalImageCache)
+	imageCache.imageId = imageId
+	imageCache.Manager = imagecacheManager
+	imageCache.cond = sync.NewCond(new(sync.Mutex))
+	return imageCache
+}
+
+func (l *SLocalImageCache) GetDesc() *remotefile.SImageDesc {
+	return l.Desc
+}
+
+func (l *SLocalImageCache) GetImageId() string {
+	return l.imageId
+}
+
+func (l *SLocalImageCache) GetName() string {
+	if l.Desc != nil && len(l.Desc.Name) > 0 {
+		return l.Desc.Name
+	}
+	return l.imageId
+}
+
+func (l *SLocalImageCache) files() *SImageCacheFiles {
+	return NewImageCacheFiles(l.Manager.GetPath(), l.imageId)
+}
+
+func (l *SLocalImageCache) layout() IImageCacheLayout {
+	if l.Desc == nil {
+		return DetectImageCacheLayout(l.files())
+	}
+	return NewImageCacheLayout(l.Desc.Format)
+}
+
+func (l *SLocalImageCache) Load() error {
+	files := l.files()
+	desc, err := DetectImageCacheLayout(files).Load(files)
+	if err != nil {
+		if errors.Cause(err) == cloudprovider.ErrNotFound {
+			l.removeTmpFile(files)
+		}
+		return err
+	}
+	l.Desc = desc
+	return nil
+}
+
+func (l *SLocalImageCache) removeTmpFile(files *SImageCacheFiles) {
+	tmpPath := files.TmpPath()
+	if !fileutils2.Exists(tmpPath) {
+		return
+	}
+	if err := syscall.Unlink(tmpPath); err != nil {
+		log.Errorf("remove tmp file %s: %v", tmpPath, err)
+	}
+}
+
+func (l *SLocalImageCache) needCheck() bool {
+	if time.Now().Sub(l.lastCheckTime) > CHECK_TIMEOUT {
+		return true
+	}
+	return false
+}
+
+func (l *SLocalImageCache) Release() {
+	l.cond.L.Lock()
+	defer l.cond.L.Unlock()
+
+	l.consumerCount -= 1
+}
+
+func (l *SLocalImageCache) Acquire(ctx context.Context, input api.CacheImageInput, callback func(progress, progressMbps float64, totalSizeMb int64)) error {
+	isOk, err := l.prepare(ctx, input)
+	if err != nil {
+		return errors.Wrapf(err, "prepare")
+	}
+	if isOk {
+		return nil
+	}
+	return l.fetch(ctx, input, callback)
+}
+
+func (l *SLocalImageCache) prepare(ctx context.Context, input api.CacheImageInput) (bool, error) {
+	l.cond.L.Lock()
+	defer l.cond.L.Unlock()
+
+	for l.remoteFile != nil {
+		l.cond.Wait()
+	}
+
+	if l.remoteFile == nil && l.Desc == nil && fileutils2.Exists(l.files().AccessDirPath()) {
+		// The cache may have appeared on disk after the manager scanned the cache
+		// directory, e.g. another host sharing this cache path unpacked a TGZ
+		// image and removed the archive. Restore the desc from the access
+		// directory, otherwise the already prepared cache would be fetched again.
+		if err := l.Load(); err != nil {
+			log.Errorf("load image cache %s from access directory: %v", l.imageId, err)
+		}
+	}
+
+	if l.remoteFile == nil && l.Desc != nil &&
+		(l.layout().IsReady(l.files(), l.Desc) || l.consumerCount > 0 || !l.needCheck()) {
+		l.consumerCount++
+		return true, nil
+	}
+	url, err := auth.GetServiceURL(apis.SERVICE_TYPE_IMAGE, "", input.Zone, "", httputils.GET)
+	if err != nil {
+		return false, errors.Wrapf(err, "GetServiceURL(%s)", apis.SERVICE_TYPE_IMAGE)
+	}
+	url += fmt.Sprintf("/images/%s", l.imageId)
+	if len(input.Format) == 0 {
+		input.Format = "qcow2"
+	}
+	url += fmt.Sprintf("?format=%s&scope=system", input.Format)
+
+	l.remoteFile = remotefile.NewRemoteFile(ctx, url,
+		l.GetPath(), false, input.Checksum, -1, nil, l.GetTmpPath(), input.SrcUrl)
+	if l.Manager.GetStorageType() == api.STORAGE_NFS {
+		l.remoteFile.NfsSetTargetStorageId(l.Manager.GetStorageId(), l.Manager.GetStoragePath())
+	}
+	return false, nil
+}
+
+func (l *SLocalImageCache) fetch(ctx context.Context, input api.CacheImageInput, callback func(progress, progressMbps float64, totalSizeMb int64)) error {
+	// Whether successful or not, fetch should reset the condition variable and wakes up other waiters
+	defer func() {
+		l.cond.L.Lock()
+		l.remoteFile = nil
+		l.cond.Broadcast()
+		l.cond.L.Unlock()
+	}()
+	var _fetch = func() error {
+		// Some layouts (e.g. TGZ) are activated by the region task after preparation.
+		if len(l.Manager.GetId()) > 0 && NewImageCacheLayout(l.remoteFile.GetFormat()).CanMarkActiveBeforeAccess() {
+			_, err := hostutils.RemoteStoragecacheCacheImage(ctx,
+				l.Manager.GetId(), l.imageId, "active", l.GetPath())
+			if err != nil {
+				log.Errorf("Fail to update host cached image: %s", err)
+			}
+		}
+		l.cond.L.Lock()
+		defer l.cond.L.Unlock()
+
+		var err error
+		l.Desc, err = l.remoteFile.GetInfo()
+		if err != nil {
+			return errors.Wrapf(err, "remoteFile.GetInfo")
+		}
+		fi := l.getFileInfo()
+		if fi != nil {
+			l.Size = fi.Size() / 1024 / 1024
+		}
+		l.Desc.Id = l.imageId
+		l.lastCheckTime = time.Now()
+		l.consumerCount++
+
+		bDesc, err := json.Marshal(l.Desc)
+		if err != nil {
+			return errors.Wrapf(err, "json.Marshal(%#v)", l.Desc)
+		}
+
+		err = fileutils2.FilePutContents(l.GetInfPath(), string(bDesc), false)
+		if err != nil {
+			return errors.Wrapf(err, "FilePutContents(%s)", string(bDesc))
+		}
+		return nil
+	}
+	if fileutils2.Exists(l.GetPath()) {
+		if input.SkipChecksumIfExists {
+			if err := l.remoteFile.FillAttributes(callback); err != nil {
+				return errors.Wrap(err, "fetch remote attribute")
+			}
+			return _fetch()
+		} else {
+			if err := l.remoteFile.VerifyIntegrity(callback); err == nil {
+				return _fetch()
+			} else {
+				log.Warningf("Verify remotefile checksum error: %v, starting fetching it", err)
+			}
+		}
+	}
+	err := l.remoteFile.Fetch(callback)
+	if err != nil {
+		return errors.Wrapf(err, "remoteFile.Fetch")
+	}
+	return _fetch()
+}
+
+func (l *SLocalImageCache) Remove(ctx context.Context) error {
+	if err := l.layout().Remove(l.files()); err != nil {
+		return err
+	}
+
+	go func() {
+		_, err := modules.Storagecachedimages.Detach(hostutils.GetComputeSession(ctx),
+			l.Manager.GetId(), l.imageId, nil)
+		if err != nil && httputils.ErrorCode(err) != 404 {
+			log.Errorf("Fail to delete host cached image %s at %s: %s", l.imageId, l.Manager.GetId(), err)
+		}
+	}()
+
+	return nil
+}
+
+func (l *SLocalImageCache) GetPath() string {
+	return path.Join(l.Manager.GetPath(), l.imageId)
+}
+
+func (l *SLocalImageCache) GetTmpPath() string {
+	return l.GetPath() + _TMP_SUFFIX_
+}
+
+func (l *SLocalImageCache) GetInfPath() string {
+	return l.GetPath() + _INF_SUFFIX_
+}
+
+func (l *SLocalImageCache) getFileInfo() fs.FileInfo {
+	if fi, err := os.Stat(l.GetPath()); err != nil {
+		log.Errorln(err)
+		return nil
+	} else {
+		return fi
+	}
+}
+
+func (l *SLocalImageCache) EnsureAccessible() error {
+	if l.Desc == nil {
+		return nil
+	}
+	l.accessDirLock.Lock()
+	defer l.accessDirLock.Unlock()
+	return l.layout().EnsureAccessible(l.files(), l.Desc)
+}
+
+func (l *SLocalImageCache) GetDiskUsageMb() int64 {
+	return l.layout().DiskUsageMb(l.files())
+}
+
+func (l *SLocalImageCache) GetAccessDirectory() (string, error) {
+	if l.Desc == nil {
+		return "", errors.Errorf("image cache %s is not loaded", l.imageId)
+	}
+	l.accessDirLock.Lock()
+	defer l.accessDirLock.Unlock()
+	return l.layout().GetAccessDirectory(l.files(), l.Desc)
+}

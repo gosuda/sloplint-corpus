@@ -1,0 +1,504 @@
+package importer
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"time"
+
+	"go.kenn.io/msgvault/internal/export"
+	"go.kenn.io/msgvault/internal/mime"
+	"go.kenn.io/msgvault/internal/remoteimage"
+	"go.kenn.io/msgvault/internal/store"
+	"go.kenn.io/msgvault/internal/textutil"
+)
+
+// IngestRawMessage parses and stores a raw MIME message into the database.
+// This is the shared ingestion path for all importers (mbox, emlx, etc.).
+//
+// Parameters:
+//   - sourceID: the source row ID
+//   - identifier: the source identifier (e.g. email address), used for is_from_me
+//   - attachmentsDir: directory for attachment files (empty = skip disk storage)
+//   - labelIDs: label IDs to apply to the message
+//   - sourceMsgID: stable dedup key for source_message_id column
+//   - rawHash: sha256 hex of raw bytes, used as thread fallback
+//   - raw: the raw RFC 5322 MIME bytes
+//   - fallbackDate: source timestamp used when MIME headers have no plausible date
+//   - log: logger (must not be nil)
+func IngestRawMessage(
+	ctx context.Context, st *store.Store,
+	sourceID int64, identifier, attachmentsDir string,
+	labelIDs []int64, sourceMsgID, rawHash string,
+	raw []byte, fallbackDate time.Time,
+	log *slog.Logger, rules []mime.RelayedSenderRule,
+) error {
+	return ingestRawMessage(ctx, st, sourceID, identifier, attachmentsDir, labelIDs, sourceMsgID, rawHash, raw, fallbackDate, log, nil, "", rules)
+}
+
+type rawMessageIngestFunc func(context.Context, *store.Store, int64, string, string, []int64, string, string, []byte, time.Time, *slog.Logger) error
+
+func rawMessageIngester(images *remoteimage.Fetcher, rules []mime.RelayedSenderRule) rawMessageIngestFunc {
+	return func(ctx context.Context, st *store.Store, sourceID int64, identifier, attachmentsDir string, labelIDs []int64, sourceMsgID, rawHash string, raw []byte, fallbackDate time.Time, log *slog.Logger) error {
+		return ingestRawMessage(ctx, st, sourceID, identifier, attachmentsDir, labelIDs, sourceMsgID, rawHash, raw, fallbackDate, log, images, "", rules)
+	}
+}
+
+func strictRawMessageIngester(images *remoteimage.Fetcher, rules []mime.RelayedSenderRule) rawMessageIngestFunc {
+	return func(ctx context.Context, st *store.Store, sourceID int64, identifier, attachmentsDir string, labelIDs []int64, sourceMsgID, rawHash string, raw []byte, fallbackDate time.Time, log *slog.Logger) error {
+		return ingestRawMessageWithCompletion(ctx, st, sourceID, identifier, attachmentsDir, labelIDs, sourceMsgID, rawHash, raw, fallbackDate, log, images, "", true, true, rules)
+	}
+}
+
+type attachmentCompletionError struct{ error }
+
+type remoteImageCompletionError struct{ error }
+
+func (e *remoteImageCompletionError) Unwrap() error { return e.error }
+
+// OnlyErrorsOf reports whether every leaf in err matches target.
+func OnlyErrorsOf(err, target error) bool {
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, child := range joined.Unwrap() {
+			if !OnlyErrorsOf(child, target) {
+				return false
+			}
+		}
+		return len(joined.Unwrap()) > 0
+	}
+	if wrapped := errors.Unwrap(err); wrapped != nil {
+		return OnlyErrorsOf(wrapped, target)
+	}
+	return errors.Is(err, target)
+}
+
+// failureKind returns kind, extended with the content an earlier failure
+// of the same item left missing, so the item keeps needing that content
+// through later failures of other kinds. For example, an image failure
+// followed by a size failure records "directory_too_large+remote_image".
+func failureKind(kind, previous string) string {
+	for _, need := range []string{"attachment", "remote_image"} {
+		if strings.Contains(previous, need) && !strings.Contains(kind, need) {
+			kind += "+" + need
+		}
+	}
+	return kind
+}
+
+// settlesOnRetry reports whether a clean import settles an item with the
+// given failure kind: missing images need image archiving and attachment
+// storage, and missing attachments need attachment storage.
+func settlesOnRetry(kind string, images *remoteimage.Fetcher, attachmentsDir string) bool {
+	if strings.Contains(kind, "remote_image") && (images == nil || attachmentsDir == "") {
+		return false
+	}
+	return !strings.Contains(kind, "attachment") || attachmentsDir != ""
+}
+
+func importErrorKind(prefix string, err error) string {
+	_, missingImages := errors.AsType[*remoteImageCompletionError](err)
+	_, missingAttachments := errors.AsType[*attachmentCompletionError](err)
+	switch {
+	case missingImages && missingAttachments:
+		return prefix + "_attachment_remote_image"
+	case missingImages:
+		return prefix + "_remote_image"
+	case missingAttachments:
+		return prefix + "_attachment"
+	}
+	if prefix == "directory" {
+		return "directory_ingest_error"
+	}
+	return prefix + "_ingest"
+}
+
+func ingestRawMessage(
+	ctx context.Context, st *store.Store,
+	sourceID int64, identifier, attachmentsDir string,
+	labelIDs []int64, sourceMsgID, rawHash string,
+	raw []byte, fallbackDate time.Time,
+	log *slog.Logger, images *remoteimage.Fetcher, threadID string, rules []mime.RelayedSenderRule,
+) error {
+	return ingestRawMessageWithCompletion(ctx, st, sourceID, identifier, attachmentsDir, labelIDs,
+		sourceMsgID, rawHash, raw, fallbackDate, log, images, threadID, false, false, rules)
+}
+
+// ingestRawMessageWithCompletion reports, when strict, attachment storage and
+// search-index failures as retryable errors after the raw message commits,
+// and remote-image failures too when requireImages is set.
+// Other importers retain the shared path's best-effort postcommit behavior.
+// Fatally malformed MIME is complete once its raw and salvaged headers are
+// archived: the same bytes always fail the same way.
+func ingestRawMessageWithCompletion(ctx context.Context, st *store.Store,
+	sourceID int64, identifier, attachmentsDir string, labelIDs []int64,
+	sourceMsgID, rawHash string, raw []byte, fallbackDate time.Time,
+	log *slog.Logger, images *remoteimage.Fetcher, threadID string, strict, requireImages bool, rules []mime.RelayedSenderRule,
+) error {
+	parsed, parseErr := mime.ParseWithRecovery(raw, "(MIME parse error)")
+	parsed.OmitNULIdentities()
+	if strict && parseErr != nil {
+		log.Warn("archived malformed MIME with salvaged headers", "source_msg", sourceMsgID, "error", parseErr)
+	}
+
+	subject := textutil.EnsureUTF8(parsed.Subject)
+	bodyText := textutil.EnsureUTF8(parsed.GetBodyText())
+	bodyHTML := textutil.EnsureUTF8(parsed.BodyHTML)
+
+	sanitizeMessageAddresses(parsed)
+
+	allAddresses := make(
+		[]mime.Address, 0,
+		len(parsed.From)+len(parsed.To)+
+			len(parsed.Cc)+len(parsed.Bcc),
+	)
+	relayType, relayValue := mime.RelayedSender(raw, parsed.From, mime.RelayedSenderRules(rules))
+	if relayType == "" {
+		allAddresses = append(allAddresses, parsed.From...)
+	}
+	allAddresses = append(allAddresses, parsed.To...)
+	allAddresses = append(allAddresses, parsed.Cc...)
+	allAddresses = append(allAddresses, parsed.Bcc...)
+	participantMap, err := st.EnsureParticipantsBatch(ctx, allAddresses)
+	if err != nil {
+		return fmt.Errorf("ensure participants: %w", err)
+	}
+
+	var senderID sql.NullInt64
+	if relayType != "" {
+		id, err := st.EnsureParticipantByIdentifierContext(ctx, relayType, relayValue, strings.TrimSpace(parsed.From[0].Name))
+		if err != nil {
+			return fmt.Errorf("ensure relay author: %w", err)
+		}
+		senderID = sql.NullInt64{Int64: id, Valid: true}
+	}
+
+	if relayType == "" && len(parsed.From) > 0 && parsed.From[0].Email != "" {
+		if id, ok := participantMap[parsed.From[0].Email]; ok {
+			senderID = sql.NullInt64{Int64: id, Valid: true}
+		}
+	}
+
+	isFromMe := false
+	if len(parsed.From) > 0 {
+		if strings.EqualFold(parsed.From[0].Email, identifier) {
+			isFromMe = true
+		}
+	}
+
+	if threadID == "" {
+		threadID = threadKey(parsed, rawHash)
+	}
+
+	convSubject := subject
+	if convSubject == "" {
+		convSubject = "(no subject)"
+	}
+	conversationID, err := st.EnsureConversation(
+		ctx,
+		sourceID, threadID, convSubject,
+	)
+	if err != nil {
+		return fmt.Errorf("ensure conversation: %w", err)
+	}
+
+	now := time.Now().UTC()
+	resolvedDate, dateSource := mime.ResolveMessageDate(
+		parsed.Date,
+		parsed.ReceivedDates,
+		fallbackDate,
+		now,
+	)
+	if !parsed.Date.IsZero() && !mime.IsPlausibleDate(parsed.Date, now) {
+		log.Warn(
+			"ignored implausible email Date header",
+			"source_message_id", sourceMsgID,
+			"header_date", parsed.Date.UTC(),
+			"replacement_source", dateSource,
+		)
+	}
+	var sentAt sql.NullTime
+	if !resolvedDate.IsZero() {
+		sentAt = sql.NullTime{Time: resolvedDate, Valid: true}
+	}
+	var internalDate sql.NullTime
+	if !fallbackDate.IsZero() {
+		internalDate = sql.NullTime{Time: fallbackDate.UTC(), Valid: true}
+	}
+
+	snippet := textutil.SnippetFromBody(bodyText)
+	hasAttachments := len(parsed.Attachments) > 0
+	attachmentCount := len(parsed.Attachments)
+
+	rfcID := mime.NormalizeMessageID(parsed.MessageID)
+	rec := &store.Message{
+		ConversationID:  conversationID,
+		SourceID:        sourceID,
+		SourceMessageID: sourceMsgID,
+		RFC822MessageID: sql.NullString{String: rfcID, Valid: rfcID != ""},
+		ListID:          sql.NullString{String: parsed.ListID, Valid: parsed.ListID != ""},
+		MessageType:     "email",
+		SentAt:          sentAt,
+		InternalDate:    internalDate,
+		SenderID:        senderID,
+		IsFromMe:        isFromMe,
+		Subject: sql.NullString{
+			String: subject, Valid: subject != "",
+		},
+		Snippet: sql.NullString{
+			String: snippet, Valid: snippet != "",
+		},
+		SizeEstimate:    int64(len(raw)),
+		HasAttachments:  hasAttachments,
+		AttachmentCount: attachmentCount,
+	}
+
+	// Build recipient sets
+	recipientSets := []store.RecipientSet{
+		buildRecipientSet("from", parsed.From, participantMap),
+		buildRecipientSet("to", parsed.To, participantMap),
+		buildRecipientSet("cc", parsed.Cc, participantMap),
+		buildRecipientSet("bcc", parsed.Bcc, participantMap),
+	}
+	if relayType != "" {
+		recipientSets[0] = store.RelayedFromRecipient(parsed.From[0], senderID.Int64)
+	}
+
+	// Persist atomically
+	messageID, err := st.PersistMessageContext(ctx, &store.MessagePersistData{
+		Message:    rec,
+		BodyText:   sql.NullString{String: bodyText, Valid: bodyText != ""},
+		BodyHTML:   sql.NullString{String: bodyHTML, Valid: bodyHTML != ""},
+		RawMIME:    raw,
+		Recipients: recipientSets,
+		LabelIDs:   labelIDs,
+	})
+	if err != nil {
+		return err
+	}
+	return completeSavedMessage(ctx, st, sourceID, attachmentsDir, messageID, parsed, subject, bodyText, bodyHTML, log, images, strict, requireImages)
+}
+
+func sanitizeMessageAddresses(parsed *mime.Message) {
+	// Sanitize address fields in place so all downstream consumers
+	// (participantMap, senderID lookup, buildRecipientSet) use consistent keys.
+	for _, addrs := range [][]mime.Address{
+		parsed.From, parsed.To, parsed.Cc, parsed.Bcc,
+	} {
+		for i := range addrs {
+			addrs[i].Email = textutil.SanitizeUTF8(addrs[i].Email)
+			addrs[i].Name = textutil.SanitizeUTF8(addrs[i].Name)
+			addrs[i].Domain = textutil.SanitizeUTF8(addrs[i].Domain)
+		}
+	}
+}
+
+func repairSavedMessage(ctx context.Context, st *store.Store, sourceID int64, attachmentsDir string, messageID int64, raw []byte, log *slog.Logger, images *remoteimage.Fetcher) error {
+	parsed, _ := mime.ParseWithRecovery(raw, "(MIME parse error)")
+	parsed.OmitNULIdentities()
+	sanitizeMessageAddresses(parsed)
+	return completeSavedMessage(ctx, st, sourceID, attachmentsDir, messageID, parsed, textutil.EnsureUTF8(parsed.Subject), textutil.EnsureUTF8(parsed.GetBodyText()), textutil.EnsureUTF8(parsed.BodyHTML), log, images, true, true)
+}
+
+func completeSavedMessage(ctx context.Context, st *store.Store, sourceID int64, attachmentsDir string, messageID int64, parsed *mime.Message, subject, bodyText, bodyHTML string, log *slog.Logger, images *remoteimage.Fetcher, strict, requireImages bool) error {
+	var completionErr error
+	incomplete := func(err error) {
+		if strict {
+			completionErr = errors.Join(completionErr, err)
+		}
+	}
+	attachmentCount := len(parsed.Attachments)
+	// The message row is committed. Finish its local attachment and search
+	// writes so a cancellation cannot leave it permanently incomplete.
+	postCommit := context.WithoutCancel(ctx)
+
+	// Attachments: best-effort outside the transaction (file I/O).
+	// Failures are logged but don't fail the ingest — the message,
+	// body, and raw MIME are already committed. The attachment count
+	// correction below updates metadata to reflect what stored.
+	for i := range parsed.Attachments {
+		att := &parsed.Attachments[i]
+		if err := storeAttachment(
+			postCommit,
+			st, attachmentsDir, messageID, att, strict,
+		); err != nil {
+			incomplete(&attachmentCompletionError{fmt.Errorf("store attachment: %w", err)})
+			log.Warn("failed to store attachment",
+				"message", messageID,
+				"filename", att.Filename,
+				"error", err,
+			)
+		}
+	}
+
+	// Correct attachment count if disk storage filtered some out
+	// A retry of an archived message also restores counts that include its
+	// archived remote images.
+	if attachmentsDir != "" && len(parsed.Attachments) > 0 || strict {
+		var storedCount int
+		if err := st.DB().QueryRowContext(
+			postCommit,
+			st.Rebind(`SELECT COUNT(*) FROM attachments WHERE message_id = ?`),
+			messageID,
+		).Scan(&storedCount); err != nil {
+			incomplete(fmt.Errorf("count attachments: %w", err))
+			log.Warn("failed to count stored attachments",
+				"message", messageID, "error", err,
+			)
+		} else if attachmentsDir != "" || storedCount > attachmentCount {
+			if err := st.RecomputeMessageAttachmentStatsContext(postCommit, messageID); err != nil {
+				incomplete(fmt.Errorf("attachment metadata: %w", err))
+				log.Warn("failed to update attachment metadata",
+					"message", messageID, "error", err,
+				)
+			}
+		}
+	}
+
+	if images != nil {
+		result := images.Archive(ctx, st, attachmentsDir, messageID, bodyHTML)
+		for _, imageErr := range result.Errors {
+			log.Warn("failed to archive remote image", "message", messageID, "error", imageErr)
+		}
+		// Without attachment storage, images are opted out along with attachments.
+		if requireImages && attachmentsDir != "" && len(result.Errors) > 0 {
+			incomplete(&remoteImageCompletionError{fmt.Errorf("archive remote images: %w", errors.Join(result.Errors...))})
+		}
+	}
+
+	// FTS: best-effort outside the transaction
+	if st.FTS5Available() {
+		fromAddr := joinEmails(parsed.From)
+		toAddrs := joinEmails(parsed.To)
+		ccAddrs := joinEmails(parsed.Cc)
+		if err := st.UpsertFTSContext(
+			postCommit,
+			messageID, subject, bodyText,
+			fromAddr, toAddrs, ccAddrs,
+		); err != nil {
+			incomplete(fmt.Errorf("index message: %w", err))
+			log.Warn("failed to upsert FTS",
+				"message", messageID, "error", err,
+			)
+		}
+	}
+
+	if err := st.RecordEmailHeadersContext(postCommit, sourceID, messageID, "", parsed.InReplyTo); err != nil {
+		// Keep the content failures, so a cancelled import still records them.
+		return errors.Join(fmt.Errorf("record email reply header: %w", err), completionErr)
+	}
+
+	if strict {
+		return errors.Join(emlxRetryable(completionErr), ctx.Err())
+	}
+	return ctx.Err()
+}
+
+func normalizeMessageID(id string) string {
+	id = strings.TrimSpace(id)
+	id = strings.Trim(id, "<>")
+	return textutil.SanitizeUTF8(id)
+}
+
+func threadKey(parsed *mime.Message, rawHash string) string {
+	if len(parsed.References) > 0 {
+		if root := normalizeMessageID(parsed.References[0]); root != "" {
+			return root
+		}
+	}
+	if irt := normalizeMessageID(parsed.InReplyTo); irt != "" {
+		return irt
+	}
+	if mid := normalizeMessageID(parsed.MessageID); mid != "" {
+		return mid
+	}
+	return rawHash
+}
+
+func joinEmails(addrs []mime.Address) string {
+	if len(addrs) == 0 {
+		return ""
+	}
+	emails := make([]string, 0, len(addrs))
+	for _, a := range addrs {
+		if a.Email != "" {
+			emails = append(emails, a.Email)
+		}
+	}
+	return strings.Join(emails, " ")
+}
+
+// buildRecipientSet deduplicates addresses and returns a RecipientSet
+// ready for store.PersistMessage.
+func buildRecipientSet(recipientType string, addresses []mime.Address, participantMap map[string]int64) store.RecipientSet {
+	rs := store.RecipientSet{Type: recipientType}
+	if len(addresses) == 0 {
+		return rs
+	}
+
+	// The envelope email is pinned at first occurrence, matching
+	// display-name dedup.
+	idToName := make(map[int64]string)
+	idToEmail := make(map[int64]string)
+	var orderedIDs []int64
+
+	for _, addr := range addresses {
+		if addr.Email == "" {
+			continue
+		}
+		id, ok := participantMap[addr.Email]
+		if !ok {
+			continue
+		}
+		name := textutil.EnsureUTF8(addr.Name)
+		if _, seen := idToName[id]; !seen {
+			orderedIDs = append(orderedIDs, id)
+			idToName[id] = name
+			idToEmail[id] = addr.Email
+			continue
+		}
+		if idToName[id] == "" && name != "" {
+			idToName[id] = name
+		}
+	}
+
+	rs.ParticipantIDs = orderedIDs
+	rs.DisplayNames = make([]string, len(orderedIDs))
+	rs.EmailAddresses = make([]string, len(orderedIDs))
+	for i, id := range orderedIDs {
+		rs.DisplayNames[i] = idToName[id]
+		rs.EmailAddresses[i] = idToEmail[id]
+	}
+	return rs
+}
+
+func storeAttachment(
+	ctx context.Context,
+	st *store.Store, attachmentsDir string,
+	messageID int64, att *mime.Attachment, includeEmpty bool,
+) error {
+	storeFile := export.StoreAttachmentFile
+	if includeEmpty && !att.IsApplePlaceholder {
+		storeFile = export.StoreAttachmentFileIncludingEmpty
+	}
+	storagePath, err := storeFile(attachmentsDir, att)
+	if err != nil || storagePath == "" {
+		return err
+	}
+	role, roleSource := store.AttachmentRoleFromMIME(
+		att.Disposition, att.IsInline, att.ContentID,
+	)
+	return st.UpsertAttachmentRecord(ctx, messageID, store.AttachmentWrite{
+		Filename:      att.Filename,
+		MIMEType:      att.ContentType,
+		StoragePath:   storagePath,
+		ContentHash:   att.ContentHash,
+		Size:          int64(len(att.Content)),
+		Role:          role,
+		RoleSource:    roleSource,
+		SourcePartKey: att.PartKey,
+		ContentID:     att.ContentID,
+	})
+}

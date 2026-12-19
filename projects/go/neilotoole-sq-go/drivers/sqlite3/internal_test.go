@@ -1,0 +1,376 @@
+package sqlite3
+
+import (
+	"context"
+	"database/sql"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/neilotoole/sq/libsq/core/errz"
+	"github.com/neilotoole/sq/libsq/core/kind"
+	"github.com/neilotoole/sq/libsq/core/sqlz"
+	"github.com/neilotoole/sq/libsq/driver"
+	"github.com/neilotoole/sq/libsq/source/drivertype"
+	"github.com/neilotoole/sq/libsq/source/metadata"
+	"github.com/neilotoole/sq/testh/tu"
+)
+
+// TestDriverMetadata verifies the static driver metadata. SQLite is an
+// embedded SQL driver.
+func TestDriverMetadata(t *testing.T) {
+	md := (&driveri{}).DriverMetadata()
+	require.Equal(t, drivertype.SQLite, md.Type)
+	require.True(t, md.IsSQL)
+	require.True(t, md.IsEmbeddedSQL)
+	require.LessOrEqual(t, md.DefaultPort, 0)
+}
+
+// TestDialect_SingleWriter verifies that the SQLite dialect is marked
+// single-writer (gh975): its rollback journal serializes writers, so
+// concurrent cross-source join copies otherwise contend on the file lock
+// and fail with "database is locked".
+func TestDialect_SingleWriter(t *testing.T) {
+	require.True(t, (&driveri{}).Dialect().SingleWriter)
+}
+
+var (
+	KindFromDBTypeName = kindFromDBTypeName
+	GetTblRowCounts    = getTblRowCounts
+	RTypeNullTime      = rtypeNullTime
+)
+
+func TestPlaceholders(t *testing.T) {
+	testCases := []struct {
+		numCols int
+		numRows int
+		want    string
+	}{
+		{numCols: 0, numRows: 0, want: ""},
+		{numCols: 1, numRows: 1, want: "(?)"},
+		{numCols: 2, numRows: 1, want: "(?, ?)"},
+		{numCols: 1, numRows: 2, want: "(?), (?)"},
+		{numCols: 2, numRows: 2, want: "(?, ?), (?, ?)"},
+	}
+
+	for _, tc := range testCases {
+		got := placeholders(tc.numCols, tc.numRows)
+		require.Equal(t, tc.want, got)
+	}
+}
+
+func TestDsnFromLocation(t *testing.T) {
+	testCases := []struct {
+		loc     string
+		want    string
+		wantErr bool
+	}{
+		{loc: "", wantErr: true},
+		{loc: "duckdb://x", wantErr: true},
+		{loc: Prefix + "/path/to/foo.db", want: "/path/to/foo.db"},
+		{loc: Prefix + "/path/to/foo.db?mode=ro", want: "/path/to/foo.db?mode=ro"},
+		{loc: Prefix + "/path/to/foo.db?cache=shared&mode=rw", want: "/path/to/foo.db?cache=shared&mode=rw"},
+		{loc: Prefix + "/path/to/foo.db?immutable=1", want: "/path/to/foo.db?immutable=1"},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tu.Name(tc.loc), func(t *testing.T) {
+			got, err := dsnFromLocation(tc.loc)
+			if tc.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
+// TestGetDBPropertiesNoSideEffects verifies gh699: getDBProperties must
+// not execute pragmas that mutate the database or scan it end-to-end.
+// The pragma table-valued function mechanism ("SELECT * FROM pragma_x")
+// executes the pragma to produce its rows: notably "SELECT * FROM
+// pragma_optimize" runs ANALYZE, writing sqlite_stat1 to the db file.
+// That made the read-only metadata path a writer, so concurrent
+// SourceMetadata calls contended for the file write lock and flaked
+// with "database is locked" (SQLITE_BUSY) on loaded CI runners.
+func TestGetDBPropertiesNoSideEffects(t *testing.T) {
+	ctx := context.Background()
+	dbFile := filepath.Join(tu.TempDir(t), "gh699.db")
+
+	db, err := sql.Open(dbDrvr, dbFile)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, db.Close()) }()
+
+	// Single conn, so the priming query below and the pragma reads share
+	// a connection: "PRAGMA optimize" only considers tables that the
+	// current connection has queried.
+	db.SetMaxOpenConns(1)
+
+	// The dangling FK row (no parent table row, foreign_keys enforcement
+	// is off by default) means pragma_foreign_key_check would return a
+	// row if executed, making the foreign_key_check assertion below
+	// load-bearing: on a violation-free db that pragma returns zero rows
+	// and its key would be absent from props regardless.
+	_, err = db.ExecContext(ctx, `CREATE TABLE t (a INTEGER);
+WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<5000)
+INSERT INTO t SELECT x FROM c;
+CREATE INDEX idx_t_a ON t(a);
+CREATE TABLE parent (id INTEGER PRIMARY KEY);
+CREATE TABLE child (pid INTEGER REFERENCES parent(id));
+INSERT INTO child VALUES (999);`)
+	require.NoError(t, err)
+
+	// Prime the connection's query history so that, were getDBProperties
+	// to execute pragma_optimize, the ANALYZE would actually fire.
+	var n int
+	require.NoError(t, db.QueryRowContext(ctx, `SELECT count(*) FROM t WHERE a = 42`).Scan(&n))
+	require.Equal(t, 1, n)
+
+	// Snapshot the db file: getDBProperties must not modify it. The
+	// setup writes above are committed (delete journal mode, no other
+	// connections), so the on-disk bytes are stable here.
+	fileBytesBefore, err := os.ReadFile(dbFile)
+	require.NoError(t, err)
+
+	props, err := getDBProperties(ctx, db)
+	require.NoError(t, err)
+	require.NotEmpty(t, props)
+	require.Contains(t, props, "journal_mode")
+
+	// Side-effecting and whole-db-scanning pragmas must not be executed,
+	// and thus must not appear as properties.
+	for _, banned := range []string{
+		"foreign_key_check", "incremental_vacuum", "integrity_check",
+		"optimize", "quick_check", "wal_checkpoint",
+	} {
+		require.NotContains(t, props, banned)
+	}
+
+	// The acid test: the db must not have been modified. If
+	// pragma_optimize executed, ANALYZE would have created sqlite_stat1.
+	var statCount int
+	require.NoError(t, db.QueryRowContext(ctx,
+		`SELECT count(*) FROM sqlite_master WHERE name LIKE 'sqlite_stat%'`).Scan(&statCount))
+	require.Equal(t, 0, statCount, "getDBProperties must not write to the db (ANALYZE via pragma_optimize)")
+
+	// Stronger still: the file bytes must be untouched. Unlike the
+	// sqlite_stat1 check, this catches ANY write, independent of the
+	// bundled SQLite's PRAGMA optimize heuristics.
+	fileBytesAfter, err := os.ReadFile(dbFile)
+	require.NoError(t, err)
+	require.Equal(t, fileBytesBefore, fileBytesAfter, "getDBProperties must not modify the db file")
+}
+
+func TestFilePathFromLocation(t *testing.T) {
+	testCases := []struct {
+		loc  string
+		want string
+	}{
+		{loc: "", want: ""},
+		{loc: "duckdb:///foo.db", want: ""},
+		{loc: Prefix, want: ""},
+		{loc: Prefix + "/path/to/foo.db", want: "/path/to/foo.db"},
+		{loc: Prefix + "/path/to/foo.db?mode=ro", want: "/path/to/foo.db"},
+		{loc: Prefix + "/path/to/foo.db?cache=shared&mode=rw", want: "/path/to/foo.db"},
+		{loc: Prefix + "/path/to/foo.db?immutable=1", want: "/path/to/foo.db"},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tu.Name(tc.loc), func(t *testing.T) {
+			require.Equal(t, tc.want, filePathFromLocation(tc.loc))
+		})
+	}
+}
+
+func TestParseSemver(t *testing.T) {
+	testCases := []struct {
+		raw     string
+		want    string
+		wantErr bool
+	}{
+		{raw: "3.45.1", want: "v3.45.1"},
+		{raw: "3.46.0", want: "v3.46.0"},
+		{raw: "not-a-version", wantErr: true},
+		{raw: "", wantErr: true},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.raw, func(t *testing.T) {
+			got, err := parseSemver(tc.raw)
+			if tc.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
+type countingDB struct {
+	sqlz.DB
+	queryRowCalls int
+}
+
+func (c *countingDB) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+	c.queryRowCalls++
+	return c.DB.QueryRowContext(ctx, query, args...)
+}
+
+// TestPopulateUntypedColumns_SingleQuery verifies that populateUntypedColumns
+// issues a single SELECT typeof(...) query per table regardless of how many
+// untyped columns the table has, and issues no queries when every column has
+// a declared type. See #1758.
+func TestPopulateUntypedColumns_SingleQuery(t *testing.T) {
+	ctx := context.Background()
+	dbFile := filepath.Join(tu.TempDir(t), "untyped_batch.db")
+
+	db, err := sql.Open(dbDrvr, dbFile)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, db.Close()) }()
+	db.SetMaxOpenConns(1)
+
+	_, err = db.ExecContext(ctx, `
+CREATE TABLE multi (id INTEGER, a, b, c);
+INSERT INTO multi VALUES (1, 'hello', 42, 3.5);
+CREATE TABLE empty_untyped (x, y);
+CREATE TABLE all_typed (id INTEGER, name TEXT);`)
+	require.NoError(t, err)
+
+	cdb := &countingDB{DB: db}
+
+	multiMeta := &metadata.Table{
+		Name: "multi",
+		Columns: []*metadata.Column{
+			{Name: "id", BaseType: "INTEGER", ColumnType: "INTEGER", Kind: kind.Int},
+			{Name: "a"},
+			{Name: "b"},
+			{Name: "c"},
+		},
+	}
+	require.NoError(t, populateUntypedColumns(ctx, cdb, multiMeta))
+	require.Equal(t, 1, cdb.queryRowCalls, "expected one query for all untyped columns")
+	require.Equal(t, "INTEGER", multiMeta.Columns[0].BaseType)
+	require.Empty(t, multiMeta.Columns[1].BaseType)
+	require.Empty(t, multiMeta.Columns[1].ColumnType)
+	require.Equal(t, kind.Text, multiMeta.Columns[1].Kind)
+	require.Empty(t, multiMeta.Columns[2].BaseType)
+	require.Equal(t, kind.Int, multiMeta.Columns[2].Kind)
+	require.Empty(t, multiMeta.Columns[3].BaseType)
+	require.Equal(t, kind.Float, multiMeta.Columns[3].Kind)
+
+	cdb.queryRowCalls = 0
+	emptyMeta := &metadata.Table{
+		Name:    "empty_untyped",
+		Columns: []*metadata.Column{{Name: "x"}, {Name: "y"}},
+	}
+	require.NoError(t, populateUntypedColumns(ctx, cdb, emptyMeta))
+	require.Equal(t, 1, cdb.queryRowCalls)
+	require.Empty(t, emptyMeta.Columns[0].BaseType)
+	require.Equal(t, kind.Bytes, emptyMeta.Columns[0].Kind)
+	require.Empty(t, emptyMeta.Columns[1].BaseType)
+	require.Equal(t, kind.Bytes, emptyMeta.Columns[1].Kind)
+
+	cdb.queryRowCalls = 0
+	typedMeta := &metadata.Table{
+		Name: "all_typed",
+		Columns: []*metadata.Column{
+			{Name: "id", BaseType: "INTEGER", ColumnType: "INTEGER", Kind: kind.Int},
+			{Name: "name", BaseType: "TEXT", ColumnType: "TEXT", Kind: kind.Text},
+		},
+	}
+	require.NoError(t, populateUntypedColumns(ctx, cdb, typedMeta))
+	require.Equal(t, 0, cdb.queryRowCalls, "expected no query when all columns have declared types")
+}
+
+// dropBeforeTypeofDB is a sqlz.DB that runs dropStmt just before the first
+// SELECT typeof(...) query on table tblName, as another process or connection
+// writing to the database file could.
+type dropBeforeTypeofDB struct {
+	sqlz.DB
+	dropErr  error
+	tblName  string
+	dropStmt string
+	dropped  bool
+}
+
+func (d *dropBeforeTypeofDB) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+	if !d.dropped && strings.HasPrefix(query, "SELECT typeof(") &&
+		strings.HasSuffix(query, ` FROM "`+d.tblName+`" LIMIT 1`) {
+		d.dropped = true
+		_, d.dropErr = d.ExecContext(ctx, d.dropStmt)
+	}
+	return d.DB.QueryRowContext(ctx, query, args...)
+}
+
+// TestGetAllTableMetadata_VanishedBeforeTypeof verifies that
+// getAllTableMetadata omits a table that's dropped after its row count and
+// before the types of its untyped columns are read, rather than failing the
+// whole scan. A view whose query reads a table that's dropped at that point
+// still fails: the view itself exists.
+func TestGetAllTableMetadata_VanishedBeforeTypeof(t *testing.T) {
+	const ddl = `
+CREATE TABLE base (x INTEGER);
+INSERT INTO base VALUES (1);
+CREATE TABLE gone (a);
+INSERT INTO gone VALUES (1);
+CREATE TABLE keep (b);
+INSERT INTO keep VALUES ('k');
+CREATE VIEW vb AS SELECT x + 0 AS y FROM base;
+CREATE VIEW "" AS SELECT x + 0 AS z FROM base;`
+
+	openDB := func(t *testing.T) *sql.DB {
+		t.Helper()
+		db, err := sql.Open(dbDrvr, filepath.Join(tu.TempDir(t), "vanish.db"))
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, db.Close()) })
+		db.SetMaxOpenConns(1)
+		_, err = db.ExecContext(context.Background(), ddl)
+		require.NoError(t, err)
+		return db
+	}
+
+	// The pool has one connection, so a query run while another's rows
+	// are open would wait forever: the deadline turns that into a failure.
+	callCtx := func(t *testing.T) context.Context {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		t.Cleanup(cancel)
+		return ctx
+	}
+
+	t.Run("dropped_table_omitted", func(t *testing.T) {
+		db := &dropBeforeTypeofDB{DB: openDB(t), tblName: "gone", dropStmt: `DROP TABLE gone`}
+		tbls, err := getAllTableMetadata(callCtx(t), db, "main")
+		require.True(t, db.dropped)
+		require.NoError(t, db.dropErr)
+		require.NoError(t, err)
+
+		var names []string
+		for _, tbl := range tbls {
+			names = append(names, tbl.Name)
+		}
+		require.Equal(t, []string{"", "base", "keep", "vb"}, names)
+		require.Empty(t, tbls[2].Columns[0].BaseType)
+		require.Equal(t, kind.Text, tbls[2].Columns[0].Kind)
+	})
+
+	// The view named "" checks that the empty Name of the error for a
+	// schema-qualified table doesn't match the view's empty name.
+	for _, viewName := range []string{"vb", ""} {
+		t.Run("view_of_dropped_table_fails/"+viewName, func(t *testing.T) {
+			db := &dropBeforeTypeofDB{DB: openDB(t), tblName: viewName, dropStmt: `DROP TABLE base`}
+			_, err := getAllTableMetadata(callCtx(t), db, "main")
+			require.True(t, db.dropped)
+			require.NoError(t, db.dropErr)
+			require.Error(t, err)
+			require.True(t, errz.Has[*driver.NotExistError](err), "%v", err)
+			require.False(t, isNotExistFor(err, viewName), "%v", err)
+		})
+	}
+}

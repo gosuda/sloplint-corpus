@@ -1,0 +1,417 @@
+package cli
+
+import (
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"runtime"
+	"strconv"
+	"strings"
+
+	"github.com/geodro/lerd/internal/config"
+	"github.com/geodro/lerd/internal/dns"
+	"github.com/geodro/lerd/internal/lanip"
+	"github.com/geodro/lerd/internal/platform"
+	"github.com/geodro/lerd/internal/podman"
+	"github.com/geodro/lerd/internal/services"
+)
+
+// LANProgressFunc is invoked by EnableLANExposure / DisableLANExposure
+// after every meaningful step completes. The argument is a short
+// human-readable label suitable for streaming to a frontend ("Rewriting
+// container quadlets", "Restarting lerd-dns", "Done — LAN IP 192.168.x.y").
+// May be nil; the no-progress path is the common case (CLI without
+// streaming, internal idempotent re-application from `lerd remote-setup`).
+type LANProgressFunc func(step string)
+
+// EnableLANExposure flips lerd sites from the safe loopback default to
+// LAN-exposed mode. Concretely:
+//
+//   - persists cfg.LAN.Exposed=true
+//   - exposes nginx and, when cfg.LAN.ServicesExposed is set, managed services
+//   - daemon-reloads the runtime and restarts only rewritten active containers
+//   - rewrites dnsmasq to answer *.test with the host's LAN IP
+//   - installs the userspace DNS forwarder where the platform requires it
+//
+// progress, if non-nil, is invoked after each step so the caller can
+// stream feedback to a user (e.g. NDJSON over HTTP for the dashboard).
+// Idempotent: safe to call repeatedly.
+func EnableLANExposure(progress LANProgressFunc) (lanIP string, err error) {
+	emit := func(step string) {
+		if progress != nil {
+			progress(step)
+		}
+	}
+
+	emit("Saving LAN exposure flag")
+	cfg, err := config.LoadGlobal()
+	if err != nil {
+		return "", fmt.Errorf("loading config: %w", err)
+	}
+	cfg.LAN.Exposed = true
+	if err := config.SaveGlobal(cfg); err != nil {
+		return "", fmt.Errorf("saving config: %w", err)
+	}
+
+	emit("Rewriting container quadlets")
+	if err := regenerateLANContainerQuadlets(progress); err != nil {
+		return "", err
+	}
+	if err := rewriteHostNginxForLAN(); err != nil {
+		return "", fmt.Errorf("rewriting the host's nginx: %w", err)
+	}
+
+	emit("Detecting primary LAN IP")
+	lanIP, err = detectPrimaryLANIP()
+	if err != nil {
+		return "", fmt.Errorf("could not auto-detect a LAN IP for lerd-dns to answer with: %w", err)
+	}
+
+	if cfg.DNS.Enabled {
+		emit("Updating lerd-dns config (.test → " + lanIP + ")")
+		if err := dns.WriteDnsmasqConfigFor(config.DnsmasqDir(), lanIP); err != nil {
+			return "", fmt.Errorf("rewriting the lerd-dns config: %w", err)
+		}
+
+		emit("Restarting lerd-dns")
+		if err := reloadAndRestartUnit("lerd-dns"); err != nil {
+			return "", err
+		}
+
+		if err := ensureLANForwarder(lanIP, emit); err != nil {
+			return "", err
+		}
+	}
+
+	emit("Done — lerd is reachable on " + lanIP)
+	return lanIP, nil
+}
+
+// ensureLANForwarder installs the host-side LAN DNS forwarder when the platform
+// needs it. On Linux lerd-dns listens on loopback only, so a forwarder bridges
+// lanIP:5300 → 127.0.0.1:5300. On macOS lerd-dns already binds all interfaces
+// (including lanIP), so installing a forwarder would double-bind lanIP:5300
+// and crash lerd-dns; there this is a no-op.
+func ensureLANForwarder(lanIP string, emit func(string)) error {
+	if lerdDNSBindsLANPort {
+		if emit != nil {
+			emit("lerd-dns binds the LAN address directly; no forwarder needed")
+		}
+		return nil
+	}
+	return installLANForwarderFn(lanIP, emit)
+}
+
+// installAndStartForwarder runs the preflight, installs the lerd-dns-forwarder
+// unit, and starts it. Default implementation behind installLANForwarderFn.
+func installAndStartForwarder(lanIP string, emit func(string)) error {
+	if err := preflightForwarderPort(lanIP, emit); err != nil {
+		return err
+	}
+	if emit != nil {
+		emit("Installing lerd-dns-forwarder.service")
+	}
+	if err := installDNSForwarderUnit(lanIP); err != nil {
+		return fmt.Errorf("installing dns forwarder: %w", err)
+	}
+	if emit != nil {
+		emit("Starting lerd-dns-forwarder")
+	}
+	if err := reloadAndRestartUnit("lerd-dns-forwarder"); err != nil {
+		return fmt.Errorf("starting dns forwarder: %w", err)
+	}
+	return nil
+}
+
+// ensureLANForwarderRemoved tears down the LAN DNS forwarder, the mirror of
+// ensureLANForwarder. Unlike the install side it intentionally runs on every
+// platform: macOS no longer installs a forwarder, but a Mac upgrading from an
+// older build (which did) still needs unexpose to clear that stale unit, or it
+// keeps holding lanIP:5300 and breaks .test resolution. Removing a missing unit
+// is ignored, so this is a safe no-op when no forwarder is present.
+func ensureLANForwarderRemoved(emit func(string)) error {
+	if emit != nil {
+		emit("Stopping lerd-dns-forwarder")
+	}
+	_ = services.Mgr.Stop("lerd-dns-forwarder")
+	_ = services.Mgr.Disable("lerd-dns-forwarder")
+	if err := services.Mgr.RemoveServiceUnit("lerd-dns-forwarder"); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("removing forwarder unit: %w", err)
+	}
+	_ = services.Mgr.DaemonReload()
+
+	return nil
+}
+
+// DisableLANExposure flips lerd back to the safe loopback default. Inverts
+// EnableLANExposure: rewrites every container PublishPort to bind 127.0.0.1,
+// stops the dns-forwarder, reverts dnsmasq to answer with 127.0.0.1, and
+// revokes any outstanding remote-setup token (a code is only useful while
+// the LAN forwarder is running). progress receives one event per step;
+// pass nil for the silent path. Idempotent.
+func DisableLANExposure(progress LANProgressFunc) error {
+	emit := func(step string) {
+		if progress != nil {
+			progress(step)
+		}
+	}
+
+	emit("Saving LAN exposure flag")
+	cfg, err := config.LoadGlobal()
+	if err != nil {
+		return fmt.Errorf("loading config: %w", err)
+	}
+	cfg.LAN.Exposed = false
+	if err := config.SaveGlobal(cfg); err != nil {
+		return fmt.Errorf("saving config: %w", err)
+	}
+
+	emit("Revoking outstanding remote-setup tokens")
+	if err := ClearRemoteSetupToken(); err != nil {
+		return fmt.Errorf("revoking remote-setup token: %w", err)
+	}
+
+	emit("Rewriting container quadlets")
+	if err := regenerateLANContainerQuadlets(progress); err != nil {
+		return err
+	}
+	if err := rewriteHostNginxForLAN(); err != nil {
+		return fmt.Errorf("rewriting the host's nginx: %w", err)
+	}
+
+	if cfg.DNS.Enabled {
+		if err := ensureLANForwarderRemoved(emit); err != nil {
+			return err
+		}
+
+		emit("Reverting lerd-dns to 127.0.0.1")
+		if err := dns.WriteDnsmasqConfigFor(config.DnsmasqDir(), "127.0.0.1"); err != nil {
+			return fmt.Errorf("rewriting the lerd-dns config: %w", err)
+		}
+
+		emit("Restarting lerd-dns")
+		if err := reloadAndRestartUnit("lerd-dns"); err != nil {
+			return err
+		}
+	}
+
+	emit("Done — lerd is loopback only")
+	return nil
+}
+
+// SetManagedServiceLANExposure persists the explicit managed-service opt-in
+// and reapplies the bind policy to every installed quadlet. Active services
+// restart when their host bind changes; inactive services remain stopped.
+func SetManagedServiceLANExposure(enabled bool, progress LANProgressFunc) error {
+	cfg, err := config.LoadGlobal()
+	if err != nil {
+		return fmt.Errorf("loading config: %w", err)
+	}
+	cfg.LAN.ServicesExposed = enabled
+	if err := config.SaveGlobal(cfg); err != nil {
+		return fmt.Errorf("saving config: %w", err)
+	}
+	return regenerateLANContainerQuadlets(progress)
+}
+
+// regenerateLANContainerQuadlets reapplies the current LAN bind policy to every
+// installed lerd container while preserving each unit's current configuration.
+// Only affected units that are already running are restarted; inactive runtime
+// services remain inactive.
+//
+// Every unit is attempted even when one fails. Stopping at the first error
+// would leave the units after it still bound to their old address while the
+// config, the CLI and the dashboard all report the new one, and because the
+// files on disk are already correct by then, re-running would find nothing to
+// do and the drift would never clear.
+func regenerateLANContainerQuadlets(progress LANProgressFunc) error {
+	restart, err := podman.RebindInstalledQuadletsForLAN()
+	if err != nil {
+		return err
+	}
+	if len(restart) == 0 {
+		return nil
+	}
+
+	if err := services.Mgr.DaemonReload(); err != nil {
+		return fmt.Errorf("daemon-reload: %w", err)
+	}
+	var failures []error
+	restarted := false
+	for _, name := range restart {
+		status, _ := services.Mgr.UnitStatus(name)
+		if status != "active" && status != "activating" {
+			continue
+		}
+		if progress != nil {
+			progress("Restarting " + name)
+		}
+		restarted = true
+		if err := services.Mgr.Restart(name); err != nil {
+			failures = append(failures, fmt.Errorf("restarting %s: %w", name, err))
+		}
+	}
+	// lerd-nginx comes back on a fresh bridge address and the hosts file
+	// bind-mounted into every container still pins .test to the old one, so
+	// refresh it now rather than leave container-side resolution dead until the
+	// watcher's next inspect.
+	if restarted {
+		if err := writeContainerHostsFn(); err != nil {
+			failures = append(failures, fmt.Errorf("refreshing container hosts: %w", err))
+		}
+	}
+	return errors.Join(failures...)
+}
+
+// Seam so the LAN path's container-hosts refresh can be asserted without a
+// live podman.
+var writeContainerHostsFn = podman.WriteContainerHosts
+
+// Seams for preflightForwarderPort so the logic can be unit-tested
+// without binding real ports, spawning lsof, or depending on services.Mgr.
+var (
+	forwarderUnitStatusFn = func() string {
+		s, _ := services.Mgr.UnitStatus("lerd-dns-forwarder")
+		return s
+	}
+	// lerdDNSBindsLANPort is true on platforms where the main lerd-dns daemon
+	// binds lanIP:5300 itself (macOS host dnsmasq) instead of via the separate
+	// lerd-dns-forwarder (the Linux rootless-pasta workaround). On such
+	// platforms LAN exposure must NOT install the forwarder: it would
+	// double-bind lanIP:5300 and crash lerd-dns. Seam so both models are
+	// testable from any build host.
+	lerdDNSBindsLANPort = platform.Current.UsesMachineVM
+	// installLANForwarderFn installs and starts the host-side LAN DNS
+	// forwarder. Seam so the macOS skip can be asserted without touching real
+	// units.
+	installLANForwarderFn = installAndStartForwarder
+	forwarderPortFreeFn   = forwarderPortFree
+	forwarderPortHolderFn = forwarderPortHolderLsof
+)
+
+// forwarderPort is the host port lerd-dns-forwarder listens on.
+const forwarderPort = 5300
+
+// preflightForwarderPort refuses to install the LAN DNS forwarder when
+// something else (typically a legacy host-side dnsmasq) already owns
+// lanIP:5300. Without this check the launchd plist would write fine,
+// then the daemon would race against the existing holder on every boot.
+// Skipped when our own forwarder is already active or activating: that's
+// the re-run-of-lan-expose case where the existing unit will be replaced.
+// emit may be nil; when set it receives one user-visible progress line
+// describing the path taken.
+func preflightForwarderPort(lanIP string, emit func(string)) error {
+	if s := forwarderUnitStatusFn(); s == "active" || s == "activating" || s == "deactivating" {
+		if emit != nil {
+			emit("Pre-flight: lerd-dns-forwarder is " + s + "; skipping port check")
+		}
+		return nil
+	}
+	if emit != nil {
+		emit(fmt.Sprintf("Pre-flight: checking %s:%d is free", lanIP, forwarderPort))
+	}
+	if forwarderPortFreeFn(lanIP, forwarderPort) {
+		return nil
+	}
+	holder := forwarderPortHolderFn(lanIP, forwarderPort)
+	return fmt.Errorf("%s:%d is already in use; lerd cannot install the LAN DNS forwarder.\n%s\nStop the conflicting service (or rebind it off port %d) and re-run `lerd lan expose`", lanIP, forwarderPort, holder, forwarderPort)
+}
+
+// forwarderPortFree returns true when both UDP and TCP on host:port are
+// free to bind. Best-effort: a process using SO_REUSEPORT can share a
+// bound port with our probe and slip through; covers the common case of
+// a long-running dnsmasq holding the address.
+func forwarderPortFree(host string, port int) bool {
+	addr := net.JoinHostPort(host, strconv.Itoa(port))
+	if conn, err := net.ListenPacket("udp", addr); err == nil {
+		conn.Close()
+	} else {
+		return false
+	}
+	if l, err := net.Listen("tcp", addr); err == nil {
+		l.Close()
+	} else {
+		return false
+	}
+	return true
+}
+
+// forwarderPortHolderLsof shells out to lsof to identify the conflicting
+// process. Uses stdout only so transient lsof stderr warnings don't
+// leak into the user-facing error. Falls back to a per-platform hint
+// when lsof is missing or returns nothing.
+func forwarderPortHolderLsof(host string, port int) string {
+	addr := net.JoinHostPort(host, strconv.Itoa(port))
+	cmd := exec.Command("lsof", "-nP", "-iUDP@"+addr, "-iTCP@"+addr)
+	out, err := cmd.Output()
+	trimmed := strings.TrimSpace(string(out))
+	if err == nil && trimmed != "" {
+		var lines []string
+		for _, line := range strings.Split(trimmed, "\n") {
+			lines = append(lines, "  "+line)
+		}
+		return strings.Join(lines, "\n")
+	}
+	return forwarderHolderFallbackHint(runtime.GOOS, port)
+}
+
+// forwarderHolderFallbackHint returns the per-OS suggestion shown when
+// lsof can't identify the conflicting process. Factored out so both
+// branches can be unit-tested from any build host.
+func forwarderHolderFallbackHint(goos string, port int) string {
+	if goos == "linux" {
+		return fmt.Sprintf("  (could not identify the holder; try: sudo ss -tulpn | grep ':%d')", port)
+	}
+	return fmt.Sprintf("  (could not identify the holder; try: sudo lsof -nP -i :%d)", port)
+}
+
+// installDNSForwarderUnit writes the user service that runs the
+// `lerd dns-forwarder` daemon, listening on lanIP:5300 and forwarding to
+// 127.0.0.1:5300. Routes through services.Mgr so the unit content is
+// rendered as a systemd .service on Linux and a launchd plist on macOS
+// (see services/launchd_darwin.go::parseServiceUnit). Idempotent.
+func installDNSForwarderUnit(lanIP string) error {
+	binPath := config.LerdBinary()
+	content := fmt.Sprintf(`[Unit]
+Description=Lerd DNS LAN Forwarder (rootless pasta workaround)
+After=lerd-dns.service
+Requires=lerd-dns.service
+
+[Service]
+ExecStart=%s dns-forwarder --listen %s:5300 --forward 127.0.0.1:5300
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target
+`, binPath, lanIP)
+	if err := services.Mgr.WriteServiceUnit("lerd-dns-forwarder", content); err != nil {
+		return err
+	}
+	_ = services.Mgr.Enable("lerd-dns-forwarder")
+	return nil
+}
+
+// reloadAndRestartUnit reloads the service manager and restarts the given
+// unit. Used by `lan:expose` / `lan:unexpose` after rewriting a quadlet or
+// unit file so the new content takes effect.
+func reloadAndRestartUnit(unit string) error {
+	if err := services.Mgr.DaemonReload(); err != nil {
+		return fmt.Errorf("daemon-reload: %w", err)
+	}
+	if err := services.Mgr.Restart(unit); err != nil {
+		return fmt.Errorf("restart %s: %w", unit, err)
+	}
+	return nil
+}
+
+// detectPrimaryLANIP returns the host's primary LAN IPv4 address, skipping
+// VPN tunnels (see lanip.Primary).
+func detectPrimaryLANIP() (string, error) {
+	if ip := lanip.Primary(); ip != "" {
+		return ip, nil
+	}
+	return "", fmt.Errorf("no usable IPv4 address found")
+}

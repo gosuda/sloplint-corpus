@@ -1,0 +1,46 @@
+package mxc
+
+import (
+	"flag"
+	"strings"
+
+	core "github.com/openclaw/crabbox/internal/cli"
+)
+
+func init() { core.RegisterProvider(Provider{}) }
+
+type Provider struct{}
+
+func (Provider) Spec() core.ProviderSpec {
+	return core.ProviderSpec{
+		Aliases:          []string{"execution-container"},
+		Authentication:   core.DirectProviderAuthentication(core.ProviderAuthenticationLocalContext),
+		Name:             providerName,
+		Family:           "sandbox",
+		Kind:             core.ProviderKindDelegatedRun,
+		Targets:          []core.TargetSpec{{OS: core.TargetWindows, WindowsMode: core.WindowsModeNormal}},
+		Features:         core.FeatureSet{},
+		Coordinator:      core.CoordinatorNever,
+		ClassDisposition: core.ProviderClassDispositionUnmapped,
+	}
+}
+func (Provider) RegisterFlags(fs *flag.FlagSet, defaults core.Config) any {
+	return registerFlags(fs, defaults)
+}
+func (Provider) ApplyFlags(cfg *core.Config, fs *flag.FlagSet, values any) error {
+	return applyFlags(cfg, fs, values)
+}
+func (p Provider) Configure(cfg core.Config, rt core.Runtime) (core.Backend, error) {
+	if cfg.TargetOS != "" && cfg.TargetOS != core.TargetWindows {
+		return nil, core.Exit(2, "provider=mxc supports target=windows only")
+	}
+	if cfg.WindowsMode != "" && cfg.WindowsMode != core.WindowsModeNormal {
+		return nil, core.Exit(2, "provider=mxc supports native Windows mode only")
+	}
+	if err := validateConfig(cfg.MXC); err != nil {
+		return nil, err
+	}
+	cfg.MXC.Version = core.MXCConfigDefaultVersion
+	cfg.MXC.Containment = strings.ToLower(defaultString(cfg.MXC.Containment, core.MXCConfigDefaultContainment))
+	return newBackend(p.Spec(), cfg, rt), nil
+}

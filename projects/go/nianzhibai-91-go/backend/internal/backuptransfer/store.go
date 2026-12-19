@@ -1,0 +1,121 @@
+package backuptransfer
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/nianzhibai/91/backend/internal/atomicfile"
+	"github.com/nianzhibai/91/backend/internal/backup"
+)
+
+const maxStateFileBytes int64 = 16 << 20
+
+type serverIdentity struct {
+	ID        string    `json:"id"`
+	CreatedAt time.Time `json:"createdAt"`
+}
+
+type storedReceiveToken struct {
+	ID              string    `json:"id"`
+	Hash            string    `json:"hash"`
+	CreatedAt       time.Time `json:"createdAt"`
+	ExpiresAt       time.Time `json:"expiresAt"`
+	LastUsedAt      time.Time `json:"lastUsedAt,omitempty"`
+	BoundTransferID string    `json:"boundTransferId,omitempty"`
+	Revoked         bool      `json:"revoked,omitempty"`
+}
+
+type storedReceipt struct {
+	TokenID   string               `json:"tokenId"`
+	Request   ImportRequest        `json:"request"`
+	UploadID  string               `json:"uploadId,omitempty"`
+	State     string               `json:"state"`
+	Record    *backup.BackupRecord `json:"record,omitempty"`
+	CreatedAt time.Time            `json:"createdAt"`
+	UpdatedAt time.Time            `json:"updatedAt"`
+}
+
+type receiverState struct {
+	Tokens   map[string]storedReceiveToken `json:"tokens"`
+	Receipts map[string]storedReceipt      `json:"receipts"`
+}
+
+type storedTransferJob struct {
+	TransferJob
+	ReceiveToken    string `json:"receiveToken,omitempty"`
+	CancelRequested bool   `json:"cancelRequested,omitempty"`
+}
+
+func readJSONFile(path string, destination any) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return errors.New("backup transfer: state is not a regular file")
+	}
+	if stateFilePermissionsTooBroad(info.Mode()) {
+		return errors.New("backup transfer: state file permissions are too broad")
+	}
+	if info.Size() > maxStateFileBytes {
+		return errors.New("backup transfer: state file is too large")
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	decoder := json.NewDecoder(io.LimitReader(file, maxStateFileBytes+1))
+	if err := decoder.Decode(destination); err != nil {
+		return err
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
+		if err == nil {
+			return errors.New("backup transfer: state has trailing JSON")
+		}
+		return err
+	}
+	return nil
+}
+
+func validOpaqueID(value string) bool {
+	if len(value) != 32 {
+		return false
+	}
+	for _, character := range value {
+		if (character < '0' || character > '9') && (character < 'a' || character > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+func validJobFileName(name string) (string, bool) {
+	if filepath.Ext(name) != ".json" {
+		return "", false
+	}
+	id := strings.TrimSuffix(name, ".json")
+	return id, validOpaqueID(id)
+}
+
+func receiptKey(tokenID, transferID string) string {
+	return tokenID + ":" + transferID
+}
+
+func (m *Manager) saveReceiverLocked() error {
+	return atomicfile.WriteJSON(m.receiverPath, m.receiver, 0o600)
+}
+
+func (m *Manager) saveJobLocked(job *storedTransferJob) error {
+	if job == nil || !validOpaqueID(job.ID) {
+		return fmt.Errorf("backup transfer: invalid outgoing job")
+	}
+	return atomicfile.WriteJSON(filepath.Join(m.outgoingDir, job.ID+".json"), job, 0o600)
+}

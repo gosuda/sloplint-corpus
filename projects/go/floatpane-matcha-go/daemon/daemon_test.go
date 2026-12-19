@@ -1,0 +1,376 @@
+package daemon
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net"
+	"os"
+	"path/filepath"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/floatpane/matcha/backend"
+	_ "github.com/floatpane/matcha/backend/imap" // register imap backend for provider tests
+	"github.com/floatpane/matcha/config"
+	"github.com/floatpane/matcha/daemonrpc"
+)
+
+func TestPIDFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "test.pid")
+
+	release, err := LockPID(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pid, err := ReadPID(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pid != os.Getpid() {
+		t.Errorf("pid = %d, want %d", pid, os.Getpid())
+	}
+
+	gotPID, running := IsRunning(path)
+	if !running {
+		t.Error("expected running=true while the lock is held")
+	}
+	if gotPID != os.Getpid() {
+		t.Errorf("pid = %d, want %d", gotPID, os.Getpid())
+	}
+	if _, err := LockPID(path); err == nil {
+		t.Error("a second daemon could take the PID file")
+	}
+
+	release()
+	if _, running = IsRunning(path); running {
+		t.Error("expected running=false after release")
+	}
+}
+
+func TestPIDFile_InvalidContent(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "bad.pid")
+
+	os.WriteFile(path, []byte("notanumber"), 0644)
+	_, err := ReadPID(path)
+	if err == nil {
+		t.Error("expected error for invalid PID content")
+	}
+}
+
+func TestPIDFile_DeadProcess(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "dead.pid")
+
+	os.WriteFile(path, []byte("99999999"), 0644)
+	_, running := IsRunning(path)
+	if running {
+		t.Error("expected running=false for dead PID")
+	}
+}
+
+// serveDaemon starts d's RPC server on a temporary unix socket and returns a
+// connected client. The server and connection are torn down via t.Cleanup.
+func serveDaemon(t *testing.T, d *Daemon) *daemonrpc.Conn {
+	t.Helper()
+	sock := filepath.Join(t.TempDir(), "d.sock")
+	l, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() { _ = d.server.Serve(ctx, l) }()
+	t.Cleanup(func() {
+		cancel()
+		_ = l.Close()
+	})
+
+	c, err := net.Dial("unix", sock)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	conn := daemonrpc.NewConn(c)
+	t.Cleanup(func() { _ = conn.Close() })
+	return conn
+}
+
+// roundTrip sends a request and returns the decoded response message.
+func roundTrip(t *testing.T, conn *daemonrpc.Conn, req *daemonrpc.Request) daemonrpc.Message {
+	t.Helper()
+	if err := conn.Send(req); err != nil {
+		t.Fatal(err)
+	}
+	msg, err := conn.ReceiveMessage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return msg
+}
+
+func TestDaemon_PingHandler(t *testing.T) {
+	d := New(&config.Config{})
+	res, err := d.handlePing(context.Background(), nil, nil)
+	if err != nil {
+		t.Fatalf("handlePing: %v", err)
+	}
+	if !res.(daemonrpc.PingResult).Pong {
+		t.Error("expected pong=true")
+	}
+}
+
+func TestDaemon_StatusHandler(t *testing.T) {
+	d := New(&config.Config{})
+	d.startTime = time.Now().Add(-2 * time.Minute)
+
+	res, err := d.handleGetStatus(context.Background(), nil, nil)
+	if err != nil {
+		t.Fatalf("handleGetStatus: %v", err)
+	}
+	result := res.(daemonrpc.StatusResult)
+
+	if !result.Running {
+		t.Error("expected running=true")
+	}
+	if result.Uptime < 120 {
+		t.Errorf("uptime = %d, want >= 120", result.Uptime)
+	}
+}
+
+func TestDaemon_UnknownMethod(t *testing.T) {
+	d := New(&config.Config{})
+	conn := serveDaemon(t, d)
+
+	msg := roundTrip(t, conn, &daemonrpc.Request{ID: 1, Method: "DoesNotExist"})
+	if msg.Response == nil || msg.Response.Error == nil {
+		t.Fatal("expected error for unknown method")
+	}
+	if msg.Response.Error.Code != daemonrpc.ErrCodeNotFound {
+		t.Errorf("code = %d, want %d", msg.Response.Error.Code, daemonrpc.ErrCodeNotFound)
+	}
+}
+
+func TestDaemon_Subscribe(t *testing.T) {
+	d := New(&config.Config{})
+	conn := serveDaemon(t, d)
+
+	params, _ := json.Marshal(daemonrpc.SubscribeParams{
+		AccountID: "acc1",
+		Folder:    "INBOX",
+	})
+
+	msg := roundTrip(t, conn, &daemonrpc.Request{
+		ID:     1,
+		Method: daemonrpc.MethodSubscribe,
+		Params: params,
+	})
+	if msg.Response.Error != nil {
+		t.Errorf("unexpected error: %v", msg.Response.Error)
+	}
+
+	// The response is sent after the handler records the subscription, so it
+	// is visible by the time we read the reply.
+	d.subMu.RLock()
+	defer d.subMu.RUnlock()
+	found := false
+	for _, subs := range d.subscriptions {
+		if _, ok := subs["acc1:INBOX"]; ok {
+			found = true
+		}
+	}
+	if !found {
+		t.Error("expected subscription for acc1:INBOX")
+	}
+}
+
+func TestDaemon_BroadcastEvent(t *testing.T) {
+	d := New(&config.Config{})
+	conn := serveDaemon(t, d)
+
+	// Ping round-trip ensures the client is registered with the server before
+	// we broadcast.
+	roundTrip(t, conn, &daemonrpc.Request{ID: 1, Method: daemonrpc.MethodPing})
+
+	d.broadcastEvent(daemonrpc.EventNewMail, daemonrpc.NewMailEvent{
+		AccountID: "acc1",
+		Folder:    "INBOX",
+	})
+
+	msg, err := conn.ReceiveMessage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if msg.Event == nil {
+		t.Fatal("expected Event")
+	}
+	if msg.Event.Type != daemonrpc.EventNewMail {
+		t.Errorf("type = %q, want NewMail", msg.Event.Type)
+	}
+}
+
+// TestDaemon_GetProviderCreatesOnDemand covers the "no provider for account"
+// regression (#1674): an account present in the config but missing from the
+// provider map must get a provider built on demand instead of failing every
+// delete/archive for the rest of the daemon's lifetime.
+func TestDaemon_GetProviderCreatesOnDemand(t *testing.T) {
+	d := New(&config.Config{
+		Accounts: []config.Account{{
+			ID:              "acc1",
+			Email:           "user@example.com",
+			ServiceProvider: "gmail",
+			Protocol:        "imap",
+		}},
+	})
+
+	// Simulates a provider that failed to build when Run() called initProviders.
+	if len(d.providers) != 0 {
+		t.Fatalf("expected empty provider map, got %d", len(d.providers))
+	}
+
+	p, err := d.getProvider("acc1")
+	if err != nil {
+		t.Fatalf("getProvider: %v", err)
+	}
+	if p == nil {
+		t.Fatal("expected a provider")
+	}
+
+	// Second call must reuse the cached provider.
+	p2, err := d.getProvider("acc1")
+	if err != nil {
+		t.Fatalf("getProvider (cached): %v", err)
+	}
+	if p2 != p {
+		t.Error("expected the cached provider to be reused")
+	}
+}
+
+// The daemon never has the password, so once encryption is on it cannot read
+// the config or caches: it used to fail with JSON parse errors and keep going.
+func TestDaemon_StopsWhenDataIsEncrypted(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	if err := config.EnableSecureMode("correct horse battery", nil); err != nil {
+		t.Fatal(err)
+	}
+	// The vault is process-wide: leave no encryption behind for later tests.
+	t.Cleanup(func() { _ = config.DisableSecureMode(nil) })
+	config.ClearSessionKey()
+
+	d := New(&config.Config{})
+	if err := d.ReloadConfig(); !errors.Is(err, config.ErrLocked) {
+		t.Fatalf("ReloadConfig: err = %v, want ErrLocked", err)
+	}
+	select {
+	case <-d.shutdown:
+	default:
+		t.Fatal("daemon kept running after a reload found the data encrypted")
+	}
+
+	d = New(&config.Config{})
+	d.syncAllAccounts(context.Background())
+	select {
+	case <-d.shutdown:
+	default:
+		t.Fatal("daemon kept syncing with data it cannot decrypt")
+	}
+}
+
+// The daemon outlives the app, so an account added after it started must be
+// found when a queued email from it is sent, not rejected with "no account".
+func TestDaemon_GetAccountReloadsConfigWhenUnknown(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+
+	a := config.Account{ID: "a", Email: "a@example.com", ServiceProvider: "gmail", Protocol: "imap"}
+	b := config.Account{ID: "b", Email: "b@example.com", ServiceProvider: "gmail", Protocol: "imap"}
+	d := New(&config.Config{Accounts: []config.Account{a}})
+
+	if err := config.SaveConfig(&config.Config{Accounts: []config.Account{a, b}}); err != nil {
+		t.Fatal(err)
+	}
+
+	got := d.getAccount("b")
+	if got == nil || got.Email != b.Email {
+		t.Fatalf("getAccount(b) = %+v, want the account added on disk", got)
+	}
+	if d.getAccount("missing") != nil {
+		t.Error("getAccount(missing) should be nil")
+	}
+}
+
+// TestDaemon_NewMailForAGoneAccountDoesNotReload: IDLE keeps running for an
+// account deleted since the daemon started; its new mail must not reload the
+// settings every time.
+func TestDaemon_NewMailForAGoneAccountDoesNotReload(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	if err := config.SaveConfig(&config.Config{}); err != nil {
+		t.Fatal(err)
+	}
+	d := New(&config.Config{})
+	before := d.config
+	d.fetchAndCache("gone", "INBOX")
+	if d.config != before {
+		t.Fatal("new mail for an unknown account reloaded the settings")
+	}
+}
+
+// markProvider records every mark-read call it receives.
+type markProvider struct {
+	backend.Provider
+	calls  []string
+	uids   [][]uint32
+	budget []time.Duration
+}
+
+func (p *markProvider) record(ctx context.Context, call string, uids []uint32) error {
+	deadline, _ := ctx.Deadline()
+	p.calls = append(p.calls, call)
+	p.uids = append(p.uids, uids)
+	p.budget = append(p.budget, time.Until(deadline))
+	return nil
+}
+
+func (p *markProvider) MarkAsRead(ctx context.Context, _ string, uids []uint32) error {
+	return p.record(ctx, "read", uids)
+}
+
+func (p *markProvider) MarkAsUnread(ctx context.Context, _ string, uids []uint32) error {
+	return p.record(ctx, "unread", uids)
+}
+
+// TestMarkReadMakesOneProviderCall: a list of emails is one call (one
+// connection, one time limit), not one call per email.
+func TestMarkReadMakesOneProviderCall(t *testing.T) {
+	for _, read := range []bool{true, false} {
+		want := "unread"
+		if read {
+			want = "read"
+		}
+		t.Run(want, func(t *testing.T) {
+			d := New(&config.Config{Accounts: []config.Account{{ID: "a"}}})
+			p := &markProvider{}
+			d.providers["a"] = p
+			params, _ := json.Marshal(daemonrpc.MarkReadParams{AccountID: "a", Folder: "INBOX", UIDs: []uint32{1, 2, 3}, Read: read})
+			if _, err := d.handleMarkRead(context.Background(), nil, params); err != nil {
+				t.Fatal(err)
+			}
+			if len(p.calls) != 1 || p.calls[0] != want {
+				t.Fatalf("provider calls = %v, want one %q call", p.calls, want)
+			}
+			if !slices.Equal(p.uids[0], []uint32{1, 2, 3}) {
+				t.Errorf("uids = %v, want [1 2 3]", p.uids[0])
+			}
+			if p.budget[0] < mutateTimeout-time.Second {
+				t.Errorf("call started with %s of its time limit left", p.budget[0])
+			}
+		})
+	}
+}

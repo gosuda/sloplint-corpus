@@ -1,0 +1,137 @@
+// Copyright The OpenTelemetry Authors
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"unsafe"
+
+	"go.opentelemetry.io/ebpf-profiler/process"
+	"go.opentelemetry.io/ebpf-profiler/remotememory"
+	"go.opentelemetry.io/ebpf-profiler/support"
+)
+
+/*
+#define TESTING_COREDUMP
+#include <stdlib.h>
+#include "../../support/ebpf/types.h"
+#include "../../support/ebpf/extmaps.h"
+*/
+import "C"
+
+// stackDeltaMap is the equivalent of an inner map of exe_id_to_stack_deltas.
+type stackDeltaMap struct {
+	data       unsafe.Pointer
+	numEntries uint32
+}
+
+// ebpfContext is the context for EBPF code regarding the process it's unwinding.
+type ebpfContext struct {
+	// traceBuf holds the raw trace record for the process manager.
+	traceBuf []byte
+
+	// remotememory provides access to the target process memory space
+	remoteMemory remotememory.RemoteMemory
+
+	// PIDandTGID is the value for bpf_get_current_pid_tgid(), and is also the
+	// unique context ID passed from eBPF code to the helper functions written
+	// in Go to find the matching ebpfContext struct
+	PIDandTGID C.u64
+
+	// perCPURecord is the ebpf code PerCPURecord
+	perCPURecord unsafe.Pointer
+
+	// unwindInfoArray is the ebpf map unwind_info_array
+	unwindInfoArray unsafe.Pointer
+
+	// pidToPageMapping is the equivalent ebpf map implemented in Go. Special
+	// support is needed to handle the prefix lookup.
+	pidToPageMapping map[C.PIDPage]unsafe.Pointer
+
+	// exeIDToStackDeltaMaps is the equivalent ebpf map implemented in Go.
+	// Implemented separately to handle the nested map, and improve performance.
+	exeIDToStackDeltaMaps map[C.u64]stackDeltaMap
+
+	// maps is the generic ebpf map implementation and implements all the
+	// ebpf maps that do not need special handling (maps defined above)
+	maps map[unsafe.Pointer]map[any]unsafe.Pointer
+
+	// stackDeltaFileID is context variable for nested map lookups
+	stackDeltaFileID C.u64
+
+	// faultAddresses maps user-space addresses on which
+	// bpf_probe_read_user_with_test_fault should pretend the kernel could not
+	// read (returns -1) to a hit counter. The presence of a key (regardless of
+	// value) is what triggers the fault; the int value records how many times
+	// the helper visited that address during the unwind so tests can assert
+	// every injected fault actually exercised the code path under test.
+	faultAddresses map[uintptr]int
+}
+
+// ebpfContextMap is global mapping of EBPFContext id (PIDandTGID) to the actual data.
+// This is needed to have the ebpf helpers written in Go to get access to the EBPFContext
+// via given numeric ID (as Go pointers referring to memory with Go pointers cannot be
+// passed directly to the C code).
+var ebpfContextMap = map[C.u64]*ebpfContext{}
+
+// newEBPFContext creates new EBPF Context from given core dump image. The
+// faultAddresses map, if non-empty, instructs bpf_probe_read_user_with_test_fault
+// to return -1 for those addresses; the int value of each entry is incremented
+// each time the helper visits the address.
+func newEBPFContext(pr process.Process, faultAddresses map[uintptr]int) *ebpfContext {
+	pid := pr.PID()
+	ctx := &ebpfContext{
+		remoteMemory:          pr.GetRemoteMemory(),
+		PIDandTGID:            C.u64(pid) << 32,
+		pidToPageMapping:      make(map[C.PIDPage]unsafe.Pointer),
+		exeIDToStackDeltaMaps: make(map[C.u64]stackDeltaMap),
+		maps:                  make(map[unsafe.Pointer]map[any]unsafe.Pointer),
+		perCPURecord:          C.malloc(C.sizeof_PerCPURecord),
+		unwindInfoArray:       C.malloc(C.sizeof_UnwindInfo * C.ulong(support.UnwindInfoMaxEntries)),
+		faultAddresses:        faultAddresses,
+	}
+	ebpfContextMap[ctx.PIDandTGID] = ctx
+	return ctx
+}
+
+func (ec *ebpfContext) addMap(mapPtr unsafe.Pointer, key any, value []byte) {
+	innerMap, ok := ec.maps[mapPtr]
+	if !ok {
+		innerMap = make(map[any]unsafe.Pointer)
+		ec.maps[mapPtr] = innerMap
+	}
+	innerMap[key] = C.CBytes(value)
+}
+
+func (ec *ebpfContext) delMap(mapPtr unsafe.Pointer, key any) {
+	if innerMap, ok := ec.maps[mapPtr]; ok {
+		if value, ok2 := innerMap[key]; ok2 {
+			C.free(value)
+			delete(innerMap, key)
+		}
+	}
+}
+
+func (ec *ebpfContext) release() {
+	C.free(ec.perCPURecord)
+	C.free(ec.unwindInfoArray)
+
+	for pidPage, pageInfo := range ec.pidToPageMapping {
+		C.free(pageInfo)
+		delete(ec.pidToPageMapping, pidPage)
+	}
+
+	for fileID, deltas := range ec.exeIDToStackDeltaMaps {
+		C.free(deltas.data)
+		delete(ec.exeIDToStackDeltaMaps, fileID)
+	}
+
+	for mapName, innerMap := range ec.maps {
+		for _, value := range innerMap {
+			C.free(value)
+		}
+		delete(ec.maps, mapName)
+	}
+
+	delete(ebpfContextMap, ec.PIDandTGID)
+}

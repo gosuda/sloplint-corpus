@@ -1,0 +1,204 @@
+/*
+Copyright 2023 The Nuclio Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package common
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+
+	"github.com/mitchellh/go-homedir"
+	"github.com/nuclio/errors"
+	"github.com/nuclio/logger"
+	"k8s.io/api/core/v1"
+	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/clientcmd"
+	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
+)
+
+const (
+	// NuclioSelfNamespace is used to get the namespace in which Nuclio is running
+	NuclioSelfNamespace = "@nuclio.selfNamespace"
+)
+
+// invalidKubernetesNameCharPattern matches runs of characters not allowed in a DNS-1123 label.
+var invalidKubernetesNameCharPattern = regexp.MustCompile(`[^a-z0-9-]+`)
+
+// generateNameRandomSuffixLength is the random suffix the API server appends to GenerateName.
+const generateNameRandomSuffixLength = 5
+
+// SanitizeKubernetesName joins a trusted prefix (verbatim, error if invalid) with an untrusted value
+// (lowercased, runs of invalid chars replaced by "-"), capped at KubernetesDomainLevelMaxLength.
+// forGenerateName appends a "-" and reserves room for the API server's random suffix.
+func SanitizeKubernetesName(prefix, value string, forGenerateName bool) (string, error) {
+	if invalidKubernetesNameCharPattern.MatchString(prefix) || strings.HasPrefix(prefix, "-") {
+		return "", errors.Errorf("Prefix %q contains characters invalid in a Kubernetes name", prefix)
+	}
+
+	maxLength := KubernetesDomainLevelMaxLength
+	if forGenerateName {
+		maxLength -= generateNameRandomSuffixLength + 1
+	}
+	maxLength = max(maxLength-len(prefix), 0)
+
+	sanitizedValue := strings.Trim(invalidKubernetesNameCharPattern.ReplaceAllString(strings.ToLower(value), "-"), "-")
+	if len(sanitizedValue) > maxLength {
+		sanitizedValue = sanitizedValue[:maxLength]
+	}
+
+	// truncation or an empty value can leave a dangling "-"
+	name := strings.TrimRight(prefix+sanitizedValue, "-")
+	if forGenerateName {
+		name += "-"
+	}
+	return name, nil
+}
+
+func IsInKubernetesCluster() bool {
+	return len(os.Getenv("KUBERNETES_SERVICE_HOST")) != 0 && len(os.Getenv("KUBERNETES_SERVICE_PORT")) != 0
+}
+
+func GetClientConfig(kubeconfigPath string) (*rest.Config, error) {
+	if kubeconfigPath != "" {
+		return clientcmd.BuildConfigFromFlags("", kubeconfigPath)
+	}
+
+	return rest.InClusterConfig()
+}
+
+func GetKubeconfigPath(kubeconfigPath string) string {
+
+	// do we still not have a kubeconfig path?
+	if kubeconfigPath == "" {
+		return GetEnvOrDefaultString("KUBECONFIG", getKubeconfigFromHomeDir())
+	}
+	return kubeconfigPath
+}
+
+func GetKubeConfigClientCmdByKubeconfigPath(kubeconfigPath string) (*clientcmdapi.Config, error) {
+	configLoadRules := clientcmd.NewDefaultClientConfigLoadingRules()
+	configLoadRules.ExplicitPath = GetKubeconfigPath(kubeconfigPath)
+	clientCmd, err := configLoadRules.Load()
+	if err != nil {
+		return nil, errors.Wrap(err, "Failed to load kubeconfig")
+	}
+	return clientCmd, nil
+}
+
+// ResolveNamespace returns the namespace by the following order:
+// 1. If namespace is passed as an argument, use that
+// 2. If namespace is passed as an environment variable, use that
+// 3. Alternatively, use "this" namespace (where the pod is running)
+func ResolveNamespace(namespaceArgument string, defaultEnvVarKey string) string {
+	// if the namespace was passed in the arguments, use that
+	if namespaceArgument != "" {
+		return namespaceArgument
+	}
+
+	// if the namespace exists in env, use that, else, assume "this" namespace
+	return ResolveDefaultNamespace(GetEnvOrDefaultString(defaultEnvVarKey, NuclioSelfNamespace))
+}
+
+// ResolveDefaultNamespace returns the proper default resource namespace, given the current default namespace
+func ResolveDefaultNamespace(namespace string) string {
+
+	defaultNamespace := "default"
+	switch namespace {
+	case NuclioSelfNamespace:
+
+		// for k8s
+		if IsInKubernetesCluster() {
+			// get namespace from within the pod. if found, return that
+			if namespacePod, err := os.ReadFile("/var/run/secrets/kubernetes.io/serviceaccount/namespace"); err == nil {
+				return string(namespacePod)
+			}
+			return defaultNamespace
+		} else if RunningInContainer() {
+			// for local platform
+			return "nuclio"
+		}
+
+		// for development
+		return defaultNamespace
+	case "":
+		return defaultNamespace
+	default:
+		return namespace
+	}
+}
+
+func CompileListFunctionPodsLabelSelector(functionName string) string {
+	return fmt.Sprintf("%s=%s,%s!=true", NuclioResourceLabelKeyFunctionName, functionName, NuclioLabelKeyFunctionCronJobPod)
+}
+
+type KubernetesClientWarningHandler struct {
+	logger logger.Logger
+}
+
+func NewKubernetesClientWarningHandler(logger logger.Logger) *KubernetesClientWarningHandler {
+	return &KubernetesClientWarningHandler{
+		logger: logger,
+	}
+}
+
+// CompileStalePodsFieldSelector creates a field selector(string) for stale pods
+func CompileStalePodsFieldSelector() string {
+	var fieldSelectors []string
+
+	// filter out non-stale pods by their phase
+	nonStalePodPhases := []v1.PodPhase{v1.PodPending, v1.PodRunning}
+	for _, nonStalePodPhase := range nonStalePodPhases {
+		selector := fmt.Sprintf("status.phase!=%s", string(nonStalePodPhase))
+		fieldSelectors = append(fieldSelectors, selector)
+	}
+
+	return strings.Join(fieldSelectors, ",")
+}
+
+// HandleWarningHeader handles miscellaneous warning messages yielded by Kubernetes api server
+// e.g.: "autoscaling/v2beta1 HorizontalPodAutoscaler is deprecated in v1.22+, unavailable in v1.25+; use autoscaling/v2beta2 HorizontalPodAutoscaler"
+// Note: code is determined by the Kubernetes server
+func (kcl *KubernetesClientWarningHandler) HandleWarningHeader(code int, agent string, message string) {
+	if code != 299 || len(message) == 0 {
+		return
+	}
+
+	// special handling for deprecation warnings
+	if strings.Contains(message, "is deprecated") {
+		kcl.logger.WarnWith("Kubernetes deprecation alert", "message", message, "agent", agent)
+		return
+	}
+	kcl.logger.WarnWith(message, "agent", agent)
+}
+
+func getKubeconfigFromHomeDir() string {
+	homeDir, err := homedir.Dir()
+	if err != nil {
+		return ""
+	}
+
+	homeKubeConfigPath := filepath.Join(homeDir, ".kube", "config")
+
+	// if the file exists @ home, use it
+	if _, err := os.Stat(homeKubeConfigPath); err == nil {
+		return homeKubeConfigPath
+	}
+
+	return ""
+}

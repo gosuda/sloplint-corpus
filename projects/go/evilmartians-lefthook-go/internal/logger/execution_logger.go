@@ -1,0 +1,202 @@
+package logger
+
+import (
+	"fmt"
+	"image/color"
+	"io"
+	"os"
+	"strings"
+	"time"
+
+	"charm.land/lipgloss/v2"
+	"charm.land/lipgloss/v2/table"
+
+	"github.com/evilmartians/lefthook/v2/internal/version"
+)
+
+const (
+	separatorWidth  = 36
+	separatorMargin = 2
+	padding         = 1
+	FailureSign     = "✗"
+	SuccessSign     = "✓"
+	SkipSign        = "○"
+)
+
+var colorBorder color.Color = lipgloss.Color("#383838")
+
+// ExecutionLogger wraps the Logger but also provides additional methods for logging execution
+// with predefined style to simplify the caller side.
+type ExecutionLogger struct {
+	// Inherit all Logger methods
+	*Logger
+
+	// Control printing of execution sections
+	settings *ExecutionSettings
+}
+
+func (l *Logger) NewExecutionLogger(configs ...any) *ExecutionLogger {
+	settings := NewExecutionSettings()
+
+	for _, config := range configs {
+		switch c := config.(type) {
+		case bool:
+			if c {
+				settings.enable(executionFull)
+			}
+		case []any:
+			for _, option := range c {
+				name, ok := option.(string)
+				if !ok {
+					l.Warnf("Unknown output setting: %#v", option)
+					continue
+				}
+				if len(name) == 0 {
+					continue
+				}
+
+				setting, err := nameToSetting(name)
+				if err != nil {
+					l.Warn(err)
+					continue
+				}
+				settings.enable(setting)
+			}
+		case string:
+			names := strings.Split(c, ",")
+			for _, name := range names {
+				if len(name) == 0 {
+					continue
+				}
+
+				setting, err := nameToSetting(name)
+				if err != nil {
+					l.Warn(err)
+					break // fallthrough to default
+				}
+				settings.enable(setting)
+			}
+		default:
+			settings.enable(executionFull)
+		}
+	}
+
+	return &ExecutionLogger{
+		Logger:   l,
+		settings: settings,
+	}
+}
+
+func (el *ExecutionLogger) Enabled(setting ExecutionSetting) bool {
+	return el.settings.enabled(setting)
+}
+
+func (el *ExecutionLogger) LogSeparator() {
+	el.log(LevelInfo,
+		lipgloss.NewStyle().
+			Foreground(colorBorder).
+			Render(strings.Repeat("─", separatorWidth)),
+	)
+}
+
+func (el *ExecutionLogger) LogExecution(name string, err error, out io.Reader) {
+	if err == nil && !el.Enabled(LogExecution) {
+		return
+	}
+
+	var execLog string
+	var color Color
+	switch {
+	case err != nil:
+		execLog = el.Paint(ColorRed, fmt.Sprintf("%s › %s", name, err.Error()))
+		color = ColorRed
+	case !el.Enabled(LogExecutionInfo):
+		execLog = ""
+	default:
+		execLog = el.Paint(ColorCyan, name)
+		color = ColorCyan
+	}
+
+	if execLog != "" {
+		el.Print(
+			lipgloss.NewStyle().
+				BorderStyle(lipgloss.NormalBorder()).
+				BorderLeft(true).
+				BorderForeground(el.Logger.colors.get(color)).
+				PaddingLeft(padding).
+				Render(execLog),
+		)
+	}
+
+	if err == nil && !el.Enabled(LogExecutionOutput) {
+		return
+	}
+
+	if out != nil {
+		el.Print(out)
+	}
+}
+
+func (el *ExecutionLogger) LogSetup(r io.Reader) {
+	go func() {
+		if !el.Enabled(LogSetup) {
+			_, _ = io.Copy(io.Discard, r)
+			return
+		}
+
+		el.Print(
+			lipgloss.NewStyle().
+				BorderStyle(lipgloss.NormalBorder()).
+				BorderLeft(true).
+				BorderForeground(el.Logger.colors.get(ColorYellow)).
+				PaddingLeft(padding).
+				Render(el.Paint(ColorYellow, "setup › ")),
+		)
+
+		_, _ = io.Copy(os.Stdout, r)
+	}()
+}
+
+func (el *ExecutionLogger) LogMeta(hookName string) {
+	el.Info(
+		"lefthook",
+		el.Paint(ColorGray, fmt.Sprintf(" v%s", version.Version(false))),
+		el.Paint(ColorGray, " · "),
+		hookName,
+	)
+}
+
+func (el *ExecutionLogger) AddResult(t *table.Table, indent int, sign, name string, duration time.Duration, extra string) {
+	var result strings.Builder
+
+	result.WriteString("  ")
+	result.WriteString(strings.Repeat("  ", indent))
+	result.WriteString(sign)
+	result.WriteString(" ")
+	result.WriteString(name)
+
+	var meta strings.Builder
+
+	if duration > 0 {
+		meta.WriteString(" · ")
+		meta.WriteString(el.Paint(ColorGray, PrintableDuration(duration)))
+	}
+
+	if len(extra) > 0 {
+		meta.WriteString(" · ")
+		meta.WriteString(extra)
+	}
+
+	t.Row(result.String(), meta.String())
+}
+
+func PrintableDuration(duration time.Duration) string {
+	switch {
+	case duration < 1_000_000: //nolint:mnd
+		return "<1ms"
+	case duration > 1_000_000 && duration < 1000_000_000:
+		return fmt.Sprintf("%dms", duration.Milliseconds())
+	default:
+		return fmt.Sprintf("%.2fs", duration.Seconds())
+	}
+}

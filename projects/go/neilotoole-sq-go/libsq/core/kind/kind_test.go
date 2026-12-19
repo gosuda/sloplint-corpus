@@ -1,0 +1,346 @@
+package kind_test
+
+import (
+	stdj "encoding/json"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/shopspring/decimal"
+	"github.com/stretchr/testify/require"
+
+	"github.com/neilotoole/sq/libsq/core/kind"
+	"github.com/neilotoole/sq/libsq/core/uuidz"
+	"github.com/neilotoole/sq/testh/tu"
+)
+
+func TestKind(t *testing.T) {
+	testCases := map[kind.Kind]string{
+		kind.Unknown:  "unknown",
+		kind.Null:     "null",
+		kind.Text:     "text",
+		kind.Int:      "int",
+		kind.Float:    "float",
+		kind.Decimal:  "decimal",
+		kind.Bool:     "bool",
+		kind.Datetime: "datetime",
+		kind.Date:     "date",
+		kind.Time:     "time",
+		kind.Bytes:    "bytes",
+		kind.UUID:     "uuid",
+	}
+
+	for knd, testText := range testCases {
+		t.Run(knd.String(), func(t *testing.T) {
+			gotBytes, err := knd.MarshalText()
+			require.NoError(t, err)
+			require.Equal(t, testText, string(gotBytes))
+
+			gotString := knd.String()
+			require.Equal(t, testText, gotString)
+
+			gotJSON, err := knd.MarshalJSON()
+			require.NoError(t, err)
+			require.Equal(t, `"`+testText+`"`, string(gotJSON))
+
+			var dt2 kind.Kind
+			require.NoError(t, dt2.UnmarshalText([]byte(testText)))
+			require.True(t, knd == dt2)
+		})
+	}
+
+	var uk kind.Kind
+	require.NoError(t, uk.UnmarshalText([]byte("UUID")))
+	require.Equal(t, kind.UUID, uk)
+
+	d := kind.Kind(666)
+	bytes, err := d.MarshalText()
+	require.Error(t, err)
+	require.Nil(t, bytes)
+
+	bytes, err = d.MarshalJSON()
+	require.Error(t, err)
+	require.Nil(t, bytes)
+
+	d = kind.Bytes // pick any valid type
+	require.Error(t, d.UnmarshalText([]byte("invalid_text")))
+	require.Equal(t, kind.Bytes, d, "d should not be mutated on UnmarshalText err")
+}
+
+const (
+	fixtTime1           = "00:00:00"
+	fixtTime2           = "08:30:05"
+	fixtTime3           = "15:30"
+	fixtTime4           = "7:15PM"
+	fixtTime5           = "7:15 PM"
+	fixtTime6           = "7:15pm"
+	fixtTime7           = "7:15 pm"
+	fixtDate1           = "1970-01-01"
+	fixtDate2           = "1989-11-09"
+	fixtDate3           = "02 Jan 2006"
+	fixtDate4           = "2006/01/02"
+	fixtDate5           = "01-02-2006"
+	fixtDate6           = "02-Jan-2006"
+	fixtDate7           = "Jan 2, 2006"
+	fixtDate8           = "Jan 20, 2006"
+	fixtDateExcelLong   = "Wednesday, March 1, 2023"
+	fixtDatetime1       = "1970-01-01T00:00:00Z" // RFC3339Nano
+	fixtDatetime2       = "1989-11-09T00:00:00Z"
+	fixtDatetimeAnsic   = "Mon Jan 2 15:04:05 2006"
+	fixtDatetimeUnix    = "Mon Jan 2 15:04:05 MST 2006"
+	fixtDatetimeRFC3339 = "2002-10-02T10:00:00-05:00"
+	// fixtDatetimeMicro is space-separated with fractional seconds. The detector
+	// matches it via the existing DateHourMinuteSecond layout
+	// ("2006-01-02 15:04:05"): Go's time.Parse accepts a trailing fractional
+	// second even when the layout omits one, so no dedicated fractional layout
+	// is needed. Adding an optional-fractional layout to datetimeFormats would
+	// also break TestDetectKindDatetime's per-layout round-trip.
+	fixtDatetimeMicro = "2024-01-15 12:34:56.123456"
+
+	fixtUUIDLower1 = "01234567-89ab-cdef-0123-456789abcdef"
+	fixtUUIDLower2 = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"
+	// fixtUUIDUpper is uppercase, and its hex digits differ from each other,
+	// so a munge func that doesn't lowercase every digit is caught.
+	fixtUUIDUpper  = "F47AC10B-58CC-4372-A567-0E02B2C3D479"
+	fixtUUIDMixed  = "f47Ac10b-58cC-4372-a567-0E02b2c3D479"
+	fixtUUIDBraced = "{01234567-89ab-cdef-0123-456789abcdef}"
+	fixtUUIDHex32  = "0123456789abcdef0123456789abcdef"
+)
+
+func TestDetector(t *testing.T) {
+	testCases := []struct {
+		in        []any
+		want      kind.Kind
+		wantMunge bool
+		wantErr   bool
+	}{
+		{in: nil, want: kind.Null},
+		{in: []any{}, want: kind.Null},
+		{in: []any{""}, want: kind.Text},
+		{in: []any{nil}, want: kind.Null},
+		{in: []any{nil, ""}, want: kind.Text},
+		{in: []any{int(1), int8(8), int16(16), int32(32), int64(64)}, want: kind.Int},
+		{in: []any{1, "2", "3"}, want: kind.Int},
+		{in: []any{"99999999999999999999999999999999999999999999999999999999"}, want: kind.Decimal},
+		{in: []any{"99999999999999999999999999999999999999999999999999999999xxx"}, want: kind.Text},
+		{in: []any{1, "2", stdj.Number("1000")}, want: kind.Decimal},
+		{in: []any{1.0, "2.0"}, want: kind.Decimal},
+		{in: []any{1, float64(2.0), float32(7.7), int32(3)}, want: kind.Float},
+		{in: []any{nil, nil, nil}, want: kind.Null},
+		{in: []any{"1.0", "2.0", "3.0", "4", nil, int64(6)}, want: kind.Decimal},
+		{in: []any{decimal.New(100, -2)}, want: kind.Decimal},
+		{in: []any{decimal.New(100, -2), int64(3), float64(1.3)}, want: kind.Decimal},
+		{in: []any{true, false, nil, "true", "false", "yes", "no", ""}, want: kind.Bool, wantMunge: true},
+		{in: []any{"yes", "no", "on", "OFF"}, want: kind.Bool, wantMunge: true},
+		{in: []any{"0", "1"}, want: kind.Int},
+		{in: []any{"0", "1.0"}, want: kind.Decimal},
+		{in: []any{"1.e+0"}, want: kind.Float},
+		// The number parsers accept these, but a column of a number kind
+		// couldn't be read back.
+		{in: []any{"1.5", "Inf"}, want: kind.Text},
+		{in: []any{"1.5e3", "-inf"}, want: kind.Text},
+		{in: []any{"1", "+Infinity"}, want: kind.Text},
+		{in: []any{"1.5", "NaN"}, want: kind.Text},
+		{in: []any{"1", "1p2"}, want: kind.Text},
+		{in: []any{"1.5", "0x1p2"}, want: kind.Text},
+		{in: []any{"1.5e3", "0x1p-2"}, want: kind.Text},
+		{in: []any{"1e3", "1_000e2"}, want: kind.Text},
+		{in: []any{"1_000"}, want: kind.Text},
+		// The plain forms that SQLite stores as numbers.
+		{in: []any{"+3", "-4"}, want: kind.Int},
+		{in: []any{".5", "5."}, want: kind.Decimal},
+		{in: []any{"1E5", "2.5e-3"}, want: kind.Float},
+		{in: []any{"1", " 2"}, want: kind.Text},
+		{in: []any{"1", "1e"}, want: kind.Text},
+		// SQLite stores a number beyond the range of a float64 as infinity.
+		{in: []any{"1", strings.Repeat("9", 309)}, want: kind.Text},
+		{in: []any{"1.5", "-" + strings.Repeat("9", 309) + ".5"}, want: kind.Text},
+		{in: []any{"1", strings.Repeat("9", 308)}, want: kind.Decimal},
+		{in: []any{"0", "1.e+0"}, want: kind.Float},
+		{in: []any{"1.0", "1.e+0"}, want: kind.Float},
+		{in: []any{"0", "1.0", "1.e+0"}, want: kind.Float},
+		{in: []any{fixtTime1, nil, ""}, want: kind.Time, wantMunge: true},
+		{in: []any{fixtTime2}, want: kind.Time, wantMunge: true},
+		{in: []any{fixtTime3}, want: kind.Time, wantMunge: true},
+		{in: []any{fixtTime4}, want: kind.Time, wantMunge: true},
+		{in: []any{fixtTime5}, want: kind.Time, wantMunge: true},
+		{in: []any{fixtTime6}, want: kind.Time, wantMunge: true},
+		{in: []any{fixtTime7}, want: kind.Time, wantMunge: true},
+		{in: []any{fixtDate1, nil, ""}, want: kind.Date, wantMunge: true},
+		{in: []any{fixtDate2}, want: kind.Date, wantMunge: true},
+		{in: []any{fixtDate3}, want: kind.Date, wantMunge: true},
+		{in: []any{fixtDate4}, want: kind.Date, wantMunge: true},
+		{in: []any{fixtDate5}, want: kind.Date, wantMunge: true},
+		{in: []any{fixtDate6}, want: kind.Date, wantMunge: true},
+		{in: []any{fixtDate7}, want: kind.Date, wantMunge: true},
+		{in: []any{fixtDate8}, want: kind.Date, wantMunge: true},
+		{in: []any{fixtDateExcelLong}, want: kind.Date, wantMunge: true},
+		{in: []any{"2025-01-01", "2025-02-03"}, want: kind.Date, wantMunge: true},
+		// No one layout parses both values, so a Date munge func would fail
+		// on one of them.
+		{in: []any{"2025-01-01", "2025/01/02"}, want: kind.Text},
+		{in: []any{"2025/01/02", "2025-01-01", "unknown"}, want: kind.Text},
+		{in: []any{"10:30", "10:30:00"}, want: kind.Text},
+		{in: []any{fixtDatetime1, fixtDatetimeAnsic}, want: kind.Text},
+		{in: []any{fixtDatetime1, nil, ""}, want: kind.Datetime, wantMunge: true},
+		{in: []any{fixtDatetime2}, want: kind.Datetime, wantMunge: true},
+		{in: []any{fixtDatetimeAnsic}, want: kind.Datetime, wantMunge: true},
+		{in: []any{fixtDatetimeUnix}, want: kind.Datetime, wantMunge: true},
+		{in: []any{time.RubyDate}, want: kind.Datetime, wantMunge: true},
+		{in: []any{time.RFC822}, want: kind.Datetime, wantMunge: true},
+		{in: []any{time.RFC822Z}, want: kind.Datetime, wantMunge: true},
+		{in: []any{time.RFC850}, want: kind.Datetime, wantMunge: true},
+		{in: []any{time.RFC1123}, want: kind.Datetime, wantMunge: true},
+		{in: []any{time.RFC1123Z}, want: kind.Datetime, wantMunge: true},
+		{in: []any{fixtDatetimeRFC3339}, want: kind.Datetime, wantMunge: true},
+		{in: []any{fixtDatetimeMicro}, want: kind.Datetime, wantMunge: true},
+		{in: []any{fixtUUIDLower1, fixtUUIDLower2}, want: kind.UUID, wantMunge: true},
+		{in: []any{fixtUUIDUpper, "A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11"}, want: kind.UUID, wantMunge: true},
+		{in: []any{fixtUUIDLower1, fixtUUIDUpper, fixtUUIDMixed}, want: kind.UUID, wantMunge: true},
+		{in: []any{fixtUUIDLower1, "", nil, fixtUUIDUpper}, want: kind.UUID, wantMunge: true},
+		{in: []any{uuidz.Nil}, want: kind.UUID, wantMunge: true},
+		{in: []any{uuidz.Nil, uuidz.Nil}, want: kind.UUID, wantMunge: true},
+		{in: []any{fixtUUIDLower1, "hello", fixtUUIDUpper}, want: kind.Text},
+		{in: []any{fixtUUIDLower1, int64(7)}, want: kind.Text},
+		{in: []any{int64(7), fixtUUIDLower1}, want: kind.Text},
+		{in: []any{fixtUUIDLower1, true}, want: kind.Text},
+		{in: []any{fixtUUIDLower1, 1.5}, want: kind.Text},
+		{in: []any{fixtUUIDBraced}, want: kind.Text},
+		{in: []any{fixtUUIDLower1, fixtUUIDBraced}, want: kind.Text},
+		{in: []any{fixtUUIDHex32}, want: kind.Text},
+		{in: []any{"urn:uuid:" + fixtUUIDLower1}, want: kind.Text},
+	}
+
+	for i, tc := range testCases {
+		t.Run(tu.Name(i, tc.in), func(t *testing.T) {
+			kd := kind.NewDetector()
+
+			for _, val := range tc.in {
+				kd.Sample(val)
+			}
+
+			gotKind, gotMungeFn, gotErr := kd.Detect()
+			if tc.wantErr {
+				require.Error(t, gotErr)
+				return
+			}
+
+			require.Equal(t, tc.want.String(), gotKind.String())
+
+			if !tc.wantMunge {
+				require.Nil(t, gotMungeFn)
+			} else {
+				require.NotNil(t, gotMungeFn)
+				for _, val := range tc.in {
+					_, err := gotMungeFn(val)
+					require.NoError(t, err)
+				}
+			}
+		})
+	}
+}
+
+// TestDetector_BoolMunge verifies that the Bool munge func converts each
+// spelling that the detector accepts as a bool, such as "yes", to one that
+// a database driver accepts, and leaves other values as they are.
+func TestDetector_BoolMunge(t *testing.T) {
+	d := kind.NewDetector()
+	for _, v := range []any{"yes", "no", "true", "F", ""} {
+		d.Sample(v)
+	}
+
+	k, mungeFn, err := d.Detect()
+	require.NoError(t, err)
+	require.Equal(t, kind.Bool, k)
+	require.NotNil(t, mungeFn)
+
+	testCases := []struct {
+		in   any
+		want any
+	}{
+		{in: "yes", want: "true"},
+		{in: "No", want: "false"},
+		{in: "on", want: "true"},
+		{in: "OFF", want: "false"},
+		{in: "true", want: "true"},
+		{in: "F", want: "F"},
+		{in: "1", want: "1"},
+		{in: "", want: ""},
+		{in: nil, want: nil},
+		{in: true, want: true},
+	}
+	for _, tc := range testCases {
+		got, err := mungeFn(tc.in)
+		require.NoError(t, err, "%v", tc.in)
+		require.Equal(t, tc.want, got, "%v", tc.in)
+	}
+
+	_, err = mungeFn("maybe")
+	require.Error(t, err)
+}
+
+// TestDetector_UUID checks the munge func returned for a column of UUIDs:
+// values come out lowercase, empty becomes nil, and a value that isn't a
+// UUID is an error.
+func TestDetector_UUID(t *testing.T) {
+	kd := kind.NewDetector()
+	for _, v := range []any{fixtUUIDUpper, "", nil, fixtUUIDMixed, fixtUUIDLower1} {
+		kd.Sample(v)
+	}
+
+	gotKind, mungeFn, err := kd.Detect()
+	require.NoError(t, err)
+	require.Equal(t, kind.UUID, gotKind)
+	require.NotNil(t, mungeFn)
+
+	got, err := mungeFn(fixtUUIDUpper)
+	require.NoError(t, err)
+	require.Equal(t, "f47ac10b-58cc-4372-a567-0e02b2c3d479", got)
+
+	got, err = mungeFn(fixtUUIDMixed)
+	require.NoError(t, err)
+	require.Equal(t, "f47ac10b-58cc-4372-a567-0e02b2c3d479", got)
+
+	got, err = mungeFn(fixtUUIDLower1)
+	require.NoError(t, err)
+	require.Equal(t, fixtUUIDLower1, got)
+
+	got, err = mungeFn("")
+	require.NoError(t, err)
+	require.Nil(t, got)
+
+	got, err = mungeFn(nil)
+	require.NoError(t, err)
+	require.Nil(t, got)
+
+	for _, bad := range []any{"hello", fixtUUIDBraced, fixtUUIDHex32, int64(1)} {
+		got, err = mungeFn(bad)
+		require.Error(t, err, "%v", bad)
+		require.Nil(t, got)
+	}
+}
+
+// TestDetector_UUIDNoOtherKind pins that a valid UUID fails every other
+// kind's parse (int, float, decimal, bool, time, date, datetime): a single
+// UUID sample leaves UUID as the sole candidate, so Detect needs no
+// tie-break.
+func TestDetector_UUIDNoOtherKind(t *testing.T) {
+	testCases := []string{
+		uuidz.Nil,
+		"00000000-0000-0000-0000-000000000001",
+		"12345678-1234-1234-1234-123456789012",
+		fixtUUIDLower1,
+		fixtUUIDUpper,
+	}
+
+	for _, s := range testCases {
+		t.Run(s, func(t *testing.T) {
+			kd := kind.NewDetector()
+			kd.Sample(s)
+			gotKind, gotMungeFn, err := kd.Detect()
+			require.NoError(t, err)
+			require.Equal(t, kind.UUID, gotKind)
+			require.NotNil(t, gotMungeFn)
+		})
+	}
+}

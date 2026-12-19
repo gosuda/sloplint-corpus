@@ -1,0 +1,37 @@
+package teams
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestSyncStateRoundTrip(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	s := NewSyncState()
+	s.SetChatCursor("19:abc@thread.v2", "2026-01-01T00:00:00Z")
+	s.SetChannelDelta("team1/chanA", "https://graph/delta?token=xyz")
+
+	blob, err := s.Marshal()
+	require.NoError(err)
+
+	got, err := LoadSyncState(blob)
+	require.NoError(err)
+	assert.Equal("2026-01-01T00:00:00Z", got.ChatCursor("19:abc@thread.v2"))
+	assert.Equal("https://graph/delta?token=xyz", got.ChannelDelta("team1/chanA"))
+	assert.Empty(got.ChatCursor("unknown"))
+}
+
+func TestLoadSyncStateEmpty(t *testing.T) {
+	got, err := LoadSyncState("")
+	require.NoError(t, err)
+	assert.Empty(t, got.ChatCursor("anything"))
+	assert.Empty(t, got.ChannelDelta("anything"))
+}
+
+func TestLoadSyncStateInvalid(t *testing.T) {
+	_, err := LoadSyncState("{not json")
+	require.Error(t, err)
+}

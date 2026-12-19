@@ -1,0 +1,240 @@
+package cmd
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"go.kenn.io/msgvault/internal/circleback"
+	"go.kenn.io/msgvault/internal/config"
+	"go.kenn.io/msgvault/internal/testutil"
+)
+
+type probeToolCall struct {
+	name string
+	args map[string]any
+}
+
+type fakeCirclebackProbeSession struct {
+	tools  []circleback.ToolInfo
+	result json.RawMessage
+	calls  []probeToolCall
+}
+
+func (f *fakeCirclebackProbeSession) ToolInventory(context.Context) ([]circleback.ToolInfo, error) {
+	return f.tools, nil
+}
+
+func (f *fakeCirclebackProbeSession) CallToolJSON(_ context.Context, name string, args map[string]any) (json.RawMessage, error) {
+	f.calls = append(f.calls, probeToolCall{name: name, args: args})
+	return f.result, nil
+}
+
+func TestProbeCircleback_OfficialArgumentsAndSchemas(t *testing.T) {
+	assert := assert.New(t)
+	require := require.New(t)
+	session := &fakeCirclebackProbeSession{
+		tools: []circleback.ToolInfo{
+			{
+				Name:        "SearchMeetings",
+				Description: "Search meeting metadata",
+				InputSchema: json.RawMessage(`{
+					"type":"object",
+					"properties":{"intent":{"type":"string"},"pageIndex":{"type":"integer"}},
+					"required":["intent","pageIndex"],
+					"additionalProperties":false
+				}`),
+			},
+		},
+		result: json.RawMessage(`{"meetings":[]}`),
+	}
+	var out bytes.Buffer
+
+	err := runCirclebackProbe(t.Context(), &out, session)
+
+	require.NoError(err)
+	require.Len(session.calls, 1, "probe must make exactly one sample call")
+	call := session.calls[0]
+	assert.Equal("SearchMeetings", call.name)
+	assert.NotEmpty(call.args["intent"])
+	assert.EqualValues(0, call.args["pageIndex"], "the probe must request the first zero-based page")
+	assert.NotContains(call.args, "limit")
+	assert.NotContains(call.args, "startDate")
+	assert.NotContains(call.args, "endDate")
+	assert.Contains(out.String(), "SearchMeetings")
+	assert.Contains(out.String(), "Search meeting metadata")
+	assert.Contains(out.String(), `"additionalProperties": false`)
+	assert.Contains(out.String(), `"pageIndex"`)
+	assert.Contains(out.String(), `{"meetings":[]}`)
+}
+
+func TestCirclebackSummaryReportsMaintenanceItems(t *testing.T) {
+	assert := assert.New(t)
+	var out bytes.Buffer
+
+	writeCirclebackSummary(&out, &circleback.ImportSummary{
+		MeetingsProcessed:  7,
+		MeetingsAdded:      3,
+		MaintenanceRetries: 2,
+	})
+
+	assert.Contains(out.String(), "Meetings processed: 7")
+	assert.Contains(out.String(), "Maintenance items: 2")
+	assert.NotContains(out.String(), "Transcript retries")
+	assert.Contains(out.String(), "outside --limit")
+}
+
+func TestFinishScheduledCirclebackImportUsesDetachedRefreshContext(t *testing.T) {
+	hardErr := errors.New("scheduled provider failed")
+	tests := []struct {
+		name      string
+		importErr error
+		cancelNow bool
+		wantError error
+	}{
+		{name: "clean import", cancelNow: false},
+		{name: "hard-error partial import", importErr: hardErr, wantError: hardErr},
+		{name: "canceled partial import", importErr: context.Canceled, cancelNow: true, wantError: context.Canceled},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert := assert.New(t)
+			require := require.New(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if tc.cancelNow {
+				cancel()
+			}
+			refreshes := 0
+			var refreshContextErr error
+
+			run := meetingSyncRun{
+				provider: "circleback", identifier: "work", writes: 1,
+				err: tc.importErr, canceled: circlebackCanceled(ctx, tc.importErr),
+			}
+			err := run.finishScheduled(ctx, "circleback:work",
+				func(refreshCtx context.Context, identifier string) error {
+					refreshes++
+					cancel()
+					refreshContextErr = refreshCtx.Err()
+					assert.Equal("circleback:work", identifier)
+					return nil
+				},
+			)
+
+			if tc.wantError != nil {
+				require.ErrorIs(err, tc.wantError)
+			} else {
+				require.NoError(err)
+			}
+			assert.Equal(1, refreshes)
+			assert.NoError(refreshContextErr, "scheduled cache refresh must outlive cancellation of the sync context")
+		})
+	}
+}
+
+func TestFinishScheduledCirclebackImportReturnsRefreshError(t *testing.T) {
+	importErr := errors.New("provider failed")
+	refreshErr := errors.New("refresh failed")
+
+	run := meetingSyncRun{provider: "circleback", identifier: "work", writes: 1, err: importErr}
+	err := run.finishScheduled(t.Context(), "circleback:work",
+		func(context.Context, string) error { return refreshErr })
+
+	require.ErrorIs(t, err, importErr)
+	require.ErrorIs(t, err, refreshErr)
+}
+
+func TestConfiguredCirclebackMissingRegisteredSourceStopsBeforeConnect(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	st := testutil.NewTestStore(t)
+	ctx, cancel := context.WithCancel(testInvocationContext(
+		t.Context(),
+		config.NewDefaultConfig(),
+		invocationOptions{},
+	))
+	cancel()
+
+	err := runConfiguredCirclebackSync(ctx, st, config.CirclebackSource{
+		Identifier: "work", AccountEmail: "user-a@example.com",
+	})
+
+	require.Error(err)
+	assert.Contains(err.Error(), "run msgvault add-circleback work")
+	sources, listErr := st.ListSources(circleback.SourceType)
+	require.NoError(listErr)
+	assert.Empty(sources, "scheduled sync must not create an unregistered source")
+}
+
+func TestAddCirclebackIdentityConfirmsPrimaryWhenAliasExists(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	st := testutil.NewTestStore(t)
+	source, err := st.GetOrCreateSource(sourceTypeCircleback, "work")
+	require.NoError(err)
+	require.NoError(st.AddAccountIdentity(source.ID, "user-b@example.com", "manual"))
+	var out bytes.Buffer
+
+	registered, err := registerMeetingSource(&out, st, sourceTypeCircleback, "work", " User-Z@Example.COM ")
+
+	require.NoError(err)
+	assert.Equal(source.ID, registered.ID)
+	identities, err := st.ListAccountIdentities(source.ID)
+	require.NoError(err)
+	require.Len(identities, 2)
+	assert.Equal("user-b@example.com", identities[0].Address)
+	assert.Equal("user-z@example.com", identities[1].Address)
+	assert.Contains(out.String(), "Confirmed identity user-z@example.com")
+	assert.Contains(out.String(), "sync-circleback work --full")
+	assert.Nil(newAddCirclebackLocalCmd().Flags().Lookup("no-default-identity"),
+		"meeting identity confirmation is mandatory")
+}
+
+func TestAddCirclebackConfiguredRemoteRejectsHostLocalOAuthBeforeProxy(t *testing.T) {
+	cfg := testConfigValue()
+
+	require := require.New(t)
+	assert := assert.New(t)
+	server, requests := newDaemonCLIRunnerTestServer(t, nil, `{"type":"complete"}`)
+	testCtx := configureRemoteDaemonForTest(t, server.URL)
+	_ = testCtx
+	cfg.Circleback = []config.CirclebackSource{{
+		Identifier:   "work",
+		AccountEmail: "user-a@example.com",
+	}}
+	cmd := newAddCirclebackCmd()
+	cmd.SetContext(testCtx)
+	cmd.SetArgs([]string{"work"})
+
+	err := cmd.Execute()
+
+	require.Error(err)
+	assert.Contains(err.Error(), "localhost OAuth callback")
+	assert.Contains(err.Error(), "daemon host")
+	assert.Contains(err.Error(), "--local")
+	assert.Zero(int(requests.Load()), "routing error must happen before any daemon proxy request")
+}
+
+func TestAddCirclebackLocalOverrideAllowsHostLocalOAuth(t *testing.T) {
+	cfg := testConfigValue()
+	useLocal := false
+
+	savedCfg, savedUseLocal := cfg, useLocal
+	t.Cleanup(func() {
+		cfg = savedCfg
+		useLocal = savedUseLocal
+	})
+	cfg = &config.Config{Remote: config.RemoteConfig{URL: "https://remote.example.com"}}
+	testCtx := testInvocationContext(t.Context(), cfg, invocationOptions{})
+	_ = testCtx
+	useLocal = true
+	invocationFromContext(testCtx).options.useLocal = true
+
+	require.NoError(t, validateAddCirclebackOAuthRouting(invocationFromContext(testCtx)))
+}

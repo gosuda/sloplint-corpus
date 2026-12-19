@@ -1,0 +1,198 @@
+// Copyright 2021 Chaos Mesh Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+
+package main
+
+import (
+	"flag"
+	stdlog "log"
+	"net/http"
+	_ "net/http/pprof"
+	"os"
+
+	fxlogr "github.com/chaos-mesh/fx-logr"
+	"github.com/go-logr/logr"
+	"go.uber.org/fx"
+	"k8s.io/apimachinery/pkg/runtime"
+	authorizationv1 "k8s.io/client-go/kubernetes/typed/authorization/v1"
+	_ "k8s.io/client-go/plugin/pkg/client/auth/gcp"
+	ctrl "sigs.k8s.io/controller-runtime"
+	controllermetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
+	"sigs.k8s.io/controller-runtime/pkg/webhook"
+
+	"github.com/chaos-mesh/chaos-mesh/api/v1alpha1"
+	"github.com/chaos-mesh/chaos-mesh/cmd/chaos-controller-manager/provider"
+	"github.com/chaos-mesh/chaos-mesh/controllers"
+	ccfg "github.com/chaos-mesh/chaos-mesh/controllers/config"
+	"github.com/chaos-mesh/chaos-mesh/controllers/types"
+	"github.com/chaos-mesh/chaos-mesh/controllers/utils/chaosdaemon"
+	grpcUtils "github.com/chaos-mesh/chaos-mesh/pkg/grpc"
+	"github.com/chaos-mesh/chaos-mesh/pkg/log"
+	"github.com/chaos-mesh/chaos-mesh/pkg/metrics"
+	"github.com/chaos-mesh/chaos-mesh/pkg/selector"
+	"github.com/chaos-mesh/chaos-mesh/pkg/version"
+	apiWebhook "github.com/chaos-mesh/chaos-mesh/pkg/webhook"
+)
+
+var (
+	printVersion bool
+
+	// TODO: create the logger through dependency injection
+	setupLog = ctrl.Log.WithName("setup")
+)
+
+func parseFlags() {
+	flag.BoolVar(&printVersion, "version", false, "print version information and exit")
+	flag.Parse()
+}
+
+func main() {
+	parseFlags()
+	version.PrintVersionInfo("Controller manager")
+	if printVersion {
+		os.Exit(0)
+	}
+
+	rootLogger, err := log.NewDefaultZapLogger()
+	if err != nil {
+		stdlog.Fatal("failed to create root logger", err)
+	}
+	log.ReplaceGlobals(rootLogger)
+	ctrl.SetLogger(rootLogger)
+	fxLogger := rootLogger.WithName("fx")
+
+	// set RPCTimeout config
+	grpcUtils.RPCTimeout = ccfg.ControllerCfg.RPCTimeout
+	var mgr ctrl.Manager
+	app := fx.New(
+		fx.WithLogger(fxlogr.WithLogr(&fxLogger)),
+		fx.Supply(controllermetrics.Registry),
+		fx.Supply(rootLogger),
+		fx.Provide(metrics.NewChaosControllerManagerMetricsCollector),
+		fx.Options(
+			provider.Module,
+			controllers.Module,
+			selector.Module,
+			types.ChaosObjects,
+			types.WebhookObjects,
+		),
+		fx.Invoke(registerWebhooks),
+		fx.Populate(&mgr),
+	)
+
+	// Fx assembles the dependencies. The manager owns signal handling and shutdown.
+	if err := app.Err(); err != nil {
+		setupLog.Error(err, "unable to initialize controller manager")
+		os.Exit(1)
+	}
+
+	setupLog.Info("Starting manager")
+	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
+		setupLog.Error(err, "unable to start manager")
+		os.Exit(1)
+	}
+}
+
+// RunParams supplies the manager and its webhook dependencies.
+type RunParams struct {
+	fx.In
+	// Mgr is the controller-runtime Manager to register controllers and webhooks to.
+	Mgr ctrl.Manager
+	// Logger is the root logger used in the application.
+	Logger logr.Logger
+	// AuthCli is the typed kubernetes authorization client. Required for the authentication webhooks.
+	AuthCli *authorizationv1.AuthorizationV1Client
+	// DaemonClientBuilder is the builder/factory for creating chaos daemon clients.
+	DaemonClientBuilder *chaosdaemon.ClientBuilder
+	// MetricsCollector collects metrics for observability.
+	MetricsCollector *metrics.ChaosControllerManagerMetricsCollector
+
+	// Objs collects all the kinds of chaos custom resource objects that would be handled by the controller/reconciler.
+	Objs []types.Object `group:"objs"`
+	// WebhookObjs collects all the kinds of chaos custom resource objects that would be handled by the validation and mutation webhooks.
+	WebhookObjs []types.WebhookObject `group:"webhookObjs"`
+}
+
+func registerWebhooks(params RunParams) error {
+	mgr := params.Mgr
+	authCli := params.AuthCli
+
+	var err error
+	for _, obj := range params.Objs {
+		if !ccfg.ShouldStartWebhook(obj.Name) {
+			continue
+		}
+
+		err = registerWebhook(mgr, obj.Object)
+		if err != nil {
+			return err
+		}
+	}
+
+	for _, obj := range params.WebhookObjs {
+		if !ccfg.ShouldStartWebhook(obj.Name) {
+			continue
+		}
+
+		err = registerWebhook(mgr, obj.Object)
+		if err != nil {
+			return err
+		}
+	}
+
+	if ccfg.ShouldStartWebhook("schedule") {
+		// setup schedule webhook
+		err = registerWebhook(mgr, &v1alpha1.Schedule{})
+		if err != nil {
+			return err
+		}
+	}
+
+	if ccfg.ShouldStartWebhook("workflow") {
+		err = registerWebhook(mgr, &v1alpha1.Workflow{})
+		if err != nil {
+			return err
+		}
+	}
+
+	setupLog.Info("Setting up webhook server")
+	hookServer := mgr.GetWebhookServer()
+
+	if ccfg.ControllerCfg.PprofAddr != "0" {
+		go func() {
+			if err := http.ListenAndServe(ccfg.ControllerCfg.PprofAddr, nil); err != nil {
+				setupLog.Error(err, "unable to start pprof server")
+				os.Exit(1)
+			}
+		}()
+	}
+
+	hookServer.Register("/validate-auth", &webhook.Admission{
+		Handler: apiWebhook.NewAuthValidator(ccfg.ControllerCfg.SecurityMode, authCli, mgr.GetScheme(),
+			ccfg.ControllerCfg.ClusterScoped, ccfg.ControllerCfg.TargetNamespace, ccfg.ControllerCfg.EnableFilterNamespace,
+			params.Logger.WithName("validate-auth"),
+		),
+	},
+	)
+
+	return nil
+}
+
+func registerWebhook(mgr ctrl.Manager, obj v1alpha1.WebhookObject) error {
+	return ctrl.NewWebhookManagedBy[runtime.Object](mgr, obj).
+		WithCustomValidator(obj).
+		WithCustomDefaulter(obj).
+		Complete()
+}

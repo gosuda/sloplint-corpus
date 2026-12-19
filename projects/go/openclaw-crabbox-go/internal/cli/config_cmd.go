@@ -1,0 +1,1084 @@
+package cli
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/url"
+	"os"
+	"sort"
+	"strings"
+	"time"
+)
+
+func (a App) configShow(args []string) error {
+	fs := newFlagSet("config show", a.Stderr)
+	jsonOut := fs.Bool("json", false, "print JSON")
+	providerOverride := fs.String("provider", "", "resolve config for this provider")
+	controllerIdentityOut := fs.Bool("controller-provider-identity", false, "internal: print the controller provider identity contract")
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
+	if *controllerIdentityOut && !*jsonOut {
+		return Exit(2, "--controller-provider-identity requires --json")
+	}
+	cfg, err := loadConfigWithOverrides("", strings.TrimSpace(*providerOverride))
+	if err != nil {
+		return err
+	}
+	if err := validateProviderConfig(cfg); err != nil {
+		return err
+	}
+	provider, providerScope, fixedLeaseID, scopeErr := controllerProviderIdentityForConfig(cfg)
+	if scopeErr != nil {
+		provider = cfg.Provider
+		providerScope = ""
+		fixedLeaseID = false
+	}
+	coordinatorRegistrationURL, err := coordinatorRegistrationURLForConfig(cfg)
+	if err != nil {
+		return err
+	}
+	if *controllerIdentityOut {
+		// This subprocess-only contract is bounded and parsed in-process. Public
+		// config diagnostics use the redacted view below.
+		return json.NewEncoder(a.Stdout).Encode(map[string]any{
+			"provider":                   provider,
+			"providerScope":              providerScope,
+			"idempotentLeaseId":          fixedLeaseID,
+			"coordinatorRegistrationUrl": coordinatorRegistrationURL,
+		})
+	}
+	inputs := cfg.inputProvenance
+	cfg = effectiveConfigForShow(cfg)
+	// Display-only normalization cannot manufacture accepted input history.
+	cfg.inputProvenance = inputs
+	if *jsonOut {
+		agentBaseURL, err := webVNCAgentBaseURL("")
+		if err != nil {
+			return err
+		}
+		view := configShowView(cfg)
+		if providerSelectionIsActionable(cfg) {
+			view["provider"] = provider
+		} else {
+			view["provider"] = ""
+		}
+		view["providerScope"] = providerScope
+		view["idempotentLeaseId"] = fixedLeaseID
+		view["coordinatorRegistrationUrl"] = redactedConfigURL(coordinatorRegistrationURL)
+		view["webvncAgentBaseUrl"] = agentBaseURL
+		sections, err := collectProviderConfigShowSections(cfg)
+		if err != nil {
+			return err
+		}
+		if err := addProviderConfigShowSections(view, sections); err != nil {
+			return err
+		}
+		return json.NewEncoder(a.Stdout).Encode(view)
+	}
+	return writeConfigShowText(a.Stdout, cfg)
+}
+
+func configArchitectureForShow(cfg Config) string {
+	if !cfg.architectureExplicit {
+		if provider, err := ProviderFor(cfg.Provider); err == nil {
+			if describer, ok := provider.(ProviderConfigArchitectureDescriber); ok {
+				return describer.DescribeImplicitArchitecture(cfg)
+			}
+		}
+	}
+	return effectiveArchitectureForConfig(cfg)
+}
+
+// ProviderConfigShowNormalizer projects effective display values for a selected
+// provider only. It must not discover runtimes or change execution config.
+type ProviderConfigShowNormalizer interface {
+	NormalizeConfigForShow(cfg Config) Config
+}
+
+func effectiveConfigForShow(cfg Config) Config {
+	if providerSelectionIsActionable(cfg) {
+		if provider, err := ProviderFor(cfg.Provider); err == nil {
+			if normalizer, ok := provider.(ProviderConfigShowNormalizer); ok {
+				cfg = normalizer.NormalizeConfigForShow(cfg)
+			}
+		}
+	}
+	return cfg
+}
+
+// ApplyConfigShowSSHDefaults projects connection defaults onto a local copy for offline display.
+func ApplyConfigShowSSHDefaults(cfg *Config, user string) {
+	base := baseConfig()
+	if !IsSSHUserExplicit(cfg) && (cfg.SSHUser == "" || cfg.SSHUser == base.SSHUser) {
+		cfg.SSHUser = user
+	}
+	if !IsSSHPortExplicit(cfg) && (cfg.SSHPort == "" || cfg.SSHPort == base.SSHPort) {
+		cfg.SSHPort = "22"
+	}
+	cfg.SSHFallbackPorts = nil
+}
+
+func configShowView(cfg Config) map[string]any {
+	provider := cfg.Provider
+	serverType := cfg.ServerType
+	providerSelected := providerSelectionIsActionable(cfg)
+	if !providerSelected {
+		provider = ""
+		serverType = ""
+	}
+	view := map[string]any{
+		"providerStatus":             providerConfigStatus(cfg),
+		"profile":                    cfg.Profile,
+		"provider":                   provider,
+		"directLeases":               cfg.DirectLeases,
+		"directLeaseAllow":           cfg.DirectLeaseAllow,
+		"providerSelected":           providerSelected,
+		"providerSource":             cfg.providerSelectionSource,
+		"target":                     cfg.TargetOS,
+		"architecture":               configArchitectureForShow(cfg),
+		"architectureExplicit":       IsArchitectureExplicit(cfg),
+		"os":                         cfg.OSImage,
+		"windowsMode":                cfg.WindowsMode,
+		"class":                      cfg.Class,
+		"serverType":                 serverType,
+		"serverTypeExplicit":         cfg.ServerTypeExplicit,
+		"coordinator":                redactedConfigURL(cfg.Coordinator),
+		"brokerMode":                 cfg.BrokerMode,
+		"brokerAutoWebVNC":           cfg.BrokerAutoWebVNC,
+		"brokerLoginRedirectOrigins": cfg.BrokerLoginRedirectOrigins,
+		"brokerAuth":                 coordinatorTokenState(cfg),
+		"brokerAdminAuth":            tokenState(cfg.CoordAdminToken),
+		"accessAuth":                 accessAuthState(cfg.Access),
+		"sshKey":                     cfg.SSHKey,
+		"sshUser":                    cfg.SSHUser,
+		"sshPort":                    cfg.SSHPort,
+		"sshFallbackPorts":           cfg.SSHFallbackPorts,
+		"workRoot":                   cfg.WorkRoot,
+		"ttl":                        cfg.TTL.String(),
+		"maxTTL":                     EffectiveMaxTTL(cfg).String(),
+		"idleTimeout":                cfg.IdleTimeout.String(),
+		"warmup":                     map[string]any{"keep": cfg.WarmupKeep},
+		"claims":                     map[string]any{"autoPrune": cfg.ClaimsAutoPrune},
+		"sync": map[string]any{
+			"source":        effectiveSyncSource(cfg),
+			"exclude":       configuredExcludes(cfg).patterns(),
+			"include":       syncIncludes(cfg),
+			"delete":        cfg.Sync.Delete,
+			"checksum":      cfg.Sync.Checksum,
+			"compression":   effectiveSyncCompression(cfg),
+			"gitSeed":       cfg.Sync.GitSeed,
+			"gitSeedSource": effectiveGitSeedSource(cfg),
+			"gitOverlay":    cfg.Sync.GitOverlay,
+			"fingerprint":   cfg.Sync.Fingerprint,
+			"baseRef":       cfg.Sync.BaseRef,
+			"timeout":       cfg.Sync.Timeout.String(),
+			"warnFiles":     cfg.Sync.WarnFiles,
+			"warnBytes":     cfg.Sync.WarnBytes,
+			"failFiles":     cfg.Sync.FailFiles,
+			"failBytes":     cfg.Sync.FailBytes,
+			"allowLarge":    cfg.Sync.AllowLarge,
+		},
+		"env": map[string]any{
+			"allow": cfg.EnvAllow,
+		},
+		"run": map[string]any{
+			"preflightTools": cfg.Run.PreflightTools,
+		},
+		"capacity": map[string]any{
+			"market":            cfg.Capacity.Market,
+			"strategy":          cfg.Capacity.Strategy,
+			"fallback":          cfg.Capacity.Fallback,
+			"regions":           cfg.Capacity.Regions,
+			"availabilityZones": cfg.Capacity.AvailabilityZones,
+			"hints":             cfg.Capacity.Hints,
+		},
+		"actions": map[string]any{
+			"repo":          cfg.Actions.Repo,
+			"workflow":      cfg.Actions.Workflow,
+			"job":           cfg.Actions.Job,
+			"ref":           cfg.Actions.Ref,
+			"runnerLabels":  cfg.Actions.RunnerLabels,
+			"runnerVersion": cfg.Actions.RunnerVersion,
+			"ephemeral":     cfg.Actions.Ephemeral,
+		},
+		"githubCodespaces": map[string]any{
+			"apiUrl":           redactedConfigURL(cfg.GitHubCodespaces.APIURL),
+			"ghPath":           cfg.GitHubCodespaces.GHPath,
+			"auth":             "gh",
+			"repo":             cfg.GitHubCodespaces.Repo,
+			"ref":              cfg.GitHubCodespaces.Ref,
+			"machine":          cfg.GitHubCodespaces.Machine,
+			"devcontainerPath": cfg.GitHubCodespaces.DevcontainerPath,
+			"workingDirectory": cfg.GitHubCodespaces.WorkingDirectory,
+			"geo":              cfg.GitHubCodespaces.Geo,
+			"idleTimeout":      cfg.GitHubCodespaces.IdleTimeout.String(),
+			"retentionPeriod":  cfg.GitHubCodespaces.RetentionPeriod.String(),
+			"deleteOnRelease":  cfg.GitHubCodespaces.DeleteOnRelease,
+			"workRoot":         cfg.GitHubCodespaces.WorkRoot,
+		},
+		"lambda": map[string]any{
+			"region":           cfg.Lambda.Region,
+			"type":             cfg.Lambda.Type,
+			"image":            cfg.Lambda.Image,
+			"imageFamily":      cfg.Lambda.ImageFamily,
+			"firewallRuleset":  cfg.Lambda.FirewallRuleset,
+			"sshCIDRs":         cfg.Lambda.SSHCIDRs,
+			"filesystemNames":  cfg.Lambda.FilesystemNames,
+			"filesystemMounts": cfg.Lambda.FilesystemMounts,
+			"auth":             lambdaAuthState(),
+		},
+		"nebius": map[string]any{
+			"cli":              cfg.Nebius.CLI,
+			"auth":             "cli",
+			"profile":          cfg.Nebius.Profile,
+			"parentId":         cfg.Nebius.ParentID,
+			"subnetId":         cfg.Nebius.SubnetID,
+			"platform":         cfg.Nebius.Platform,
+			"preset":           cfg.Nebius.Preset,
+			"imageFamily":      cfg.Nebius.ImageFamily,
+			"diskType":         cfg.Nebius.DiskType,
+			"diskSizeGiB":      cfg.Nebius.DiskSizeGiB,
+			"user":             cfg.Nebius.User,
+			"publicIP":         cfg.Nebius.PublicIP,
+			"securityGroupIds": cfg.Nebius.SecurityGroupIDs,
+			"serviceAccountId": cfg.Nebius.ServiceAccountID,
+			"recoveryPolicy":   cfg.Nebius.RecoveryPolicy,
+		},
+		"ovh": map[string]any{
+			"endpoint":  redactedConfigURL(cfg.OVH.Endpoint),
+			"projectId": cfg.OVH.ProjectID,
+			"region":    cfg.OVH.Region,
+			"image":     cfg.OVH.Image,
+			"flavor":    cfg.OVH.Flavor,
+			"auth":      ovhAuthState(),
+		},
+		"scaleway": map[string]any{
+			"region":         cfg.Scaleway.Region,
+			"zone":           cfg.Scaleway.Zone,
+			"image":          cfg.Scaleway.Image,
+			"type":           cfg.Scaleway.Type,
+			"projectId":      cfg.Scaleway.ProjectID,
+			"organizationId": cfg.Scaleway.OrganizationID,
+			"securityGroup":  cfg.Scaleway.SecurityGroup,
+			"sshCIDRs":       cfg.Scaleway.SSHCIDRs,
+			"auth":           scalewayAuthState(),
+		},
+		"tencentcloud": map[string]any{
+			"region":                  cfg.TencentCloud.Region,
+			"zone":                    cfg.TencentCloud.Zone,
+			"image":                   cfg.TencentCloud.Image,
+			"type":                    cfg.TencentCloud.Type,
+			"vpcId":                   cfg.TencentCloud.VPCID,
+			"subnetId":                cfg.TencentCloud.SubnetID,
+			"securityGroupId":         cfg.TencentCloud.SecurityGroupID,
+			"sshCIDRs":                cfg.TencentCloud.SSHCIDRs,
+			"rootGB":                  cfg.TencentCloud.RootGB,
+			"internetChargeType":      cfg.TencentCloud.InternetChargeType,
+			"internetMaxBandwidthOut": cfg.TencentCloud.InternetMaxBandwidthOut,
+			"apiEndpoint":             redactedConfigURL(cfg.TencentCloud.APIEndpoint),
+			"auth":                    tencentCloudAuthState(),
+		},
+		"azureDynamicSessions": map[string]any{
+			"endpoint":        redactedConfigURL(cfg.AzureDynamicSessions.Endpoint),
+			"unsupportedPool": cfg.AzureDynamicSessions.Pool,
+			"apiVersion":      cfg.AzureDynamicSessions.APIVersion,
+			"workdir":         cfg.AzureDynamicSessions.Workdir,
+			"timeoutSecs":     cfg.AzureDynamicSessions.TimeoutSecs,
+		},
+		"namespace": map[string]any{
+			"image":               cfg.Namespace.Image,
+			"size":                cfg.Namespace.Size,
+			"repository":          cfg.Namespace.Repository,
+			"site":                cfg.Namespace.Site,
+			"volumeSizeGB":        cfg.Namespace.VolumeSizeGB,
+			"autoStopIdleTimeout": cfg.Namespace.AutoStopIdleTimeout.String(),
+			"workRoot":            cfg.Namespace.WorkRoot,
+			"deleteOnRelease":     cfg.Namespace.DeleteOnRelease,
+		},
+		"namespaceInstance": map[string]any{
+			"cli":         cfg.NamespaceInstance.CLIPath,
+			"machineType": cfg.NamespaceInstance.MachineType,
+			"duration":    cfg.NamespaceInstance.Duration.String(),
+			"region":      cfg.NamespaceInstance.Region,
+			"endpoint":    redactedConfigURL(cfg.NamespaceInstance.Endpoint),
+			"keychain":    cfg.NamespaceInstance.Keychain,
+			"volumes":     cfg.NamespaceInstance.Volumes,
+			"workRoot":    cfg.NamespaceInstance.WorkRoot,
+			"bare":        cfg.NamespaceInstance.Bare,
+		},
+		"phala": map[string]any{
+			"cli":          cfg.Phala.CLIPath,
+			"instanceType": cfg.Phala.InstanceType,
+			"workRoot":     cfg.Phala.WorkRoot,
+			"nodeId":       cfg.Phala.NodeID,
+			"compose":      cfg.Phala.Compose,
+			"attest":       cfg.Phala.Attest,
+		},
+		"morph": map[string]any{
+			"apiUrl":          redactedConfigURL(cfg.Morph.APIURL),
+			"auth":            tokenState(cfg.Morph.APIKey),
+			"snapshot":        cfg.Morph.Snapshot,
+			"sshGatewayHost":  cfg.Morph.SSHGatewayHost,
+			"workRoot":        cfg.Morph.WorkRoot,
+			"deleteOnRelease": cfg.Morph.DeleteOnRelease,
+			"wakeOnSSH":       cfg.Morph.WakeOnSSH,
+		},
+		"e2b": map[string]any{
+			"apiUrl":   redactedConfigURL(cfg.E2B.APIURL),
+			"domain":   cfg.E2B.Domain,
+			"template": cfg.E2B.Template,
+			"workdir":  cfg.E2B.Workdir,
+			"user":     cfg.E2B.User,
+		},
+		"cubeSandbox": map[string]any{
+			"apiUrl":        redactedConfigURL(cfg.CubeSandbox.APIURL),
+			"auth":          tokenState(cfg.CubeSandbox.APIKey),
+			"domain":        cfg.CubeSandbox.Domain,
+			"template":      cfg.CubeSandbox.Template,
+			"workdir":       cfg.CubeSandbox.Workdir,
+			"user":          cfg.CubeSandbox.User,
+			"proxyNodeIp":   cfg.CubeSandbox.ProxyNodeIP,
+			"proxyPortHttp": cfg.CubeSandbox.ProxyPortHTTP,
+			"proxyScheme":   cfg.CubeSandbox.ProxyScheme,
+		},
+		"cloudflare": map[string]any{
+			"apiUrl":  redactedConfigURL(cfg.Cloudflare.APIURL),
+			"auth":    tokenState(cfg.Cloudflare.Token),
+			"image":   cfg.Cloudflare.Image,
+			"workdir": cfg.Cloudflare.Workdir,
+		},
+		"fastapiCloud": map[string]any{
+			"apiUrl": redactedConfigURL(cfg.FastAPICloud.APIURL),
+			"auth":   tokenState(cfg.FastAPICloud.Token),
+			"appId":  cfg.FastAPICloud.AppID,
+			"teamId": cfg.FastAPICloud.TeamID,
+		},
+		"cloudflareDynamicWorkers": map[string]any{
+			"loaderUrl":          redactedConfigURL(cfg.CloudflareDynamicWorkers.LoaderURL),
+			"auth":               tokenState(cfg.CloudflareDynamicWorkers.Token),
+			"compatibilityDate":  cfg.CloudflareDynamicWorkers.CompatibilityDate,
+			"compatibilityFlags": cfg.CloudflareDynamicWorkers.CompatibilityFlags,
+			"cacheMode":          cfg.CloudflareDynamicWorkers.CacheMode,
+			"egress":             cfg.CloudflareDynamicWorkers.Egress,
+			"cpuMs":              cfg.CloudflareDynamicWorkers.CPUMs,
+			"subrequests":        cfg.CloudflareDynamicWorkers.Subrequests,
+			"timeoutSecs":        cfg.CloudflareDynamicWorkers.TimeoutSecs,
+			"metadata":           cfg.CloudflareDynamicWorkers.Metadata,
+		},
+		"cloudflareSandbox": map[string]any{
+			"url":             redactedConfigURL(cfg.CloudflareSandbox.BridgeURL),
+			"auth":            tokenState(cfg.CloudflareSandbox.Token),
+			"workdir":         cfg.CloudflareSandbox.Workdir,
+			"execTimeoutSecs": cfg.CloudflareSandbox.ExecTimeoutSecs,
+			"forgetMissing":   cfg.CloudflareSandbox.ForgetMissing,
+		},
+		"nomad": map[string]any{
+			"address":           redactedConfigURL(cfg.Nomad.Address),
+			"region":            cfg.Nomad.Region,
+			"namespace":         cfg.Nomad.Namespace,
+			"tokenEnv":          nomadAuthEnv(cfg),
+			"auth":              nomadAuthState(cfg),
+			"caCert":            cfg.Nomad.CACert,
+			"caPath":            cfg.Nomad.CAPath,
+			"clientCert":        cfg.Nomad.ClientCert,
+			"clientKey":         cfg.Nomad.ClientKey,
+			"tlsServerName":     cfg.Nomad.TLSServerName,
+			"skipVerify":        cfg.Nomad.SkipVerify,
+			"task":              cfg.Nomad.Task,
+			"driver":            cfg.Nomad.Driver,
+			"image":             cfg.Nomad.Image,
+			"workdir":           cfg.Nomad.Workdir,
+			"jobspecTemplate":   cfg.Nomad.JobSpecTemplate,
+			"nodePool":          cfg.Nomad.NodePool,
+			"datacenters":       cfg.Nomad.Datacenters,
+			"cpu":               cfg.Nomad.CPU,
+			"memoryMB":          cfg.Nomad.MemoryMB,
+			"diskMB":            cfg.Nomad.DiskMB,
+			"allocReadyTimeout": cfg.Nomad.AllocReadyTimeout.String(),
+			"evalTimeout":       cfg.Nomad.EvalTimeout.String(),
+			"execTimeoutSecs":   cfg.Nomad.ExecTimeoutSecs,
+		},
+		"blaxel": map[string]any{
+			"apiUrl":          redactedConfigURL(cfg.Blaxel.APIURL),
+			"auth":            tokenState(cfg.Blaxel.APIKey),
+			"workspace":       cfg.Blaxel.Workspace,
+			"region":          cfg.Blaxel.Region,
+			"image":           cfg.Blaxel.Image,
+			"memoryMB":        cfg.Blaxel.MemoryMB,
+			"ttl":             cfg.Blaxel.TTL,
+			"idleTTL":         cfg.Blaxel.IdleTTL,
+			"workdir":         cfg.Blaxel.Workdir,
+			"execTimeoutSecs": cfg.Blaxel.ExecTimeoutSecs,
+			"forgetMissing":   cfg.Blaxel.ForgetMissing,
+		},
+		"asciiBox": map[string]any{
+			"noEnv":       cfg.AsciiBox.NoEnv,
+			"noSnapshots": cfg.AsciiBox.NoSnapshots,
+			"visibility":  cfg.AsciiBox.Visibility,
+			"baseUrl":     redactedConfigURL(cfg.AsciiBox.BaseURL),
+			"auth":        tokenState(cfg.AsciiBox.APIKey),
+			"cliPath":     cfg.AsciiBox.CLIPath,
+			"workdir":     cfg.AsciiBox.Workdir,
+		},
+		"superserve": map[string]any{
+			"baseUrl":         redactedConfigURL(cfg.Superserve.BaseURL),
+			"auth":            superserveAuthState(),
+			"template":        cfg.Superserve.Template,
+			"snapshot":        cfg.Superserve.Snapshot,
+			"workdir":         cfg.Superserve.Workdir,
+			"timeoutSecs":     cfg.Superserve.TimeoutSecs,
+			"execTimeoutSecs": cfg.Superserve.ExecTimeoutSecs,
+			"networkAllowOut": cfg.Superserve.NetworkAllowOut,
+			"networkDenyOut":  cfg.Superserve.NetworkDenyOut,
+			"forgetMissing":   cfg.Superserve.ForgetMissing,
+		},
+		"cloudRunSandbox": map[string]any{
+			"gatewayURL":  redactedConfigURL(cfg.CloudRunSandbox.GatewayURL),
+			"cliPath":     cfg.CloudRunSandbox.CLIPath,
+			"workdir":     cfg.CloudRunSandbox.Workdir,
+			"allowEgress": cfg.CloudRunSandbox.AllowEgress,
+			"write":       cfg.CloudRunSandbox.Write,
+			"rootfs":      cfg.CloudRunSandbox.Rootfs,
+		},
+		"machine0": map[string]any{
+			"cliPath":       cfg.Machine0.CLIPath,
+			"image":         cfg.Machine0.Image,
+			"imageVersion":  cfg.Machine0.ImageVersion,
+			"desktopImage":  cfg.Machine0.DesktopImage,
+			"size":          cfg.Machine0.Size,
+			"region":        cfg.Machine0.Region,
+			"key":           cfg.Machine0.Key,
+			"workRoot":      machine0ConfigWorkRoot(cfg.Machine0.WorkRoot),
+			"releasePolicy": cfg.Machine0.ReleasePolicy,
+			"createTimeout": cfg.Machine0.CreateTimeout.String(),
+			"pollInterval":  cfg.Machine0.PollInterval.String(),
+		},
+		"results": map[string]any{
+			"junit":          cfg.Results.JUnit,
+			"auto":           cfg.Results.Auto,
+			"failOnFailures": cfg.Results.FailOnFailures,
+		},
+		"cache": map[string]any{
+			"pnpm":           cfg.Cache.Pnpm,
+			"npm":            cfg.Cache.Npm,
+			"docker":         cfg.Cache.Docker,
+			"git":            cfg.Cache.Git,
+			"maxGB":          cfg.Cache.MaxGB,
+			"purgeOnRelease": cfg.Cache.PurgeOnRelease,
+			"volumes":        cfg.Cache.Volumes,
+		},
+		"jobs": jobConfigViews(cfg.Jobs),
+		"hetzner": map[string]any{
+			"location": cfg.Location,
+			"image":    cfg.Image,
+			"sshKey":   cfg.ProviderKey,
+		},
+		"awsLambdaMicroVM": map[string]any{
+			"image":             cfg.AWSLambdaMicroVM.Image,
+			"imageVersion":      cfg.AWSLambdaMicroVM.ImageVersion,
+			"executionRoleArn":  cfg.AWSLambdaMicroVM.ExecutionRoleARN,
+			"workdir":           cfg.AWSLambdaMicroVM.Workdir,
+			"ingressConnectors": cfg.AWSLambdaMicroVM.IngressConnectors,
+			"egressConnectors":  cfg.AWSLambdaMicroVM.EgressConnectors,
+			"forgetMissing":     cfg.AWSLambdaMicroVM.ForgetMissing,
+		},
+		"proxmox": map[string]any{
+			"apiUrl":            redactedConfigURL(cfg.Proxmox.APIURL),
+			"auth":              tokenState(cfg.Proxmox.TokenSecret),
+			"tokenId":           cfg.Proxmox.TokenID,
+			"node":              cfg.Proxmox.Node,
+			"templateId":        cfg.Proxmox.TemplateID,
+			"desktopTemplateId": cfg.Proxmox.DesktopTemplateID,
+			"browserTemplateId": cfg.Proxmox.BrowserTemplateID,
+			"storage":           cfg.Proxmox.Storage,
+			"pool":              cfg.Proxmox.Pool,
+			"bridge":            cfg.Proxmox.Bridge,
+			"user":              cfg.Proxmox.User,
+			"workRoot":          cfg.Proxmox.WorkRoot,
+			"fullClone":         cfg.Proxmox.FullClone,
+			"insecureTLS":       cfg.Proxmox.InsecureTLS,
+		},
+		"incus": map[string]any{
+			"remote":            cfg.Incus.Remote,
+			"project":           cfg.Incus.Project,
+			"address":           redactedConfigURL(cfg.Incus.Address),
+			"socket":            cfg.Incus.Socket,
+			"instanceType":      cfg.Incus.InstanceType,
+			"image":             cfg.Incus.Image,
+			"profile":           cfg.Incus.Profile,
+			"user":              cfg.Incus.User,
+			"workRoot":          cfg.Incus.WorkRoot,
+			"deleteOnRelease":   cfg.Incus.DeleteOnRelease,
+			"startTimeout":      cfg.Incus.StartTimeout.String(),
+			"launchPort":        cfg.Incus.LaunchPort,
+			"proxyListenHost":   cfg.Incus.ProxyListenHost,
+			"proxyListenPort":   cfg.Incus.ProxyListenPort,
+			"proxyDevice":       cfg.Incus.ProxyDevice,
+			"tlsServerCert":     cfg.Incus.TLSServerCert,
+			"insecureTLS":       cfg.Incus.InsecureTLS,
+			"remoteImageServer": redactedConfigURL(cfg.Incus.RemoteImageServer),
+		},
+		"xcpNg": map[string]any{
+			"apiUrl":       redactedConfigURL(cfg.XCPNg.APIURL),
+			"username":     cfg.XCPNg.Username,
+			"auth":         tokenState(cfg.XCPNg.Password),
+			"template":     cfg.XCPNg.Template,
+			"templateUuid": cfg.XCPNg.TemplateUUID,
+			"sr":           cfg.XCPNg.SR,
+			"srUuid":       cfg.XCPNg.SRUUID,
+			"network":      cfg.XCPNg.Network,
+			"networkUuid":  cfg.XCPNg.NetworkUUID,
+			"host":         cfg.XCPNg.Host,
+			"user":         cfg.XCPNg.User,
+			"workRoot":     cfg.XCPNg.WorkRoot,
+			"insecureTLS":  cfg.XCPNg.InsecureTLS,
+		},
+	}
+	capacity := view["capacity"].(map[string]any)
+	if cfg.Capacity.MinVCPUs > 0 {
+		capacity["minVCPUs"] = cfg.Capacity.MinVCPUs
+	}
+	if cfg.Capacity.MinMemoryMiB > 0 {
+		capacity["minMemoryMiB"] = cfg.Capacity.MinMemoryMiB
+	}
+	return view
+}
+
+func writeConfigShowText(w io.Writer, cfg Config) error {
+	sections, err := collectProviderConfigShowSections(cfg)
+	if err != nil {
+		return err
+	}
+	layout := newConfigShowTextLayout(sections)
+	output := &configShowWriter{Writer: w}
+	w = output
+	phalaAttest := "default"
+	if cfg.Phala.Attest != nil {
+		phalaAttest = fmt.Sprint(*cfg.Phala.Attest)
+	}
+	fmt.Fprintf(w, "config=%s\n", writableConfigPath())
+	provider := cfg.Provider
+	serverType := cfg.ServerType
+	providerSelected := providerSelectionIsActionable(cfg)
+	if !providerSelected {
+		provider = ""
+		serverType = ""
+	}
+	fmt.Fprintf(w, "provider=%s provider_selected=%t provider_source=%s target=%s arch=%s architecture_explicit=%t os=%s windows_mode=%s class=%s type=%s profile=%s\n", provider, providerSelected, cfg.providerSelectionSource, cfg.TargetOS, configArchitectureForShow(cfg), IsArchitectureExplicit(cfg), cfg.OSImage, cfg.WindowsMode, cfg.Class, serverType, cfg.Profile)
+	fmt.Fprintf(w, "lease ttl=%s idle_timeout=%s\n", cfg.TTL, cfg.IdleTimeout)
+	fmt.Fprintf(w, "broker=%s mode=%s auto_webvnc=%t login_redirect_origins=%s auth=%s admin_auth=%s\n", blank(redactedConfigURL(cfg.Coordinator), "-"), cfg.BrokerMode, cfg.BrokerAutoWebVNC, blank(strings.Join(cfg.BrokerLoginRedirectOrigins, ","), "-"), coordinatorTokenState(cfg), tokenState(cfg.CoordAdminToken))
+	fmt.Fprintf(w, "access_auth=%s\n", accessAuthState(cfg.Access))
+	fmt.Fprintf(w, "ssh=%s@<host>:%s fallback_ports=%s key=%s\n", cfg.SSHUser, cfg.SSHPort, blank(strings.Join(cfg.SSHFallbackPorts, ","), "-"), cfg.SSHKey)
+	fmt.Fprintf(w, "sync source=%s\n", effectiveSyncSource(cfg))
+	fmt.Fprintf(w, "sync compression=%s delete=%t checksum=%t git_seed=%t git_seed_source=%s git_overlay=%t fingerprint=%t base_ref=%s excludes=%d includes=%d timeout=%s\n", effectiveSyncCompression(cfg), cfg.Sync.Delete, cfg.Sync.Checksum, cfg.Sync.GitSeed, effectiveGitSeedSource(cfg), cfg.Sync.GitOverlay, cfg.Sync.Fingerprint, blank(cfg.Sync.BaseRef, "-"), len(configuredExcludes(cfg).rules), len(syncIncludes(cfg)), cfg.Sync.Timeout)
+	fmt.Fprintf(w, "env allow=%s\n", strings.Join(cfg.EnvAllow, ","))
+	fmt.Fprintf(w, "run preflight_tools=%s\n", blank(strings.Join(cfg.Run.PreflightTools, ","), "-"))
+	fmt.Fprintf(w, "warmup keep=%t\n", cfg.WarmupKeep)
+	fmt.Fprintf(w, "claims auto_prune=%t\n", cfg.ClaimsAutoPrune)
+	fmt.Fprintf(w, "capacity market=%s strategy=%s fallback=%s regions=%s hints=%t\n", cfg.Capacity.Market, cfg.Capacity.Strategy, cfg.Capacity.Fallback, blank(strings.Join(cfg.Capacity.Regions, ","), "-"), cfg.Capacity.Hints)
+	if hasCapacityMinimums(cfg) {
+		fmt.Fprintf(w, "capacity min_vcpus=%d min_memory_mib=%d\n", cfg.Capacity.MinVCPUs, cfg.Capacity.MinMemoryMiB)
+	}
+	fmt.Fprintf(w, "actions repo=%s workflow=%s job=%s ref=%s runner_version=%s ephemeral=%t labels=%s\n", blank(cfg.Actions.Repo, "-"), blank(cfg.Actions.Workflow, "-"), blank(cfg.Actions.Job, "-"), blank(cfg.Actions.Ref, "-"), cfg.Actions.RunnerVersion, cfg.Actions.Ephemeral, blank(strings.Join(cfg.Actions.RunnerLabels, ","), "-"))
+	if err := layout.writeSlot(w, "blacksmith"); err != nil {
+		return err
+	}
+	if err := layout.writeSlot(w, "agent_sandbox"); err != nil {
+		return err
+	}
+	fmt.Fprintf(w, "phala cli=%s instance_type=%s work_root=%s node_id=%s compose=%s attest=%s\n", blank(cfg.Phala.CLIPath, "-"), blank(cfg.Phala.InstanceType, "-"), blank(cfg.Phala.WorkRoot, "-"), blank(cfg.Phala.NodeID, "-"), blank(cfg.Phala.Compose, "-"), phalaAttest)
+	fmt.Fprintf(w, "namespace image=%s size=%s repository=%s site=%s volume_size_gb=%d auto_stop_idle_timeout=%s work_root=%s delete_on_release=%t\n", cfg.Namespace.Image, blank(cfg.Namespace.Size, "-"), blank(cfg.Namespace.Repository, "-"), blank(cfg.Namespace.Site, "-"), cfg.Namespace.VolumeSizeGB, cfg.Namespace.AutoStopIdleTimeout, cfg.Namespace.WorkRoot, cfg.Namespace.DeleteOnRelease)
+	fmt.Fprintf(w, "namespace_instance cli=%s machine_type=%s duration=%s region=%s endpoint=%s keychain=%s volumes=%d work_root=%s bare=%t\n", cfg.NamespaceInstance.CLIPath, blank(cfg.NamespaceInstance.MachineType, "-"), cfg.NamespaceInstance.Duration, blank(cfg.NamespaceInstance.Region, "-"), blank(redactedConfigURL(cfg.NamespaceInstance.Endpoint), "-"), blank(cfg.NamespaceInstance.Keychain, "-"), len(cfg.NamespaceInstance.Volumes), cfg.NamespaceInstance.WorkRoot, cfg.NamespaceInstance.Bare)
+	fmt.Fprintf(w, "morph api_url=%s snapshot=%s ssh_gateway_host=%s work_root=%s delete_on_release=%t wake_on_ssh=%t auth=%s\n", blank(redactedConfigURL(cfg.Morph.APIURL), "-"), blank(cfg.Morph.Snapshot, "-"), blank(cfg.Morph.SSHGatewayHost, "-"), blank(cfg.Morph.WorkRoot, "-"), cfg.Morph.DeleteOnRelease, cfg.Morph.WakeOnSSH, tokenState(cfg.Morph.APIKey))
+	fmt.Fprintf(w, "e2b api_url=%s domain=%s template=%s workdir=%s user=%s\n", redactedConfigURL(cfg.E2B.APIURL), cfg.E2B.Domain, cfg.E2B.Template, cfg.E2B.Workdir, blank(cfg.E2B.User, "-"))
+	fmt.Fprintf(w, "cubesandbox api_url=%s domain=%s template=%s workdir=%s user=%s proxy_node_ip=%s proxy_port_http=%d proxy_scheme=%s auth=%s\n", blank(redactedConfigURL(cfg.CubeSandbox.APIURL), "-"), blank(cfg.CubeSandbox.Domain, "-"), blank(cfg.CubeSandbox.Template, "-"), blank(cfg.CubeSandbox.Workdir, "-"), blank(cfg.CubeSandbox.User, "-"), blank(cfg.CubeSandbox.ProxyNodeIP, "-"), cfg.CubeSandbox.ProxyPortHTTP, blank(cfg.CubeSandbox.ProxyScheme, "-"), tokenState(cfg.CubeSandbox.APIKey))
+	if err := layout.writeSlot(w, "upstash_box"); err != nil {
+		return err
+	}
+	if err := layout.writeSlot(w, "smolvm"); err != nil {
+		return err
+	}
+	fmt.Fprintf(w, "blaxel api_url=%s workspace=%s region=%s image=%s memory_mb=%d ttl=%s idle_ttl=%s workdir=%s exec_timeout_secs=%d forget_missing=%t auth=%s\n", blank(redactedConfigURL(cfg.Blaxel.APIURL), "-"), blank(cfg.Blaxel.Workspace, "-"), blank(cfg.Blaxel.Region, "-"), cfg.Blaxel.Image, cfg.Blaxel.MemoryMB, blank(cfg.Blaxel.TTL, "-"), blank(cfg.Blaxel.IdleTTL, "-"), cfg.Blaxel.Workdir, cfg.Blaxel.ExecTimeoutSecs, cfg.Blaxel.ForgetMissing, tokenState(cfg.Blaxel.APIKey))
+	fmt.Fprintf(w, "nomad address=%s region=%s namespace=%s auth_env=%s auth=%s tls_ca=%s tls_capath=%s tls_cert=%s tls_key=%s tls_server_name=%s skip_verify=%t task=%s driver=%s image=%s workdir=%s jobspec_template=%s node_pool=%s datacenters=%s cpu=%d memory_mb=%d disk_mb=%d alloc_ready_timeout=%s eval_timeout=%s exec_timeout_secs=%d\n", blank(redactedConfigURL(cfg.Nomad.Address), "-"), blank(cfg.Nomad.Region, "-"), blank(cfg.Nomad.Namespace, "-"), nomadTextAuthEnv(cfg), nomadAuthState(cfg), blank(cfg.Nomad.CACert, "-"), blank(cfg.Nomad.CAPath, "-"), blank(cfg.Nomad.ClientCert, "-"), blank(cfg.Nomad.ClientKey, "-"), blank(cfg.Nomad.TLSServerName, "-"), cfg.Nomad.SkipVerify, cfg.Nomad.Task, cfg.Nomad.Driver, cfg.Nomad.Image, cfg.Nomad.Workdir, blank(cfg.Nomad.JobSpecTemplate, "-"), blank(cfg.Nomad.NodePool, "-"), blank(strings.Join(cfg.Nomad.Datacenters, ","), "-"), cfg.Nomad.CPU, cfg.Nomad.MemoryMB, cfg.Nomad.DiskMB, cfg.Nomad.AllocReadyTimeout, cfg.Nomad.EvalTimeout, cfg.Nomad.ExecTimeoutSecs)
+	fmt.Fprintf(w, "ascii_box base_url=%s cli=%s workdir=%s no_env=%t no_snapshots=%t visibility=%s auth=%s\n", redactedConfigURL(cfg.AsciiBox.BaseURL), cfg.AsciiBox.CLIPath, cfg.AsciiBox.Workdir, cfg.AsciiBox.NoEnv, cfg.AsciiBox.NoSnapshots, blank(cfg.AsciiBox.Visibility, "-"), tokenState(cfg.AsciiBox.APIKey))
+	fmt.Fprintf(w, "superserve base_url=%s template=%s snapshot=%s workdir=%s timeout_secs=%d exec_timeout_secs=%d network_allow_out=%s network_deny_out=%s forget_missing=%t auth=%s\n", redactedConfigURL(cfg.Superserve.BaseURL), blank(cfg.Superserve.Template, "-"), blank(cfg.Superserve.Snapshot, "-"), cfg.Superserve.Workdir, cfg.Superserve.TimeoutSecs, cfg.Superserve.ExecTimeoutSecs, blank(strings.Join(cfg.Superserve.NetworkAllowOut, ","), "-"), blank(strings.Join(cfg.Superserve.NetworkDenyOut, ","), "-"), cfg.Superserve.ForgetMissing, superserveAuthState())
+	if err := layout.writeSlot(w, "local_container"); err != nil {
+		return err
+	}
+	if err := layout.writeSlot(w, "apple_container"); err != nil {
+		return err
+	}
+	if err := layout.writeSlot(w, "mxc"); err != nil {
+		return err
+	}
+	if err := layout.writeSlot(w, "docker_sandbox"); err != nil {
+		return err
+	}
+	if err := layout.writeSlot(w, "multipass"); err != nil {
+		return err
+	}
+	fmt.Fprintf(w, "machine0 cli=%s image=%s image_version=%d desktop_image=%s size=%s region=%s key=%s work_root=%s release_policy=%s create_timeout=%s poll_interval=%s auth_mode=cli auth_status=unchecked readiness=unchecked\n", cfg.Machine0.CLIPath, cfg.Machine0.Image, cfg.Machine0.ImageVersion, blank(cfg.Machine0.DesktopImage, "-"), cfg.Machine0.Size, cfg.Machine0.Region, blank(cfg.Machine0.Key, "default"), machine0ConfigWorkRoot(cfg.Machine0.WorkRoot), cfg.Machine0.ReleasePolicy, cfg.Machine0.CreateTimeout, cfg.Machine0.PollInterval)
+	if err := layout.writeSlot(w, "tart"); err != nil {
+		return err
+	}
+	if err := layout.writeSlot(w, "lume"); err != nil {
+		return err
+	}
+	fmt.Fprintf(w, "cloudflare api_url=%s workdir=%s auth=%s image=%s\n", blank(redactedConfigURL(cfg.Cloudflare.APIURL), "-"), cfg.Cloudflare.Workdir, tokenState(cfg.Cloudflare.Token), blank(cfg.Cloudflare.Image, "default"))
+	fmt.Fprintf(w, "fastapi_cloud api_url=%s app_id=%s team_id=%s auth=%s\n", blank(redactedConfigURL(cfg.FastAPICloud.APIURL), "-"), blank(cfg.FastAPICloud.AppID, "-"), blank(cfg.FastAPICloud.TeamID, "-"), tokenState(cfg.FastAPICloud.Token))
+	fmt.Fprintf(w, "cloudflare_dynamic_workers loader_url=%s compatibility_date=%s compatibility_flags=%s cache_mode=%s egress=%s cpu_ms=%d subrequests=%d timeout_secs=%d metadata=%d auth=%s\n", blank(redactedConfigURL(cfg.CloudflareDynamicWorkers.LoaderURL), "-"), blank(cfg.CloudflareDynamicWorkers.CompatibilityDate, "-"), blank(strings.Join(cfg.CloudflareDynamicWorkers.CompatibilityFlags, ","), "-"), cfg.CloudflareDynamicWorkers.CacheMode, cfg.CloudflareDynamicWorkers.Egress, cfg.CloudflareDynamicWorkers.CPUMs, cfg.CloudflareDynamicWorkers.Subrequests, cfg.CloudflareDynamicWorkers.TimeoutSecs, len(cfg.CloudflareDynamicWorkers.Metadata), tokenState(cfg.CloudflareDynamicWorkers.Token))
+	fmt.Fprintf(w, "cloudflare_sandbox url=%s workdir=%s exec_timeout_secs=%d forget_missing=%t auth=%s\n", blank(redactedConfigURL(cfg.CloudflareSandbox.BridgeURL), "-"), cfg.CloudflareSandbox.Workdir, cfg.CloudflareSandbox.ExecTimeoutSecs, cfg.CloudflareSandbox.ForgetMissing, tokenState(cfg.CloudflareSandbox.Token))
+	if err := layout.writeSlot(w, "static"); err != nil {
+		return err
+	}
+	fmt.Fprintf(w, "results junit=%s auto=%t fail_on_failures=%t\n", blank(strings.Join(cfg.Results.JUnit, ","), "-"), cfg.Results.Auto, cfg.Results.FailOnFailures)
+	fmt.Fprintf(w, "cache pnpm=%t npm=%t docker=%t git=%t max_gb=%d purge_on_release=%t volumes=%d\n", cfg.Cache.Pnpm, cfg.Cache.Npm, cfg.Cache.Docker, cfg.Cache.Git, cfg.Cache.MaxGB, cfg.Cache.PurgeOnRelease, len(cfg.Cache.Volumes))
+	if len(cfg.Jobs) > 0 {
+		names := make([]string, 0, len(cfg.Jobs))
+		for name := range cfg.Jobs {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		fmt.Fprintf(w, "jobs=%s\n", strings.Join(names, ","))
+	}
+	if err := layout.writeSlot(w, "aws"); err != nil {
+		return err
+	}
+	fmt.Fprintf(w, "aws_lambda_microvm image=%s image_version=%s workdir=%s forget_missing=%t\n", blank(cfg.AWSLambdaMicroVM.Image, "-"), blank(cfg.AWSLambdaMicroVM.ImageVersion, "latest"), cfg.AWSLambdaMicroVM.Workdir, cfg.AWSLambdaMicroVM.ForgetMissing)
+	if err := layout.writeSlot(w, "azure"); err != nil {
+		return err
+	}
+	if err := layout.writeSlot(w, "digitalocean"); err != nil {
+		return err
+	}
+	if err := layout.writeSlot(w, "vultr"); err != nil {
+		return err
+	}
+	if err := layout.writeSlot(w, "linode"); err != nil {
+		return err
+	}
+	fmt.Fprintf(w, "github_codespaces api_url=%s gh_path=%s repo=%s ref=%s machine=%s devcontainer_path=%s working_directory=%s geo=%s idle_timeout=%s retention_period=%s delete_on_release=%t work_root=%s auth_mode=cli auth_status=unchecked readiness=unchecked\n", blank(redactedConfigURL(cfg.GitHubCodespaces.APIURL), "-"), blank(cfg.GitHubCodespaces.GHPath, "-"), blank(cfg.GitHubCodespaces.Repo, "-"), blank(cfg.GitHubCodespaces.Ref, "-"), blank(cfg.GitHubCodespaces.Machine, "-"), blank(cfg.GitHubCodespaces.DevcontainerPath, "-"), blank(cfg.GitHubCodespaces.WorkingDirectory, "-"), blank(cfg.GitHubCodespaces.Geo, "-"), cfg.GitHubCodespaces.IdleTimeout, cfg.GitHubCodespaces.RetentionPeriod, cfg.GitHubCodespaces.DeleteOnRelease, blank(cfg.GitHubCodespaces.WorkRoot, "-"))
+	fmt.Fprintf(w, "lambda region=%s type=%s image=%s image_family=%s firewall_ruleset=%s ssh_cidrs=%s filesystems=%s mounts=%d auth=%s\n", cfg.Lambda.Region, cfg.Lambda.Type, blank(cfg.Lambda.Image, "-"), blank(cfg.Lambda.ImageFamily, "-"), blank(cfg.Lambda.FirewallRuleset, "-"), blank(strings.Join(cfg.Lambda.SSHCIDRs, ","), "-"), blank(strings.Join(cfg.Lambda.FilesystemNames, ","), "-"), len(cfg.Lambda.FilesystemMounts), lambdaAuthState())
+	if err := layout.writeSlot(w, "vast"); err != nil {
+		return err
+	}
+	if err := layout.writeSlot(w, "nvidia_brev"); err != nil {
+		return err
+	}
+	fmt.Fprintf(w, "nebius cli=%s profile=%s parent_id=%s subnet_id=%s platform=%s preset=%s image_family=%s disk_type=%s disk_size_gib=%d user=%s public_ip=%s security_group_ids=%s service_account_id=%s recovery_policy=%s auth_mode=cli auth_status=unchecked readiness=unchecked\n", blank(cfg.Nebius.CLI, "-"), blank(cfg.Nebius.Profile, "-"), blank(cfg.Nebius.ParentID, "-"), blank(cfg.Nebius.SubnetID, "-"), blank(cfg.Nebius.Platform, "-"), blank(cfg.Nebius.Preset, "-"), blank(cfg.Nebius.ImageFamily, "-"), blank(cfg.Nebius.DiskType, "-"), cfg.Nebius.DiskSizeGiB, blank(cfg.Nebius.User, "-"), blank(cfg.Nebius.PublicIP, "-"), blank(strings.Join(cfg.Nebius.SecurityGroupIDs, ","), "-"), blank(cfg.Nebius.ServiceAccountID, "-"), blank(cfg.Nebius.RecoveryPolicy, "-"))
+	if err := layout.writeSlot(w, "hostinger"); err != nil {
+		return err
+	}
+	fmt.Fprintf(w, "ovh endpoint=%s project_id=%s region=%s image=%s flavor=%s auth=%s\n", blank(redactedConfigURL(cfg.OVH.Endpoint), "-"), blank(cfg.OVH.ProjectID, "-"), blank(cfg.OVH.Region, "-"), blank(cfg.OVH.Image, "-"), blank(cfg.OVH.Flavor, "-"), ovhAuthState())
+	fmt.Fprintf(w, "scaleway region=%s zone=%s image=%s type=%s project_id=%s organization_id=%s security_group=%s ssh_cidrs=%s auth=%s\n", blank(cfg.Scaleway.Region, "-"), blank(cfg.Scaleway.Zone, "-"), blank(cfg.Scaleway.Image, "-"), blank(cfg.Scaleway.Type, "-"), blank(cfg.Scaleway.ProjectID, "-"), blank(cfg.Scaleway.OrganizationID, "-"), blank(cfg.Scaleway.SecurityGroup, "-"), blank(strings.Join(cfg.Scaleway.SSHCIDRs, ","), "-"), scalewayAuthState())
+	fmt.Fprintf(w, "tencentcloud region=%s zone=%s image=%s type=%s vpc_id=%s subnet_id=%s security_group_id=%s root_gb=%d internet_charge_type=%s internet_max_bandwidth_out=%d ssh_cidrs=%s api_endpoint=%s auth=%s\n", blank(cfg.TencentCloud.Region, "-"), blank(cfg.TencentCloud.Zone, "-"), blank(cfg.TencentCloud.Image, "-"), blank(cfg.TencentCloud.Type, "-"), blank(cfg.TencentCloud.VPCID, "-"), blank(cfg.TencentCloud.SubnetID, "-"), blank(cfg.TencentCloud.SecurityGroupID, "-"), cfg.TencentCloud.RootGB, blank(cfg.TencentCloud.InternetChargeType, "-"), cfg.TencentCloud.InternetMaxBandwidthOut, blank(strings.Join(cfg.TencentCloud.SSHCIDRs, ","), "-"), blank(redactedConfigURL(cfg.TencentCloud.APIEndpoint), "-"), tencentCloudAuthState())
+	fmt.Fprintf(w, "azure_dynamic_sessions endpoint=%s unsupported_pool=%s api_version=%s workdir=%s timeout_secs=%d\n", blank(redactedConfigURL(cfg.AzureDynamicSessions.Endpoint), "-"), blank(cfg.AzureDynamicSessions.Pool, "-"), cfg.AzureDynamicSessions.APIVersion, cfg.AzureDynamicSessions.Workdir, cfg.AzureDynamicSessions.TimeoutSecs)
+	if err := layout.writeSlot(w, "gcp"); err != nil {
+		return err
+	}
+	fmt.Fprintf(w, "proxmox api_url=%s node=%s template_id=%d storage=%s pool=%s bridge=%s user=%s work_root=%s full_clone=%t auth=%s\n", blank(redactedConfigURL(cfg.Proxmox.APIURL), "-"), blank(cfg.Proxmox.Node, "-"), cfg.Proxmox.TemplateID, blank(cfg.Proxmox.Storage, "-"), blank(cfg.Proxmox.Pool, "-"), blank(cfg.Proxmox.Bridge, "-"), cfg.Proxmox.User, cfg.Proxmox.WorkRoot, cfg.Proxmox.FullClone, tokenState(cfg.Proxmox.TokenSecret))
+	if err := layout.writeSlot(w, "firecracker"); err != nil {
+		return err
+	}
+	fmt.Fprintf(w, "xcp_ng api_url=%s username=%s template=%s template_uuid=%s sr=%s sr_uuid=%s network=%s network_uuid=%s host=%s user=%s work_root=%s insecure_tls=%t auth=%s\n", blank(redactedConfigURL(cfg.XCPNg.APIURL), "-"), blank(cfg.XCPNg.Username, "-"), blank(cfg.XCPNg.Template, "-"), blank(cfg.XCPNg.TemplateUUID, "-"), blank(cfg.XCPNg.SR, "-"), blank(cfg.XCPNg.SRUUID, "-"), blank(cfg.XCPNg.Network, "-"), blank(cfg.XCPNg.NetworkUUID, "-"), blank(cfg.XCPNg.Host, "-"), cfg.XCPNg.User, cfg.XCPNg.WorkRoot, cfg.XCPNg.InsecureTLS, tokenState(cfg.XCPNg.Password))
+	if err := layout.writeSlot(w, "parallels"); err != nil {
+		return err
+	}
+	if err := layout.writeRemaining(w); err != nil {
+		return err
+	}
+	fmt.Fprintf(w, "directLeases=%s directLeaseAllow=%s\n", cfg.DirectLeases, strings.Join(cfg.DirectLeaseAllow, ","))
+	writeProviderConfigStatus(w, providerConfigStatus(cfg))
+	return output.err
+}
+
+func redactedConfigURL(value string) string {
+	raw := strings.TrimSpace(value)
+	if raw == "" {
+		return value
+	}
+	addedScheme := false
+	parseValue := raw
+	if !strings.Contains(parseValue, "://") {
+		parseValue = "https://" + parseValue
+		addedScheme = true
+	}
+	u, err := url.Parse(parseValue)
+	if err != nil || u.Opaque != "" || u.Host == "" {
+		return "<redacted>"
+	}
+	if u.User != nil {
+		u.User = url.User("<redacted>")
+	}
+	u.RawQuery = ""
+	u.ForceQuery = false
+	u.Fragment = ""
+	out := strings.ReplaceAll(u.String(), "%3Credacted%3E", "<redacted>")
+	if addedScheme {
+		out = strings.TrimPrefix(out, "https://")
+	}
+	return out
+}
+
+func lambdaAuthState() string {
+	if strings.TrimSpace(os.Getenv("LAMBDA_API_KEY")) != "" {
+		return "env"
+	}
+	return "missing"
+}
+
+// sanitizedMalformedConfigURL strips any userinfo from a malformed URL so
+// url.Parse error messages and downstream diagnostics cannot echo the
+// original credentials.
+func sanitizedMalformedConfigURL(parseValue string, addedScheme bool) string {
+	sanitized := parseValue
+	if i := strings.Index(sanitized, "://"); i >= 0 {
+		rest := sanitized[i+3:]
+		if at := strings.LastIndex(rest, "@"); at >= 0 {
+			sanitized = sanitized[:i+3] + rest[at+1:]
+		}
+	} else {
+		if at := strings.LastIndex(sanitized, "@"); at >= 0 {
+			sanitized = sanitized[at+1:]
+		}
+	}
+	if addedScheme {
+		sanitized = strings.TrimPrefix(sanitized, "https://")
+	}
+	if i := strings.IndexAny(sanitized, "?#"); i >= 0 {
+		sanitized = sanitized[:i]
+	}
+	return sanitized
+}
+
+func jobConfigViews(jobs map[string]JobConfig) map[string]any {
+	if len(jobs) == 0 {
+		return nil
+	}
+	view := make(map[string]any, len(jobs))
+	for name, job := range jobs {
+		entry := map[string]any{
+			"provider":          job.Provider,
+			"target":            job.Target,
+			"windowsMode":       job.WindowsMode,
+			"profile":           job.Profile,
+			"class":             job.Class,
+			"architecture":      job.Architecture,
+			"serverType":        job.ServerType,
+			"market":            job.Market,
+			"desktop":           job.Desktop,
+			"desktopEnv":        job.DesktopEnv,
+			"browser":           job.Browser,
+			"code":              job.Code,
+			"network":           job.Network,
+			"shell":             job.Shell,
+			"command":           job.Command,
+			"noSync":            job.NoSync,
+			"syncOnly":          job.SyncOnly,
+			"checksum":          job.Checksum,
+			"forceSyncLarge":    job.ForceSyncLarge,
+			"junit":             job.JUnit,
+			"label":             job.Label,
+			"artifactGlobs":     job.ArtifactGlobs,
+			"requiredArtifacts": job.RequiredArtifacts,
+			"downloads":         job.Downloads,
+			"stop":              job.Stop,
+			"hydrate": map[string]any{
+				"actions":          job.Hydrate.Actions,
+				"githubRunner":     job.Hydrate.GitHubRunner,
+				"waitTimeout":      durationString(job.Hydrate.WaitTimeout),
+				"keepAliveMinutes": job.Hydrate.KeepAliveMinutes,
+			},
+			"actions": map[string]any{
+				"repo":     job.Actions.Repo,
+				"workflow": job.Actions.Workflow,
+				"job":      job.Actions.Job,
+				"ref":      job.Actions.Ref,
+				"fields":   job.Actions.Fields,
+			},
+		}
+		if job.TTL > 0 {
+			entry["ttl"] = job.TTL.String()
+		}
+		if job.IdleTimeout > 0 {
+			entry["idleTimeout"] = job.IdleTimeout.String()
+		}
+		view[name] = entry
+	}
+	return view
+}
+
+func durationString(d time.Duration) string {
+	if d <= 0 {
+		return ""
+	}
+	return d.String()
+}
+
+func (a App) configSetBroker(args []string) error {
+	fs := newFlagSet("config set-broker", a.Stderr)
+	url := fs.String("url", "", "broker URL")
+	provider := fs.String("provider", "", "default provider (managed coordinator provider or registered direct provider)")
+	mode := fs.String("mode", "", "lease mode: managed or registered")
+	autoWebVNC := fs.Bool("auto-webvnc", true, "start a portal WebVNC bridge for kept registered desktop leases")
+	loginRedirectOrigins := fs.String("login-redirect-origins", "", "comma-separated callback broker origins allowed for GitHub login migration")
+	tokenStdin := fs.Bool("token-stdin", false, "read broker token from stdin")
+	adminTokenStdin := fs.Bool("admin-token-stdin", false, "read broker admin token from stdin")
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
+	if *url == "" {
+		return Exit(2, "config set-broker requires --url")
+	}
+	if *mode != "" && *mode != string(BrokerModeManaged) && *mode != string(BrokerModeRegistered) {
+		return Exit(2, "--mode must be managed or registered")
+	}
+	path := writableConfigPath()
+	if path == "" {
+		return Exit(2, "user config directory is unavailable")
+	}
+	file, err := readFileConfig(path)
+	if err != nil {
+		return err
+	}
+	if file.Broker == nil {
+		file.Broker = &fileBrokerConfig{}
+	}
+	effectiveMode, err := normalizeBrokerMode(blank(*mode, file.Broker.Mode))
+	if err != nil {
+		return err
+	}
+	explicitProvider := strings.TrimSpace(*provider)
+	validationProvider := explicitProvider
+	if validationProvider == "" {
+		validationProvider = strings.TrimSpace(file.Broker.Provider)
+	}
+	brokerProvider, err := validateBrokerProviderForMode(validationProvider, string(effectiveMode))
+	if err != nil {
+		return err
+	}
+	var token string
+	if *tokenStdin {
+		data, err := io.ReadAll(os.Stdin)
+		if err != nil {
+			return Exit(2, "read broker token: %v", err)
+		}
+		token = strings.TrimSpace(string(data))
+		if token == "" {
+			return Exit(2, "broker token from stdin is empty")
+		}
+	}
+	var adminToken string
+	if *adminTokenStdin {
+		data, err := io.ReadAll(os.Stdin)
+		if err != nil {
+			return Exit(2, "read broker admin token: %v", err)
+		}
+		adminToken = strings.TrimSpace(string(data))
+		if adminToken == "" {
+			return Exit(2, "broker admin token from stdin is empty")
+		}
+	}
+	file.Broker.URL = *url
+	if *mode != "" {
+		file.Broker.Mode = *mode
+	}
+	if flagWasSet(fs, "auto-webvnc") {
+		file.Broker.AutoWebVNC = autoWebVNC
+	}
+	if flagWasSet(fs, "login-redirect-origins") {
+		file.Broker.LoginRedirectOrigins = splitCommaList(*loginRedirectOrigins)
+	}
+	if token != "" {
+		file.Broker.Token = token
+	}
+	if adminToken != "" {
+		file.Broker.AdminToken = adminToken
+	}
+	if explicitProvider != "" && brokerProvider != "" {
+		file.Broker.Provider = brokerProvider
+		file.Provider = brokerProvider
+	}
+	written, err := writeUserFileConfig(file)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(a.Stdout, "wrote %s broker=%s mode=%s auth=%s admin_auth=%s\n", written, *url, blank(file.Broker.Mode, string(BrokerModeManaged)), tokenState(file.Broker.Token), tokenState(file.Broker.AdminToken))
+	return nil
+}
+
+func validateBrokerProvider(provider string) (string, error) {
+	provider = strings.TrimSpace(provider)
+	if provider == "" {
+		return "", nil
+	}
+	resolved, err := ProviderFor(provider)
+	if err != nil {
+		return "", err
+	}
+	spec := resolved.Spec()
+	if spec.Coordinator != CoordinatorSupported {
+		return "", Exit(2, "provider %q cannot be used with a broker; supported broker providers are aws, azure, daytona, gcp, and hetzner", provider)
+	}
+	return resolved.Spec().Name, nil
+}
+
+func validateBrokerProviderForMode(provider, mode string) (string, error) {
+	provider = strings.TrimSpace(provider)
+	if mode != string(BrokerModeRegistered) {
+		return validateBrokerProvider(provider)
+	}
+	if provider == "" {
+		return "", nil
+	}
+	if normalizeProviderName(provider) == "external" {
+		return "external", nil
+	}
+	resolved, err := ProviderFor(provider)
+	if err != nil {
+		return "", err
+	}
+	return resolved.Spec().Name, nil
+}
+
+func tokenState(token string) string {
+	if token == "" {
+		return "missing"
+	}
+	return "configured"
+}
+
+func nomadAuthEnv(cfg Config) string {
+	envName := strings.TrimSpace(cfg.Nomad.TokenEnv)
+	if envName == "" {
+		return NomadConfigDefaultTokenEnv
+	}
+	return envName
+}
+
+func nomadTextAuthEnv(cfg Config) string {
+	if nomadAuthEnv(cfg) == NomadConfigDefaultTokenEnv {
+		return "default"
+	}
+	return "custom"
+}
+
+func nomadAuthState(cfg Config) string {
+	if strings.TrimSpace(os.Getenv(nomadAuthEnv(cfg))) != "" {
+		return "env"
+	}
+	return "missing"
+}
+
+func superserveAuthState() string {
+	return tokenState(firstNonBlank(os.Getenv("CRABBOX_SUPERSERVE_API_KEY"), os.Getenv("SUPERSERVE_API_KEY")))
+}
+
+func coordinatorTokenState(cfg Config) string {
+	if len(cfg.CoordTokenCommand) > 0 {
+		return "command"
+	}
+	return tokenState(cfg.CoordToken)
+}
+
+func ovhAuthState() string {
+	values := []string{
+		os.Getenv("OVH_APPLICATION_KEY"),
+		os.Getenv("OVH_APPLICATION_SECRET"),
+		os.Getenv("OVH_CONSUMER_KEY"),
+	}
+	configured := 0
+	for _, value := range values {
+		if value != "" {
+			configured++
+		}
+	}
+	switch configured {
+	case 0:
+		return "missing"
+	case len(values):
+		return "configured"
+	default:
+		return "partial"
+	}
+}
+
+func scalewayAuthState() string {
+	values := []string{
+		os.Getenv("SCW_ACCESS_KEY"),
+		os.Getenv("SCW_SECRET_KEY"),
+	}
+	configured := 0
+	for _, value := range values {
+		if value != "" {
+			configured++
+		}
+	}
+	switch configured {
+	case 0:
+		return "missing"
+	case len(values):
+		return "configured"
+	default:
+		return "partial"
+	}
+}
+
+func tencentCloudAuthState() string {
+	values := []string{
+		os.Getenv("TENCENTCLOUD_SECRET_ID"),
+		os.Getenv("TENCENTCLOUD_SECRET_KEY"),
+	}
+	configured := 0
+	for _, value := range values {
+		if value != "" {
+			configured++
+		}
+	}
+	switch configured {
+	case 0:
+		return "missing"
+	case len(values):
+		return "configured"
+	default:
+		return "partial"
+	}
+}
+
+func accessAuthState(access AccessConfig) string {
+	hasServiceToken := access.ClientID != "" && access.ClientSecret != ""
+	hasToken := access.Token != ""
+	if hasServiceToken && hasToken {
+		return "service-token+token"
+	}
+	if hasServiceToken {
+		return "service-token"
+	}
+	if hasToken {
+		return "token"
+	}
+	if access.ClientID != "" || access.ClientSecret != "" {
+		return "incomplete"
+	}
+	return "missing"
+}
+
+func machine0ConfigWorkRoot(value string) string {
+	if value == "" {
+		return "<dynamic:/home/<resolved-ssh-user>/crabbox>"
+	}
+	return value
+}
+
+func blank(value, fallback string) string {
+	if value == "" {
+		return fallback
+	}
+	return value
+}
+
+func Blank(value, fallback string) string {
+	return blank(value, fallback)
+}

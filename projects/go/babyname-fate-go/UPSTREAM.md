@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/babyname/fate
+rev: 1762a785a36f0f87fa2a333622da544abd2a0235
+retrieved: 2026-12-19
+spdx: MIT
+subset: cmd/console/init.go, cmd/console/main.go, cmd/console/name.go, cmd/dbinit/main.go, cmd/server/main.go, config/config.go, config/config_test.go, config/database.go, config/log.go, ent/crud.go, ent/generate.go, fate.go, fate_analysis_test.go, fate_name_test.go, fate_perf_test.go, fate_test.go, filteroption.go, filteroption_test.go, internal/analysis/analysis.go, internal/analysis/analysis_test.go, internal/analysis/builder.go, internal/analysis/helpers.go, internal/analysis/sancai_data.go, internal/analysis/scoring.go, internal/analysis/simplified_traditional.go, internal/analysis/types.go, internal/analysis/zhouyi.go, internal/chronosfate/fate.go, internal/chronosfate/types.go, internal/chronosfate/wuxing.go, internal/chronosfate/wuxing_data.go, internal/chronosfate/xiyong_balance.go, internal/chronosfate/xiyong_geju.go, internal/database/database.go, internal/filter/filter.go, internal/filter/option.go, internal/http/handler.go, internal/http/handler_test.go, internal/log/file.go, internal/log/log.go, internal/log/wrap.go, internal/naming/name.go, internal/rating/rating.go, internal/rating/rating_test.go, internal/repository/cache.go, internal/repository/character.go, internal/repository/log.go, internal/repository/repository.go, internal/repository/wuxing.go, internal/service/naming/excellent.go, internal/service/naming/pipeline.go, internal/service/naming/pipeline_test.go, internal/service/naming/preloader.go, internal/service/naming/scorer.go, internal/session/input.go, internal/session/session.go, internal/wuge/dayan.go, internal/wuge/result.go, internal/wuge/wuge.go, internal/wuge/wuge_test.go, internal/wuxing/san_cai.go, internal/wuxing/wu_xing.go, namesvc.go, namesvc_integration_test.go, version.go
+added_by: sloplint-corpus
+reason: babyname/fate go source for syntax and diagnostic coverage
+modifications: unmodified subset copy

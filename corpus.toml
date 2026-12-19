@@ -5793,5 +5793,5 @@ sha256 = "b8ae887ae14feb860ac4c7b6df8c02f9d4fd3f86794f42564bb5941d98ee95cc"
 
 [[part]]
 path = "manifests/004-tnelson-forge-racket.toml"
-sha256 = "ddb112f3bc99cb1191a88b3cd77dde0d462149c1f3fc7d8257b3adc7d0169396"
+sha256 = "e2eb86c51cef472ab992a2db261294f700e1e9834f1b4582be091c1adc7a059b"
 

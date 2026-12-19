@@ -1,0 +1,5903 @@
+package cli
+
+import (
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/openclaw/crabbox/internal/atomicfile"
+	"gopkg.in/yaml.v3"
+)
+
+const (
+	AWSSSHTransportDirect = "direct"
+	AWSSSHTransportSSM    = "ssm"
+)
+
+type Config struct {
+	claimLegacyRoot               string
+	ManagedHost                   string
+	HostCapabilities              []string
+	DirectLeases                  string
+	DirectLeaseAllow              []string
+	guestLeaseExpiry              *GuestLeaseExpiryFields
+	LifetimePolicy                *LeaseLifetimeRequest `json:"-" yaml:"-"`
+	RecordLocal                   bool                  `json:"-" yaml:"-"`
+	Profile                       string
+	Provider                      string
+	providerSelectionSource       providerSelectionSource
+	inputProvenance               configInputLedger
+	synthesizedFlagInputs         bool
+	externalDesktopCredentialName string
+	externalDesktopCredential     transientSecret
+	externalDesktopEnvDenylist    []string
+	runEnvDenylist                []string // controller-only names for this invocation, never loaded from project config
+	providerExplicit              bool
+	providerDefaultsApplied       string
+	TargetOS                      string
+	targetExplicit                bool
+	targetFlagExplicit            bool
+	inferredTargetProvider        string
+	Architecture                  string
+	architectureExplicit          bool
+	OSImage                       string
+	osImageExplicit               bool
+	osImageProviderDefaults       string
+	WindowsMode                   string
+	explicitWindowsMode           string
+	windowsModeFlagExplicit       bool
+	Desktop                       bool
+	DesktopEnv                    string
+	Browser                       bool
+	imageRequirements             imageRequirements
+	Code                          bool
+	Network                       NetworkMode
+	Class                         string
+	classFlagExplicit             bool
+	classExplicitOrder            uint64
+	explicitSelectionOrder        uint64
+	Pond                          string
+	ExposedPorts                  []string
+	ServerType                    string
+	ServerTypeExplicit            bool
+	Coordinator                   string
+	BrokerMode                    BrokerMode
+	brokerProvider                string
+	BrokerLoginRedirectOrigins    []string
+	BrokerAutoWebVNC              bool
+	macOSPortalAuto               bool
+	macOSPortalCoordinator        string
+	CoordToken                    string
+	CoordTokenCommand             []string
+	CoordAdminToken               string
+	credentialProvenance          credentialDestinationProvenance
+	HostID                        string
+	Access                        AccessConfig
+	Location                      string
+	locationExplicit              bool
+	Image                         string
+	imageExplicit                 bool
+	AWSRegion                     string
+	awsRegionOnly                 bool
+	AWSSSHTransport               string
+	AWSStockImage                 bool
+	AWSNestedVirtualization       bool
+	AWSAMI                        string
+	AWSSnapshot                   string
+	AWSSGID                       string
+	AWSSubnetID                   string
+	AWSProfile                    string
+	AWSRootGB                     int32
+	AWSSSHCIDRs                   []string
+	AWSSSHCIDRsPinned             bool
+	AWSMacHostID                  string
+	AWSLambdaMicroVM              AWSLambdaMicroVMConfig
+	Azure                         AzureConfig
+	AzureDynamicSessions          AzureDynamicSessionsConfig
+	AzureSandbox                  AzureSandboxConfig
+	GCP                           GCPConfig
+	DigitalOcean                  DigitalOceanConfig
+	digitalOceanImageExplicit     bool
+	Vultr                         VultrConfig
+	Linode                        LinodeConfig
+	linodeImageExplicit           bool
+	linodeTypeExplicit            bool
+	GitHubCodespaces              GitHubCodespacesConfig
+	githubCodespacesRetentionSet  bool
+	Lambda                        LambdaConfig
+	lambdaImageExplicit           bool
+	lambdaImageFamilyExplicit     bool
+	lambdaTypeExplicit            bool
+	Nebius                        NebiusConfig
+	OVH                           OVHConfig
+	ovhImageExplicit              bool
+	Scaleway                      ScalewayConfig
+	scalewayRegionExplicit        bool
+	scalewayZoneExplicit          bool
+	scalewayImageExplicit         bool
+	scalewayTypeExplicit          bool
+	TencentCloud                  TencentCloudConfig
+	tencentCloudRegionExplicit    bool
+	tencentCloudZoneExplicit      bool
+	tencentCloudImageExplicit     bool
+	tencentCloudTypeExplicit      bool
+	Incus                         IncusConfig
+	Proxmox                       ProxmoxConfig
+	Firecracker                   FirecrackerConfig
+	XCPNg                         XCPNgConfig
+	Parallels                     ParallelsConfig
+	parallelsTemplateApplied      bool
+	SSHUser                       string
+	explicitSSHUser               string
+	SSHKey                        string
+	explicitSSHKey                string
+	SSHPort                       string
+	explicitSSHPort               string
+	SSHFallbackPorts              []string
+	sshFallbackPortsExplicit      bool
+	explicitSSHFallbackPorts      []string
+	ProviderKey                   string
+	WorkRoot                      string
+	explicitWorkRoot              string
+	derivedStaticWorkRoot         string
+	MaxTTL                        time.Duration
+	TTL                           time.Duration
+	IdleTimeout                   time.Duration
+	WarmupKeep                    bool
+	ClaimsAutoPrune               bool
+	Sync                          SyncConfig
+	Run                           RunConfig
+	EnvAllow                      []string
+	envAllowOverriddenByEnv       bool
+	Capacity                      CapacityConfig
+	capacityMarketExplicit        bool
+	Actions                       ActionsConfig
+	Blacksmith                    BlacksmithConfig
+	KubeVirt                      KubeVirtConfig
+	SealosDevbox                  SealosDevboxConfig
+	sealosDevboxWorkRootExplicit  bool
+	AgentSandbox                  AgentSandboxConfig
+	deleteOnReleaseExplicit       map[string]bool
+	External                      ExternalConfig
+	Namespace                     NamespaceConfig
+	NamespaceInstance             NamespaceInstanceConfig
+	Phala                         PhalaConfig
+	phalaTypeExplicitOrder        uint64
+	Boxd                          BoxdConfig
+	boxdWorkRootExplicit          bool
+	Coder                         CoderConfig
+	Morph                         MorphConfig
+	Daytona                       DaytonaConfig
+	E2B                           E2BConfig
+	CubeSandbox                   CubeSandboxConfig
+	ExeDev                        ExeDevConfig
+	Railway                       RailwayConfig
+	FastAPICloud                  FastAPICloudConfig
+	UnikraftCloud                 UnikraftCloudConfig
+	Runpod                        RunpodConfig
+	Vast                          VastConfig
+	vastWorkRootExplicit          bool
+	NvidiaBrev                    NvidiaBrevConfig
+	nvidiaBrevWorkRootExplicit    bool
+	nvidiaBrevTargetExplicit      bool
+	Hostinger                     HostingerConfig
+	hostingerUserExplicit         bool
+	hostingerWorkRootExplicit     bool
+	Wandb                         WandbConfig
+	Orgo                          OrgoConfig
+	Islo                          IsloConfig
+	isloImageExplicit             bool
+	isloVCPUsExplicit             bool
+	isloMemoryMBExplicit          bool
+	isloDiskGBExplicit            bool
+	Freestyle                     FreestyleConfig
+	Tenki                         TenkiConfig
+	Tensorlake                    TensorlakeConfig
+	WarpBuild                     WarpBuildConfig
+	Cua                           CuaConfig
+	OpenComputer                  OpenComputerConfig
+	CodeSandbox                   CodeSandboxConfig
+	Colab                         ColabConfig
+	OpenSandbox                   OpenSandboxConfig
+	Nomad                         NomadConfig
+	Blaxel                        BlaxelConfig
+	VercelSandbox                 VercelSandboxConfig
+	CloudflareSandbox             CloudflareSandboxConfig
+	Superserve                    SuperserveConfig
+	Crownest                      CrownestConfig
+	DockerSandbox                 DockerSandboxConfig
+	AnthropicSRT                  AnthropicSRTConfig
+	CloudRunSandbox               CloudRunSandboxConfig
+	Modal                         ModalConfig
+	UpstashBox                    UpstashBoxConfig
+	Smolvm                        SmolvmConfig
+	AsciiBox                      AsciiBoxConfig
+	Cloudflare                    CloudflareConfig
+	CloudflareDynamicWorkers      CloudflareDynamicWorkersConfig
+	Semaphore                     SemaphoreConfig
+	Sprites                       SpritesConfig
+	Serve                         ServeConfig
+	LocalContainer                LocalContainerConfig
+	localContainerRuntimeExplicit bool
+	localContainerImageExplicit   bool
+	localContainerRootExplicit    bool
+	AppleContainer                AppleContainerConfig
+	appleContainerImageExplicit   bool
+	AppleVM                       AppleVMConfig
+	appleVMImageExplicit          bool
+	appleVMImageSHA256Explicit    bool
+	appleVMCPUsExplicit           bool
+	appleVMMemoryExplicit         bool
+	appleVMDiskExplicit           bool
+	MXC                           MXCConfig
+	UTM                           UTMConfig
+	Multipass                     MultipassConfig
+	multipassImageExplicit        bool
+	Machine0                      Machine0Config
+	Tart                          TartConfig
+	tartImageExplicit             bool
+	tartDiskExplicit              bool
+	tartCPUsExplicit              bool
+	tartMemoryExplicit            bool
+	Lume                          LumeConfig
+	HyperV                        HyperVConfig
+	WindowsSandbox                WindowsSandboxConfig
+	Tailscale                     TailscaleConfig
+	Static                        StaticConfig
+	Results                       ResultsConfig
+	Shard                         ShardConfig
+	Cache                         CacheConfig
+	Profiles                      map[string]ProfileConfig
+	Presets                       map[string]PresetConfig
+	ProofTemplates                map[string]ProofTemplateConfig
+	Jobs                          map[string]JobConfig
+}
+
+type providerSelectionSource string
+
+const providerSelectionRequiredDiagnostic = "no provider selected; use --provider <name>, set CRABBOX_PROVIDER, or configure a provider; run 'crabbox providers recommend' to compare options"
+
+const (
+	providerSelectionCompiledDefault providerSelectionSource = "compiled_default"
+	providerSelectionUserConfig      providerSelectionSource = "user_config"
+	providerSelectionRepoConfig      providerSelectionSource = "repo_config"
+	providerSelectionEnvironment     providerSelectionSource = "environment"
+	providerSelectionFlag            providerSelectionSource = "flag"
+	providerSelectionRecordedRun     providerSelectionSource = "recorded_run"
+	providerSelectionLeaseContext    providerSelectionSource = "lease_context"
+)
+
+func setProviderSelection(cfg *Config, provider string, source providerSelectionSource) {
+	cfg.Provider = provider
+	cfg.providerSelectionSource = source
+}
+
+func providerSelectionIsActionable(cfg Config) bool {
+	if strings.TrimSpace(cfg.Provider) == "" {
+		return false
+	}
+	switch cfg.providerSelectionSource {
+	case providerSelectionUserConfig,
+		providerSelectionRepoConfig,
+		providerSelectionEnvironment,
+		providerSelectionFlag,
+		providerSelectionRecordedRun,
+		providerSelectionLeaseContext:
+		return true
+	default:
+		return false
+	}
+}
+
+// ProviderSelectionIsAuthoritativeRoute reports whether cfg names an exact
+// provider restored from lease or recorded-run context.
+func ProviderSelectionIsAuthoritativeRoute(cfg Config) bool {
+	switch cfg.providerSelectionSource {
+	case providerSelectionRecordedRun, providerSelectionLeaseContext:
+		return true
+	default:
+		return false
+	}
+}
+
+func providerSelectionSourceForConfigPath(trust configPathTrust) providerSelectionSource {
+	if !trust.trusted {
+		return providerSelectionRepoConfig
+	}
+	return providerSelectionUserConfig
+}
+
+type SyncConfig struct {
+	Source        string
+	Compression   string
+	Excludes      []string
+	Includes      []string
+	Delete        bool
+	Checksum      bool
+	GitSeed       bool
+	GitSeedSource string
+	GitOverlay    bool
+	Fingerprint   bool
+	BaseRef       string
+	Timeout       time.Duration
+	WarnFiles     int
+	WarnBytes     int64
+	FailFiles     int
+	FailBytes     int64
+	AllowLarge    bool
+}
+
+type RunConfig struct {
+	PreflightTools []string
+}
+
+type CapacityConfig struct {
+	MinVCPUs          int
+	MinMemoryMiB      int
+	Market            string
+	Strategy          string
+	Fallback          string
+	Regions           []string
+	AvailabilityZones []string
+	Hints             bool
+}
+
+type ExternalConfig struct {
+	Command                  string
+	Args                     []string
+	Config                   map[string]any
+	Capabilities             ExternalCapabilitiesConfig
+	Lifecycle                ExternalLifecycleConfig
+	Connection               ExternalConnectionConfig
+	WorkRoot                 string
+	RoutingFile              string
+	routingLoaded            bool
+	routingCredentialVersion int
+	routingDigest            string
+	routingGeneration        string
+	routingTargetOS          string
+	routingWindowsMode       string
+	routingArchitecture      string
+}
+
+type ExternalCapabilitiesConfig struct {
+	IdempotentLeaseID bool `yaml:"idempotentLeaseId,omitempty" json:"idempotentLeaseId,omitempty"`
+}
+
+type ExternalLifecycleConfig struct {
+	Doctor  ExternalLifecycleOperation `yaml:"doctor,omitempty" json:"doctor,omitempty"`
+	Acquire ExternalLifecycleOperation `yaml:"acquire,omitempty" json:"acquire,omitempty"`
+	Resolve ExternalLifecycleOperation `yaml:"resolve,omitempty" json:"resolve,omitempty"`
+	List    ExternalLifecycleOperation `yaml:"list,omitempty" json:"list,omitempty"`
+	Release ExternalLifecycleOperation `yaml:"release,omitempty" json:"release,omitempty"`
+	Touch   ExternalLifecycleOperation `yaml:"touch,omitempty" json:"touch,omitempty"`
+	Cleanup ExternalLifecycleOperation `yaml:"cleanup,omitempty" json:"cleanup,omitempty"`
+}
+
+type ExternalLifecycleOperation struct {
+	Argv              []string          `yaml:"argv,omitempty" json:"argv,omitempty"`
+	Steps             [][]string        `yaml:"steps,omitempty" json:"steps,omitempty"`
+	Env               map[string]string `yaml:"env,omitempty" json:"env,omitempty"`
+	AllowEnvArgv      bool              `yaml:"allowEnvArgv,omitempty" json:"allowEnvArgv,omitempty"`
+	AllowConfigArgv   bool              `yaml:"allowConfigArgv,omitempty" json:"allowConfigArgv,omitempty"`
+	Output            string            `yaml:"output,omitempty" json:"output,omitempty"`
+	NamePrefix        string            `yaml:"namePrefix,omitempty" json:"namePrefix,omitempty"`
+	RollbackOnFailure bool              `yaml:"rollbackOnFailure,omitempty" json:"rollbackOnFailure,omitempty"`
+}
+
+type ExternalConnectionConfig struct {
+	ResourceName         string                      `yaml:"resourceName,omitempty" json:"resourceName,omitempty"`
+	AllowEnvResourceName bool                        `yaml:"allowEnvResourceName,omitempty" json:"allowEnvResourceName,omitempty"`
+	CloudID              string                      `yaml:"cloudId,omitempty" json:"cloudId,omitempty"`
+	ServerType           string                      `yaml:"serverType,omitempty" json:"serverType,omitempty"`
+	Labels               map[string]string           `yaml:"labels,omitempty" json:"labels,omitempty"`
+	SSH                  ExternalSSHConnectionConfig `yaml:"ssh,omitempty" json:"ssh,omitempty"`
+	Desktop              ExternalDesktopConfig       `yaml:"desktop,omitempty" json:"desktop,omitzero"`
+}
+
+type ExternalSSHConnectionConfig struct {
+	User                string   `yaml:"user,omitempty" json:"user,omitempty"`
+	Host                string   `yaml:"host,omitempty" json:"host,omitempty"`
+	Key                 string   `yaml:"key,omitempty" json:"key,omitempty"`
+	Port                string   `yaml:"port,omitempty" json:"port,omitempty"`
+	FallbackPorts       []string `yaml:"fallbackPorts,omitempty" json:"fallbackPorts,omitempty"`
+	ReadyCheck          string   `yaml:"readyCheck,omitempty" json:"readyCheck,omitempty"`
+	AuthSecret          bool     `yaml:"authSecret,omitempty" json:"authSecret,omitempty"`
+	NoControlMaster     bool     `yaml:"noControlMaster,omitempty" json:"noControlMaster,omitempty"`
+	SSHConfigProxy      bool     `yaml:"sshConfigProxy,omitempty" json:"sshConfigProxy,omitempty"`
+	ProxyCommand        string   `yaml:"proxyCommand,omitempty" json:"proxyCommand,omitempty"`
+	AllowEnv            bool     `yaml:"allowEnv,omitempty" json:"allowEnv,omitempty"`
+	TrustProviderOutput bool     `yaml:"trustProviderOutput,omitempty" json:"trustProviderOutput,omitempty"`
+}
+
+type ExternalDesktopConfig struct {
+	Username    string `yaml:"username,omitempty" json:"username,omitempty"`
+	PasswordEnv string `yaml:"passwordEnv,omitempty" json:"passwordEnv,omitempty"`
+}
+
+type AsciiBoxConfig struct {
+	NoSnapshots bool
+	Visibility  string
+	NoEnv       bool
+	APIKey      string
+	BaseURL     string
+	CLIPath     string
+	Workdir     string
+}
+
+const DefaultCloudflareDynamicWorkersCompatibilityDate = "2026-06-12"
+
+type CloudflareDynamicWorkersConfig struct {
+	LoaderURL                      string
+	Token                          string
+	CompatibilityDate              string
+	CompatibilityFlags             []string
+	CacheMode                      string
+	Egress                         string
+	CPUMs                          int
+	Subrequests                    int
+	TimeoutSecs                    int
+	Metadata                       map[string]string
+	repositoryCPUMsCap             int
+	repositoryCPUMsCapActive       bool
+	repositorySubrequestsCap       int
+	repositorySubrequestsCapActive bool
+	repositoryTimeoutSecsCap       int
+	repositoryTimeoutSecsCapActive bool
+}
+
+type ParallelsConfig struct {
+	Template         string
+	Source           string
+	SourceID         string
+	SourceSnapshot   string
+	SourceSnapshotID string
+	CloneMode        string
+	Host             string
+	HostUser         string
+	HostKey          string
+	BootstrapKey     string
+	VMRoot           string
+	User             string
+	Password         string
+	WorkRoot         string
+	StartupTimeout   time.Duration
+	Templates        map[string]ParallelsTemplateConfig
+	Hosts            []ParallelsHostConfig
+	SelectedHost     string
+	// Separate from explicitSSHUser: provider overrides must not become generic
+	// connection settings when switching to another provider.
+	UserExplicit bool
+	// MaxVMs caps concurrent Crabbox VMs on the direct host. A selected fleet
+	// entry's own MaxVMs always wins, and this is not a default for fleet
+	// entries that omit it.
+	MaxVMs int
+}
+
+type ParallelsTemplateConfig struct {
+	Source           string
+	SourceID         string
+	SourceSnapshot   string
+	SourceSnapshotID string
+	TargetOS         string
+	WindowsMode      string
+	CloneMode        string
+	Host             string
+	HostUser         string
+	HostKey          string
+	VMRoot           string
+	User             string
+	WorkRoot         string
+	hostSource       credentialValueSource
+	hostKeySource    credentialValueSource
+}
+
+type ParallelsHostConfig struct {
+	Name       string
+	Host       string
+	User       string
+	Key        string
+	VMRoot     string
+	Targets    []string
+	MaxVMs     int
+	hostSource credentialValueSource
+	keySource  credentialValueSource
+}
+
+// DefaultTartImage is the immutable built-in image; the Tart adapter verifies its contents.
+const DefaultTartImage = "ghcr.io/cirruslabs/macos-sequoia-base@sha256:4947ac5ab1b2fdc46ab856132d2ba958f8e45b5f85192c66370dafc028c514dd"
+
+type ResultsConfig struct {
+	JUnit          []string
+	Auto           bool
+	FailOnFailures bool
+}
+
+type ShardConfig struct {
+	MaxCount       int
+	MaxConcurrency int
+}
+
+type CacheConfig struct {
+	Pnpm           bool
+	Npm            bool
+	Docker         bool
+	Git            bool
+	MaxGB          int
+	PurgeOnRelease bool
+	Volumes        []CacheVolumeConfig
+}
+
+type CacheVolumeConfig struct {
+	Name     string `json:"name,omitempty"`
+	Key      string `json:"key"`
+	Path     string `json:"path"`
+	SizeGB   int    `json:"sizeGB,omitempty"`
+	Required bool   `json:"required,omitempty"`
+}
+
+func ParseCacheVolumeSpecs(specs []string) ([]CacheVolumeConfig, error) {
+	volumes := []CacheVolumeConfig{}
+	for _, raw := range specs {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		volume, err := ParseCacheVolumeSpec(raw)
+		if err != nil {
+			return nil, err
+		}
+		volumes = append(volumes, volume)
+	}
+	return volumes, nil
+}
+
+func ParseCacheVolumeSpec(spec string) (CacheVolumeConfig, error) {
+	spec = strings.TrimSpace(spec)
+	name := ""
+	if before, after, ok := strings.Cut(spec, "="); ok {
+		name = strings.TrimSpace(before)
+		spec = strings.TrimSpace(after)
+	}
+	key, path, ok := strings.Cut(spec, ":")
+	if !ok {
+		return CacheVolumeConfig{}, Exit(2, "cache volume %q must use [name=]key:path", spec)
+	}
+	volume := CacheVolumeConfig{
+		Name: name,
+		Key:  strings.TrimSpace(key),
+		Path: strings.TrimSpace(path),
+	}
+	if err := validateCacheVolume(volume); err != nil {
+		return CacheVolumeConfig{}, err
+	}
+	if volume.Name == "" {
+		volume.Name = volume.Key
+	}
+	return volume, nil
+}
+
+func CacheVolumeStickyDiskSpecs(volumes []CacheVolumeConfig) []string {
+	specs := []string{}
+	for _, volume := range volumes {
+		if validateCacheVolume(volume) != nil {
+			continue
+		}
+		specs = append(specs, volume.Key+":"+volume.Path)
+	}
+	return specs
+}
+
+func normalizeFileCacheVolumes(files []fileCacheVolumeConfig) ([]CacheVolumeConfig, error) {
+	volumes := make([]CacheVolumeConfig, 0, len(files))
+	for _, file := range files {
+		volume := CacheVolumeConfig{
+			Name:   strings.TrimSpace(file.Name),
+			Key:    strings.TrimSpace(file.Key),
+			Path:   strings.TrimSpace(file.Path),
+			SizeGB: file.SizeGB,
+		}
+		if file.Required != nil {
+			volume.Required = *file.Required
+		}
+		if volume.Key == "" && volume.Name != "" {
+			volume.Key = volume.Name
+		}
+		if volume.Name == "" {
+			volume.Name = volume.Key
+		}
+		if err := validateCacheVolume(volume); err != nil {
+			return nil, err
+		}
+		volumes = append(volumes, volume)
+	}
+	return volumes, nil
+}
+
+func validateCacheVolume(volume CacheVolumeConfig) error {
+	if strings.TrimSpace(volume.Key) == "" {
+		return Exit(2, "cache volume key is required")
+	}
+	if strings.Contains(volume.Key, ":") {
+		return Exit(2, "cache volume key %q must not contain ':'", volume.Key)
+	}
+	if strings.TrimSpace(volume.Path) == "" {
+		return Exit(2, "cache volume path is required")
+	}
+	if !strings.HasPrefix(volume.Path, "/") {
+		return Exit(2, "cache volume path %q must be absolute", volume.Path)
+	}
+	if volume.SizeGB < 0 {
+		return Exit(2, "cache volume sizeGB must be non-negative")
+	}
+	return nil
+}
+
+// ValidateCacheVolumesForProvider checks provider support for configured cache volumes.
+func ValidateCacheVolumesForProvider(cfg Config) error {
+	if len(cfg.Cache.Volumes) == 0 {
+		return nil
+	}
+	provider, err := ProviderFor(cfg.Provider)
+	if err != nil {
+		return err
+	}
+	if provider.Spec().Features.Has(FeatureCacheVolume) {
+		return nil
+	}
+	for _, volume := range cfg.Cache.Volumes {
+		if volume.Required {
+			return Exit(2, "provider=%s does not support required cache volume %q", cfg.Provider, firstNonBlank(volume.Name, volume.Key))
+		}
+	}
+	return nil
+}
+
+type ProfileConfig struct {
+	Env            map[string]string
+	EnvAllow       []string
+	ArtifactGlobs  []string
+	Doctor         DoctorProfileConfig
+	Presets        map[string]PresetConfig
+	ProofTemplates map[string]ProofTemplateConfig
+}
+
+type DoctorProfileConfig struct {
+	Enabled        bool
+	Tools          []string
+	NodeMajor      int
+	MinDiskGB      int
+	RequireDocker  bool
+	RequireCompose bool
+}
+
+type PresetConfig struct {
+	Command       string
+	Shell         bool
+	Env           map[string]string
+	Preflight     bool
+	ArtifactGlobs []string
+	ProofTemplate string
+}
+
+type ProofTemplateConfig struct {
+	BehaviorAddressed     string
+	RealEnvironmentTested string
+	ExactSteps            string
+	ObservedResult        string
+	NotTested             string
+}
+
+type JobConfig struct {
+	Provider          string
+	Target            string
+	WindowsMode       string
+	Profile           string
+	Class             string
+	Architecture      string
+	ServerType        string
+	Market            string
+	TTL               time.Duration
+	IdleTimeout       time.Duration
+	Desktop           *bool
+	DesktopEnv        string
+	Browser           *bool
+	Code              *bool
+	Network           string
+	Hydrate           JobHydrateConfig
+	Actions           JobActionsConfig
+	Shell             bool
+	Command           string
+	NoSync            bool
+	SyncOnly          bool
+	Checksum          *bool
+	ForceSyncLarge    bool
+	JUnit             []string
+	Label             string
+	ArtifactGlobs     []string
+	RequiredArtifacts []string
+	Downloads         []string
+	Stop              string
+}
+
+type JobHydrateConfig struct {
+	Actions          bool
+	GitHubRunner     bool
+	WaitTimeout      time.Duration
+	KeepAliveMinutes int
+}
+
+type AccessConfig struct {
+	ClientID     string
+	ClientSecret string
+	Token        string
+}
+
+type BrokerMode string
+
+const (
+	BrokerModeManaged    BrokerMode = "managed"
+	BrokerModeRegistered BrokerMode = "registered"
+)
+
+func defaultConfig() Config {
+	cfg, err := loadConfigInputs()
+	if err != nil {
+		return baseConfig()
+	}
+	resolved, err := resolveLoadedConfig(cfg, "", "")
+	if err != nil {
+		// Flags may replace an invalid inherited selector. Keep the other
+		// inherited defaults instead of silently resetting the entire config.
+		return cfg
+	}
+	return resolved
+}
+
+func loadConfig() (Config, error) {
+	return loadConfigWithOverrides("", "")
+}
+
+func loadConfigWithOverrides(coordinator, provider string) (Config, error) {
+	return loadConfigWithFlagOverrides(coordinator, provider, nil)
+}
+
+func loadConfigWithFlagOverrides(coordinator, provider string, fs *flag.FlagSet) (Config, error) {
+	cfg, err := loadConfigInputs()
+	if err != nil {
+		return Config{}, err
+	}
+	if fs != nil {
+		if err := applyConfigSelectorFlags(&cfg, fs); err != nil {
+			return Config{}, err
+		}
+	}
+	return resolveLoadedConfig(cfg, coordinator, provider)
+}
+
+// loadConfigForFlags resolves selectors before provider defaults can validate
+// them. Commands still apply their complete flag sets at their own boundary.
+func loadConfigForFlags(fs *flag.FlagSet) (Config, error) {
+	return loadConfigWithFlagOverrides("", "", fs)
+}
+
+func loadConfigInputs() (Config, error) {
+	cfg := baseConfig()
+	for _, path := range configPaths() {
+		trust := classifyConfigPath(path)
+		if err := applyConfigFile(&cfg, path, trust); err != nil {
+			return Config{}, err
+		}
+	}
+	if err := applyEnv(&cfg); err != nil {
+		return Config{}, err
+	}
+	return cfg, nil
+}
+
+func resolveLoadedConfig(cfg Config, coordinator, provider string) (Config, error) {
+	// Validate this cross-provider environment destination before provider
+	// dispatch. The selected value may itself be CRABBOX_PROVIDER, so waiting
+	// for External provider validation would let that value route around it.
+	if err := ValidateExternalDesktopPasswordEnvironmentName(cfg.External.Connection.Desktop.PasswordEnv); err != nil {
+		return Config{}, Exit(2, "%v", err)
+	}
+	applyCloudflareDynamicWorkersRepositoryCaps(&cfg)
+	if coordinator = strings.TrimSpace(coordinator); coordinator != "" {
+		cfg.Coordinator = coordinator
+		markCoordinatorDestinationExplicit(&cfg)
+	}
+	if provider = strings.TrimSpace(provider); provider != "" {
+		setProviderSelection(&cfg, provider, providerSelectionFlag)
+		cfg.brokerProvider = ""
+	}
+	if err := normalizeBrokerConfig(&cfg); err != nil {
+		return Config{}, err
+	}
+	canonicalizeConfigProvider(&cfg)
+	if err := routeConfiguredProvider(&cfg); err != nil {
+		return Config{}, err
+	}
+	if err := applyProviderConfigDefaults(&cfg); err != nil {
+		return Config{}, err
+	}
+	normalizeTargetConfig(&cfg)
+	if err := validateTargetConfig(cfg); err != nil {
+		return Config{}, err
+	}
+	if err := validateNetworkConfig(cfg); err != nil {
+		return Config{}, err
+	}
+	if cfg.ServerType == "" {
+		cfg.ServerType = serverTypeForConfig(cfg)
+	}
+	completeCanonicalConfigInputs(&cfg)
+	return cfg, nil
+}
+
+func normalizeBrokerConfig(cfg *Config) error {
+	mode, err := normalizeBrokerMode(string(cfg.BrokerMode))
+	if err != nil {
+		return err
+	}
+	cfg.BrokerMode = mode
+	if mode == BrokerModeRegistered && strings.TrimSpace(cfg.Coordinator) == "" {
+		return Exit(2, "broker.mode=registered requires broker.url or coordinator")
+	}
+	return nil
+}
+
+func normalizeBrokerMode(value string) (BrokerMode, error) {
+	mode := BrokerMode(strings.ToLower(strings.TrimSpace(value)))
+	if mode == "" {
+		mode = BrokerModeManaged
+	}
+	switch mode {
+	case BrokerModeManaged, BrokerModeRegistered:
+		return mode, nil
+	default:
+		return "", Exit(2, "broker.mode must be managed or registered")
+	}
+}
+
+func canonicalizeConfigProvider(cfg *Config) {
+	provider, err := ProviderFor(cfg.Provider)
+	if err == nil {
+		cfg.Provider = provider.Spec().Name
+	}
+}
+
+func prepareProviderSelection(cfg *Config, provider string) error {
+	cfg.Provider = strings.TrimSpace(provider)
+	prepareProviderDefaults(cfg)
+	return nil
+}
+
+func finalizeProviderSelection(cfg *Config) error {
+	if err := routeConfiguredProvider(cfg); err != nil {
+		return err
+	}
+	return applyProviderConfigDefaults(cfg)
+}
+
+// ApplyLinuxConnectionDefaults restores explicit connection settings before applying Linux defaults.
+func ApplyLinuxConnectionDefaults(cfg *Config, defaultSSHUser, defaultSSHPort string) {
+	if !IsTargetExplicit(cfg) {
+		cfg.TargetOS = targetLinux
+	}
+	if cfg.explicitWindowsMode != "" {
+		cfg.WindowsMode = cfg.explicitWindowsMode
+	} else {
+		cfg.WindowsMode = windowsModeNormal
+	}
+	if cfg.explicitWorkRoot != "" {
+		cfg.WorkRoot = cfg.explicitWorkRoot
+	} else {
+		cfg.WorkRoot = defaultPOSIXWorkRoot
+	}
+	if cfg.explicitSSHUser != "" {
+		cfg.SSHUser = cfg.explicitSSHUser
+	} else {
+		cfg.SSHUser = defaultSSHUser
+	}
+	if cfg.explicitSSHPort != "" {
+		cfg.SSHPort = cfg.explicitSSHPort
+	} else {
+		cfg.SSHPort = defaultSSHPort
+	}
+}
+
+func applyProviderConfigDefaults(cfg *Config) error {
+	target, mode := cfg.TargetOS, cfg.explicitWindowsMode
+	if err := applyProviderConfigDefaultValues(cfg); err != nil {
+		return err
+	}
+	// Templates and adapters supply defaults, not replacements for explicit
+	// platform flags. Preserve their values before target validation runs.
+	if cfg.targetFlagExplicit {
+		cfg.TargetOS = target
+		if normalizeTargetOS(target) != targetWindows {
+			cfg.WindowsMode = windowsModeNormal
+		}
+	}
+	if cfg.windowsModeFlagExplicit && mode != "" {
+		cfg.WindowsMode = normalizeWindowsMode(mode)
+	}
+	if provider, err := ProviderFor(cfg.Provider); err == nil {
+		if _, ok := provider.(ProviderConfigDefaulter); ok {
+			if phase, ok := provider.(ProviderConfigDefaultsPhase); ok && phase.ConfigDefaultsTargetFinalization() == ProviderConfigDefaultsCallerFinalizes {
+				return nil
+			}
+			normalizeTargetConfig(cfg)
+			return validateTargetConfig(*cfg)
+		}
+	}
+	return nil
+}
+
+func applyProviderConfigDefaultValues(cfg *Config) error {
+	prepareProviderDefaults(cfg)
+	if normalized, err := NormalizeArchitecture(cfg.Architecture); err != nil {
+		return err
+	} else {
+		cfg.Architecture = normalized
+	}
+	if normalized, err := normalizeOSImage(cfg.OSImage); err != nil {
+		return err
+	} else {
+		cfg.OSImage = normalized
+	}
+	applySingleProviderTargetDefault(cfg)
+	applyOSImageProviderDefaults(cfg, false)
+	if provider, err := ProviderFor(cfg.Provider); err == nil {
+		if defaulter, ok := provider.(ProviderConfigDefaulter); ok {
+			if err := defaulter.ApplyConfigDefaults(cfg); err != nil {
+				return err
+			}
+			return nil
+		}
+	}
+	if cfg.Provider == "tart" || cfg.Provider == "local-tart" || cfg.Provider == "macos-vm" {
+		if cfg.Tart.User != "" {
+			cfg.SSHUser = cfg.Tart.User
+		}
+		if cfg.SSHPort == "" || cfg.SSHPort == baseConfig().SSHPort {
+			cfg.SSHPort = "22"
+		}
+		cfg.SSHFallbackPorts = nil
+		if cfg.Tart.WorkRoot != "" {
+			cfg.WorkRoot = cfg.Tart.WorkRoot
+		}
+		if !IsTargetExplicit(cfg) && (cfg.TargetOS == "" || cfg.TargetOS == targetLinux) {
+			cfg.TargetOS = targetMacOS
+		}
+		if !cfg.ServerTypeExplicit && cfg.Tart.Image != "" {
+			cfg.ServerType = cfg.Tart.Image
+		}
+		return nil
+	}
+	if cfg.Provider == "lume" || cfg.Provider == "local-lume" || cfg.Provider == "lume-macos" {
+		if cfg.Lume.User != "" {
+			cfg.SSHUser = cfg.Lume.User
+		}
+		if cfg.SSHPort == "" || cfg.SSHPort == baseConfig().SSHPort {
+			cfg.SSHPort = "22"
+		}
+		cfg.SSHFallbackPorts = nil
+		if cfg.Lume.WorkRoot != "" {
+			cfg.WorkRoot = cfg.Lume.WorkRoot
+		}
+		if !IsTargetExplicit(cfg) && (cfg.TargetOS == "" || cfg.TargetOS == targetLinux) {
+			cfg.TargetOS = targetMacOS
+		}
+		if !cfg.ServerTypeExplicit && cfg.Lume.Base != "" {
+			cfg.ServerType = cfg.Lume.Base
+		}
+		return nil
+	}
+	if cfg.Provider == "apple-vm" || cfg.Provider == "applevm" {
+		if cfg.AppleVM.User != "" {
+			cfg.SSHUser = cfg.AppleVM.User
+		}
+		if cfg.SSHPort == "" || cfg.SSHPort == baseConfig().SSHPort {
+			cfg.SSHPort = "22"
+		}
+		cfg.SSHFallbackPorts = nil
+		base := baseConfig()
+		if cfg.AppleVM.WorkRoot != "" && (IsDefaultWorkRoot(cfg.WorkRoot) || cfg.AppleVM.WorkRoot != base.AppleVM.WorkRoot) {
+			cfg.WorkRoot = cfg.AppleVM.WorkRoot
+		}
+		if cfg.TargetOS == "" {
+			cfg.TargetOS = targetLinux
+		}
+		if !cfg.ServerTypeExplicit && cfg.AppleVM.Image != "" {
+			cfg.ServerType = redactRemoteURL(cfg.AppleVM.Image)
+		}
+		return nil
+	}
+	if cfg.Provider == "incus" {
+		base := baseConfig()
+		if cfg.Incus.User != "" && (cfg.SSHUser == "" || cfg.SSHUser == base.SSHUser || cfg.Incus.User != base.Incus.User) {
+			cfg.SSHUser = cfg.Incus.User
+		}
+		if cfg.SSHPort == "" || cfg.SSHPort == base.SSHPort {
+			cfg.SSHPort = blank(cfg.Incus.ProxyListenPort, "22")
+		}
+		cfg.SSHFallbackPorts = nil
+		if cfg.Incus.WorkRoot != "" && (isDefaultWorkRoot(cfg.WorkRoot) || cfg.Incus.WorkRoot != base.Incus.WorkRoot) {
+			cfg.WorkRoot = cfg.Incus.WorkRoot
+		}
+		if cfg.TargetOS == "" {
+			cfg.TargetOS = targetLinux
+		}
+		if !cfg.ServerTypeExplicit {
+			cfg.ServerType = incusServerTypeForConfig(*cfg)
+		}
+		return nil
+	}
+	if cfg.Provider == "coder" {
+		base := baseConfig()
+		if cfg.SSHUser == "" || cfg.SSHUser == base.SSHUser {
+			cfg.SSHUser = "coder"
+		}
+		if cfg.SSHPort == "" || cfg.SSHPort == base.SSHPort {
+			cfg.SSHPort = "22"
+		}
+		cfg.SSHFallbackPorts = nil
+		if !isDefaultWorkRoot(cfg.WorkRoot) && (cfg.Coder.WorkRoot == "" || cfg.Coder.WorkRoot == base.Coder.WorkRoot) {
+			cfg.Coder.WorkRoot = cfg.WorkRoot
+		} else if cfg.Coder.WorkRoot == "" {
+			cfg.Coder.WorkRoot = base.Coder.WorkRoot
+		}
+		if cfg.Coder.WorkRoot != "" {
+			cfg.WorkRoot = cfg.Coder.WorkRoot
+		}
+		if cfg.TargetOS == "" {
+			cfg.TargetOS = targetLinux
+		}
+		return nil
+	}
+	if cfg.Provider == "nomad" {
+		if !IsTargetExplicit(cfg) {
+			cfg.TargetOS = targetLinux
+		}
+		if cfg.Nomad.Workdir != "" {
+			cfg.WorkRoot = cfg.Nomad.Workdir
+		}
+		cfg.SSHFallbackPorts = nil
+		return nil
+	}
+	if cfg.Provider == "firecracker" {
+		base := baseConfig()
+		if cfg.Firecracker.User != "" && (cfg.SSHUser == "" || cfg.SSHUser == base.SSHUser || cfg.Firecracker.User != base.Firecracker.User) {
+			cfg.SSHUser = cfg.Firecracker.User
+		}
+		if cfg.SSHPort == "" || cfg.SSHPort == base.SSHPort {
+			cfg.SSHPort = "22"
+		}
+		cfg.SSHFallbackPorts = nil
+		if cfg.Firecracker.WorkRoot != "" && (isDefaultWorkRoot(cfg.WorkRoot) || cfg.Firecracker.WorkRoot != base.Firecracker.WorkRoot) {
+			cfg.WorkRoot = cfg.Firecracker.WorkRoot
+		}
+		if cfg.TargetOS == "" {
+			cfg.TargetOS = targetLinux
+		}
+		if !cfg.ServerTypeExplicit {
+			cfg.ServerType = firecrackerServerTypeForConfig(*cfg)
+		}
+		return nil
+	}
+	if cfg.Provider != "proxmox" {
+		if cfg.Provider == "xcp-ng" {
+			if cfg.XCPNg.User != "" {
+				cfg.SSHUser = cfg.XCPNg.User
+			}
+			if cfg.XCPNg.WorkRoot != "" {
+				cfg.WorkRoot = cfg.XCPNg.WorkRoot
+			}
+			return nil
+		}
+		if cfg.Provider != "parallels" {
+			return nil
+		}
+		if cfg.Parallels.Template != "" && !cfg.parallelsTemplateApplied {
+			if err := ApplyParallelsTemplateConfig(cfg, cfg.Parallels.Template); err != nil {
+				return err
+			}
+		}
+		if cfg.Parallels.User != "" && (cfg.Parallels.UserExplicit || !IsSSHUserExplicit(cfg)) {
+			cfg.SSHUser = cfg.Parallels.User
+		}
+		if cfg.Parallels.WorkRoot != "" {
+			cfg.WorkRoot = cfg.Parallels.WorkRoot
+		}
+		return nil
+	}
+	if cfg.Proxmox.User != "" {
+		cfg.SSHUser = cfg.Proxmox.User
+	}
+	if cfg.Proxmox.WorkRoot != "" {
+		cfg.WorkRoot = cfg.Proxmox.WorkRoot
+	}
+	return nil
+}
+
+func applySingleProviderTargetDefault(cfg *Config) {
+	if cfg == nil {
+		return
+	}
+	provider, err := ProviderFor(cfg.Provider)
+	if err != nil {
+		return
+	}
+	providerName := provider.Spec().Name
+	if IsTargetExplicit(cfg) {
+		cfg.inferredTargetProvider = ""
+		return
+	}
+	if cfg.inferredTargetProvider != "" && cfg.inferredTargetProvider != providerName {
+		cfg.TargetOS = targetLinux
+		cfg.inferredTargetProvider = ""
+		if cfg.explicitWindowsMode != "" {
+			cfg.WindowsMode = cfg.explicitWindowsMode
+		} else {
+			cfg.WindowsMode = windowsModeNormal
+		}
+	}
+	if cfg.TargetOS != "" && cfg.TargetOS != targetLinux {
+		return
+	}
+	spec := provider.Spec()
+	if len(spec.Targets) != 1 {
+		return
+	}
+	target := spec.Targets[0]
+	if strings.TrimSpace(target.OS) == "" {
+		return
+	}
+	cfg.TargetOS = strings.TrimSpace(target.OS)
+	cfg.inferredTargetProvider = providerName
+	if cfg.TargetOS == targetWindows {
+		if strings.TrimSpace(target.WindowsMode) != "" {
+			cfg.WindowsMode = strings.TrimSpace(target.WindowsMode)
+		}
+	} else if cfg.explicitWindowsMode == "" {
+		cfg.WindowsMode = windowsModeNormal
+	}
+}
+
+func prepareProviderDefaults(cfg *Config) {
+	provider, err := ProviderFor(cfg.Provider)
+	if err != nil {
+		return
+	}
+	providerName := provider.Spec().Name
+	if cfg.providerDefaultsApplied != "" && cfg.providerDefaultsApplied != providerName {
+		if cfg.providerDefaultsApplied == parallelsProvider {
+			cfg.parallelsTemplateApplied = false
+		}
+		resetProviderDerivedDefaults(cfg)
+		if !IsTargetExplicit(cfg) && cfg.inferredTargetProvider != "" {
+			cfg.TargetOS = targetLinux
+			cfg.inferredTargetProvider = ""
+			if cfg.explicitWindowsMode != "" {
+				cfg.WindowsMode = cfg.explicitWindowsMode
+			} else {
+				cfg.WindowsMode = windowsModeNormal
+			}
+		}
+	}
+	cfg.providerDefaultsApplied = providerName
+}
+
+func resetProviderDerivedDefaults(cfg *Config) {
+	base := baseConfig()
+	if cfg.explicitSSHUser != "" {
+		cfg.SSHUser = cfg.explicitSSHUser
+	} else {
+		cfg.SSHUser = base.SSHUser
+	}
+	if cfg.explicitSSHPort != "" {
+		cfg.SSHPort = cfg.explicitSSHPort
+	} else {
+		cfg.SSHPort = base.SSHPort
+	}
+	if !cfg.sshFallbackPortsExplicit {
+		cfg.SSHFallbackPorts = append([]string(nil), base.SSHFallbackPorts...)
+	} else {
+		cfg.SSHFallbackPorts = append([]string(nil), cfg.explicitSSHFallbackPorts...)
+	}
+	if cfg.explicitWorkRoot != "" {
+		cfg.WorkRoot = cfg.explicitWorkRoot
+	} else {
+		cfg.WorkRoot = base.WorkRoot
+	}
+	if !cfg.locationExplicit {
+		cfg.Location = base.Location
+	}
+	if !cfg.imageExplicit {
+		cfg.Image = base.Image
+	}
+	if !cfg.ServerTypeExplicit {
+		cfg.ServerType = base.ServerType
+	}
+}
+
+func applyOSImageProviderDefaults(cfg *Config, force bool) {
+	if normalizeTargetOS(cfg.TargetOS) != targetLinux {
+		return
+	}
+	hetznerImage, azureImage, gcpImage, linodeImage, isloImage, containerImage, err := osImageDefaultProviderImagesForArchitecture(cfg.OSImage, effectiveArchitectureForConfig(*cfg))
+	if err != nil {
+		return
+	}
+	multipassImage, err := osImageDefaultMultipassImage(cfg.OSImage)
+	if err != nil {
+		return
+	}
+	appleVMImage, err := osImageDefaultAppleVMImage(cfg.OSImage)
+	if err != nil {
+		return
+	}
+	appleVMSHA256, err := osImageDefaultAppleVMSHA256(cfg.OSImage)
+	if err != nil {
+		return
+	}
+	base := baseConfig()
+	wasOSDefault := cfg.osImageProviderDefaults != ""
+	if force || cfg.Image == "" || (!cfg.imageExplicit && (cfg.Image == base.Image || wasOSDefault)) {
+		cfg.Image = hetznerImage
+	}
+	cfg.Azure.applyOSImageDefault(azureImage, base.Azure.Image, force, wasOSDefault)
+	cfg.GCP.applyOSImageDefault(gcpImage, base.GCP.Image, force, wasOSDefault)
+	if force || cfg.Linode.Image == "" || (!cfg.linodeImageExplicit && (cfg.Linode.Image == base.Linode.Image || wasOSDefault)) {
+		cfg.Linode.Image = linodeImage
+	}
+	if force || cfg.Islo.Image == "" || (!cfg.isloImageExplicit && (cfg.Islo.Image == base.Islo.Image || wasOSDefault)) {
+		cfg.Islo.Image = isloImage
+	}
+	if force || cfg.LocalContainer.Image == "" || (!cfg.localContainerImageExplicit && (cfg.LocalContainer.Image == base.LocalContainer.Image || wasOSDefault)) {
+		cfg.LocalContainer.Image = containerImage
+	}
+	if force || cfg.AppleContainer.Image == "" || (!cfg.appleContainerImageExplicit && (cfg.AppleContainer.Image == base.AppleContainer.Image || wasOSDefault)) {
+		cfg.AppleContainer.Image = containerImage
+	}
+	if force || cfg.AppleVM.Image == "" || (!cfg.appleVMImageExplicit && (cfg.AppleVM.Image == base.AppleVM.Image || wasOSDefault)) {
+		cfg.AppleVM.Image = appleVMImage
+	}
+	if !cfg.appleVMImageSHA256Explicit && (force || (cfg.AppleVM.ImageSHA256 == "" && cfg.AppleVM.Image == appleVMImage) || (!cfg.appleVMImageExplicit && (cfg.AppleVM.ImageSHA256 == "" || wasOSDefault))) {
+		cfg.AppleVM.ImageSHA256 = appleVMSHA256
+	}
+	if force || cfg.Multipass.Image == "" || (!cfg.multipassImageExplicit && (cfg.Multipass.Image == base.Multipass.Image || wasOSDefault)) {
+		cfg.Multipass.Image = multipassImage
+	}
+	cfg.osImageProviderDefaults = cfg.OSImage
+}
+
+func MarkIsloImageExplicit(cfg *Config) {
+	cfg.isloImageExplicit = true
+}
+
+func MarkCapacityMarketExplicit(cfg *Config) {
+	cfg.capacityMarketExplicit = true
+}
+
+func CapacityMarketExplicit(cfg Config) bool {
+	return cfg.capacityMarketExplicit
+}
+
+func IsloImageExplicit(cfg Config) bool {
+	return cfg.isloImageExplicit
+}
+
+func MarkIsloVCPUsExplicit(cfg *Config) {
+	cfg.isloVCPUsExplicit = true
+}
+
+func IsloVCPUsExplicit(cfg Config) bool {
+	return cfg.isloVCPUsExplicit
+}
+
+func MarkIsloMemoryMBExplicit(cfg *Config) {
+	cfg.isloMemoryMBExplicit = true
+}
+
+func IsloMemoryMBExplicit(cfg Config) bool {
+	return cfg.isloMemoryMBExplicit
+}
+
+func MarkIsloDiskGBExplicit(cfg *Config) {
+	cfg.isloDiskGBExplicit = true
+}
+
+func IsloDiskGBExplicit(cfg Config) bool {
+	return cfg.isloDiskGBExplicit
+}
+
+func MarkLocalContainerImageExplicit(cfg *Config) {
+	cfg.localContainerImageExplicit = true
+}
+
+func MarkLocalContainerRuntimeExplicit(cfg *Config) {
+	cfg.localContainerRuntimeExplicit = true
+}
+
+func LocalContainerRuntimeExplicit(cfg Config) bool {
+	return cfg.localContainerRuntimeExplicit
+}
+
+func MarkLocalContainerWorkRootExplicit(cfg *Config) {
+	cfg.localContainerRootExplicit = true
+}
+
+func LocalContainerWorkRootExplicit(cfg Config) bool {
+	return cfg.localContainerRootExplicit
+}
+
+func MarkAppleContainerImageExplicit(cfg *Config) {
+	cfg.appleContainerImageExplicit = true
+}
+
+func AppleContainerImageExplicit(cfg Config) bool {
+	return cfg.appleContainerImageExplicit
+}
+
+func MarkAppleVMImageExplicit(cfg *Config) {
+	cfg.appleVMImageExplicit = true
+	cfg.appleVMImageSHA256Explicit = false
+}
+
+func AppleVMImageExplicit(cfg Config) bool {
+	return cfg.appleVMImageExplicit
+}
+
+func MarkAppleVMImageSHA256Explicit(cfg *Config) {
+	cfg.appleVMImageSHA256Explicit = true
+}
+
+func AppleVMCPUsExplicit(cfg Config) bool {
+	return cfg.appleVMCPUsExplicit
+}
+
+func MarkAppleVMCPUsExplicit(cfg *Config) {
+	cfg.appleVMCPUsExplicit = true
+}
+
+func AppleVMMemoryExplicit(cfg Config) bool {
+	return cfg.appleVMMemoryExplicit
+}
+
+func MarkAppleVMMemoryExplicit(cfg *Config) {
+	cfg.appleVMMemoryExplicit = true
+}
+
+func AppleVMDiskExplicit(cfg Config) bool {
+	return cfg.appleVMDiskExplicit
+}
+
+func MarkAppleVMDiskExplicit(cfg *Config) {
+	cfg.appleVMDiskExplicit = true
+}
+
+func MarkMultipassImageExplicit(cfg *Config) {
+	cfg.multipassImageExplicit = true
+}
+
+func MarkTartImageExplicit(cfg *Config) {
+	cfg.tartImageExplicit = true
+}
+
+func IsTartDiskExplicit(cfg *Config) bool {
+	return cfg.tartDiskExplicit
+}
+
+func MarkTartDiskExplicit(cfg *Config) {
+	cfg.tartDiskExplicit = true
+}
+
+func IsTartCPUsExplicit(cfg *Config) bool {
+	return cfg.tartCPUsExplicit
+}
+
+func MarkTartCPUsExplicit(cfg *Config) {
+	cfg.tartCPUsExplicit = true
+}
+
+func IsTartMemoryExplicit(cfg *Config) bool {
+	return cfg.tartMemoryExplicit
+}
+
+func MarkTartMemoryExplicit(cfg *Config) {
+	cfg.tartMemoryExplicit = true
+}
+
+func IsTargetExplicit(cfg *Config) bool {
+	return cfg.targetExplicit
+}
+
+func MarkTargetExplicit(cfg *Config) {
+	cfg.targetExplicit = true
+	cfg.credentialProvenance.externalDesktopTarget = credentialSourceFlag
+	if normalizeTargetOS(cfg.TargetOS) != targetWindows {
+		cfg.WindowsMode = windowsModeNormal
+		cfg.credentialProvenance.externalDesktopMode = credentialSourceFlag
+	}
+}
+
+func IsSSHUserExplicit(cfg *Config) bool {
+	return cfg.explicitSSHUser != ""
+}
+
+func MarkSSHUserExplicit(cfg *Config) {
+	cfg.explicitSSHUser = cfg.SSHUser
+}
+
+func IsSSHKeyExplicit(cfg *Config) bool {
+	return cfg != nil && cfg.SSHKey != "" && (cfg.explicitSSHKey != "" || cfg.SSHKey != baseConfig().SSHKey)
+}
+
+func MarkSSHKeyExplicit(cfg *Config) {
+	cfg.explicitSSHKey = cfg.SSHKey
+}
+
+func IsSSHPortExplicit(cfg *Config) bool {
+	return cfg.explicitSSHPort != ""
+}
+
+func MarkSSHPortExplicit(cfg *Config) {
+	cfg.explicitSSHPort = cfg.SSHPort
+}
+
+func IsWorkRootExplicit(cfg *Config) bool {
+	return cfg.explicitWorkRoot != ""
+}
+
+func MarkWorkRootExplicit(cfg *Config) {
+	cfg.explicitWorkRoot = cfg.WorkRoot
+}
+
+func IsBoxdWorkRootExplicit(cfg *Config) bool {
+	return cfg.boxdWorkRootExplicit
+}
+
+func MarkBoxdWorkRootExplicit(cfg *Config) {
+	cfg.boxdWorkRootExplicit = true
+}
+
+func IsSealosDevboxWorkRootExplicit(cfg *Config) bool {
+	return cfg != nil && cfg.sealosDevboxWorkRootExplicit
+}
+
+func MarkSealosDevboxWorkRootExplicit(cfg *Config) {
+	cfg.sealosDevboxWorkRootExplicit = true
+}
+
+func EffectiveSealosDevboxWorkRoot(cfg Config) string {
+	if IsSealosDevboxWorkRootExplicit(&cfg) {
+		return Blank(strings.TrimSpace(cfg.SealosDevbox.WorkRoot), baseConfig().SealosDevbox.WorkRoot)
+	}
+	if IsWorkRootExplicit(&cfg) {
+		return strings.TrimSpace(cfg.WorkRoot)
+	}
+	return Blank(strings.TrimSpace(cfg.SealosDevbox.WorkRoot), baseConfig().SealosDevbox.WorkRoot)
+}
+
+func IsHostingerWorkRootExplicit(cfg *Config) bool {
+	return cfg.hostingerWorkRootExplicit
+}
+
+func IsHostingerUserExplicit(cfg *Config) bool {
+	return cfg.hostingerUserExplicit
+}
+
+func MarkHostingerUserExplicit(cfg *Config) {
+	cfg.hostingerUserExplicit = true
+}
+
+func MarkHostingerWorkRootExplicit(cfg *Config) {
+	cfg.hostingerWorkRootExplicit = true
+}
+
+func IsNvidiaBrevTargetExplicit(cfg *Config) bool {
+	return cfg.nvidiaBrevTargetExplicit
+}
+
+func MarkNvidiaBrevTargetExplicit(cfg *Config) {
+	cfg.nvidiaBrevTargetExplicit = true
+}
+
+func IsNvidiaBrevWorkRootExplicit(cfg *Config) bool {
+	return cfg.nvidiaBrevWorkRootExplicit
+}
+
+func MarkNvidiaBrevWorkRootExplicit(cfg *Config) {
+	cfg.nvidiaBrevWorkRootExplicit = true
+}
+
+func IsVastWorkRootExplicit(cfg *Config) bool {
+	return cfg.vastWorkRootExplicit
+}
+
+func MarkVastWorkRootExplicit(cfg *Config) {
+	cfg.vastWorkRootExplicit = true
+}
+
+func EffectiveVastWorkRoot(cfg Config) string {
+	return resolveExplicitProviderWorkRoot(cfg.Vast.WorkRoot, VastConfigDefaultWorkRoot, cfg.explicitWorkRoot, IsVastWorkRootExplicit(&cfg))
+}
+
+func NormalizeVastInstanceType(value string) string {
+	return normalizeVastInstanceType(value)
+}
+
+func normalizeVastInstanceType(value string) string {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "on-demand", "on_demand":
+		return "ondemand"
+	default:
+		return strings.ToLower(strings.TrimSpace(value))
+	}
+}
+
+func EffectiveNvidiaBrevWorkRoot(cfg Config) string {
+	return resolveExplicitProviderWorkRoot(cfg.NvidiaBrev.WorkRoot, NvidiaBrevConfigDefaultWorkRoot, cfg.explicitWorkRoot, IsNvidiaBrevWorkRootExplicit(&cfg))
+}
+
+func resolveExplicitProviderWorkRoot(providerRoot, providerFallback, explicitGenericRoot string, providerExplicit bool) string {
+	if !providerExplicit && (providerRoot == "" || providerRoot == providerFallback) && explicitGenericRoot != "" {
+		return explicitGenericRoot
+	}
+	if providerRoot == "" {
+		return providerFallback
+	}
+	return providerRoot
+}
+
+func DeleteOnReleaseExplicit(cfg Config, provider string) bool {
+	return cfg.deleteOnReleaseExplicit[normalizeProviderName(provider)]
+}
+
+func MarkDeleteOnReleaseExplicit(cfg *Config, provider string) {
+	if cfg.deleteOnReleaseExplicit == nil {
+		cfg.deleteOnReleaseExplicit = map[string]bool{}
+	}
+	cfg.deleteOnReleaseExplicit[normalizeProviderName(provider)] = true
+}
+
+func GitHubCodespacesRetentionExplicit(cfg Config) bool {
+	return cfg.githubCodespacesRetentionSet
+}
+
+func MarkGitHubCodespacesRetentionExplicit(cfg *Config) {
+	cfg.githubCodespacesRetentionSet = true
+}
+
+func EffectiveHostingerWorkRoot(cfg Config) string {
+	if cfg.Hostinger.WorkRoot != "" {
+		return cfg.Hostinger.WorkRoot
+	}
+	if cfg.explicitWorkRoot != "" {
+		return cfg.explicitWorkRoot
+	}
+	user := strings.TrimSpace(cfg.Hostinger.User)
+	if user == "" {
+		user = HostingerConfigDefaultUser
+	}
+	return "/home/" + user + "/crabbox"
+}
+
+func baseConfig() Config {
+	home, _ := os.UserHomeDir()
+	sshKey := ""
+	if home != "" {
+		sshKey = filepath.Join(home, ".ssh", "id_ed25519")
+	}
+
+	class := "beast"
+	provider := "hetzner"
+	osImage := defaultOSImage
+	hetznerImage, azureImage, gcpImage, linodeImage, isloImage, containerImage, _ := osImageDefaultProviderImages(osImage)
+	multipassImage, _ := osImageDefaultMultipassImage(osImage)
+	return Config{
+		Profile:                 "default",
+		DirectLeases:            "allow",
+		Provider:                provider,
+		providerSelectionSource: providerSelectionCompiledDefault,
+		TargetOS:                "linux",
+		Architecture:            ArchitectureAMD64,
+		OSImage:                 osImage,
+		WindowsMode:             "normal",
+		DesktopEnv:              desktopEnvXFCE,
+		Network:                 NetworkAuto,
+		Class:                   class,
+		ServerType:              "",
+		BrokerMode:              BrokerModeManaged,
+		BrokerAutoWebVNC:        true,
+		Location:                "fsn1",
+		Image:                   hetznerImage,
+		AWSRegion:               "eu-west-1",
+		AWSSSHTransport:         AWSSSHTransportDirect,
+		AWSRootGB:               0,
+		AWSLambdaMicroVM:        defaultAWSLambdaMicroVMConfig(),
+		Azure:                   initialAzureConfig(azureImage),
+		AzureDynamicSessions:    defaultAzureDynamicSessionsConfig(),
+		AzureSandbox:            defaultAzureSandboxConfig(),
+		GCP:                     initialGCPConfig(gcpImage),
+		DigitalOcean:            defaultDigitalOceanConfig(),
+		Vultr:                   defaultVultrConfig(),
+		Linode:                  initialLinodeConfig(linodeImage),
+		GitHubCodespaces:        initialGitHubCodespacesConfig(),
+		Lambda:                  initialLambdaConfig(),
+		OVH:                     defaultOVHConfig(),
+		Scaleway:                defaultScalewayConfig(),
+		TencentCloud:            defaultTencentCloudConfig(),
+		Incus:                   initialIncusConfig(),
+		Static:                  defaultStaticConfig(),
+		SSHUser:                 "crabbox",
+		SSHKey:                  sshKey,
+		SSHPort:                 "2222",
+		SSHFallbackPorts:        []string{"22"},
+		ProviderKey:             "crabbox-steipete",
+		WorkRoot:                defaultPOSIXWorkRoot,
+		TTL:                     30 * time.Minute,
+		MaxTTL:                  4 * time.Hour,
+		IdleTimeout:             30 * time.Minute,
+		WarmupKeep:              true,
+		ClaimsAutoPrune:         true,
+		Sync: SyncConfig{
+			Source:        "git",
+			Delete:        true,
+			Checksum:      false,
+			GitSeed:       true,
+			GitSeedSource: "origin",
+			Fingerprint:   true,
+			Timeout:       15 * time.Minute,
+			WarnFiles:     50_000,
+			WarnBytes:     5 * 1024 * 1024 * 1024,
+			FailFiles:     150_000,
+			FailBytes:     20 * 1024 * 1024 * 1024,
+		},
+		EnvAllow: []string{"CI", "NODE_OPTIONS"},
+		Capacity: CapacityConfig{
+			Market:   "spot",
+			Strategy: "most-available",
+			Fallback: "on-demand-after-120s",
+			Hints:    true,
+		},
+		Actions:      initialActionsConfig(),
+		KubeVirt:     defaultKubeVirtConfig(),
+		SealosDevbox: defaultSealosDevboxConfig(),
+		AgentSandbox: defaultAgentSandboxConfig(),
+		External: ExternalConfig{
+			WorkRoot: defaultPOSIXWorkRoot,
+		},
+		Namespace:         defaultNamespaceConfig(),
+		NamespaceInstance: defaultNamespaceInstanceConfig(),
+		Phala:             defaultPhalaConfig(),
+		Boxd:              defaultBoxdConfig(),
+		Coder:             defaultCoderConfig(),
+		Morph:             defaultMorphConfig(),
+		Orgo:              defaultOrgoConfig(),
+		Daytona:           defaultDaytonaConfig(),
+		E2B:               defaultE2BConfig(),
+		CubeSandbox:       defaultCubeSandboxConfig(),
+		ExeDev:            defaultExeDevConfig(),
+		Railway:           defaultRailwayConfig(),
+		FastAPICloud:      defaultFastAPICloudConfig(),
+		UnikraftCloud:     defaultUnikraftCloudConfig(),
+		Runpod:            defaultRunpodConfig(),
+		Vast:              defaultVastConfig(),
+		Blacksmith:        defaultBlacksmithConfig(),
+		NvidiaBrev:        defaultNvidiaBrevConfig(),
+		Nebius:            (NebiusConfig{}).WithRuntimeDefaults(),
+		Hostinger:         defaultHostingerConfig(),
+		Islo:              initialIsloConfig(isloImage),
+		Wandb:             defaultWandbConfig(),
+		Freestyle:         defaultFreestyleConfig(),
+		Tenki:             defaultTenkiConfig(),
+		Tensorlake:        defaultTensorlakeConfig(),
+		WarpBuild:         defaultWarpBuildConfig(),
+		Cua:               defaultCuaConfig(),
+		OpenComputer:      defaultOpenComputerConfig(),
+		CodeSandbox:       defaultCodeSandboxConfig(),
+		OpenSandbox:       defaultOpenSandboxConfig(),
+		Nomad:             initialNomadConfig(),
+		Blaxel:            defaultBlaxelConfig(),
+		VercelSandbox:     defaultVercelSandboxConfig(),
+		CloudflareSandbox: defaultCloudflareSandboxConfig(),
+		Superserve:        defaultSuperserveConfig(),
+		Crownest:          defaultCrownestConfig(),
+		DockerSandbox:     defaultDockerSandboxConfig(),
+		AnthropicSRT:      defaultAnthropicSRTConfig(),
+		CloudRunSandbox:   defaultCloudRunSandboxConfig(),
+		Modal:             defaultModalConfig(),
+		UpstashBox:        defaultUpstashBoxConfig(),
+		Smolvm:            defaultSmolvmConfig(),
+		AsciiBox: AsciiBoxConfig{
+			BaseURL: "https://ascii.dev",
+			CLIPath: "box",
+			Workdir: "/home/user/crabbox",
+		},
+		Cloudflare: defaultCloudflareConfig(),
+		CloudflareDynamicWorkers: CloudflareDynamicWorkersConfig{
+			CompatibilityDate: DefaultCloudflareDynamicWorkersCompatibilityDate,
+			CacheMode:         "stable",
+			Egress:            "blocked",
+			TimeoutSecs:       60,
+			Metadata:          map[string]string{},
+		},
+		Proxmox:     initialProxmoxConfig(),
+		Firecracker: initialFirecrackerConfig(),
+		XCPNg:       initialXCPNgConfig(),
+		Parallels: ParallelsConfig{
+			User:           "crabbox",
+			StartupTimeout: 15 * time.Minute,
+		},
+		Sprites:        defaultSpritesConfig(),
+		LocalContainer: initialLocalContainerConfig(containerImage),
+		AppleContainer: initialAppleContainerConfig(containerImage),
+		AppleVM:        initialAppleVMConfig(osImageSpecs[osImage].AppleVMImage, osImageSpecs[osImage].AppleVMSHA256),
+		MXC:            defaultMXCConfig(),
+		UTM:            defaultUTMConfig(),
+		Multipass:      initialMultipassConfig(multipassImage),
+		Machine0:       defaultMachine0Config(),
+		Tart:           initialTartConfig(),
+		Lume:           defaultLumeConfig(),
+		HyperV:         initialHyperVConfig(),
+		WindowsSandbox: defaultWindowsSandboxConfig(),
+		Tailscale: TailscaleConfig{
+			Tags:             []string{"tag:crabbox"},
+			HostnameTemplate: "crabbox-{slug}",
+			AuthKeyEnv:       "CRABBOX_TAILSCALE_AUTH_KEY",
+		},
+		Cache: CacheConfig{
+			Pnpm:   true,
+			Npm:    true,
+			Docker: true,
+			Git:    true,
+			MaxGB:  80,
+		},
+	}
+}
+
+type ServeConfig struct {
+	Availability       ServeAvailabilityConfig `yaml:"availability,omitempty"`
+	AdvertiseAddresses []string                `yaml:"advertiseAddresses,omitempty"`
+	NoLANCandidates    bool                    `yaml:"noLANCandidates,omitempty"`
+	SSHPort            int                     `yaml:"sshPort,omitempty"`
+	Machine            string                  `yaml:"machine,omitempty"`
+	Fallback           string                  `yaml:"fallback,omitempty"`
+}
+
+type ServeAvailabilityConfig struct {
+	Mode              string   `yaml:"mode,omitempty"`
+	MaxHostCPU        *float64 `yaml:"maxHostCPU,omitempty"`
+	RequireUserIdle   string   `yaml:"requireUserIdle,omitempty"`
+	RequireACPower    *bool    `yaml:"requireACPower,omitempty"`
+	MaxMemoryPressure string   `yaml:"maxMemoryPressure,omitempty"`
+}
+
+type fileConfig struct {
+	DirectLeases             string                              `yaml:"directLeases,omitempty"`
+	DirectLeaseAllow         *[]string                           `yaml:"directLeaseAllow,omitempty"`
+	Serve                    *ServeConfig                        `yaml:"serve,omitempty"`
+	Claims                   *fileClaimsConfig                   `yaml:"claims,omitempty"`
+	History                  *fileLocalHistoryPolicy             `yaml:"history,omitempty"`
+	Profile                  string                              `yaml:"profile,omitempty"`
+	Provider                 string                              `yaml:"provider,omitempty"`
+	Target                   string                              `yaml:"target,omitempty"`
+	TargetOS                 string                              `yaml:"targetOS,omitempty"`
+	Architecture             string                              `yaml:"architecture,omitempty"`
+	OSImage                  string                              `yaml:"os,omitempty"`
+	Windows                  *fileWindowsConfig                  `yaml:"windows,omitempty"`
+	Desktop                  *bool                               `yaml:"desktop,omitempty"`
+	DesktopEnv               string                              `yaml:"desktopEnv,omitempty"`
+	Browser                  *bool                               `yaml:"browser,omitempty"`
+	Code                     *bool                               `yaml:"code,omitempty"`
+	Network                  string                              `yaml:"network,omitempty"`
+	Class                    string                              `yaml:"class,omitempty"`
+	ServerType               string                              `yaml:"serverType,omitempty"`
+	Coordinator              string                              `yaml:"coordinator,omitempty"`
+	CoordinatorToken         string                              `yaml:"coordinatorToken,omitempty"`
+	HostID                   string                              `yaml:"hostId,omitempty"`
+	Broker                   *fileBrokerConfig                   `yaml:"broker,omitempty"`
+	Hetzner                  *fileHetznerConfig                  `yaml:"hetzner,omitempty"`
+	DigitalOcean             *fileDigitalOceanConfig             `yaml:"digitalocean,omitempty"`
+	Vultr                    *fileVultrConfig                    `yaml:"vultr,omitempty"`
+	Linode                   *fileLinodeConfig                   `yaml:"linode,omitempty"`
+	GitHubCodespaces         *fileGitHubCodespacesConfig         `yaml:"githubCodespaces,omitempty"`
+	Lambda                   *fileLambdaConfig                   `yaml:"lambda,omitempty"`
+	Nebius                   *fileNebiusConfig                   `yaml:"nebius,omitempty"`
+	OVH                      *fileOVHConfig                      `yaml:"ovh,omitempty"`
+	Scaleway                 *fileScalewayConfig                 `yaml:"scaleway,omitempty"`
+	TencentCloud             *fileTencentCloudConfig             `yaml:"tencentcloud,omitempty"`
+	AWS                      *fileAWSConfig                      `yaml:"aws,omitempty"`
+	AWSLambdaMicroVM         *fileAWSLambdaMicroVMConfig         `yaml:"awsLambdaMicroVM,omitempty"`
+	Azure                    *fileAzureConfig                    `yaml:"azure,omitempty"`
+	AzureDynamicSessions     *fileAzureDynamicSessionsConfig     `yaml:"azureDynamicSessions,omitempty"`
+	AzureSandbox             *fileAzureSandboxConfig             `yaml:"azureSandbox,omitempty"`
+	GCP                      *fileGCPConfig                      `yaml:"gcp,omitempty"`
+	Incus                    *fileIncusConfig                    `yaml:"incus,omitempty"`
+	Proxmox                  *fileProxmoxConfig                  `yaml:"proxmox,omitempty"`
+	Firecracker              *fileFirecrackerConfig              `yaml:"firecracker,omitempty"`
+	XCPNg                    *fileXCPNgConfig                    `yaml:"xcpNg,omitempty"`
+	Parallels                *fileParallelsConfig                `yaml:"parallels,omitempty"`
+	SSH                      *fileSSHConfig                      `yaml:"ssh,omitempty"`
+	Sync                     *fileSyncConfig                     `yaml:"sync,omitempty"`
+	Run                      *fileRunConfig                      `yaml:"run,omitempty"`
+	Env                      *fileEnvConfig                      `yaml:"env,omitempty"`
+	Capacity                 *fileCapacityConfig                 `yaml:"capacity,omitempty"`
+	Actions                  *fileActionsConfig                  `yaml:"actions,omitempty"`
+	Blacksmith               *fileBlacksmithConfig               `yaml:"blacksmith,omitempty"`
+	KubeVirt                 *fileKubeVirtConfig                 `yaml:"kubevirt,omitempty"`
+	SealosDevbox             *fileSealosDevboxConfig             `yaml:"sealosDevbox,omitempty"`
+	AgentSandbox             *fileAgentSandboxConfig             `yaml:"agentSandbox,omitempty"`
+	External                 *fileExternalConfig                 `yaml:"external,omitempty"`
+	Namespace                *fileNamespaceConfig                `yaml:"namespace,omitempty"`
+	NamespaceInstance        *fileNamespaceInstanceConfig        `yaml:"namespaceInstance,omitempty"`
+	Phala                    *filePhalaConfig                    `yaml:"phala,omitempty"`
+	Boxd                     *fileBoxdConfig                     `yaml:"boxd,omitempty"`
+	Coder                    *fileCoderConfig                    `yaml:"coder,omitempty"`
+	Morph                    *fileMorphConfig                    `yaml:"morph,omitempty"`
+	Daytona                  *fileDaytonaConfig                  `yaml:"daytona,omitempty"`
+	E2B                      *fileE2BConfig                      `yaml:"e2b,omitempty"`
+	CubeSandbox              *fileCubeSandboxConfig              `yaml:"cubeSandbox,omitempty"`
+	ExeDev                   *fileExeDevConfig                   `yaml:"exeDev,omitempty"`
+	Railway                  *fileRailwayConfig                  `yaml:"railway,omitempty"`
+	FastAPICloud             *fileFastAPICloudConfig             `yaml:"fastapiCloud,omitempty"`
+	UnikraftCloud            *fileUnikraftCloudConfig            `yaml:"unikraftCloud,omitempty"`
+	Runpod                   *fileRunpodConfig                   `yaml:"runpod,omitempty"`
+	Vast                     *fileVastConfig                     `yaml:"vast,omitempty"`
+	NvidiaBrev               *fileNvidiaBrevConfig               `yaml:"nvidiaBrev,omitempty"`
+	Hostinger                *fileHostingerConfig                `yaml:"hostinger,omitempty"`
+	Wandb                    *fileWandbConfig                    `yaml:"wandb,omitempty"`
+	Orgo                     *fileOrgoConfig                     `yaml:"orgo,omitempty"`
+	Islo                     *fileIsloConfig                     `yaml:"islo,omitempty"`
+	Freestyle                *fileFreestyleConfig                `yaml:"freestyle,omitempty"`
+	Tenki                    *fileTenkiConfig                    `yaml:"tenki,omitempty"`
+	Tensorlake               *fileTensorlakeConfig               `yaml:"tensorlake,omitempty"`
+	WarpBuild                *fileWarpBuildConfig                `yaml:"warpbuild,omitempty"`
+	Cua                      *fileCuaConfig                      `yaml:"cua,omitempty"`
+	OpenComputer             *fileOpenComputerConfig             `yaml:"openComputer,omitempty"`
+	CodeSandbox              *fileCodeSandboxConfig              `yaml:"codeSandbox,omitempty"`
+	OpenSandbox              *fileOpenSandboxConfig              `yaml:"openSandbox,omitempty"`
+	Nomad                    *fileNomadConfig                    `yaml:"nomad,omitempty"`
+	Blaxel                   *fileBlaxelConfig                   `yaml:"blaxel,omitempty"`
+	VercelSandbox            *fileVercelSandboxConfig            `yaml:"vercelSandbox,omitempty"`
+	CloudflareSandbox        *fileCloudflareSandboxConfig        `yaml:"cloudflareSandbox,omitempty"`
+	Superserve               *fileSuperserveConfig               `yaml:"superserve,omitempty"`
+	Crownest                 *fileCrownestConfig                 `yaml:"crownest,omitempty"`
+	DockerSandbox            *fileDockerSandboxConfig            `yaml:"dockerSandbox,omitempty"`
+	AnthropicSRT             *fileAnthropicSRTConfig             `yaml:"anthropicSandboxRuntime,omitempty"`
+	CloudRunSandbox          *fileCloudRunSandboxConfig          `yaml:"cloudRunSandbox,omitempty"`
+	Modal                    *fileModalConfig                    `yaml:"modal,omitempty"`
+	UpstashBox               *fileUpstashBoxConfig               `yaml:"upstashBox,omitempty"`
+	Smolvm                   *fileSmolvmConfig                   `yaml:"smolvm,omitempty"`
+	AsciiBox                 *fileAsciiBoxConfig                 `yaml:"asciiBox,omitempty"`
+	Cloudflare               *fileCloudflareConfig               `yaml:"cloudflare,omitempty"`
+	CloudflareDynamicWorkers *fileCloudflareDynamicWorkersConfig `yaml:"cloudflareDynamicWorkers,omitempty"`
+	Semaphore                *fileSemaphoreConfig                `yaml:"semaphore,omitempty"`
+	Sprites                  *fileSpritesConfig                  `yaml:"sprites,omitempty"`
+	LocalContainer           *fileLocalContainerConfig           `yaml:"localContainer,omitempty"`
+	AppleContainer           *fileAppleContainerConfig           `yaml:"appleContainer,omitempty"`
+	AppleVM                  *fileAppleVMConfig                  `yaml:"appleVM,omitempty"`
+	AppleVZLegacy            *fileAppleVMConfig                  `yaml:"appleVZ,omitempty"`
+	MXC                      *fileMXCConfig                      `yaml:"mxc,omitempty"`
+	UTM                      *fileUTMConfig                      `yaml:"utm,omitempty"`
+	Multipass                *fileMultipassConfig                `yaml:"multipass,omitempty"`
+	Machine0                 *fileMachine0Config                 `yaml:"machine0,omitempty"`
+	Tart                     *fileTartConfig                     `yaml:"tart,omitempty"`
+	Lume                     *fileLumeConfig                     `yaml:"lume,omitempty"`
+	HyperV                   *fileHyperVConfig                   `yaml:"hyperv,omitempty"`
+	WindowsSandbox           *fileWindowsSandboxConfig           `yaml:"windowsSandbox,omitempty"`
+	Tailscale                *fileTailscaleConfig                `yaml:"tailscale,omitempty"`
+	Static                   *fileStaticSection                  `yaml:"static,omitempty"`
+	Results                  *fileResultsConfig                  `yaml:"results,omitempty"`
+	Shard                    *fileShardConfig                    `yaml:"shard,omitempty"`
+	Cache                    *fileCacheConfig                    `yaml:"cache,omitempty"`
+	Lease                    *fileLeaseConfig                    `yaml:"lease,omitempty"`
+	Warmup                   *fileWarmupConfig                   `yaml:"warmup,omitempty"`
+	Profiles                 map[string]fileProfileConfig        `yaml:"profiles,omitempty"`
+	Presets                  map[string]filePresetConfig         `yaml:"presets,omitempty"`
+	ProofTemplates           map[string]fileProofTemplateConfig  `yaml:"proofTemplates,omitempty"`
+	Jobs                     map[string]fileJobConfig            `yaml:"jobs,omitempty"`
+	MaxTTL                   string                              `yaml:"maxTTL,omitempty"`
+	TTL                      string                              `yaml:"ttl,omitempty"`
+	IdleTimeout              string                              `yaml:"idleTimeout,omitempty"`
+	WorkRoot                 string                              `yaml:"workRoot,omitempty"`
+}
+
+type fileWindowsConfig struct {
+	Mode string `yaml:"mode,omitempty"`
+}
+
+type fileBrokerConfig struct {
+	URL                  string            `yaml:"url,omitempty"`
+	Mode                 string            `yaml:"mode,omitempty"`
+	AutoWebVNC           *bool             `yaml:"autoWebVNC,omitempty"`
+	LoginRedirectOrigins []string          `yaml:"loginRedirectOrigins,omitempty"`
+	Token                string            `yaml:"token,omitempty"`
+	AdminToken           string            `yaml:"adminToken,omitempty"`
+	Provider             string            `yaml:"provider,omitempty"`
+	Access               *fileAccessConfig `yaml:"access,omitempty"`
+}
+
+type fileAccessConfig struct {
+	ClientID     string `yaml:"clientId,omitempty"`
+	ClientSecret string `yaml:"clientSecret,omitempty"`
+	Token        string `yaml:"token,omitempty"`
+}
+
+type fileHetznerConfig struct {
+	Location string `yaml:"location,omitempty"`
+	Image    string `yaml:"image,omitempty"`
+	SSHKey   string `yaml:"sshKey,omitempty"`
+}
+
+type fileAWSConfig struct {
+	Region               string   `yaml:"region,omitempty"`
+	SSHTransport         string   `yaml:"sshTransport,omitempty"`
+	AMI                  string   `yaml:"ami,omitempty"`
+	StockImage           *bool    `yaml:"stockImage,omitempty"`
+	NestedVirtualization *bool    `yaml:"nestedVirtualization,omitempty"`
+	SecurityGroupID      string   `yaml:"securityGroupId,omitempty"`
+	SubnetID             string   `yaml:"subnetId,omitempty"`
+	InstanceProfile      string   `yaml:"instanceProfile,omitempty"`
+	RootGB               int32    `yaml:"rootGB,omitempty"`
+	SSHCIDRs             []string `yaml:"sshCIDRs,omitempty"`
+	MacHostID            string   `yaml:"macHostId,omitempty"`
+}
+
+type fileParallelsConfig struct {
+	Template         string                                 `yaml:"template,omitempty"`
+	Source           string                                 `yaml:"source,omitempty"`
+	SourceID         string                                 `yaml:"sourceId,omitempty"`
+	SourceSnapshot   string                                 `yaml:"sourceSnapshot,omitempty"`
+	SourceSnapshotID string                                 `yaml:"sourceSnapshotId,omitempty"`
+	CloneMode        string                                 `yaml:"cloneMode,omitempty"`
+	Host             string                                 `yaml:"host,omitempty"`
+	HostUser         string                                 `yaml:"hostUser,omitempty"`
+	HostKey          string                                 `yaml:"hostKey,omitempty"`
+	BootstrapKey     string                                 `yaml:"bootstrapKey,omitempty"`
+	VMRoot           string                                 `yaml:"vmRoot,omitempty"`
+	User             string                                 `yaml:"user,omitempty"`
+	Password         string                                 `yaml:"password,omitempty"`
+	WorkRoot         string                                 `yaml:"workRoot,omitempty"`
+	StartupTimeout   string                                 `yaml:"startupTimeout,omitempty"`
+	MaxVMs           *int                                   `yaml:"maxVMs,omitempty"`
+	Templates        map[string]fileParallelsTemplateConfig `yaml:"templates,omitempty"`
+	Hosts            []fileParallelsHostConfig              `yaml:"hosts,omitempty"`
+}
+
+type fileParallelsTemplateConfig struct {
+	Source           string `yaml:"source,omitempty"`
+	SourceID         string `yaml:"sourceId,omitempty"`
+	SourceSnapshot   string `yaml:"sourceSnapshot,omitempty"`
+	SourceSnapshotID string `yaml:"sourceSnapshotId,omitempty"`
+	Target           string `yaml:"target,omitempty"`
+	TargetOS         string `yaml:"targetOS,omitempty"`
+	WindowsMode      string `yaml:"windowsMode,omitempty"`
+	CloneMode        string `yaml:"cloneMode,omitempty"`
+	Host             string `yaml:"host,omitempty"`
+	HostUser         string `yaml:"hostUser,omitempty"`
+	HostKey          string `yaml:"hostKey,omitempty"`
+	VMRoot           string `yaml:"vmRoot,omitempty"`
+	User             string `yaml:"user,omitempty"`
+	WorkRoot         string `yaml:"workRoot,omitempty"`
+}
+
+type fileParallelsHostConfig struct {
+	Name    string   `yaml:"name,omitempty"`
+	Host    string   `yaml:"host,omitempty"`
+	User    string   `yaml:"user,omitempty"`
+	Key     string   `yaml:"key,omitempty"`
+	VMRoot  string   `yaml:"vmRoot,omitempty"`
+	Targets []string `yaml:"targets,omitempty"`
+	MaxVMs  int      `yaml:"maxVMs,omitempty"`
+}
+
+type fileSSHConfig struct {
+	User          string    `yaml:"user,omitempty"`
+	Key           string    `yaml:"key,omitempty"`
+	Port          string    `yaml:"port,omitempty"`
+	FallbackPorts *[]string `yaml:"fallbackPorts,omitempty"`
+}
+
+type fileSyncConfig struct {
+	Source        string   `yaml:"source,omitempty"`
+	Compression   string   `yaml:"compression,omitempty"`
+	Exclude       []string `yaml:"exclude,omitempty"`
+	Excludes      []string `yaml:"excludes,omitempty"`
+	Include       []string `yaml:"include,omitempty"`
+	Includes      []string `yaml:"includes,omitempty"`
+	Delete        *bool    `yaml:"delete,omitempty"`
+	Checksum      *bool    `yaml:"checksum,omitempty"`
+	GitSeed       *bool    `yaml:"gitSeed,omitempty"`
+	GitSeedSource string   `yaml:"gitSeedSource,omitempty"`
+	GitOverlay    *bool    `yaml:"gitOverlay,omitempty"`
+	Fingerprint   *bool    `yaml:"fingerprint,omitempty"`
+	BaseRef       string   `yaml:"baseRef,omitempty"`
+	Timeout       string   `yaml:"timeout,omitempty"`
+	WarnFiles     int      `yaml:"warnFiles,omitempty"`
+	WarnBytes     int64    `yaml:"warnBytes,omitempty"`
+	FailFiles     int      `yaml:"failFiles,omitempty"`
+	FailBytes     int64    `yaml:"failBytes,omitempty"`
+	AllowLarge    *bool    `yaml:"allowLarge,omitempty"`
+}
+
+type fileEnvConfig struct {
+	Allow []string `yaml:"allow,omitempty"`
+}
+
+type fileRunConfig struct {
+	PreflightTools []string `yaml:"preflightTools,omitempty"`
+}
+
+type fileCapacityConfig struct {
+	MinVCPUs          *int     `yaml:"minVCPUs,omitempty"`
+	MinMemoryMiB      *int     `yaml:"minMemoryMiB,omitempty"`
+	Market            string   `yaml:"market,omitempty"`
+	Strategy          string   `yaml:"strategy,omitempty"`
+	Fallback          string   `yaml:"fallback,omitempty"`
+	Regions           []string `yaml:"regions,omitempty"`
+	AvailabilityZones []string `yaml:"availabilityZones,omitempty"`
+	Hints             *bool    `yaml:"hints,omitempty"`
+}
+
+type fileExternalConfig struct {
+	Command      string                      `yaml:"command,omitempty"`
+	Args         []string                    `yaml:"args,omitempty"`
+	Config       map[string]any              `yaml:"config,omitempty"`
+	Capabilities *ExternalCapabilitiesConfig `yaml:"capabilities,omitempty"`
+	Lifecycle    *ExternalLifecycleConfig    `yaml:"lifecycle,omitempty"`
+	Connection   *ExternalConnectionConfig   `yaml:"connection,omitempty"`
+	WorkRoot     string                      `yaml:"workRoot,omitempty"`
+	RoutingFile  string                      `yaml:"routingFile,omitempty"`
+}
+
+type fileAsciiBoxConfig struct {
+	NoSnapshots *bool   `yaml:"noSnapshots,omitempty"`
+	Visibility  *string `yaml:"visibility,omitempty"`
+	NoEnv       *bool   `yaml:"noEnv,omitempty"`
+	BaseURL     string  `yaml:"baseUrl,omitempty"`
+	CLIPath     string  `yaml:"cliPath,omitempty"`
+	Workdir     string  `yaml:"workdir,omitempty"`
+}
+
+type fileCloudflareDynamicWorkersConfig struct {
+	LoaderURL          string            `yaml:"loaderUrl,omitempty"`
+	URL                string            `yaml:"url,omitempty"`
+	Token              string            `yaml:"token,omitempty"`
+	CompatibilityDate  string            `yaml:"compatibilityDate,omitempty"`
+	CompatibilityFlags []string          `yaml:"compatibilityFlags,omitempty"`
+	CacheMode          string            `yaml:"cacheMode,omitempty"`
+	Egress             string            `yaml:"egress,omitempty"`
+	CPUMs              int               `yaml:"cpuMs,omitempty"`
+	Subrequests        int               `yaml:"subrequests,omitempty"`
+	TimeoutSecs        int               `yaml:"timeoutSecs,omitempty"`
+	Metadata           map[string]string `yaml:"metadata,omitempty"`
+}
+
+func applyOptional[T any](target, value *T) bool {
+	if value != nil {
+		*target = *value
+		return true
+	}
+	return false
+}
+
+func applyCloudflareDynamicWorkersFileConfig(cfg *Config, file *fileCloudflareDynamicWorkersConfig, trusted bool) (accepted bool) {
+	if file == nil {
+		return false
+	}
+	if trusted {
+		if file.LoaderURL != "" {
+			cfg.CloudflareDynamicWorkers.LoaderURL = file.LoaderURL
+			accepted = true
+		}
+		if file.URL != "" {
+			cfg.CloudflareDynamicWorkers.LoaderURL = file.URL
+			accepted = true
+		}
+		if file.Token != "" {
+			cfg.CloudflareDynamicWorkers.Token = file.Token
+			accepted = true
+		}
+	}
+	if file.CompatibilityDate != "" {
+		cfg.CloudflareDynamicWorkers.CompatibilityDate = file.CompatibilityDate
+		accepted = true
+	}
+	if len(file.CompatibilityFlags) > 0 {
+		cfg.CloudflareDynamicWorkers.CompatibilityFlags = append([]string(nil), file.CompatibilityFlags...)
+		accepted = true
+	}
+	if file.CacheMode != "" {
+		cfg.CloudflareDynamicWorkers.CacheMode = file.CacheMode
+		accepted = true
+	}
+	if file.Egress != "" && (trusted || strings.EqualFold(strings.TrimSpace(file.Egress), "blocked")) {
+		cfg.CloudflareDynamicWorkers.Egress = file.Egress
+		accepted = true
+	}
+	if trusted {
+		if file.CPUMs > 0 {
+			cfg.CloudflareDynamicWorkers.CPUMs = file.CPUMs
+			accepted = true
+		}
+		if file.Subrequests > 0 {
+			cfg.CloudflareDynamicWorkers.Subrequests = file.Subrequests
+			accepted = true
+		}
+		if file.TimeoutSecs > 0 {
+			cfg.CloudflareDynamicWorkers.TimeoutSecs = file.TimeoutSecs
+			accepted = true
+		}
+	} else {
+		cfg.CloudflareDynamicWorkers.repositoryCPUMsCap = positiveMinimum(
+			cfg.CloudflareDynamicWorkers.repositoryCPUMsCap,
+			file.CPUMs,
+		)
+		cfg.CloudflareDynamicWorkers.repositorySubrequestsCap = positiveMinimum(
+			cfg.CloudflareDynamicWorkers.repositorySubrequestsCap,
+			file.Subrequests,
+		)
+		cfg.CloudflareDynamicWorkers.repositoryTimeoutSecsCap = positiveMinimum(
+			cfg.CloudflareDynamicWorkers.repositoryTimeoutSecsCap,
+			file.TimeoutSecs,
+		)
+		applyCloudflareDynamicWorkersRepositoryCaps(cfg)
+		accepted = accepted || file.CPUMs > 0 || file.Subrequests > 0 || file.TimeoutSecs > 0
+	}
+	if len(file.Metadata) > 0 {
+		cfg.CloudflareDynamicWorkers.Metadata = map[string]string{}
+		accepted = true
+		for key, value := range file.Metadata {
+			key = strings.TrimSpace(key)
+			if key != "" {
+				cfg.CloudflareDynamicWorkers.Metadata[key] = value
+			}
+		}
+	}
+	return accepted
+}
+
+func applyCloudflareDynamicWorkersRepositoryCaps(cfg *Config) {
+	dynamicWorkers := &cfg.CloudflareDynamicWorkers
+	if dynamicWorkers.repositoryCPUMsCap > 0 &&
+		(dynamicWorkers.CPUMs > 0 || dynamicWorkers.repositoryCPUMsCapActive) {
+		if dynamicWorkers.CPUMs <= 0 {
+			dynamicWorkers.CPUMs = dynamicWorkers.repositoryCPUMsCap
+		} else {
+			dynamicWorkers.CPUMs = min(dynamicWorkers.CPUMs, dynamicWorkers.repositoryCPUMsCap)
+		}
+		dynamicWorkers.repositoryCPUMsCapActive = true
+	}
+	if dynamicWorkers.repositorySubrequestsCap > 0 &&
+		(dynamicWorkers.Subrequests > 0 || dynamicWorkers.repositorySubrequestsCapActive) {
+		if dynamicWorkers.Subrequests <= 0 {
+			dynamicWorkers.Subrequests = dynamicWorkers.repositorySubrequestsCap
+		} else {
+			dynamicWorkers.Subrequests = min(
+				dynamicWorkers.Subrequests,
+				dynamicWorkers.repositorySubrequestsCap,
+			)
+		}
+		dynamicWorkers.repositorySubrequestsCapActive = true
+	}
+	if dynamicWorkers.repositoryTimeoutSecsCap > 0 &&
+		(dynamicWorkers.TimeoutSecs > 0 || dynamicWorkers.repositoryTimeoutSecsCapActive) {
+		if dynamicWorkers.TimeoutSecs <= 0 {
+			dynamicWorkers.TimeoutSecs = dynamicWorkers.repositoryTimeoutSecsCap
+		} else {
+			dynamicWorkers.TimeoutSecs = min(
+				dynamicWorkers.TimeoutSecs,
+				dynamicWorkers.repositoryTimeoutSecsCap,
+			)
+		}
+		dynamicWorkers.repositoryTimeoutSecsCapActive = true
+	}
+}
+
+func positiveMinimum(current, candidate int) int {
+	if candidate <= 0 {
+		return current
+	}
+	if current <= 0 {
+		return candidate
+	}
+	return min(current, candidate)
+}
+
+type fileTailscaleConfig struct {
+	Enabled                *bool    `yaml:"enabled,omitempty"`
+	Network                string   `yaml:"network,omitempty"`
+	Tags                   []string `yaml:"tags,omitempty"`
+	HostnameTemplate       string   `yaml:"hostnameTemplate,omitempty"`
+	AuthKeyEnv             string   `yaml:"authKeyEnv,omitempty"`
+	ExitNode               string   `yaml:"exitNode,omitempty"`
+	ExitNodeAllowLANAccess *bool    `yaml:"exitNodeAllowLanAccess,omitempty"`
+}
+
+type fileResultsConfig struct {
+	JUnit          []string `yaml:"junit,omitempty"`
+	Auto           *bool    `yaml:"auto,omitempty"`
+	FailOnFailures *bool    `yaml:"failOnFailures,omitempty"`
+}
+
+type fileShardConfig struct {
+	MaxCount       *int `yaml:"maxCount,omitempty"`
+	MaxConcurrency *int `yaml:"maxConcurrency,omitempty"`
+}
+
+type fileCacheConfig struct {
+	Pnpm           *bool                    `yaml:"pnpm,omitempty"`
+	Npm            *bool                    `yaml:"npm,omitempty"`
+	Docker         *bool                    `yaml:"docker,omitempty"`
+	Git            *bool                    `yaml:"git,omitempty"`
+	MaxGB          int                      `yaml:"maxGB,omitempty"`
+	PurgeOnRelease *bool                    `yaml:"purgeOnRelease,omitempty"`
+	Volumes        *[]fileCacheVolumeConfig `yaml:"volumes,omitempty"`
+}
+
+type fileCacheVolumeConfig struct {
+	Name     string `yaml:"name,omitempty"`
+	Key      string `yaml:"key,omitempty"`
+	Path     string `yaml:"path,omitempty"`
+	SizeGB   int    `yaml:"sizeGB,omitempty"`
+	Required *bool  `yaml:"required,omitempty"`
+}
+
+type fileProfileConfig struct {
+	Env            fileProfileEnvConfig               `yaml:"env,omitempty"`
+	EnvAllow       []string                           `yaml:"envAllow,omitempty"`
+	ArtifactGlobs  []string                           `yaml:"artifactGlobs,omitempty"`
+	Doctor         *fileDoctorProfileConfig           `yaml:"doctor,omitempty"`
+	Presets        map[string]filePresetConfig        `yaml:"presets,omitempty"`
+	ProofTemplates map[string]fileProofTemplateConfig `yaml:"proofTemplates,omitempty"`
+}
+
+type fileProfileEnvConfig struct {
+	Values map[string]string
+	Allow  []string
+}
+
+func (env fileProfileEnvConfig) IsZero() bool {
+	return len(env.Values) == 0 && len(env.Allow) == 0
+}
+
+func (env *fileProfileEnvConfig) UnmarshalYAML(node *yaml.Node) error {
+	if node == nil || node.Kind == 0 {
+		return nil
+	}
+	if node.Kind != yaml.MappingNode {
+		return fmt.Errorf("profile env must be a mapping")
+	}
+	values := map[string]string{}
+	var allow []string
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		key := strings.TrimSpace(node.Content[i].Value)
+		valueNode := node.Content[i+1]
+		if key == "" {
+			continue
+		}
+		if key == "allow" {
+			if err := valueNode.Decode(&allow); err != nil {
+				return fmt.Errorf("profile env.allow: %w", err)
+			}
+			continue
+		}
+		var value string
+		if err := valueNode.Decode(&value); err != nil {
+			return fmt.Errorf("profile env.%s: %w", key, err)
+		}
+		values[key] = value
+	}
+	env.Values = values
+	env.Allow = allow
+	return nil
+}
+
+func (env fileProfileEnvConfig) MarshalYAML() (any, error) {
+	node := &yaml.Node{Kind: yaml.MappingNode}
+	keys := make([]string, 0, len(env.Values))
+	for key := range env.Values {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		node.Content = append(node.Content,
+			&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: key},
+			&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: env.Values[key]},
+		)
+	}
+	if len(env.Allow) > 0 {
+		seq := &yaml.Node{Kind: yaml.SequenceNode}
+		for _, value := range env.Allow {
+			seq.Content = append(seq.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: value})
+		}
+		node.Content = append(node.Content,
+			&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "allow"},
+			seq,
+		)
+	}
+	return node, nil
+}
+
+type fileDoctorProfileConfig struct {
+	Enabled        *bool    `yaml:"enabled,omitempty"`
+	Tools          []string `yaml:"tools,omitempty"`
+	NodeMajor      int      `yaml:"nodeMajor,omitempty"`
+	MinDiskGB      int      `yaml:"minDiskGB,omitempty"`
+	RequireDocker  *bool    `yaml:"requireDocker,omitempty"`
+	RequireCompose *bool    `yaml:"requireCompose,omitempty"`
+}
+
+type filePresetConfig struct {
+	Command       string            `yaml:"command,omitempty"`
+	Shell         *bool             `yaml:"shell,omitempty"`
+	Env           map[string]string `yaml:"env,omitempty"`
+	Preflight     *bool             `yaml:"preflight,omitempty"`
+	ArtifactGlobs []string          `yaml:"artifactGlobs,omitempty"`
+	ProofTemplate string            `yaml:"proofTemplate,omitempty"`
+}
+
+type fileProofTemplateConfig struct {
+	BehaviorAddressed     string `yaml:"behaviorAddressed,omitempty"`
+	RealEnvironmentTested string `yaml:"realEnvironmentTested,omitempty"`
+	ExactSteps            string `yaml:"exactSteps,omitempty"`
+	ObservedResult        string `yaml:"observedResult,omitempty"`
+	NotTested             string `yaml:"notTested,omitempty"`
+}
+
+type fileLeaseConfig struct {
+	TTL         string `yaml:"ttl,omitempty"`
+	IdleTimeout string `yaml:"idleTimeout,omitempty"`
+}
+
+type fileWarmupConfig struct {
+	Keep *bool `yaml:"keep,omitempty"`
+}
+
+type fileJobConfig struct {
+	Provider          string                `yaml:"provider,omitempty"`
+	Target            string                `yaml:"target,omitempty"`
+	TargetOS          string                `yaml:"targetOS,omitempty"`
+	Windows           *fileWindowsConfig    `yaml:"windows,omitempty"`
+	Profile           string                `yaml:"profile,omitempty"`
+	Class             string                `yaml:"class,omitempty"`
+	Architecture      string                `yaml:"architecture,omitempty"`
+	ServerType        string                `yaml:"serverType,omitempty"`
+	Type              string                `yaml:"type,omitempty"`
+	Capacity          *fileCapacityConfig   `yaml:"capacity,omitempty"`
+	Market            string                `yaml:"market,omitempty"`
+	TTL               string                `yaml:"ttl,omitempty"`
+	IdleTimeout       string                `yaml:"idleTimeout,omitempty"`
+	Desktop           *bool                 `yaml:"desktop,omitempty"`
+	DesktopEnv        string                `yaml:"desktopEnv,omitempty"`
+	Browser           *bool                 `yaml:"browser,omitempty"`
+	Code              *bool                 `yaml:"code,omitempty"`
+	Network           string                `yaml:"network,omitempty"`
+	Hydrate           *fileJobHydrateConfig `yaml:"hydrate,omitempty"`
+	Actions           *fileJobActionsConfig `yaml:"actions,omitempty"`
+	Shell             *bool                 `yaml:"shell,omitempty"`
+	Command           string                `yaml:"command,omitempty"`
+	NoSync            *bool                 `yaml:"noSync,omitempty"`
+	SyncOnly          *bool                 `yaml:"syncOnly,omitempty"`
+	Checksum          *bool                 `yaml:"checksum,omitempty"`
+	ForceSyncLarge    *bool                 `yaml:"forceSyncLarge,omitempty"`
+	JUnit             []string              `yaml:"junit,omitempty"`
+	Label             string                `yaml:"label,omitempty"`
+	ArtifactGlobs     []string              `yaml:"artifactGlobs,omitempty"`
+	RequiredArtifacts []string              `yaml:"requiredArtifacts,omitempty"`
+	Downloads         []string              `yaml:"downloads,omitempty"`
+	Stop              string                `yaml:"stop,omitempty"`
+}
+
+type fileJobHydrateConfig struct {
+	Actions          *bool  `yaml:"actions,omitempty"`
+	GitHubRunner     *bool  `yaml:"githubRunner,omitempty"`
+	WaitTimeout      string `yaml:"waitTimeout,omitempty"`
+	KeepAliveMinutes int    `yaml:"keepAliveMinutes,omitempty"`
+}
+
+func configPaths() []string {
+	if explicit := os.Getenv("CRABBOX_CONFIG"); explicit != "" {
+		return []string{explicit}
+	}
+	paths := make([]string, 0, 3)
+	if userPath := userConfigPath(); userPath != "" {
+		paths = append(paths, userPath)
+	}
+	for _, path := range []string{"crabbox.yaml", ".crabbox.yaml"} {
+		if _, err := os.Stat(path); err == nil {
+			paths = append(paths, path)
+		}
+	}
+	return paths
+}
+
+func userConfigPath() string {
+	dir, err := os.UserConfigDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(dir, "crabbox", "config.yaml")
+}
+
+func readFileConfig(path string) (fileConfig, error) {
+	var cfg fileConfig
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return cfg, nil
+		}
+		return cfg, Exit(2, "read config %s: %v", path, err)
+	}
+	if len(data) == 0 {
+		return cfg, nil
+	}
+	if err := yaml.Unmarshal(data, &cfg); err != nil {
+		return cfg, Exit(2, "parse config %s: %v", path, err)
+	}
+	return cfg, nil
+}
+
+func writeUserFileConfig(cfg fileConfig) (string, error) {
+	path := writableConfigPath()
+	if path == "" {
+		return "", Exit(2, "user config directory is unavailable")
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return "", Exit(2, "create config directory: %v", err)
+	}
+	data, err := yaml.Marshal(cfg)
+	if err != nil {
+		return "", err
+	}
+	if err := writeUserFileConfigAtomic(path, data, replaceClaimFile, fsyncDir); err != nil {
+		return "", Exit(2, "write config %s: %v", path, err)
+	}
+	return path, nil
+}
+
+func writeUserFileConfigAtomic(path string, data []byte, replaceFile func(string, string) error, syncDirectory func(string)) error {
+	writePath, err := resolveConfigWritePath(path)
+	if err != nil {
+		return err
+	}
+	if err := atomicfile.WritePrivate(writePath, "."+filepath.Base(path)+".tmp-*", data, replaceFile); err != nil {
+		return err
+	}
+	syncDirectory(filepath.Dir(writePath))
+	return nil
+}
+
+func resolveConfigWritePath(path string) (string, error) {
+	writePath := path
+	for i := 0; i < 255; i++ {
+		info, err := os.Lstat(writePath)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return writePath, nil
+			}
+			return "", err
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			return writePath, nil
+		}
+		target, err := os.Readlink(writePath)
+		if err != nil {
+			return "", err
+		}
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(filepath.Dir(writePath), target)
+		}
+		writePath = target
+	}
+	return "", fmt.Errorf("resolve config path %s: too many symbolic links", path)
+}
+
+func configFilePermissionProblem(path string) string {
+	if path == "" {
+		return ""
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return ""
+		}
+		return err.Error()
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		return fmt.Sprintf("permissions %04o want 0600", info.Mode().Perm())
+	}
+	return ""
+}
+
+func writableConfigPath() string {
+	if explicit := os.Getenv("CRABBOX_CONFIG"); explicit != "" {
+		return explicit
+	}
+	return userConfigPath()
+}
+
+type configPathTrust struct {
+	trusted        bool
+	repositoryRoot string
+}
+
+func applyConfigFile(cfg *Config, path string, trust configPathTrust) error {
+	file, err := readFileConfig(path)
+	if err != nil {
+		return err
+	}
+	if !trust.trusted && trust.repositoryRoot != "" {
+		cfg.credentialProvenance.repositoryRoot = trust.repositoryRoot
+	}
+	return applyFileConfigWithTrustAndProviderSource(cfg, file, trust.trusted, providerSelectionSourceForConfigPath(trust))
+}
+
+func applyFileConfig(cfg *Config, file fileConfig) error {
+	return applyFileConfigWithTrustAndProviderSource(cfg, file, true, providerSelectionUserConfig)
+}
+
+func classifyConfigPath(path string) configPathTrust {
+	if sameConfigPath(path, userConfigPath()) {
+		return configPathTrust{trusted: true}
+	}
+	boundary, _ := findRepositoryBoundary()
+	root, _ := filepath.Abs(boundary.root)
+	if explicit := strings.TrimSpace(os.Getenv("CRABBOX_CONFIG")); explicit != "" &&
+		sameConfigPath(path, explicit) && !configPathWithinRoot(path, root) {
+		return configPathTrust{trusted: true}
+	}
+	return configPathTrust{repositoryRoot: root}
+}
+
+func sameConfigPath(left, right string) bool {
+	return left != "" && right != "" && filepath.Clean(left) == filepath.Clean(right)
+}
+
+func configPathWithinRoot(path, root string) bool {
+	if path == "" || root == "" {
+		return false
+	}
+	pathAbs, err := filepath.Abs(path)
+	if err != nil {
+		return false
+	}
+	rootAbs, err := filepath.Abs(root)
+	if err != nil {
+		return false
+	}
+	if pathWithinRoot(pathAbs, rootAbs) {
+		return true
+	}
+	resolvedPath, pathErr := filepath.EvalSymlinks(pathAbs)
+	resolvedRoot, rootErr := filepath.EvalSymlinks(rootAbs)
+	return pathErr == nil && rootErr == nil && pathWithinRoot(resolvedPath, resolvedRoot)
+}
+
+func pathWithinRoot(path, root string) bool {
+	rel, err := filepath.Rel(root, path)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
+}
+
+func applyFileConfigWithTrust(cfg *Config, file fileConfig, trusted bool) error {
+	source := providerSelectionRepoConfig
+	if trusted {
+		source = providerSelectionUserConfig
+	}
+	return applyFileConfigWithTrustAndProviderSource(cfg, file, trusted, source)
+}
+
+func applyFileConfigWithTrustAndProviderSource(cfg *Config, file fileConfig, trusted bool, providerSource providerSelectionSource) error {
+	if err := applyDirectLeaseFileConfig(cfg, file, trusted); err != nil {
+		return err
+	}
+	if file.Serve != nil {
+		cfg.Serve = *file.Serve
+	}
+	if trusted && file.History != nil && file.History.Local != nil && file.History.Local.Enabled != nil {
+		cfg.RecordLocal = *file.History.Local.Enabled
+	}
+	credentialSource := credentialSourceForFile(trusted)
+	inputSource := configInputSourceForFile(providerSource)
+	if !trusted && cfg.credentialProvenance.repositoryRoot == "" {
+		if root, err := os.Getwd(); err == nil {
+			cfg.credentialProvenance.repositoryRoot = root
+		}
+	}
+	configInputFileString(cfg, configInputGeneric, inputSource, &cfg.Profile, file.Profile)
+	if file.Provider != "" {
+		setProviderSelection(cfg, file.Provider, providerSource)
+		cfg.brokerProvider = ""
+	}
+	if file.Target != "" {
+		cfg.TargetOS = file.Target
+		cfg.targetExplicit = true
+		recordConfigInput(cfg, configInputGeneric, inputSource, true)
+	}
+	if file.TargetOS != "" {
+		cfg.TargetOS = file.TargetOS
+		cfg.targetExplicit = true
+		recordConfigInput(cfg, configInputGeneric, inputSource, true)
+	}
+	if file.Architecture != "" {
+		cfg.Architecture = file.Architecture
+		cfg.architectureExplicit = true
+		recordConfigInput(cfg, configInputGeneric, inputSource, true)
+	}
+	if file.OSImage != "" {
+		cfg.OSImage = file.OSImage
+		cfg.osImageExplicit = true
+		recordConfigInput(cfg, configInputGeneric, inputSource, true)
+		if normalized, err := normalizeOSImage(file.OSImage); err == nil {
+			cfg.OSImage = normalized
+			applyOSImageProviderDefaults(cfg, false)
+		}
+	}
+	if file.Windows != nil && file.Windows.Mode != "" {
+		cfg.WindowsMode = file.Windows.Mode
+		cfg.explicitWindowsMode = file.Windows.Mode
+		recordConfigInput(cfg, configInputGeneric, inputSource, true)
+	}
+	recordConfigInput(cfg, configInputGeneric, inputSource, applyOptional(&cfg.Desktop, file.Desktop))
+	configInputFileString(cfg, configInputGeneric, inputSource, &cfg.DesktopEnv, file.DesktopEnv)
+	recordConfigInput(cfg, configInputGeneric, inputSource, applyOptional(&cfg.Browser, file.Browser))
+	recordConfigInput(cfg, configInputGeneric, inputSource, applyOptional(&cfg.Code, file.Code))
+	if file.Network != "" {
+		cfg.Network = NetworkMode(strings.ToLower(strings.TrimSpace(file.Network)))
+		recordConfigInput(cfg, configInputGeneric, inputSource, true)
+	}
+	if file.Class != "" {
+		cfg.Class = file.Class
+		MarkClassExplicit(cfg)
+		recordConfigInput(cfg, configInputGeneric, inputSource, true)
+	}
+	if file.ServerType != "" {
+		cfg.ServerType = file.ServerType
+		cfg.ServerTypeExplicit = true
+		recordConfigInput(cfg, configInputGeneric, inputSource, true)
+	}
+	if file.Coordinator != "" {
+		cfg.Coordinator = file.Coordinator
+		recordConfigInput(cfg, configInputGeneric, inputSource, true)
+		cfg.credentialProvenance.coordinator = credentialSource
+	}
+	if file.CoordinatorToken != "" {
+		cfg.CoordToken = file.CoordinatorToken
+		recordConfigInput(cfg, configInputGeneric, inputSource, true)
+		cfg.credentialProvenance.coordToken = credentialSource
+	}
+	configInputFileString(cfg, configInputGeneric, inputSource, &cfg.HostID, file.HostID)
+	if file.Broker != nil {
+		if file.Broker.URL != "" {
+			cfg.Coordinator = file.Broker.URL
+			recordConfigInput(cfg, configInputGeneric, inputSource, true)
+			cfg.credentialProvenance.coordinator = credentialSource
+		}
+		if file.Broker.Token != "" {
+			cfg.CoordToken = file.Broker.Token
+			recordConfigInput(cfg, configInputGeneric, inputSource, true)
+			cfg.credentialProvenance.coordToken = credentialSource
+		}
+		if file.Broker.Mode != "" {
+			cfg.BrokerMode = BrokerMode(file.Broker.Mode)
+			recordConfigInput(cfg, configInputGeneric, inputSource, true)
+		}
+		recordConfigInput(cfg, configInputGeneric, inputSource, applyOptional(&cfg.BrokerAutoWebVNC, file.Broker.AutoWebVNC))
+		if trusted && len(file.Broker.LoginRedirectOrigins) > 0 {
+			cfg.BrokerLoginRedirectOrigins = NormalizeList(file.Broker.LoginRedirectOrigins)
+			recordConfigInput(cfg, configInputGeneric, inputSource, true)
+		}
+		if file.Broker.AdminToken != "" {
+			cfg.CoordAdminToken = file.Broker.AdminToken
+			recordConfigInput(cfg, configInputGeneric, inputSource, true)
+			cfg.credentialProvenance.coordAdminToken = credentialSource
+		}
+		if file.Broker.Provider != "" {
+			setProviderSelection(cfg, file.Broker.Provider, providerSource)
+			cfg.brokerProvider = file.Broker.Provider
+		}
+		if file.Broker.Access != nil {
+			if file.Broker.Access.ClientID != "" {
+				cfg.Access.ClientID = file.Broker.Access.ClientID
+				recordConfigInput(cfg, configInputGeneric, inputSource, true)
+				cfg.credentialProvenance.accessClientID = credentialSource
+			}
+			if file.Broker.Access.ClientSecret != "" {
+				cfg.Access.ClientSecret = file.Broker.Access.ClientSecret
+				recordConfigInput(cfg, configInputGeneric, inputSource, true)
+				cfg.credentialProvenance.accessClientSecret = credentialSource
+			}
+			if file.Broker.Access.Token != "" {
+				cfg.Access.Token = file.Broker.Access.Token
+				recordConfigInput(cfg, configInputGeneric, inputSource, true)
+				cfg.credentialProvenance.accessToken = credentialSource
+			}
+		}
+	}
+	if file.Hetzner != nil {
+		if file.Hetzner.Location != "" {
+			cfg.Location = file.Hetzner.Location
+			recordConfigInput(cfg, "hetzner", inputSource, true)
+			cfg.locationExplicit = true
+		}
+		if file.Hetzner.Image != "" {
+			cfg.Image = file.Hetzner.Image
+			recordConfigInput(cfg, "hetzner", inputSource, true)
+			cfg.imageExplicit = true
+		}
+		configInputFileString(cfg, "hetzner", inputSource, &cfg.ProviderKey, file.Hetzner.SSHKey)
+	}
+	{
+		applied, err := cfg.DigitalOcean.applyFile(file.DigitalOcean)
+		recordConfigInput(cfg, "digitalocean", inputSource, applied.InputAccepted)
+		if applied.Image {
+			cfg.digitalOceanImageExplicit = true
+		}
+		if err != nil {
+			return err
+		}
+	}
+	{
+		applied, err := cfg.Vultr.applyFile(file.Vultr)
+		recordConfigInput(cfg, "vultr", inputSource, applied.InputAccepted)
+		if err != nil {
+			return err
+		}
+	}
+	{
+		applied, err := cfg.Linode.applyFile(file.Linode)
+		recordConfigInput(cfg, "linode", inputSource, applied.InputAccepted)
+		if applied.Image {
+			cfg.linodeImageExplicit = true
+		}
+		if applied.Type {
+			cfg.linodeTypeExplicit = true
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if err := applyGitHubCodespacesFileConfig(cfg, file.GitHubCodespaces, trusted, inputSource); err != nil {
+		return err
+	}
+
+	{
+		applied := cfg.Lambda.applyFile(file.Lambda)
+		recordConfigInput(cfg, "lambda", inputSource, applied.InputAccepted)
+		if applied.Type {
+			cfg.lambdaTypeExplicit = true
+		}
+		if applied.Image {
+			cfg.lambdaImageExplicit = true
+		}
+		if applied.ImageFamily {
+			cfg.lambdaImageFamilyExplicit = true
+		}
+	}
+	{
+		applied, err := cfg.Nebius.applyFile(file.Nebius, trusted)
+		recordConfigInput(cfg, "nebius", inputSource, applied.InputAccepted)
+		if err != nil {
+			return err
+		}
+	}
+	{
+		applied, err := cfg.OVH.applyFile(file.OVH, trusted)
+		recordConfigInput(cfg, "ovh", inputSource, applied.InputAccepted)
+		if applied.Image {
+			cfg.ovhImageExplicit = true
+		}
+		if err != nil {
+			return err
+		}
+	}
+	{
+		applied, err := cfg.Scaleway.applyFile(file.Scaleway)
+		recordConfigInput(cfg, "scaleway", inputSource, applied.InputAccepted)
+		MarkScalewayConfigApplied(cfg, applied)
+		if err != nil {
+			return err
+		}
+	}
+	{
+		applied, err := cfg.TencentCloud.applyFile(file.TencentCloud, trusted)
+		recordConfigInput(cfg, "tencentcloud", inputSource, applied.InputAccepted)
+		MarkTencentCloudConfigApplied(cfg, applied)
+		if err != nil {
+			return err
+		}
+	}
+	if file.AWS != nil {
+		if file.AWS.Region != "" {
+			cfg.AWSRegion = file.AWS.Region
+			recordConfigInput(cfg, "aws", inputSource, true)
+			recordConfigInput(cfg, "aws-lambda-microvm", inputSource, true)
+		}
+		if file.AWS.StockImage != nil {
+			cfg.AWSStockImage = *file.AWS.StockImage
+			recordConfigInput(cfg, "aws", inputSource, true)
+		}
+		configInputFileString(cfg, "aws", inputSource, &cfg.AWSSSHTransport, file.AWS.SSHTransport)
+		if file.AWS.NestedVirtualization != nil {
+			cfg.AWSNestedVirtualization = *file.AWS.NestedVirtualization
+			recordConfigInput(cfg, "aws", inputSource, true)
+		}
+		configInputFileString(cfg, "aws", inputSource, &cfg.AWSAMI, file.AWS.AMI)
+		configInputFileString(cfg, "aws", inputSource, &cfg.AWSSGID, file.AWS.SecurityGroupID)
+		configInputFileString(cfg, "aws", inputSource, &cfg.AWSSubnetID, file.AWS.SubnetID)
+		configInputFileString(cfg, "aws", inputSource, &cfg.AWSProfile, file.AWS.InstanceProfile)
+		if file.AWS.RootGB > 0 {
+			cfg.AWSRootGB = file.AWS.RootGB
+			recordConfigInput(cfg, "aws", inputSource, true)
+		}
+		if len(file.AWS.SSHCIDRs) > 0 {
+			cfg.AWSSSHCIDRs = file.AWS.SSHCIDRs
+			recordConfigInput(cfg, "aws", inputSource, true)
+		}
+		if file.AWS.MacHostID != "" {
+			cfg.AWSMacHostID = file.AWS.MacHostID
+			recordConfigInput(cfg, "aws", inputSource, true)
+			if cfg.HostID == "" {
+				cfg.HostID = file.AWS.MacHostID
+			}
+		}
+	}
+	{
+		applied, err := cfg.AWSLambdaMicroVM.applyFile(file.AWSLambdaMicroVM)
+		recordConfigInput(cfg, "aws-lambda-microvm", inputSource, applied.InputAccepted)
+		if err != nil {
+			return err
+		}
+	}
+	cfg.applyAzureFileConfig(file.Azure, inputSource)
+	{
+		applied, err := cfg.AzureSandbox.applyFile(file.AzureSandbox, trusted)
+		recordConfigInput(cfg, "azure-sandbox", inputSource, applied.InputAccepted)
+		if err != nil {
+			return err
+		}
+	}
+	{
+		applied, err := cfg.AzureDynamicSessions.applyFile(file.AzureDynamicSessions)
+		recordConfigInput(cfg, "azure-dynamic-sessions", inputSource, applied.InputAccepted)
+		if applied.Endpoint {
+			cfg.credentialProvenance.azSessionsEndpoint = credentialSource
+		}
+		if err != nil {
+			return err
+		}
+	}
+	cfg.applyGCPFileConfig(file.GCP, inputSource)
+	{
+		applied, err := cfg.Incus.applyFile(file.Incus)
+		recordConfigInput(cfg, "incus", inputSource, applied.InputAccepted)
+		cfg.Incus.ExpandAppliedLocalPaths(applied)
+		if applied.DeleteOnRelease {
+			MarkDeleteOnReleaseExplicit(cfg, "incus")
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if err := applyProxmoxFileConfig(cfg, file.Proxmox, inputSource, credentialSource); err != nil {
+		return err
+	}
+	{
+		applied, err := cfg.Firecracker.applyFile(file.Firecracker, trusted)
+		recordConfigInput(cfg, "firecracker", inputSource, applied.InputAccepted)
+		cfg.Firecracker.ExpandAppliedLocalPaths(applied)
+		if applied.DeleteOnRelease {
+			MarkDeleteOnReleaseExplicit(cfg, "firecracker")
+			recordConfigInputIntent(cfg, "firecracker", inputSource, true)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if err := applyXCPNgFileConfig(cfg, file.XCPNg, trusted, inputSource); err != nil {
+		return err
+	}
+	if file.Parallels != nil {
+		configInputFileString(cfg, "parallels", inputSource, &cfg.Parallels.Template, file.Parallels.Template)
+		configInputFileString(cfg, "parallels", inputSource, &cfg.Parallels.Source, file.Parallels.Source)
+		configInputFileString(cfg, "parallels", inputSource, &cfg.Parallels.SourceID, file.Parallels.SourceID)
+		configInputFileString(cfg, "parallels", inputSource, &cfg.Parallels.SourceSnapshot, file.Parallels.SourceSnapshot)
+		configInputFileString(cfg, "parallels", inputSource, &cfg.Parallels.SourceSnapshotID, file.Parallels.SourceSnapshotID)
+		configInputFileString(cfg, "parallels", inputSource, &cfg.Parallels.CloneMode, file.Parallels.CloneMode)
+		if file.Parallels.Host != "" {
+			cfg.Parallels.Host = file.Parallels.Host
+			recordConfigInput(cfg, "parallels", inputSource, true)
+			cfg.credentialProvenance.parallelsHost = credentialSource
+		}
+		configInputFileString(cfg, "parallels", inputSource, &cfg.Parallels.HostUser, file.Parallels.HostUser)
+		if file.Parallels.HostKey != "" {
+			cfg.Parallels.HostKey = expandUserPath(file.Parallels.HostKey)
+			recordConfigInput(cfg, "parallels", inputSource, true)
+			cfg.credentialProvenance.parallelsHostKey = credentialSource
+		}
+		// The bootstrap identity is consumed on the Parallels host and can sign
+		// authentication challenges from a newly cloned guest. Repository config
+		// must not choose that identity; keep it in trusted user config or supply
+		// it through an explicit environment/flag override.
+		if trusted && file.Parallels.BootstrapKey != "" {
+			cfg.Parallels.BootstrapKey = strings.TrimSpace(file.Parallels.BootstrapKey)
+			recordConfigInput(cfg, "parallels", inputSource, true)
+		}
+		if file.Parallels.VMRoot != "" {
+			cfg.Parallels.VMRoot = expandUserPath(file.Parallels.VMRoot)
+			recordConfigInput(cfg, "parallels", inputSource, true)
+		}
+		configInputFileString(cfg, "parallels", inputSource, &cfg.Parallels.User, file.Parallels.User)
+		if file.Parallels.User != "" {
+			cfg.Parallels.UserExplicit = true
+		}
+		// The macOS account password authenticates the local ARD viewer. A
+		// repository must not supply or replace it; use trusted user config or
+		// the environment, matching the Tart desktop credential boundary.
+		if trusted && file.Parallels.Password != "" {
+			cfg.Parallels.Password = file.Parallels.Password
+			recordConfigInput(cfg, "parallels", inputSource, true)
+		}
+		configInputFileString(cfg, "parallels", inputSource, &cfg.Parallels.WorkRoot, file.Parallels.WorkRoot)
+		if file.Parallels.MaxVMs != nil {
+			cfg.Parallels.MaxVMs = *file.Parallels.MaxVMs
+			recordConfigInput(cfg, "parallels", inputSource, true)
+		}
+		recordConfigInput(cfg, "parallels", inputSource, applyLeaseDuration(&cfg.Parallels.StartupTimeout, file.Parallels.StartupTimeout))
+		if len(file.Parallels.Templates) > 0 {
+			if cfg.Parallels.Templates == nil {
+				cfg.Parallels.Templates = map[string]ParallelsTemplateConfig{}
+			}
+			for name, template := range file.Parallels.Templates {
+				name = strings.TrimSpace(name)
+				if name == "" {
+					continue
+				}
+				merged := applyFileParallelsTemplateConfig(cfg.Parallels.Templates[name], template)
+				if template.Host != "" {
+					merged.hostSource = credentialSource
+				}
+				if template.HostKey != "" {
+					merged.hostKeySource = credentialSource
+				}
+				cfg.Parallels.Templates[name] = merged
+				recordConfigInput(cfg, "parallels", inputSource, true)
+			}
+		}
+		if len(file.Parallels.Hosts) > 0 {
+			cfg.Parallels.Hosts = cfg.Parallels.Hosts[:0]
+			for _, host := range file.Parallels.Hosts {
+				merged := applyFileParallelsHostConfig(host)
+				if host.Host != "" {
+					merged.hostSource = credentialSource
+				}
+				if host.Key != "" {
+					merged.keySource = credentialSource
+				}
+				cfg.Parallels.Hosts = append(cfg.Parallels.Hosts, merged)
+				recordConfigInput(cfg, "parallels", inputSource, true)
+			}
+		}
+	}
+	if file.SSH != nil {
+		if file.SSH.User != "" {
+			cfg.SSHUser = file.SSH.User
+			recordConfigInput(cfg, configInputGeneric, inputSource, true)
+			MarkSSHUserExplicit(cfg)
+		}
+		if file.SSH.Key != "" {
+			cfg.SSHKey = expandUserPath(file.SSH.Key)
+			recordConfigInput(cfg, configInputGeneric, inputSource, true)
+			MarkSSHKeyExplicit(cfg)
+			cfg.credentialProvenance.sshKey = credentialSource
+		}
+		if file.SSH.Port != "" {
+			cfg.SSHPort = file.SSH.Port
+			recordConfigInput(cfg, configInputGeneric, inputSource, true)
+			MarkSSHPortExplicit(cfg)
+		}
+		if file.SSH.FallbackPorts != nil {
+			cfg.SSHFallbackPorts = NormalizeList(*file.SSH.FallbackPorts)
+			recordConfigInput(cfg, configInputGeneric, inputSource, true)
+			cfg.sshFallbackPortsExplicit = true
+			cfg.explicitSSHFallbackPorts = append([]string(nil), cfg.SSHFallbackPorts...)
+		}
+	}
+	if file.WorkRoot != "" {
+		cfg.WorkRoot = file.WorkRoot
+		recordConfigInput(cfg, configInputGeneric, inputSource, true)
+		cfg.explicitWorkRoot = file.WorkRoot
+	}
+	if file.MaxTTL != "" {
+		duration, err := parseMaxTTL(file.MaxTTL)
+		if err != nil {
+			return err
+		}
+		cfg.MaxTTL = duration
+	}
+	recordConfigInput(cfg, configInputGeneric, inputSource, applyLeaseDuration(&cfg.TTL, file.TTL))
+	recordConfigInput(cfg, configInputGeneric, inputSource, applyLeaseDuration(&cfg.IdleTimeout, file.IdleTimeout))
+	if file.Lease != nil {
+		recordConfigInput(cfg, configInputGeneric, inputSource, applyLeaseDuration(&cfg.TTL, file.Lease.TTL))
+		recordConfigInput(cfg, configInputGeneric, inputSource, applyLeaseDuration(&cfg.IdleTimeout, file.Lease.IdleTimeout))
+	}
+	if file.Warmup != nil && file.Warmup.Keep != nil {
+		cfg.WarmupKeep = *file.Warmup.Keep
+		recordConfigInput(cfg, configInputGeneric, inputSource, true)
+	}
+	if file.Claims != nil && file.Claims.AutoPrune != nil {
+		cfg.ClaimsAutoPrune = *file.Claims.AutoPrune
+		recordConfigInput(cfg, configInputGeneric, inputSource, true)
+	}
+	if file.Sync != nil {
+		configInputFileString(cfg, configInputGeneric, inputSource, &cfg.Sync.Source, file.Sync.Source)
+		configInputFileString(cfg, configInputGeneric, inputSource, &cfg.Sync.Compression, file.Sync.Compression)
+		{
+			var accepted bool
+			cfg.Sync.Excludes, accepted = appendOrderedStringsAccepted(cfg.Sync.Excludes, file.Sync.Exclude...)
+			recordConfigInput(cfg, configInputGeneric, inputSource, accepted)
+		}
+		{
+			var accepted bool
+			cfg.Sync.Excludes, accepted = appendOrderedStringsAccepted(cfg.Sync.Excludes, file.Sync.Excludes...)
+			recordConfigInput(cfg, configInputGeneric, inputSource, accepted)
+		}
+		{
+			var accepted bool
+			cfg.Sync.Includes, accepted = appendUniqueStringsAccepted(cfg.Sync.Includes, file.Sync.Include...)
+			recordConfigInput(cfg, configInputGeneric, inputSource, accepted)
+		}
+		{
+			var accepted bool
+			cfg.Sync.Includes, accepted = appendUniqueStringsAccepted(cfg.Sync.Includes, file.Sync.Includes...)
+			recordConfigInput(cfg, configInputGeneric, inputSource, accepted)
+		}
+		recordConfigInput(cfg, configInputGeneric, inputSource, applyOptional(&cfg.Sync.Delete, file.Sync.Delete))
+		recordConfigInput(cfg, configInputGeneric, inputSource, applyOptional(&cfg.Sync.Checksum, file.Sync.Checksum))
+		recordConfigInput(cfg, configInputGeneric, inputSource, applyOptional(&cfg.Sync.GitSeed, file.Sync.GitSeed))
+		configInputFileString(cfg, configInputGeneric, inputSource, &cfg.Sync.GitSeedSource, file.Sync.GitSeedSource)
+		recordConfigInput(cfg, configInputGeneric, inputSource, applyOptional(&cfg.Sync.GitOverlay, file.Sync.GitOverlay))
+		recordConfigInput(cfg, configInputGeneric, inputSource, applyOptional(&cfg.Sync.Fingerprint, file.Sync.Fingerprint))
+		configInputFileString(cfg, configInputGeneric, inputSource, &cfg.Sync.BaseRef, file.Sync.BaseRef)
+		if file.Sync.Timeout != "" {
+			if timeout, err := time.ParseDuration(file.Sync.Timeout); err == nil {
+				cfg.Sync.Timeout = timeout
+				recordConfigInput(cfg, configInputGeneric, inputSource, true)
+			}
+		}
+		if file.Sync.WarnFiles > 0 {
+			cfg.Sync.WarnFiles = file.Sync.WarnFiles
+			recordConfigInput(cfg, configInputGeneric, inputSource, true)
+		}
+		if file.Sync.WarnBytes > 0 {
+			cfg.Sync.WarnBytes = file.Sync.WarnBytes
+			recordConfigInput(cfg, configInputGeneric, inputSource, true)
+		}
+		if file.Sync.FailFiles > 0 {
+			cfg.Sync.FailFiles = file.Sync.FailFiles
+			recordConfigInput(cfg, configInputGeneric, inputSource, true)
+		}
+		if file.Sync.FailBytes > 0 {
+			cfg.Sync.FailBytes = file.Sync.FailBytes
+			recordConfigInput(cfg, configInputGeneric, inputSource, true)
+		}
+		recordConfigInput(cfg, configInputGeneric, inputSource, applyOptional(&cfg.Sync.AllowLarge, file.Sync.AllowLarge))
+	}
+	if file.Run != nil && file.Run.PreflightTools != nil {
+		cfg.Run.PreflightTools = normalizePreflightToolNames(file.Run.PreflightTools)
+		recordConfigInput(cfg, configInputGeneric, inputSource, true)
+	}
+	if file.Env != nil && file.Env.Allow != nil {
+		cfg.EnvAllow = appendUniqueStrings(nil, file.Env.Allow...)
+		recordConfigInput(cfg, configInputGeneric, inputSource, true)
+	}
+	if file.Capacity != nil {
+		recordConfigInput(cfg, configInputGeneric, inputSource, applyOptional(&cfg.Capacity.MinVCPUs, file.Capacity.MinVCPUs))
+		recordConfigInput(cfg, configInputGeneric, inputSource, applyOptional(&cfg.Capacity.MinMemoryMiB, file.Capacity.MinMemoryMiB))
+		if err := validateCapacityMinimumValues(cfg.Capacity); err != nil {
+			return err
+		}
+		if file.Capacity.Market != "" {
+			cfg.Capacity.Market = file.Capacity.Market
+			recordConfigInput(cfg, configInputGeneric, inputSource, true)
+			MarkCapacityMarketExplicit(cfg)
+		}
+		configInputFileString(cfg, configInputGeneric, inputSource, &cfg.Capacity.Strategy, file.Capacity.Strategy)
+		configInputFileString(cfg, configInputGeneric, inputSource, &cfg.Capacity.Fallback, file.Capacity.Fallback)
+		if len(file.Capacity.Regions) > 0 {
+			cfg.Capacity.Regions = appendUniqueStrings(nil, file.Capacity.Regions...)
+			recordConfigInput(cfg, configInputGeneric, inputSource, true)
+		}
+		if len(file.Capacity.AvailabilityZones) > 0 {
+			cfg.Capacity.AvailabilityZones = appendUniqueStrings(nil, file.Capacity.AvailabilityZones...)
+			recordConfigInput(cfg, configInputGeneric, inputSource, true)
+		}
+		recordConfigInput(cfg, configInputGeneric, inputSource, applyOptional(&cfg.Capacity.Hints, file.Capacity.Hints))
+	}
+	applyActionsFileConfig(cfg, file.Actions, inputSource)
+	{
+		applied, err := cfg.Blacksmith.applyFile(file.Blacksmith)
+		recordConfigInput(cfg, "blacksmith-testbox", inputSource, applied.InputAccepted)
+		if err != nil {
+			return err
+		}
+	}
+	if err := applyKubeVirtFileConfig(cfg, file.KubeVirt, trusted, inputSource); err != nil {
+		return err
+	}
+	{
+		applied, err := cfg.SealosDevbox.applyFile(file.SealosDevbox, trusted)
+		recordConfigInput(cfg, "sealos-devbox", inputSource, applied.InputAccepted)
+		cfg.SealosDevbox.ExpandAppliedLocalPaths(applied)
+		if applied.WorkRoot {
+			MarkSealosDevboxWorkRootExplicit(cfg)
+		}
+		if applied.DeleteOnRelease {
+			MarkDeleteOnReleaseExplicit(cfg, "sealos-devbox")
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if err := applyAgentSandboxFileConfig(cfg, file.AgentSandbox, trusted, inputSource); err != nil {
+		return err
+	}
+	if file.External != nil {
+		configInputFileString(cfg, "external", inputSource, &cfg.External.Command, file.External.Command)
+		if len(file.External.Args) > 0 {
+			cfg.External.Args = append([]string(nil), file.External.Args...)
+			recordConfigInput(cfg, "external", inputSource, true)
+		}
+		if file.External.Config != nil {
+			cfg.External.Config = file.External.Config
+			recordConfigInput(cfg, "external", inputSource, true)
+			cfg.credentialProvenance.externalConfig = credentialSource
+		}
+		if applyOptional(&cfg.External.Capabilities, file.External.Capabilities) {
+			recordConfigInput(cfg, "external", inputSource, true)
+		}
+		if file.External.Lifecycle != nil {
+			cfg.External.Lifecycle = *file.External.Lifecycle
+			recordConfigInput(cfg, "external", inputSource, true)
+			cfg.credentialProvenance.externalLifecycle = credentialSource
+		}
+		if file.External.Connection != nil {
+			PreserveExternalDesktopChildEnvironmentBoundary(cfg)
+			cfg.External.Connection = *file.External.Connection
+			recordConfigInput(cfg, "external", inputSource, true)
+			ssh := cfg.External.Connection.SSH
+			cfg.credentialProvenance.externalConnection = credentialSource
+			cfg.credentialProvenance.externalSSHConnection = credentialSource
+			if trusted {
+				targetOS, windowsMode := normalizedExternalDesktopTarget(*cfg)
+				outputContract, outputContractOK := externalProviderOutputContract(cfg.External)
+				if ssh.TrustProviderOutput && !outputContractOK {
+					return Exit(2, "external provider-output contract must be JSON encodable")
+				}
+				cfg.credentialProvenance.externalApproved = externalCredentialApproval{
+					resource:           cfg.External.Connection.ResourceName,
+					host:               ssh.Host,
+					proxy:              ssh.ProxyCommand,
+					allowEnv:           ssh.AllowEnv,
+					envSSH:             ssh,
+					providerOutput:     ssh.TrustProviderOutput,
+					desktopUsername:    strings.TrimSpace(cfg.External.Connection.Desktop.Username),
+					desktopEnv:         cfg.External.Connection.Desktop.PasswordEnv,
+					desktopTarget:      targetOS,
+					desktopWindowsMode: windowsMode,
+					outputContract:     outputContract,
+				}
+				cfg.credentialProvenance.externalApproved.envSSH.FallbackPorts = append([]string(nil), ssh.FallbackPorts...)
+			}
+			cfg.credentialProvenance.externalResource = credentialDestinationSource(
+				cfg.External.Connection.ResourceName, cfg.credentialProvenance.externalApproved.resource, credentialSource,
+			)
+			cfg.credentialProvenance.externalSSHHost = credentialDestinationSource(
+				ssh.Host, cfg.credentialProvenance.externalApproved.host, credentialSource,
+			)
+			cfg.credentialProvenance.externalSSHProxy = credentialDestinationSource(
+				ssh.ProxyCommand, cfg.credentialProvenance.externalApproved.proxy, credentialSource,
+			)
+			cfg.credentialProvenance.externalSSHAllowEnv = credentialSourceForBool(ssh.AllowEnv, credentialSource)
+			cfg.credentialProvenance.externalDesktopUser = credentialDestinationSource(
+				cfg.External.Connection.Desktop.Username,
+				cfg.credentialProvenance.externalApproved.desktopUsername,
+				credentialSource,
+			)
+			cfg.credentialProvenance.externalDesktopEnv = credentialDestinationSource(
+				cfg.External.Connection.Desktop.PasswordEnv,
+				cfg.credentialProvenance.externalApproved.desktopEnv,
+				credentialSource,
+			)
+			if !trusted && ssh.AllowEnv && cfg.credentialProvenance.externalApproved.allowEnv &&
+				externalSSHEnvApprovalMatches(cfg.External.Connection, cfg.credentialProvenance.externalApproved) {
+				cfg.credentialProvenance.externalSSHAllowEnv = credentialSourceTrustedFile
+			}
+		}
+		configInputFileString(cfg, "external", inputSource, &cfg.External.WorkRoot, file.External.WorkRoot)
+		if file.External.RoutingFile != "" {
+			cfg.External.RoutingFile = file.External.RoutingFile
+			recordConfigInput(cfg, "external", inputSource, true)
+			cfg.credentialProvenance.externalRouting = credentialSource
+		}
+		if cfg.External.Connection.SSH.TrustProviderOutput {
+			outputContract, outputContractOK := externalProviderOutputContract(cfg.External)
+			if trusted {
+				if !outputContractOK {
+					return Exit(2, "external provider-output contract must be JSON encodable")
+				}
+				cfg.credentialProvenance.externalApproved.providerOutput = true
+				cfg.credentialProvenance.externalApproved.outputContract = outputContract
+				cfg.credentialProvenance.externalSSHOutput = credentialSourceTrustedFile
+			} else {
+				cfg.credentialProvenance.externalSSHOutput = credentialSourceRepository
+				if cfg.credentialProvenance.externalApproved.providerOutput &&
+					outputContractOK && outputContract == cfg.credentialProvenance.externalApproved.outputContract {
+					cfg.credentialProvenance.externalSSHOutput = credentialSourceTrustedFile
+				}
+			}
+		}
+		if trusted && (file.External.Lifecycle != nil || file.External.Connection != nil) {
+			cfg.credentialProvenance.externalArgvApproval = externalLifecycleCredentialApproval{}
+			if externalLifecycleAllowsConfigArgv(cfg.External.Lifecycle) {
+				contract, ok := externalLifecycleContract(cfg.External)
+				if !ok {
+					return Exit(2, "external lifecycle config-argv contract must be JSON encodable")
+				}
+				cfg.credentialProvenance.externalArgvApproval = externalLifecycleCredentialApproval{
+					configArgv: true,
+					contract:   contract,
+				}
+			}
+		}
+	}
+	{
+		applied, err := cfg.Namespace.applyFile(file.Namespace)
+		recordConfigInput(cfg, "namespace-devbox", inputSource, applied.InputAccepted)
+		if applied.DeleteOnRelease {
+			MarkDeleteOnReleaseExplicit(cfg, "namespace-devbox")
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if err := applyNamespaceInstanceFileConfig(cfg, file.NamespaceInstance, trusted, inputSource); err != nil {
+		return err
+	}
+	if err := applyPhalaFileConfig(cfg, file.Phala, trusted, inputSource); err != nil {
+		return err
+	}
+	if err := applyBoxdFileConfig(cfg, file.Boxd, trusted, inputSource); err != nil {
+		return err
+	}
+	if err := applyCoderFileConfig(cfg, file.Coder, inputSource); err != nil {
+		return err
+	}
+	{
+		applied, err := cfg.Morph.applyFile(file.Morph)
+		recordConfigInput(cfg, "morph", inputSource, applied.InputAccepted)
+		if applied.APIKey {
+			cfg.credentialProvenance.morphAPIKey = credentialSource
+		}
+		if applied.APIURL {
+			cfg.credentialProvenance.morphAPIURL = credentialSource
+		}
+		if applied.SSHGatewayHost {
+			cfg.credentialProvenance.morphSSHGatewayHost = credentialSource
+		}
+		if applied.DeleteOnRelease {
+			MarkDeleteOnReleaseExplicit(cfg, "morph")
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if err := applyDaytonaFileConfig(cfg, file.Daytona, inputSource, credentialSource); err != nil {
+		return err
+	}
+
+	{
+		applied, err := cfg.E2B.applyFile(file.E2B)
+		recordConfigInput(cfg, "e2b", inputSource, applied.InputAccepted)
+		if applied.APIURL {
+			cfg.credentialProvenance.e2bAPIURL = credentialSource
+		}
+		if applied.Domain {
+			cfg.credentialProvenance.e2bDomain = credentialSource
+		}
+		if err != nil {
+			return err
+		}
+	}
+	{
+		applied, err := cfg.CubeSandbox.applyFile(file.CubeSandbox)
+		recordConfigInput(cfg, "cubesandbox", inputSource, applied.InputAccepted)
+		if applied.APIURL {
+			cfg.credentialProvenance.cubeSandboxAPIURL = credentialSource
+		}
+		if applied.Domain {
+			cfg.credentialProvenance.cubeSandboxDomain = credentialSource
+		}
+		if applied.ProxyNodeIP {
+			cfg.credentialProvenance.cubeSandboxProxyNode = credentialSource
+		}
+		if applied.ProxyPortHTTP {
+			cfg.credentialProvenance.cubeSandboxProxyPort = credentialSource
+		}
+		if applied.ProxyScheme {
+			cfg.credentialProvenance.cubeSandboxProxyProto = credentialSource
+		}
+		if err != nil {
+			return err
+		}
+	}
+	{
+		applied, err := cfg.ExeDev.applyFile(file.ExeDev)
+		recordConfigInput(cfg, "exe-dev", inputSource, applied.InputAccepted)
+		if applied.ControlHost {
+			cfg.credentialProvenance.exeDevControlHost = credentialSource
+		}
+		if err != nil {
+			return err
+		}
+	}
+	{
+		applied, err := cfg.Railway.applyFile(file.Railway)
+		recordConfigInput(cfg, "railway", inputSource, applied.InputAccepted)
+		if applied.APIURL {
+			cfg.credentialProvenance.railwayAPIURL = credentialSource
+		}
+		if err != nil {
+			return err
+		}
+	}
+	{
+		applied, err := cfg.FastAPICloud.applyFile(file.FastAPICloud)
+		recordConfigInput(cfg, "fastapi-cloud", inputSource, applied.InputAccepted)
+		if applied.APIURL {
+			cfg.credentialProvenance.fastAPICloudAPIURL = credentialSource
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if err := applyUnikraftCloudFileConfig(cfg, file.UnikraftCloud, inputSource, credentialSource); err != nil {
+		return err
+	}
+	{
+		applied, err := cfg.Runpod.applyFile(file.Runpod)
+		recordConfigInput(cfg, "runpod", inputSource, applied.InputAccepted)
+		if applied.APIURL {
+			cfg.credentialProvenance.runpodAPIURL = credentialSource
+		}
+		if err != nil {
+			return err
+		}
+	}
+	{
+		applied, err := cfg.Vast.applyFile(file.Vast)
+		recordConfigInput(cfg, "vast", inputSource, applied.InputAccepted)
+		if applied.APIURL {
+			cfg.credentialProvenance.vastAPIURL = credentialSource
+		}
+		if applied.WorkRoot {
+			MarkVastWorkRootExplicit(cfg)
+		}
+		if applied.ReleaseAction {
+			MarkDeleteOnReleaseExplicit(cfg, "vast")
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if err := applyNvidiaBrevFileConfig(cfg, file.NvidiaBrev, trusted, inputSource); err != nil {
+		return err
+	}
+	if err := applyHostingerFileConfig(cfg, file.Hostinger, trusted, inputSource); err != nil {
+		return err
+	}
+
+	{
+		applied, err := cfg.Wandb.applyFile(file.Wandb)
+		recordConfigInput(cfg, "wandb", inputSource, applied.InputAccepted)
+		if err != nil {
+			return err
+		}
+	}
+	{
+		applied, err := cfg.Orgo.applyFile(file.Orgo, trusted)
+		recordConfigInput(cfg, "orgo", inputSource, applied.InputAccepted)
+		if applied.APIKey {
+			cfg.credentialProvenance.orgoAPIKey = credentialSource
+		}
+		if applied.APIBase {
+			cfg.credentialProvenance.orgoAPIBase = credentialSource
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if err := applyIsloFileConfig(cfg, file.Islo, inputSource, credentialSource); err != nil {
+		return err
+	}
+	{
+		applied, err := cfg.Freestyle.applyFile(file.Freestyle, trusted)
+		recordConfigInput(cfg, "freestyle", inputSource, applied.InputAccepted)
+		if err != nil {
+			return err
+		}
+	}
+	if err := applyTenkiFileConfig(cfg, file.Tenki, inputSource, credentialSource); err != nil {
+		return err
+	}
+
+	{
+		applied, err := cfg.WarpBuild.applyFile(file.WarpBuild, trusted)
+		recordConfigInput(cfg, "warpbuild", inputSource, applied.InputAccepted)
+		if err != nil {
+			return err
+		}
+	}
+	{
+		applied, err := cfg.Tensorlake.applyFile(file.Tensorlake)
+		recordConfigInput(cfg, "tensorlake", inputSource, applied.InputAccepted)
+		if applied.APIURL {
+			cfg.credentialProvenance.tensorlakeAPIURL = credentialSource
+		}
+		if err != nil {
+			return err
+		}
+	}
+	{
+		applied, err := cfg.Cua.applyFile(file.Cua, trusted)
+		recordConfigInput(cfg, "cua", inputSource, applied.InputAccepted)
+		if err != nil {
+			return err
+		}
+	}
+	{
+		applied, err := cfg.OpenComputer.applyFile(file.OpenComputer)
+		recordConfigInput(cfg, "opencomputer", inputSource, applied.InputAccepted)
+		if err != nil {
+			return err
+		}
+	}
+	{
+		applied, err := cfg.CodeSandbox.applyFile(file.CodeSandbox, trusted)
+		recordConfigInput(cfg, "codesandbox", inputSource, applied.InputAccepted)
+		if err != nil {
+			return err
+		}
+	}
+	{
+		applied, err := cfg.OpenSandbox.applyFile(file.OpenSandbox)
+		recordConfigInput(cfg, "opensandbox", inputSource, applied.InputAccepted)
+		if err != nil {
+			return err
+		}
+	}
+	if err := applyNomadFileConfig(cfg, file.Nomad, trusted, inputSource, credentialSource); err != nil {
+		return err
+	}
+
+	{
+		applied, err := cfg.Blaxel.applyFile(file.Blaxel, trusted)
+		recordConfigInput(cfg, "blaxel", inputSource, applied.InputAccepted)
+		if err != nil {
+			return err
+		}
+	}
+	{
+		applied, err := cfg.VercelSandbox.applyFile(file.VercelSandbox)
+		recordConfigInput(cfg, "vercel-sandbox", inputSource, applied.InputAccepted)
+		if err != nil {
+			return err
+		}
+	}
+	if err := applySuperserveFileConfig(cfg, file.Superserve, trusted, inputSource); err != nil {
+		return err
+	}
+	if err := applyCrownestFileConfig(cfg, file.Crownest, trusted, inputSource); err != nil {
+		return err
+	}
+	if file.DockerSandbox != nil {
+		applied, err := cfg.DockerSandbox.applyFile(file.DockerSandbox)
+		recordConfigInput(cfg, "docker-sandbox", inputSource, applied.InputAccepted)
+		if err != nil {
+			return err
+		}
+	}
+	{
+		applied, err := cfg.AnthropicSRT.applyFile(file.AnthropicSRT)
+		recordConfigInput(cfg, "anthropic-sandbox-runtime", inputSource, applied.InputAccepted)
+		if err != nil {
+			return err
+		}
+	}
+	{
+		applied, err := cfg.CloudRunSandbox.applyFile(file.CloudRunSandbox)
+		recordConfigInput(cfg, "cloud-run-sandbox", inputSource, applied.InputAccepted)
+		if err != nil {
+			return err
+		}
+	}
+	{
+		applied, err := cfg.Modal.applyFile(file.Modal, trusted)
+		recordConfigInput(cfg, "modal", inputSource, applied.InputAccepted)
+		if err != nil {
+			return err
+		}
+	}
+	{
+		applied, err := cfg.UpstashBox.applyFile(file.UpstashBox)
+		recordConfigInput(cfg, "upstash-box", inputSource, applied.InputAccepted)
+		if applied.BaseURL {
+			cfg.credentialProvenance.upstashBoxBaseURL = credentialSource
+		}
+		if err != nil {
+			return err
+		}
+	}
+	{
+		applied, err := cfg.Smolvm.applyFile(file.Smolvm)
+		recordConfigInput(cfg, "smolvm", inputSource, applied.InputAccepted)
+		if applied.BaseURL {
+			cfg.credentialProvenance.smolvmBaseURL = credentialSource
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if file.AsciiBox != nil {
+		if file.AsciiBox.NoSnapshots != nil {
+			cfg.AsciiBox.NoSnapshots = *file.AsciiBox.NoSnapshots
+			recordConfigInput(cfg, "ascii-box", inputSource, true)
+		}
+		if file.AsciiBox.Visibility != nil {
+			cfg.AsciiBox.Visibility = *file.AsciiBox.Visibility
+			recordConfigInput(cfg, "ascii-box", inputSource, true)
+		}
+		if file.AsciiBox.NoEnv != nil {
+			cfg.AsciiBox.NoEnv = *file.AsciiBox.NoEnv
+			recordConfigInput(cfg, "ascii-box", inputSource, true)
+		}
+		if file.AsciiBox.BaseURL != "" {
+			cfg.AsciiBox.BaseURL = file.AsciiBox.BaseURL
+			recordConfigInput(cfg, "ascii-box", inputSource, true)
+			cfg.credentialProvenance.asciiBoxBaseURL = credentialSource
+		}
+		configInputFileString(cfg, "ascii-box", inputSource, &cfg.AsciiBox.CLIPath, file.AsciiBox.CLIPath)
+		configInputFileString(cfg, "ascii-box", inputSource, &cfg.AsciiBox.Workdir, file.AsciiBox.Workdir)
+	}
+	{
+		applied, err := cfg.Cloudflare.applyFile(file.Cloudflare)
+		recordConfigInput(cfg, "cloudflare", inputSource, applied.InputAccepted)
+		if applied.APIURL {
+			cfg.credentialProvenance.cloudflareAPIURL = credentialSource
+		}
+		if applied.Token {
+			cfg.credentialProvenance.cloudflareToken = credentialSource
+		}
+		if err != nil {
+			return err
+		}
+	}
+	{
+		applied, err := cfg.CloudflareSandbox.applyFile(file.CloudflareSandbox, trusted)
+		recordConfigInput(cfg, "cloudflare-sandbox", inputSource, applied.InputAccepted)
+		if err != nil {
+			return err
+		}
+	}
+	recordConfigInput(cfg, "cloudflare-dynamic-workers", inputSource, applyCloudflareDynamicWorkersFileConfig(cfg, file.CloudflareDynamicWorkers, trusted))
+	{
+		applied, err := cfg.Semaphore.applyFile(file.Semaphore)
+		recordConfigInput(cfg, "semaphore", inputSource, applied.InputAccepted)
+		if applied.Host {
+			cfg.credentialProvenance.semaphoreHost = credentialSource
+		}
+		if applied.Token {
+			cfg.credentialProvenance.semaphoreToken = credentialSource
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if err := applySpritesFileConfig(cfg, file.Sprites, inputSource, credentialSource); err != nil {
+		return err
+	}
+	{
+		applied, err := applyLocalContainerFile(cfg, file.LocalContainer)
+		recordConfigInput(cfg, "local-container", inputSource, applied.InputAccepted)
+		if err != nil {
+			return err
+		}
+	}
+	{
+		applied := cfg.AppleContainer.applyFile(file.AppleContainer)
+		recordConfigInput(cfg, "apple-container", inputSource, applied.InputAccepted)
+		recordConfigInput(cfg, "apple-machine", inputSource, applied.InputAccepted)
+		if applied.Image {
+			MarkAppleContainerImageExplicit(cfg)
+		}
+	}
+	if file.AppleVM == nil {
+		// Deprecated pre-rename key; appleVM wins when both are present.
+		file.AppleVM = file.AppleVZLegacy
+	}
+	{
+		applied := applyAppleVMFile(cfg, file.AppleVM)
+		recordConfigInput(cfg, "apple-vm", inputSource, applied.InputAccepted)
+	}
+	{
+		applied, err := cfg.MXC.applyFile(file.MXC)
+		recordConfigInput(cfg, "mxc", inputSource, applied.InputAccepted)
+		if err != nil {
+			return err
+		}
+	}
+	{
+		applied, err := cfg.UTM.applyFile(file.UTM, trusted)
+		recordConfigInput(cfg, "utm", inputSource, applied.InputAccepted)
+		if err != nil {
+			return err
+		}
+	}
+	{
+		applied, err := cfg.Multipass.applyFile(file.Multipass)
+		recordConfigInput(cfg, "multipass", inputSource, applied.InputAccepted)
+		if applied.Image {
+			MarkMultipassImageExplicit(cfg)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	{
+		applied, err := cfg.Machine0.applyFile(file.Machine0)
+		recordConfigInput(cfg, "machine0", inputSource, applied.InputAccepted)
+		if applied.Size {
+			cfg.Machine0.SizeExplicit = true
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if err := applyTartFileConfig(cfg, file.Tart, inputSource); err != nil {
+		return err
+	}
+	{
+		applied, err := cfg.Lume.applyFile(file.Lume, trusted)
+		recordConfigInput(cfg, "lume", inputSource, applied.InputAccepted)
+		if err != nil {
+			return err
+		}
+	}
+	{
+		applied, err := cfg.HyperV.applyFile(file.HyperV, trusted)
+		recordConfigInput(cfg, "hyperv", inputSource, applied.InputAccepted)
+		if err != nil {
+			return err
+		}
+	}
+	if err := applyWindowsSandboxFileConfig(cfg, file.WindowsSandbox, trusted, inputSource); err != nil {
+		return err
+	}
+	if file.Tailscale != nil {
+		recordConfigInput(cfg, configInputGeneric, inputSource, applyOptional(&cfg.Tailscale.Enabled, file.Tailscale.Enabled))
+		if file.Tailscale.Network != "" {
+			cfg.Network = NetworkMode(strings.ToLower(strings.TrimSpace(file.Tailscale.Network)))
+			recordConfigInput(cfg, configInputGeneric, inputSource, true)
+		}
+		if len(file.Tailscale.Tags) > 0 {
+			cfg.Tailscale.Tags = normalizeTailscaleTags(file.Tailscale.Tags)
+			recordConfigInput(cfg, configInputGeneric, inputSource, true)
+		}
+		configInputFileString(cfg, configInputGeneric, inputSource, &cfg.Tailscale.HostnameTemplate, file.Tailscale.HostnameTemplate)
+		configInputFileString(cfg, configInputGeneric, inputSource, &cfg.Tailscale.AuthKeyEnv, file.Tailscale.AuthKeyEnv)
+		if file.Tailscale.ExitNode != "" {
+			cfg.Tailscale.ExitNode = strings.TrimSpace(file.Tailscale.ExitNode)
+			recordConfigInput(cfg, configInputGeneric, inputSource, true)
+		}
+		recordConfigInput(cfg, configInputGeneric, inputSource, applyOptional(&cfg.Tailscale.ExitNodeAllowLANAccess, file.Tailscale.ExitNodeAllowLANAccess))
+	}
+	if err := applyStaticFileConfig(cfg, file.Static, inputSource, credentialSource); err != nil {
+		return err
+	}
+	if file.Results != nil {
+		if file.Results.JUnit != nil {
+			cfg.Results.JUnit = appendUniqueStrings(nil, file.Results.JUnit...)
+			recordConfigInput(cfg, configInputGeneric, inputSource, true)
+		}
+		recordConfigInput(cfg, configInputGeneric, inputSource, applyOptional(&cfg.Results.Auto, file.Results.Auto))
+		recordConfigInput(cfg, configInputGeneric, inputSource, applyOptional(&cfg.Results.FailOnFailures, file.Results.FailOnFailures))
+	}
+	if file.Shard != nil {
+		if file.Shard.MaxCount != nil {
+			cfg.Shard.MaxCount = *file.Shard.MaxCount
+			recordConfigInput(cfg, configInputGeneric, inputSource, true)
+		}
+		if file.Shard.MaxConcurrency != nil {
+			cfg.Shard.MaxConcurrency = *file.Shard.MaxConcurrency
+			recordConfigInput(cfg, configInputGeneric, inputSource, true)
+		}
+	}
+	if file.Cache != nil {
+		recordConfigInput(cfg, configInputGeneric, inputSource, applyOptional(&cfg.Cache.Pnpm, file.Cache.Pnpm))
+		recordConfigInput(cfg, configInputGeneric, inputSource, applyOptional(&cfg.Cache.Npm, file.Cache.Npm))
+		recordConfigInput(cfg, configInputGeneric, inputSource, applyOptional(&cfg.Cache.Docker, file.Cache.Docker))
+		recordConfigInput(cfg, configInputGeneric, inputSource, applyOptional(&cfg.Cache.Git, file.Cache.Git))
+		if file.Cache.MaxGB > 0 {
+			cfg.Cache.MaxGB = file.Cache.MaxGB
+			recordConfigInput(cfg, configInputGeneric, inputSource, true)
+		}
+		recordConfigInput(cfg, configInputGeneric, inputSource, applyOptional(&cfg.Cache.PurgeOnRelease, file.Cache.PurgeOnRelease))
+		if file.Cache.Volumes != nil {
+			volumes, err := normalizeFileCacheVolumes(*file.Cache.Volumes)
+			if err != nil {
+				return err
+			}
+			cfg.Cache.Volumes = volumes
+			recordConfigInput(cfg, configInputGeneric, inputSource, true)
+		}
+	}
+	if len(file.Presets) > 0 {
+		if cfg.Presets == nil {
+			cfg.Presets = map[string]PresetConfig{}
+		}
+		for name, preset := range file.Presets {
+			name = strings.TrimSpace(name)
+			if name != "" {
+				cfg.Presets[name] = applyFilePresetConfig(cfg.Presets[name], preset)
+				recordConfigInput(cfg, configInputGeneric, inputSource, true)
+			}
+		}
+	}
+	if len(file.ProofTemplates) > 0 {
+		if cfg.ProofTemplates == nil {
+			cfg.ProofTemplates = map[string]ProofTemplateConfig{}
+		}
+		for name, tmpl := range file.ProofTemplates {
+			name = strings.TrimSpace(name)
+			if name != "" {
+				cfg.ProofTemplates[name] = applyFileProofTemplateConfig(cfg.ProofTemplates[name], tmpl)
+				recordConfigInput(cfg, configInputGeneric, inputSource, true)
+			}
+		}
+	}
+	if len(file.Profiles) > 0 {
+		if cfg.Profiles == nil {
+			cfg.Profiles = map[string]ProfileConfig{}
+		}
+		for name, profile := range file.Profiles {
+			name = strings.TrimSpace(name)
+			if name != "" {
+				cfg.Profiles[name] = applyFileProfileConfig(cfg.Profiles[name], profile)
+				recordConfigInput(cfg, configInputGeneric, inputSource, true)
+			}
+		}
+	}
+	if len(file.Jobs) > 0 {
+		if cfg.Jobs == nil {
+			cfg.Jobs = map[string]JobConfig{}
+		}
+		for name, job := range file.Jobs {
+			if job.Capacity != nil && ((job.Capacity.MinVCPUs != nil && *job.Capacity.MinVCPUs != 0) ||
+				(job.Capacity.MinMemoryMiB != nil && *job.Capacity.MinMemoryMiB != 0)) {
+				return Exit(2, "job %q: resource requirements are unsupported for composite jobs; use warmup", name)
+			}
+			name = strings.TrimSpace(name)
+			if name == "" {
+				continue
+			}
+			cfg.Jobs[name] = applyFileJobConfig(cfg.Jobs[name], job)
+			recordConfigInput(cfg, configInputGeneric, inputSource, true)
+		}
+	}
+	return nil
+}
+
+func applyFileProfileConfig(profile ProfileConfig, file fileProfileConfig) ProfileConfig {
+	if len(file.Env.Values) > 0 {
+		if profile.Env == nil {
+			profile.Env = map[string]string{}
+		}
+		for key, value := range file.Env.Values {
+			key = strings.TrimSpace(key)
+			if key != "" {
+				profile.Env[key] = value
+			}
+		}
+	}
+	if len(file.Env.Allow) > 0 {
+		profile.EnvAllow = appendUniqueStrings(profile.EnvAllow, file.Env.Allow...)
+	}
+	if len(file.EnvAllow) > 0 {
+		profile.EnvAllow = appendUniqueStrings(profile.EnvAllow, file.EnvAllow...)
+	}
+	if len(file.ArtifactGlobs) > 0 {
+		profile.ArtifactGlobs = appendUniqueStrings(nil, file.ArtifactGlobs...)
+	}
+	if file.Doctor != nil {
+		profile.Doctor = applyFileDoctorProfileConfig(profile.Doctor, *file.Doctor)
+	}
+	if len(file.Presets) > 0 {
+		if profile.Presets == nil {
+			profile.Presets = map[string]PresetConfig{}
+		}
+		for name, preset := range file.Presets {
+			name = strings.TrimSpace(name)
+			if name != "" {
+				profile.Presets[name] = applyFilePresetConfig(profile.Presets[name], preset)
+			}
+		}
+	}
+	if len(file.ProofTemplates) > 0 {
+		if profile.ProofTemplates == nil {
+			profile.ProofTemplates = map[string]ProofTemplateConfig{}
+		}
+		for name, tmpl := range file.ProofTemplates {
+			name = strings.TrimSpace(name)
+			if name != "" {
+				profile.ProofTemplates[name] = applyFileProofTemplateConfig(profile.ProofTemplates[name], tmpl)
+			}
+		}
+	}
+	return profile
+}
+
+func applyFileDoctorProfileConfig(doctor DoctorProfileConfig, file fileDoctorProfileConfig) DoctorProfileConfig {
+	applyOptional(&doctor.Enabled, file.Enabled)
+	if len(file.Tools) > 0 {
+		doctor.Tools = normalizePreflightToolNames(file.Tools)
+	}
+	if file.NodeMajor > 0 {
+		doctor.NodeMajor = file.NodeMajor
+	}
+	if file.MinDiskGB > 0 {
+		doctor.MinDiskGB = file.MinDiskGB
+	}
+	applyOptional(&doctor.RequireDocker, file.RequireDocker)
+	applyOptional(&doctor.RequireCompose, file.RequireCompose)
+	return doctor
+}
+
+func applyFilePresetConfig(preset PresetConfig, file filePresetConfig) PresetConfig {
+	if file.Command != "" {
+		preset.Command = file.Command
+	}
+	applyOptional(&preset.Shell, file.Shell)
+	if len(file.Env) > 0 {
+		if preset.Env == nil {
+			preset.Env = map[string]string{}
+		}
+		for key, value := range file.Env {
+			key = strings.TrimSpace(key)
+			if key != "" {
+				preset.Env[key] = value
+			}
+		}
+	}
+	applyOptional(&preset.Preflight, file.Preflight)
+	if len(file.ArtifactGlobs) > 0 {
+		preset.ArtifactGlobs = appendUniqueStrings(nil, file.ArtifactGlobs...)
+	}
+	if file.ProofTemplate != "" {
+		preset.ProofTemplate = file.ProofTemplate
+	}
+	return preset
+}
+
+func applyFileProofTemplateConfig(tmpl ProofTemplateConfig, file fileProofTemplateConfig) ProofTemplateConfig {
+	if file.BehaviorAddressed != "" {
+		tmpl.BehaviorAddressed = file.BehaviorAddressed
+	}
+	if file.RealEnvironmentTested != "" {
+		tmpl.RealEnvironmentTested = file.RealEnvironmentTested
+	}
+	if file.ExactSteps != "" {
+		tmpl.ExactSteps = file.ExactSteps
+	}
+	if file.ObservedResult != "" {
+		tmpl.ObservedResult = file.ObservedResult
+	}
+	if file.NotTested != "" {
+		tmpl.NotTested = file.NotTested
+	}
+	return tmpl
+}
+
+func applyFileJobConfig(job JobConfig, file fileJobConfig) JobConfig {
+	if file.Provider != "" {
+		job.Provider = file.Provider
+	}
+	if file.Target != "" {
+		job.Target = file.Target
+	}
+	if file.TargetOS != "" {
+		job.Target = file.TargetOS
+	}
+	if file.Windows != nil && file.Windows.Mode != "" {
+		job.WindowsMode = file.Windows.Mode
+	}
+	if file.Profile != "" {
+		job.Profile = file.Profile
+	}
+	if file.Class != "" {
+		job.Class = file.Class
+	}
+	if file.Architecture != "" {
+		job.Architecture = file.Architecture
+	}
+	if file.ServerType != "" {
+		job.ServerType = file.ServerType
+	}
+	if file.Type != "" {
+		job.ServerType = file.Type
+	}
+	if file.Capacity != nil && file.Capacity.Market != "" {
+		job.Market = file.Capacity.Market
+	}
+	if file.Market != "" {
+		job.Market = file.Market
+	}
+	applyLeaseDuration(&job.TTL, file.TTL)
+	applyLeaseDuration(&job.IdleTimeout, file.IdleTimeout)
+	if file.Desktop != nil {
+		value := *file.Desktop
+		job.Desktop = &value
+	}
+	if file.DesktopEnv != "" {
+		job.DesktopEnv = file.DesktopEnv
+	}
+	if file.Browser != nil {
+		value := *file.Browser
+		job.Browser = &value
+	}
+	if file.Code != nil {
+		value := *file.Code
+		job.Code = &value
+	}
+	if file.Network != "" {
+		job.Network = file.Network
+	}
+	if file.Hydrate != nil {
+		applyOptional(&job.Hydrate.Actions, file.Hydrate.Actions)
+		applyOptional(&job.Hydrate.GitHubRunner, file.Hydrate.GitHubRunner)
+		if file.Hydrate.WaitTimeout != "" {
+			if duration, err := time.ParseDuration(file.Hydrate.WaitTimeout); err == nil {
+				job.Hydrate.WaitTimeout = duration
+			}
+		}
+		if file.Hydrate.KeepAliveMinutes > 0 {
+			job.Hydrate.KeepAliveMinutes = file.Hydrate.KeepAliveMinutes
+		}
+	}
+	job.Actions.applyFile(file.Actions)
+	applyOptional(&job.Shell, file.Shell)
+	if file.Command != "" {
+		job.Command = file.Command
+	}
+	applyOptional(&job.NoSync, file.NoSync)
+	applyOptional(&job.SyncOnly, file.SyncOnly)
+	if file.Checksum != nil {
+		value := *file.Checksum
+		job.Checksum = &value
+	}
+	applyOptional(&job.ForceSyncLarge, file.ForceSyncLarge)
+	if len(file.JUnit) > 0 {
+		job.JUnit = appendUniqueStrings(nil, file.JUnit...)
+	}
+	if file.Label != "" {
+		job.Label = file.Label
+	}
+	if len(file.ArtifactGlobs) > 0 {
+		job.ArtifactGlobs = appendUniqueStrings(nil, file.ArtifactGlobs...)
+	}
+	if len(file.RequiredArtifacts) > 0 {
+		job.RequiredArtifacts = appendUniqueStrings(nil, file.RequiredArtifacts...)
+	}
+	if len(file.Downloads) > 0 {
+		job.Downloads = appendUniqueStrings(nil, file.Downloads...)
+	}
+	if file.Stop != "" {
+		job.Stop = file.Stop
+	}
+	return job
+}
+
+func applyLeaseDuration(target *time.Duration, value string) bool {
+	// File and environment overlays intentionally ignore invalid durations.
+	return value != "" && ApplyLeaseDuration(target, value) == nil
+}
+
+func applyNonNegativeLeaseDuration(target *time.Duration, value string) bool {
+	if value == "" {
+		return false
+	}
+	parsed, err := time.ParseDuration(value)
+	if err != nil || parsed < 0 {
+		return false
+	}
+	*target = parsed
+	return true
+}
+
+func applyEnv(cfg *Config) error {
+	if value := os.Getenv("CRABBOX_DIRECT_LEASES"); strings.TrimSpace(value) != "" {
+		policy, err := normalizeDirectLeases(value)
+		if err != nil {
+			return err
+		}
+		cfg.DirectLeases = policy
+	}
+	if value, ok := os.LookupEnv("CRABBOX_DIRECT_LEASE_ALLOW"); ok {
+		allow, err := normalizeDirectLeaseAllow(strings.Split(value, ","))
+		if err != nil {
+			return err
+		}
+		cfg.DirectLeaseAllow = allow
+	}
+	if value, ok := os.LookupEnv("CRABBOX_SERVE_ADVERTISE_ADDRESSES"); ok {
+		cfg.Serve.AdvertiseAddresses = strings.Split(value, ",")
+	}
+	if value, ok := os.LookupEnv("CRABBOX_SERVE_NO_LAN_CANDIDATES"); ok {
+		parsed, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("CRABBOX_SERVE_NO_LAN_CANDIDATES must be a boolean")
+		}
+		cfg.Serve.NoLANCandidates = parsed
+	}
+
+	cfg.Serve.Machine = getenv("CRABBOX_SERVE_MACHINE", cfg.Serve.Machine)
+	cfg.Serve.Fallback = getenv("CRABBOX_SERVE_FALLBACK", cfg.Serve.Fallback)
+	if v := os.Getenv("CRABBOX_SERVE_SSH_PORT"); v != "" {
+		var err error
+		cfg.Serve.SSHPort, err = strconv.Atoi(v)
+		if err != nil || cfg.Serve.SSHPort < 1 || cfg.Serve.SSHPort > 65535 {
+			return fmt.Errorf("CRABBOX_SERVE_SSH_PORT must be in 1-65535")
+		}
+	}
+	cfg.Profile = configInputEnvString(cfg, configInputGeneric, cfg.Profile, "CRABBOX_PROFILE")
+	if provider := os.Getenv("CRABBOX_PROVIDER"); provider != "" {
+		setProviderSelection(cfg, provider, providerSelectionEnvironment)
+		cfg.brokerProvider = ""
+	}
+	if t := os.Getenv("CRABBOX_TARGET"); t != "" {
+		cfg.TargetOS = t
+		cfg.targetExplicit = true
+		cfg.credentialProvenance.externalDesktopTarget = credentialSourceEnvironment
+		recordConfigInput(cfg, configInputGeneric, configInputEnvironment, true)
+	} else if t := os.Getenv("CRABBOX_TARGET_OS"); t != "" {
+		cfg.TargetOS = t
+		cfg.targetExplicit = true
+		cfg.credentialProvenance.externalDesktopTarget = credentialSourceEnvironment
+		recordConfigInput(cfg, configInputGeneric, configInputEnvironment, true)
+	}
+	if arch := os.Getenv("CRABBOX_ARCH"); arch != "" {
+		cfg.Architecture = arch
+		cfg.architectureExplicit = true
+		recordConfigInput(cfg, configInputGeneric, configInputEnvironment, true)
+	}
+	if osImage := os.Getenv("CRABBOX_OS"); osImage != "" {
+		cfg.OSImage = osImage
+		cfg.osImageExplicit = true
+		recordConfigInput(cfg, configInputGeneric, configInputEnvironment, true)
+		if normalized, err := normalizeOSImage(osImage); err == nil {
+			cfg.OSImage = normalized
+			applyOSImageProviderDefaults(cfg, false)
+		}
+	}
+	if windowsMode := os.Getenv("CRABBOX_WINDOWS_MODE"); windowsMode != "" {
+		cfg.WindowsMode = windowsMode
+		cfg.explicitWindowsMode = windowsMode
+		cfg.credentialProvenance.externalDesktopMode = credentialSourceEnvironment
+		recordConfigInput(cfg, configInputGeneric, configInputEnvironment, true)
+	}
+	if value, ok := getenvBool("CRABBOX_DESKTOP"); ok {
+		cfg.Desktop = value
+		recordConfigInput(cfg, configInputGeneric, configInputEnvironment, true)
+	}
+	cfg.DesktopEnv = configInputEnvString(cfg, configInputGeneric, cfg.DesktopEnv, "CRABBOX_DESKTOP_ENV")
+	if value, ok := getenvBool("CRABBOX_BROWSER"); ok {
+		cfg.Browser = value
+		recordConfigInput(cfg, configInputGeneric, configInputEnvironment, true)
+	}
+	if value, ok := getenvBool("CRABBOX_CODE"); ok {
+		cfg.Code = value
+		recordConfigInput(cfg, configInputGeneric, configInputEnvironment, true)
+	}
+	if network := os.Getenv("CRABBOX_NETWORK"); network != "" {
+		cfg.Network = NetworkMode(strings.ToLower(strings.TrimSpace(network)))
+		recordConfigInput(cfg, configInputGeneric, configInputEnvironment, true)
+	}
+	if value := os.Getenv("CRABBOX_DEFAULT_CLASS"); value != "" {
+		cfg.Class = value
+		MarkClassExplicit(cfg)
+		recordConfigInput(cfg, configInputGeneric, configInputEnvironment, true)
+	}
+	if os.Getenv("CRABBOX_SERVER_TYPE") != "" {
+		cfg.ServerTypeExplicit = true
+	}
+	cfg.ServerType = configInputEnvString(cfg, configInputGeneric, cfg.ServerType, "CRABBOX_SERVER_TYPE")
+	if value := os.Getenv("CRABBOX_COORDINATOR"); value != "" {
+		cfg.Coordinator = value
+		recordConfigInput(cfg, configInputGeneric, configInputEnvironment, true)
+		cfg.credentialProvenance.coordinator = credentialSourceEnvironment
+	}
+	cfg.BrokerMode = BrokerMode(configInputEnvString(cfg, configInputGeneric, string(cfg.BrokerMode), "CRABBOX_COORDINATOR_MODE"))
+	if value, ok := getenvBool("CRABBOX_COORDINATOR_AUTO_WEBVNC"); ok {
+		cfg.BrokerAutoWebVNC = value
+		recordConfigInput(cfg, configInputGeneric, configInputEnvironment, true)
+	}
+	if value := os.Getenv("CRABBOX_BROKER_LOGIN_REDIRECT_ORIGINS"); value != "" {
+		cfg.BrokerLoginRedirectOrigins = splitCommaList(value)
+		recordConfigInput(cfg, configInputGeneric, configInputEnvironment, true)
+	}
+	if value := os.Getenv("CRABBOX_COORDINATOR_TOKEN"); value != "" {
+		cfg.CoordToken = value
+		recordConfigInput(cfg, configInputGeneric, configInputEnvironment, true)
+		cfg.credentialProvenance.coordToken = credentialSourceEnvironment
+	}
+	if raw := strings.TrimSpace(os.Getenv("CRABBOX_COORDINATOR_TOKEN_COMMAND")); raw != "" {
+		var command []string
+		if err := json.Unmarshal([]byte(raw), &command); err != nil {
+			return fmt.Errorf("CRABBOX_COORDINATOR_TOKEN_COMMAND must be a JSON argv array: %w", err)
+		}
+		if len(command) == 0 {
+			return errors.New("CRABBOX_COORDINATOR_TOKEN_COMMAND must contain an executable")
+		}
+		for _, arg := range command {
+			if strings.TrimSpace(arg) == "" || strings.ContainsAny(arg, "\r\n\x00") {
+				return errors.New("CRABBOX_COORDINATOR_TOKEN_COMMAND contains an invalid argv entry")
+			}
+		}
+		cfg.CoordTokenCommand = append([]string(nil), command...)
+		recordConfigInput(cfg, configInputGeneric, configInputEnvironment, true)
+		cfg.credentialProvenance.coordTokenCommand = credentialSourceEnvironment
+	}
+	if value, ok := firstNonEmptyEnv("CRABBOX_COORDINATOR_ADMIN_TOKEN", "CRABBOX_ADMIN_TOKEN"); ok {
+		cfg.CoordAdminToken = value
+		recordConfigInput(cfg, configInputGeneric, configInputEnvironment, true)
+		cfg.credentialProvenance.coordAdminToken = credentialSourceEnvironment
+	}
+	cfg.HostID = configInputEnvString(cfg, configInputGeneric, cfg.HostID, "CRABBOX_HOST_ID")
+	if value, ok := firstNonEmptyEnv("CRABBOX_ACCESS_CLIENT_ID", "CF_ACCESS_CLIENT_ID"); ok {
+		cfg.Access.ClientID = value
+		recordConfigInput(cfg, configInputGeneric, configInputEnvironment, true)
+		cfg.credentialProvenance.accessClientID = credentialSourceEnvironment
+	}
+	if value, ok := firstNonEmptyEnv("CRABBOX_ACCESS_CLIENT_SECRET", "CF_ACCESS_CLIENT_SECRET"); ok {
+		cfg.Access.ClientSecret = value
+		recordConfigInput(cfg, configInputGeneric, configInputEnvironment, true)
+		cfg.credentialProvenance.accessClientSecret = credentialSourceEnvironment
+	}
+	if value, ok := firstNonEmptyEnv("CRABBOX_ACCESS_TOKEN", "CF_ACCESS_TOKEN"); ok {
+		cfg.Access.Token = value
+		recordConfigInput(cfg, configInputGeneric, configInputEnvironment, true)
+		cfg.credentialProvenance.accessToken = credentialSourceEnvironment
+	}
+	if location := os.Getenv("CRABBOX_HETZNER_LOCATION"); location != "" {
+		cfg.Location = location
+		recordConfigInput(cfg, "hetzner", configInputEnvironment, true)
+		cfg.locationExplicit = true
+	}
+	if image := os.Getenv("CRABBOX_HETZNER_IMAGE"); image != "" {
+		cfg.Image = image
+		recordConfigInput(cfg, "hetzner", configInputEnvironment, true)
+		cfg.imageExplicit = true
+	}
+	if region, accepted := firstNonEmptyEnv("CRABBOX_AWS_REGION", "AWS_REGION"); accepted {
+		cfg.AWSRegion = region
+		recordConfigInput(cfg, "aws", configInputEnvironment, true)
+		recordConfigInput(cfg, "aws-lambda-microvm", configInputEnvironment, true)
+	}
+	if value, ok := getenvBool("CRABBOX_AWS_STOCK_IMAGE"); ok {
+		cfg.AWSStockImage = value
+		recordConfigInput(cfg, "aws", configInputEnvironment, true)
+	}
+	if value, ok := getenvBool("CRABBOX_AWS_NESTED_VIRTUALIZATION"); ok {
+		cfg.AWSNestedVirtualization = value
+		recordConfigInput(cfg, "aws", configInputEnvironment, true)
+	}
+	cfg.AWSAMI = configInputEnvString(cfg, "aws", cfg.AWSAMI, "CRABBOX_AWS_AMI")
+	cfg.AWSSGID = configInputEnvString(cfg, "aws", cfg.AWSSGID, "CRABBOX_AWS_SECURITY_GROUP_ID")
+	cfg.AWSSubnetID = configInputEnvString(cfg, "aws", cfg.AWSSubnetID, "CRABBOX_AWS_SUBNET_ID")
+	cfg.AWSProfile = configInputEnvString(cfg, "aws", cfg.AWSProfile, "CRABBOX_AWS_INSTANCE_PROFILE")
+	cfg.AWSRootGB = configInputEnvInt32(cfg, "aws", cfg.AWSRootGB, "CRABBOX_AWS_ROOT_GB")
+	cfg.AWSMacHostID = configInputEnvString(cfg, "aws", cfg.AWSMacHostID, "CRABBOX_AWS_MAC_HOST_ID")
+	{
+		applied, err := cfg.AWSLambdaMicroVM.applyEnv()
+		recordConfigInput(cfg, "aws-lambda-microvm", configInputEnvironment, applied.InputAccepted)
+		if err != nil {
+			return err
+		}
+	}
+	if cfg.HostID == "" && cfg.AWSMacHostID != "" {
+		cfg.HostID = cfg.AWSMacHostID
+	}
+	if cfg.AWSMacHostID == "" && cfg.Provider == "aws" && cfg.TargetOS == targetMacOS {
+		cfg.AWSMacHostID = cfg.HostID
+	}
+	if cidrs := os.Getenv("CRABBOX_AWS_SSH_CIDRS"); cidrs != "" {
+		cfg.AWSSSHCIDRs = splitCommaList(cidrs)
+		recordConfigInput(cfg, "aws", configInputEnvironment, true)
+	}
+	cfg.applyAzureEnvironment()
+	{
+		applied, err := cfg.AzureSandbox.applyEnv()
+		recordConfigInput(cfg, "azure-sandbox", configInputEnvironment, applied.InputAccepted)
+		if err != nil {
+			return err
+		}
+	}
+	{
+		applied, err := cfg.AzureDynamicSessions.applyEnv()
+		recordConfigInput(cfg, "azure-dynamic-sessions", configInputEnvironment, applied.InputAccepted)
+		if applied.Endpoint {
+			cfg.credentialProvenance.azSessionsEndpoint = credentialSourceEnvironment
+		}
+		if err != nil {
+			return err
+		}
+	}
+	cfg.applyGCPEnvironmentPrefix()
+	{
+		applied, err := cfg.Incus.applyEnv()
+		recordConfigInput(cfg, "incus", configInputEnvironment, applied.InputAccepted)
+		cfg.Incus.Socket = expandUserPath(cfg.Incus.Socket)
+		cfg.Incus.TLSServerCert = expandUserPath(cfg.Incus.TLSServerCert)
+		if applied.DeleteOnRelease {
+			MarkDeleteOnReleaseExplicit(cfg, "incus")
+		}
+		if err != nil {
+			return err
+		}
+	}
+	cfg.applyGCPEnvironmentLists()
+	{
+		applied, err := cfg.DigitalOcean.applyEnv()
+		recordConfigInput(cfg, "digitalocean", configInputEnvironment, applied.InputAccepted)
+		if applied.Image {
+			cfg.digitalOceanImageExplicit = true
+		}
+		if err != nil {
+			return err
+		}
+	}
+	{
+		applied, err := cfg.Vultr.applyEnv()
+		recordConfigInput(cfg, "vultr", configInputEnvironment, applied.InputAccepted)
+		if err != nil {
+			return err
+		}
+	}
+	{
+		applied, err := cfg.Linode.applyEnv()
+		recordConfigInput(cfg, "linode", configInputEnvironment, applied.InputAccepted)
+		if applied.Image {
+			cfg.linodeImageExplicit = true
+		}
+		if applied.Type {
+			cfg.linodeTypeExplicit = true
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if err := applyGitHubCodespacesEnvironmentConfig(cfg); err != nil {
+		return err
+	}
+
+	{
+		applied := cfg.Lambda.applyEnv()
+		recordConfigInput(cfg, "lambda", configInputEnvironment, applied.InputAccepted)
+		if applied.Type {
+			cfg.lambdaTypeExplicit = true
+		}
+		if applied.Image {
+			cfg.lambdaImageExplicit = true
+		}
+		if applied.ImageFamily {
+			cfg.lambdaImageFamilyExplicit = true
+		}
+	}
+	{
+		applied, err := cfg.Nebius.applyEnv()
+		recordConfigInput(cfg, "nebius", configInputEnvironment, applied.InputAccepted)
+		if err != nil {
+			return err
+		}
+	}
+	{
+		applied, err := cfg.OVH.applyEnv()
+		recordConfigInput(cfg, "ovh", configInputEnvironment, applied.InputAccepted)
+		if applied.Image {
+			cfg.ovhImageExplicit = true
+		}
+		if err != nil {
+			return err
+		}
+	}
+	{
+		applied, err := cfg.Scaleway.applyEnv()
+		recordConfigInput(cfg, "scaleway", configInputEnvironment, applied.InputAccepted)
+		MarkScalewayConfigApplied(cfg, applied)
+		if err != nil {
+			return err
+		}
+	}
+	{
+		applied, err := cfg.TencentCloud.applyEnv()
+		recordConfigInput(cfg, "tencentcloud", configInputEnvironment, applied.InputAccepted)
+		MarkTencentCloudConfigApplied(cfg, applied)
+		if err != nil {
+			return err
+		}
+	}
+	if err := applyProxmoxEnvironmentConfig(cfg); err != nil {
+		return err
+	}
+	{
+		applied, err := cfg.Firecracker.applyEnv()
+		recordConfigInput(cfg, "firecracker", configInputEnvironment, applied.InputAccepted)
+		cfg.Firecracker.Binary = expandUserPath(cfg.Firecracker.Binary)
+		cfg.Firecracker.Jailer = expandUserPath(cfg.Firecracker.Jailer)
+		cfg.Firecracker.Kernel = expandUserPath(cfg.Firecracker.Kernel)
+		cfg.Firecracker.RootFS = expandUserPath(cfg.Firecracker.RootFS)
+		cfg.Firecracker.CNIConfDir = expandUserPath(cfg.Firecracker.CNIConfDir)
+		cfg.Firecracker.CNIBinDir = expandUserPath(cfg.Firecracker.CNIBinDir)
+		if applied.DeleteOnRelease {
+			MarkDeleteOnReleaseExplicit(cfg, "firecracker")
+			recordConfigInputIntent(cfg, "firecracker", configInputEnvironment, true)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if err := applyXCPNgEnvironmentConfig(cfg); err != nil {
+		return err
+	}
+	cfg.Parallels.Source = configInputEnvString(cfg, "parallels", cfg.Parallels.Source, "CRABBOX_PARALLELS_SOURCE")
+	cfg.Parallels.SourceID = configInputEnvString(cfg, "parallels", cfg.Parallels.SourceID, "CRABBOX_PARALLELS_SOURCE_ID")
+	cfg.Parallels.SourceSnapshot = configInputEnvString(cfg, "parallels", cfg.Parallels.SourceSnapshot, "CRABBOX_PARALLELS_SOURCE_SNAPSHOT")
+	cfg.Parallels.SourceSnapshotID = configInputEnvString(cfg, "parallels", cfg.Parallels.SourceSnapshotID, "CRABBOX_PARALLELS_SOURCE_SNAPSHOT_ID")
+	cfg.Parallels.Template = configInputEnvString(cfg, "parallels", cfg.Parallels.Template, "CRABBOX_PARALLELS_TEMPLATE")
+	cfg.Parallels.CloneMode = configInputEnvString(cfg, "parallels", cfg.Parallels.CloneMode, "CRABBOX_PARALLELS_CLONE_MODE")
+	if value := os.Getenv("CRABBOX_PARALLELS_HOST"); value != "" {
+		cfg.Parallels.Host = value
+		recordConfigInput(cfg, "parallels", configInputEnvironment, true)
+		cfg.Parallels.Hosts = nil
+		recordConfigInput(cfg, "parallels", configInputEnvironment, true)
+		cfg.Parallels.SelectedHost = ""
+		recordConfigInput(cfg, "parallels", configInputEnvironment, true)
+		cfg.credentialProvenance.parallelsHost = credentialSourceEnvironment
+	}
+	cfg.Parallels.HostUser = configInputEnvString(cfg, "parallels", cfg.Parallels.HostUser, "CRABBOX_PARALLELS_HOST_USER")
+	if value := os.Getenv("CRABBOX_PARALLELS_HOST_KEY"); value != "" {
+		cfg.Parallels.HostKey = expandUserPath(value)
+		recordConfigInput(cfg, "parallels", configInputEnvironment, true)
+		cfg.credentialProvenance.parallelsHostKey = credentialSourceEnvironment
+	}
+	cfg.Parallels.BootstrapKey = strings.TrimSpace(configInputEnvString(cfg, "parallels", cfg.Parallels.BootstrapKey, "CRABBOX_PARALLELS_BOOTSTRAP_KEY"))
+	cfg.Parallels.VMRoot = expandUserPath(configInputEnvString(cfg, "parallels", cfg.Parallels.VMRoot, "CRABBOX_PARALLELS_VM_ROOT"))
+	cfg.Parallels.User = configInputEnvString(cfg, "parallels", cfg.Parallels.User, "CRABBOX_PARALLELS_USER")
+	if _, ok := firstNonEmptyEnv("CRABBOX_PARALLELS_USER"); ok {
+		cfg.Parallels.UserExplicit = true
+	}
+	cfg.Parallels.Password = configInputEnvString(cfg, "parallels", cfg.Parallels.Password, "CRABBOX_PARALLELS_PASSWORD")
+	cfg.Parallels.WorkRoot = configInputEnvString(cfg, "parallels", cfg.Parallels.WorkRoot, "CRABBOX_PARALLELS_WORK_ROOT")
+	cfg.Parallels.MaxVMs = configInputEnvInt(cfg, "parallels", cfg.Parallels.MaxVMs, "CRABBOX_PARALLELS_MAX_VMS")
+	if startupTimeout := os.Getenv("CRABBOX_PARALLELS_STARTUP_TIMEOUT"); startupTimeout != "" {
+		recordConfigInput(cfg, "parallels", configInputEnvironment, applyLeaseDuration(&cfg.Parallels.StartupTimeout, startupTimeout))
+	}
+	if sshUser := os.Getenv("CRABBOX_SSH_USER"); sshUser != "" {
+		cfg.SSHUser = sshUser
+		recordConfigInput(cfg, configInputGeneric, configInputEnvironment, true)
+		MarkSSHUserExplicit(cfg)
+	}
+	if sshKey := os.Getenv("CRABBOX_SSH_KEY"); sshKey != "" {
+		cfg.SSHKey = sshKey
+		recordConfigInput(cfg, configInputGeneric, configInputEnvironment, true)
+		MarkSSHKeyExplicit(cfg)
+		cfg.credentialProvenance.sshKey = credentialSourceEnvironment
+	}
+	if sshPort := os.Getenv("CRABBOX_SSH_PORT"); sshPort != "" {
+		cfg.SSHPort = sshPort
+		recordConfigInput(cfg, configInputGeneric, configInputEnvironment, true)
+		MarkSSHPortExplicit(cfg)
+	}
+	if ports, ok := getenvList("CRABBOX_SSH_FALLBACK_PORTS"); ok {
+		cfg.SSHFallbackPorts = ports
+		recordConfigInput(cfg, configInputGeneric, configInputEnvironment, true)
+		cfg.sshFallbackPortsExplicit = true
+		cfg.explicitSSHFallbackPorts = append([]string(nil), ports...)
+	}
+	cfg.ProviderKey = configInputEnvString(cfg, "hetzner", cfg.ProviderKey, "CRABBOX_HETZNER_SSH_KEY")
+	if workRoot := os.Getenv("CRABBOX_WORK_ROOT"); workRoot != "" {
+		cfg.WorkRoot = workRoot
+		recordConfigInput(cfg, configInputGeneric, configInputEnvironment, true)
+		cfg.explicitWorkRoot = workRoot
+	}
+	if value := os.Getenv("CRABBOX_MAX_TTL"); value != "" {
+		duration, err := parseMaxTTL(value)
+		if err != nil {
+			return err
+		}
+		cfg.MaxTTL = duration
+	}
+	if ttl := os.Getenv("CRABBOX_TTL"); ttl != "" {
+		recordConfigInput(cfg, configInputGeneric, configInputEnvironment, applyLeaseDuration(&cfg.TTL, ttl))
+	}
+	if idleTimeout := os.Getenv("CRABBOX_IDLE_TIMEOUT"); idleTimeout != "" {
+		recordConfigInput(cfg, configInputGeneric, configInputEnvironment, applyLeaseDuration(&cfg.IdleTimeout, idleTimeout))
+	}
+	if keep, ok := getenvBool("CRABBOX_WARMUP_KEEP"); ok {
+		cfg.WarmupKeep = keep
+		recordConfigInput(cfg, configInputGeneric, configInputEnvironment, true)
+	}
+	if prune, ok := getenvBool("CRABBOX_CLAIMS_AUTO_PRUNE"); ok {
+		cfg.ClaimsAutoPrune = prune
+		recordConfigInput(cfg, configInputGeneric, configInputEnvironment, true)
+	}
+	if market := os.Getenv("CRABBOX_CAPACITY_MARKET"); market != "" {
+		cfg.Capacity.Market = market
+		recordConfigInput(cfg, configInputGeneric, configInputEnvironment, true)
+		MarkCapacityMarketExplicit(cfg)
+	}
+	cfg.Capacity.Strategy = configInputEnvString(cfg, configInputGeneric, cfg.Capacity.Strategy, "CRABBOX_CAPACITY_STRATEGY")
+	cfg.Capacity.Fallback = configInputEnvString(cfg, configInputGeneric, cfg.Capacity.Fallback, "CRABBOX_CAPACITY_FALLBACK")
+	if value, ok := getenvBool("CRABBOX_CAPACITY_HINTS"); ok {
+		cfg.Capacity.Hints = value
+		recordConfigInput(cfg, configInputGeneric, configInputEnvironment, true)
+	}
+	applyActionsEnvPrefix(cfg)
+	{
+		applied, err := cfg.Blacksmith.applyEnvPrefix()
+		recordConfigInput(cfg, "blacksmith-testbox", configInputEnvironment, applied.InputAccepted)
+		if err != nil {
+			return err
+		}
+	}
+	{
+		applied, err := cfg.KubeVirt.applyEnv()
+		recordConfigInput(cfg, "kubevirt", configInputEnvironment, applied.InputAccepted)
+		cfg.KubeVirt.Kubectl = expandUserPath(cfg.KubeVirt.Kubectl)
+		cfg.KubeVirt.Virtctl = expandUserPath(cfg.KubeVirt.Virtctl)
+		cfg.KubeVirt.Kubeconfig = expandUserPath(cfg.KubeVirt.Kubeconfig)
+		cfg.KubeVirt.Template = expandUserPath(cfg.KubeVirt.Template)
+		cfg.KubeVirt.SSHKey = expandUserPath(cfg.KubeVirt.SSHKey)
+		cfg.KubeVirt.SSHPublicKey = expandUserPath(cfg.KubeVirt.SSHPublicKey)
+		if applied.DeleteOnRelease {
+			MarkDeleteOnReleaseExplicit(cfg, "kubevirt")
+		}
+		if err != nil {
+			return err
+		}
+	}
+	{
+		applied, err := cfg.SealosDevbox.applyEnv()
+		recordConfigInput(cfg, "sealos-devbox", configInputEnvironment, applied.InputAccepted)
+		cfg.SealosDevbox.Kubectl = expandUserPath(cfg.SealosDevbox.Kubectl)
+		cfg.SealosDevbox.Kubeconfig = expandUserPath(cfg.SealosDevbox.Kubeconfig)
+		if applied.WorkRoot {
+			MarkSealosDevboxWorkRootExplicit(cfg)
+		}
+		if applied.DeleteOnRelease {
+			MarkDeleteOnReleaseExplicit(cfg, "sealos-devbox")
+		}
+		if err != nil {
+			return err
+		}
+	}
+	{
+		applied, err := cfg.AgentSandbox.applyEnv()
+		recordConfigInput(cfg, "agent-sandbox", configInputEnvironment, applied.InputAccepted)
+		cfg.AgentSandbox.Kubeconfig = expandUserPath(cfg.AgentSandbox.Kubeconfig)
+		if applied.DeleteOnRelease {
+			MarkDeleteOnReleaseExplicit(cfg, "agent-sandbox")
+		}
+		if err != nil {
+			return err
+		}
+	}
+	externalProviderOutputExplicit := false
+	if value := os.Getenv("CRABBOX_EXTERNAL_COMMAND"); value != "" {
+		cfg.External.Command = value
+		recordConfigInput(cfg, "external", configInputEnvironment, true)
+		externalProviderOutputExplicit = true
+	}
+	if arg := os.Getenv("CRABBOX_EXTERNAL_ARG"); arg != "" {
+		cfg.External.Args = []string{arg}
+		recordConfigInput(cfg, "external", configInputEnvironment, true)
+		externalProviderOutputExplicit = true
+	}
+	if externalProviderOutputExplicit {
+		markExternalProviderOutputExplicit(cfg, credentialSourceEnvironment)
+	}
+	cfg.External.WorkRoot = configInputEnvString(cfg, "external", cfg.External.WorkRoot, "CRABBOX_EXTERNAL_WORK_ROOT")
+	if value := os.Getenv("CRABBOX_EXTERNAL_ROUTING_FILE"); value != "" {
+		cfg.External.RoutingFile = value
+		recordConfigInput(cfg, "external", configInputEnvironment, true)
+		cfg.credentialProvenance.externalRouting = credentialSourceEnvironment
+	}
+	ApplyExternalDesktopEnvironmentOverrides(cfg)
+	if value, ok := getenvBool("CRABBOX_EXTERNAL_IDEMPOTENT_LEASE_ID"); ok {
+		cfg.External.Capabilities.IdempotentLeaseID = value
+		recordConfigInput(cfg, "external", configInputEnvironment, true)
+	}
+	{
+		applied, err := cfg.Namespace.applyEnv()
+		recordConfigInput(cfg, "namespace-devbox", configInputEnvironment, applied.InputAccepted)
+		if applied.DeleteOnRelease {
+			MarkDeleteOnReleaseExplicit(cfg, "namespace-devbox")
+		}
+		if err != nil {
+			return err
+		}
+	}
+	{
+		applied, err := cfg.NamespaceInstance.applyEnv()
+		recordConfigInput(cfg, "namespace-instance", configInputEnvironment, applied.InputAccepted)
+		if err != nil {
+			return err
+		}
+	}
+	cfg.NamespaceInstance.CLIPath = expandUserPath(cfg.NamespaceInstance.CLIPath)
+	{
+		applied, err := cfg.Phala.applyEnv()
+		recordConfigInput(cfg, "phala", configInputEnvironment, applied.InputAccepted)
+		cfg.Phala.CLIPath = expandUserPath(cfg.Phala.CLIPath)
+		cfg.Phala.Compose = expandUserPath(cfg.Phala.Compose)
+		if applied.InstanceType {
+			MarkPhalaInstanceTypeExplicit(cfg)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	{
+		applied, err := cfg.Morph.applyEnv()
+		recordConfigInput(cfg, "morph", configInputEnvironment, applied.InputAccepted)
+		if applied.APIKey {
+			cfg.credentialProvenance.morphAPIKey = credentialSourceEnvironment
+		}
+		if applied.APIURL {
+			cfg.credentialProvenance.morphAPIURL = credentialSourceEnvironment
+		}
+		if applied.SSHGatewayHost {
+			cfg.credentialProvenance.morphSSHGatewayHost = credentialSourceEnvironment
+		}
+		if applied.DeleteOnRelease {
+			MarkDeleteOnReleaseExplicit(cfg, "morph")
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if err := applyBoxdEnvironmentConfig(cfg); err != nil {
+		return err
+	}
+	{
+		applied, err := cfg.Coder.applyEnv()
+		recordConfigInput(cfg, "coder", configInputEnvironment, applied.InputAccepted)
+		if err != nil {
+			return err
+		}
+	}
+	cfg.Coder.CLIPath = expandUserPath(cfg.Coder.CLIPath)
+	cfg.Coder.RichParameterFile = expandUserPath(cfg.Coder.RichParameterFile)
+	if err := applyDaytonaEnvironmentConfig(cfg); err != nil {
+		return err
+	}
+
+	{
+		applied, err := cfg.E2B.applyEnv()
+		recordConfigInput(cfg, "e2b", configInputEnvironment, applied.InputAccepted)
+		if applied.APIKey {
+			cfg.credentialProvenance.e2bAPIKey = credentialSourceEnvironment
+		}
+		if applied.APIURL {
+			cfg.credentialProvenance.e2bAPIURL = credentialSourceEnvironment
+		}
+		if applied.Domain {
+			cfg.credentialProvenance.e2bDomain = credentialSourceEnvironment
+		}
+		if err != nil {
+			return err
+		}
+	}
+	{
+		applied, err := cfg.CubeSandbox.applyEnv()
+		recordConfigInput(cfg, "cubesandbox", configInputEnvironment, applied.InputAccepted)
+		if applied.APIURL {
+			cfg.credentialProvenance.cubeSandboxAPIURL = credentialSourceEnvironment
+		}
+		if applied.Domain {
+			cfg.credentialProvenance.cubeSandboxDomain = credentialSourceEnvironment
+		}
+		if applied.ProxyNodeIP {
+			cfg.credentialProvenance.cubeSandboxProxyNode = credentialSourceEnvironment
+		}
+		if applied.ProxyPortHTTP {
+			cfg.credentialProvenance.cubeSandboxProxyPort = credentialSourceEnvironment
+		}
+		if applied.ProxyScheme {
+			cfg.credentialProvenance.cubeSandboxProxyProto = credentialSourceEnvironment
+		}
+		if err != nil {
+			return err
+		}
+	}
+	{
+		applied, err := cfg.ExeDev.applyEnv()
+		recordConfigInput(cfg, "exe-dev", configInputEnvironment, applied.InputAccepted)
+		if applied.ControlHost {
+			cfg.credentialProvenance.exeDevControlHost = credentialSourceEnvironment
+		}
+		if err != nil {
+			return err
+		}
+	}
+	{
+		applied, err := cfg.Railway.applyEnv()
+		recordConfigInput(cfg, "railway", configInputEnvironment, applied.InputAccepted)
+		if applied.APIToken {
+			cfg.credentialProvenance.railwayAPIToken = credentialSourceEnvironment
+		}
+		if applied.APIURL {
+			cfg.credentialProvenance.railwayAPIURL = credentialSourceEnvironment
+		}
+		if err != nil {
+			return err
+		}
+	}
+	{
+		applied, err := cfg.FastAPICloud.applyEnv()
+		recordConfigInput(cfg, "fastapi-cloud", configInputEnvironment, applied.InputAccepted)
+		if applied.Token {
+			cfg.credentialProvenance.fastAPICloudToken = credentialSourceEnvironment
+		}
+		if applied.APIURL {
+			cfg.credentialProvenance.fastAPICloudAPIURL = credentialSourceEnvironment
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if err := applyUnikraftCloudEnvironmentConfig(cfg); err != nil {
+		return err
+	}
+	{
+		applied, err := cfg.Runpod.applyEnv()
+		recordConfigInput(cfg, "runpod", configInputEnvironment, applied.InputAccepted)
+		if applied.APIKey {
+			cfg.credentialProvenance.runpodAPIKey = credentialSourceEnvironment
+		}
+		if applied.APIURL {
+			cfg.credentialProvenance.runpodAPIURL = credentialSourceEnvironment
+		}
+		if err != nil {
+			return err
+		}
+	}
+	{
+		applied, err := cfg.Vast.applyEnv()
+		recordConfigInput(cfg, "vast", configInputEnvironment, applied.InputAccepted)
+		if applied.APIKey {
+			cfg.credentialProvenance.vastAPIKey = credentialSourceEnvironment
+		}
+		if applied.APIURL {
+			cfg.credentialProvenance.vastAPIURL = credentialSourceEnvironment
+		}
+		if applied.WorkRoot {
+			MarkVastWorkRootExplicit(cfg)
+		}
+		if applied.ReleaseAction {
+			MarkDeleteOnReleaseExplicit(cfg, "vast")
+		}
+		if err != nil {
+			return err
+		}
+	}
+	{
+		applied, err := cfg.NvidiaBrev.applyEnv()
+		if applied.Target {
+			MarkNvidiaBrevTargetExplicit(cfg)
+		}
+		recordConfigInput(cfg, "nvidia-brev", configInputEnvironment, applied.InputAccepted)
+		if applied.ReleaseAction {
+			MarkDeleteOnReleaseExplicit(cfg, "nvidia-brev")
+		}
+		if applied.WorkRoot {
+			MarkNvidiaBrevWorkRootExplicit(cfg)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if err := applyHostingerEnvironmentConfig(cfg); err != nil {
+		return err
+	}
+
+	{
+		applied, err := cfg.Wandb.applyEnv()
+		recordConfigInput(cfg, "wandb", configInputEnvironment, applied.InputAccepted)
+		if err != nil {
+			return err
+		}
+	}
+	{
+		applied, err := cfg.Orgo.applyEnv()
+		recordConfigInput(cfg, "orgo", configInputEnvironment, applied.InputAccepted)
+		if applied.APIKey {
+			cfg.credentialProvenance.orgoAPIKey = credentialSourceEnvironment
+		}
+		if applied.APIBase {
+			cfg.credentialProvenance.orgoAPIBase = credentialSourceEnvironment
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if err := applyIsloEnvironmentConfig(cfg); err != nil {
+		return err
+	}
+	{
+		applied, err := cfg.Freestyle.applyEnv()
+		recordConfigInput(cfg, "freestyle", configInputEnvironment, applied.InputAccepted)
+		if err != nil {
+			return err
+		}
+	}
+	if err := applyTenkiEnvironmentConfig(cfg); err != nil {
+		return err
+	}
+
+	{
+		applied, err := cfg.WarpBuild.applyEnv()
+		recordConfigInput(cfg, "warpbuild", configInputEnvironment, applied.InputAccepted)
+		if err != nil {
+			return err
+		}
+	}
+	{
+		applied, err := cfg.Tensorlake.applyEnv()
+		recordConfigInput(cfg, "tensorlake", configInputEnvironment, applied.InputAccepted)
+		if applied.APIKey {
+			cfg.credentialProvenance.tensorlakeAPIKey = credentialSourceEnvironment
+		}
+		if applied.APIURL {
+			cfg.credentialProvenance.tensorlakeAPIURL = credentialSourceEnvironment
+		}
+		if err != nil {
+			return err
+		}
+	}
+	{
+		applied, err := cfg.Cua.applyEnv()
+		recordConfigInput(cfg, "cua", configInputEnvironment, applied.InputAccepted)
+		if err != nil {
+			return err
+		}
+	}
+	{
+		applied, err := cfg.OpenComputer.applyEnv()
+		recordConfigInput(cfg, "opencomputer", configInputEnvironment, applied.InputAccepted)
+		if err != nil {
+			return err
+		}
+	}
+	{
+		applied, err := cfg.CodeSandbox.applyEnv()
+		recordConfigInput(cfg, "codesandbox", configInputEnvironment, applied.InputAccepted)
+		if err != nil {
+			return err
+		}
+	}
+	{
+		applied, err := cfg.OpenSandbox.applyEnv()
+		recordConfigInput(cfg, "opensandbox", configInputEnvironment, applied.InputAccepted)
+		if err != nil {
+			return err
+		}
+	}
+	if err := applyNomadEnvironmentConfig(cfg); err != nil {
+		return err
+	}
+
+	{
+		applied, err := cfg.Blaxel.applyEnv()
+		recordConfigInput(cfg, "blaxel", configInputEnvironment, applied.InputAccepted)
+		if err != nil {
+			return err
+		}
+	}
+	{
+		applied, err := cfg.VercelSandbox.applyEnv()
+		recordConfigInput(cfg, "vercel-sandbox", configInputEnvironment, applied.InputAccepted)
+		if err != nil {
+			return err
+		}
+	}
+	{
+		applied, err := cfg.CloudflareSandbox.applyEnv()
+		recordConfigInput(cfg, "cloudflare-sandbox", configInputEnvironment, applied.InputAccepted)
+		if err != nil {
+			return err
+		}
+	}
+	if err := applySuperserveEnvironmentConfig(cfg); err != nil {
+		return err
+	}
+	{
+		applied, err := cfg.DockerSandbox.applyEnv()
+		recordConfigInput(cfg, "docker-sandbox", configInputEnvironment, applied.InputAccepted)
+		if err != nil {
+			return err
+		}
+	}
+	{
+		applied, err := cfg.AnthropicSRT.applyEnv()
+		recordConfigInput(cfg, "anthropic-sandbox-runtime", configInputEnvironment, applied.InputAccepted)
+		if err != nil {
+			return err
+		}
+	}
+	{
+		applied, err := cfg.CloudRunSandbox.applyEnv()
+		recordConfigInput(cfg, "cloud-run-sandbox", configInputEnvironment, applied.InputAccepted)
+		if err != nil {
+			return err
+		}
+	}
+	{
+		applied, err := cfg.Modal.applyEnv()
+		recordConfigInput(cfg, "modal", configInputEnvironment, applied.InputAccepted)
+		if err != nil {
+			return err
+		}
+	}
+	{
+		applied, err := cfg.UpstashBox.applyEnv()
+		recordConfigInput(cfg, "upstash-box", configInputEnvironment, applied.InputAccepted)
+		if applied.APIKey {
+			cfg.credentialProvenance.upstashBoxAPIKey = credentialSourceEnvironment
+		}
+		if applied.BaseURL {
+			cfg.credentialProvenance.upstashBoxBaseURL = credentialSourceEnvironment
+		}
+		if err != nil {
+			return err
+		}
+	}
+	{
+		applied, err := cfg.Smolvm.applyEnv()
+		recordConfigInput(cfg, "smolvm", configInputEnvironment, applied.InputAccepted)
+		if applied.APIKey {
+			cfg.credentialProvenance.smolvmAPIKey = credentialSourceEnvironment
+		}
+		if applied.BaseURL {
+			cfg.credentialProvenance.smolvmBaseURL = credentialSourceEnvironment
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if value, ok := firstNonEmptyEnv("CRABBOX_ASCII_BOX_API_KEY", "ASCII_BOX_API_KEY"); ok {
+		cfg.AsciiBox.APIKey = value
+		recordConfigInput(cfg, "ascii-box", configInputEnvironment, true)
+		cfg.credentialProvenance.asciiBoxAPIKey = credentialSourceEnvironment
+	}
+	if value, ok := firstNonEmptyEnv("CRABBOX_ASCII_BOX_BASE_URL", "ASCII_BOX_BASE_URL"); ok {
+		cfg.AsciiBox.BaseURL = value
+		recordConfigInput(cfg, "ascii-box", configInputEnvironment, true)
+		cfg.credentialProvenance.asciiBoxBaseURL = credentialSourceEnvironment
+	}
+	cfg.AsciiBox.CLIPath = configInputEnvString(cfg, "ascii-box", cfg.AsciiBox.CLIPath, "CRABBOX_ASCII_BOX_CLI", "BOX_CLI")
+	cfg.AsciiBox.Workdir = configInputEnvString(cfg, "ascii-box", cfg.AsciiBox.Workdir, "CRABBOX_ASCII_BOX_WORKDIR")
+	{
+		applied, err := cfg.Cloudflare.applyEnv()
+		recordConfigInput(cfg, "cloudflare", configInputEnvironment, applied.InputAccepted)
+		if applied.APIURL {
+			cfg.credentialProvenance.cloudflareAPIURL = credentialSourceEnvironment
+		}
+		if applied.Token {
+			cfg.credentialProvenance.cloudflareToken = credentialSourceEnvironment
+		}
+		if err != nil {
+			return err
+		}
+	}
+	{
+		applied, err := cfg.Crownest.applyEnv()
+		recordConfigInput(cfg, "crownest", configInputEnvironment, applied.InputAccepted)
+		if err != nil {
+			return err
+		}
+	}
+	cfg.CloudflareDynamicWorkers.LoaderURL = configInputEnvString(cfg, "cloudflare-dynamic-workers", cfg.CloudflareDynamicWorkers.LoaderURL, "CRABBOX_CLOUDFLARE_DYNAMIC_WORKERS_URL", "CRABBOX_CLOUDFLARE_DYNAMIC_WORKERS_LOADER_URL")
+	cfg.CloudflareDynamicWorkers.Token = configInputEnvString(cfg, "cloudflare-dynamic-workers", cfg.CloudflareDynamicWorkers.Token, "CRABBOX_CLOUDFLARE_DYNAMIC_WORKERS_TOKEN")
+	cfg.CloudflareDynamicWorkers.CompatibilityDate = configInputEnvString(cfg, "cloudflare-dynamic-workers", cfg.CloudflareDynamicWorkers.CompatibilityDate, "CRABBOX_CLOUDFLARE_DYNAMIC_WORKERS_COMPATIBILITY_DATE")
+	if flags, ok := getenvList("CRABBOX_CLOUDFLARE_DYNAMIC_WORKERS_COMPATIBILITY_FLAGS"); ok {
+		cfg.CloudflareDynamicWorkers.CompatibilityFlags = flags
+		recordConfigInput(cfg, "cloudflare-dynamic-workers", configInputEnvironment, true)
+	}
+	cfg.CloudflareDynamicWorkers.CacheMode = configInputEnvString(cfg, "cloudflare-dynamic-workers", cfg.CloudflareDynamicWorkers.CacheMode, "CRABBOX_CLOUDFLARE_DYNAMIC_WORKERS_CACHE_MODE")
+	cfg.CloudflareDynamicWorkers.Egress = configInputEnvString(cfg, "cloudflare-dynamic-workers", cfg.CloudflareDynamicWorkers.Egress, "CRABBOX_CLOUDFLARE_DYNAMIC_WORKERS_EGRESS")
+	cfg.CloudflareDynamicWorkers.CPUMs = configInputEnvInt(cfg, "cloudflare-dynamic-workers", cfg.CloudflareDynamicWorkers.CPUMs, "CRABBOX_CLOUDFLARE_DYNAMIC_WORKERS_CPU_MS")
+	cfg.CloudflareDynamicWorkers.Subrequests = configInputEnvInt(cfg, "cloudflare-dynamic-workers", cfg.CloudflareDynamicWorkers.Subrequests, "CRABBOX_CLOUDFLARE_DYNAMIC_WORKERS_SUBREQUESTS")
+	cfg.CloudflareDynamicWorkers.TimeoutSecs = configInputEnvInt(cfg, "cloudflare-dynamic-workers", cfg.CloudflareDynamicWorkers.TimeoutSecs, "CRABBOX_CLOUDFLARE_DYNAMIC_WORKERS_TIMEOUT_SECS")
+	{
+		applied, err := cfg.Semaphore.applyEnv()
+		recordConfigInput(cfg, "semaphore", configInputEnvironment, applied.InputAccepted)
+		if applied.Host {
+			cfg.credentialProvenance.semaphoreHost = credentialSourceEnvironment
+		}
+		if applied.Token {
+			cfg.credentialProvenance.semaphoreToken = credentialSourceEnvironment
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if err := applySpritesEnvironmentConfig(cfg); err != nil {
+		return err
+	}
+	{
+		applied, err := applyLocalContainerEnv(cfg)
+		recordConfigInput(cfg, "local-container", configInputEnvironment, applied.InputAccepted)
+		if err != nil {
+			return err
+		}
+	}
+	{
+		applied := cfg.AppleContainer.applyEnv()
+		recordConfigInput(cfg, "apple-container", configInputEnvironment, applied.InputAccepted)
+		recordConfigInput(cfg, "apple-machine", configInputEnvironment, applied.InputAccepted)
+		if applied.Image {
+			MarkAppleContainerImageExplicit(cfg)
+		}
+	}
+	{
+		applied, err := applyAppleVMEnv(cfg)
+		recordConfigInput(cfg, "apple-vm", configInputEnvironment, applied.InputAccepted)
+		if err != nil {
+			return err
+		}
+	}
+	{
+		applied, err := cfg.MXC.applyEnv()
+		recordConfigInput(cfg, "mxc", configInputEnvironment, applied.InputAccepted)
+		if err != nil {
+			return err
+		}
+	}
+	{
+		applied, err := cfg.UTM.applyEnv()
+		recordConfigInput(cfg, "utm", configInputEnvironment, applied.InputAccepted)
+		if err != nil {
+			return err
+		}
+	}
+	{
+		applied, err := cfg.Multipass.applyEnv()
+		recordConfigInput(cfg, "multipass", configInputEnvironment, applied.InputAccepted)
+		if applied.Image {
+			MarkMultipassImageExplicit(cfg)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	{
+		applied, err := cfg.Machine0.applyEnv()
+		recordConfigInput(cfg, "machine0", configInputEnvironment, applied.InputAccepted)
+		if applied.Size {
+			cfg.Machine0.SizeExplicit = true
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if err := applyTartEnvConfig(cfg); err != nil {
+		return err
+	}
+	{
+		applied, err := cfg.Lume.applyEnv()
+		recordConfigInput(cfg, "lume", configInputEnvironment, applied.InputAccepted)
+		if err != nil {
+			return err
+		}
+	}
+	{
+		applied, err := cfg.HyperV.applyEnv()
+		recordConfigInput(cfg, "hyperv", configInputEnvironment, applied.InputAccepted)
+		if err != nil {
+			return err
+		}
+	}
+	if err := applyWindowsSandboxEnvironmentConfig(cfg); err != nil {
+		return err
+	}
+	if value, ok := getenvBool("CRABBOX_TAILSCALE"); ok {
+		cfg.Tailscale.Enabled = value
+		recordConfigInput(cfg, configInputGeneric, configInputEnvironment, true)
+	}
+	if tags := os.Getenv("CRABBOX_TAILSCALE_TAGS"); tags != "" {
+		cfg.Tailscale.Tags = normalizeTailscaleTags(splitCommaList(tags))
+		recordConfigInput(cfg, configInputGeneric, configInputEnvironment, true)
+	}
+	cfg.Tailscale.HostnameTemplate = configInputEnvString(cfg, configInputGeneric, cfg.Tailscale.HostnameTemplate, "CRABBOX_TAILSCALE_HOSTNAME_TEMPLATE")
+	cfg.Tailscale.AuthKeyEnv = configInputEnvString(cfg, configInputGeneric, cfg.Tailscale.AuthKeyEnv, "CRABBOX_TAILSCALE_AUTH_KEY_ENV")
+	cfg.Tailscale.ExitNode = configInputEnvString(cfg, configInputGeneric, cfg.Tailscale.ExitNode, "CRABBOX_TAILSCALE_EXIT_NODE")
+	if value, ok := getenvBool("CRABBOX_TAILSCALE_EXIT_NODE_ALLOW_LAN_ACCESS"); ok {
+		cfg.Tailscale.ExitNodeAllowLANAccess = value
+		recordConfigInput(cfg, configInputGeneric, configInputEnvironment, true)
+	}
+	if cfg.Tailscale.AuthKeyEnv != "" {
+		cfg.Tailscale.AuthKey = configInputEnvString(cfg, configInputGeneric, "", cfg.Tailscale.AuthKeyEnv)
+	}
+	if err := applyStaticEnvironmentConfig(cfg); err != nil {
+		return err
+	}
+	{
+		applied, err := cfg.Blacksmith.applyEnvSuffix()
+		recordConfigInput(cfg, "blacksmith-testbox", configInputEnvironment, applied.InputAccepted)
+		if err != nil {
+			return err
+		}
+	}
+	applyActionsEnvSuffix(cfg)
+	if junit := os.Getenv("CRABBOX_RESULTS_JUNIT"); junit != "" {
+		cfg.Results.JUnit = splitCommaList(junit)
+		recordConfigInput(cfg, configInputGeneric, configInputEnvironment, true)
+	}
+	if value, ok := getenvBool("CRABBOX_RESULTS_AUTO"); ok {
+		cfg.Results.Auto = value
+		recordConfigInput(cfg, configInputGeneric, configInputEnvironment, true)
+	}
+	if value, ok := getenvBool("CRABBOX_RESULTS_FAIL_ON_FAILURES"); ok {
+		cfg.Results.FailOnFailures = value
+		recordConfigInput(cfg, configInputGeneric, configInputEnvironment, true)
+	}
+	if value, ok := getenvBool("CRABBOX_CACHE_PNPM"); ok {
+		cfg.Cache.Pnpm = value
+		recordConfigInput(cfg, configInputGeneric, configInputEnvironment, true)
+	}
+	if value, ok := getenvBool("CRABBOX_CACHE_NPM"); ok {
+		cfg.Cache.Npm = value
+		recordConfigInput(cfg, configInputGeneric, configInputEnvironment, true)
+	}
+	if value, ok := getenvBool("CRABBOX_CACHE_DOCKER"); ok {
+		cfg.Cache.Docker = value
+		recordConfigInput(cfg, configInputGeneric, configInputEnvironment, true)
+	}
+	if value, ok := getenvBool("CRABBOX_CACHE_GIT"); ok {
+		cfg.Cache.Git = value
+		recordConfigInput(cfg, configInputGeneric, configInputEnvironment, true)
+	}
+	cfg.Cache.MaxGB = configInputEnvInt(cfg, configInputGeneric, cfg.Cache.MaxGB, "CRABBOX_CACHE_MAX_GB")
+	if value, ok := getenvBool("CRABBOX_CACHE_PURGE_ON_RELEASE"); ok {
+		cfg.Cache.PurgeOnRelease = value
+		recordConfigInput(cfg, configInputGeneric, configInputEnvironment, true)
+	}
+	if volumes := os.Getenv("CRABBOX_CACHE_VOLUMES"); volumes != "" {
+		parsed, err := ParseCacheVolumeSpecs(splitCommaList(volumes))
+		if err != nil {
+			return err
+		}
+		cfg.Cache.Volumes = parsed
+		recordConfigInput(cfg, configInputGeneric, configInputEnvironment, true)
+	}
+	if regions := os.Getenv("CRABBOX_CAPACITY_REGIONS"); regions != "" {
+		cfg.Capacity.Regions = splitCommaList(regions)
+		recordConfigInput(cfg, configInputGeneric, configInputEnvironment, true)
+	}
+	if zones := os.Getenv("CRABBOX_CAPACITY_AVAILABILITY_ZONES"); zones != "" {
+		cfg.Capacity.AvailabilityZones = splitCommaList(zones)
+		recordConfigInput(cfg, configInputGeneric, configInputEnvironment, true)
+	}
+	cfg.Sync.Source = configInputEnvString(cfg, configInputGeneric, cfg.Sync.Source, "CRABBOX_SYNC_SOURCE")
+	cfg.Sync.Compression = configInputEnvString(cfg, configInputGeneric, cfg.Sync.Compression, "CRABBOX_SYNC_COMPRESSION")
+	if value, ok := getenvBool("CRABBOX_SYNC_CHECKSUM"); ok {
+		cfg.Sync.Checksum = value
+		recordConfigInput(cfg, configInputGeneric, configInputEnvironment, true)
+	}
+	if value, ok := getenvBool("CRABBOX_SYNC_DELETE"); ok {
+		cfg.Sync.Delete = value
+		recordConfigInput(cfg, configInputGeneric, configInputEnvironment, true)
+	}
+	if value, ok := getenvBool("CRABBOX_SYNC_GIT_SEED"); ok {
+		cfg.Sync.GitSeed = value
+		recordConfigInput(cfg, configInputGeneric, configInputEnvironment, true)
+	}
+	cfg.Sync.GitSeedSource = configInputEnvString(cfg, configInputGeneric, cfg.Sync.GitSeedSource, "CRABBOX_SYNC_GIT_SEED_SOURCE")
+	if value, ok := getenvBool("CRABBOX_SYNC_GIT_OVERLAY"); ok {
+		cfg.Sync.GitOverlay = value
+		recordConfigInput(cfg, configInputGeneric, configInputEnvironment, true)
+	}
+	if value, ok := getenvBool("CRABBOX_SYNC_FINGERPRINT"); ok {
+		cfg.Sync.Fingerprint = value
+		recordConfigInput(cfg, configInputGeneric, configInputEnvironment, true)
+	}
+	if timeout := os.Getenv("CRABBOX_SYNC_TIMEOUT"); timeout != "" {
+		if parsed, err := time.ParseDuration(timeout); err == nil {
+			cfg.Sync.Timeout = parsed
+			recordConfigInput(cfg, configInputGeneric, configInputEnvironment, true)
+		}
+	}
+	cfg.Sync.WarnFiles = configInputEnvInt(cfg, configInputGeneric, cfg.Sync.WarnFiles, "CRABBOX_SYNC_WARN_FILES")
+	cfg.Sync.WarnBytes = int64(configInputEnvInt(cfg, configInputGeneric, int(cfg.Sync.WarnBytes), "CRABBOX_SYNC_WARN_BYTES"))
+	cfg.Sync.FailFiles = configInputEnvInt(cfg, configInputGeneric, cfg.Sync.FailFiles, "CRABBOX_SYNC_FAIL_FILES")
+	cfg.Sync.FailBytes = int64(configInputEnvInt(cfg, configInputGeneric, int(cfg.Sync.FailBytes), "CRABBOX_SYNC_FAIL_BYTES"))
+	if value, ok := getenvBool("CRABBOX_SYNC_ALLOW_LARGE"); ok {
+		cfg.Sync.AllowLarge = value
+		recordConfigInput(cfg, configInputGeneric, configInputEnvironment, true)
+	}
+	cfg.Sync.BaseRef = configInputEnvString(cfg, configInputGeneric, cfg.Sync.BaseRef, "CRABBOX_SYNC_BASE_REF")
+	if envAllow := os.Getenv("CRABBOX_ENV_ALLOW"); envAllow != "" {
+		cfg.EnvAllow = splitCommaList(envAllow)
+		recordConfigInput(cfg, configInputGeneric, configInputEnvironment, true)
+		cfg.envAllowOverriddenByEnv = true
+	}
+	if tools := os.Getenv("CRABBOX_PREFLIGHT_TOOLS"); tools != "" {
+		cfg.Run.PreflightTools = parsePreflightToolsOverride(tools)
+		recordConfigInput(cfg, configInputGeneric, configInputEnvironment, true)
+	}
+	return nil
+}
+
+// ApplyExternalDesktopEnvironmentOverrides reapplies process-local desktop
+// credential references after persisted routing replaces External config.
+
+func ApplyExternalDesktopEnvironmentOverrides(cfg *Config) {
+	if cfg == nil {
+		return
+	}
+	PreserveExternalDesktopChildEnvironmentBoundary(cfg)
+	configuredPasswordEnv := strings.TrimSpace(cfg.External.Connection.Desktop.PasswordEnv)
+	if !strings.EqualFold(configuredPasswordEnv, "CRABBOX_EXTERNAL_DESKTOP_USERNAME") {
+		cfg.External.Connection.Desktop.Username = configInputEnvString(cfg, "external", cfg.External.Connection.Desktop.Username, "CRABBOX_EXTERNAL_DESKTOP_USERNAME")
+	}
+	if os.Getenv("CRABBOX_EXTERNAL_DESKTOP_USERNAME") != "" && !strings.EqualFold(configuredPasswordEnv, "CRABBOX_EXTERNAL_DESKTOP_USERNAME") {
+		cfg.credentialProvenance.externalDesktopUser = credentialSourceEnvironment
+	}
+	if value := os.Getenv("CRABBOX_EXTERNAL_DESKTOP_PASSWORD_ENV"); value != "" && !strings.EqualFold(configuredPasswordEnv, "CRABBOX_EXTERNAL_DESKTOP_PASSWORD_ENV") {
+		cfg.External.Connection.Desktop.PasswordEnv = value
+		cfg.credentialProvenance.externalDesktopEnv = credentialSourceEnvironment
+		recordConfigInput(cfg, "external", configInputEnvironment, true)
+	}
+}
+
+func expandUserPath(path string) string {
+	if path == "~" {
+		home, _ := os.UserHomeDir()
+		if home != "" {
+			return home
+		}
+	}
+	if strings.HasPrefix(path, "~/") {
+		home, _ := os.UserHomeDir()
+		if home != "" {
+			return filepath.Join(home, strings.TrimPrefix(path, "~/"))
+		}
+	}
+	return path
+}
+
+func redactRemoteURL(value string) string {
+	value = strings.TrimSpace(value)
+	parsed, err := url.Parse(value)
+	if err != nil {
+		lower := strings.ToLower(value)
+		if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+			return "<remote-image>"
+		}
+		return value
+	}
+	if !strings.EqualFold(parsed.Scheme, "http") && !strings.EqualFold(parsed.Scheme, "https") {
+		return value
+	}
+	return "<remote-image>"
+}
+
+func serverTypeForConfig(cfg Config) string {
+	if resolved, err := ProviderFor(cfg.Provider); err == nil {
+		cfg.Provider = resolved.Spec().Name
+		if resolved.Spec().ClassDisposition == ProviderClassDispositionMapped {
+			if cfg.ServerTypeExplicit && strings.TrimSpace(cfg.ServerType) != "" {
+				return cfg.ServerType
+			}
+			if override, ok := resolved.(ProviderServerTypeOverrideProvider); ok {
+				if serverType, selected := override.ServerTypeOverrideForConfig(cfg); selected {
+					return serverType
+				}
+			}
+		}
+		if typer, ok := resolved.(ProviderServerTypeProvider); ok {
+			return typer.ServerTypeForConfig(cfg)
+		}
+	}
+	if cfg.Provider == "firecracker" {
+		return firecrackerServerTypeForConfig(cfg)
+	}
+	if cfg.Provider == "incus" {
+		return incusServerTypeForConfig(cfg)
+	}
+	if cfg.Provider == "parallels" {
+		return parallelsServerTypeForConfig(cfg)
+	}
+	return ""
+}
+
+func serverTypeForProviderClass(provider, class string) string {
+	return serverTypeForConfig(Config{Provider: provider, TargetOS: targetLinux, Architecture: ArchitectureAMD64, Class: class})
+}
+
+func incusServerTypeForConfig(cfg Config) string {
+	instanceType := strings.ToLower(strings.TrimSpace(cfg.Incus.InstanceType))
+	if instanceType == "" {
+		instanceType = "container"
+	}
+	if image := strings.TrimSpace(cfg.Incus.Image); image != "" {
+		return instanceType + ":" + image
+	}
+	return instanceType
+}
+
+func firecrackerServerTypeForConfig(_ Config) string {
+	return "microvm"
+}
+
+func parallelsServerTypeForConfig(cfg Config) string {
+	source := strings.TrimSpace(firstNonBlank(cfg.Parallels.Source, cfg.Parallels.SourceID))
+	if source == "" {
+		if cfg.Parallels.Template != "" {
+			return "template-" + NormalizeLeaseSlug(cfg.Parallels.Template)
+		}
+		return "template"
+	}
+	return "template-" + NormalizeLeaseSlug(source)
+}
+
+func applyFileParallelsTemplateConfig(template ParallelsTemplateConfig, file fileParallelsTemplateConfig) ParallelsTemplateConfig {
+	if file.Source != "" {
+		template.Source = file.Source
+	}
+	if file.SourceID != "" {
+		template.SourceID = file.SourceID
+	}
+	if file.SourceSnapshot != "" {
+		template.SourceSnapshot = file.SourceSnapshot
+	}
+	if file.SourceSnapshotID != "" {
+		template.SourceSnapshotID = file.SourceSnapshotID
+	}
+	if file.Target != "" {
+		template.TargetOS = file.Target
+	}
+	if file.TargetOS != "" {
+		template.TargetOS = file.TargetOS
+	}
+	if file.WindowsMode != "" {
+		template.WindowsMode = file.WindowsMode
+	}
+	if file.CloneMode != "" {
+		template.CloneMode = file.CloneMode
+	}
+	if file.Host != "" {
+		template.Host = file.Host
+	}
+	if file.HostUser != "" {
+		template.HostUser = file.HostUser
+	}
+	if file.HostKey != "" {
+		template.HostKey = expandUserPath(file.HostKey)
+	}
+	if file.VMRoot != "" {
+		template.VMRoot = expandUserPath(file.VMRoot)
+	}
+	if file.User != "" {
+		template.User = file.User
+	}
+	if file.WorkRoot != "" {
+		template.WorkRoot = file.WorkRoot
+	}
+	return template
+}
+
+func applyFileParallelsHostConfig(file fileParallelsHostConfig) ParallelsHostConfig {
+	return ParallelsHostConfig{
+		Name:    strings.TrimSpace(file.Name),
+		Host:    strings.TrimSpace(file.Host),
+		User:    strings.TrimSpace(file.User),
+		Key:     expandUserPath(strings.TrimSpace(file.Key)),
+		VMRoot:  expandUserPath(strings.TrimSpace(file.VMRoot)),
+		Targets: append([]string(nil), file.Targets...),
+		MaxVMs:  file.MaxVMs,
+	}
+}
+
+func ApplyParallelsTemplateConfig(cfg *Config, name string) error {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return nil
+	}
+	template, ok := cfg.Parallels.Templates[name]
+	if !ok {
+		return Exit(2, "parallels template %q not found", name)
+	}
+	cfg.Parallels.Template = name
+	if template.Source != "" {
+		cfg.Parallels.Source = template.Source
+		cfg.Parallels.SourceID = ""
+	}
+	if template.SourceID != "" {
+		cfg.Parallels.SourceID = template.SourceID
+	}
+	if template.SourceSnapshot != "" {
+		cfg.Parallels.SourceSnapshot = template.SourceSnapshot
+		cfg.Parallels.SourceSnapshotID = ""
+	}
+	if template.SourceSnapshotID != "" {
+		cfg.Parallels.SourceSnapshotID = template.SourceSnapshotID
+	}
+	if template.TargetOS != "" {
+		cfg.TargetOS = normalizeTargetOS(template.TargetOS)
+		if !IsTargetExplicit(cfg) {
+			cfg.inferredTargetProvider = parallelsProvider
+		}
+	}
+	if template.WindowsMode != "" {
+		cfg.WindowsMode = template.WindowsMode
+	}
+	if template.CloneMode != "" {
+		cfg.Parallels.CloneMode = template.CloneMode
+	}
+	if template.Host != "" {
+		cfg.Parallels.Host = template.Host
+		cfg.credentialProvenance.parallelsHost = template.hostSource
+	}
+	if template.HostUser != "" {
+		cfg.Parallels.HostUser = template.HostUser
+	}
+	if template.HostKey != "" {
+		cfg.Parallels.HostKey = template.HostKey
+		cfg.credentialProvenance.parallelsHostKey = template.hostKeySource
+	}
+	if template.VMRoot != "" {
+		cfg.Parallels.VMRoot = template.VMRoot
+	}
+	if template.User != "" {
+		cfg.Parallels.User = template.User
+		cfg.Parallels.UserExplicit = true
+		cfg.SSHUser = template.User
+	}
+	if template.WorkRoot != "" {
+		cfg.Parallels.WorkRoot = template.WorkRoot
+		cfg.WorkRoot = template.WorkRoot
+	}
+	cfg.parallelsTemplateApplied = true
+	return nil
+}
+
+func serverTypeCandidatesForClass(class string) []string {
+	cfg := Config{Provider: "hetzner", TargetOS: targetLinux, Architecture: ArchitectureAMD64, Class: class, architectureExplicit: true}
+	return HetznerServerTypeCandidatesForConfig(cfg)
+}
+
+func HetznerServerTypeCandidatesForConfig(cfg Config) []string {
+	if cfg.ServerTypeExplicit {
+		if strings.TrimSpace(cfg.ServerType) != "" {
+			return []string{cfg.ServerType}
+		}
+	}
+	serverType := concreteStoredServerType(cfg)
+	if candidates, matched := providerClassCandidatesForConfig(cfg); matched {
+		return appendUniqueExactStrings([]string{serverType}, candidates...)
+	}
+	if IsCanonicalProviderClass(cfg.Class) {
+		if serverType != "" {
+			return []string{serverType}
+		}
+		return nil
+	}
+	candidates := []string{cfg.Class}
+	if serverType == "" || serverType == cfg.Class {
+		return candidates
+	}
+	return append([]string{serverType}, candidates...)
+}
+
+func awsInstanceTypeCandidatesForConfig(cfg Config) []string {
+	candidates, _ := awsClassCandidatesForConfig(cfg)
+	return candidates
+}
+
+func awsClassCandidatesForConfig(cfg Config) ([]string, bool) {
+	if candidates, matched := providerClassCandidatesForConfig(cfg); matched {
+		return candidates, true
+	}
+	if normalizeTargetOS(cfg.TargetOS) == targetMacOS {
+		standard := cfg
+		standard.Class = "standard"
+		if candidates, matched := providerClassCandidatesForConfig(standard); matched {
+			return appendUniqueExactStrings([]string{cfg.Class}, candidates...), false
+		}
+	}
+	if IsCanonicalProviderClass(cfg.Class) {
+		if storedType := concreteStoredServerType(cfg); storedType != "" {
+			return []string{storedType}, true
+		}
+		return nil, false
+	}
+	return appendUniqueExactStrings([]string{concreteStoredServerType(cfg)}, cfg.Class), false
+}
+
+func awsInstanceTypeCandidatesForTargetModeArchitectureClass(target, windowsMode, architecture, class string) []string {
+	cfg := Config{Provider: "aws", TargetOS: target, WindowsMode: windowsMode, Architecture: architecture, Class: class, architectureExplicit: true}
+	return awsInstanceTypeCandidatesForConfig(cfg)
+}
+
+func awsMacOSInstanceTypeCandidates() []string {
+	return awsInstanceTypeCandidatesForTargetModeArchitectureClass(targetMacOS, windowsModeNormal, ArchitectureAMD64, "standard")
+}
+
+func awsInstanceTypeCandidatesForClass(class string) []string {
+	return awsInstanceTypeCandidatesForTargetModeArchitectureClass(targetLinux, windowsModeNormal, ArchitectureAMD64, class)
+}
+
+func awsInstanceTypeIsARM64(instanceType string) bool {
+	name := strings.ToLower(strings.SplitN(instanceType, ".", 2)[0])
+	switch name {
+	case "a1", "g5g", "hpc7g", "i4g", "im4gn", "is4gen", "t4g", "x2gd":
+		return true
+	}
+	for _, prefix := range []string{"c", "m", "r"} {
+		if strings.HasPrefix(name, prefix) && awsGravitonFamilySuffix(strings.TrimPrefix(name, prefix)) {
+			return true
+		}
+	}
+	return false
+}
+
+func awsGravitonFamilySuffix(value string) bool {
+	digitEnd := 0
+	for digitEnd < len(value) && value[digitEnd] >= '0' && value[digitEnd] <= '9' {
+		digitEnd++
+	}
+	if digitEnd == 0 {
+		return false
+	}
+	switch value[digitEnd:] {
+	case "g", "gd", "gn":
+		return true
+	default:
+		return false
+	}
+}
+
+func getenv(name, fallback string) string {
+	if v := os.Getenv(name); v != "" {
+		return v
+	}
+	return fallback
+}
+
+func getenvInt(name string, fallback int) int {
+	if value, ok := lookupEnvInteger(name, strconv.IntSize); ok {
+		return int(value)
+	}
+	return fallback
+}
+
+func getenvNonNegativeInt(name string, fallback int) (int, error) {
+	value, _, err := getenvNonNegativeIntAccepted(name, fallback)
+	return value, err
+}
+
+func getenvNonNegativeIntAccepted(name string, fallback int) (int, bool, error) {
+	return parseNonNegativeIntAccepted(name, os.Getenv(name), fallback)
+}
+
+func getenvNonNegativeIntAliasAccepted(name, alias string, fallback int) (int, bool, error) {
+	value := os.Getenv(name)
+	if value == "" {
+		name = alias
+		value = os.Getenv(name)
+	}
+	return parseNonNegativeIntAccepted(name, value, fallback)
+}
+
+func parseNonNegativeIntAccepted(name, value string, fallback int) (int, bool, error) {
+	if value == "" {
+		return fallback, false, nil
+	}
+	parsed, err := strconv.Atoi(value)
+	if err != nil {
+		return 0, false, Exit(2, "%s must be an integer", name)
+	}
+	if parsed < 0 {
+		return 0, false, Exit(2, "%s must be non-negative", name)
+	}
+	return parsed, true, nil
+}
+
+func getenvInt32(name string, fallback int32) int32 {
+	if value, ok := lookupEnvInteger(name, 32); ok {
+		return int32(value)
+	}
+	return fallback
+}
+
+func getenvInt64(name string, fallback int64) int64 {
+	if value, ok := lookupEnvInteger(name, 64); ok {
+		return value
+	}
+	return fallback
+}
+
+// lookupEnvInteger reports accepted raw decimal input independently of fallback
+// policy. An explicit zero or a value equal to the fallback still counts.
+func lookupEnvInteger(name string, bitSize int) (int64, bool) {
+	value := os.Getenv(name)
+	if value == "" {
+		return 0, false
+	}
+	parsed, err := strconv.ParseInt(value, 10, bitSize)
+	if err != nil {
+		return 0, false
+	}
+	return parsed, true
+}
+
+func getenvFloat(name string, fallback float64) float64 {
+	if value, ok := lookupEnvFloat(name); ok {
+		return value
+	}
+	return fallback
+}
+
+func lookupEnvFloat(name string) (float64, bool) {
+	value := os.Getenv(name)
+	if value == "" {
+		return 0, false
+	}
+	parsed, err := strconv.ParseFloat(value, 64)
+	if err != nil {
+		return 0, false
+	}
+	return parsed, true
+}
+
+func getenvBool(name string) (bool, bool) {
+	v := strings.TrimSpace(os.Getenv(name))
+	if v == "" {
+		return false, false
+	}
+	switch strings.ToLower(v) {
+	case "1", "true", "yes", "on":
+		return true, true
+	case "0", "false", "no", "off":
+		return false, true
+	default:
+		return false, false
+	}
+}
+
+func getenvList(name string) ([]string, bool) {
+	value, ok := os.LookupEnv(name)
+	if !ok {
+		return nil, false
+	}
+	return parseEnvListValue(value), true
+}
+
+func parseEnvListValue(value string) []string {
+	if strings.EqualFold(strings.TrimSpace(value), "none") {
+		return []string{}
+	}
+	return splitCommaList(value)
+}
+
+func splitCommaList(value string) []string {
+	parts := strings.Split(value, ",")
+	return NormalizeList(parts)
+}
+
+// NormalizeList trims entries and drops blanks, retaining order and duplicates.
+// It returns fresh storage and a nonnil empty slice without changing its input.
+func NormalizeList(values []string) []string {
+	out := make([]string, 0, len(values))
+	for _, part := range values {
+		part = strings.TrimSpace(part)
+		if part != "" {
+			out = append(out, part)
+		}
+	}
+	return out
+}
+
+func appendUniqueStrings(values []string, extra ...string) []string {
+	result, _ := appendUniqueStringsAccepted(values, extra...)
+	return result
+}
+
+func appendUniqueStringsAccepted(values []string, extra ...string) ([]string, bool) {
+	seen := map[string]bool{}
+	out := make([]string, 0, len(values)+len(extra))
+	accepted := false
+	for index, value := range append(values, extra...) {
+		value = strings.TrimSpace(value)
+		if index >= len(values) && value != "" {
+			accepted = true
+		}
+		if value == "" || seen[value] {
+			continue
+		}
+		seen[value] = true
+		out = append(out, value)
+	}
+	return out, accepted
+}
+
+func appendOrderedStrings(values []string, extra ...string) []string {
+	result, _ := appendOrderedStringsAccepted(values, extra...)
+	return result
+}
+
+func appendOrderedStringsAccepted(values []string, extra ...string) ([]string, bool) {
+	out := append([]string(nil), values...)
+	accepted := false
+	for _, value := range extra {
+		if value = strings.TrimSpace(value); value != "" {
+			out = append(out, value)
+			accepted = true
+		}
+	}
+	return out, accepted
+}
+
+func BaseConfig() Config {
+	return baseConfig()
+}
+
+func LoadConfig() (Config, error) {
+	return loadConfig()
+}
+
+func NormalizeTargetConfig(cfg *Config) {
+	normalizeTargetConfig(cfg)
+}
+
+func ExpandUserPath(path string) string {
+	return expandUserPath(path)
+}
+
+func ApplyLeaseDuration(target *time.Duration, value string) error {
+	if value == "" {
+		return nil
+	}
+	parsed, err := time.ParseDuration(value)
+	if err != nil || parsed <= 0 {
+		return fmt.Errorf("invalid duration %q", value)
+	}
+	*target = parsed
+	return nil
+}
+
+func ServerTypeForProviderClass(provider, class string) string {
+	return serverTypeForProviderClass(provider, class)
+}
+
+func IncusServerTypeForConfig(cfg Config) string {
+	return incusServerTypeForConfig(cfg)
+}
+
+func IsArchitectureExplicit(cfg Config) bool {
+	return cfg.architectureExplicit
+}
+
+// ExplicitWindowsModeValue returns the saved explicit mode, without inferring a
+// value from the separate command-flag marker used by IsWindowsModeExplicit.
+func ExplicitWindowsModeValue(cfg Config) string { return cfg.explicitWindowsMode }
+
+func IsWindowsModeExplicit(cfg Config) bool {
+	return cfg.explicitWindowsMode != "" || cfg.windowsModeFlagExplicit
+}
+
+func MarkArchitectureExplicit(cfg *Config) {
+	cfg.architectureExplicit = true
+}
+
+func LambdaImageWasExplicit(cfg Config) bool {
+	return cfg.lambdaImageExplicit
+}
+
+func LambdaImageFamilyWasExplicit(cfg Config) bool {
+	return cfg.lambdaImageFamilyExplicit
+}
+
+func DigitalOceanImageWasExplicit(cfg Config) bool {
+	return cfg.digitalOceanImageExplicit
+}
+
+func LinodeImageWasExplicit(cfg Config) bool {
+	return cfg.linodeImageExplicit
+}
+
+func LinodeTypeWasExplicit(cfg Config) bool {
+	return cfg.linodeTypeExplicit
+}
+
+func OSImageWasExplicit(cfg Config) bool {
+	return cfg.osImageExplicit
+}
+
+func ImageRequirementsIntent(cfg Config) (string, error) {
+	data, err := json.Marshal(cfg.imageRequirements)
+	if err != nil {
+		return "", err
+	}
+	return string(data), nil
+}
+
+func ClassWasExplicit(cfg Config) bool {
+	return cfg.classExplicitOrder != 0
+}
+
+// ClassFlagWasExplicit preserves CLI intent until checkpoint routing is final.
+// Config-file and environment selections still use ClassWasExplicit.
+func ClassFlagWasExplicit(cfg Config) bool {
+	return cfg.classFlagExplicit
+}
+
+func MarkClassExplicit(cfg *Config) {
+	cfg.explicitSelectionOrder++
+	cfg.classExplicitOrder = cfg.explicitSelectionOrder
+}
+
+func PhalaInstanceTypeWasExplicit(cfg Config) bool {
+	return cfg.phalaTypeExplicitOrder != 0
+}
+
+func MarkPhalaInstanceTypeExplicit(cfg *Config) {
+	cfg.explicitSelectionOrder++
+	cfg.phalaTypeExplicitOrder = cfg.explicitSelectionOrder
+}
+
+func PhalaInstanceTypeOverridesClass(cfg Config) bool {
+	return cfg.phalaTypeExplicitOrder > cfg.classExplicitOrder
+}
+
+func SetOSImageExplicit(cfg *Config) {
+	cfg.osImageExplicit = true
+}
+
+func OVHImageWasExplicit(cfg Config) bool {
+	return cfg.ovhImageExplicit
+}
+
+func SetOVHImageExplicit(cfg *Config) {
+	cfg.ovhImageExplicit = true
+}
+
+func ScalewayRegionWasExplicit(cfg Config) bool {
+	return cfg.scalewayRegionExplicit
+}
+
+func SetScalewayRegionExplicit(cfg *Config) {
+	cfg.scalewayRegionExplicit = true
+}
+
+func ScalewayZoneWasExplicit(cfg Config) bool {
+	return cfg.scalewayZoneExplicit
+}
+
+func SetScalewayZoneExplicit(cfg *Config) {
+	cfg.scalewayZoneExplicit = true
+}
+
+func ScalewayImageWasExplicit(cfg Config) bool {
+	return cfg.scalewayImageExplicit
+}
+
+func SetScalewayImageExplicit(cfg *Config) {
+	cfg.scalewayImageExplicit = true
+}
+
+func ScalewayTypeWasExplicit(cfg Config) bool {
+	return cfg.scalewayTypeExplicit
+}
+
+func SetScalewayTypeExplicit(cfg *Config) {
+	cfg.scalewayTypeExplicit = true
+}
+
+func TencentCloudRegionWasExplicit(cfg Config) bool {
+	return cfg.tencentCloudRegionExplicit
+}
+
+func SetTencentCloudRegionExplicit(cfg *Config) {
+	cfg.tencentCloudRegionExplicit = true
+}
+
+func TencentCloudZoneWasExplicit(cfg Config) bool {
+	return cfg.tencentCloudZoneExplicit
+}
+
+func SetTencentCloudZoneExplicit(cfg *Config) {
+	cfg.tencentCloudZoneExplicit = true
+}
+
+func TencentCloudImageWasExplicit(cfg Config) bool {
+	return cfg.tencentCloudImageExplicit
+}
+
+func SetTencentCloudImageExplicit(cfg *Config) {
+	cfg.tencentCloudImageExplicit = true
+}
+
+func TencentCloudTypeWasExplicit(cfg Config) bool {
+	return cfg.tencentCloudTypeExplicit
+}
+
+func SetTencentCloudTypeExplicit(cfg *Config) {
+	cfg.tencentCloudTypeExplicit = true
+}
+
+func parseMaxTTL(value string) (time.Duration, error) {
+	duration, err := time.ParseDuration(value)
+	if err != nil || duration <= 0 || duration > 24*time.Hour {
+		return 0, Exit(2, "maxTTL / CRABBOX_MAX_TTL must be a positive duration no greater than 24h")
+	}
+	return duration, nil
+}
+
+func EffectiveMaxTTL(cfg Config) time.Duration {
+	if cfg.MaxTTL <= 0 {
+		return 4 * time.Hour
+	}
+	return min(cfg.MaxTTL, 24*time.Hour)
+}
+
+func clampDirectLeaseDurations(cfg Config) Config {
+	cfg.MaxTTL = EffectiveMaxTTL(cfg)
+	cfg.TTL = min(cfg.TTL, cfg.MaxTTL)
+	cfg.IdleTimeout = min(cfg.IdleTimeout, cfg.TTL)
+	return cfg
+}
+
+func (a App) reportDirectLeasePolicyNotice(cfg Config) {
+	provider, err := ProviderFor(cfg.Provider)
+	if err != nil || ShouldUseCoordinator(cfg, provider.Spec()) {
+		return
+	}
+	effective := clampDirectLeaseDurations(cfg)
+	if effective.TTL != cfg.TTL || effective.IdleTimeout != cfg.IdleTimeout {
+		fmt.Fprintf(a.Stderr, "Lease policy clamped lifetime to %s and idle timeout to %s.\n", effective.TTL, effective.IdleTimeout)
+	}
+}
+
+func (a App) reportIdleTimeoutPolicyNotice(requested *time.Duration, server Server) {
+	if requested == nil {
+		return
+	}
+	if effective, ok := directLeaseIdleTimeout(server.Labels); ok && effective < *requested {
+		fmt.Fprintf(a.Stderr, "Lease policy clamped idle timeout to %s.\n", effective)
+	}
+}

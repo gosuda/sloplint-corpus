@@ -1,0 +1,64 @@
+package routes
+
+import (
+	"net/http"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
+
+	mockRoutes "github.com/nicholas-fedor/watchtower/internal/api/routes/mocks"
+	"github.com/nicholas-fedor/watchtower/internal/container"
+	"github.com/nicholas-fedor/watchtower/internal/container/filters"
+)
+
+func TestRegisterImagesRoute(t *testing.T) {
+	t.Run("with client registers route", func(t *testing.T) {
+		app := testApp()
+		auth := testAuthMiddleware()
+		mockClient := mockRoutes.NewMockClient(t)
+		mockClient.EXPECT().ListContainers(mock.Anything).Return([]*container.Container{}, nil).Maybe()
+
+		opts := Options{
+			EnableImagesAPI: true,
+			Client:          mockClient,
+			Filter:          func(_ filters.FilterableContainer) bool { return true },
+		}
+
+		registerImagesRoute(newAPI(app), auth, opts)
+
+		routes := app.GetRoutes()
+		found := false
+
+		for _, r := range routes {
+			if r.Path == "/v1/images" && r.Method == http.MethodGet {
+				found = true
+
+				break
+			}
+		}
+
+		assert.True(t, found, "GET /v1/images should be registered")
+	})
+
+	t.Run("nil client skips route", func(t *testing.T) {
+		app := testApp()
+		auth := testAuthMiddleware()
+
+		opts := Options{
+			EnableImagesAPI: true,
+			Client:          nil,
+			Filter:          func(_ filters.FilterableContainer) bool { return true },
+		}
+
+		registerImagesRoute(newAPI(app), auth, opts)
+
+		routes := app.GetRoutes()
+
+		for _, r := range routes {
+			if r.Path == "/v1/images" {
+				t.Error("GET /v1/images should not be registered when client is nil")
+			}
+		}
+	})
+}

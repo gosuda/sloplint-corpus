@@ -1,0 +1,115 @@
+package logparse
+
+import (
+	"strings"
+
+	"github.com/amir20/dozzle/internal/container"
+)
+
+// IsErrorLine reports whether line, as Docker returns it with its timestamp
+// prefix, is one the stream would show at the error or fatal level.
+//
+// It exists for counting, where running the full level guesser on every line
+// costs more than reading the log. Most lines carry none of the words an error
+// level is spelled with, so a single byte scan rules them out and only the few
+// that remain pay for the real guess. That keeps the answer identical to the
+// level the same line gets in the viewer.
+func IsErrorLine(line string, std container.StdType) bool {
+	if !mayBeError(line) {
+		return false
+	}
+	switch guessLogLevel(createEvent(line, std)) {
+	case "error", "fatal":
+		return true
+	}
+	return false
+}
+
+// mayBeError is a superset test for the error and fatal aliases in logLevels
+// (error, err, fail, fatal, sev, severe, crit, critical), the upper-case-only
+// PANIC, their single-letter forms, and the numeric levels of pino, Monolog
+// and OpenTelemetry. A false negative would hide an error from the count, so
+// anything ambiguous passes.
+func mayBeError(line string) bool {
+	message := line
+	if _, after, ok := strings.Cut(line, " "); ok {
+		message = after
+	}
+
+	// klog: "E0806 14:55:55.980915 ...", glued to the letter, no separator.
+	if len(message) > 1 && (message[0] == 'E' || message[0] == 'F') && isDigit(message[1]) {
+		return true
+	}
+
+	for i := 0; i+2 < len(message); i++ {
+		// ORing in 0x20 lowercases ASCII letters and leaves every byte that could
+		// alias one of the letters below unchanged.
+		switch message[i] | 0x20 {
+		case 'e':
+			if message[i+1]|0x20 == 'r' && message[i+2]|0x20 == 'r' {
+				return true
+			}
+		case 'f':
+			if i+3 < len(message) && message[i+1]|0x20 == 'a' {
+				c2, c3 := message[i+2]|0x20, message[i+3]|0x20
+				if (c2 == 'i' && c3 == 'l') || (c2 == 't' && c3 == 'a') {
+					return true
+				}
+			}
+		case 's':
+			if message[i+1]|0x20 == 'e' && message[i+2]|0x20 == 'v' {
+				return true
+			}
+		case 'c':
+			if i+3 < len(message) && message[i+1]|0x20 == 'r' && message[i+2]|0x20 == 'i' && message[i+3]|0x20 == 't' {
+				return true
+			}
+		case 'p':
+			// PANIC is fatal in upper case; lower-case panic in prose also
+			// passes here and is rejected by the full guess.
+			if i+4 < len(message) && message[i+1]|0x20 == 'a' && message[i+2]|0x20 == 'n' &&
+				message[i+3]|0x20 == 'i' && message[i+4]|0x20 == 'c' {
+				return true
+			}
+		case '[' | 0x20:
+			// '[' | 0x20 is '{', so this arm also sees '{'. Both are cheap to check.
+			if message[i] == '[' && (message[i+1] == 'E' || message[i+1] == 'F') && message[i+2] == ']' {
+				return true
+			}
+		}
+	}
+
+	// Numeric levels only mean anything inside JSON.
+	if strings.HasPrefix(message, "{") {
+		return hasNumericErrorLevel(message) || strings.Contains(message, `"severityNumber"`)
+	}
+	return false
+}
+
+// hasNumericErrorLevel reports whether message holds a "level" key whose
+// numeric value starts with 4, 5 or 6 (pino 40/50/60, Monolog 400-600),
+// allowing JSON whitespace around the colon: `"level" : 50` is as much an
+// error as `"level":50`.
+func hasNumericErrorLevel(message string) bool {
+	for rest := message; ; {
+		i := strings.Index(rest, `"level"`)
+		if i < 0 {
+			return false
+		}
+		rest = rest[i+len(`"level"`):]
+		j := 0
+		for j < len(rest) && (rest[j] == ' ' || rest[j] == '\t') {
+			j++
+		}
+		if j >= len(rest) || rest[j] != ':' {
+			continue
+		}
+		j++
+		for j < len(rest) && (rest[j] == ' ' || rest[j] == '\t') {
+			j++
+		}
+		if j < len(rest) && rest[j] >= '4' && rest[j] <= '6' {
+			return true
+		}
+	}
+}

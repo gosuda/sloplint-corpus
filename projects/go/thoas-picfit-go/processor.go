@@ -1,0 +1,867 @@
+package picfit
+
+import (
+	"bytes"
+	"context"
+	stderrors "errors"
+	"fmt"
+	imagepkg "image"
+	"io"
+	"log/slog"
+	"maps"
+	"mime"
+	"net"
+	"net/url"
+	"os"
+	filepathpkg "path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/cstockton/go-conv"
+	"github.com/gin-gonic/gin"
+	"github.com/mholt/binding"
+	"github.com/pkg/errors"
+	"github.com/thoas/picfit/storage"
+	"github.com/ulule/gostorages"
+
+	"github.com/thoas/picfit/config"
+	"github.com/thoas/picfit/constants"
+	"github.com/thoas/picfit/engine"
+	"github.com/thoas/picfit/engine/backend"
+	"github.com/thoas/picfit/failure"
+	"github.com/thoas/picfit/hash"
+	httppkg "github.com/thoas/picfit/http"
+	"github.com/thoas/picfit/image"
+	"github.com/thoas/picfit/payload"
+	"github.com/thoas/picfit/store"
+)
+
+type Processor struct {
+	Logger *slog.Logger
+
+	config                     *config.Config
+	destinationStorage         *storage.Storage
+	destinationReadOnlyStorage *storage.Storage
+	engine                     *engine.Engine
+	sourceStorage              *storage.Storage
+	store                      store.Store
+
+	withSemaphore       bool
+	semaphoreOperations []engine.Operation
+	semaphore           chan struct{}
+	maxImageDimensions  *config.AllowedSize
+	maxImagePixels      int64
+
+	maxSourceFileSize  int64
+	maxAnimationFrames int
+
+	fallbackImage  []byte
+	fallbackName   string
+	fallbackStatus int
+
+	urlPolicy httppkg.FetchPolicy
+	urlClient *httppkg.Client
+
+	flights flightGroup
+}
+
+// HasFallbackImage reports whether an image is displayed instead of a source that cannot be retrieved.
+func (p *Processor) HasFallbackImage() bool {
+	return p.fallbackImage != nil
+}
+
+// URLFetchPolicy is the policy applied to user-supplied url fetches.
+func (p *Processor) URLFetchPolicy() httppkg.FetchPolicy {
+	return p.urlPolicy
+}
+
+// URLClient is the HTTP client used to fetch a user-supplied url.
+func (p *Processor) URLClient() *httppkg.Client {
+	return p.urlClient
+}
+
+// Upload uploads a file to its storage
+func (p *Processor) Upload(ctx context.Context, payload *payload.Multipart) (*image.ImageFile, error) {
+	var fh io.ReadCloser
+
+	fh, err := payload.Data.Open()
+	if err != nil {
+		return nil, err
+	}
+
+	filepath := payload.Data.Filename
+	if err := p.sourceStorage.Save(ctx, fh, filepath); err != nil {
+		return nil, errors.Wrapf(err, "unable to save data on storage as: %s", filepath)
+	}
+	if err := fh.Close(); err != nil {
+		return nil, errors.WithStack(err)
+	}
+	return &image.ImageFile{
+		Filepath: payload.Data.Filename,
+		Storage:  p.sourceStorage,
+	}, nil
+}
+
+// Store stores an image file with the defined filepath
+func (p *Processor) Store(ctx context.Context, log *slog.Logger, filepath string, i *image.ImageFile) error {
+	log.InfoContext(ctx, "Saving file on storage...")
+	starttime := time.Now()
+	if err := i.Save(ctx); err != nil {
+		return err
+	}
+
+	endtime := time.Now()
+	observeStage(stageStore, starttime)
+	log.InfoContext(ctx, "File saved on storage",
+		slog.Duration("duration", endtime.Sub(starttime)),
+	)
+
+	starttime = time.Now()
+	if err := p.store.Set(ctx, i.Key, i.Filepath); err != nil {
+		return errors.WithStack(err)
+	}
+	endtime = time.Now()
+	defaultMetrics.histogram.WithLabelValues(
+		"store",
+		strings.ToLower(filepathpkg.Ext(filepath)),
+	).Observe(endtime.Sub(starttime).Seconds())
+
+	log.InfoContext(ctx, "Cache key saved on store",
+		slog.Duration("duration", endtime.Sub(starttime)),
+	)
+
+	// Write children info only when we actually want to be able to delete things.
+	if p.config.Options.EnableCascadeDelete {
+		parentKey := hash.Tokey(filepath)
+
+		parentKey = fmt.Sprintf("%s:children", parentKey)
+
+		if err := p.store.AppendSlice(ctx, parentKey, i.Key); err != nil {
+			return errors.WithStack(err)
+		}
+
+		log.InfoContext(ctx, "Put key into set in store",
+			slog.String("set", parentKey),
+			slog.String("value", filepath),
+		)
+	}
+
+	return nil
+}
+
+// DeleteChild remove a child from store and storage
+func (p *Processor) DeleteChild(ctx context.Context, key string) error {
+	// Now, every child is a hash which points to a key/value pair in
+	// Store which in turn points to a file in dst storage.
+	dstfileRaw, err := p.store.Get(ctx, key)
+	if err != nil {
+		return errors.Wrapf(err, "unable to retrieve key %s", key)
+	}
+
+	if dstfileRaw != nil {
+		dstfile, err := conv.String(dstfileRaw)
+		if err != nil {
+			return errors.Wrapf(err, "unable to cast %v to string", dstfileRaw)
+		}
+
+		// And try to delete it all.
+		err = p.destinationStorage.Delete(ctx, dstfile)
+		if err != nil {
+			return errors.Wrapf(err, "unable to delete %s on storage", dstfile)
+		}
+	}
+
+	if err := p.store.Delete(ctx, key); err != nil {
+		return errors.Wrapf(err, "unable to delete key %s", key)
+	}
+
+	p.Logger.InfoContext(ctx, "Deleting child",
+		slog.String("key", key))
+
+	return nil
+}
+
+// Delete removes a file from store and storage
+func (p *Processor) Delete(ctx context.Context, filepath string) error {
+	p.Logger.InfoContext(ctx, "Deleting file on source storage",
+		slog.String("file", filepath))
+
+	if !p.FileExists(ctx, filepath) {
+		p.Logger.InfoContext(ctx, "File does not exist anymore on source storage",
+			slog.String("file", filepath))
+
+		return errors.Wrapf(failure.ErrFileNotExists, "unable to delete, file does not exist: %s", filepath)
+	}
+
+	err := p.sourceStorage.Delete(ctx, filepath)
+	if err != nil {
+		return errors.Wrapf(err, "unable to delete %s on source storage", filepath)
+	}
+
+	parentKey := hash.Tokey(filepath)
+
+	childrenKey := fmt.Sprintf("%s:children", parentKey)
+
+	exists, err := p.store.Exists(ctx, childrenKey)
+	if err != nil {
+		return errors.Wrapf(err, "unable to verify if %s exists", childrenKey)
+	}
+
+	if !exists {
+		p.Logger.InfoContext(ctx, "Children key does not exist in set",
+			slog.String("key", childrenKey),
+			slog.String("set", parentKey))
+
+		return nil
+	}
+
+	// Get the list of items to cleanup.
+	children, err := p.store.GetSlice(ctx, childrenKey)
+	if err != nil {
+		return errors.Wrapf(err, "unable to retrieve children set %s", childrenKey)
+	}
+
+	if children == nil {
+		p.Logger.InfoContext(ctx, "No children to delete in set",
+			slog.String("set", parentKey))
+
+		return nil
+	}
+
+	for _, s := range children {
+		key, err := conv.String(s)
+		if err != nil {
+			return err
+		}
+
+		err = p.DeleteChild(ctx, key)
+		if err != nil {
+			return errors.Wrapf(err, "unable to delete child %s", key)
+		}
+	}
+
+	// Delete them right away, we don't care about them anymore.
+	p.Logger.InfoContext(ctx, "Delete set %s",
+		slog.String("set", childrenKey))
+
+	if err := p.store.Delete(ctx, childrenKey); err != nil {
+		return errors.Wrapf(err, "unable to delete key %s", childrenKey)
+	}
+
+	return nil
+}
+
+// ProcessContext processes a gin.Context generates and retrieves an ImageFile
+func (p *Processor) ProcessContext(c *gin.Context, opts ...Option) (*image.ImageFile, error) {
+	var (
+		storeKey = c.MustGet("key").(string)
+		force    = c.Query("force")
+		options  = newOptions(opts...)
+		ctx      = c.Request.Context()
+		log      = p.Logger.With(slog.String("key", storeKey))
+	)
+
+	modifiedSince := c.Request.Header.Get("If-Modified-Since")
+	if modifiedSince != "" && force == "" {
+		exists, err := p.store.Exists(ctx, storeKey)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %w", failure.ErrStoreUnavailable, err)
+		}
+
+		if exists {
+			log.InfoContext(ctx, "Cache key already exists on store, file not modified",
+				slog.String("modified-since", modifiedSince))
+
+			return nil, failure.ErrFileNotModified
+		}
+	}
+
+	if force == "" {
+		// try to retrieve image from the k/v rtore
+		filepathRaw, err := p.store.Get(ctx, storeKey)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %w", failure.ErrStoreUnavailable, err)
+		}
+
+		if filepathRaw != nil {
+			filepath, err := conv.String(filepathRaw)
+			if err != nil {
+				return nil, errors.WithStack(err)
+			}
+
+			log.InfoContext(ctx, "Cache key already found in store, retrieve image from destination storage...",
+				slog.String("filepath", filepath))
+
+			starttime := time.Now()
+			img, err := p.fileFromStorage(ctx, storeKey, filepath, options.Load)
+			// no such file, just reprocess (maybe file cache was purged)
+			if err != nil {
+				if os.IsNotExist(err) {
+					return p.processImage(c, storeKey, options)
+				}
+
+				return nil, errors.WithStack(err)
+			}
+
+			endtime := time.Now()
+			log.InfoContext(ctx, "Image successfully retrieved from destination storage",
+				slog.Duration("duration", endtime.Sub(starttime)),
+				slog.String("image", img.Filepath))
+
+			defaultMetrics.histogram.WithLabelValues(
+				"load",
+				strings.ToLower(filepathpkg.Ext(filepath)),
+			).Observe(endtime.Sub(starttime).Seconds())
+			img.HTTPStream = img.Stream
+			return img, nil
+		}
+
+		// Image not found from the Store, we need to process it
+		// URL available in Query String
+		log.InfoContext(ctx, "Cache key not found in store, image will be retrieved from source storage...")
+	} else {
+		log.InfoContext(ctx, "Force activated, key will be re-processed")
+	}
+
+	return p.processImage(c, storeKey, options)
+}
+
+func (p *Processor) fileFromStorage(ctx context.Context, key string, filepath string, load bool) (*image.ImageFile, error) {
+	var (
+		file = &image.ImageFile{
+			Key:      key,
+			Storage:  p.destinationReadOnlyStorage,
+			Filepath: filepath,
+			Headers:  map[string]string{},
+		}
+		err error
+	)
+
+	if load {
+		file, err = image.FromStorage(ctx, p.destinationReadOnlyStorage, filepath)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	file.Headers["ETag"] = key
+	return file, nil
+}
+
+// sourceRequest is what a processing needs from its request. It is read before the processing
+// is shared: the gin.Context must not be used once its handler returned.
+type sourceRequest struct {
+	key        string
+	url        *url.URL
+	qs         map[string]any
+	autoFormat any
+	options    Options
+}
+
+// processImage processes the image of the request, once for the identical requests received at the same time.
+func (p *Processor) processImage(c *gin.Context, storeKey string, options Options) (*image.ImageFile, error) {
+	req := sourceRequest{
+		key:     storeKey,
+		qs:      c.MustGet("parameters").(map[string]any),
+		options: options,
+	}
+	if u, ok := c.Get("url"); ok {
+		req.url = u.(*url.URL)
+	}
+	if format, ok := c.Get(constants.AutoFormatCtx); ok {
+		req.autoFormat = format
+	}
+
+	// get, redirect and display store and answer differently
+	flightKey := fmt.Sprintf("%s:%t:%t", storeKey, options.Async, options.Fallback)
+	result, shared, err := p.flights.do(c.Request.Context(), flightKey, func(ctx context.Context) (*processed, error) {
+		return p.process(ctx, req)
+	})
+	if shared {
+		defaultMetrics.coalesced.Inc()
+	}
+	if err != nil {
+		return nil, err
+	}
+	return result.imageFile(), nil
+}
+
+// process retrieves, checks, transforms and stores the image of req.
+func (p *Processor) process(ctx context.Context, req sourceRequest) (*processed, error) {
+	var (
+		storeKey = req.key
+		qs       = req.qs
+		options  = req.options
+		log      = p.Logger.With(slog.String("key", storeKey))
+	)
+
+	maxBytes, err := parseMaxBytes(qs)
+	if err != nil {
+		return nil, err
+	}
+
+	starttime := time.Now()
+	file, filepath, err := p.source(ctx, req)
+	fallback := false
+	if err != nil {
+		if !options.Fallback || !p.canFallback(ctx, err) {
+			return nil, errors.Wrap(sourceError(ctx, err), "unable to process image")
+		}
+		log.WarnContext(ctx, "Source cannot be retrieved, fallback image displayed", slog.Any("error", err))
+		file = p.fallbackFile()
+		fallback = true
+	}
+	defer func() {
+		if file.Stream != nil {
+			file.Stream.Close()
+		}
+	}()
+
+	if err := p.checkSourceFileSize(file); err != nil {
+		var bindingErrors binding.Errors
+		if stderrors.As(err, &bindingErrors) {
+			return nil, err
+		}
+		return nil, sourceError(ctx, err)
+	}
+	endtime := time.Now()
+	observeStage(stageFetch, starttime)
+
+	if err := convertICO(file); err != nil {
+		return nil, err
+	}
+
+	checkstart := time.Now()
+	sourceconfig, sourceformat, err := decodeConfig(file)
+	if err != nil && p.hasImageLimits() {
+		// Go cannot read the header of heic, jxl or svg sources, libvips can
+		var info backend.ImageInfo
+		if info, err = probe(file); err == nil {
+			sourceconfig = imagepkg.Config{Width: info.Width, Height: info.Height}
+			sourceformat = info.Format
+		}
+	}
+	if err != nil {
+		// the dimensions of an unreadable header cannot be checked
+		if p.hasImageLimits() {
+			return nil, fmt.Errorf("%w: %w", failure.ErrUnprocessableImage, err)
+		}
+		sourceformat = "unknown"
+	}
+	if err := p.checkImageMaxDimension(sourceconfig); err != nil {
+		return nil, err
+	}
+	if err := p.checkAnimationFrames(file, sourceformat); err != nil {
+		return nil, err
+	}
+	observeStage(stageCheck, checkstart)
+
+	defaultMetrics.histogram.WithLabelValues(
+		"load",
+		strings.ToLower(filepathpkg.Ext(filepath)),
+	).Observe(endtime.Sub(starttime).Seconds())
+	defaultMetrics.sourcePixels.WithLabelValues(sourceformat).
+		Observe(float64(sourceconfig.Width) * float64(sourceconfig.Height))
+
+	log = log.With(
+		slog.String("image", file.Filepath),
+		slog.String("source-format", sourceformat),
+		slog.Int("source-width", sourceconfig.Width),
+		slog.Int("source-height", sourceconfig.Height),
+		slog.Int("source-pixels", sourceconfig.Width*sourceconfig.Height),
+	)
+
+	log.InfoContext(ctx, "Stream image retrieved from storage to process",
+		slog.Duration("duration", endtime.Sub(starttime)))
+
+	// the format negotiated from the Accept header, animated gif keep their format
+	if req.autoFormat != nil && qs[constants.FormatParamName] == nil && file.Format() != "gif" {
+		withFormat := make(map[string]any, len(qs)+1)
+		maps.Copy(withFormat, qs)
+		withFormat[constants.FormatParamName] = req.autoFormat
+		qs = withFormat
+	}
+
+	parameters, err := p.NewParameters(ctx, file, qs)
+	if err != nil {
+		return nil, errors.Wrap(err, "unable to process image")
+	}
+	log = log.With(operationsAttrs(parameters.operations)...)
+
+	var containsSemaphoreOps bool
+	for i := range parameters.operations {
+		if slices.Contains(p.semaphoreOperations, parameters.operations[i].Operation) {
+			containsSemaphoreOps = true
+			break
+		}
+	}
+	if p.withSemaphore && containsSemaphoreOps {
+		// Wait for a slot in the semaphore
+		semaphorewait := time.Now()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case p.semaphore <- struct{}{}:
+			break
+		}
+		observeStage(stageWait, semaphorewait)
+		log.InfoContext(ctx, "semaphore acquired", slog.Float64("semaphone-wait-duration-sec", time.Since(semaphorewait).Seconds()))
+
+		defer func() {
+			<-p.semaphore
+			log.InfoContext(ctx, "semaphore released")
+
+		}()
+	}
+
+	starttime = time.Now()
+	ctxtimeout, cancel := context.WithTimeout(ctx, time.Second*time.Duration(p.config.Options.TransformTimeout))
+	defer cancel()
+
+	var data []byte
+	if maxBytes > 0 && lossy(parameters.operations) {
+		data, err = p.transformUnder(ctxtimeout, parameters, maxBytes)
+	} else {
+		buf := bytes.Buffer{}
+		_, err = p.engine.Transform(ctxtimeout, &buf, parameters.output, parameters.operations)
+		data = buf.Bytes()
+	}
+	if err != nil {
+		return nil, transformError(ctx, ctxtimeout, err)
+	}
+	observeStage(stageTransform, starttime)
+
+	filename := p.ShardFilename(storeKey)
+	file.Filepath = fmt.Sprintf("%s.%s", filename, file.Format())
+	file.Storage = p.destinationStorage
+	file.Key = storeKey
+	file.Headers["ETag"] = storeKey
+
+	file.StorageStream = bytes.NewReader(data)
+	switch {
+	case fallback:
+		// the fallback image is not stored: the source may come back
+		delete(file.Headers, "ETag")
+		file.Headers["Cache-Control"] = "no-cache"
+		file.Status = p.fallbackStatus
+	case options.Async:
+		go func() {
+			storectx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second*60)
+			defer cancel()
+
+			if err := p.Store(storectx, log, filepath, file); err != nil {
+				log.ErrorContext(storectx, "storage failed", slog.Any("error", err))
+			}
+		}()
+	default:
+		if err := p.Store(ctx, log, filepath, file); err != nil {
+			log.ErrorContext(ctx, "storage failed", slog.Any("error", err))
+		}
+	}
+
+	endtime = time.Now()
+	defaultMetrics.histogram.WithLabelValues(
+		"transform",
+		strings.ToLower(filepathpkg.Ext(filepath)),
+	).Observe(endtime.Sub(starttime).Seconds())
+
+	log.InfoContext(ctx, "Image successfully processed",
+		slog.String("destination", file.Filepath),
+		slog.Duration("duration", endtime.Sub(starttime)))
+
+	return &processed{file: file, data: data}, nil
+}
+
+// convertICO converts an icon source to png, which the backends read.
+func convertICO(file *image.ImageFile) error {
+	if file.Format() != "ico" || file.Stream == nil {
+		return nil
+	}
+	data, err := io.ReadAll(file.Stream)
+	file.Stream.Close()
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	converted, err := image.ICOToPNG(data)
+	if err != nil {
+		return fmt.Errorf("%w: %w", failure.ErrUnprocessableImage, err)
+	}
+	file.Stream = io.NopCloser(bytes.NewReader(converted))
+	if file.Headers == nil {
+		file.Headers = map[string]string{}
+	}
+	file.Headers["Content-Type"] = "image/png"
+	file.Filepath = strings.TrimSuffix(file.Filepath, filepathpkg.Ext(file.Filepath)) + ".png"
+	return nil
+}
+
+// minMaxBytesQuality is the lowest quality max_bytes goes down to.
+const minMaxBytesQuality = 10
+
+// parseMaxBytes parses the max_bytes parameter, 0 when absent.
+func parseMaxBytes(qs map[string]any) (int, error) {
+	value, ok := qs[constants.MaxBytesParamName].(string)
+	if !ok || value == "" {
+		return 0, nil
+	}
+	maxBytes, err := strconv.Atoi(value)
+	if err != nil || maxBytes <= 0 {
+		return 0, invalidParameter(constants.MaxBytesParamName, "should be a positive integer")
+	}
+	return maxBytes, nil
+}
+
+// lossy reports whether the output format has a quality which lowers its size.
+func lossy(operations []engine.EngineOperation) bool {
+	if len(operations) == 0 || operations[len(operations)-1].Options == nil {
+		return false
+	}
+	switch operations[len(operations)-1].Options.Format {
+	case image.JPEG, image.WEBP, image.AVIF, image.JXL:
+		return true
+	}
+	return false
+}
+
+// transformUnder transforms the image with the highest quality whose result is at most maxBytes,
+// found by a binary search between the requested quality and minMaxBytesQuality.
+// When no quality is low enough, the result of the lowest quality is returned.
+func (p *Processor) transformUnder(ctx context.Context, parameters *Parameters, maxBytes int) ([]byte, error) {
+	source, err := io.ReadAll(parameters.output.Stream)
+	if err != nil {
+		return nil, err
+	}
+	transform := func(quality int) ([]byte, error) {
+		for i := range parameters.operations {
+			if parameters.operations[i].Options != nil {
+				parameters.operations[i].Options.Quality = quality
+			}
+		}
+		parameters.output.Stream = io.NopCloser(bytes.NewReader(source))
+		buf := bytes.Buffer{}
+		_, err := p.engine.Transform(ctx, &buf, parameters.output, parameters.operations)
+		return buf.Bytes(), err
+	}
+
+	quality := parameters.operations[len(parameters.operations)-1].Options.Quality
+	data, err := transform(quality)
+	if err != nil || len(data) <= maxBytes || quality <= minMaxBytesQuality {
+		return data, err
+	}
+
+	var best []byte
+	low, high := minMaxBytesQuality, quality-1
+	for low <= high {
+		mid := (low + high) / 2
+		attempt, err := transform(mid)
+		if err != nil {
+			return nil, err
+		}
+		if len(attempt) <= maxBytes {
+			best, low = attempt, mid+1
+		} else {
+			high = mid - 1
+			if mid == minMaxBytesQuality {
+				// the smallest result possible
+				data = attempt
+			}
+		}
+	}
+	if best != nil {
+		return best, nil
+	}
+	return data, nil
+}
+
+// sourceError classifies an error retrieving the source.
+func sourceError(ctx context.Context, err error) error {
+	var netErr net.Error
+	switch {
+	case ctx.Err() != nil,
+		stderrors.Is(err, failure.ErrFileNotExists),
+		stderrors.Is(err, httppkg.ErrURLNotAllowed):
+		return err
+	case stderrors.Is(err, context.DeadlineExceeded),
+		stderrors.As(err, &netErr) && netErr.Timeout():
+		return fmt.Errorf("%w: %w", failure.ErrSourceTimeout, err)
+	}
+	return fmt.Errorf("%w: %w", failure.ErrSourceUnavailable, err)
+}
+
+// transformError classifies an error of the engine.
+func transformError(ctx, ctxtimeout context.Context, err error) error {
+	switch {
+	case ctx.Err() != nil:
+		return ctx.Err()
+	case stderrors.Is(ctxtimeout.Err(), context.DeadlineExceeded):
+		return fmt.Errorf("%w: %w", failure.ErrTransformTimeout, err)
+	case stderrors.Is(err, backend.ErrInvalidOptions):
+		return invalidParameter("op", err.Error())
+	}
+	return fmt.Errorf("%w: %w", failure.ErrUnprocessableImage, err)
+}
+
+// source retrieves the source image from its url or from the source storage.
+func (p *Processor) source(ctx context.Context, req sourceRequest) (*image.ImageFile, string, error) {
+	if req.url != nil {
+		file, err := image.FromURL(ctx, req.url, p.urlClient)
+		return file, "", err
+	}
+
+	filepath, _ := req.qs["path"].(string)
+	if !p.FileExists(ctx, filepath) {
+		return nil, filepath, errors.Wrapf(failure.ErrFileNotExists, "unable to process image, file does exist: %s", filepath)
+	}
+	file, err := image.FromStorage(ctx, p.sourceStorage, filepath)
+	return file, filepath, err
+}
+
+// canFallback reports whether the fallback image replaces a source that cannot be retrieved:
+// a url refused by the fetch policy or a cancelled request keep their error.
+func (p *Processor) canFallback(ctx context.Context, err error) bool {
+	return p.fallbackImage != nil && ctx.Err() == nil && !stderrors.Is(err, httppkg.ErrURLNotAllowed)
+}
+
+// fallbackFile returns the fallback image as a source.
+func (p *Processor) fallbackFile() *image.ImageFile {
+	file := &image.ImageFile{
+		Filepath: p.fallbackName,
+		Headers:  map[string]string{},
+		Stream:   io.NopCloser(bytes.NewReader(p.fallbackImage)),
+	}
+	if contentType := mime.TypeByExtension(filepathpkg.Ext(p.fallbackName)); contentType != "" {
+		file.Headers["Content-Type"] = contentType
+	}
+	return file
+}
+
+// ShardFilename shards a filename based on config
+func (p *Processor) ShardFilename(filename string) string {
+	cfg := p.config
+
+	results := hash.Shard(filename, cfg.Shard.Width, cfg.Shard.Depth, cfg.Shard.RestOnly)
+
+	return strings.Join(results, "/")
+}
+
+func (p *Processor) GetKey(ctx context.Context, key string) (any, error) {
+	return p.store.Get(ctx, key)
+}
+
+func (p *Processor) KeyExists(ctx context.Context, key string) (bool, error) {
+	return p.store.Exists(ctx, key)
+}
+
+func (p *Processor) FileExists(ctx context.Context, name string) bool {
+	_, err := p.sourceStorage.Stat(ctx, name)
+	return !errors.Is(err, gostorages.ErrNotExist)
+}
+
+func (p *Processor) OpenFile(ctx context.Context, name string) (io.ReadCloser, error) {
+	return p.sourceStorage.Open(ctx, name)
+}
+
+// operationsAttrs returns operation names and their options as log attributes,
+// e.g. operations="thumbnail,flip" options="thumbnail(width:40 ...) | flip(...)"
+func operationsAttrs(operations []engine.EngineOperation) []any {
+	names := make([]string, 0, len(operations))
+	options := make([]string, 0, len(operations))
+	for _, op := range operations {
+		names = append(names, op.Operation.String())
+		if op.Options != nil {
+			options = append(options, fmt.Sprintf("%s(%s)", op.Operation, op.Options))
+		} else {
+			options = append(options, op.Operation.String())
+		}
+	}
+	return []any{
+		slog.String("operations", strings.Join(names, ",")),
+		slog.String("options", strings.Join(options, " | ")),
+	}
+}
+
+type readCloser struct {
+	io.Reader
+	io.Closer
+}
+
+// decodeConfig reads the image header without consuming file.Stream:
+// the bytes read by the decoder are replayed before the rest of the stream.
+func decodeConfig(file *image.ImageFile) (imagepkg.Config, string, error) {
+	if file.Stream == nil {
+		return imagepkg.Config{}, "", errors.New("image has no stream")
+	}
+	var (
+		stream = file.Stream
+		header bytes.Buffer
+	)
+	imageconfig, format, err := imagepkg.DecodeConfig(io.TeeReader(stream, &header))
+	file.Stream = readCloser{Reader: io.MultiReader(&header, stream), Closer: stream}
+	return imageconfig, format, err
+}
+
+// checkSourceFileSize reads the source in memory, up to the maximum size.
+func (p *Processor) checkSourceFileSize(file *image.ImageFile) error {
+	if p.maxSourceFileSize <= 0 || file.Stream == nil {
+		return nil
+	}
+	data, err := io.ReadAll(io.LimitReader(file.Stream, p.maxSourceFileSize+1))
+	file.Stream.Close()
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	if int64(len(data)) > p.maxSourceFileSize {
+		return binding.Errors{binding.NewError([]string{"size"}, failure.ErrFileMaxSize.Error(), fmt.Sprintf("max source file size is %d bytes", p.maxSourceFileSize))}
+	}
+	file.Stream = io.NopCloser(bytes.NewReader(data))
+	return nil
+}
+
+// checkAnimationFrames counts the frames of gif and webp sources with libvips.
+func (p *Processor) checkAnimationFrames(file *image.ImageFile, format string) error {
+	if p.maxAnimationFrames <= 0 || (format != "gif" && format != "webp") {
+		return nil
+	}
+	info, err := probe(file)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	if info.Pages > p.maxAnimationFrames {
+		return binding.Errors{binding.NewError([]string{"frames"}, failure.ErrFileMaxFrames.Error(), fmt.Sprintf("max animation frames is %d, image has %d", p.maxAnimationFrames, info.Pages))}
+	}
+	return nil
+}
+
+// probe reads the source in memory and its header with libvips.
+func probe(file *image.ImageFile) (backend.ImageInfo, error) {
+	if file.Stream == nil {
+		return backend.ImageInfo{}, errors.New("image has no stream")
+	}
+	data, err := io.ReadAll(file.Stream)
+	file.Stream.Close()
+	file.Stream = io.NopCloser(bytes.NewReader(data))
+	if err != nil {
+		return backend.ImageInfo{}, errors.WithStack(err)
+	}
+	return backend.Probe(data)
+}
+
+func (p *Processor) hasImageLimits() bool {
+	return p.maxImageDimensions != nil || p.maxImagePixels > 0
+}
+
+func (p *Processor) checkImageMaxDimension(imageconfig imagepkg.Config) error {
+	if p.maxImageDimensions != nil {
+		maxWidth, maxHeight := p.maxImageDimensions.Width, p.maxImageDimensions.Height
+		if (maxWidth > 0 && imageconfig.Width > maxWidth) || (maxHeight > 0 && imageconfig.Height > maxHeight) {
+			return binding.Errors{binding.NewError([]string{"dimensions"}, failure.ErrFileMaxDimensions.Error(), fmt.Sprintf("max dimensions is %d x %d", p.maxImageDimensions.Width, p.maxImageDimensions.Height))}
+		}
+	}
+	// int64 so that huge dimensions cannot overflow the product
+	if pixels := int64(imageconfig.Width) * int64(imageconfig.Height); p.maxImagePixels > 0 && pixels > p.maxImagePixels {
+		return binding.Errors{binding.NewError([]string{"dimensions"}, failure.ErrFileMaxDimensions.Error(), fmt.Sprintf("max pixels is %d, image is %d x %d", p.maxImagePixels, imageconfig.Width, imageconfig.Height))}
+	}
+	return nil
+}

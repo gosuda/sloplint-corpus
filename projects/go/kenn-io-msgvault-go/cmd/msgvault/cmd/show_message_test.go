@@ -1,0 +1,444 @@
+package cmd
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/spf13/cobra"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"go.kenn.io/kit/daemon"
+	"go.kenn.io/msgvault/internal/config"
+	"go.kenn.io/msgvault/internal/mailrecords"
+	"go.kenn.io/msgvault/internal/query"
+	"go.kenn.io/msgvault/internal/senderauth"
+	"go.kenn.io/msgvault/internal/store"
+)
+
+func TestOutputMessageTextSanitizesMultilineBody(t *testing.T) {
+	assert := assert.New(t)
+	done := captureStdout(t)
+	err := outputMessageText(os.Stdout, &query.MessageDetail{
+		ID:              42,
+		SourceMessageID: "remote-42",
+		SentAt:          time.Date(2024, time.January, 2, 3, 4, 5, 0, time.UTC),
+		BodyText:        "first line\n\x1b]52;c;evil\x07second line\u009b",
+	})
+	out := done()
+
+	require.NoError(t, err)
+	assert.Contains(out, "first line\nsecond line")
+	assert.NotContains(out, "\x1b")
+	assert.NotContains(out, "\x07")
+	assert.NotContains(out, "\u009b")
+	assert.NotContains(out, "Deleted from source:")
+}
+
+func TestOutputMessageTextShowsDeletedFromSource(t *testing.T) {
+	deletedAt := time.Date(2026, time.August, 17, 20, 19, 46, 0, time.FixedZone("UTC+2", 2*60*60))
+	done := captureStdout(t)
+	err := outputMessageText(os.Stdout, &query.MessageDetail{
+		ID:              42,
+		SourceMessageID: "remote-42",
+		SentAt:          time.Date(2026, time.August, 17, 18, 11, 25, 0, time.UTC),
+		DeletedAt:       &deletedAt,
+	})
+	out := done()
+
+	require.NoError(t, err)
+	assert.Contains(t, out, "Deleted from source: 2026-08-17T18:19:46Z\n")
+}
+
+func TestOutputMessageJSONShowsDeletedFromSourceOnlyWhenPresent(t *testing.T) {
+	assert := assert.New(t)
+	require := require.New(t)
+	deletedAt := time.Date(2026, time.August, 17, 20, 19, 46, 0, time.FixedZone("UTC+2", 2*60*60))
+	done := captureStdout(t)
+	require.NoError(outputMessageJSON(os.Stdout, &query.MessageDetail{DeletedAt: &deletedAt}))
+	var got map[string]any
+	require.NoError(json.Unmarshal([]byte(done()), &got))
+	assert.Equal("2026-08-17T18:19:46Z", got["deleted_from_source_at"])
+
+	done = captureStdout(t)
+	require.NoError(outputMessageJSON(os.Stdout, &query.MessageDetail{}))
+	got = nil
+	require.NoError(json.Unmarshal([]byte(done()), &got))
+	assert.NotContains(got, "deleted_from_source_at")
+}
+
+func TestShowMessageUsesLocalDaemonHTTPAndPreservesTextOutput(t *testing.T) {
+	cfg := testConfigValue()
+	useLocal := false
+
+	require := require.New(t)
+	assert := assert.New(t)
+	dataDir := t.TempDir()
+	server, messageRequests := messageHTTPDaemon(t, "", false)
+	writeStatsHTTPDaemonRuntime(t, dataDir, server)
+
+	savedCfg := cfg
+	savedUseLocal := useLocal
+	savedJSON := showMessageJSON
+	defer func() {
+		cfg = savedCfg
+		useLocal = savedUseLocal
+		showMessageJSON = savedJSON
+	}()
+
+	cfg = &config.Config{
+		HomeDir: dataDir,
+		Data:    config.DataConfig{DataDir: dataDir},
+	}
+	testCtx := testInvocationContext(t.Context(), cfg, invocationOptions{})
+	_ = testCtx
+	useLocal = true
+	invocationFromContext(testCtx).options.useLocal = true
+	showMessageJSON = false
+
+	done := captureStdout(t)
+	cmd := &cobra.Command{Use: "show-message", RunE: showMessageCmd.RunE, Args: showMessageCmd.Args}
+	cmd.SetContext(testCtx)
+	cmd.SetArgs([]string{"remote-42"})
+
+	err := cmd.Execute()
+	out := done()
+	require.NoError(err, "show-message")
+
+	assert.Equal(1, int(messageRequests.Load()), "message endpoint calls")
+	assert.Contains(out, "Message ID: 42 (Gmail: remote-42)", "message id")
+	assert.Contains(out, "From:    Alice <alice@example.com>", "from")
+	assert.Contains(out, "To:      Bob <bob@example.com>", "to")
+	assert.Contains(out, "Subject: Test Subject", "subject")
+	assert.Contains(out, "Hello over HTTP", "body")
+}
+
+func TestShowMessageHTTPNotFoundPreservesCLIError(t *testing.T) {
+	cfg := testConfigValue()
+	useLocal := false
+
+	require := require.New(t)
+	assert := assert.New(t)
+	dataDir := t.TempDir()
+	server := messageHTTPNotFoundDaemon(t)
+	writeStatsHTTPDaemonRuntime(t, dataDir, server)
+
+	savedCfg := cfg
+	savedUseLocal := useLocal
+	savedJSON := showMessageJSON
+	defer func() {
+		cfg = savedCfg
+		useLocal = savedUseLocal
+		showMessageJSON = savedJSON
+	}()
+
+	cfg = &config.Config{
+		HomeDir: dataDir,
+		Data:    config.DataConfig{DataDir: dataDir},
+	}
+	testCtx := testInvocationContext(t.Context(), cfg, invocationOptions{})
+	_ = testCtx
+	useLocal = true
+	invocationFromContext(testCtx).options.useLocal = true
+	showMessageJSON = false
+
+	done := captureStdout(t)
+	cmd := &cobra.Command{Use: "show-message", RunE: showMessageCmd.RunE, Args: showMessageCmd.Args}
+	cmd.SetContext(testCtx)
+	cmd.SetArgs([]string{"missing"})
+
+	err := cmd.Execute()
+	out := done()
+	require.Error(err, "show-message")
+
+	assert.Empty(out, "stdout")
+	require.ErrorContains(err, "message not found: missing", "not found error")
+	assert.NotContains(err.Error(), "API error", "transport details")
+}
+
+func TestShowMessageHiddenHTMLText(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		json     bool
+		bodyOnly bool
+		hidden   bool
+	}{
+		{"text warning", false, false, true},
+		{"body only warning", false, true, true},
+		{"JSON flag true", true, false, true},
+		{"JSON flag false", true, false, false},
+		{"visible text", false, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert, require := assert.New(t), require.New(t)
+			oldJSON, oldBodyOnly, oldStripQuoted := showMessageJSON, showMessageBodyOnly, showMessageStripQuoted
+			t.Cleanup(func() {
+				showMessageJSON, showMessageBodyOnly, showMessageStripQuoted = oldJSON, oldBodyOnly, oldStripQuoted
+			})
+			showMessageJSON, showMessageBodyOnly, showMessageStripQuoted = tc.json, tc.bodyOnly, false
+			dataDir := t.TempDir()
+			server, _ := messageHTTPDaemon(t, "", tc.hidden)
+			writeStatsHTTPDaemonRuntime(t, dataDir, server)
+			cfg := &config.Config{HomeDir: dataDir, Data: config.DataConfig{DataDir: dataDir}}
+			testCtx := testInvocationContext(t.Context(), cfg, invocationOptions{useLocal: true})
+			cmd := &cobra.Command{Use: "show-message", RunE: showMessageCmd.RunE, Args: showMessageCmd.Args}
+			var stdout, stderr bytes.Buffer
+			cmd.SetOut(&stdout)
+			cmd.SetErr(&stderr)
+			cmd.SetContext(testCtx)
+			cmd.SetArgs([]string{"remote-42"})
+			require.NoError(cmd.Execute())
+			if tc.json {
+				var got map[string]any
+				require.NoError(json.Unmarshal(stdout.Bytes(), &got))
+				assert.Equal(tc.hidden, got["hidden_text_present"])
+				assert.Equal("Hello over HTTP", got["body_text"])
+			} else if tc.bodyOnly {
+				assert.Equal("Hello over HTTP\n", stdout.String())
+			} else {
+				assert.Contains(stdout.String(), "Hello over HTTP")
+				assert.NotContains(stdout.String(), "Warning:")
+			}
+			if tc.hidden && !tc.json {
+				assert.Equal("Warning: this message's HTML may hide text.\n", stderr.String())
+			} else {
+				assert.Empty(stderr.String())
+			}
+		})
+	}
+}
+
+func messageHTTPDaemon(t *testing.T, bodyHTML string, hidden bool) (*httptest.Server, *atomic.Int32) {
+	t.Helper()
+	requests := &atomic.Int32{}
+	mux := http.NewServeMux()
+	mux.Handle("/api/ping", daemon.NewPingHandler(daemon.PingHandlerOptions{
+		Service: daemonService,
+		Version: Version,
+	}))
+	registerStatsProbeHandler(mux)
+	mux.HandleFunc("/api/v1/cli/message", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if r.URL.Query().Get("id") != "remote-42" {
+			http.Error(w, "wrong id", http.StatusBadRequest)
+			return
+		}
+		requests.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":                  42,
+			"source_message_id":   "remote-42",
+			"rfc822_message_id":   "Case-ID@example.test",
+			"conversation_id":     7,
+			"subject":             "Test Subject",
+			"snippet":             "short",
+			"sent_at":             "2024-01-02T03:04:05Z",
+			"size_estimate":       512,
+			"has_attachments":     false,
+			"from":                []map[string]string{{"email": "alice@example.com", "name": "Alice"}},
+			"to":                  []map[string]string{{"email": "bob@example.com", "name": "Bob"}},
+			"labels":              []string{"INBOX"},
+			"attachments":         []any{},
+			"body_text":           "Hello over HTTP",
+			"body_html":           bodyHTML,
+			"hidden_text_present": hidden,
+		})
+	})
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	return server, requests
+}
+
+func messageHTTPNotFoundDaemon(t *testing.T) *httptest.Server {
+	t.Helper()
+	mux := http.NewServeMux()
+	mux.Handle("/api/ping", daemon.NewPingHandler(daemon.PingHandlerOptions{
+		Service: daemonService,
+		Version: Version,
+	}))
+	registerStatsProbeHandler(mux)
+	mux.HandleFunc("/api/v1/cli/message", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"error":"not_found","message":"Message not found"}`))
+	})
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	return server
+}
+
+func TestResolveMessageIDArg(t *testing.T) {
+	tests := []struct {
+		name    string
+		in      string
+		want    string
+		wantErr bool
+	}{
+		{name: "plain numeric", in: "42", want: "42"},
+		{name: "leading zeros", in: "007", want: "007"},
+		{name: "leading plus", in: "+42", want: "+42"},
+		{name: "surrounding whitespace", in: " 42 ", want: "42"},
+		{name: "gmail hex id", in: "18f0abc123def", want: "18f0abc123def"},
+		{name: "source id with dash", in: "remote-42", want: "remote-42"},
+		{name: "empty", in: "", wantErr: true},
+		{name: "whitespace only", in: "   ", wantErr: true},
+		{name: "decimal", in: "42.5", wantErr: true},
+		{name: "scientific", in: "1e3", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require := require.New(t)
+			assert := assert.New(t)
+			got, err := resolveMessageIDArg(tt.in)
+			if tt.wantErr {
+				require.Error(err, "resolveMessageIDArg(%q)", tt.in)
+				assert.Contains(err.Error(), "invalid message ID", "error text")
+				return
+			}
+			require.NoError(err, "resolveMessageIDArg(%q)", tt.in)
+			assert.Equal(tt.want, got, "resolveMessageIDArg(%q)", tt.in)
+		})
+	}
+}
+
+func TestOutputMessageSanitizesTextLabelsAndPreservesRelatedID(t *testing.T) {
+	assert, require := assert.New(t), require.New(t)
+	label := "Résolu\x1b[2J\x1b]52;c;eA==\x07\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\"
+	msg := &query.MessageDetail{RelatedMessageID: new(int64(43)), Labels: []string{label, "ordinary"}}
+	done := captureStdout(t)
+	err := outputMessageText(os.Stdout, msg)
+	out := done()
+	require.NoError(err)
+	assert.Contains(out, "Labels:  Résolulink, ordinary\n")
+	assert.NotContains(out, "\x1b")
+	assert.Contains(out, "show-message 43")
+
+	done = captureStdout(t)
+	err = outputMessageJSON(os.Stdout, msg)
+	out = done()
+	require.NoError(err)
+	var got struct {
+		Labels           []string `json:"labels"`
+		RelatedMessageID *int64   `json:"related_message_id"`
+	}
+	require.NoError(json.Unmarshal([]byte(out), &got))
+	assert.Equal([]string{label, "ordinary"}, got.Labels)
+	assert.Equal(msg.RelatedMessageID, got.RelatedMessageID)
+}
+
+func TestOutputMessageImportedRecords(t *testing.T) {
+	msg := &query.MessageDetail{ImportedRecords: []mailrecords.ImportedRecord{
+		{Type: "ParcelDelivery", Fields: map[string]string{"tracking_number": "00123"}},
+	}}
+	var out bytes.Buffer
+	require.NoError(t, outputMessageJSON(&out, msg))
+	var decoded struct {
+		ImportedRecords []mailrecords.ImportedRecord `json:"imported_records"`
+	}
+	require.NoError(t, json.Unmarshal(out.Bytes(), &decoded))
+	assert.Equal(t, msg.ImportedRecords, decoded.ImportedRecords)
+}
+
+func TestShowMessageJSONPreservesRFCMessageIDFromDaemon(t *testing.T) {
+	cfg := testConfigValue()
+	useLocal := false
+
+	assert, require := assert.New(t), require.New(t)
+	dataDir := t.TempDir()
+	server, _ := messageHTTPDaemon(t, "", false)
+	writeStatsHTTPDaemonRuntime(t, dataDir, server)
+	oldCfg, oldLocal, oldJSON := cfg, useLocal, showMessageJSON
+	t.Cleanup(func() { cfg, useLocal, showMessageJSON = oldCfg, oldLocal, oldJSON })
+	cfg = &config.Config{HomeDir: dataDir, Data: config.DataConfig{DataDir: dataDir}}
+	testCtx := testInvocationContext(t.Context(), cfg, invocationOptions{})
+	_ = testCtx
+	useLocal, showMessageJSON = true, true
+	done := captureStdout(t)
+	cmd := &cobra.Command{Use: "show-message", RunE: showMessageCmd.RunE, Args: showMessageCmd.Args}
+	cmd.SetContext(testCtx)
+	cmd.SetArgs([]string{"remote-42"})
+	err := cmd.Execute()
+	output := done()
+	require.NoError(err)
+	var decoded map[string]any
+	require.NoError(json.Unmarshal([]byte(output), &decoded))
+	assert.Equal("Case-ID@example.test", decoded["rfc822_message_id"])
+}
+
+func TestOutputMessageJSONIncludesAbsentRFCMessageID(t *testing.T) {
+	assertions := assert.New(t)
+	requirements := require.New(t)
+	done := captureStdout(t)
+	err := outputMessageJSON(os.Stdout, &query.MessageDetail{})
+	output := done()
+	requirements.NoError(err)
+	var decoded map[string]any
+	requirements.NoError(json.Unmarshal([]byte(output), &decoded))
+	value, ok := decoded["rfc822_message_id"].(string)
+	requirements.True(ok, "RFC Message-ID must be present as a string")
+	assertions.Empty(value)
+}
+
+func TestOutputMessageJSONIncludesBrowserURL(t *testing.T) {
+	done := captureStdout(t)
+	require.NoError(t, outputMessageJSON(os.Stdout, &query.MessageDetail{ID: 42, WebURL: "https://archive.example/messages/42"}))
+	var result map[string]any
+	require.NoError(t, json.Unmarshal([]byte(done()), &result))
+	assert.Equal(t, "https://archive.example/messages/42", result["web_url"])
+}
+
+func TestMessageAttachmentDocbankTextView(t *testing.T) {
+	assert := assert.New(t)
+	require := require.New(t)
+	done := captureStdout(t)
+	msg := &query.MessageDetail{Attachments: []query.AttachmentInfo{
+		{ID: 1, Filename: "report.pdf", Docbank: []store.DocbankAttachmentRef{{Endpoint: "https://docbank.example.com", Folder: "/msgvault\x1b[31m", NodeID: 8, BlobHash: "hash"}}},
+		{ID: 2, Filename: "photo.png", Docbank: []store.DocbankAttachmentRef{{Endpoint: "https://docbank.example.com", Folder: "/msgvault", NodeID: 9, BlobHash: "other"}}},
+	}}
+	require.NoError(outputMessageText(os.Stdout, msg))
+	output := done()
+	first := strings.Index(output, "• report.pdf")
+	firstNode := strings.Index(output, "Docbank node 8 (https://docbank.example.com/msgvault)")
+	second := strings.Index(output, "• photo.png")
+	secondNode := strings.Index(output, "Docbank node 9 (https://docbank.example.com/msgvault)")
+	require.GreaterOrEqual(first, 0)
+	require.Greater(firstNode, first)
+	require.Greater(second, firstNode)
+	assert.Greater(secondNode, second)
+	assert.NotContains(output, "\x1b")
+}
+
+func TestMessageJSONValueSenderAuth(t *testing.T) {
+	assert, require := assert.New(t), require.New(t)
+	msg := &query.MessageDetail{}
+	assert.NotContains(messageJSONValue(msg), "sender_auth")
+	msg.SenderAuth = &senderauth.Verdict{Verified: true, Domain: "example.test", AuthservID: "mx.google.com", DMARC: "pass"}
+	var out bytes.Buffer
+	require.NoError(outputMessageJSON(&out, msg))
+	var got map[string]json.RawMessage
+	require.NoError(json.Unmarshal(out.Bytes(), &got))
+	assert.JSONEq(`{"verified":true,"domain":"example.test","authserv_id":"mx.google.com","dmarc":"pass"}`, string(got["sender_auth"]))
+}
+
+func TestOutputMessageShowsLinkedMessages(t *testing.T) {
+	msg := &query.MessageDetail{LinkedMessageIDs: []int64{7, 9}}
+	var out bytes.Buffer
+	require.NoError(t, outputMessageText(&out, msg))
+	assert.Contains(t, out.String(), "Linked message: 7")
+	assert.Contains(t, out.String(), "Linked message: 9")
+	out.Reset()
+	require.NoError(t, outputMessageJSON(&out, msg))
+	var decoded struct {
+		LinkedMessageIDs []int64 `json:"linked_message_ids"`
+	}
+	require.NoError(t, json.Unmarshal(out.Bytes(), &decoded))
+	assert.Equal(t, msg.LinkedMessageIDs, decoded.LinkedMessageIDs)
+}

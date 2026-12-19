@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/zakirullin/files.md
+rev: 14ac1b6f9f97b8347ea3775c4deec923b22cf43c
+retrieved: 2026-12-19
+spdx: MIT
+subset: cmd/backlink/backlink.go, cmd/backlink/backlink/main.go, cmd/server/server.go, cmd/shifttime/shifttime.go, cmd/shifttime/shifttime/main.go, cmd/shifttime/shifttime_test.go, cmd/tomdlinks/tomdlinks.go, cmd/whoop/whoop.go, server/bot.go, server/bot_forwards.go, server/bot_settings.go, server/bot_test.go, server/chat.go, server/chat_test.go, server/config/config.go, server/fs/fs.go, server/fs/fs_darwin.go, server/fs/fs_func.go, server/fs/fs_linux.go, server/fs/fs_test.go, server/fs/fs_wasm.go, server/fs/fs_windows.go, server/fs/quota.go, server/habits/habits.go, server/habits/habits_render.go, server/habits/habits_test.go, server/journal/journal.go, server/journal/journal_test.go, server/pkg/slice/slice.go, server/pkg/slice/slice_test.go, server/pkg/tg/tg.go, server/pkg/tg/tg_fake.go, server/pkg/tg/tg_test.go, server/pkg/tg/tg_upd.go, server/pkg/tg/tg_upd_test.go, server/pkg/tg/type.go, server/pkg/tg/type_test.go, server/pkg/tg/upd.go, server/pkg/txt/md.go, server/pkg/txt/md_test.go, server/pkg/txt/similarity.go, server/pkg/txt/str.go, server/pkg/txt/str_test.go, server/pkg/txt/tgtxt.go, server/pkg/txt/tgtxt_test.go, server/plugins/world_clock.go, server/plugins/world_clock_test.go, server/stats/stats.go, server/stats/stats_test.go, server/sync/autocert.go, server/sync/fslog.go, server/sync/merge.go, server/sync/merge_test.go, server/sync/sync.go, server/sync/sync_media.go, server/sync/sync_test.go, server/sync/tokens.go, server/sync/tokens_dbg.go, server/sync/webserver.go, server/userconfig/move_to_cmds.go, server/userconfig/move_to_cmds_test.go, server/userconfig/quick_cmds.go, server/userconfig/quick_cmds_test.go, server/userconfig/userconfig.go, server/userconfig/userconfig_test.go, server/worker.go, server/worker_test.go
+added_by: sloplint-corpus
+reason: zakirullin/files.md go source for syntax and diagnostic coverage
+modifications: unmodified subset copy

@@ -1,0 +1,622 @@
+// Package files contains functionality for dealing with files,
+// including remote files (e.g. HTTP). The files.Files type
+// is the central API for interacting with files.
+package files
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sync"
+
+	"github.com/neilotoole/streamcache"
+
+	"github.com/neilotoole/sq/libsq/core/cleanup"
+	"github.com/neilotoole/sq/libsq/core/errz"
+	"github.com/neilotoole/sq/libsq/core/ioz"
+	"github.com/neilotoole/sq/libsq/core/ioz/httpz"
+	"github.com/neilotoole/sq/libsq/core/ioz/lockfile"
+	"github.com/neilotoole/sq/libsq/core/lg"
+	"github.com/neilotoole/sq/libsq/core/lg/lga"
+	"github.com/neilotoole/sq/libsq/core/lg/lgm"
+	"github.com/neilotoole/sq/libsq/core/options"
+	"github.com/neilotoole/sq/libsq/core/stringz"
+	"github.com/neilotoole/sq/libsq/core/tuning"
+	"github.com/neilotoole/sq/libsq/files/internal/downloader"
+	"github.com/neilotoole/sq/libsq/source"
+	"github.com/neilotoole/sq/libsq/source/location"
+)
+
+// Files is the centralized API for interacting with files. It provides
+// a uniform mechanism for reading files, whether from local disk, stdin,
+// or remote HTTP.
+type Files struct {
+	// fileBufs provides  file-backed buffers, as used by Files.NewBuffer.
+	fileBufs *ioz.Buffers
+
+	log         *slog.Logger
+	clnup       *cleanup.Cleanup
+	optRegistry *options.Registry
+
+	// streams is a map of source handles to streamcache.Stream
+	// instances: this is used to cache non-regular-file streams, such
+	// as stdin, or in-progress downloads. This streamcache mechanism
+	// permits multiple readers to access the stream. For example:
+	//
+	//  $ cat FILE | sq .data
+	//
+	// In this scenario FILE is provided on os.Stdin, but sq needs
+	// to read the stdin stream several times: first, to detect the type
+	// of data on stdin (via Files.DetectStdinType), and then to actually
+	// ingest the data.
+	streams map[string]*streamcache.Stream
+
+	// downloaders is a cache map of source handles to the downloader for
+	// that source: we only ever want to have one downloader per source.
+	// See Files.downloaderFor.
+	downloaders map[string]*downloader.Downloader
+
+	// downloadedFiles is a map of source handles to filepath of
+	// already downloaded files. Consulting this map allows Files
+	// to directly serve the downloaded file from disk instead of
+	// using downloader.Downloader (which typically makes an HTTP
+	// call to check the freshness of an already downloaded file).
+	downloadedFiles map[string]string
+
+	// closed is closed by Close.
+	closed chan struct{}
+
+	// cfgLockFn is the lock func for sq's config.
+	cfgLockFn lockfile.LockFunc
+
+	// downloadUnlocks holds the funcs that release the download locks of
+	// downloads in progress (see unlockWhenFilled). Close invokes them.
+	downloadUnlocks []func()
+
+	cacheDir string
+
+	// tempDir is this instance's own temp dir, created by New in the temp
+	// dir passed to it, and removed by Close.
+	tempDir string
+
+	// tempLock is the lock on tempDir, held until Close. It's empty if the
+	// lock couldn't be taken. See newTempDir.
+	tempLock lockfile.Lockfile
+
+	// detectFns is the set of functions that can detect
+	// the type of a file.
+	detectFns []TypeDetectFunc
+
+	// mu guards access to Files' internals.
+	mu sync.Mutex
+}
+
+// NewBuffer returns a new [ioz.Buffer] instance which may be in-memory or
+// on-disk, or both, for use as a temporary buffer for potentially large data
+// that may not fit in memory. The caller MUST invoke [ioz.Buffer.Close] on the
+// returned buffer when done.
+func (fs *Files) NewBuffer() ioz.Buffer {
+	return fs.fileBufs.NewMem2Disk()
+}
+
+// New returns a new Files instance. The caller must invoke Files.Close
+// when done with the instance. An empty cacheDir is an error. A relative
+// cacheDir is made absolute: the cache locks, and so clearing the cache,
+// need an absolute path.
+func New(ctx context.Context, optReg *options.Registry, cfgLock lockfile.LockFunc,
+	tmpDir, cacheDir string,
+) (*Files, error) {
+	log := lg.FromContext(ctx)
+
+	if cacheDir == "" {
+		return nil, errz.New("cache dir is empty")
+	}
+
+	if !filepath.IsAbs(cacheDir) {
+		abs, err := filepath.Abs(cacheDir)
+		if err != nil {
+			return nil, errz.Wrapf(err, "cache dir: %s", cacheDir)
+		}
+		cacheDir = abs
+	}
+	log.Debug("Creating new Files instance", "tmp_dir", tmpDir, "cache_dir", cacheDir)
+
+	if optReg == nil {
+		optReg = &options.Registry{}
+	}
+
+	// Each instance gets its own temp dir, which is removed by Close. The
+	// lock file in it needs an absolute path. An empty tmpDir would be the
+	// working dir, and Close would sweep it (see sweepTempDirs).
+	if tmpDir == "" {
+		return nil, errz.New("temp dir is empty")
+	}
+	if !filepath.IsAbs(tmpDir) {
+		abs, err := filepath.Abs(tmpDir)
+		if err != nil {
+			return nil, errz.Wrapf(err, "temp dir: %s", tmpDir)
+		}
+		tmpDir = abs
+	}
+	tmpDir, tmpLock, err := newTempDir(ctx, tmpDir)
+	if err != nil {
+		return nil, err
+	}
+	log.Debug("Created Files temp dir", lga.Dir, tmpDir)
+
+	fs := &Files{
+		log:             lg.FromContext(ctx),
+		optRegistry:     optReg,
+		cacheDir:        cacheDir,
+		tempDir:         tmpDir,
+		tempLock:        tmpLock,
+		cfgLockFn:       cfgLock,
+		clnup:           cleanup.New(),
+		downloaders:     map[string]*downloader.Downloader{},
+		downloadedFiles: map[string]string{},
+		streams:         map[string]*streamcache.Stream{},
+		closed:          make(chan struct{}),
+	}
+
+	if fs.fileBufs, err = ioz.NewBuffers(
+		filepath.Join(tmpDir, fmt.Sprintf("filebuf_%d_%s", os.Getpid(), stringz.Uniq8())),
+		int(tuning.OptBufSpillLimit.Get(options.FromContext(ctx)).Bytes()), //nolint:gosec // ignore overflow concern
+	); err != nil {
+		lg.WarnIfFuncError(log, "Remove Files temp dir", fs.removeTempDir)
+		return nil, err
+	}
+
+	return fs, nil
+}
+
+// Filesize returns the file size of src.Location. If the source is being
+// ingested asynchronously, this function may block until loading completes.
+// An error is returned if src is not a document/file source.
+func (fs *Files) Filesize(ctx context.Context, src *source.Source) (size int64, err error) {
+	switch location.TypeOf(src.Location) {
+	case location.TypeFile:
+		var fi os.FileInfo
+		if fi, err = os.Stat(src.Location); err != nil {
+			return 0, errz.Err(err)
+		}
+		return fi.Size(), nil
+
+	case location.TypeStdin:
+		fs.mu.Lock()
+		stdinStream, ok := fs.streams[source.StdinHandle]
+		fs.mu.Unlock()
+		if !ok {
+			// This is a programming error; probably should panic here.
+			return 0, errz.Errorf("stdin not present in cache")
+		}
+		return streamTotal(ctx, stdinStream)
+
+	case location.TypeHTTP:
+		var dlStream *streamcache.Stream
+		if size, dlStream, err = fs.downloadFilesize(ctx, src); err != nil || dlStream == nil {
+			return size, err
+		}
+
+		// There's a download stream of src:
+		// block until the download completes.
+		return streamTotal(ctx, dlStream)
+
+	case location.TypeSQL:
+		// Should be impossible.
+		return 0, errz.Errorf("invalid to get size of SQL source: %s", src.Handle)
+
+	default:
+		// Should be impossible.
+		return 0, errz.Errorf("unknown source location type: %s", src)
+	}
+}
+
+// streamTotal returns the total size of stream. The total is known only
+// once the stream has been read to its end, so this waits for that, but
+// not past the stream finishing: if the stream's readers all close before
+// its end, as a download's only reader closing early leaves it, no reader
+// is left to produce the total, and waiting for it would wait for ctx.
+// The stream is sealed by then, so no new reader can be made to read the
+// rest of it either. That case fails at once instead.
+func streamTotal(ctx context.Context, stream *streamcache.Stream) (int64, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	select {
+	case <-ctx.Done():
+		return 0, errz.Err(context.Cause(ctx))
+	case <-stream.Filled():
+	case <-stream.Done():
+		// A stream that was read to its end is both filled and done.
+		select {
+		case <-stream.Filled():
+		default:
+			if cause := context.Cause(ctx); cause != nil {
+				return 0, errz.Err(cause)
+			}
+			return 0, errz.New("stream finished before it was read to its end, so its size is unknown")
+		}
+	}
+
+	total, err := stream.Total(ctx)
+	if err != nil {
+		return 0, errz.Err(err)
+	}
+	return int64(total), nil
+}
+
+// downloadFilesize finds the size of the download of src, a remote source.
+// It returns the size of the download on disk, or else dlStream, a download
+// stream of src that fs has on record, whose total is then the size. It
+// consults the record first (see downloadOnRecord), and looks on disk unless
+// the record has a stream.
+//
+// Unless this process holds src's download lock, a download in another
+// process may be putting a new file in place, which takes two renames, with
+// no file there in between. So if the file isn't there, downloadFilesize
+// waits for such a download, by taking the download lock, and looks again.
+// The lock isn't taken for the first look: that would wait for any download
+// of src in another process to complete, for as long as the lock timeout,
+// when the size of the download on disk is there to be had.
+//
+// If the file isn't there with the lock held either, no other process was
+// putting it in place, but fs may be: a download that fs started after its
+// record was consulted. The lock doesn't keep that out, being a
+// process-level lock. So downloadFilesize consults the record again, and
+// returns the stream of such a download. Only when there's none does it
+// report that the file isn't there, so that report waits for fs.mu a second
+// time.
+//
+// The caller mustn't hold fs.mu, which downloadFilesize takes only to
+// consult the record. It doesn't hold fs.mu while it waits for the download
+// lock, which would hold up everything else that takes fs.mu. Nor does it
+// keep its hold on the download lock while it waits for fs.mu: a caller of
+// maybeStartDownload holds fs.mu while that waits for the download lock of
+// another source, and the process that holds that lock may be waiting for
+// this one.
+func (fs *Files) downloadFilesize(ctx context.Context, src *source.Source) (size int64,
+	dlStream *streamcache.Stream, err error,
+) {
+	dlFile, dlStream, err := fs.downloadOnRecord(src)
+	if err != nil || dlStream != nil {
+		return 0, dlStream, err
+	}
+
+	if size, err = statDownload(dlFile); !errors.Is(err, os.ErrNotExist) {
+		return size, nil, err
+	}
+
+	unlock, errLock := fs.DownloadLockAcquire(ctx, src)
+	if errLock != nil {
+		if ctx.Err() != nil || !errors.Is(errLock, lockfile.ErrBusy) {
+			// The wait failed for another reason, such as a canceled
+			// context, which a size found now mustn't hide. The context
+			// is checked too, because the error can be a busy lock
+			// although the context is canceled: a zero lock timeout makes
+			// a single attempt at the lock, without consulting the
+			// context, and the context's cause may itself be a busy lock.
+			return 0, nil, errLock
+		}
+
+		// The lock stayed busy. Its holder may be an ingest with the
+		// ingest cache disabled, which holds it for the whole ingest,
+		// and may long since have put the file in place: look once more
+		// before giving up.
+		if size, err = statDownload(dlFile); err == nil {
+			return size, nil, nil
+		}
+		return 0, nil, errLock
+	}
+	size, err = statDownload(dlFile)
+	unlock()
+	if !errors.Is(err, os.ErrNotExist) {
+		return size, nil, err
+	}
+
+	// The file isn't there, and no other process was putting it in place:
+	// see whether fs has started a download of src in the meantime.
+	if _, dlStream, _ = fs.downloadOnRecord(src); dlStream != nil {
+		return 0, dlStream, nil
+	}
+	return 0, nil, err
+}
+
+// downloadOnRecord consults fs's record of downloads for src, a remote
+// source. It returns the path of the file that fs has on record as
+// downloaded. Failing that, it returns the download stream of src that fs
+// has on record. Failing that, it returns the path of the file where a
+// download of src in another process goes. A file whose path is returned
+// isn't guaranteed to exist.
+func (fs *Files) downloadOnRecord(src *source.Source) (dlFile string, dlStream *streamcache.Stream, err error) {
+	// First check if the file is already downloaded and in Files' list
+	// of downloaded files. If it's not, check if there's a download stream.
+	fs.mu.Lock()
+	if downloadRecordHook != nil {
+		downloadRecordHook()
+	}
+	dlFile, ok := fs.downloadedFiles[src.Handle]
+	if !ok {
+		dlStream = fs.streams[src.Handle]
+	}
+	fs.mu.Unlock()
+	if ok || dlStream != nil {
+		return dlFile, dlStream, nil
+	}
+
+	// Finally, we turn to the download on disk. When the record was read,
+	// fs had neither downloaded src, nor started a download of it: this
+	// process may be reading src's ingest cache, which another process
+	// wrote, having checked it against that process's download (see
+	// CachedBackingSourceOnDisk). The downloader can't be asked for the
+	// file: it only knows of its cache once it has been asked for the
+	// download.
+	_, dlFile, err = fs.downloadPaths(src)
+	return dlFile, nil, err
+}
+
+// downloadRecordHook, if non-nil, is called by downloadOnRecord once it has
+// taken fs.mu. Tests use it to check what is held as the record is
+// consulted, to count the times that it's consulted, and to act just as
+// it's consulted; it is always nil otherwise.
+var downloadRecordHook func()
+
+// statDownload looks on disk for the download that goes at dlFile, and
+// returns its size.
+func statDownload(dlFile string) (size int64, err error) {
+	if downloadStatHook != nil {
+		downloadStatHook()
+	}
+	return ioz.Filesize(dlFile)
+}
+
+// downloadStatHook, if non-nil, is called by statDownload before it
+// looks on disk. Tests use it to check what is held at each look, and to
+// count the looks; it is always nil otherwise.
+var downloadStatHook func()
+
+// AddStdin copies f to fs's cache: the stdin data in f
+// is later accessible via Files.NewReader(src) where src.Handle
+// is source.StdinHandle; f's type can be detected via DetectStdinType.
+func (fs *Files) AddStdin(ctx context.Context, f *os.File) error {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+
+	if _, ok := fs.streams[source.StdinHandle]; ok {
+		return errz.Errorf("%s already added to reader cache", source.StdinHandle)
+	}
+
+	stream := streamcache.New(f)
+	fs.streams[source.StdinHandle] = stream
+	lg.FromContext(ctx).With(lga.Handle, source.StdinHandle, lga.File, f.Name()).
+		Debug("Added stdin to reader cache")
+	return nil
+}
+
+// filepath returns the file path of src.Location. An error is returned
+// if the source's driver type is not a document type (e.g. it is a
+// SQL driver). If src is a remote (http) location, the returned filepath
+// is that of the cached download file. It's not guaranteed that that
+// file exists.
+func (fs *Files) filepath(src *source.Source) (string, error) {
+	switch location.TypeOf(src.Location) {
+	case location.TypeFile:
+		return src.Location, nil
+	case location.TypeHTTP:
+		_, dlFile, err := fs.downloadPaths(src)
+		if err != nil {
+			return "", err
+		}
+		return dlFile, nil
+	case location.TypeSQL:
+		return "", errz.Errorf("cannot get filepath of SQL source: %s", src.Handle)
+	case location.TypeStdin:
+		return "", errz.Errorf("cannot get filepath of stdin source: %s", src.Handle)
+	default:
+		return "", errz.Errorf("unknown source location type for %s: %s", src.Handle, location.Redact(src.Location))
+	}
+}
+
+// NewReader returns a new io.ReadCloser for src.Location. Arg ingesting is
+// a performance hint that indicates that the reader is being used to ingest
+// data (as opposed to, say, sampling the data for type detection). It's an
+// error to invoke NewReader for a src after having invoked it for the same
+// src with ingesting=true.
+//
+// If src.Handle is StdinHandle, AddStdin must first have been invoked.
+//
+// The caller must close the reader.
+func (fs *Files) NewReader(ctx context.Context, src *source.Source, ingesting bool) (io.ReadCloser, error) {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+
+	return fs.newReader(ctx, src, ingesting)
+}
+
+// newReader returns a new io.ReadCloser for src.Location. If finalRdr is
+// true, and src is using a streamcache.Stream, that cache is sealed after
+// the reader is created: newReader must not be called again for src in the
+// lifetime of this Files instance.
+func (fs *Files) newReader(ctx context.Context, src *source.Source, finalRdr bool) (io.ReadCloser, error) {
+	log := lg.FromContext(ctx).With(lga.Src, src)
+	lg.Depth(log, slog.LevelDebug, 2, "Invoked Files.NewReader", "final_reader", finalRdr)
+
+	loc := src.Location
+	switch location.TypeOf(loc) {
+	case location.TypeUnknown:
+		return nil, errz.Errorf("unknown source location type: %s", location.Redact(loc))
+	case location.TypeSQL:
+		return nil, errz.Errorf("invalid to read SQL source: %s", location.Redact(loc))
+	case location.TypeFile:
+		return errz.Return(os.Open(loc))
+	case location.TypeStdin:
+		stdinStream, ok := fs.streams[source.StdinHandle]
+		if !ok {
+			// This is a programming error: AddStdin should have been invoked first.
+			// Probably should panic here.
+			return nil, errz.New("@stdin not cached: has AddStdin been invoked yet?")
+		}
+		r := stdinStream.NewReader(ctx)
+		if finalRdr {
+			lg.FromContext(ctx).Debug("Sealing source stream")
+			stdinStream.Seal()
+		}
+		return r, nil
+	default:
+		// It's a remote file.
+	}
+
+	// Is there a download in progress?
+	if dlStream, ok := fs.streams[src.Handle]; ok {
+		r := dlStream.NewReader(ctx)
+		if finalRdr {
+			log.Debug("Sealing download source stream")
+			dlStream.Seal()
+		}
+		return r, nil
+	}
+
+	// Is the file already downloaded?
+	if fp, ok := fs.downloadedFiles[src.Handle]; ok {
+		return errz.Return(os.Open(fp))
+	}
+
+	// One of dlFile, dlStream, or err is guaranteed to be non-nil.
+	dlFile, dlStream, err := fs.maybeStartDownload(ctx, src, false)
+	switch {
+	case err != nil:
+		return nil, err
+	case dlFile != "":
+		return errz.Return(os.Open(dlFile))
+	case dlStream != nil:
+		r := dlStream.NewReader(ctx)
+		if finalRdr {
+			log.Debug("Sealing download source stream")
+			dlStream.Seal()
+		}
+		return r, nil
+	default:
+		// Should be impossible.
+		panic("Files.maybeStartDownload returned all nils")
+	}
+}
+
+// Ping implements a ping mechanism for document
+// sources (local or remote files).
+func (fs *Files) Ping(ctx context.Context, src *source.Source) error {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+
+	switch location.TypeOf(src.Location) {
+	case location.TypeStdin:
+		// Stdin is always available.
+		return nil
+	case location.TypeFile:
+		if _, err := os.Stat(src.Location); err != nil {
+			return errz.Wrapf(err, "ping: failed to stat file source %s: %s", src.Handle, src.Location)
+		}
+		return nil
+
+	case location.TypeHTTP:
+		// The *url.Error from NewRequestWithContext or Do holds the
+		// location's query, and may quote part of it (gh1561).
+		req, err := http.NewRequestWithContext(ctx, http.MethodHead, src.Location, nil)
+		if err != nil {
+			return errz.Wrapf(httpz.RedactURLError(err), "ping: %s", src.Handle)
+		}
+
+		c := fs.httpClientFor(ctx, src)
+		resp, err := c.Do(req) //nolint:bodyclose
+		if err != nil {
+			return errz.Wrapf(httpz.RedactURLError(err), "ping: %s", src.Handle)
+		}
+
+		// This shouldn't be necessary because the request method was HEAD,
+		// so resp.Body should be nil?
+		lg.WarnIfCloseError(fs.log, lgm.CloseHTTPResponseBody, resp.Body)
+
+		if resp.StatusCode != http.StatusOK {
+			return errz.Errorf("ping: %s: expected {%s} but got {%s}",
+				src.Handle, httpz.StatusText(http.StatusOK), httpz.StatusText(resp.StatusCode))
+		}
+		return nil
+
+	default:
+		// Shouldn't happen
+		return errz.Errorf("ping: %s is not a document source", src.Handle)
+	}
+}
+
+// Close closes any open resources.
+func (fs *Files) Close() error {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+
+	select {
+	case <-fs.closed:
+		// Already closed.
+		return nil
+	default:
+	}
+
+	var err error
+	for _, stream := range fs.streams {
+		select {
+		case <-stream.Done():
+		// Nothing to do, it's already closed.
+		default:
+			if c, ok := stream.Source().(io.Closer); ok {
+				err = errz.Append(err, c.Close())
+			}
+		}
+	}
+
+	// The download streams' sources are closed, so the downloads are over:
+	// release their download locks.
+	for _, unlock := range fs.downloadUnlocks {
+		unlock()
+	}
+	fs.downloadUnlocks = nil
+	select {
+	case <-fs.closed:
+	default:
+		close(fs.closed)
+	}
+
+	err = errz.Append(err, fs.fileBufs.Close())
+	err = errz.Append(err, fs.clnup.Run())
+	err = errz.Append(err, fs.removeTempDir())
+
+	fs.sweepTempDirs(lg.NewContext(context.Background(), fs.log))
+	fs.doCacheSweep()
+
+	return err
+}
+
+// CreateTemp creates a new temporary file in fs's temp dir with the given
+// filename pattern, as per the os.CreateTemp docs. If arg clean is
+// true, the file is added to the cleanup sequence invoked by fs.Close.
+// It is the callers responsibility to close the returned file.
+func (fs *Files) CreateTemp(pattern string, clean bool) (*os.File, error) {
+	f, err := os.CreateTemp(fs.tempDir, pattern)
+	if err != nil {
+		return nil, errz.Err(err)
+	}
+
+	if clean {
+		fname := f.Name()
+		fs.clnup.AddE(func() error {
+			return errz.Err(os.Remove(fname))
+		})
+	}
+	return f, nil
+}
+
+// NewReaderFunc returns a func that returns an io.ReadCloser. The caller
+// is responsible for closing the returned io.ReadCloser.
+type NewReaderFunc func(ctx context.Context) (io.ReadCloser, error)

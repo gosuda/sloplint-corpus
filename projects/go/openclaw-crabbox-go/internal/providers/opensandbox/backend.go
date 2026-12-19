@@ -1,0 +1,978 @@
+package opensandbox
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"path"
+	"strings"
+	"syscall"
+	"time"
+
+	sdk "github.com/alibaba/OpenSandbox/sdks/sandbox/go"
+	core "github.com/openclaw/crabbox/internal/cli"
+	"github.com/openclaw/crabbox/internal/providers/shared"
+)
+
+type openSandboxBackend struct {
+	spec                   core.ProviderSpec
+	cfg                    core.Config
+	rt                     core.Runtime
+	newClient              func(core.Config, core.Runtime) (openSandboxClient, error)
+	cleanupTimeoutOverride time.Duration
+	reconcilePollOverride  time.Duration
+	statusPollOverride     time.Duration
+	statusProbeOverride    time.Duration
+}
+
+func (b *openSandboxBackend) Spec() core.ProviderSpec { return b.spec }
+
+func (b *openSandboxBackend) client() (openSandboxClient, error) {
+	if b.newClient != nil {
+		return b.newClient(b.cfg, b.rt)
+	}
+	return newOpenSandboxClient(b.cfg, b.rt)
+}
+
+func (b *openSandboxBackend) Warmup(ctx context.Context, req core.WarmupRequest) error {
+	if req.ActionsRunner {
+		return core.Exit(2, "--actions-runner is not supported for provider=%s", providerName)
+	}
+	if req.Options.Tailscale.Enabled {
+		return core.Exit(2, "provider=opensandbox is delegated-run only and does not support Tailscale options")
+	}
+	if err := validateOpenSandboxRunConfig(b.cfg); err != nil {
+		return err
+	}
+	if _, err := openSandboxWorkdir(b.cfg); err != nil {
+		return err
+	}
+	started := core.ClockNow(b.rt.Clock)
+	api, err := b.client()
+	if err != nil {
+		return err
+	}
+	leaseID, sandboxID, slug, sb, unlockOperation, err := b.createSandbox(ctx, api, req.Repo, req.Reclaim, req.RequestedSlug)
+	if err != nil {
+		return err
+	}
+	defer unlockOperation()
+	if sb.ExpiresAt == nil || sb.ExpiresAt.IsZero() {
+		sb, err = shared.VerifySandboxClaim(ctx, leaseID, sandboxID, func(claim core.LeaseClaim) error { return validateOpenSandboxClaimScope(claim, api.BaseURL()) }, api.GetSandbox, validateOpenSandboxOwnership)
+		if err != nil {
+			return b.cleanupClaimedSandboxFailure(ctx, api, leaseID, sandboxID, err)
+		}
+	}
+	deadline, err := openSandboxExpiration(sb)
+	if err != nil {
+		return b.cleanupClaimedSandboxFailure(ctx, api, leaseID, sandboxID, err)
+	}
+	required, err := openSandboxRunBudgetForConfig(b.cfg, false, false)
+	if err != nil {
+		return b.cleanupClaimedSandboxFailure(ctx, api, leaseID, sandboxID, err)
+	}
+	if remaining := deadline.Sub(core.ClockNow(b.rt.Clock)); remaining < required {
+		return b.cleanupClaimedSandboxFailure(ctx, api, leaseID, sandboxID, core.Exit(5, "opensandbox sandbox %s has %s remaining after warmup, less than the %s default run budget", sandboxID, remaining.Round(time.Second), required))
+	}
+	fmt.Fprintf(b.rt.Stdout, "leased %s slug=%s provider=%s sandbox=%s\n", leaseID, slug, providerName, sandboxID)
+	if !req.Keep {
+		fmt.Fprintf(b.rt.Stderr, "warning: opensandbox warmup keeps the sandbox until explicit stop\n")
+	}
+	total := core.ClockNow(b.rt.Clock).Sub(started)
+	return shared.CompleteWarmup(b.rt, req.TimingJSON, shared.WarmupCompletion{
+		Provider: providerName,
+		LeaseID:  leaseID,
+		Slug:     slug,
+		Total:    total,
+	})
+}
+
+func (b *openSandboxBackend) Run(ctx context.Context, req core.RunRequest) (core.RunResult, error) {
+	workdir, workdirErr := openSandboxWorkdir(b.cfg)
+	var api openSandboxClient
+	var leaseID, sandboxID, slug string
+	var sb sandboxInfo
+	var claim core.LeaseClaim
+	var deadline time.Time
+	cleanupTimeout := openSandboxCleanupTimeout
+	if b.cleanupTimeoutOverride > 0 {
+		cleanupTimeout = b.cleanupTimeoutOverride
+	}
+	checkLifetime := func(ctx context.Context) error {
+		var err error
+		if sb.ExpiresAt == nil || sb.ExpiresAt.IsZero() {
+			sb, err = shared.VerifySandboxClaim(ctx, leaseID, sandboxID, func(claim core.LeaseClaim) error { return validateOpenSandboxClaimScope(claim, api.BaseURL()) }, api.GetSandbox, validateOpenSandboxOwnership)
+			if err != nil {
+				return err
+			}
+		}
+		deadline, err = openSandboxExpiration(sb)
+		if err != nil {
+			return err
+		}
+		if !deadline.After(core.ClockNow(b.rt.Clock)) {
+			return core.Exit(5, "opensandbox sandbox %s exceeded its absolute Crabbox TTL", sandboxID)
+		}
+		required, err := b.runLifetimeBudget(req)
+		if err != nil {
+			return err
+		}
+		if remaining := deadline.Sub(core.ClockNow(b.rt.Clock)); remaining < required {
+			return core.Exit(5, "opensandbox sandbox %s has %s remaining before its absolute TTL, less than the %s sync/command budget; create a new sandbox", sandboxID, remaining.Round(time.Second), required)
+		}
+		return nil
+	}
+	return shared.RunDelegatedSandbox(ctx, req, shared.DelegatedSandboxLifecycle{
+		Provider: providerName, Runtime: b.rt, Workdir: workdir,
+		IdleTimeout: b.cfg.IdleTimeout, TTL: b.cfg.TTL, CleanupTimeout: cleanupTimeout,
+		Preflight: func(context.Context) error {
+			if req.Options.Tailscale.Enabled {
+				return core.Exit(2, "provider=opensandbox is delegated-run only and does not support Tailscale options")
+			}
+			if _, err := b.runLifetimeBudget(req); err != nil {
+				return err
+			}
+			if req.ID == "" {
+				if err := validateOpenSandboxRequestConfig(b.cfg, req); err != nil {
+					return err
+				}
+			}
+			if workdirErr != nil {
+				return workdirErr
+			}
+			var err error
+			api, err = b.client()
+			return err
+		},
+		Workspace: func() shared.SandboxWorkspace { return b.workspace(api, sandboxID, req, workdir) },
+		Acquire: func(ctx context.Context) (shared.DelegatedSandbox, error) {
+			var err error
+			var unlock func()
+			leaseID, sandboxID, slug, sb, unlock, err = b.createSandbox(ctx, api, req.Repo, req.Reclaim, req.RequestedSlug)
+			if err == nil {
+				fmt.Fprintf(b.rt.Stderr, "leased %s slug=%s provider=%s sandbox=%s\n", leaseID, slug, providerName, sandboxID)
+			}
+			return shared.DelegatedSandbox{LeaseID: leaseID, Slug: slug, CleanupCommand: openSandboxCleanupCommand(leaseID), Unlock: unlock}, err
+		},
+		Resolve: func(ctx context.Context) (shared.DelegatedSandbox, error) {
+			var err error
+			leaseID, sandboxID, _, err = resolveLeaseID(req.ID, "", false, 0, api.BaseURL())
+			if err != nil {
+				return shared.DelegatedSandbox{}, err
+			}
+			unlock, err := lockOpenSandboxLeaseOperation(ctx, leaseID)
+			resolved := shared.DelegatedSandbox{Unlock: unlock}
+			if err != nil {
+				return resolved, err
+			}
+			leaseID, sandboxID, _, err = resolveLeaseID(leaseID, "", false, 0, api.BaseURL())
+			if err != nil {
+				return resolved, err
+			}
+			sb, err = shared.VerifySandboxClaim(ctx, leaseID, sandboxID, func(claim core.LeaseClaim) error { return validateOpenSandboxClaimScope(claim, api.BaseURL()) }, api.GetSandbox, validateOpenSandboxOwnership)
+			if err != nil {
+				return resolved, err
+			}
+			claim, err = core.ReadLeaseClaim(leaseID)
+			if err != nil {
+				return resolved, err
+			}
+			if err := authorizeOpenSandboxRepoClaim(claim, req.Repo.Root, req.Reclaim, req.Repo.LegacyRoot); err != nil {
+				return resolved, err
+			}
+			slug = claim.Slug
+			if strings.TrimSpace(slug) == "" {
+				slug = core.NewLeaseSlug(leaseID)
+			}
+			resolved.LeaseID, resolved.Slug = leaseID, slug
+			resolved.CleanupCommand = openSandboxCleanupCommand(leaseID)
+			return resolved, nil
+		},
+		AdmitReuse: func(ctx context.Context) error {
+			if err := checkLifetime(ctx); err != nil {
+				return err
+			}
+			if err := b.ensureReusableSandbox(ctx, api, sandboxID, sb); err != nil {
+				return err
+			}
+			if !deadline.After(core.ClockNow(b.rt.Clock)) {
+				return core.Exit(5, "opensandbox sandbox %s exceeded its absolute Crabbox TTL while resuming", sandboxID)
+			}
+			required, err := b.runLifetimeBudget(req)
+			if err != nil {
+				return err
+			}
+			if remaining := deadline.Sub(core.ClockNow(b.rt.Clock)); remaining < required {
+				return core.Exit(5, "opensandbox sandbox %s has %s remaining after resume before its absolute TTL, less than the %s sync/command budget; create a new sandbox", sandboxID, remaining.Round(time.Second), required)
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			_, _, _, err = finishResolvedLease(claim, req.Repo.Root, req.Reclaim, b.cfg.IdleTimeout, api.BaseURL(), req.Repo.LegacyRoot)
+			return err
+		},
+		Setup: func(ctx context.Context) error {
+			if req.ID == "" {
+				if err := checkLifetime(ctx); err != nil {
+					return err
+				}
+			}
+			fmt.Fprintf(b.rt.Stderr, "provider=%s lease=%s sandbox=%s workdir=%s\n", providerName, leaseID, sandboxID, workdir)
+			return nil
+		},
+		Command: func(context.Context) (shared.DelegatedSandboxCommand, error) {
+			intent, err := core.ParseCommandIntent(req.Command, req.ShellMode, req.CommandLiteralArgs)
+			if err != nil {
+				return shared.DelegatedSandboxCommand{}, err
+			}
+			if req.EnvSummary || strings.TrimSpace(os.Getenv("CRABBOX_ENV_ALLOW")) != "" {
+				core.PrintEnvForwardingSummary(b.rt.Stderr, providerName, "forwarded", req.Options.EnvAllow, req.Env)
+			}
+			commandBudget, err := b.commandLifetime()
+			if err != nil {
+				return shared.DelegatedSandboxCommand{}, err
+			}
+			if remaining := deadline.Sub(core.ClockNow(b.rt.Clock)); remaining < commandBudget {
+				return shared.DelegatedSandboxCommand{}, core.Exit(5, "opensandbox sandbox %s has %s remaining before its absolute TTL, less than the %s command budget; create a new sandbox", sandboxID, remaining.Round(time.Second), commandBudget)
+			}
+			text := intent.ShellCommand("bash", "-lc")
+			return shared.DelegatedSandboxCommand{
+				Text: text, OutputScope: core.RunOutputProvider,
+				Run: func(ctx context.Context, stdout, stderr io.Writer) (int, error) {
+					return api.RunCommand(ctx, sandboxID, runCommandRequest{
+						Command: text, Workdir: workdir, Env: req.Env, TimeoutSecs: b.execTimeoutSecs(),
+						Stdout: stdout, Stderr: stderr,
+					})
+				},
+			}, nil
+		},
+		Retained: func(context.Context) error {
+			return shared.RefreshRetainedLeaseActivity(leaseID, providerName, b.cfg.IdleTimeout)
+		},
+		Cleanup: func(ctx context.Context) error {
+			if err := api.DeleteSandbox(ctx, sandboxID); err != nil && !isOpenSandboxNotFound(err) {
+				return fmt.Errorf("opensandbox delete failed for %s: %w", sandboxID, err)
+			}
+			core.RemoveLeaseClaim(leaseID)
+			return nil
+		},
+	})
+}
+
+func (b *openSandboxBackend) List(ctx context.Context, req core.ListRequest) ([]core.LeaseView, error) {
+	_ = req
+	api, err := b.client()
+	if err != nil {
+		return nil, err
+	}
+	claims, err := listOpenSandboxLeaseClaims()
+	if err != nil {
+		return nil, err
+	}
+	servers := make([]core.Server, 0, len(claims))
+	for _, claim := range claims {
+		if claim.Provider != providerName || !strings.HasPrefix(claim.LeaseID, leasePrefix) {
+			continue
+		}
+		if validateOpenSandboxClaimScope(claim, api.BaseURL()) != nil {
+			continue
+		}
+		sandboxID := strings.TrimPrefix(claim.LeaseID, leasePrefix)
+		if sandboxID == "" {
+			continue
+		}
+		sb, getErr := api.GetSandbox(ctx, sandboxID)
+		state := ""
+		if getErr != nil {
+			if isOpenSandboxNotFound(getErr) {
+				state = "missing-or-inaccessible"
+			} else {
+				return nil, getErr
+			}
+		} else {
+			if err := validateOpenSandboxOwnership(claim, sb); err != nil {
+				return nil, err
+			}
+			state = core.Blank(strings.ToLower(sb.State), statusViewReady)
+		}
+		servers = append(servers, shared.SandboxLeaseView(providerName, targetLinux, claim, sandboxID, sandboxID, state))
+	}
+	return servers, nil
+}
+
+func (b *openSandboxBackend) Doctor(ctx context.Context, _ core.DoctorRequest) (core.DoctorResult, error) {
+	api, err := b.client()
+	if err != nil {
+		return core.DoctorResult{}, err
+	}
+	if err := api.Probe(ctx); err != nil {
+		return core.DoctorResult{}, err
+	}
+	servers, err := b.List(ctx, core.ListRequest{})
+	if err != nil {
+		return core.DoctorResult{}, err
+	}
+	return core.InventoryDoctorResult(providerName, len(servers)), nil
+}
+
+func (b *openSandboxBackend) Status(ctx context.Context, req core.StatusRequest) (core.StatusView, error) {
+	api, err := b.client()
+	if err != nil {
+		return core.StatusView{}, err
+	}
+	leaseID, sandboxID, slug, err := resolveLeaseID(req.ID, "", false, 0, api.BaseURL())
+	if err != nil {
+		return core.StatusView{}, err
+	}
+	claim, ok, err := resolveOpenSandboxLeaseClaim(leaseID, api.BaseURL())
+	if err != nil {
+		return core.StatusView{}, err
+	}
+	if !ok {
+		return core.StatusView{}, core.Exit(4, "opensandbox sandbox %q is not claimed by Crabbox", req.ID)
+	}
+	wait := shared.NewStatusWait(ctx, req, b.rt.Clock, func(id string) error {
+		return core.Exit(5, "timed out waiting for opensandbox sandbox %s to become ready", id)
+	})
+	return shared.ObserveSandboxStatus(wait, sandboxID, b.statusPollInterval(), api.GetSandbox,
+		func(sb sandboxInfo) error { return validateOpenSandboxOwnership(claim, sb) },
+		func(ctx context.Context, sb sandboxInfo) (core.StatusView, error) {
+			state := strings.ToLower(strings.TrimSpace(sb.State))
+			ready := false
+			if isReadyState(state) {
+				probeCtx, probeCancel := context.WithTimeout(ctx, b.statusProbeTimeout())
+				pingErr := api.PingSandbox(probeCtx, sandboxID)
+				probeCancel()
+				ready = pingErr == nil
+				if pingErr != nil {
+					if ctxErr := wait.ContextError(sandboxID); ctxErr != nil {
+						return core.StatusView{}, ctxErr
+					}
+				}
+				if pingErr != nil && !isOpenSandboxReadinessPending(pingErr) {
+					return core.StatusView{}, fmt.Errorf("opensandbox status execd health: %w", pingErr)
+				}
+			}
+			return shared.SandboxStatusView(providerName, leaseID, slug, sandboxID, claim.Pond, state, ready), nil
+		}, isTerminalState,
+		func(id, state string) error {
+			return core.Exit(5, "opensandbox sandbox %s entered terminal state %q before becoming ready", id, state)
+		})
+}
+
+func (b *openSandboxBackend) Stop(ctx context.Context, req core.StopRequest) error {
+	api, err := b.client()
+	if err != nil {
+		return err
+	}
+	leaseID, _, _, err := resolveLeaseID(req.ID, "", false, 0, api.BaseURL())
+	if err != nil {
+		return err
+	}
+	unlockOperation, err := lockOpenSandboxLeaseOperation(ctx, leaseID)
+	if err != nil {
+		return err
+	}
+	defer unlockOperation()
+	leaseID, sandboxID, _, err := resolveLeaseID(leaseID, "", false, 0, api.BaseURL())
+	if err != nil {
+		return err
+	}
+	if _, err := shared.VerifySandboxClaim(ctx, leaseID, sandboxID, func(claim core.LeaseClaim) error { return validateOpenSandboxClaimScope(claim, api.BaseURL()) }, api.GetSandbox, validateOpenSandboxOwnership); err != nil {
+		if !isOpenSandboxNotFound(err) || !b.cfg.OpenSandbox.ForgetMissing {
+			return err
+		}
+		fmt.Fprintf(b.rt.Stderr, "warning: forgetting missing opensandbox sandbox=%s after explicit request\n", sandboxID)
+		core.RemoveLeaseClaim(leaseID)
+		return nil
+	}
+	if err := api.DeleteSandbox(ctx, sandboxID); err != nil {
+		if !isOpenSandboxNotFound(err) || !b.cfg.OpenSandbox.ForgetMissing {
+			return err
+		}
+		fmt.Fprintf(b.rt.Stderr, "warning: forgetting missing opensandbox sandbox=%s after explicit request\n", sandboxID)
+	}
+	core.RemoveLeaseClaim(leaseID)
+	fmt.Fprintf(b.rt.Stderr, "released lease=%s sandbox=%s\n", leaseID, sandboxID)
+	return nil
+}
+
+func (b *openSandboxBackend) Cleanup(ctx context.Context, req core.CleanupRequest) error {
+	api, err := b.client()
+	if err != nil {
+		return err
+	}
+	claims, err := listOpenSandboxCleanupClaims()
+	if err != nil {
+		return err
+	}
+	now := core.ClockNow(b.rt.Clock).UTC()
+	return shared.CleanupSandboxClaims(ctx, req, claims, shared.SandboxClaimCleanup[sandboxInfo]{
+		Provider:          providerName,
+		Runtime:           b.rt,
+		Now:               now,
+		MatchesScope:      func(claim core.LeaseClaim) bool { return openSandboxClaimMatchesEndpoint(claim, api.BaseURL()) },
+		Lock:              lockOpenSandboxLeaseOperation,
+		SandboxID:         func(claim core.LeaseClaim) string { return strings.TrimPrefix(claim.LeaseID, leasePrefix) },
+		Get:               api.GetSandbox,
+		Delete:            api.DeleteSandbox,
+		IsNotFound:        isOpenSandboxNotFound,
+		ForgetMissing:     b.cfg.OpenSandbox.ForgetMissing,
+		ForgetMissingHint: "opensandbox forget-missing",
+		Due:               shared.ClaimIdleCleanupDue,
+		Validate:          validateOpenSandboxOwnership,
+		Special: func(ctx context.Context, claim core.LeaseClaim) (bool, bool, bool, error) {
+			if !strings.HasPrefix(claim.LeaseID, recoveryPrefix) {
+				return false, false, false, nil
+			}
+			removed, claimRemoved, err := b.cleanupOpenSandboxRecovery(ctx, api, claim, now, req.DryRun)
+			return true, removed, claimRemoved, err
+		},
+	})
+}
+
+func (b *openSandboxBackend) cleanupOpenSandboxRecovery(ctx context.Context, api openSandboxClient, claim core.LeaseClaim, now time.Time, dryRun bool) (bool, bool, error) {
+	sandboxes, err := api.ListSandboxes(ctx, map[string]string{openSandboxClaimKey: claim.ProviderScope})
+	if err != nil {
+		return false, false, err
+	}
+	matches := make([]sandboxInfo, 0, len(sandboxes))
+	for _, sb := range sandboxes {
+		if sb.Metadata[openSandboxClaimKey] != claim.ProviderScope {
+			continue
+		}
+		if strings.TrimSpace(sb.ID) == "" {
+			return false, false, core.Exit(5, "opensandbox recovery %s matched a sandbox without an id", claim.LeaseID)
+		}
+		matches = append(matches, sb)
+	}
+	if len(matches) == 0 {
+		expired, err := openSandboxRecoveryExpired(claim, now)
+		if err != nil {
+			return false, false, err
+		}
+		if !expired {
+			fmt.Fprintf(b.rt.Stderr, "skip recovery=%s reason=awaiting sandbox visibility or expiration\n", claim.LeaseID)
+			return false, false, nil
+		}
+		if dryRun {
+			fmt.Fprintf(b.rt.Stdout, "would remove recovery=%s reason=sandbox lifetime elapsed\n", claim.LeaseID)
+			return false, false, nil
+		}
+		if err := core.RemoveLeaseClaimIfUnchanged(claim.LeaseID, claim); err != nil {
+			return false, false, err
+		}
+		fmt.Fprintf(b.rt.Stdout, "remove recovery=%s reason=sandbox lifetime elapsed\n", claim.LeaseID)
+		return false, true, nil
+	}
+	if dryRun {
+		for _, sb := range matches {
+			fmt.Fprintf(b.rt.Stdout, "would delete sandbox=%s recovery=%s reason=ambiguous create\n", sb.ID, claim.LeaseID)
+		}
+		return false, false, nil
+	}
+	for _, sb := range matches {
+		if err := api.DeleteSandbox(ctx, sb.ID); err != nil && !isOpenSandboxNotFound(err) {
+			return false, false, err
+		}
+	}
+	if err := core.RemoveLeaseClaimIfUnchanged(claim.LeaseID, claim); err != nil {
+		return false, false, err
+	}
+	for _, sb := range matches {
+		fmt.Fprintf(b.rt.Stdout, "delete sandbox=%s recovery=%s reason=ambiguous create\n", sb.ID, claim.LeaseID)
+	}
+	return true, false, nil
+}
+
+func openSandboxRecoveryExpired(claim core.LeaseClaim, now time.Time) (bool, error) {
+	createdAt, err := time.Parse(time.RFC3339, strings.TrimSpace(claim.ClaimedAt))
+	if err != nil {
+		return false, core.Exit(5, "opensandbox recovery %s has invalid claimed time", claim.LeaseID)
+	}
+	if claim.IdleTimeoutSeconds <= 0 {
+		return false, core.Exit(5, "opensandbox recovery %s has no sandbox lifetime", claim.LeaseID)
+	}
+	lifetime, valid := shared.SecondsWithGrace(int64(claim.IdleTimeoutSeconds), 0)
+	if !valid {
+		return false, core.Exit(5, "opensandbox recovery %s has invalid sandbox lifetime", claim.LeaseID)
+	}
+	return !now.Before(createdAt.Add(lifetime)), nil
+}
+
+func openSandboxClaimMatchesEndpoint(claim core.LeaseClaim, baseURL string) bool {
+	return strings.HasPrefix(strings.TrimSpace(claim.ProviderScope), openSandboxEndpointScope(baseURL)+"-own-")
+}
+
+func (b *openSandboxBackend) createSandbox(ctx context.Context, api openSandboxClient, repo core.Repo, reclaim bool, requestedSlug string) (string, string, string, sandboxInfo, func(), error) {
+	providerScope, err := newOpenSandboxClaimScope(api.BaseURL())
+	if err != nil {
+		return "", "", "", sandboxInfo{}, nil, err
+	}
+	image := strings.TrimSpace(b.cfg.OpenSandbox.Image)
+	if image == "" {
+		image = defaultImage
+	}
+	platformOS, platformArch, err := openSandboxPlatform(b.cfg.OpenSandbox.PlatformOS, b.cfg.OpenSandbox.PlatformArch)
+	if err != nil {
+		return "", "", "", sandboxInfo{}, nil, err
+	}
+	lifetime, err := b.sandboxLifetime()
+	if err != nil {
+		return "", "", "", sandboxInfo{}, nil, err
+	}
+	seconds, err := durationSecondsCeil(lifetime)
+	if err != nil {
+		return "", "", "", sandboxInfo{}, nil, err
+	}
+	sb, err := api.CreateSandbox(ctx, createSandboxOptions{
+		Image:          image,
+		TimeoutSecs:    seconds,
+		CPU:            b.cfg.OpenSandbox.CPU,
+		Memory:         b.cfg.OpenSandbox.Memory,
+		SecureAccess:   b.cfg.OpenSandbox.SecureAccess,
+		UseServerProxy: b.cfg.OpenSandbox.UseServerProxy,
+		PlatformOS:     platformOS,
+		PlatformArch:   platformArch,
+		Metadata: map[string]string{
+			openSandboxClaimKey: providerScope,
+			openSandboxNameKey:  newSandboxName(repo),
+			"crabbox":           "true",
+		},
+	})
+	if err != nil {
+		var ambiguous *ambiguousOpenSandboxCreateError
+		if !errors.As(err, &ambiguous) {
+			return "", "", "", sandboxInfo{}, nil, err
+		}
+		recoveryLeaseID, recoveryErr := b.recordAmbiguousCreate(providerScope, repo)
+		if recoveryErr != nil {
+			return "", "", "", sandboxInfo{}, nil, fmt.Errorf("%w; persist opensandbox create recovery scope=%s: %v", err, providerScope, recoveryErr)
+		}
+		return "", "", "", sandboxInfo{}, nil, b.reconcileAmbiguousCreateFailure(ctx, api, providerScope, recoveryLeaseID, err)
+	}
+	leaseID := leasePrefix + sb.ID
+	unlockOperation, err := lockOpenSandboxLeaseOperation(ctx, leaseID)
+	if err != nil {
+		return leaseID, sb.ID, "", sandboxInfo{}, nil, b.cleanupCreateFailure(ctx, api, sb.ID, err)
+	}
+	slug, err := core.AllocateClaimLeaseSlug(leaseID, requestedSlug)
+	if err != nil {
+		cleanupErr := b.cleanupCreateFailure(ctx, api, sb.ID, err)
+		unlockOperation()
+		return leaseID, sb.ID, "", sandboxInfo{}, nil, cleanupErr
+	}
+	if err := core.ClaimLeaseForRepoProviderScopePond(leaseID, slug, providerName, providerScope, b.cfg.Pond, repo.Root, b.cfg.IdleTimeout, reclaim); err != nil {
+		cleanupErr := b.cleanupCreateFailure(ctx, api, sb.ID, err)
+		unlockOperation()
+		return leaseID, sb.ID, slug, sandboxInfo{}, nil, cleanupErr
+	}
+	return leaseID, sb.ID, slug, sb, unlockOperation, nil
+}
+
+func (b *openSandboxBackend) recordAmbiguousCreate(providerScope string, repo core.Repo) (string, error) {
+	if strings.TrimSpace(repo.Root) == "" {
+		return "", errors.New("repository root is required")
+	}
+	lifetime, err := b.sandboxLifetime()
+	if err != nil {
+		return "", err
+	}
+	recoveryLeaseID := openSandboxRecoveryLeaseID(providerScope)
+	if err := core.ClaimLeaseForRepoProviderScopePond(
+		recoveryLeaseID,
+		"",
+		providerName,
+		providerScope,
+		"",
+		repo.Root,
+		lifetime,
+		false,
+	); err != nil {
+		return "", err
+	}
+	return recoveryLeaseID, nil
+}
+
+func (b *openSandboxBackend) reconcileAmbiguousCreateFailure(ctx context.Context, api openSandboxClient, providerScope, recoveryLeaseID string, cause error) error {
+	cleanupCtx, cancel := b.cleanupContext(ctx)
+	defer cancel()
+	unlockOperation, err := lockOpenSandboxLeaseOperation(cleanupCtx, recoveryLeaseID)
+	if err != nil {
+		return fmt.Errorf("%w; lock opensandbox create recovery=%s: %v", cause, recoveryLeaseID, err)
+	}
+	defer unlockOperation()
+	recoveryClaim, err := core.ReadLeaseClaim(recoveryLeaseID)
+	if err != nil {
+		return fmt.Errorf("%w; read opensandbox create recovery=%s: %v", cause, recoveryLeaseID, err)
+	}
+	if recoveryClaim.LeaseID == "" {
+		return cause
+	}
+	if recoveryClaim.Provider != providerName || recoveryClaim.ProviderScope != providerScope {
+		return fmt.Errorf("%w; opensandbox create recovery=%s changed before reconciliation", cause, recoveryLeaseID)
+	}
+	pollInterval := 250 * time.Millisecond
+	if b.reconcilePollOverride > 0 {
+		pollInterval = b.reconcilePollOverride
+	}
+	var lastTransient error
+	for {
+		sandboxes, err := api.ListSandboxes(cleanupCtx, map[string]string{openSandboxClaimKey: providerScope})
+		if err != nil {
+			if !isOpenSandboxAmbiguousCreateError(err) {
+				return fmt.Errorf("%w; reconcile ambiguous opensandbox create recovery=%s failed: %v", cause, recoveryLeaseID, err)
+			}
+			lastTransient = err
+		} else {
+			lastTransient = nil
+			var cleanupErrors []error
+			matched := false
+			for _, sb := range sandboxes {
+				if sb.Metadata[openSandboxClaimKey] != providerScope {
+					continue
+				}
+				matched = true
+				if strings.TrimSpace(sb.ID) == "" {
+					cleanupErrors = append(cleanupErrors, errors.New("matched sandbox omitted its id"))
+					continue
+				}
+				if err := api.DeleteSandbox(cleanupCtx, sb.ID); err != nil && !isOpenSandboxNotFound(err) {
+					if isOpenSandboxAmbiguousCreateError(err) {
+						lastTransient = err
+						continue
+					}
+					cleanupErrors = append(cleanupErrors, fmt.Errorf("delete sandbox %s: %w", sb.ID, err))
+				}
+			}
+			if err := errors.Join(cleanupErrors...); err != nil {
+				return fmt.Errorf("%w; reconcile ambiguous opensandbox create recovery=%s cleanup failed: %v", cause, recoveryLeaseID, err)
+			}
+			if matched && lastTransient == nil {
+				if err := removeOpenSandboxRecoveryClaim(recoveryLeaseID, providerScope); err != nil {
+					return fmt.Errorf("%w; remove opensandbox create recovery=%s: %v", cause, recoveryLeaseID, err)
+				}
+				return cause
+			}
+		}
+		select {
+		case <-cleanupCtx.Done():
+			if lastTransient != nil {
+				return fmt.Errorf("%w; reconcile ambiguous opensandbox create recovery=%s timed out: %v", cause, recoveryLeaseID, lastTransient)
+			}
+			return fmt.Errorf("%w; unresolved opensandbox create retained as recovery=%s", cause, recoveryLeaseID)
+		case <-time.After(pollInterval):
+		}
+	}
+}
+
+func openSandboxRecoveryLeaseID(providerScope string) string {
+	digest := sha256.Sum256([]byte(providerScope))
+	return recoveryPrefix + hex.EncodeToString(digest[:8])
+}
+
+func removeOpenSandboxRecoveryClaim(leaseID, providerScope string) error {
+	claim, err := core.ReadLeaseClaim(leaseID)
+	if err != nil {
+		return err
+	}
+	if claim.LeaseID == "" || claim.Provider != providerName || claim.ProviderScope != providerScope {
+		return nil
+	}
+	return core.RemoveLeaseClaimIfUnchanged(leaseID, claim)
+}
+
+func resolveLeaseID(id, repoRoot string, reclaim bool, idleTimeout time.Duration, baseURL string) (string, string, string, error) {
+	return shared.ResolveScopedLeaseID(id, shared.ScopedLeaseResolver{
+		Provider:      providerName,
+		LeasePrefix:   leasePrefix,
+		ReadClaim:     core.ReadLeaseClaim,
+		ListClaims:    listOpenSandboxLeaseClaims,
+		ValidateClaim: func(claim core.LeaseClaim) error { return validateOpenSandboxClaimScope(claim, baseURL) },
+		FinishClaim: func(claim core.LeaseClaim) (string, string, string, error) {
+			return finishResolvedLease(claim, repoRoot, reclaim, idleTimeout, baseURL)
+		},
+		EmptyIdentifierError: func() error {
+			return core.Exit(2, "provider=opensandbox requires a Crabbox-created sandbox slug or lease id")
+		},
+		UnclaimedIdentifierError: func(identifier string) error {
+			return core.Exit(4, "opensandbox sandbox %q is not claimed by Crabbox; use a Crabbox slug or %s<sandbox-id>", identifier, leasePrefix)
+		},
+	})
+}
+
+func resolveOpenSandboxLeaseClaim(identifier, baseURL string) (core.LeaseClaim, bool, error) {
+	return shared.ResolveScopedLeaseClaim(identifier, providerName, listOpenSandboxLeaseClaims, func(claim core.LeaseClaim) error {
+		return validateOpenSandboxClaimScope(claim, baseURL)
+	})
+}
+
+func finishResolvedLease(claim core.LeaseClaim, repoRoot string, reclaim bool, idleTimeout time.Duration, baseURL string, legacyRoot ...string) (string, string, string, error) {
+	return shared.FinishScopedLease(claim, shared.ScopedLeaseFinishOptions{
+		LegacyRoots:   legacyRoot,
+		Provider:      providerName,
+		LeasePrefix:   leasePrefix,
+		RepoRoot:      repoRoot,
+		Reclaim:       reclaim,
+		IdleTimeout:   idleTimeout,
+		ValidateClaim: func(claim core.LeaseClaim) error { return validateOpenSandboxClaimScope(claim, baseURL) },
+	})
+}
+
+func authorizeOpenSandboxRepoClaim(claim core.LeaseClaim, repoRoot string, reclaim bool, legacyRoot ...string) error {
+	if repoRoot == "" || claim.RepoRoot == "" || core.ClaimRepositoryMatches(claim.RepoRoot, repoRoot, legacyRoot...) || reclaim {
+		return nil
+	}
+	return core.Exit(2, "lease %s is claimed by repo %s; use --reclaim to claim it for %s", claim.LeaseID, claim.RepoRoot, repoRoot)
+}
+
+func validateOpenSandboxClaimScope(claim core.LeaseClaim, baseURL string) error {
+	if !strings.HasPrefix(strings.TrimSpace(claim.ProviderScope), openSandboxEndpointScope(baseURL)+"-own-") {
+		return core.Exit(4, "opensandbox lease %q belongs to a different API endpoint; restore the endpoint used to create it", claim.LeaseID)
+	}
+	return nil
+}
+
+func openSandboxPlatformOS(value string) (string, error) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return "", nil
+	}
+	if !strings.EqualFold(value, "linux") {
+		return "", core.Exit(2, "provider=opensandbox only supports Linux sandboxes; set openSandbox.platformOS to linux or leave it empty")
+	}
+	return "linux", nil
+}
+
+func openSandboxPlatform(osValue, archValue string) (string, string, error) {
+	osValue, err := openSandboxPlatformOS(osValue)
+	if err != nil {
+		return "", "", err
+	}
+	archValue = strings.TrimSpace(archValue)
+	if (osValue == "") != (archValue == "") {
+		return "", "", core.Exit(2, "openSandbox.platformOS and openSandbox.platformArch must be set together or both left empty")
+	}
+	return osValue, archValue, nil
+}
+
+func newOpenSandboxClaimScope(baseURL string) (string, error) {
+	var token [16]byte
+	if _, err := rand.Read(token[:]); err != nil {
+		return "", core.Exit(5, "generate opensandbox ownership token: %v", err)
+	}
+	return openSandboxEndpointScope(baseURL) + "-own-" + hex.EncodeToString(token[:]), nil
+}
+
+func openSandboxEndpointScope(baseURL string) string {
+	digest := sha256.Sum256([]byte(baseURL))
+	return "ep-" + hex.EncodeToString(digest[:8])
+}
+
+func validateOpenSandboxOwnership(claim core.LeaseClaim, sb sandboxInfo) error {
+	if sb.Metadata[openSandboxClaimKey] != claim.ProviderScope {
+		return core.Exit(4, "opensandbox sandbox %q ownership metadata does not match its local claim", sb.ID)
+	}
+	return nil
+}
+
+func (b *openSandboxBackend) ensureReusableSandbox(ctx context.Context, api openSandboxClient, sandboxID string, sb sandboxInfo) error {
+	switch strings.ToLower(strings.TrimSpace(sb.State)) {
+	case "", "running":
+		return nil
+	case "paused":
+		fmt.Fprintf(b.rt.Stderr, "resuming opensandbox sandbox=%s\n", sandboxID)
+		return api.ResumeSandbox(ctx, sandboxID)
+	default:
+		return core.Exit(4, "opensandbox sandbox %q is %s and cannot be reused until it is running", sandboxID, sb.State)
+	}
+}
+
+func openSandboxWorkdir(cfg core.Config) (string, error) {
+	workdir := strings.TrimSpace(cfg.OpenSandbox.Workdir)
+	if workdir == "" {
+		workdir = defaultWorkdir
+	}
+	clean := path.Clean(workdir)
+	if !strings.HasPrefix(clean, "/") {
+		return "", core.Exit(2, "opensandbox workdir %q must be an absolute path", workdir)
+	}
+	switch clean {
+	case "/", "/bin", "/dev", "/etc", "/home", "/lib", "/lib64", "/opt", "/proc", "/root", "/sbin", "/sys", "/tmp", "/usr", "/var", "/workspace":
+		return "", core.Exit(2, "opensandbox workdir %q is too broad; choose a dedicated subdirectory", clean)
+	}
+	return clean, nil
+}
+
+func isReadyState(state string) bool {
+	switch strings.TrimSpace(strings.ToLower(state)) {
+	case "running", "ready", "started", "active":
+		return true
+	default:
+		return false
+	}
+}
+
+func isTerminalState(state string) bool {
+	switch strings.TrimSpace(strings.ToLower(state)) {
+	case "terminated", "stopped", "failed", "error", "killed", "deleted":
+		return true
+	default:
+		return false
+	}
+}
+
+func newSandboxName(repo core.Repo) string {
+	maxBase := 63 - len(namePrefix) - 1 - 6
+	base := shared.SandboxNameBase(repo.Name, namePrefix, maxBase)
+	return namePrefix + base + "-" + shared.RandomSuffix()
+}
+
+func (b *openSandboxBackend) cleanupContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	timeout := openSandboxCleanupTimeout
+	if b.cleanupTimeoutOverride > 0 {
+		timeout = b.cleanupTimeoutOverride
+	}
+	return context.WithTimeout(context.WithoutCancel(ctx), timeout)
+}
+
+func (b *openSandboxBackend) cleanupCreateFailure(ctx context.Context, api openSandboxClient, sandboxID string, cause error) error {
+	cleanupCtx, cancel := b.cleanupContext(ctx)
+	defer cancel()
+	if err := api.DeleteSandbox(cleanupCtx, sandboxID); err != nil {
+		if isOpenSandboxNotFound(err) {
+			return cause
+		}
+		return fmt.Errorf("%w; cleanup opensandbox sandbox %s failed: %v", cause, sandboxID, err)
+	}
+	return cause
+}
+
+func (b *openSandboxBackend) cleanupClaimedSandboxFailure(ctx context.Context, api openSandboxClient, leaseID, sandboxID string, cause error) error {
+	cleanupCtx, cancel := b.cleanupContext(ctx)
+	defer cancel()
+	if err := api.DeleteSandbox(cleanupCtx, sandboxID); err != nil && !isOpenSandboxNotFound(err) {
+		return fmt.Errorf("%w; cleanup opensandbox sandbox %s failed: %v", cause, sandboxID, err)
+	}
+	core.RemoveLeaseClaim(leaseID)
+	return cause
+}
+
+func (b *openSandboxBackend) execTimeoutSecs() int {
+	if b.cfg.OpenSandbox.ExecTimeoutSecs > 0 {
+		return b.cfg.OpenSandbox.ExecTimeoutSecs
+	}
+	return openSandboxExecTimeoutSecs
+}
+
+func (b *openSandboxBackend) sandboxLifetime() (time.Duration, error) {
+	return openSandboxLifetimeForConfig(b.cfg)
+}
+
+func (b *openSandboxBackend) commandLifetime() (time.Duration, error) {
+	return openSandboxCommandBudgetForConfig(b.cfg)
+}
+
+func (b *openSandboxBackend) runLifetimeBudget(req core.RunRequest) (time.Duration, error) {
+	return openSandboxRunBudgetForConfig(b.cfg, req.NoSync, req.SyncOnly)
+}
+
+func openSandboxExpiration(sb sandboxInfo) (time.Time, error) {
+	if sb.ExpiresAt == nil || sb.ExpiresAt.IsZero() {
+		return time.Time{}, core.Exit(5, "opensandbox sandbox %s did not report an expiration", sb.ID)
+	}
+	return sb.ExpiresAt.UTC(), nil
+}
+
+func isOpenSandboxReadinessPending(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return true
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var apiErr *sdk.APIError
+	if errors.As(err, &apiErr) {
+		return apiErr.StatusCode == http.StatusNotFound ||
+			apiErr.StatusCode == http.StatusConflict ||
+			apiErr.StatusCode == http.StatusTooEarly ||
+			apiErr.StatusCode == http.StatusTooManyRequests ||
+			apiErr.StatusCode >= http.StatusInternalServerError
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && (netErr.Timeout() || netErr.Temporary()) {
+		return true
+	}
+	return errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.ECONNABORTED) ||
+		errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, syscall.EHOSTUNREACH) ||
+		errors.Is(err, syscall.ENETUNREACH)
+}
+
+func isOpenSandboxAmbiguousCreateError(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) ||
+		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var apiErr *sdk.APIError
+	if errors.As(err, &apiErr) {
+		return apiErr.StatusCode == http.StatusRequestTimeout ||
+			apiErr.StatusCode == http.StatusTooManyRequests ||
+			apiErr.StatusCode >= http.StatusInternalServerError
+	}
+	var syntaxErr *json.SyntaxError
+	var typeErr *json.UnmarshalTypeError
+	if errors.As(err, &syntaxErr) || errors.As(err, &typeErr) {
+		return true
+	}
+	if errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.Is(err, syscall.EHOSTUNREACH) ||
+		errors.Is(err, syscall.ENETUNREACH) {
+		return false
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && (netErr.Timeout() || netErr.Temporary()) {
+		return true
+	}
+	return errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.ECONNABORTED) ||
+		errors.Is(err, syscall.EPIPE)
+}
+
+func (b *openSandboxBackend) statusPollInterval() time.Duration {
+	if b.statusPollOverride > 0 {
+		return b.statusPollOverride
+	}
+	return openSandboxStatusPoll
+}
+
+func (b *openSandboxBackend) statusProbeTimeout() time.Duration {
+	if b.statusProbeOverride > 0 {
+		return b.statusProbeOverride
+	}
+	return openSandboxStatusProbe
+}
+
+func durationSecondsCeil(value time.Duration) (int, error) {
+	if value <= 0 {
+		return 0, nil
+	}
+	seconds := int64(value / time.Second)
+	if value%time.Second != 0 {
+		seconds++
+	}
+	if int64(int(seconds)) != seconds {
+		return 0, core.Exit(2, "opensandbox lifetime seconds exceed the platform integer range")
+	}
+	return int(seconds), nil
+}

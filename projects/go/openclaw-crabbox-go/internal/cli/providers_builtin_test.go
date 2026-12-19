@@ -1,0 +1,2134 @@
+package cli
+
+import (
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"math"
+	"os"
+	"strings"
+)
+
+func init() {
+	RegisterProvider(testHetznerProvider{})
+	RegisterProvider(testAWSProvider{})
+	RegisterProvider(testAWSLambdaMicroVMProvider{})
+	RegisterProvider(testAzureProvider{})
+	RegisterProvider(testAzureDynamicSessionsProvider{})
+	RegisterProvider(testBlaxelProvider{})
+	RegisterProvider(testGCPProvider{})
+	RegisterProvider(testIncusProvider{})
+	RegisterProvider(testFirecrackerProvider{})
+	RegisterProvider(testXCPNgProvider{})
+	RegisterProvider(testStaticSSHProvider{})
+	RegisterProvider(testExternalProvider{})
+	RegisterProvider(testRunPodProvider{})
+	RegisterProvider(testBlacksmithProvider{})
+	RegisterProvider(testNamespaceProvider{})
+	RegisterProvider(testMorphProvider{})
+	RegisterProvider(testDaytonaProvider{})
+	RegisterProvider(testIsloProvider{})
+	RegisterProvider(testFreestyleProvider{})
+	RegisterProvider(testE2BProvider{})
+	RegisterProvider(testModalProvider{})
+	RegisterProvider(testCloudflareDynamicWorkersProvider{})
+	RegisterProvider(testAgentSandboxProvider{})
+	RegisterProvider(testSpritesProvider{})
+	RegisterProvider(testLocalContainerProvider{})
+	RegisterProvider(testAppleVMProvider{})
+	RegisterProvider(testDockerSandboxProvider{})
+	RegisterProvider(testMultipassProvider{})
+	RegisterProvider(testTartProvider{})
+	RegisterProvider(testLumeProvider{})
+	RegisterProvider(testParallelsProvider{})
+	RegisterProvider(testWandbProvider{})
+	RegisterProvider(testServiceControlProvider{})
+	RegisterProvider(testStopReclaimProvider{})
+}
+
+type testAWSLambdaMicroVMProvider struct{}
+
+func (testAWSLambdaMicroVMProvider) Spec() ProviderSpec {
+	return ProviderSpec{
+		Name:        "aws-lambda-microvm",
+		Family:      "aws",
+		Kind:        ProviderKindDelegatedRun,
+		Targets:     []TargetSpec{{OS: targetLinux}},
+		Coordinator: CoordinatorNever,
+	}
+}
+func (testAWSLambdaMicroVMProvider) RegisterFlags(*flag.FlagSet, Config) any {
+	return noProviderFlags{}
+}
+func (testAWSLambdaMicroVMProvider) ApplyFlags(*Config, *flag.FlagSet, any) error { return nil }
+func (p testAWSLambdaMicroVMProvider) Configure(Config, Runtime) (Backend, error) {
+	return testDelegatedBackend{spec: p.Spec()}, nil
+}
+
+type testExternalProvider struct{}
+
+var testExternalResolveHook func(ResolveRequest) (LeaseTarget, error)
+
+func (testExternalProvider) Spec() ProviderSpec {
+	return ProviderSpec{
+		Name:   "external",
+		Family: "external",
+		Kind:   ProviderKindSSHLease,
+		Targets: []TargetSpec{
+			{OS: targetLinux},
+			{OS: targetMacOS},
+			{OS: targetWindows, WindowsMode: windowsModeNormal},
+			{OS: targetWindows, WindowsMode: windowsModeWSL2},
+		},
+		Features:    FeatureSet{FeatureSSH, FeatureCrabboxSync, FeatureCleanup, FeatureDesktop, FeatureBrowser, FeatureCode},
+		Coordinator: CoordinatorNever,
+	}
+}
+func (testExternalProvider) RegisterFlags(fs *flag.FlagSet, defaults Config) any {
+	return fs.String("external-routing-file", defaults.External.RoutingFile, "")
+}
+func (testExternalProvider) ApplyFlags(cfg *Config, fs *flag.FlagSet, values any) error {
+	if flagWasSet(fs, "external-routing-file") {
+		path, _ := values.(*string)
+		if path != nil {
+			routing, err := LoadExternalRouting(*path)
+			if err != nil {
+				return err
+			}
+			cfg.External = routing
+		}
+	}
+	if strings.TrimSpace(cfg.External.Command) == "" {
+		return Exit(2, "external command is required")
+	}
+	return nil
+}
+func (p testExternalProvider) Configure(cfg Config, _ Runtime) (Backend, error) {
+	return testExternalSSHBackend{testSSHBackend: testSSHBackend{spec: p.Spec()}, cfg: cfg}, nil
+}
+func (testExternalProvider) ControllerProviderScope(cfg Config) (string, error) {
+	return "test-external:" + strings.TrimSpace(cfg.External.Command), nil
+}
+func (testExternalProvider) SupportsControllerFixedLeaseID(cfg Config) bool {
+	return cfg.External.Capabilities.IdempotentLeaseID
+}
+
+type testExternalSSHBackend struct {
+	testSSHBackend
+	cfg Config
+}
+
+func (b testExternalSSHBackend) CleanupConfirmedAbsentLocalState(_ context.Context, req ConfirmedAbsentLocalCleanupRequest) error {
+	leaseID := firstNonBlank(req.ExpectedProviderIdentity.LeaseID, req.ExpectedProviderIdentity.AttemptLeaseID)
+	return RemoveExternalRoutingIfUnchanged(leaseID, b.cfg.External)
+}
+
+func (b testExternalSSHBackend) Resolve(_ context.Context, req ResolveRequest) (LeaseTarget, error) {
+	if testExternalResolveHook != nil {
+		return testExternalResolveHook(req)
+	}
+	return LeaseTarget{LeaseID: req.ID, Server: Server{Name: b.cfg.External.Command}}, nil
+}
+
+type testAzureProvider struct{}
+
+type testAzureFlagValues struct {
+	Backend     *string
+	SnapshotSKU *string
+}
+
+func (testAzureProvider) RoutingFlagNames() []string {
+	return []string{"azure-backend"}
+}
+func (testAzureProvider) Spec() ProviderSpec {
+	return ProviderSpec{
+		Name:   "azure",
+		Family: "azure",
+		Kind:   ProviderKindSSHLease,
+		Targets: []TargetSpec{
+			{OS: targetLinux},
+			{OS: targetWindows, WindowsMode: windowsModeNormal},
+			{OS: targetWindows, WindowsMode: windowsModeWSL2},
+		},
+		Features:         FeatureSet{FeatureSSH, FeatureCrabboxSync, FeatureCleanup, FeatureDesktop, FeatureBrowser, FeatureCode, FeatureTailscale},
+		Coordinator:      CoordinatorSupported,
+		ClassDisposition: ProviderClassDispositionMapped,
+	}
+}
+func (testAzureProvider) RegisterFlags(fs *flag.FlagSet, defaults Config) any {
+	return testAzureFlagValues{
+		Backend:     fs.String("azure-backend", defaults.Azure.Backend, ""),
+		SnapshotSKU: fs.String("azure-snapshot-sku", defaults.Azure.SnapshotSKU, ""),
+	}
+}
+func (testAzureProvider) RouteConfig(cfg *Config, fs *flag.FlagSet, values any) error {
+	backend := cfg.Azure.Backend
+	if fs != nil && flagWasSet(fs, "azure-backend") {
+		flags, _ := values.(testAzureFlagValues)
+		if flags.Backend != nil {
+			backend = *flags.Backend
+		}
+	}
+	normalized, err := NormalizeAzureBackend(backend)
+	if err != nil {
+		return Exit(2, "%s", err)
+	}
+	cfg.Azure.Backend = normalized
+	if normalized == AzureBackendDynamicSessions {
+		cfg.Provider = "azure-dynamic-sessions"
+	} else {
+		cfg.Provider = "azure"
+	}
+	return nil
+}
+func (p testAzureProvider) ApplyFlags(cfg *Config, fs *flag.FlagSet, values any) error {
+	backendExplicit := fs != nil && flagWasSet(fs, "azure-backend")
+	if !ProviderSelectionIsAuthoritativeRoute(*cfg) || backendExplicit {
+		if err := p.RouteConfig(cfg, fs, values); err != nil {
+			return err
+		}
+	}
+	if cfg.Provider != p.Spec().Name {
+		return nil
+	}
+	flags, _ := values.(testAzureFlagValues)
+	if fs != nil && flagWasSet(fs, "azure-snapshot-sku") && flags.SnapshotSKU != nil {
+		sku, err := NormalizeAzureSnapshotSKU(*flags.SnapshotSKU)
+		if err != nil {
+			return err
+		}
+		cfg.Azure.SnapshotSKU = sku
+	}
+	return nil
+}
+func (testAzureProvider) ServerTypeForConfig(cfg Config) string {
+	candidates := AzureVMSizeCandidatesForConfig(cfg)
+	if len(candidates) == 0 {
+		return ""
+	}
+	return candidates[0]
+}
+func (p testAzureProvider) Configure(cfg Config, rt Runtime) (Backend, error) {
+	return testSSHBackend{spec: p.Spec()}, nil
+}
+func (testAzureProvider) NativeCheckpointCapability(req NativeCheckpointRequest) (NativeCheckpointCapability, bool) {
+	if req.Config.Coordinator == "" || req.Server.CloudID == "" || firstNonBlank(req.Target.TargetOS, req.Config.TargetOS) != targetLinux {
+		return NativeCheckpointCapability{}, false
+	}
+	if NormalizeCheckpointStrategy(req.Strategy) == checkpointStrategyImage {
+		return NativeCheckpointCapability{
+			Kind:              checkpointKindAzure,
+			CreateUnsupported: "Azure managed images require a stopped/generalized source VM; use --strategy disk-snapshot for active Azure leases",
+		}, true
+	}
+	return NativeCheckpointCapability{Kind: checkpointKindAzureOS}, true
+}
+func (testAzureProvider) ApplyNativeCheckpointForkConfig(req NativeCheckpointForkRequest) error {
+	switch req.Record.Kind {
+	case checkpointKindAzure:
+		req.Config.Azure.Image = firstNonBlank(req.Record.Resource, req.Record.ImageID)
+	case checkpointKindAzureOS:
+		req.Config.Azure.Snapshot = firstNonBlank(req.Record.Resource, req.Record.ImageID)
+	default:
+		return Exit(2, "provider=azure does not support checkpoint kind=%s", req.Record.Kind)
+	}
+	if req.Record.Region != "" {
+		req.Config.Azure.Location = req.Record.Region
+	}
+	if req.AzureOSDiskExplicit {
+		mode, err := NormalizeAzureOSDiskMode(req.AzureOSDisk)
+		if err != nil {
+			return err
+		}
+		req.Config.Azure.OSDisk = mode
+		req.Config.Azure.OSDiskExplicit = true
+	}
+	return nil
+}
+
+type testAzureDynamicSessionsProvider struct{}
+
+func (testAzureDynamicSessionsProvider) Spec() ProviderSpec {
+	return ProviderSpec{
+		Name:        "azure-dynamic-sessions",
+		Family:      "azure",
+		Kind:        ProviderKindDelegatedRun,
+		Targets:     []TargetSpec{{OS: targetLinux}},
+		Features:    FeatureSet{FeatureArchiveSync},
+		Coordinator: CoordinatorNever,
+	}
+}
+func (testAzureDynamicSessionsProvider) RouteConfig(cfg *Config, _ *flag.FlagSet, _ any) error {
+	cfg.Azure.Backend = AzureBackendDynamicSessions
+	return nil
+}
+func (testAzureDynamicSessionsProvider) RegisterFlags(*flag.FlagSet, Config) any {
+	return noProviderFlags{}
+}
+func (testAzureDynamicSessionsProvider) ApplyFlags(*Config, *flag.FlagSet, any) error {
+	return nil
+}
+func (testAzureDynamicSessionsProvider) ServerTypeForConfig(Config) string { return "" }
+func (p testAzureDynamicSessionsProvider) Configure(cfg Config, rt Runtime) (Backend, error) {
+	return testDelegatedBackend{spec: p.Spec()}, nil
+}
+
+type testBlaxelProvider struct{}
+
+func (testBlaxelProvider) Spec() ProviderSpec {
+	return ProviderSpec{
+		Name:        "blaxel",
+		Family:      "blaxel",
+		Kind:        ProviderKindDelegatedRun,
+		Targets:     []TargetSpec{{OS: targetLinux}},
+		Features:    FeatureSet{FeatureArchiveSync, FeatureCleanup},
+		Coordinator: CoordinatorNever,
+	}
+}
+func (testBlaxelProvider) RegisterFlags(*flag.FlagSet, Config) any { return noProviderFlags{} }
+func (testBlaxelProvider) ApplyFlags(*Config, *flag.FlagSet, any) error {
+	return nil
+}
+func (p testBlaxelProvider) Configure(cfg Config, rt Runtime) (Backend, error) {
+	return testDelegatedBackend{spec: p.Spec()}, nil
+}
+
+type testWandbProvider struct{}
+
+func (testWandbProvider) Spec() ProviderSpec {
+	return ProviderSpec{
+		Name:        "wandb",
+		Family:      "wandb",
+		Kind:        ProviderKindDelegatedRun,
+		Targets:     []TargetSpec{{OS: targetLinux}},
+		Features:    FeatureSet{FeatureArchiveSync},
+		Coordinator: CoordinatorNever,
+	}
+}
+func (testWandbProvider) RegisterFlags(*flag.FlagSet, Config) any { return noProviderFlags{} }
+func (testWandbProvider) ApplyFlags(*Config, *flag.FlagSet, any) error {
+	return nil
+}
+func (testWandbProvider) DiagnosticSecrets(Config) []string {
+	return []string{os.Getenv("WANDB_API_KEY")}
+}
+func (p testWandbProvider) Configure(cfg Config, rt Runtime) (Backend, error) {
+	return testDelegatedBackend{spec: p.Spec()}, nil
+}
+func (p testWandbProvider) ConfigureDoctor(Config, Runtime) (DoctorBackend, error) {
+	return testWandbDoctorBackend{testDelegatedBackend: testDelegatedBackend{spec: p.Spec()}}, nil
+}
+
+type testWandbDoctorBackend struct {
+	testDelegatedBackend
+}
+
+func (b testWandbDoctorBackend) Doctor(context.Context, DoctorRequest) (DoctorResult, error) {
+	return DoctorResult{
+		Provider: b.spec.Name,
+		Checks: []DoctorCheck{{
+			Status:  "warning",
+			Check:   "diagnostic",
+			Message: "provider rejected opaque=" + os.Getenv("WANDB_API_KEY") + " region=eu",
+		}},
+	}, nil
+}
+
+type testHetznerProvider struct{}
+
+func (testHetznerProvider) Spec() ProviderSpec {
+	return ProviderSpec{
+		Name:             "hetzner",
+		Kind:             ProviderKindSSHLease,
+		Targets:          []TargetSpec{{OS: targetLinux}},
+		Features:         FeatureSet{FeatureSSH, FeatureCrabboxSync, FeatureCleanup, FeatureDesktop, FeatureBrowser, FeatureCode, FeatureTailscale},
+		Coordinator:      CoordinatorSupported,
+		ClassDisposition: ProviderClassDispositionMapped,
+	}
+}
+func (testHetznerProvider) RegisterFlags(*flag.FlagSet, Config) any { return noProviderFlags{} }
+func (testHetznerProvider) ApplyFlags(*Config, *flag.FlagSet, any) error {
+	return nil
+}
+func (testHetznerProvider) ServerTypeForConfig(cfg Config) string {
+	candidates := HetznerServerTypeCandidatesForConfig(cfg)
+	if len(candidates) == 0 {
+		return ""
+	}
+	return candidates[0]
+}
+func (p testHetznerProvider) Configure(cfg Config, rt Runtime) (Backend, error) {
+	return testHetznerBackend{testSSHBackend{spec: p.Spec()}}, nil
+}
+func (p testHetznerProvider) ConfigureDoctor(Config, Runtime) (DoctorBackend, error) {
+	if _, err := newHetznerClient(); err != nil {
+		return nil, err
+	}
+	return testDoctorDelegatedBackend{testDelegatedBackend{spec: p.Spec()}}, nil
+}
+
+type testHetznerBackend struct {
+	testSSHBackend
+}
+
+func (b testHetznerBackend) Acquire(ctx context.Context, req AcquireRequest) (LeaseTarget, error) {
+	if _, err := newHetznerClient(); err != nil {
+		return LeaseTarget{}, err
+	}
+	return b.testSSHBackend.Acquire(ctx, req)
+}
+
+type testGCPProvider struct{}
+
+func (testGCPProvider) Spec() ProviderSpec {
+	return ProviderSpec{
+		Aliases:          []string{"google", "google-cloud"},
+		Name:             "gcp",
+		Kind:             ProviderKindSSHLease,
+		Targets:          []TargetSpec{{OS: targetLinux}},
+		Features:         FeatureSet{FeatureSSH, FeatureCrabboxSync, FeatureCleanup, FeatureTailscale},
+		Coordinator:      CoordinatorSupported,
+		ClassDisposition: ProviderClassDispositionMapped,
+	}
+}
+func (testGCPProvider) RegisterFlags(*flag.FlagSet, Config) any { return noProviderFlags{} }
+func (testGCPProvider) ApplyFlags(*Config, *flag.FlagSet, any) error {
+	return nil
+}
+func (testGCPProvider) ReadyPoolImageIdentityMatchesLease(req ProviderReadyPoolImageIdentityRequest) bool {
+	image := req.Lease.Image
+	if image == nil || image.SourceID != strings.TrimSpace(image.SourceID) {
+		return false
+	}
+	resource := image.SourceID
+	for _, prefix := range []string{
+		"https://compute.googleapis.com/compute/v1/",
+		"https://www.googleapis.com/compute/v1/",
+	} {
+		resource = strings.TrimPrefix(resource, prefix)
+	}
+	parts := strings.Split(resource, "/")
+	if len(parts) != 5 || parts[0] != "projects" || parts[1] == "" || parts[2] != "global" || parts[4] == "" {
+		return false
+	}
+	collection := parts[3]
+	if (image.Kind == "gcp-image" && collection != "images") ||
+		(image.Kind == "gcp-disk-snapshot" && collection != "snapshots") ||
+		(image.Kind != "gcp-image" && image.Kind != "gcp-disk-snapshot") {
+		return false
+	}
+	return req.Identity.Provider == "gcp" &&
+		req.Lease.Provider == "gcp" &&
+		image.Provider == "gcp" &&
+		req.Lease.Project != "" &&
+		strings.TrimSpace(req.Lease.Project) == req.Lease.Project &&
+		image.ID == req.Identity.ID &&
+		fmt.Sprintf("projects/%s/global/%s", parts[1], collection) == req.Identity.Scope
+}
+func (testGCPProvider) ServerTypeForConfig(cfg Config) string {
+	candidates := GCPMachineTypeCandidatesForConfig(cfg)
+	if len(candidates) == 0 {
+		return ""
+	}
+	return candidates[0]
+}
+func (p testGCPProvider) Configure(cfg Config, rt Runtime) (Backend, error) {
+	return testSSHBackend{spec: p.Spec()}, nil
+}
+func (testGCPProvider) NativeCheckpointCapability(req NativeCheckpointRequest) (NativeCheckpointCapability, bool) {
+	if req.Config.Coordinator == "" || req.Server.CloudID == "" || firstNonBlank(req.Target.TargetOS, req.Config.TargetOS) != targetLinux {
+		return NativeCheckpointCapability{}, false
+	}
+	if NormalizeCheckpointStrategy(req.Strategy) == checkpointStrategyImage {
+		return NativeCheckpointCapability{Kind: checkpointKindGCP}, true
+	}
+	return NativeCheckpointCapability{Kind: checkpointKindGCPDisk}, true
+}
+func (testGCPProvider) ApplyNativeCheckpointForkConfig(req NativeCheckpointForkRequest) error {
+	switch req.Record.Kind {
+	case checkpointKindGCP:
+		req.Config.GCP.MachineImage = firstNonBlank(req.Record.Resource, req.Record.ImageID)
+	case checkpointKindGCPDisk:
+		req.Config.GCP.Snapshot = firstNonBlank(req.Record.Resource, req.Record.ImageID)
+	default:
+		return Exit(2, "provider=gcp does not support checkpoint kind=%s", req.Record.Kind)
+	}
+	if req.Record.Region != "" {
+		req.Config.GCP.Zone = req.Record.Region
+	}
+	if req.Record.Project != "" {
+		req.Config.GCP.Project = req.Record.Project
+		req.Config.GCP.projectExplicit = true
+	}
+	return nil
+}
+
+type testAWSProvider struct{}
+
+func (testAWSProvider) SupportsResourceRequirements(cfg Config) bool {
+	return cfg.TargetOS == targetLinux && (cfg.Architecture == "" || cfg.Architecture == ArchitectureAMD64 || cfg.Architecture == ArchitectureARM64)
+}
+
+var testAWSBackendOverride SSHLeaseBackend
+
+func (testAWSProvider) Spec() ProviderSpec {
+	return ProviderSpec{
+		Name: "aws",
+		Kind: ProviderKindSSHLease,
+		Targets: []TargetSpec{
+			{OS: targetLinux},
+			{OS: targetWindows, WindowsMode: windowsModeNormal},
+			{OS: targetWindows, WindowsMode: windowsModeWSL2},
+			{OS: targetMacOS},
+		},
+		Features:         FeatureSet{FeatureSSH, FeatureCrabboxSync, FeatureCleanup, FeatureDesktop, FeatureBrowser, FeatureCode, FeatureRunSession, FeatureTailscale},
+		Coordinator:      CoordinatorSupported,
+		ClassDisposition: ProviderClassDispositionMapped,
+	}
+}
+func (testAWSProvider) RegisterFlags(*flag.FlagSet, Config) any { return noProviderFlags{} }
+func (testAWSProvider) ApplyFlags(*Config, *flag.FlagSet, any) error {
+	return nil
+}
+func (testAWSProvider) ReadyPoolImageIdentityMatchesLease(req ProviderReadyPoolImageIdentityRequest) bool {
+	image := req.Lease.Image
+	return req.Identity.Provider == "aws" &&
+		req.Lease.Provider == "aws" &&
+		image != nil &&
+		image.Provider == "aws" &&
+		image.Kind == "aws-ami" &&
+		image.ID == req.Identity.ID &&
+		image.Region == req.Identity.Scope &&
+		req.Lease.Region == req.Identity.Scope
+}
+func (testAWSProvider) ConfigureSSHTarget(target *SSHTarget, readyCommand string) {
+	if target.TargetOS == targetLinux {
+		target.ReadyCheck = "timeout 20m cloud-init status --wait >/tmp/crabbox-cloud-init.log 2>&1 && " + readyCommand
+	}
+}
+func (testAWSProvider) ServerTypeForConfig(cfg Config) string {
+	candidates := awsInstanceTypeCandidatesForConfig(cfg)
+	if len(candidates) == 0 {
+		return ""
+	}
+	return candidates[0]
+}
+func (p testAWSProvider) Configure(cfg Config, rt Runtime) (Backend, error) {
+	if testAWSBackendOverride != nil {
+		return testAWSBackendOverride, nil
+	}
+	return testSSHBackend{spec: p.Spec()}, nil
+}
+func (testAWSProvider) NativeCheckpointCapability(req NativeCheckpointRequest) (NativeCheckpointCapability, bool) {
+	if req.Server.CloudID == "" {
+		return NativeCheckpointCapability{}, false
+	}
+	targetOS := firstNonBlank(req.Target.TargetOS, req.Config.TargetOS)
+	strategy := NormalizeCheckpointStrategy(req.Strategy)
+	if isWindowsNativeTarget(req.Target) {
+		if req.StrategyExplicit && strategy != checkpointStrategyImage {
+			return NativeCheckpointCapability{}, false
+		}
+		return NativeCheckpointCapability{
+			Kind:   checkpointKindAWSAMI,
+			Direct: req.Config.Coordinator == "",
+		}, true
+	}
+	if targetOS != targetLinux && targetOS != targetMacOS {
+		return NativeCheckpointCapability{}, false
+	}
+	if req.Config.Coordinator == "" {
+		if targetOS != targetMacOS && strategy != checkpointStrategyImage {
+			return NativeCheckpointCapability{}, false
+		}
+		return NativeCheckpointCapability{Kind: checkpointKindAWSAMI, Direct: true}, true
+	}
+	if targetOS == targetMacOS || strategy == checkpointStrategyImage {
+		return NativeCheckpointCapability{Kind: checkpointKindAWSAMI}, true
+	}
+	return NativeCheckpointCapability{Kind: checkpointKindAWSEBS}, true
+}
+func (testAWSProvider) ApplyNativeCheckpointForkConfig(req NativeCheckpointForkRequest) error {
+	switch req.Record.Kind {
+	case checkpointKindAWSAMI:
+		req.Config.AWSAMI = req.Record.ImageID
+	case checkpointKindAWSEBS:
+		req.Config.AWSSnapshot = req.Record.ImageID
+	default:
+		return Exit(2, "provider=aws does not support checkpoint kind=%s", req.Record.Kind)
+	}
+	if req.Record.Region != "" {
+		req.Config.AWSRegion = req.Record.Region
+	}
+	if req.Config.TargetOS == targetMacOS {
+		if req.Record.Direct && req.Record.HostID != "" {
+			req.Config.HostID = req.Record.HostID
+			req.Config.AWSMacHostID = req.Record.HostID
+		}
+		if !req.MarketExplicit {
+			req.Config.Capacity.Market = "on-demand"
+		}
+		normalizeTargetConfig(req.Config)
+	}
+	return nil
+}
+
+type testParallelsProvider struct{}
+
+func (testParallelsProvider) Spec() ProviderSpec {
+	return ProviderSpec{
+		Name: "parallels",
+		Kind: ProviderKindSSHLease,
+		Targets: []TargetSpec{
+			{OS: targetLinux},
+			{OS: targetMacOS},
+			{OS: targetWindows, WindowsMode: windowsModeNormal},
+			{OS: targetWindows, WindowsMode: windowsModeWSL2},
+		},
+		Features:    FeatureSet{FeatureSSH, FeatureCrabboxSync, FeatureCleanup, FeatureDesktop, FeatureBrowser, FeatureCode, FeatureCheckpoint, FeatureFork, FeatureRestore, FeatureSnapshot},
+		Coordinator: CoordinatorNever,
+	}
+}
+func (testParallelsProvider) RegisterFlags(*flag.FlagSet, Config) any { return noProviderFlags{} }
+func (testParallelsProvider) ApplyFlags(*Config, *flag.FlagSet, any) error {
+	return nil
+}
+func (p testParallelsProvider) Configure(cfg Config, rt Runtime) (Backend, error) {
+	return testSSHBackend{spec: p.Spec()}, nil
+}
+func (testParallelsProvider) NativeCheckpointCapability(req NativeCheckpointRequest) (NativeCheckpointCapability, bool) {
+	if req.Server.CloudID == "" || NormalizeCheckpointStrategy(req.Strategy) == checkpointStrategyImage {
+		return NativeCheckpointCapability{}, false
+	}
+	return NativeCheckpointCapability{Kind: checkpointKindParallels, Direct: true}, true
+}
+func (testParallelsProvider) ApplyNativeCheckpointForkConfig(req NativeCheckpointForkRequest) error {
+	if req.Record.Kind != checkpointKindParallels {
+		return Exit(2, "provider=parallels does not support checkpoint kind=%s", req.Record.Kind)
+	}
+	req.Config.Provider = "parallels"
+	req.Config.Coordinator = ""
+	req.Config.CoordToken = ""
+	req.Config.Parallels.SourceID = req.Record.Resource
+	req.Config.Parallels.SourceSnapshotID = req.Record.ImageID
+	ApplyParallelsHostRefConfig(req.Config, req.Record.Region)
+	return nil
+}
+
+type testFirecrackerProvider struct{}
+
+type testIncusProvider struct{}
+
+func (testFirecrackerProvider) Spec() ProviderSpec {
+	return ProviderSpec{
+		Name:        "firecracker",
+		Family:      "firecracker",
+		Kind:        ProviderKindSSHLease,
+		Targets:     []TargetSpec{{OS: targetLinux}},
+		Features:    FeatureSet{FeatureSSH, FeatureCrabboxSync, FeatureCleanup},
+		Coordinator: CoordinatorNever,
+	}
+}
+func (testFirecrackerProvider) RegisterFlags(*flag.FlagSet, Config) any { return noProviderFlags{} }
+func (testFirecrackerProvider) ApplyFlags(*Config, *flag.FlagSet, any) error {
+	return nil
+}
+func (p testFirecrackerProvider) Configure(cfg Config, rt Runtime) (Backend, error) {
+	return testSSHBackend{spec: p.Spec()}, nil
+}
+
+func (testIncusProvider) Spec() ProviderSpec {
+	return ProviderSpec{
+		Name:        "incus",
+		Family:      "local-vm",
+		Kind:        ProviderKindSSHLease,
+		Targets:     []TargetSpec{{OS: targetLinux}},
+		Features:    FeatureSet{FeatureSSH, FeatureCrabboxSync, FeatureCleanup},
+		Coordinator: CoordinatorNever,
+	}
+}
+func (testIncusProvider) RegisterFlags(fs *flag.FlagSet, defaults Config) any {
+	return testIncusFlagValues{
+		InstanceType:    fs.String("incus-instance-type", defaults.Incus.InstanceType, "Incus instance type"),
+		Image:           fs.String("incus-image", defaults.Incus.Image, "Incus image"),
+		User:            fs.String("incus-user", defaults.Incus.User, "Incus SSH user"),
+		WorkRoot:        fs.String("incus-work-root", defaults.Incus.WorkRoot, "Incus work root"),
+		ProxyListenPort: fs.String("incus-proxy-listen-port", defaults.Incus.ProxyListenPort, "Incus proxy listen port"),
+	}
+}
+func (testIncusProvider) ApplyFlags(cfg *Config, fs *flag.FlagSet, values any) error {
+	v, ok := values.(testIncusFlagValues)
+	if !ok {
+		return nil
+	}
+	if flagWasSet(fs, "incus-instance-type") {
+		switch strings.ToLower(strings.TrimSpace(*v.InstanceType)) {
+		case "vm", "virtual-machine", "virtual_machine":
+			cfg.Incus.InstanceType = "virtual-machine"
+		default:
+			cfg.Incus.InstanceType = strings.ToLower(strings.TrimSpace(*v.InstanceType))
+		}
+		cfg.ServerType = incusServerTypeForConfig(*cfg)
+	}
+	if flagWasSet(fs, "incus-image") {
+		cfg.Incus.Image = *v.Image
+		cfg.ServerType = incusServerTypeForConfig(*cfg)
+	}
+	if flagWasSet(fs, "incus-user") {
+		cfg.Incus.User = *v.User
+		cfg.SSHUser = *v.User
+	}
+	if flagWasSet(fs, "incus-work-root") {
+		cfg.Incus.WorkRoot = *v.WorkRoot
+		cfg.WorkRoot = *v.WorkRoot
+	}
+	if flagWasSet(fs, "incus-proxy-listen-port") {
+		cfg.Incus.ProxyListenPort = *v.ProxyListenPort
+		cfg.SSHPort = blank(*v.ProxyListenPort, cfg.SSHPort)
+	}
+	return nil
+}
+func (p testIncusProvider) Configure(cfg Config, rt Runtime) (Backend, error) {
+	return testSSHBackend{spec: p.Spec()}, nil
+}
+
+type testIncusFlagValues struct {
+	InstanceType    *string
+	Image           *string
+	User            *string
+	WorkRoot        *string
+	ProxyListenPort *string
+}
+
+type testXCPNgProvider struct{}
+
+func (testXCPNgProvider) Spec() ProviderSpec {
+	return ProviderSpec{
+		Name:        "xcp-ng",
+		Family:      "xcp-ng",
+		Kind:        ProviderKindSSHLease,
+		Targets:     []TargetSpec{{OS: targetLinux}},
+		Features:    FeatureSet{FeatureSSH, FeatureCrabboxSync, FeatureCleanup},
+		Coordinator: CoordinatorNever,
+	}
+}
+func (testXCPNgProvider) RegisterFlags(fs *flag.FlagSet, defaults Config) any {
+	return testXCPNgFlagValues{
+		APIURL:       fs.String("xcp-ng-api-url", defaults.XCPNg.APIURL, "XCP-ng API URL"),
+		Username:     fs.String("xcp-ng-username", defaults.XCPNg.Username, "XCP-ng API username"),
+		Template:     fs.String("xcp-ng-template", defaults.XCPNg.Template, "XCP-ng template name"),
+		TemplateUUID: fs.String("xcp-ng-template-uuid", defaults.XCPNg.TemplateUUID, "XCP-ng template UUID"),
+		SR:           fs.String("xcp-ng-sr", defaults.XCPNg.SR, "XCP-ng storage repository name"),
+		SRUUID:       fs.String("xcp-ng-sr-uuid", defaults.XCPNg.SRUUID, "XCP-ng storage repository UUID"),
+		Network:      fs.String("xcp-ng-network", defaults.XCPNg.Network, "XCP-ng network name"),
+		NetworkUUID:  fs.String("xcp-ng-network-uuid", defaults.XCPNg.NetworkUUID, "XCP-ng network UUID"),
+		Host:         fs.String("xcp-ng-host", defaults.XCPNg.Host, "XCP-ng host"),
+		User:         fs.String("xcp-ng-user", defaults.XCPNg.User, "XCP-ng VM user"),
+		WorkRoot:     fs.String("xcp-ng-work-root", defaults.XCPNg.WorkRoot, "XCP-ng VM work root"),
+		InsecureTLS:  fs.Bool("xcp-ng-insecure-tls", defaults.XCPNg.InsecureTLS, "allow self-signed XCP-ng TLS certificates"),
+	}
+}
+func (testXCPNgProvider) ApplyFlags(cfg *Config, fs *flag.FlagSet, values any) error {
+	v, ok := values.(testXCPNgFlagValues)
+	if !ok {
+		return nil
+	}
+	if flagWasSet(fs, "xcp-ng-api-url") {
+		cfg.XCPNg.APIURL = *v.APIURL
+	}
+	if flagWasSet(fs, "xcp-ng-username") {
+		cfg.XCPNg.Username = *v.Username
+	}
+	if flagWasSet(fs, "xcp-ng-template") {
+		cfg.XCPNg.Template = *v.Template
+		cfg.ServerType = xcpNgTestServerTypeForConfig(*cfg)
+	}
+	if flagWasSet(fs, "xcp-ng-template-uuid") {
+		cfg.XCPNg.TemplateUUID = *v.TemplateUUID
+		cfg.ServerType = xcpNgTestServerTypeForConfig(*cfg)
+	}
+	if flagWasSet(fs, "xcp-ng-sr") {
+		cfg.XCPNg.SR = *v.SR
+	}
+	if flagWasSet(fs, "xcp-ng-sr-uuid") {
+		cfg.XCPNg.SRUUID = *v.SRUUID
+	}
+	if flagWasSet(fs, "xcp-ng-network") {
+		cfg.XCPNg.Network = *v.Network
+	}
+	if flagWasSet(fs, "xcp-ng-network-uuid") {
+		cfg.XCPNg.NetworkUUID = *v.NetworkUUID
+	}
+	if flagWasSet(fs, "xcp-ng-host") {
+		cfg.XCPNg.Host = *v.Host
+	}
+	if flagWasSet(fs, "xcp-ng-user") {
+		cfg.XCPNg.User = *v.User
+		cfg.SSHUser = *v.User
+	}
+	if flagWasSet(fs, "xcp-ng-work-root") {
+		cfg.XCPNg.WorkRoot = *v.WorkRoot
+		cfg.WorkRoot = *v.WorkRoot
+	}
+	if flagWasSet(fs, "xcp-ng-insecure-tls") {
+		cfg.XCPNg.InsecureTLS = *v.InsecureTLS
+	}
+	return nil
+}
+func (testXCPNgProvider) ServerTypeForConfig(cfg Config) string {
+	return xcpNgTestServerTypeForConfig(cfg)
+}
+func (p testXCPNgProvider) Configure(cfg Config, rt Runtime) (Backend, error) {
+	return testSSHBackend{spec: p.Spec()}, nil
+}
+
+type testXCPNgFlagValues struct {
+	APIURL       *string
+	Username     *string
+	Template     *string
+	TemplateUUID *string
+	SR           *string
+	SRUUID       *string
+	Network      *string
+	NetworkUUID  *string
+	Host         *string
+	User         *string
+	WorkRoot     *string
+	InsecureTLS  *bool
+}
+
+func xcpNgTestServerTypeForConfig(cfg Config) string {
+	if cfg.XCPNg.TemplateUUID != "" {
+		return "template-" + cfg.XCPNg.TemplateUUID
+	}
+	if cfg.XCPNg.Template != "" {
+		return "template-" + NormalizeLeaseSlug(cfg.XCPNg.Template)
+	}
+	return "template"
+}
+
+type testStaticSSHProvider struct{}
+
+func (testStaticSSHProvider) Spec() ProviderSpec {
+	return ProviderSpec{
+		Aliases: []string{"static", "static-ssh"},
+		Name:    staticProvider,
+		Kind:    ProviderKindSSHLease,
+		Targets: []TargetSpec{
+			{OS: targetLinux},
+			{OS: targetWindows, WindowsMode: windowsModeNormal},
+			{OS: targetWindows, WindowsMode: windowsModeWSL2},
+			{OS: targetMacOS},
+		},
+		Features:    FeatureSet{FeatureSSH, FeatureCrabboxSync, FeatureDesktop, FeatureBrowser, FeatureCode},
+		Coordinator: CoordinatorNever,
+	}
+}
+func (testStaticSSHProvider) RegisterFlags(*flag.FlagSet, Config) any { return noProviderFlags{} }
+func (testStaticSSHProvider) ApplyFlags(*Config, *flag.FlagSet, any) error {
+	return nil
+}
+func (p testStaticSSHProvider) Configure(cfg Config, rt Runtime) (Backend, error) {
+	return testStaticSSHBackend{testSSHBackend: testSSHBackend{spec: p.Spec()}, cfg: cfg}, nil
+}
+
+type testStaticSSHBackend struct {
+	testSSHBackend
+	cfg Config
+}
+
+func (b testStaticSSHBackend) Acquire(context.Context, AcquireRequest) (LeaseTarget, error) {
+	server, target, leaseID, err := staticLease(b.cfg)
+	if err != nil {
+		return LeaseTarget{}, err
+	}
+	return LeaseTarget{Server: server, SSH: target, LeaseID: leaseID}, nil
+}
+
+func (b testStaticSSHBackend) Resolve(context.Context, ResolveRequest) (LeaseTarget, error) {
+	return b.Acquire(context.Background(), AcquireRequest{})
+}
+
+type testRunPodProvider struct{}
+
+func (testRunPodProvider) Spec() ProviderSpec {
+	return ProviderSpec{
+		Name:        "runpod",
+		Kind:        ProviderKindSSHLease,
+		Targets:     []TargetSpec{{OS: targetLinux}},
+		Features:    FeatureSet{FeatureSSH, FeatureCrabboxSync},
+		Coordinator: CoordinatorNever,
+	}
+}
+func (testRunPodProvider) RegisterFlags(*flag.FlagSet, Config) any { return noProviderFlags{} }
+func (testRunPodProvider) ApplyFlags(*Config, *flag.FlagSet, any) error {
+	return nil
+}
+func (p testRunPodProvider) Configure(cfg Config, rt Runtime) (Backend, error) {
+	return testSSHBackend{spec: p.Spec()}, nil
+}
+
+type testBlacksmithProvider struct{}
+
+func (testBlacksmithProvider) Spec() ProviderSpec {
+	return ProviderSpec{
+		Aliases:     []string{"blacksmith"},
+		Name:        "blacksmith-testbox",
+		Kind:        ProviderKindDelegatedRun,
+		Targets:     []TargetSpec{{OS: targetLinux}},
+		Features:    FeatureSet{FeatureCacheVolume, FeatureRunProof, FeatureRunSession, FeatureRunArtifacts},
+		Coordinator: CoordinatorNever,
+	}
+}
+
+type testBlacksmithFlagValues struct {
+	Org      *string
+	Workflow *string
+	Job      *string
+	Ref      *string
+}
+
+func (testBlacksmithProvider) RegisterFlags(fs *flag.FlagSet, defaults Config) any {
+	return testBlacksmithFlagValues{
+		Org:      fs.String("blacksmith-org", defaults.Blacksmith.Org, "Blacksmith organization"),
+		Workflow: fs.String("blacksmith-workflow", defaults.Blacksmith.Workflow, "Blacksmith Testbox workflow file, name, or id"),
+		Job:      fs.String("blacksmith-job", defaults.Blacksmith.Job, "Blacksmith Testbox workflow job"),
+		Ref:      fs.String("blacksmith-ref", defaults.Blacksmith.Ref, "Blacksmith Testbox git ref"),
+	}
+}
+func (testBlacksmithProvider) ApplyFlags(cfg *Config, fs *flag.FlagSet, values any) error {
+	v, ok := values.(testBlacksmithFlagValues)
+	if !ok {
+		return nil
+	}
+	if flagWasSet(fs, "blacksmith-org") {
+		cfg.Blacksmith.Org = *v.Org
+	}
+	if flagWasSet(fs, "blacksmith-workflow") {
+		cfg.Blacksmith.Workflow = *v.Workflow
+	}
+	if flagWasSet(fs, "blacksmith-job") {
+		cfg.Blacksmith.Job = *v.Job
+	}
+	if flagWasSet(fs, "blacksmith-ref") {
+		cfg.Blacksmith.Ref = *v.Ref
+	}
+	return nil
+}
+func (p testBlacksmithProvider) Configure(cfg Config, rt Runtime) (Backend, error) {
+	return testDelegatedBackend{spec: p.Spec()}, nil
+}
+
+func (testBlacksmithProvider) ValidateRunOptions(req RunRequest) error {
+	if req.NoSync {
+		return Exit(2, "blacksmith-testbox delegates sync; --no-sync is not supported")
+	}
+	return nil
+}
+
+type testDaytonaProvider struct{}
+
+type testNamespaceProvider struct{}
+
+func (testNamespaceProvider) Spec() ProviderSpec {
+	return ProviderSpec{
+		Aliases:          []string{"namespace", "namespace-devboxes"},
+		Name:             "namespace-devbox",
+		Kind:             ProviderKindSSHLease,
+		Targets:          []TargetSpec{{OS: targetLinux}},
+		Features:         FeatureSet{FeatureSSH, FeatureCrabboxSync},
+		Coordinator:      CoordinatorNever,
+		ClassDisposition: ProviderClassDispositionMapped,
+	}
+}
+func (testNamespaceProvider) RegisterFlags(fs *flag.FlagSet, defaults Config) any {
+	return testNamespaceFlagValues{
+		Image:    fs.String("namespace-image", defaults.Namespace.Image, "Namespace Devbox image"),
+		Size:     fs.String("namespace-size", defaults.Namespace.Size, "Namespace Devbox size"),
+		WorkRoot: fs.String("namespace-work-root", defaults.Namespace.WorkRoot, "Namespace Devbox work root"),
+	}
+}
+func (testNamespaceProvider) ApplyFlags(cfg *Config, fs *flag.FlagSet, values any) error {
+	v, ok := values.(testNamespaceFlagValues)
+	if !ok {
+		return nil
+	}
+	if flagWasSet(fs, "namespace-image") {
+		cfg.Namespace.Image = *v.Image
+	}
+	if flagWasSet(fs, "namespace-size") {
+		cfg.Namespace.Size = *v.Size
+	}
+	if flagWasSet(fs, "namespace-work-root") {
+		cfg.Namespace.WorkRoot = *v.WorkRoot
+	}
+	return nil
+}
+func (testNamespaceProvider) ServerTypeForConfig(cfg Config) string {
+	if cfg.Namespace.Size != "" {
+		return strings.ToUpper(strings.TrimSpace(cfg.Namespace.Size))
+	}
+	if cfg.ServerTypeExplicit && cfg.ServerType != "" {
+		return strings.ToUpper(strings.TrimSpace(cfg.ServerType))
+	}
+	if candidates, matched := providerClassCandidatesForConfig(cfg); matched {
+		return candidates[0]
+	}
+	if IsCanonicalProviderClass(cfg.Class) {
+		return ""
+	}
+	if cfg.Class == "" {
+		return "M"
+	}
+	return strings.ToUpper(strings.TrimSpace(cfg.Class))
+}
+func (p testNamespaceProvider) Configure(cfg Config, rt Runtime) (Backend, error) {
+	return testSSHBackend{spec: p.Spec()}, nil
+}
+
+type testNamespaceFlagValues struct {
+	Image    *string
+	Size     *string
+	WorkRoot *string
+}
+
+type testMorphProvider struct{}
+
+func (testMorphProvider) Spec() ProviderSpec {
+	return ProviderSpec{
+		Name:        "morph",
+		Kind:        ProviderKindSSHLease,
+		Targets:     []TargetSpec{{OS: targetLinux}},
+		Features:    FeatureSet{FeatureSSH, FeatureCrabboxSync},
+		Coordinator: CoordinatorNever,
+	}
+}
+
+type testMorphFlagValues struct {
+	APIURL          *string
+	Snapshot        *string
+	WorkRoot        *string
+	DeleteOnRelease *bool
+	WakeOnSSH       *bool
+}
+
+func (testMorphProvider) RegisterFlags(fs *flag.FlagSet, defaults Config) any {
+	return testMorphFlagValues{
+		APIURL:          fs.String("morph-api-url", defaults.Morph.APIURL, "Morph API URL"),
+		Snapshot:        fs.String("morph-snapshot", defaults.Morph.Snapshot, "Morph snapshot"),
+		WorkRoot:        fs.String("morph-work-root", defaults.Morph.WorkRoot, "Morph work root"),
+		DeleteOnRelease: fs.Bool("morph-delete-on-release", defaults.Morph.DeleteOnRelease, "Morph delete on release"),
+		WakeOnSSH:       fs.Bool("morph-wake-on-ssh", defaults.Morph.WakeOnSSH, "Morph wake on ssh"),
+	}
+}
+
+func (testMorphProvider) ApplyFlags(cfg *Config, fs *flag.FlagSet, values any) error {
+	if cfg.Provider == "morph" {
+		if flagWasSet(fs, "class") {
+			return Exit(2, "--class is not supported for provider=morph")
+		}
+		if flagWasSet(fs, "type") {
+			return Exit(2, "--type is not supported for provider=morph; use --morph-snapshot")
+		}
+		if cfg.TargetOS != "" && cfg.TargetOS != targetLinux {
+			return Exit(2, "provider=morph supports target=linux only")
+		}
+	}
+	v, ok := values.(testMorphFlagValues)
+	if !ok {
+		return nil
+	}
+	if flagWasSet(fs, "morph-api-url") {
+		cfg.Morph.APIURL = *v.APIURL
+	}
+	if flagWasSet(fs, "morph-snapshot") {
+		cfg.Morph.Snapshot = *v.Snapshot
+	}
+	if flagWasSet(fs, "morph-work-root") {
+		cfg.Morph.WorkRoot = *v.WorkRoot
+		cfg.WorkRoot = *v.WorkRoot
+	}
+	if flagWasSet(fs, "morph-delete-on-release") {
+		cfg.Morph.DeleteOnRelease = *v.DeleteOnRelease
+	}
+	if flagWasSet(fs, "morph-wake-on-ssh") {
+		cfg.Morph.WakeOnSSH = *v.WakeOnSSH
+	}
+	return nil
+}
+
+func (testMorphProvider) ServerTypeForConfig(cfg Config) string {
+	return firstNonBlank(cfg.Morph.Snapshot, "snapshot")
+}
+
+func (p testMorphProvider) Configure(cfg Config, rt Runtime) (Backend, error) {
+	return testSSHBackend{spec: p.Spec()}, nil
+}
+
+func (testDaytonaProvider) Spec() ProviderSpec {
+	return ProviderSpec{
+		Name:        "daytona",
+		Kind:        ProviderKindSSHLease,
+		Targets:     []TargetSpec{{OS: targetLinux}},
+		Features:    FeatureSet{FeatureSSH, FeatureSSHScriptRun, FeatureCrabboxSync, FeatureArchiveSync},
+		Coordinator: CoordinatorSupported,
+	}
+}
+
+type testDaytonaFlagValues struct {
+	Snapshot *string
+	Target   *string
+	WorkRoot *string
+}
+
+func (testDaytonaProvider) RegisterFlags(fs *flag.FlagSet, defaults Config) any {
+	return testDaytonaFlagValues{
+		Snapshot: fs.String("daytona-snapshot", defaults.Daytona.Snapshot, "Daytona snapshot name"),
+		Target:   fs.String("daytona-target", defaults.Daytona.Target, "Daytona compute target"),
+		WorkRoot: fs.String("daytona-work-root", defaults.Daytona.WorkRoot, "Daytona sandbox work root"),
+	}
+}
+func (testDaytonaProvider) ApplyFlags(cfg *Config, fs *flag.FlagSet, values any) error {
+	if cfg.Provider == "daytona" {
+		if flagWasSet(fs, "type") {
+			return Exit(2, "--type is not supported for provider=daytona")
+		}
+	}
+	v, ok := values.(testDaytonaFlagValues)
+	if !ok {
+		return nil
+	}
+	if flagWasSet(fs, "daytona-snapshot") {
+		cfg.Daytona.Snapshot = *v.Snapshot
+	}
+	if flagWasSet(fs, "daytona-target") {
+		cfg.Daytona.Target = *v.Target
+	}
+	if flagWasSet(fs, "daytona-work-root") {
+		cfg.Daytona.WorkRoot = *v.WorkRoot
+	}
+	return nil
+}
+func (p testDaytonaProvider) Configure(cfg Config, rt Runtime) (Backend, error) {
+	return testDaytonaBackend{testSSHBackend: testSSHBackend{spec: p.Spec()}}, nil
+}
+
+type testIsloProvider struct{}
+
+func (testIsloProvider) Spec() ProviderSpec {
+	return ProviderSpec{
+		Name:                "islo",
+		Kind:                ProviderKindDelegatedRun,
+		Targets:             []TargetSpec{{OS: targetLinux}},
+		Features:            FeatureSet{FeatureSSH, FeatureURLBridge, FeatureRunSession, FeatureTailscale, FeaturePauseResume, FeatureRunDownloads},
+		Coordinator:         CoordinatorNever,
+		TailscaleEgressOnly: true,
+	}
+}
+
+type testIsloFlagValues struct {
+	Image    *string
+	VCPUs    *int
+	MemoryMB *int
+}
+
+func (testIsloProvider) RegisterFlags(fs *flag.FlagSet, defaults Config) any {
+	return testIsloFlagValues{
+		Image:    fs.String("islo-image", defaults.Islo.Image, "Islo sandbox image"),
+		VCPUs:    fs.Int("islo-vcpus", defaults.Islo.VCPUs, "Islo sandbox vCPUs"),
+		MemoryMB: fs.Int("islo-memory-mb", defaults.Islo.MemoryMB, "Islo sandbox memory in MB"),
+	}
+}
+func (testIsloProvider) ApplyFlags(cfg *Config, fs *flag.FlagSet, values any) error {
+	v, ok := values.(testIsloFlagValues)
+	if !ok {
+		return nil
+	}
+	if flagWasSet(fs, "islo-image") {
+		cfg.Islo.Image = *v.Image
+		cfg.isloImageExplicit = true
+	}
+	if flagWasSet(fs, "islo-vcpus") {
+		cfg.Islo.VCPUs = *v.VCPUs
+	}
+	if flagWasSet(fs, "islo-memory-mb") {
+		cfg.Islo.MemoryMB = *v.MemoryMB
+	}
+	return nil
+}
+func (p testIsloProvider) Configure(cfg Config, rt Runtime) (Backend, error) {
+	return testIsloBackend{
+		testDelegatedBackend: testDelegatedBackend{spec: p.Spec()},
+		stderr:               rt.Stderr,
+	}, nil
+}
+
+type testFreestyleProvider struct{}
+
+func (testFreestyleProvider) Spec() ProviderSpec {
+	return ProviderSpec{
+		Name:        "freestyle",
+		Kind:        ProviderKindDelegatedRun,
+		Targets:     []TargetSpec{{OS: targetLinux}},
+		Features:    FeatureSet{FeatureArchiveSync},
+		Coordinator: CoordinatorNever,
+	}
+}
+
+type testFreestyleFlagValues struct {
+	APIURL   *string
+	Workdir  *string
+	VCPUs    *int
+	MemoryGB *int
+}
+
+func (testFreestyleProvider) RegisterFlags(fs *flag.FlagSet, defaults Config) any {
+	return testFreestyleFlagValues{
+		APIURL:   fs.String("freestyle-api-url", defaults.Freestyle.APIURL, "Freestyle API URL"),
+		Workdir:  fs.String("freestyle-workdir", defaults.Freestyle.Workdir, "Freestyle sandbox workdir"),
+		VCPUs:    fs.Int("freestyle-vcpus", defaults.Freestyle.VCPUs, "Freestyle sandbox vCPUs"),
+		MemoryGB: fs.Int("freestyle-memory-gb", defaults.Freestyle.MemoryGB, "Freestyle sandbox memory in GiB"),
+	}
+}
+func (testFreestyleProvider) ApplyFlags(cfg *Config, fs *flag.FlagSet, values any) error {
+	v, ok := values.(testFreestyleFlagValues)
+	if !ok {
+		return nil
+	}
+	if flagWasSet(fs, "freestyle-api-url") {
+		cfg.Freestyle.APIURL = *v.APIURL
+	}
+	if flagWasSet(fs, "freestyle-workdir") {
+		cfg.Freestyle.Workdir = *v.Workdir
+	}
+	if flagWasSet(fs, "freestyle-vcpus") {
+		cfg.Freestyle.VCPUs = *v.VCPUs
+	}
+	if flagWasSet(fs, "freestyle-memory-gb") {
+		cfg.Freestyle.MemoryGB = *v.MemoryGB
+	}
+	return nil
+}
+func (p testFreestyleProvider) Configure(cfg Config, rt Runtime) (Backend, error) {
+	return testDelegatedBackend{spec: p.Spec()}, nil
+}
+
+type testE2BProvider struct{}
+
+func (testE2BProvider) Spec() ProviderSpec {
+	return ProviderSpec{
+		Name:        "e2b",
+		Kind:        ProviderKindDelegatedRun,
+		Targets:     []TargetSpec{{OS: targetLinux}},
+		Features:    FeatureSet{FeatureURLBridge, FeatureRunSession},
+		Coordinator: CoordinatorNever,
+	}
+}
+
+type testE2BFlagValues struct {
+	Template *string
+	Workdir  *string
+}
+
+func (testE2BProvider) RegisterFlags(fs *flag.FlagSet, defaults Config) any {
+	return testE2BFlagValues{
+		Template: fs.String("e2b-template", defaults.E2B.Template, "E2B sandbox template ID"),
+		Workdir:  fs.String("e2b-workdir", defaults.E2B.Workdir, "E2B sandbox workdir"),
+	}
+}
+func (testE2BProvider) ApplyFlags(cfg *Config, fs *flag.FlagSet, values any) error {
+	if cfg.Provider == "e2b" {
+		if flagWasSet(fs, "class") {
+			return Exit(2, "--class is not supported for provider=e2b")
+		}
+		if flagWasSet(fs, "type") {
+			return Exit(2, "--type is not supported for provider=e2b")
+		}
+	}
+	v, ok := values.(testE2BFlagValues)
+	if !ok {
+		return nil
+	}
+	if flagWasSet(fs, "e2b-template") {
+		cfg.E2B.Template = *v.Template
+	}
+	if flagWasSet(fs, "e2b-workdir") {
+		cfg.E2B.Workdir = *v.Workdir
+	}
+	return nil
+}
+func (p testE2BProvider) Configure(cfg Config, rt Runtime) (Backend, error) {
+	return testE2BBackend{testDelegatedBackend{spec: p.Spec()}}, nil
+}
+
+type testE2BBackend struct{ testDelegatedBackend }
+
+func (b testE2BBackend) Run(ctx context.Context, req RunRequest) (RunResult, error) {
+	result, err := b.testDelegatedBackend.Run(ctx, req)
+	if err != nil {
+		return result, err
+	}
+	result.Session = &RunSessionHandle{
+		Provider:       "e2b",
+		LeaseID:        result.LeaseID,
+		Slug:           result.Slug,
+		Kept:           req.Keep,
+		CleanupCommand: "crabbox stop --provider e2b --id " + result.LeaseID,
+	}
+	return result, nil
+}
+
+type testModalProvider struct{}
+
+func (testModalProvider) Spec() ProviderSpec {
+	return ProviderSpec{
+		Name:        "modal",
+		Kind:        ProviderKindDelegatedRun,
+		Targets:     []TargetSpec{{OS: targetLinux}},
+		Features:    FeatureSet{FeatureArchiveSync},
+		Coordinator: CoordinatorNever,
+	}
+}
+
+type testModalFlagValues struct {
+	App     *string
+	Image   *string
+	Workdir *string
+}
+
+func (testModalProvider) RegisterFlags(fs *flag.FlagSet, defaults Config) any {
+	return testModalFlagValues{
+		App:     fs.String("modal-app", defaults.Modal.App, "Modal app name"),
+		Image:   fs.String("modal-image", defaults.Modal.Image, "Modal sandbox image"),
+		Workdir: fs.String("modal-workdir", defaults.Modal.Workdir, "Modal sandbox workdir"),
+	}
+}
+func (testModalProvider) ApplyFlags(cfg *Config, fs *flag.FlagSet, values any) error {
+	if cfg.Provider == "modal" {
+		if flagWasSet(fs, "class") {
+			return Exit(2, "--class is not supported for provider=modal")
+		}
+		if flagWasSet(fs, "type") {
+			return Exit(2, "--type is not supported for provider=modal")
+		}
+	}
+	v, ok := values.(testModalFlagValues)
+	if !ok {
+		return nil
+	}
+	if flagWasSet(fs, "modal-app") {
+		cfg.Modal.App = *v.App
+	}
+	if flagWasSet(fs, "modal-image") {
+		cfg.Modal.Image = *v.Image
+	}
+	if flagWasSet(fs, "modal-workdir") {
+		cfg.Modal.Workdir = *v.Workdir
+	}
+	return nil
+}
+func (p testModalProvider) Configure(cfg Config, rt Runtime) (Backend, error) {
+	return testDelegatedBackend{spec: p.Spec()}, nil
+}
+
+type testCloudflareDynamicWorkersProvider struct{}
+
+type testCloudflareDynamicWorkersFlagValues struct {
+	CPUMs       *int
+	Subrequests *int
+	TimeoutSecs *int
+}
+
+func (testCloudflareDynamicWorkersProvider) Spec() ProviderSpec {
+	return ProviderSpec{
+		Aliases:     []string{"cf-dynamic", "cfdw"},
+		Name:        "cloudflare-dynamic-workers",
+		Kind:        ProviderKindDelegatedRun,
+		Targets:     []TargetSpec{{OS: targetWorkerRuntime}},
+		Features:    FeatureSet{FeatureCleanup, FeatureModuleRun, FeatureRunSession},
+		Coordinator: CoordinatorNever,
+	}
+}
+func (testCloudflareDynamicWorkersProvider) RegisterFlags(fs *flag.FlagSet, defaults Config) any {
+	return testCloudflareDynamicWorkersFlagValues{
+		CPUMs:       fs.Int("cloudflare-dynamic-workers-cpu-ms", defaults.CloudflareDynamicWorkers.CPUMs, ""),
+		Subrequests: fs.Int("cloudflare-dynamic-workers-subrequests", defaults.CloudflareDynamicWorkers.Subrequests, ""),
+		TimeoutSecs: fs.Int("cloudflare-dynamic-workers-timeout-secs", defaults.CloudflareDynamicWorkers.TimeoutSecs, ""),
+	}
+}
+func (testCloudflareDynamicWorkersProvider) ApplyFlags(
+	cfg *Config,
+	fs *flag.FlagSet,
+	values any,
+) error {
+	v, ok := values.(testCloudflareDynamicWorkersFlagValues)
+	if !ok {
+		return nil
+	}
+	if flagWasSet(fs, "cloudflare-dynamic-workers-cpu-ms") {
+		cfg.CloudflareDynamicWorkers.CPUMs = *v.CPUMs
+	}
+	if flagWasSet(fs, "cloudflare-dynamic-workers-subrequests") {
+		cfg.CloudflareDynamicWorkers.Subrequests = *v.Subrequests
+	}
+	if flagWasSet(fs, "cloudflare-dynamic-workers-timeout-secs") {
+		cfg.CloudflareDynamicWorkers.TimeoutSecs = *v.TimeoutSecs
+	}
+	return nil
+}
+func (p testCloudflareDynamicWorkersProvider) Configure(cfg Config, rt Runtime) (Backend, error) {
+	if cfg.TargetOS != "" && cfg.TargetOS != targetWorkerRuntime && cfg.TargetOS != targetLinux {
+		return nil, Exit(2, "%s supports target=worker-runtime only", p.Spec().Name)
+	}
+	return testCloudflareDynamicWorkersBackend{
+		testDelegatedBackend: testDelegatedBackend{spec: p.Spec()},
+	}, nil
+}
+
+type testCloudflareDynamicWorkersBackend struct {
+	testDelegatedBackend
+}
+
+func (testCloudflareDynamicWorkersBackend) Cleanup(context.Context, CleanupRequest) error {
+	return nil
+}
+
+type testAgentSandboxProvider struct{}
+
+func (testAgentSandboxProvider) Spec() ProviderSpec {
+	return ProviderSpec{
+		Name:        "agent-sandbox",
+		Kind:        ProviderKindDelegatedRun,
+		Targets:     []TargetSpec{{OS: targetLinux}},
+		Features:    FeatureSet{FeatureArchiveSync, FeatureCleanup},
+		Coordinator: CoordinatorNever,
+	}
+}
+func (testAgentSandboxProvider) RegisterFlags(fs *flag.FlagSet, defaults Config) any {
+	return struct {
+		Kubeconfig      *string
+		Context         *string
+		Namespace       *string
+		WarmPool        *string
+		Container       *string
+		ExecTimeoutSecs *int
+	}{
+		Kubeconfig:      fs.String("agent-sandbox-kubeconfig", defaults.AgentSandbox.Kubeconfig, ""),
+		Context:         fs.String("agent-sandbox-context", defaults.AgentSandbox.Context, ""),
+		Namespace:       fs.String("agent-sandbox-namespace", defaults.AgentSandbox.Namespace, ""),
+		WarmPool:        fs.String("agent-sandbox-warm-pool", defaults.AgentSandbox.WarmPool, ""),
+		Container:       fs.String("agent-sandbox-container", defaults.AgentSandbox.Container, ""),
+		ExecTimeoutSecs: fs.Int("agent-sandbox-exec-timeout-secs", defaults.AgentSandbox.ExecTimeoutSecs, ""),
+	}
+}
+func (testAgentSandboxProvider) ApplyFlags(cfg *Config, fs *flag.FlagSet, values any) error {
+	v, ok := values.(struct {
+		Kubeconfig      *string
+		Context         *string
+		Namespace       *string
+		WarmPool        *string
+		Container       *string
+		ExecTimeoutSecs *int
+	})
+	if !ok {
+		return nil
+	}
+	if flagWasSet(fs, "agent-sandbox-kubeconfig") {
+		cfg.AgentSandbox.Kubeconfig = expandUserPath(*v.Kubeconfig)
+	}
+	if flagWasSet(fs, "agent-sandbox-context") {
+		cfg.AgentSandbox.Context = *v.Context
+	}
+	if flagWasSet(fs, "agent-sandbox-namespace") {
+		cfg.AgentSandbox.Namespace = *v.Namespace
+	}
+	if flagWasSet(fs, "agent-sandbox-warm-pool") {
+		cfg.AgentSandbox.WarmPool = *v.WarmPool
+	}
+	if flagWasSet(fs, "agent-sandbox-container") {
+		cfg.AgentSandbox.Container = *v.Container
+	}
+	if flagWasSet(fs, "agent-sandbox-exec-timeout-secs") {
+		cfg.AgentSandbox.ExecTimeoutSecs = *v.ExecTimeoutSecs
+	}
+	return nil
+}
+func (p testAgentSandboxProvider) Configure(cfg Config, rt Runtime) (Backend, error) {
+	return testDoctorDelegatedBackend{testDelegatedBackend{spec: p.Spec()}}, nil
+}
+func (p testAgentSandboxProvider) ConfigureDoctor(cfg Config, rt Runtime) (DoctorBackend, error) {
+	backend, err := p.Configure(cfg, rt)
+	if err != nil {
+		return nil, err
+	}
+	return backend.(DoctorBackend), nil
+}
+
+type testSpritesProvider struct{}
+
+func (testSpritesProvider) Spec() ProviderSpec {
+	return ProviderSpec{
+		Name:        "sprites",
+		Kind:        ProviderKindSSHLease,
+		Targets:     []TargetSpec{{OS: targetLinux}},
+		Features:    FeatureSet{FeatureSSH, FeatureCrabboxSync},
+		Coordinator: CoordinatorNever,
+	}
+}
+
+type testSpritesFlagValues struct {
+	APIURL   *string
+	WorkRoot *string
+}
+
+func (testSpritesProvider) RegisterFlags(fs *flag.FlagSet, defaults Config) any {
+	return testSpritesFlagValues{
+		APIURL:   fs.String("sprites-api-url", defaults.Sprites.APIURL, "Sprites API URL"),
+		WorkRoot: fs.String("sprites-work-root", defaults.Sprites.WorkRoot, "Sprites work root"),
+	}
+}
+func (testSpritesProvider) ApplyFlags(cfg *Config, fs *flag.FlagSet, values any) error {
+	if cfg.Provider == "sprites" {
+		if flagWasSet(fs, "class") {
+			return Exit(2, "--class is not supported for provider=sprites")
+		}
+		if flagWasSet(fs, "type") {
+			return Exit(2, "--type is not supported for provider=sprites")
+		}
+	}
+	v, ok := values.(testSpritesFlagValues)
+	if !ok {
+		return nil
+	}
+	if flagWasSet(fs, "sprites-api-url") {
+		cfg.Sprites.APIURL = *v.APIURL
+	}
+	if flagWasSet(fs, "sprites-work-root") {
+		cfg.Sprites.WorkRoot = *v.WorkRoot
+	}
+	return nil
+}
+func (p testSpritesProvider) Configure(cfg Config, rt Runtime) (Backend, error) {
+	return testSSHBackend{spec: p.Spec()}, nil
+}
+
+type testLocalContainerProvider struct{}
+
+func (testLocalContainerProvider) CreationOnlyFlagNames() []string {
+	return []string{"local-container-volume"}
+}
+func (testLocalContainerProvider) Spec() ProviderSpec {
+	return ProviderSpec{
+		Aliases:     []string{"docker", "container", "local-docker"},
+		Name:        "local-container",
+		Kind:        ProviderKindSSHLease,
+		Targets:     []TargetSpec{{OS: targetLinux}},
+		Features:    FeatureSet{FeatureSSH, FeatureCrabboxSync, FeatureCleanup, FeatureDesktop, FeatureBrowser, FeatureCacheVolume, FeatureCheckpoint, FeatureFork, FeatureRunSession},
+		Coordinator: CoordinatorNever,
+
+		ActionsRunnerUnsupported: true,
+	}
+}
+
+type testLocalContainerFlagValues struct {
+	Runtime      *string
+	Image        *string
+	User         *string
+	WorkRoot     *string
+	CPUs         *int
+	Memory       *string
+	Network      *string
+	DockerSocket *bool
+	Volumes      *stringListFlag
+}
+
+func (testLocalContainerProvider) RegisterFlags(fs *flag.FlagSet, defaults Config) any {
+	volumes := stringListFlag(append([]string{}, defaults.LocalContainer.Volumes...))
+	fs.Var(&volumes, "local-container-volume", "container volume")
+	return testLocalContainerFlagValues{
+		Runtime:      fs.String("local-container-runtime", defaults.LocalContainer.Runtime, "Docker-compatible CLI"),
+		Image:        fs.String("local-container-image", defaults.LocalContainer.Image, "container image"),
+		User:         fs.String("local-container-user", defaults.LocalContainer.User, "container SSH user"),
+		WorkRoot:     fs.String("local-container-work-root", defaults.LocalContainer.WorkRoot, "container work root"),
+		CPUs:         fs.Int("local-container-cpus", defaults.LocalContainer.CPUs, "container CPUs"),
+		Memory:       fs.String("local-container-memory", defaults.LocalContainer.Memory, "container memory"),
+		Network:      fs.String("local-container-network", defaults.LocalContainer.Network, "container network"),
+		DockerSocket: fs.Bool("local-container-docker-socket", defaults.LocalContainer.DockerSocket, "container Docker socket"),
+		Volumes:      &volumes,
+	}
+}
+func (testLocalContainerProvider) ApplyFlags(cfg *Config, fs *flag.FlagSet, values any) error {
+	v, ok := values.(testLocalContainerFlagValues)
+	if !ok {
+		return nil
+	}
+	if flagWasSet(fs, "local-container-runtime") {
+		cfg.LocalContainer.Runtime = *v.Runtime
+	}
+	if flagWasSet(fs, "local-container-image") {
+		cfg.LocalContainer.Image = *v.Image
+		cfg.localContainerImageExplicit = true
+	}
+	if flagWasSet(fs, "local-container-user") {
+		cfg.LocalContainer.User = *v.User
+		cfg.SSHUser = *v.User
+	}
+	if flagWasSet(fs, "local-container-work-root") {
+		cfg.LocalContainer.WorkRoot = *v.WorkRoot
+		cfg.WorkRoot = *v.WorkRoot
+	}
+	if flagWasSet(fs, "local-container-cpus") {
+		cfg.LocalContainer.CPUs = *v.CPUs
+	}
+	if flagWasSet(fs, "local-container-memory") {
+		cfg.LocalContainer.Memory = *v.Memory
+	}
+	if flagWasSet(fs, "local-container-network") {
+		cfg.LocalContainer.Network = *v.Network
+	}
+	if flagWasSet(fs, "local-container-docker-socket") {
+		cfg.LocalContainer.DockerSocket = *v.DockerSocket
+	}
+	if v.Volumes != nil && len(*v.Volumes) > 0 {
+		cfg.LocalContainer.Volumes = append([]string(nil), (*v.Volumes)...)
+	}
+	if cfg.Provider == "docker" || cfg.Provider == "container" || cfg.Provider == "local-docker" {
+		cfg.Provider = "local-container"
+	}
+	return nil
+}
+func (p testLocalContainerProvider) Configure(cfg Config, rt Runtime) (Backend, error) {
+	return runEnvProfileTestBackend{spec: p.Spec()}, nil
+}
+func (testLocalContainerProvider) NativeCheckpointCapability(req NativeCheckpointRequest) (NativeCheckpointCapability, bool) {
+	if req.Server.CloudID == "" || req.StrategyExplicit {
+		return NativeCheckpointCapability{}, false
+	}
+	return NativeCheckpointCapability{Kind: checkpointKindDockerCommit, Direct: true}, true
+}
+func (testLocalContainerProvider) ApplyNativeCheckpointForkConfig(req NativeCheckpointForkRequest) error {
+	if req.Record.Kind != checkpointKindDockerCommit {
+		return Exit(2, "provider=local-container does not support checkpoint kind=%s", req.Record.Kind)
+	}
+	req.Config.LocalContainer.Image = req.Record.ImageID
+	req.Config.LocalContainer.Runtime = req.Record.Metadata["runtime"]
+	req.Config.LocalContainer.User = req.Record.Metadata["container_user"]
+	req.Config.LocalContainer.WorkRoot = req.Record.Metadata["container_work_root"]
+	req.Config.SSHUser = req.Config.LocalContainer.User
+	req.Config.WorkRoot = req.Config.LocalContainer.WorkRoot
+	return nil
+}
+func (testLocalContainerProvider) ApplyNativeCheckpointForkFlags(cfg *Config, _ *flag.FlagSet, values any) error {
+	v, ok := values.(testLocalContainerFlagValues)
+	if ok && v.Volumes != nil {
+		cfg.LocalContainer.Volumes = append([]string(nil), (*v.Volumes)...)
+	}
+	return nil
+}
+
+type testAppleVMProvider struct{}
+
+func (testAppleVMProvider) Spec() ProviderSpec {
+	return ProviderSpec{
+		Aliases:     []string{"applevm"},
+		Name:        "apple-vm",
+		Family:      "local-vm",
+		Kind:        ProviderKindSSHLease,
+		Targets:     []TargetSpec{{OS: targetLinux}},
+		Features:    FeatureSet{FeatureSSH, FeatureCrabboxSync, FeatureCleanup},
+		Coordinator: CoordinatorNever,
+	}
+}
+
+type testAppleVMFlagValues struct {
+	HelperPath  *string
+	Image       *string
+	ImageSHA256 *string
+	User        *string
+	WorkRoot    *string
+	CPUs        *int
+	MemoryMiB   *int
+	DiskGiB     *int
+}
+
+func (testAppleVMProvider) RegisterFlags(fs *flag.FlagSet, defaults Config) any {
+	values := testAppleVMFlagValues{
+		HelperPath:  fs.String("apple-vm-helper", defaults.AppleVM.HelperPath, "apple-vm helper"),
+		Image:       fs.String("apple-vm-image", defaults.AppleVM.Image, "apple-vm image"),
+		ImageSHA256: fs.String("apple-vm-image-sha256", defaults.AppleVM.ImageSHA256, "apple-vm image sha256"),
+		User:        fs.String("apple-vm-user", defaults.AppleVM.User, "apple-vm user"),
+		WorkRoot:    fs.String("apple-vm-work-root", defaults.AppleVM.WorkRoot, "apple-vm work root"),
+		CPUs:        fs.Int("apple-vm-cpus", defaults.AppleVM.CPUs, "apple-vm CPUs"),
+		MemoryMiB:   fs.Int("apple-vm-memory", defaults.AppleVM.MemoryMiB, "apple-vm memory MiB"),
+		DiskGiB:     fs.Int("apple-vm-disk", defaults.AppleVM.DiskGiB, "apple-vm disk GiB"),
+	}
+	fs.String("apple-vz-helper", defaults.AppleVM.HelperPath, "deprecated alias for --apple-vm-helper")
+	fs.String("apple-vz-image", defaults.AppleVM.Image, "deprecated alias for --apple-vm-image")
+	fs.String("apple-vz-image-sha256", defaults.AppleVM.ImageSHA256, "deprecated alias for --apple-vm-image-sha256")
+	fs.String("apple-vz-user", defaults.AppleVM.User, "deprecated alias for --apple-vm-user")
+	fs.String("apple-vz-work-root", defaults.AppleVM.WorkRoot, "deprecated alias for --apple-vm-work-root")
+	fs.Int("apple-vz-cpus", defaults.AppleVM.CPUs, "deprecated alias for --apple-vm-cpus")
+	fs.Int("apple-vz-memory", defaults.AppleVM.MemoryMiB, "deprecated alias for --apple-vm-memory")
+	fs.Int("apple-vz-disk", defaults.AppleVM.DiskGiB, "deprecated alias for --apple-vm-disk")
+	MarkFlagDeprecated(fs, "apple-vz-helper", "apple-vm-helper")
+	MarkFlagDeprecated(fs, "apple-vz-image", "apple-vm-image")
+	MarkFlagDeprecated(fs, "apple-vz-image-sha256", "apple-vm-image-sha256")
+	MarkFlagDeprecated(fs, "apple-vz-user", "apple-vm-user")
+	MarkFlagDeprecated(fs, "apple-vz-work-root", "apple-vm-work-root")
+	MarkFlagDeprecated(fs, "apple-vz-cpus", "apple-vm-cpus")
+	MarkFlagDeprecated(fs, "apple-vz-memory", "apple-vm-memory")
+	MarkFlagDeprecated(fs, "apple-vz-disk", "apple-vm-disk")
+	return values
+}
+func (testAppleVMProvider) ApplyFlags(cfg *Config, fs *flag.FlagSet, values any) error {
+	v, ok := values.(testAppleVMFlagValues)
+	if !ok {
+		return nil
+	}
+	if flagWasSet(fs, "apple-vm-helper") {
+		cfg.AppleVM.HelperPath = *v.HelperPath
+	}
+	if flagWasSet(fs, "apple-vm-image") {
+		cfg.AppleVM.Image = *v.Image
+		cfg.AppleVM.ImageSHA256 = ""
+		cfg.appleVMImageExplicit = true
+	}
+	if flagWasSet(fs, "apple-vm-image-sha256") {
+		cfg.AppleVM.ImageSHA256 = *v.ImageSHA256
+	}
+	if flagWasSet(fs, "apple-vm-user") {
+		cfg.AppleVM.User = *v.User
+		cfg.SSHUser = *v.User
+	}
+	if flagWasSet(fs, "apple-vm-work-root") {
+		cfg.AppleVM.WorkRoot = *v.WorkRoot
+		cfg.WorkRoot = *v.WorkRoot
+	}
+	if flagWasSet(fs, "apple-vm-cpus") {
+		cfg.AppleVM.CPUs = *v.CPUs
+	}
+	if flagWasSet(fs, "apple-vm-memory") {
+		cfg.AppleVM.MemoryMiB = *v.MemoryMiB
+	}
+	if flagWasSet(fs, "apple-vm-disk") {
+		cfg.AppleVM.DiskGiB = *v.DiskGiB
+	}
+	return nil
+}
+func (p testAppleVMProvider) Configure(cfg Config, rt Runtime) (Backend, error) {
+	return testSSHBackend{spec: p.Spec()}, nil
+}
+
+type testMultipassProvider struct{}
+
+func (testMultipassProvider) Spec() ProviderSpec {
+	return ProviderSpec{
+		Aliases:     []string{"mp", "canonical-multipass"},
+		Name:        "multipass",
+		Family:      "local-vm",
+		Kind:        ProviderKindSSHLease,
+		Targets:     []TargetSpec{{OS: targetLinux}},
+		Features:    FeatureSet{FeatureSSH, FeatureCrabboxSync, FeatureCleanup, FeatureCacheVolume},
+		Coordinator: CoordinatorNever,
+
+		ActionsRunnerUnsupported: true,
+	}
+}
+
+type testMultipassFlagValues struct {
+	CLIPath       *string
+	Image         *string
+	User          *string
+	WorkRoot      *string
+	CPUs          *int
+	Memory        *string
+	Disk          *string
+	LaunchTimeout *string
+}
+
+func (testMultipassProvider) RegisterFlags(fs *flag.FlagSet, defaults Config) any {
+	return testMultipassFlagValues{
+		CLIPath:       fs.String("multipass-cli", defaults.Multipass.CLIPath, "Multipass CLI"),
+		Image:         fs.String("multipass-image", defaults.Multipass.Image, "Multipass image"),
+		User:          fs.String("multipass-user", defaults.Multipass.User, "Multipass SSH user"),
+		WorkRoot:      fs.String("multipass-work-root", defaults.Multipass.WorkRoot, "Multipass work root"),
+		CPUs:          fs.Int("multipass-cpus", defaults.Multipass.CPUs, "Multipass CPUs"),
+		Memory:        fs.String("multipass-memory", defaults.Multipass.Memory, "Multipass memory"),
+		Disk:          fs.String("multipass-disk", defaults.Multipass.Disk, "Multipass disk"),
+		LaunchTimeout: fs.String("multipass-launch-timeout", defaults.Multipass.LaunchTimeout.String(), "Multipass launch timeout"),
+	}
+}
+func (testMultipassProvider) ApplyFlags(cfg *Config, fs *flag.FlagSet, values any) error {
+	v, ok := values.(testMultipassFlagValues)
+	if !ok {
+		return nil
+	}
+	if flagWasSet(fs, "multipass-cli") {
+		cfg.Multipass.CLIPath = *v.CLIPath
+	}
+	if flagWasSet(fs, "multipass-image") {
+		cfg.Multipass.Image = *v.Image
+		cfg.multipassImageExplicit = true
+	}
+	if flagWasSet(fs, "multipass-user") {
+		cfg.Multipass.User = *v.User
+		cfg.SSHUser = *v.User
+	}
+	if flagWasSet(fs, "multipass-work-root") {
+		cfg.Multipass.WorkRoot = *v.WorkRoot
+		cfg.WorkRoot = *v.WorkRoot
+	}
+	if flagWasSet(fs, "multipass-cpus") {
+		cfg.Multipass.CPUs = *v.CPUs
+	}
+	if flagWasSet(fs, "multipass-memory") {
+		cfg.Multipass.Memory = *v.Memory
+	}
+	if flagWasSet(fs, "multipass-disk") {
+		cfg.Multipass.Disk = *v.Disk
+	}
+	if flagWasSet(fs, "multipass-launch-timeout") {
+		if err := ApplyLeaseDuration(&cfg.Multipass.LaunchTimeout, *v.LaunchTimeout); err != nil {
+			return err
+		}
+	}
+	if cfg.Provider == "mp" || cfg.Provider == "canonical-multipass" {
+		cfg.Provider = "multipass"
+	}
+	return nil
+}
+func (p testMultipassProvider) Configure(cfg Config, rt Runtime) (Backend, error) {
+	return testSSHBackend{spec: p.Spec()}, nil
+}
+
+type testTartProvider struct{}
+
+func (testTartProvider) Spec() ProviderSpec {
+	return ProviderSpec{
+		Aliases:     []string{"local-tart", "macos-vm"},
+		Name:        "tart",
+		Family:      "local-vm",
+		Kind:        ProviderKindSSHLease,
+		Targets:     []TargetSpec{{OS: targetMacOS}},
+		Features:    FeatureSet{FeatureSSH, FeatureCrabboxSync, FeatureCleanup},
+		Coordinator: CoordinatorNever,
+	}
+}
+
+type testTartFlagValues struct {
+	Image  *string
+	CPUs   *int
+	Memory *int
+	Disk   *int
+}
+
+func (testTartProvider) RegisterFlags(fs *flag.FlagSet, defaults Config) any {
+	return testTartFlagValues{
+		Image:  fs.String("tart-image", defaults.Tart.Image, "tart base image"),
+		CPUs:   fs.Int("tart-cpu", defaults.Tart.CPUs, "tart CPUs"),
+		Memory: fs.Int("tart-memory", defaults.Tart.Memory, "tart memory MB"),
+		Disk:   fs.Int("tart-disk", defaults.Tart.Disk, "tart disk GB"),
+	}
+}
+func (testTartProvider) ApplyFlags(cfg *Config, fs *flag.FlagSet, values any) error {
+	v, ok := values.(testTartFlagValues)
+	if !ok {
+		return nil
+	}
+	if flagWasSet(fs, "tart-image") {
+		cfg.Tart.Image = *v.Image
+		cfg.tartImageExplicit = true
+	}
+	if flagWasSet(fs, "tart-cpu") {
+		cfg.Tart.CPUs = *v.CPUs
+	}
+	if flagWasSet(fs, "tart-memory") {
+		cfg.Tart.Memory = *v.Memory
+	}
+	if flagWasSet(fs, "tart-disk") {
+		cfg.Tart.Disk = *v.Disk
+	}
+	if cfg.Provider == "local-tart" || cfg.Provider == "macos-vm" {
+		cfg.Provider = "tart"
+	}
+	return nil
+}
+func (p testTartProvider) Configure(cfg Config, rt Runtime) (Backend, error) {
+	return testSSHBackend{spec: p.Spec()}, nil
+}
+
+type testLumeProvider struct{}
+
+func (testLumeProvider) Spec() ProviderSpec {
+	return ProviderSpec{
+		Aliases:     []string{"local-lume", "lume-macos"},
+		Name:        "lume",
+		Family:      "local-vm",
+		Kind:        ProviderKindSSHLease,
+		Targets:     []TargetSpec{{OS: targetMacOS}},
+		Features:    FeatureSet{FeatureSSH, FeatureCrabboxSync, FeatureCleanup},
+		Coordinator: CoordinatorNever,
+	}
+}
+
+type testLumeFlagValues struct {
+	CLIPath  *string
+	Base     *string
+	Storage  *string
+	User     *string
+	WorkRoot *string
+}
+
+func (testLumeProvider) RegisterFlags(fs *flag.FlagSet, defaults Config) any {
+	return testLumeFlagValues{
+		CLIPath:  fs.String("lume-cli", defaults.Lume.CLIPath, "path to the Lume CLI"),
+		Base:     fs.String("lume-base", defaults.Lume.Base, "stopped Lume VM to clone"),
+		Storage:  fs.String("lume-storage", defaults.Lume.Storage, "Lume storage location"),
+		User:     fs.String("lume-user", defaults.Lume.User, "guest SSH user"),
+		WorkRoot: fs.String("lume-work-root", defaults.Lume.WorkRoot, "guest work root"),
+	}
+}
+func (testLumeProvider) ApplyFlags(cfg *Config, fs *flag.FlagSet, values any) error {
+	v, ok := values.(testLumeFlagValues)
+	if !ok {
+		return nil
+	}
+	if flagWasSet(fs, "lume-cli") {
+		cfg.Lume.CLIPath = *v.CLIPath
+	}
+	if flagWasSet(fs, "lume-base") {
+		cfg.Lume.Base = *v.Base
+	}
+	if flagWasSet(fs, "lume-storage") {
+		cfg.Lume.Storage = *v.Storage
+	}
+	if flagWasSet(fs, "lume-user") {
+		cfg.Lume.User = *v.User
+	}
+	if flagWasSet(fs, "lume-work-root") {
+		cfg.Lume.WorkRoot = *v.WorkRoot
+	}
+	if cfg.Provider == "local-lume" || cfg.Provider == "lume-macos" {
+		cfg.Provider = "lume"
+	}
+	return nil
+}
+func (p testLumeProvider) Configure(cfg Config, rt Runtime) (Backend, error) {
+	return testSSHBackend{spec: p.Spec()}, nil
+}
+
+type testDockerSandboxProvider struct{}
+
+func (testDockerSandboxProvider) Spec() ProviderSpec {
+	return ProviderSpec{
+		Name:        "docker-sandbox",
+		Family:      "docker-sandbox",
+		Kind:        ProviderKindDelegatedRun,
+		Targets:     []TargetSpec{{OS: targetLinux}},
+		Features:    FeatureSet{FeatureRunSession, FeatureMCP},
+		Coordinator: CoordinatorNever,
+	}
+}
+func (testDockerSandboxProvider) RegisterFlags(fs *flag.FlagSet, defaults Config) any {
+	return struct{ CPUs *float64 }{CPUs: fs.Float64("docker-sandbox-cpus", defaults.DockerSandbox.CPUs, "")}
+}
+func (testDockerSandboxProvider) ApplyFlags(cfg *Config, fs *flag.FlagSet, values any) error {
+	if v, ok := values.(struct{ CPUs *float64 }); ok && flagWasSet(fs, "docker-sandbox-cpus") && v.CPUs != nil {
+		cfg.DockerSandbox.CPUs = *v.CPUs
+	}
+	return testDockerSandboxProvider{}.ValidateConfig(*cfg)
+}
+func (testDockerSandboxProvider) ValidateConfig(cfg Config) error {
+	if cfg.DockerSandbox.CPUs != math.Trunc(cfg.DockerSandbox.CPUs) {
+		return Exit(2, "docker-sandbox cpus must be a whole number")
+	}
+	return nil
+}
+func (p testDockerSandboxProvider) Configure(cfg Config, rt Runtime) (Backend, error) {
+	if err := p.ValidateConfig(cfg); err != nil {
+		return nil, err
+	}
+	return testDelegatedBackend{spec: p.Spec(), portsOutput: "127.0.0.1:41000->3000/tcp\n", copyErr: nil}, nil
+}
+
+type testDelegatedBackend struct {
+	spec        ProviderSpec
+	portsOutput string
+	copyErr     error
+}
+
+type testStopReclaimProvider struct{}
+
+func (testStopReclaimProvider) Spec() ProviderSpec {
+	return ProviderSpec{
+		Name:        "stop-reclaim-test",
+		Kind:        ProviderKindDelegatedRun,
+		Targets:     []TargetSpec{{OS: targetLinux}},
+		Coordinator: CoordinatorNever,
+	}
+}
+func (testStopReclaimProvider) RegisterFlags(*flag.FlagSet, Config) any { return nil }
+func (testStopReclaimProvider) ApplyFlags(*Config, *flag.FlagSet, any) error {
+	return nil
+}
+func (p testStopReclaimProvider) Configure(Config, Runtime) (Backend, error) {
+	return testStopReclaimBackend{testDelegatedBackend: testDelegatedBackend{spec: p.Spec()}}, nil
+}
+
+type testStopReclaimBackend struct{ testDelegatedBackend }
+
+var testStopReclaimHook func(StopRequest) error
+
+func (testStopReclaimBackend) ReclaimAndStop(_ context.Context, req StopRequest) error {
+	if testStopReclaimHook != nil {
+		return testStopReclaimHook(req)
+	}
+	return nil
+}
+
+type testIsloBackend struct {
+	testDelegatedBackend
+	stderr io.Writer
+}
+
+func (b testIsloBackend) Run(ctx context.Context, req RunRequest) (RunResult, error) {
+	result, err := b.testDelegatedBackend.Run(ctx, req)
+	if err != nil || !HasDelegatedRunDownloadRequests(req) {
+		return result, err
+	}
+	result.Artifacts, err = MaterializeDelegatedRunDownloads(ctx, b, req, result.LeaseID, b.stderr)
+	return result, err
+}
+
+func (b testIsloBackend) FetchRunFile(_ context.Context, _ DelegatedRunDownloadRequest) ([]byte, error) {
+	return []byte("islo-test-proof"), nil
+}
+
+func (b testIsloBackend) Pause(_ context.Context, req PauseRequest) error {
+	fmt.Fprintf(b.stderr, "paused id=%s\n", req.ID)
+	return nil
+}
+
+func (b testIsloBackend) Resume(_ context.Context, req ResumeRequest) error {
+	fmt.Fprintf(b.stderr, "resumed id=%s\n", req.ID)
+	return nil
+}
+
+type testServiceControlProvider struct{}
+
+func (testServiceControlProvider) Spec() ProviderSpec {
+	return ProviderSpec{
+		Name:        "service-control-test",
+		Family:      "service-control-test",
+		Kind:        ProviderKindServiceControl,
+		Targets:     []TargetSpec{{OS: targetLinux}},
+		Coordinator: CoordinatorNever,
+	}
+}
+func (testServiceControlProvider) RegisterFlags(*flag.FlagSet, Config) any { return nil }
+func (testServiceControlProvider) ApplyFlags(*Config, *flag.FlagSet, any) error {
+	return nil
+}
+func (p testServiceControlProvider) Configure(Config, Runtime) (Backend, error) {
+	return testServiceControlBackend{spec: p.Spec()}, nil
+}
+
+type testServiceControlBackend struct {
+	spec ProviderSpec
+}
+
+func (b testServiceControlBackend) Spec() ProviderSpec { return b.spec }
+
+var testServiceControlStatusHook func(StatusRequest) (StatusView, error)
+
+func (b testServiceControlBackend) Status(_ context.Context, req StatusRequest) (StatusView, error) {
+	if testServiceControlStatusHook != nil {
+		return testServiceControlStatusHook(req)
+	}
+	return StatusView{}, Exit(2, "service-control-test status unavailable")
+}
+
+func (b testDelegatedBackend) Spec() ProviderSpec { return b.spec }
+func (b testDelegatedBackend) Warmup(context.Context, WarmupRequest) error {
+	return nil
+}
+func (b testDelegatedBackend) Run(context.Context, RunRequest) (RunResult, error) {
+	return RunResult{
+		Provider:    b.spec.Name,
+		LeaseID:     "tbx_test",
+		Slug:        "testbox",
+		CommandText: "pnpm test",
+		LogExcerpt:  "delegated test output\nsuite pass",
+	}, nil
+}
+func (b testDelegatedBackend) List(context.Context, ListRequest) ([]LeaseView, error) {
+	return nil, nil
+}
+func (b testDelegatedBackend) Status(context.Context, StatusRequest) (StatusView, error) {
+	return StatusView{}, nil
+}
+func (b testDelegatedBackend) Stop(context.Context, StopRequest) error {
+	return nil
+}
+func (b testDelegatedBackend) Ports(_ context.Context, req PortsRequest) (string, error) {
+	if req.JSON {
+		payload := []map[string]string{{"mapping": "127.0.0.1:41000->3000/tcp"}}
+		data, err := json.Marshal(payload)
+		if err != nil {
+			return "", err
+		}
+		return string(data), nil
+	}
+	return b.portsOutput, nil
+}
+func (b testDelegatedBackend) Copy(context.Context, CopyRequest) error {
+	return b.copyErr
+}
+
+type testDoctorDelegatedBackend struct {
+	testDelegatedBackend
+}
+
+func (b testDoctorDelegatedBackend) Doctor(context.Context, DoctorRequest) (DoctorResult, error) {
+	return DoctorResult{Provider: b.spec.Name, Message: "direct_check=ready"}, nil
+}
+
+type testDaytonaBackend struct {
+	testSSHBackend
+}
+
+func (b testDaytonaBackend) Warmup(context.Context, WarmupRequest) error {
+	return nil
+}
+func (b testDaytonaBackend) Run(context.Context, RunRequest) (RunResult, error) {
+	return RunResult{}, nil
+}
+func (b testDaytonaBackend) Status(context.Context, StatusRequest) (StatusView, error) {
+	return StatusView{}, nil
+}
+func (b testDaytonaBackend) Stop(context.Context, StopRequest) error {
+	return nil
+}
+
+type testSSHBackend struct {
+	spec ProviderSpec
+}
+
+func (b testSSHBackend) Spec() ProviderSpec { return b.spec }
+func (b testSSHBackend) Acquire(context.Context, AcquireRequest) (LeaseTarget, error) {
+	return LeaseTarget{}, nil
+}
+func (b testSSHBackend) Resolve(context.Context, ResolveRequest) (LeaseTarget, error) {
+	return LeaseTarget{}, nil
+}
+func (b testSSHBackend) List(context.Context, ListRequest) ([]LeaseView, error) {
+	return nil, nil
+}
+func (b testSSHBackend) ReleaseLease(context.Context, ReleaseLeaseRequest) error {
+	return nil
+}
+func (b testSSHBackend) Touch(context.Context, TouchRequest) (Server, error) {
+	return Server{}, nil
+}

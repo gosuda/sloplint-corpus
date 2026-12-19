@@ -1,0 +1,1066 @@
+package json
+
+// xmlud.go contains functionality common to the
+// various JSON import mechanisms.
+
+import (
+	"bytes"
+	"context"
+	stdj "encoding/json"
+	"errors"
+	"io"
+	"math"
+	"sort"
+	"strings"
+
+	"github.com/neilotoole/sq/libsq/core/errz"
+	"github.com/neilotoole/sq/libsq/core/ioz/checksum"
+	"github.com/neilotoole/sq/libsq/core/kind"
+	"github.com/neilotoole/sq/libsq/core/lg"
+	"github.com/neilotoole/sq/libsq/core/lg/lga"
+	"github.com/neilotoole/sq/libsq/core/record"
+	"github.com/neilotoole/sq/libsq/core/schema"
+	"github.com/neilotoole/sq/libsq/core/sqlz"
+	"github.com/neilotoole/sq/libsq/core/stringz"
+	"github.com/neilotoole/sq/libsq/driver"
+	"github.com/neilotoole/sq/libsq/files"
+	"github.com/neilotoole/sq/libsq/source"
+)
+
+// ingestJob describes a single ingest job, where the JSON
+// at fromSrc is read via newRdrFn and the resulting records
+// are written to destGrip.
+type ingestJob struct {
+	destGrip driver.Grip
+
+	fromSrc  *source.Source
+	newRdrFn files.NewReaderFunc
+
+	// stmtCache holds the prepared insert statements, keyed by table name
+	// and then by insertion.stmtHash. A statement carries the column kinds
+	// of its table at the time it was prepared, so the statements for a
+	// table are dropped when the table's schema changes.
+	stmtCache map[string]map[string]*driver.StmtExecer
+
+	// sampleSize is the maximum number of values to
+	// sample to determine the kind of an element.
+	sampleSize int
+
+	// flatten specifies that the fields of nested JSON objects are
+	// imported as fields of the single top-level table, with a
+	// scoped column name.
+	//
+	// TODO: flatten should come from src.Options
+	flatten bool
+}
+
+// Close closes the ingestJob. In particular, it closes any cached statements.
+func (jb *ingestJob) Close() error {
+	var err error
+	for tbl := range jb.stmtCache {
+		err = errz.Append(err, jb.dropCachedStmts(tbl))
+	}
+	return err
+}
+
+// dropCachedStmts closes and removes the cached insert statements for tbl.
+// It must be called before the schema of tbl changes, because a cached
+// statement munges values for the column kinds it was prepared with.
+func (jb *ingestJob) dropCachedStmts(tbl string) error {
+	var err error
+	for _, stmt := range jb.stmtCache[tbl] {
+		err = errz.Append(err, stmt.Close())
+	}
+	delete(jb.stmtCache, tbl)
+	return err
+}
+
+// execInsertions performs db INSERT for each of the insertions.
+// The caller must ensure that ingestJob.Close is eventually called.
+func (jb *ingestJob) execInsertions(ctx context.Context, drvr driver.SQLDriver,
+	db sqlz.DB, insertions []*insertion,
+) error {
+	// TODO: Although we cache the insert statements (driver.StmtExecer), this
+	// is still pretty inefficient. We should be able to use driver.BatchInsert.
+	// But that requires interaction with execSchemaDelta, so that we
+	// can create a new BatchInsert instance if the schema changes.
+	// And execSchemaDelta is not yet fully implemented.
+
+	var (
+		execer *driver.StmtExecer
+		ok     bool
+		err    error
+	)
+
+	for _, insert := range insertions {
+		if execer, ok = jb.stmtCache[insert.tbl][insert.stmtHash]; !ok {
+			if execer, err = drvr.PrepareInsertStmt(ctx, db, insert.tbl, insert.cols, 1); err != nil {
+				return err
+			}
+
+			// Note that we don't close the execer here, because we cache it.
+			// It will be closed via ingestJob.Close, or via
+			// ingestJob.dropCachedStmts if the table's schema changes.
+			if jb.stmtCache[insert.tbl] == nil {
+				jb.stmtCache[insert.tbl] = map[string]*driver.StmtExecer{}
+			}
+			jb.stmtCache[insert.tbl][insert.stmtHash] = execer
+		}
+
+		if err = execer.Munge(insert.vals); err != nil {
+			return err
+		}
+
+		if _, err = execer.Exec(ctx, insert.vals...); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+type ingestFunc func(ctx context.Context, job *ingestJob) error
+
+var (
+	_ ingestFunc = ingestJSON
+	_ ingestFunc = ingestJSONA
+	_ ingestFunc = ingestJSONL
+)
+
+// getRecMeta returns record.Meta to use with RecordWriter.Open.
+func getRecMeta(ctx context.Context, grip driver.Grip, tblDef *schema.Table) (record.Meta, error) {
+	db, err := grip.DB(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	colTypes, err := grip.SQLDriver().TableColumnTypes(ctx, db, tblDef.Name, tblDef.ColNames())
+	if err != nil {
+		return nil, err
+	}
+
+	destMeta, _, err := grip.SQLDriver().RecordMeta(ctx, colTypes, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	return destMeta, nil
+}
+
+const (
+	leftBrace    = stdj.Delim('{')
+	rightBrace   = stdj.Delim('}')
+	leftBracket  = stdj.Delim('[')
+	rightBracket = stdj.Delim(']')
+
+	// colScopeSep is used when generating flat column names. Thus
+	// an entity "name.first" becomes "name_first".
+	colScopeSep = "_"
+)
+
+// objectValueSet is the set of values for each of the fields of
+// a top-level JSON object. It is a map of entity to a map
+// of fieldName:fieldValue. For a nested JSON object, the value set
+// may refer to several entities, and thus may decompose into
+// insertions to several tables.
+type objectValueSet map[*entity]map[string]any
+
+// processor process JSON objects.
+type processor struct {
+	root      *entity
+	curSchema *ingestSchema
+
+	// schemaDirtyEntities tracks entities whose structure have been modified.
+	schemaDirtyEntities map[*entity]struct{}
+
+	curObjVals objectValueSet
+
+	colNamesOrdered []string
+
+	unwrittenObjVals []objectValueSet
+	// if flattened is true, the JSON object will be flattened into a single table.
+	flatten bool
+}
+
+func newProcessor(flatten bool) *processor {
+	return &processor{
+		flatten:   flatten,
+		curSchema: nil,
+		root: &entity{
+			name:      source.MonotableName,
+			detectors: map[string]*kind.Detector{},
+			kinds:     map[string]kind.Kind{},
+		},
+		schemaDirtyEntities: map[*entity]struct{}{},
+	}
+}
+
+func (p *processor) markSchemaDirty(e *entity) {
+	p.schemaDirtyEntities[e] = struct{}{}
+}
+
+func (p *processor) markSchemaClean() {
+	for k := range p.schemaDirtyEntities {
+		delete(p.schemaDirtyEntities, k)
+	}
+}
+
+// calcColName calculates the appropriate DB column name from
+// a field. The result is different if p.flatten is true (in which
+// case the column name may have a prefix derived from the entity's
+// parent).
+func (p *processor) calcColName(ent *entity, fieldName string) string {
+	if !p.flatten {
+		return fieldName
+	}
+
+	// Otherwise we namespace the column name.
+	if ent.parent == nil {
+		return fieldName
+	}
+
+	colName := ent.name + colScopeSep + fieldName
+	return p.calcColName(ent.parent, colName)
+}
+
+// buildSchemaFlat currently only builds a flat (single table) schema.
+func (p *processor) buildSchemaFlat() (*ingestSchema, error) {
+	tblDef := &schema.Table{
+		Name: source.MonotableName,
+	}
+
+	var colDefs []*schema.Column
+
+	schma := &ingestSchema{
+		colMungeFns: map[*schema.Column]kind.MungeFunc{},
+		entityTbls:  map[*entity]*schema.Table{},
+		tblDefs:     []*schema.Table{tblDef}, // Single table only because flat
+	}
+
+	visitFn := func(e *entity) error {
+		schma.entityTbls[e] = tblDef
+
+		for _, field := range e.fieldNames {
+			if detector, ok := e.detectors[field]; ok {
+				// If it has a detector, it's a regular field
+				k, mungeFn, err := detector.Detect()
+				if err != nil {
+					return errz.Err(err)
+				}
+
+				colName := p.calcColName(e, field)
+				if curCol := p.curSchemaCol(colName); curCol != nil {
+					// The column already holds values, which are not
+					// inserted again: see kind.WidenKind.
+					if wk := kind.WidenKind(curCol.Kind, k); wk != k {
+						k, mungeFn = wk, nil
+					}
+				}
+
+				if k == kind.Null {
+					k = kind.Text
+				}
+
+				colDef := &schema.Column{
+					Name:  colName,
+					Table: tblDef,
+					Kind:  k,
+				}
+
+				colDefs = append(colDefs, colDef)
+				if mungeFn != nil {
+					schma.colMungeFns[colDef] = mungeFn
+				}
+				continue
+			}
+		}
+
+		return nil
+	}
+
+	err := walkEntity(p.root, visitFn)
+	if err != nil {
+		return nil, err
+	}
+
+	// Add the column names, in the correct order
+	for _, colName := range p.colNamesOrdered {
+		for j := range colDefs {
+			if colDefs[j].Name == colName {
+				tblDef.Cols = append(tblDef.Cols, colDefs[j])
+			}
+		}
+	}
+
+	return schma, nil
+}
+
+// processObject processes the parsed JSON object m. If the structure
+// of the ingestSchema changes due to this object, dirtySchema returns true.
+func (p *processor) processObject(m map[string]any, chunk []byte) (dirtySchema bool, err error) {
+	p.curObjVals = make(objectValueSet)
+	err = p.doAddObject(p.root, m)
+	dirtySchema = len(p.schemaDirtyEntities) > 0
+	if err != nil {
+		return dirtySchema, err
+	}
+
+	p.unwrittenObjVals = append(p.unwrittenObjVals, p.curObjVals)
+
+	p.curObjVals = nil
+	if dirtySchema {
+		err = p.updateColNames(chunk)
+	}
+
+	return dirtySchema, err
+}
+
+func (p *processor) updateColNames(chunk []byte) error {
+	colNames, err := columnOrderFlat(chunk)
+	if err != nil {
+		return err
+	}
+
+	for _, colName := range colNames {
+		if !stringz.InSlice(p.colNamesOrdered, colName) {
+			p.colNamesOrdered = append(p.colNamesOrdered, colName)
+		}
+	}
+
+	return nil
+}
+
+func (p *processor) doAddObject(ent *entity, m map[string]any) error {
+	var err error
+
+	for fieldName, val := range m {
+		switch val := val.(type) {
+		case map[string]any:
+			// time to recurse
+			child := ent.getChild(fieldName)
+			if child == nil {
+				p.markSchemaDirty(ent)
+
+				if !stringz.InSlice(ent.fieldNames, fieldName) {
+					// The field name could already exist (even without
+					// the child existing) if we encountered
+					// the field before but it was nil
+					ent.fieldNames = append(ent.fieldNames, fieldName)
+				}
+
+				child = &entity{
+					name:      fieldName,
+					parent:    ent,
+					detectors: map[string]*kind.Detector{},
+					kinds:     map[string]kind.Kind{},
+				}
+				ent.children = append(ent.children, child)
+			} else if child.isArray {
+				// Child already exists
+				// Safety check
+				return errz.Errorf("JSON entity {%s} previously detected as array, but now detected as object",
+					ent.String())
+			}
+
+			if err = p.doAddObject(child, val); err != nil {
+				return err
+			}
+
+		case []any:
+			if !stringz.InSlice(ent.fieldNames, fieldName) {
+				ent.fieldNames = append(ent.fieldNames, fieldName)
+			}
+		default:
+			// It's a regular value
+			detector, ok := ent.detectors[fieldName]
+			if !ok {
+				p.markSchemaDirty(ent)
+				if stringz.InSlice(ent.fieldNames, fieldName) {
+					return errz.Errorf("JSON field {%s} was previously detected as a nested field (object or array)",
+						fieldName)
+				}
+
+				ent.fieldNames = append(ent.fieldNames, fieldName)
+
+				detector = kind.NewDetector()
+				ent.detectors[fieldName] = detector
+			}
+
+			entVals := p.curObjVals[ent]
+			if entVals == nil {
+				entVals = map[string]any{}
+				p.curObjVals[ent] = entVals
+			}
+
+			colName := p.calcColName(ent, fieldName)
+			entVals[colName] = val
+
+			// A round float such as 1.0 is sampled as an int, both before and
+			// after the column is defined, so that a column doesn't change
+			// kind depending on where in the input such a value appears.
+			sampleVal := maybeFloatToInt(val)
+
+			colDef := p.getColDef(ent, colName)
+			if colDef == nil {
+				if sampleVal != nil {
+					detector.Sample(sampleVal)
+				}
+				continue
+			}
+
+			// REVISIT: We don't need to hold onto the samples after we've detected
+			// the kind, it's just holding onto memory. We should probably nil out
+			// the detector.
+
+			// The column is already defined. Check if the value is allowed.
+			if !p.fieldValAllowed(detector, colDef, sampleVal) {
+				p.markSchemaDirty(ent)
+			}
+		}
+	}
+
+	return nil
+}
+
+// fieldValAllowed samples val with detector, and returns true if the column
+// col keeps its kind (see kind.WidenKind). A Text column is sampled too: it may
+// have been created from a sample of only nulls, which decides nothing.
+//
+// When col keeps its kind and matches detector's detected kind, col's entry in
+// p.curSchema.colMungeFns is updated from detector, so that a narrowed time
+// layout or newly acquired munge func (such as a bool column seeing its first
+// string value) is applied to val and subsequent rows.
+func (p *processor) fieldValAllowed(detector *kind.Detector, col *schema.Column, val any) bool {
+	if val == nil || col == nil {
+		return true
+	}
+
+	detector.Sample(val)
+	k, mungeFn, err := detector.Detect()
+	if err != nil {
+		return false
+	}
+
+	if kind.WidenKind(col.Kind, k) != col.Kind {
+		return false
+	}
+
+	if k == col.Kind && p.curSchema != nil {
+		if mungeFn != nil {
+			p.curSchema.colMungeFns[col] = mungeFn
+		} else {
+			delete(p.curSchema.colMungeFns, col)
+		}
+	}
+
+	return true
+}
+
+// getColDef returns the schema.Column, or nil if not existing.
+func (p *processor) getColDef(ent *entity, colName string) *schema.Column {
+	if p == nil || p.curSchema == nil || p.curSchema.entityTbls == nil {
+		return nil
+	}
+
+	tblDef, ok := p.curSchema.entityTbls[ent]
+	if !ok || tblDef == nil {
+		return nil
+	}
+
+	colDef, err := tblDef.FindCol(colName)
+	if err != nil {
+		return nil
+	}
+
+	return colDef
+}
+
+// buildInsertionsFlat builds a set of DB insertions from the
+// processor's unwrittenObjVals. After a non-error return, unwrittenObjVals
+// is empty.
+func (p *processor) buildInsertionsFlat(schma *ingestSchema) ([]*insertion, error) {
+	if len(schma.tblDefs) != 1 {
+		return nil, errz.Errorf("expected 1 table for flat JSON processing but got %d", len(schma.tblDefs))
+	}
+
+	tblDef := schma.tblDefs[0]
+	var insertions []*insertion
+
+	// Each of unwrittenObjVals is effectively an INSERT row
+	for _, objValSet := range p.unwrittenObjVals {
+		var colNames []string
+		colVals := map[string]any{}
+
+		for ent, fieldVals := range objValSet {
+			// For each entity, we get its values and add them to colVals.
+			for colName, val := range fieldVals {
+				if _, ok := colVals[colName]; ok {
+					return nil, errz.Errorf("column {%s} already exists, but found column with same name in {%s}",
+						colName, ent)
+				}
+
+				colVals[colName] = val
+				colNames = append(colNames, colName)
+			}
+		}
+
+		sort.Strings(colNames)
+		vals := make([]any, len(colNames))
+		for i, colName := range colNames {
+			val, err := mungeColVal(schma, tblDef, colName, colVals[colName])
+			if err != nil {
+				return nil, err
+			}
+			vals[i] = val
+		}
+		insertions = append(insertions, newInsertion(tblDef.Name, colNames, vals))
+	}
+
+	p.unwrittenObjVals = p.unwrittenObjVals[:0]
+
+	return insertions, nil
+}
+
+// curSchemaCol returns the column named colName of the current schema's
+// table, or nil if there is no current schema or no such column.
+func (p *processor) curSchemaCol(colName string) *schema.Column {
+	if p.curSchema == nil {
+		return nil
+	}
+
+	tbl := p.curSchema.getTable(source.MonotableName)
+	if tbl == nil {
+		return nil
+	}
+
+	col, err := tbl.FindCol(colName)
+	if err != nil {
+		return nil
+	}
+	return col
+}
+
+// flushSchemaFlat builds the schema from the objects proc has processed,
+// applies any change to the DB, and inserts the objects not yet written.
+func (jb *ingestJob) flushSchemaFlat(ctx context.Context, drvr driver.SQLDriver, db sqlz.DB,
+	proc *processor,
+) error {
+	newSchema, err := proc.buildSchemaFlat()
+	if err != nil {
+		return err
+	}
+
+	// execSchemaDelta drops the cached insert statements of each altered
+	// table: they don't know that a column's kind changed.
+	if err = jb.execSchemaDelta(ctx, drvr, db, proc.curSchema, newSchema); err != nil {
+		return err
+	}
+
+	// The DB has been updated with the current schema, so we mark it as
+	// clean.
+	proc.markSchemaClean()
+
+	// The processor needs the schema too: it checks each later value against
+	// its column's kind, and dirties the schema if it doesn't fit.
+	proc.curSchema = newSchema
+
+	return jb.insertPendingFlat(ctx, drvr, db, proc)
+}
+
+// insertPendingFlat inserts the objects proc has processed but not yet
+// written.
+func (jb *ingestJob) insertPendingFlat(ctx context.Context, drvr driver.SQLDriver, db sqlz.DB,
+	proc *processor,
+) error {
+	insertions, err := proc.buildInsertionsFlat(proc.curSchema)
+	if err != nil {
+		return err
+	}
+
+	return jb.execInsertions(ctx, drvr, db, insertions)
+}
+
+// mungeColVal applies the munge func (if any) that schma holds for column
+// colName of tblDef to val. A JSON null (nil val) is returned as nil.
+func mungeColVal(schma *ingestSchema, tblDef *schema.Table, colName string, val any) (any, error) {
+	if val == nil {
+		return nil, nil //nolint:nilnil
+	}
+
+	colDef, err := tblDef.FindCol(colName)
+	if err != nil {
+		// No column definition: leave the value alone, and let the insert
+		// report the missing column.
+		return val, nil //nolint:nilerr
+	}
+
+	mungeFn, ok := schma.colMungeFns[colDef]
+	if !ok || mungeFn == nil {
+		return val, nil
+	}
+
+	val, err = mungeFn(val)
+	if err != nil {
+		return nil, errz.Wrapf(err, "JSON field {%s}", colName)
+	}
+	return val, nil
+}
+
+// entity models the structure of a JSON entity, either an object or an array.
+type entity struct {
+	parent *entity
+
+	// detectors holds a kind detector for each non-entity field
+	// of entity. That is, it holds a detector for each string or number
+	// field etc, but not for an object or array field.
+	detectors map[string]*kind.Detector
+
+	// kinds is the sibling of detectors, holding a kind.Kind for each field,
+	// once the detector has detected the kind.
+	kinds map[string]kind.Kind
+
+	name     string
+	children []*entity
+
+	// fieldName holds the names of each field. This includes simple
+	// fields (such as a number or string) and nested types like
+	// object or array.
+	fieldNames []string
+
+	// isArray is true if the entity is an array, false if an object.
+	isArray bool
+}
+
+func (e *entity) String() string {
+	name := e.name
+	if name == "" {
+		name = source.MonotableName
+	}
+
+	parent := e.parent
+	for parent != nil {
+		name = parent.String() + "." + name
+		parent = parent.parent
+	}
+
+	return name
+}
+
+// fqFieldName returns the fully-qualified field name, such
+// as "data.name.first_name".
+func (e *entity) fqFieldName(field string) string { //nolint:unused
+	return e.String() + "." + field
+}
+
+// getChild returns the named child, or nil.
+func (e *entity) getChild(name string) *entity {
+	for _, child := range e.children {
+		if child.name == name {
+			return child
+		}
+	}
+	return nil
+}
+
+func walkEntity(ent *entity, visitFn func(*entity) error) error {
+	err := visitFn(ent)
+	if err != nil {
+		return err
+	}
+
+	for _, child := range ent.children {
+		err = walkEntity(child, visitFn)
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// ingestSchema encapsulates the table definitions that
+// the JSON is ingested to.
+type ingestSchema struct {
+	colMungeFns map[*schema.Column]kind.MungeFunc
+
+	// entityTbls is a mapping of entity to the table in which
+	// the entity's fields will be inserted.
+	entityTbls map[*entity]*schema.Table
+	tblDefs    []*schema.Table
+}
+
+func (s *ingestSchema) getTable(name string) *schema.Table {
+	if s == nil {
+		return nil
+	}
+
+	for _, tbl := range s.tblDefs {
+		if tbl.Name == name {
+			return tbl
+		}
+	}
+	return nil
+}
+
+// execSchemaDelta executes the schema delta between curSchema and newSchema.
+// That is, if curSchema is nil, then newSchema is created in the DB; if
+// newSchema has additional tables or columns, then those are created in the DB.
+// The cached insert statements of each altered table are dropped.
+func (jb *ingestJob) execSchemaDelta(ctx context.Context, drvr driver.SQLDriver, db sqlz.DB,
+	curSchema, newSchema *ingestSchema,
+) error {
+	log := lg.FromContext(ctx)
+	var err error
+
+	if curSchema == nil {
+		for _, tbl := range newSchema.tblDefs {
+			err = drvr.CreateTable(ctx, db, tbl)
+			if err != nil {
+				return err
+			}
+
+			log.Debug("Created table", lga.Table, tbl.Name)
+		}
+		return nil
+	}
+
+	var alterTbls []*schema.Table
+	var createTbls []*schema.Table
+
+	for _, newTbl := range newSchema.tblDefs {
+		oldTbl := curSchema.getTable(newTbl.Name)
+		if oldTbl == nil {
+			createTbls = append(createTbls, newTbl)
+		} else if !oldTbl.Equal(newTbl) {
+			alterTbls = append(alterTbls, newTbl)
+		}
+	}
+
+	for _, wantTbl := range alterTbls {
+		if err = jb.dropCachedStmts(wantTbl.Name); err != nil {
+			return err
+		}
+		oldTbl := curSchema.getTable(wantTbl.Name)
+		if err = execMaybeAlterTable(ctx, drvr, db, oldTbl, wantTbl); err != nil {
+			return err
+		}
+	}
+
+	for _, wantTbl := range createTbls {
+		err = drvr.CreateTable(ctx, db, wantTbl)
+		if err != nil {
+			return err
+		}
+
+		log.Debug("Created table", lga.Table, wantTbl.Name)
+	}
+
+	return nil
+}
+
+func execMaybeAlterTable(ctx context.Context, drvr driver.SQLDriver, db sqlz.DB,
+	oldTbl, newTbl *schema.Table,
+) error {
+	log := lg.FromContext(ctx)
+	if newTbl == nil {
+		return nil
+	}
+	if oldTbl == nil {
+		return drvr.CreateTable(ctx, db, newTbl)
+	}
+
+	if oldTbl.Equal(newTbl) {
+		return nil
+	}
+
+	tblName := newTbl.Name
+
+	var createCols []*schema.Column
+	var wantAlterColNames []string
+	var fromColKinds, wantAlterColKinds []kind.Kind
+
+	for _, newCol := range newTbl.Cols {
+		oldCol, err := oldTbl.FindCol(newCol.Name)
+		if err != nil {
+			createCols = append(createCols, newCol)
+		} else if newCol.Kind != oldCol.Kind {
+			wantAlterColNames = append(wantAlterColNames, newCol.Name)
+			fromColKinds = append(fromColKinds, oldCol.Kind)
+			wantAlterColKinds = append(wantAlterColKinds, newCol.Kind)
+		}
+	}
+
+	if len(wantAlterColNames) > 0 {
+		err := driver.AlterIngestColKinds(ctx, drvr, db, tblName, wantAlterColNames, fromColKinds,
+			wantAlterColKinds)
+		if err != nil {
+			return err
+		}
+	}
+
+	for _, col := range createCols {
+		if err := drvr.AlterTableAddColumn(ctx, db, tblName, col.Name, col.Kind); err != nil {
+			return err
+		}
+		log.Debug("Added column", lga.Table, newTbl.Name, lga.Col, col.Name)
+	}
+
+	return nil
+}
+
+// columnOrderFlat parses the json chunk and returns a slice
+// containing column names, in the order they appear in chunk.
+// Nested fields are flattened, e.g:
+//
+//	{"a":1, "b": {"c":2, "d":3}}  -->  ["a", "b_c", "b_d"]
+func columnOrderFlat(chunk []byte) ([]string, error) {
+	dec := stdj.NewDecoder(bytes.NewReader(chunk))
+
+	var (
+		cols  []string
+		stack []string
+		tok   stdj.Token
+		err   error
+	)
+
+	// Get the opening left-brace
+	_, err = requireDelimToken(dec, leftBrace)
+	if err != nil {
+		return nil, err
+	}
+
+loop:
+	for {
+		// Expect tok to be a field name, or else the terminating right-brace.
+		tok, err = dec.Token()
+		if err != nil {
+			if err == io.EOF { //nolint:errorlint
+				break
+			}
+			return nil, errz.Err(err)
+		}
+
+		switch tok := tok.(type) {
+		case string:
+			// tok is a field name
+			stack = append(stack, tok)
+
+		case stdj.Delim:
+			if tok == rightBrace {
+				if len(stack) == 0 {
+					// This is the terminating right-brace
+					break loop
+				}
+				// Else we've come to the end of an object
+				stack = stack[:len(stack)-1]
+				continue
+			}
+
+		default:
+			return nil, errz.Errorf("expected string field name but got %T: %s", tok, formatToken(tok))
+		}
+
+		// We've consumed the field name above, now let's see what
+		// the next token is
+		tok, err = dec.Token()
+		if err != nil {
+			return nil, errz.Err(err)
+		}
+
+		switch tok := tok.(type) {
+		default:
+			// This next token was a regular old value.
+
+			// The field name is already on the stack. We generate
+			// the column name...
+			cols = append(cols, strings.Join(stack, colScopeSep))
+
+			// And pop the stack.
+			stack = stack[0 : len(stack)-1]
+
+		case stdj.Delim:
+			// The next token was a delimiter.
+
+			if tok == leftBrace {
+				// It's the start of a nested object.
+				// Back to the top of the loop we go, so that
+				// we can descend into the nested object.
+				continue loop
+			}
+
+			if tok == leftBracket {
+				// It's the start of an array.
+				// Note that we don't descend into arrays.
+
+				cols = append(cols, strings.Join(stack, colScopeSep))
+				stack = stack[0 : len(stack)-1]
+
+				err = decoderFindArrayClose(dec)
+				if err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+
+	return cols, nil
+}
+
+// decoderFindArrayClose advances dec until a closing
+// right-bracket ']' is located at the correct nesting level.
+// The most-recently returned decoder token should have been
+// the opening left-bracket '['.
+func decoderFindArrayClose(dec *stdj.Decoder) error {
+	var depth int
+	var tok stdj.Token
+	var err error
+
+	for {
+		tok, err = dec.Token()
+		if err != nil {
+			break
+		}
+
+		if tok == leftBracket {
+			// Nested array
+			depth++
+			continue
+		}
+
+		if tok == rightBracket {
+			if depth == 0 {
+				return nil
+			}
+			depth--
+		}
+	}
+
+	return errz.Err(err)
+}
+
+type insertion struct {
+	// stmtHash is a concatenation of tbl and cols that can
+	// uniquely identify a db insert statement.
+	stmtHash string
+
+	tbl  string
+	cols []string
+	vals []any
+}
+
+// newInsert should always be used to create an insertion, because
+// it initializes insertion.stmtHash.
+func newInsertion(tbl string, cols []string, vals []any) *insertion {
+	return &insertion{
+		stmtHash: checksum.SumAll(tbl, cols...),
+		tbl:      tbl,
+		cols:     cols,
+		vals:     vals,
+	}
+}
+
+// cannotBeJSON returns true if the input cannot be JSON. This is a quick sanity
+// check that returns true if two JSON tokens cannot be decoded from the input.
+func cannotBeJSON(r io.Reader) bool {
+	// Decode some JSON tokens from reader r. A minimum of two tokens are required
+	// to determine if the input is JSON.
+	dec := stdj.NewDecoder(r)
+	if _, err := dec.Token(); err != nil {
+		return true
+	}
+
+	if _, err := dec.Token(); err != nil {
+		return true
+	}
+
+	return false
+}
+
+// unmarshalNumbers is like json.Unmarshal into a []any, but numbers are
+// decoded without first being rounded to a float64. See normalizeNumbers.
+func unmarshalNumbers(data []byte, v *[]any) error {
+	dec := stdj.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	if err := dec.Decode(v); err != nil {
+		return errz.Err(err)
+	}
+
+	// Like json.Unmarshal, reject anything after the first JSON value.
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return errz.New("invalid character after top-level value")
+	}
+
+	_, err := normalizeNumbers(*v)
+	return err
+}
+
+// normalizeObject is normalizeNumbers for a JSON object. It modifies m in
+// place.
+func normalizeObject(m map[string]any) error {
+	_, err := normalizeNumbers(m)
+	return err
+}
+
+// normalizeNumbers walks val, which was decoded by a json.Decoder that has
+// UseNumber set, and replaces each json.Number with an int64 if the number is
+// an integer that fits in an int64, or else with a float64. Integers beyond
+// 2^53 are thus preserved exactly, instead of being rounded by a float64
+// decode. A number that is out of range for a float64, such as 1e400, is an
+// error, as it was when decoding directly into a float64. Objects and arrays
+// are modified in place. Other values are returned unchanged.
+func normalizeNumbers(val any) (any, error) {
+	switch val := val.(type) {
+	case stdj.Number:
+		if i64, err := val.Int64(); err == nil {
+			return i64, nil
+		}
+		f64, err := val.Float64()
+		if err != nil {
+			return nil, errz.Wrapf(err, "json: invalid number %s", val)
+		}
+		return f64, nil
+	case map[string]any:
+		for k, v := range val {
+			normalized, err := normalizeNumbers(v)
+			if err != nil {
+				return nil, err
+			}
+			val[k] = normalized
+		}
+		return val, nil
+	case []any:
+		for i, v := range val {
+			normalized, err := normalizeNumbers(v)
+			if err != nil {
+				return nil, err
+			}
+			val[i] = normalized
+		}
+		return val, nil
+	default:
+		return val, nil
+	}
+}
+
+// maybeFloatToInt returns an int64 if val is a float64 with a
+// round integer value. If val is not a float64, it is returned
+// unchanged.
+//
+// An integer literal that fits in an int64 is already decoded as an int64
+// (see normalizeNumbers). A number written with a fraction or an exponent,
+// such as 1.0 or 1e18, is decoded as a float64. We don't want that if the
+// number is really an integer (especially important for id columns).
+// So, if the float64 has zero after the decimal point '.' (that
+// is to say, it's a round float like 1.0), we return the int64 value.
+// A round float that doesn't fit in an int64 (for example 1e19) is
+// returned as a float64: converting it would overflow.
+func maybeFloatToInt(val any) any {
+	if f64, ok := val.(float64); ok {
+		floor := math.Floor(f64)
+		if f64-floor == 0 && f64 > -(1<<63) && f64 < 1<<63 {
+			return int64(floor)
+		}
+	}
+
+	return val
+}

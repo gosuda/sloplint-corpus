@@ -1,0 +1,1047 @@
+// Package postgres implements the sq driver for postgres.
+package postgres
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"log/slog"
+	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
+
+	pgx "github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/jackc/pgx/v5/stdlib"
+	"github.com/xo/dburl"
+
+	"github.com/neilotoole/sq/libsq/ast"
+	"github.com/neilotoole/sq/libsq/ast/render"
+	"github.com/neilotoole/sq/libsq/core/errz"
+	"github.com/neilotoole/sq/libsq/core/jointype"
+	"github.com/neilotoole/sq/libsq/core/kind"
+	"github.com/neilotoole/sq/libsq/core/lg"
+	"github.com/neilotoole/sq/libsq/core/lg/lga"
+	"github.com/neilotoole/sq/libsq/core/lg/lgm"
+	"github.com/neilotoole/sq/libsq/core/options"
+	"github.com/neilotoole/sq/libsq/core/record"
+	"github.com/neilotoole/sq/libsq/core/retry"
+	"github.com/neilotoole/sq/libsq/core/schema"
+	"github.com/neilotoole/sq/libsq/core/sqlz"
+	"github.com/neilotoole/sq/libsq/core/stringz"
+	"github.com/neilotoole/sq/libsq/core/tablefq"
+	"github.com/neilotoole/sq/libsq/core/tuning"
+	"github.com/neilotoole/sq/libsq/driver"
+	"github.com/neilotoole/sq/libsq/driver/dialect"
+	"github.com/neilotoole/sq/libsq/source"
+	"github.com/neilotoole/sq/libsq/source/drivertype"
+	"github.com/neilotoole/sq/libsq/source/location"
+	"github.com/neilotoole/sq/libsq/source/metadata"
+)
+
+// Provider is the postgres implementation of driver.Provider.
+type Provider struct {
+	Log *slog.Logger
+}
+
+// DriverFor implements driver.Provider.
+func (p *Provider) DriverFor(typ drivertype.Type) (driver.Driver, error) {
+	if typ != drivertype.Pg {
+		return nil, errz.Errorf("unsupported driver type {%s}", typ)
+	}
+
+	return &driveri{log: p.Log}, nil
+}
+
+var _ driver.SQLDriver = (*driveri)(nil)
+
+// driveri is the postgres implementation of driver.Driver.
+type driveri struct {
+	log *slog.Logger
+}
+
+// ConnParams implements driver.SQLDriver.
+func (d *driveri) ConnParams() map[string][]string {
+	// https://www.postgresql.org/docs/current/libpq-connect.html#LIBPQ-PARAMKEYWORDS
+	return map[string][]string{
+		"channel_binding":           {"prefer", "require", "disable"},
+		"connect_timeout":           {"2"},
+		"application_name":          nil,
+		"fallback_application_name": nil,
+		"gssencmode":                {"disable", "prefer", "require"},
+		"sslmode":                   {"disable", "allow", "prefer", "require", "verify-ca", "verify-full"},
+	}
+}
+
+// LocationShape implements driver.SQLDriver.
+func (d *driveri) LocationShape() driver.LocationShape {
+	return driver.LocationShape{
+		Type:    drivertype.Pg,
+		Schemes: []string{"postgres"},
+		Segments: []driver.Segment{
+			{Kind: driver.SegCredentials, Optional: true},
+			{Kind: driver.SegAuthority},
+			{Kind: driver.SegPathName, Optional: true, Placeholder: "db"},
+			{Kind: driver.SegConnParams, Optional: true},
+		},
+	}
+}
+
+// ErrWrapFunc implements driver.SQLDriver.
+func (d *driveri) ErrWrapFunc() func(error) error {
+	return errw
+}
+
+// DriverMetadata implements driver.Driver.
+func (d *driveri) DriverMetadata() driver.Metadata {
+	return driver.Metadata{
+		Type:        drivertype.Pg,
+		Description: "PostgreSQL",
+		Doc:         "https://github.com/jackc/pgx",
+		IsSQL:       true,
+		DefaultPort: 5432,
+	}
+}
+
+// Dialect implements driver.SQLDriver.
+func (d *driveri) Dialect() dialect.Dialect {
+	return dialect.Dialect{
+		Type:           drivertype.Pg,
+		Placeholders:   placeholders,
+		Enquote:        stringz.DoubleQuote,
+		MaxBatchValues: 1000,
+		Ops:            dialect.DefaultOps(),
+		ExecModeFor:    dialect.DefaultExecModeFor,
+		Joins:          jointype.All(),
+		Catalog:        true,
+		CatalogConnect: true,
+		StableRead:     dialect.StableRead{TxStmts: stableReadTxStmts},
+	}
+}
+
+// stableReadTxStmts make a sequential scan of a table start at the table's
+// first block, and run without parallel workers, so that two reads of the
+// table return its rows in the same order:
+//
+//   - With synchronize_seqscans on (the default), a scan of a table larger
+//     than a quarter of shared_buffers can start where an earlier scan of the
+//     same table stopped, or join a concurrent scan. A session with the setting
+//     off neither uses nor records the shared scan position.
+//   - The planner can choose a parallel sequential scan, whose workers return
+//     rows in whatever order they read them. It rarely does for a plain read of
+//     a whole table, but a server tuned for parallel queries can.
+//
+// Each setting lasts until the end of the transaction, and is set only if
+// the server has it (see stableReadSetting). See dialect.StableRead and
+// sq#1598.
+//
+// DISCARD PLANS then makes the server plan the query under the settings. In
+// its default query mode, pgx keeps each query as a prepared statement on its
+// connection, and the server keeps the plan of a prepared statement that has no parameters, even
+// when a setting changes. Without DISCARD PLANS, a connection that read the
+// table before, outside the transaction, would read it again with that plan,
+// parallel workers included. The plan made under the settings stays cached
+// after the transaction ends: a later read of the table on the server
+// connection can run without parallel workers, until the server plans it
+// again, and a pooler such as PgBouncer can give that connection to another
+// client.
+//
+// The settings cover a sequential scan of a table, not every query:
+//
+//   - They don't choose the plan. If the planner reads the table another way,
+//     the rows come back in that plan's order: with enable_seqscan off, a
+//     table that has an index on all its columns is read by an index-only
+//     scan, in the index's order.
+//   - A view can still return its rows in a different order each time: a
+//     UNION ALL over postgres_fdw foreign tables on different foreign servers,
+//     with async_capable set, returns each table's rows as they arrive.
+var stableReadTxStmts = []string{
+	stableReadSetting("synchronize_seqscans", "off"),
+	stableReadSetting("max_parallel_workers_per_gather", "0"),
+	"DISCARD PLANS",
+}
+
+// stableReadSetting returns a statement that sets the server setting name to
+// value until the end of the transaction, as SET LOCAL does, so that the
+// setting can't stay on a pooled connection or affect other sessions.
+//
+// Unlike SET LOCAL, which fails with "unrecognized configuration parameter"
+// if the server doesn't have the setting, the statement then does nothing:
+// it sets the setting from its row in pg_settings, and there is none. Not
+// every server has every setting: PostgreSQL 9.5 has no
+// max_parallel_workers_per_gather.
+func stableReadSetting(name, value string) string {
+	return "SELECT pg_catalog.set_config(name, " + stringz.SingleQuote(value) +
+		", true) FROM pg_catalog.pg_settings WHERE name = " + stringz.SingleQuote(name)
+}
+
+func placeholders(numCols, numRows int) string {
+	rows := make([]string, numRows)
+
+	n := 1
+	var sb strings.Builder
+	for i := range numRows {
+		sb.Reset()
+		sb.WriteRune('(')
+		for j := 1; j <= numCols; j++ {
+			sb.WriteRune('$')
+			sb.WriteString(strconv.Itoa(n))
+			n++
+			if j < numCols {
+				sb.WriteString(driver.Comma)
+			}
+		}
+		sb.WriteRune(')')
+		rows[i] = sb.String()
+	}
+
+	return strings.Join(rows, driver.Comma)
+}
+
+// Renderer implements driver.SQLDriver.
+func (d *driveri) Renderer() *render.Renderer {
+	r := render.NewDefaultRenderer()
+	r.FunctionNames[ast.FuncNameSchema] = "current_schema"
+	r.FunctionNames[ast.FuncNameCatalog] = "current_database"
+	// avg() returns a portable float64 instead of Postgres's native numeric
+	// (which sq surfaces as a decimal.Decimal). See issue #594.
+	r.FunctionOverrides[ast.FuncNameAvg] = render.FuncOverrideCastResult("DOUBLE PRECISION")
+	// sum() returns a decimal across all drivers (issue #839). Postgres already
+	// computes sum(int) as bigint and sum(numeric) as numeric losslessly; the
+	// cast to unconstrained NUMERIC unifies the surfaced type as decimal without
+	// constraining precision or scale.
+	r.FunctionOverrides[ast.FuncNameSum] = render.FuncOverrideCastResult("NUMERIC")
+	render.RegisterILikeFamily(r)
+	return r
+}
+
+// Open implements driver.Driver.
+func (d *driveri) Open(ctx context.Context, src *source.Source, _ driver.AccessMode) (driver.Grip, error) {
+	lg.FromContext(ctx).Debug(lgm.OpenSrc, lga.Src, src)
+
+	db, err := d.doOpen(ctx, src)
+	if err != nil {
+		return nil, err
+	}
+
+	ver, err := driver.OpeningPing(ctx, src, db, d.DBSemver)
+	if err != nil {
+		return nil, err
+	}
+
+	g := &grip{log: d.log, db: db, src: src, drvr: d}
+	g.semver.Prime(ver)
+	return g, nil
+}
+
+func (d *driveri) doOpen(ctx context.Context, src *source.Source) (*sql.DB, error) {
+	log := lg.FromContext(ctx)
+	ctx = options.NewContext(ctx, src.Options)
+	poolCfg, err := getPoolConfig(src, false)
+	if err != nil {
+		return nil, err
+	}
+
+	var opts []stdlib.OptionOpenDB
+	if src.Schema != "" {
+		opts = append(opts, stdlib.OptionAfterConnect(func(ctx context.Context, conn *pgx.Conn) error {
+			var oldSearchPath string
+			if err = conn.QueryRow(ctx, "SHOW search_path").Scan(&oldSearchPath); err != nil {
+				return errw(err)
+			}
+
+			newSearchPath := stringz.DoubleQuote(src.Schema)
+			if oldSearchPath != "" {
+				newSearchPath += ", " + oldSearchPath
+			}
+
+			logSearchPathChange(log, src, poolCfg.ConnString(), oldSearchPath, newSearchPath)
+
+			_, err = conn.Exec(ctx, "SET search_path TO "+newSearchPath)
+			return errw(err)
+		}))
+	}
+
+	poolCfg.ConnConfig.ConnectTimeout = driver.OptConnOpenTimeout.Get(src.Options)
+
+	db := stdlib.OpenDB(*poolCfg.ConnConfig, opts...)
+	driver.ConfigureDB(ctx, db, src.Options)
+
+	return db, nil
+}
+
+func logSearchPathChange(log *slog.Logger, src *source.Source, connString, oldSearchPath, newSearchPath string) {
+	log.Debug("Setting default schema (search_path) on Postgres DB connection",
+		lga.Src, src,
+		lga.Conn, location.RedactLiteral(connString),
+		lga.Catalog, src.Catalog,
+		lga.Schema, src.Schema,
+		lga.Old, oldSearchPath,
+		lga.New, newSearchPath)
+}
+
+// ValidateSource implements driver.Driver.
+func (d *driveri) ValidateSource(src *source.Source) (*source.Source, error) {
+	if src.Type != drivertype.Pg {
+		return nil, errz.Errorf("expected driver type {%s} but got {%s}", drivertype.Pg, src.Type)
+	}
+	return src, nil
+}
+
+// Ping implements driver.Driver.
+func (d *driveri) Ping(ctx context.Context, src *source.Source, _ driver.AccessMode) error {
+	db, err := d.doOpen(ctx, src)
+	if err != nil {
+		return err
+	}
+	defer lg.WarnIfCloseError(d.log, lgm.CloseDB, db)
+
+	return errz.Wrapf(db.PingContext(ctx), "ping %s", src.Handle)
+}
+
+// DBProperties implements driver.SQLDriver.
+func (d *driveri) DBProperties(ctx context.Context, db sqlz.DB) (map[string]any, error) {
+	return getPgSettings(ctx, db)
+}
+
+// Truncate implements driver.Driver.
+// Note that Truncate makes a separate query to determine the
+// row count of tbl before executing TRUNCATE. This row count
+// query is not part of a transaction with TRUNCATE, although
+// possibly it should be, as the number of rows may have changed.
+func (d *driveri) Truncate(ctx context.Context, src *source.Source, tbl string, reset bool) (affected int64,
+	err error,
+) {
+	// https://www.postgresql.org/docs/9.1/sql-truncate.html
+
+	// RESTART IDENTITY and CASCADE/RESTRICT are from pg 8.2 onwards
+	// FIXME: should first check the pg version for < pg8.2 support
+	db, err := d.doOpen(ctx, src)
+	if err != nil {
+		return affected, errw(err)
+	}
+	defer lg.WarnIfCloseError(d.log, lgm.CloseDB, db)
+
+	affectedQuery := "SELECT COUNT(*) FROM " + idSanitize(tbl)
+	err = db.QueryRowContext(ctx, affectedQuery).Scan(&affected)
+	if err != nil {
+		return 0, errw(err)
+	}
+
+	truncateQuery := "TRUNCATE TABLE " + idSanitize(tbl) //nolint:gosec // G202: tbl is sanitized
+	if reset {
+		// if reset & src.DBVersion >= 8.2
+		truncateQuery += " RESTART IDENTITY" // default is CONTINUE IDENTITY
+	}
+	// We could add RESTRICT here; alternative is CASCADE
+	_, err = db.ExecContext(ctx, truncateQuery)
+	if err != nil {
+		return 0, errw(err)
+	}
+
+	return affected, nil
+}
+
+// idSanitize sanitizes an identifier (such as table name). It will
+// add surrounding quotes. For example:
+//
+//	table_name    -->    "table_name"
+func idSanitize(s string) string {
+	return pgx.Identifier([]string{s}).Sanitize()
+}
+
+// CreateSchema implements driver.SQLDriver.
+func (d *driveri) CreateSchema(ctx context.Context, db sqlz.DB, schemaName string) error {
+	stmt := `CREATE SCHEMA ` + idSanitize(schemaName)
+	_, err := db.ExecContext(ctx, stmt)
+	return errz.Wrapf(err, "failed to create schema {%s}", schemaName)
+}
+
+// DropSchema implements driver.SQLDriver.
+func (d *driveri) DropSchema(ctx context.Context, db sqlz.DB, schemaName string) error {
+	stmt := `DROP SCHEMA ` + idSanitize(schemaName) + ` CASCADE`
+	_, err := db.ExecContext(ctx, stmt)
+	return errz.Wrapf(err, "failed to drop schema {%s}", schemaName)
+}
+
+// CreateTable implements driver.SQLDriver.
+func (d *driveri) CreateTable(ctx context.Context, db sqlz.DB, tblDef *schema.Table) error {
+	stmt := buildCreateTableStmt(tblDef)
+
+	_, err := db.ExecContext(ctx, stmt)
+	return errw(err)
+}
+
+// CurrentSchema implements driver.SQLDriver.
+func (d *driveri) CurrentSchema(ctx context.Context, db sqlz.DB) (string, error) {
+	var name string
+	if err := db.QueryRowContext(ctx, `SELECT CURRENT_SCHEMA()`).Scan(&name); err != nil {
+		return "", errw(err)
+	}
+
+	return name, nil
+}
+
+// ListSchemas implements driver.SQLDriver. Some system schemas are
+// excluded, e.g. pg_toast and pg_temp schemas.
+func (d *driveri) ListSchemas(ctx context.Context, db sqlz.DB) ([]string, error) {
+	log := lg.FromContext(ctx)
+
+	const q = `SELECT schema_name FROM information_schema.schemata
+ WHERE schema_name NOT LIKE 'pg_toast%' AND schema_name NOT LIKE 'pg_temp%'
+ ORDER BY schema_name`
+	var schemas []string
+	rows, err := db.QueryContext(ctx, q)
+	if err != nil {
+		return nil, errw(err)
+	}
+
+	defer sqlz.CloseRows(log, rows)
+
+	for rows.Next() {
+		var schma string
+		if err = rows.Scan(&schma); err != nil {
+			return nil, errw(err)
+		}
+		schemas = append(schemas, schma)
+	}
+
+	if err = rows.Err(); err != nil {
+		return nil, errw(err)
+	}
+
+	return schemas, nil
+}
+
+// ListSchemaMetadata implements driver.SQLDriver. Some system schemas are
+// excluded, e.g. pg_toast and pg_temp schemas.
+func (d *driveri) ListSchemaMetadata(ctx context.Context, db sqlz.DB) ([]*metadata.Schema, error) {
+	log := lg.FromContext(ctx)
+
+	const q = `SELECT schema_name, catalog_name, schema_owner FROM information_schema.schemata
+WHERE catalog_name = current_database()
+AND schema_name NOT LIKE 'pg_toast%' AND schema_name NOT LIKE 'pg_temp%'
+ORDER BY schema_name`
+	var schemas []*metadata.Schema
+	rows, err := db.QueryContext(ctx, q)
+	if err != nil {
+		return nil, errw(err)
+	}
+
+	defer sqlz.CloseRows(log, rows)
+
+	var name string
+	var catalog, owner sql.NullString
+
+	for rows.Next() {
+		if err = rows.Scan(&name, &catalog, &owner); err != nil {
+			return nil, errw(err)
+		}
+		s := &metadata.Schema{
+			Name:    name,
+			Catalog: catalog.String,
+			Owner:   owner.String,
+		}
+
+		schemas = append(schemas, s)
+	}
+
+	if err = rows.Err(); err != nil {
+		return nil, errw(err)
+	}
+
+	return schemas, nil
+}
+
+// CurrentCatalog implements driver.SQLDriver.
+func (d *driveri) CurrentCatalog(ctx context.Context, db sqlz.DB) (string, error) {
+	var name string
+	if err := db.QueryRowContext(ctx, `SELECT CURRENT_DATABASE()`).Scan(&name); err != nil {
+		return "", errw(err)
+	}
+
+	return name, nil
+}
+
+// ListCatalogs implements driver.SQLDriver.
+func (d *driveri) ListCatalogs(ctx context.Context, db sqlz.DB) ([]string, error) {
+	catalogs := make([]string, 1, 3)
+	if err := db.QueryRowContext(ctx, `SELECT CURRENT_DATABASE()`).Scan(&catalogs[0]); err != nil {
+		return nil, errw(err)
+	}
+
+	const q = `SELECT datname FROM pg_catalog.pg_database
+WHERE datistemplate = FALSE AND datallowconn = TRUE AND datname != CURRENT_DATABASE()
+ORDER BY datname`
+
+	rows, err := db.QueryContext(ctx, q)
+	if err != nil {
+		return nil, errw(err)
+	}
+
+	defer sqlz.CloseRows(lg.FromContext(ctx), rows)
+
+	for rows.Next() {
+		var catalog string
+		if err = rows.Scan(&catalog); err != nil {
+			return nil, errw(err)
+		}
+		catalogs = append(catalogs, catalog)
+	}
+
+	if err = rows.Err(); err != nil {
+		return nil, errw(err)
+	}
+
+	return catalogs, nil
+}
+
+// SchemaExists implements driver.SQLDriver.
+func (d *driveri) SchemaExists(ctx context.Context, db sqlz.DB, schma string) (bool, error) {
+	if schma == "" {
+		return false, nil
+	}
+
+	const q = `SELECT COUNT(schema_name) FROM information_schema.schemata
+ WHERE schema_name = $1 AND catalog_name = current_database()`
+
+	var count int
+	if err := db.QueryRowContext(ctx, q, schma).Scan(&count); err != nil {
+		return false, errw(err)
+	}
+	return count > 0, nil
+}
+
+// CatalogExists implements driver.SQLDriver.
+func (d *driveri) CatalogExists(ctx context.Context, db sqlz.DB, catalog string) (bool, error) {
+	if catalog == "" {
+		return false, nil
+	}
+
+	const q = `SELECT COUNT(datname) FROM pg_catalog.pg_database
+WHERE datistemplate = FALSE AND datallowconn = TRUE AND datname = $1`
+
+	var count int
+	if err := db.QueryRowContext(ctx, q, catalog).Scan(&count); err != nil {
+		return false, errw(err)
+	}
+	return count > 0, nil
+}
+
+// AlterTableRename implements driver.SQLDriver.
+func (d *driveri) AlterTableRename(ctx context.Context, db sqlz.DB, tbl, newName string) error {
+	q := fmt.Sprintf(`ALTER TABLE %s RENAME TO %s`, idSanitize(tbl), idSanitize(newName))
+	_, err := db.ExecContext(ctx, q)
+	return errz.Wrapf(errw(err), "alter table: failed to rename table {%s} to {%s}", tbl, newName)
+}
+
+// AlterTableRenameColumn implements driver.SQLDriver.
+func (d *driveri) AlterTableRenameColumn(ctx context.Context, db sqlz.DB, tbl, col, newName string) error {
+	q := fmt.Sprintf("ALTER TABLE %s RENAME COLUMN %s TO %s", idSanitize(tbl), idSanitize(col), idSanitize(newName))
+	_, err := db.ExecContext(ctx, q)
+	return errz.Wrapf(errw(err), "alter table: failed to rename column {%s.%s} to {%s}", tbl, col, newName)
+}
+
+// AlterTableAddColumn implements driver.SQLDriver.
+func (d *driveri) AlterTableAddColumn(ctx context.Context, db sqlz.DB, tbl, col string, knd kind.Kind) error {
+	q := fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s ", idSanitize(tbl), idSanitize(col)) + dbTypeNameFromKind(knd)
+
+	_, err := db.ExecContext(ctx, q)
+	if err != nil {
+		return errz.Wrapf(errw(err), "alter table: failed to add column {%s} to table {%s}", col, tbl)
+	}
+
+	return nil
+}
+
+// AlterTableColumnKinds is not yet implemented for postgres.
+func (d *driveri) AlterTableColumnKinds(_ context.Context, _ sqlz.DB, _ string, _ []string, _ []kind.Kind) error {
+	return errz.New("not implemented")
+}
+
+// PrepareInsertStmt implements driver.SQLDriver.
+func (d *driveri) PrepareInsertStmt(ctx context.Context, db sqlz.DB, destTbl string, destColNames []string,
+	numRows int,
+) (*driver.StmtExecer, error) {
+	// Note that the pgx driver doesn't support res.LastInsertId.
+	// https://github.com/jackc/pgx/issues/411
+
+	destColsMeta, err := d.getTableRecordMeta(ctx, db, destTbl, destColNames)
+	if err != nil {
+		return nil, err
+	}
+
+	stmt, err := driver.PrepareInsertStmt(ctx, d, db, destTbl, destColsMeta.Names(), numRows)
+	if err != nil {
+		return nil, err
+	}
+
+	execer := driver.NewStmtExecer(stmt, driver.DefaultInsertMungeFunc(destTbl, destColsMeta, nil), newStmtExecFunc(stmt),
+		destColsMeta)
+	return execer, nil
+}
+
+// NewBatchInsert implements driver.SQLDriver.
+func (d *driveri) NewBatchInsert(ctx context.Context, msg string, db sqlz.DB,
+	_ *source.Source, destTbl string, destColNames []string,
+) (*driver.BatchInsert, error) {
+	return driver.DefaultNewBatchInsert(ctx, msg, d, db, destTbl, destColNames)
+}
+
+// PrepareUpdateStmt implements driver.SQLDriver.
+func (d *driveri) PrepareUpdateStmt(ctx context.Context, db sqlz.DB, destTbl string, destColNames []string,
+	where string,
+) (*driver.StmtExecer, error) {
+	destColsMeta, err := d.getTableRecordMeta(ctx, db, destTbl, destColNames)
+	if err != nil {
+		return nil, err
+	}
+
+	query, err := buildUpdateStmt(destTbl, destColNames, where)
+	if err != nil {
+		return nil, err
+	}
+
+	stmt, err := db.PrepareContext(ctx, query)
+	if err != nil {
+		return nil, err
+	}
+
+	execer := driver.NewStmtExecer(stmt, driver.DefaultInsertMungeFunc(destTbl, destColsMeta, nil), newStmtExecFunc(stmt),
+		destColsMeta)
+	return execer, nil
+}
+
+func newStmtExecFunc(stmt *sql.Stmt) driver.StmtExecFunc {
+	return func(ctx context.Context, args ...any) (int64, error) {
+		res, err := stmt.ExecContext(ctx, args...)
+		if err != nil {
+			return 0, errw(err)
+		}
+		affected, err := res.RowsAffected()
+		return affected, errw(err)
+	}
+}
+
+// CopyTable implements driver.SQLDriver.
+func (d *driveri) CopyTable(ctx context.Context, db sqlz.DB,
+	fromTable, toTable tablefq.T, copyData bool,
+) (int64, error) {
+	stmt := fmt.Sprintf(
+		"CREATE TABLE %s AS TABLE %s",
+		tblfmt(toTable),
+		tblfmt(fromTable),
+	)
+
+	if !copyData {
+		stmt += " WITH NO DATA"
+	}
+
+	affected, err := sqlz.ExecAffected(ctx, db, stmt)
+	if err != nil {
+		return 0, errw(err)
+	}
+
+	return affected, nil
+}
+
+// TableExists implements driver.SQLDriver.
+func (d *driveri) TableExists(ctx context.Context, db sqlz.DB, tbl string) (bool, error) {
+	// Scope to the current schema via CURRENT_SCHEMA() so a same-named table in
+	// another schema isn't counted (see issue #484). With the table_schema
+	// predicate, the count is 0 or 1, so > 0 means the table exists in the
+	// current schema; don't drop the predicate or the count can exceed 1.
+	const query = `SELECT COUNT(*) FROM information_schema.tables
+WHERE table_schema = CURRENT_SCHEMA() AND table_name = $1`
+
+	var count int64
+	err := db.QueryRowContext(ctx, query, tbl).Scan(&count)
+	if err != nil {
+		return false, errw(err)
+	}
+
+	return count > 0, nil
+}
+
+// ListTableNames implements driver.SQLDriver.
+func (d *driveri) ListTableNames(ctx context.Context, db sqlz.DB, schma string, tables, views bool) ([]string, error) {
+	var tblClause string
+	switch {
+	case tables && views:
+		tblClause = " AND (table_type = 'BASE TABLE' OR table_type = 'VIEW')"
+	case tables:
+		tblClause = " AND table_type = 'BASE TABLE'"
+	case views:
+		tblClause = " AND table_type = 'VIEW'"
+	default:
+		return []string{}, nil
+	}
+
+	var args []any
+	q := "SELECT table_name FROM information_schema.tables WHERE table_schema = "
+	if schma == "" {
+		q += "current_schema()"
+	} else {
+		q += "$1"
+		args = append(args, schma)
+	}
+	q += tblClause + " ORDER BY table_name"
+
+	rows, err := db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, errw(err)
+	}
+
+	names, err := sqlz.RowsScanColumn[string](ctx, rows)
+	if err != nil {
+		return nil, errw(err)
+	}
+
+	return names, nil
+}
+
+// DropTable implements driver.SQLDriver.
+func (d *driveri) DropTable(ctx context.Context, db sqlz.DB, tbl tablefq.T, ifExists bool) error {
+	var stmt string
+
+	if ifExists {
+		stmt = fmt.Sprintf("DROP TABLE IF EXISTS %s RESTRICT", tblfmt(tbl))
+	} else {
+		stmt = fmt.Sprintf("DROP TABLE %s RESTRICT", tblfmt(tbl))
+	}
+
+	_, err := db.ExecContext(ctx, stmt)
+	return errw(err)
+}
+
+// TableColumnTypes implements driver.SQLDriver.
+func (d *driveri) TableColumnTypes(ctx context.Context, db sqlz.DB, tblName string,
+	colNames []string,
+) ([]*sql.ColumnType, error) {
+	// We have to do some funky stuff to get the column types
+	// from when the table has no rows.
+	// https://stackoverflow.com/questions/8098795/return-a-value-if-no-record-is-found
+
+	// If tblName is "person" and we want cols "username"
+	// and "email", the query will look like:
+	//
+	// SELECT
+	// 	(SELECT username FROM person LIMIT 1) AS username,
+	// 	(SELECT email FROM person LIMIT 1) AS email
+	// LIMIT 1;
+
+	enquote := d.Dialect().Enquote
+	tblNameQuoted := enquote(tblName)
+
+	// Always fetch the table's actual column names. The SELECT below
+	// references columns via quoted (case-sensitive) identifiers, but
+	// source drivers can emit names in their own stored case — Oracle
+	// for example emits UPPERCASE — so a cross-source `--insert=@dest.tbl`
+	// would otherwise generate "ACTOR_ID" against a column stored as
+	// "actor_id" and fail with SQLSTATE 42703. resolveTableColumnsFold
+	// maps each input back to its canonical case.
+	actualColNames, err := getTableColumnNames(ctx, db, tblName)
+	if err != nil {
+		return nil, err
+	}
+
+	if len(colNames) == 0 {
+		colNames = actualColNames
+	} else {
+		colNames, err = driver.ResolveTableColumnsFold(actualColNames, colNames)
+		if err != nil {
+			return nil, errz.Wrapf(err, "table %q", tblName)
+		}
+	}
+
+	var query string
+
+	var sb strings.Builder
+	sb.WriteString("SELECT\n")
+	for i, colName := range colNames {
+		colNameQuoted := enquote(colName)
+		fmt.Fprintf(&sb, "  (SELECT %s FROM %s LIMIT 1) AS %s", colNameQuoted, tblNameQuoted, colNameQuoted)
+		if i < len(colNames)-1 {
+			sb.WriteRune(',')
+		}
+		sb.WriteString("\n")
+	}
+	sb.WriteString("LIMIT 1")
+	query = sb.String()
+
+	rows, err := db.QueryContext(ctx, query)
+	if err != nil {
+		return nil, errw(err)
+	}
+
+	colTypes, err := rows.ColumnTypes()
+	if err != nil {
+		sqlz.CloseRows(d.log, rows)
+		return nil, errw(err)
+	}
+
+	err = rows.Err()
+	if err != nil {
+		sqlz.CloseRows(d.log, rows)
+		return nil, errw(err)
+	}
+
+	err = rows.Close()
+	if err != nil {
+		return nil, errw(err)
+	}
+
+	return colTypes, nil
+}
+
+func (d *driveri) getTableRecordMeta(ctx context.Context, db sqlz.DB, tblName string, colNames []string) (
+	record.Meta, error,
+) {
+	colTypes, err := d.TableColumnTypes(ctx, db, tblName, colNames)
+	if err != nil {
+		return nil, err
+	}
+
+	destCols, _, err := d.RecordMeta(ctx, colTypes, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	return destCols, nil
+}
+
+// getTableColumnNames consults postgres's information_schema.columns table,
+// returning the names of the table's columns in ordinal order.
+func getTableColumnNames(ctx context.Context, db sqlz.DB, tblName string) ([]string, error) {
+	log := lg.FromContext(ctx)
+	const query = `SELECT column_name FROM information_schema.columns
+	WHERE table_schema = CURRENT_SCHEMA()
+	AND table_name = $1
+	ORDER BY ordinal_position`
+
+	rows, err := db.QueryContext(ctx, query, tblName)
+	if err != nil {
+		return nil, errw(err)
+	}
+
+	var colNames []string
+	var colName string
+
+	for rows.Next() {
+		err = rows.Scan(&colName)
+		if err != nil {
+			sqlz.CloseRows(log, rows)
+			return nil, errw(err)
+		}
+
+		colNames = append(colNames, colName)
+	}
+
+	if err = rows.Err(); err != nil {
+		sqlz.CloseRows(log, rows)
+		return nil, errw(err)
+	}
+
+	err = rows.Close()
+	if err != nil {
+		return nil, errw(err)
+	}
+
+	return colNames, nil
+}
+
+// RecordMeta implements driver.SQLDriver.
+func (d *driveri) RecordMeta(ctx context.Context, colTypes []*sql.ColumnType, _ map[int]kind.Kind) (
+	record.Meta, driver.NewRecordFunc, error,
+) {
+	// The jackc/pgx driver doesn't report nullability (sql.ColumnType)
+	// Apparently this is due to what postgres sends over the wire.
+	// See https://github.com/jackc/pgx/issues/276#issuecomment-526831493
+	// So, we'll set the scan type for each column to the nullable
+	// version below.
+
+	sColTypeData := make([]*record.ColumnTypeData, len(colTypes))
+	ogColNames := make([]string, len(colTypes))
+	for i, colType := range colTypes {
+		knd := kindFromDBTypeName(d.log, colType.Name(), colType.DatabaseTypeName())
+		colTypeData := record.NewColumnTypeData(colType, knd)
+		setScanType(d.log, colTypeData, knd)
+		sColTypeData[i] = colTypeData
+		ogColNames[i] = colTypeData.Name
+	}
+
+	mungedColNames, err := driver.MungeResultColNames(ctx, ogColNames)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	recMeta := make(record.Meta, len(colTypes))
+	for i := range sColTypeData {
+		recMeta[i] = record.NewFieldMeta(sColTypeData[i], mungedColNames[i])
+	}
+
+	mungeFn := func(vals []any) (record.Record, error) {
+		// postgres doesn't need to do any special munging, so we
+		// just use the default munging.
+		rec, skipped := driver.NewRecordFromScanRow(recMeta, vals, nil)
+		if len(skipped) > 0 {
+			var skippedDetails []string
+
+			for _, skip := range skipped {
+				meta := recMeta[skip]
+				skippedDetails = append(skippedDetails,
+					fmt.Sprintf("[%d] %s: db(%s) --> kind(%s) --> scan(%s)",
+						skip, meta.Name(), meta.DatabaseTypeName(), meta.Kind(), meta.ScanType()))
+			}
+
+			return nil, errz.Errorf("expected zero skipped cols but have %d:\n  %s",
+				skipped, strings.Join(skippedDetails, "\n  "))
+		}
+		return rec, nil
+	}
+
+	return recMeta, mungeFn, nil
+}
+
+// getPoolConfig returns the native postgres [*pgxpool.Config] for src, applying
+// src's fields, such as [source.Source.Catalog] as appropriate. If
+// includeConnTimeout is true, then 'connect_timeout' is included in the
+// returned config; this is provided as an option, because the connection
+// timeout is sometimes better handled via [context.WithTimeout].
+func getPoolConfig(src *source.Source, includeConnTimeout bool) (*pgxpool.Config, error) {
+	poolCfg, err := pgxpool.ParseConfig(src.Location)
+	if err != nil {
+		return nil, configParseError(err)
+	}
+
+	setCatalog := src.Catalog != "" && src.Catalog != poolCfg.ConnConfig.Database
+	// CATALOG. requests the database's default search path even when
+	// the location already names that database. With an explicit schema,
+	// doOpen prepends it to the existing search path instead.
+	catalogOnly := src.Catalog != "" && src.Schema == ""
+	timeout := driver.OptConnOpenTimeout.Get(src.Options)
+	setTimeout := includeConnTimeout && (timeout > 0 || poolCfg.ConnConfig.ConnectTimeout != timeout)
+	if !setCatalog && !setTimeout && !catalogOnly {
+		return poolCfg, nil
+	}
+
+	var base, query string
+	if setCatalog || setTimeout {
+		// pgx reads a literal # as data. Escape it before the generic URL
+		// parser can treat the rest of the connection string as a fragment.
+		u, parseErr := dburl.Parse(strings.ReplaceAll(src.Location, "#", "%23"))
+		if parseErr != nil {
+			return nil, configParseError(parseErr)
+		}
+		switch {
+		case setCatalog:
+			u.Path = "/" + src.Catalog
+		case u.Path == "":
+			// Delimit the authority so an @ in the query stays in its value.
+			u.Path = "/"
+		}
+		query, u.RawQuery, u.ForceQuery = u.RawQuery, "", false
+		base = u.String()
+	} else {
+		// Only the query can change. Keep the authority exactly as pgx
+		// parsed it, including any literal ? in userinfo.
+		_, rest, _ := strings.Cut(src.Location, "://")
+		if i := strings.IndexAny(rest, "@/"); i >= 0 && rest[i] == '@' {
+			rest = rest[i+1:]
+		}
+		var found bool
+		_, query, found = strings.Cut(rest, "?")
+		if !found {
+			return poolCfg, nil
+		}
+		base = strings.TrimSuffix(src.Location, "?"+query)
+	}
+
+	// pgx gives both database query spellings precedence over the path.
+	// Filter the raw query to preserve libpq parameter order and escapes.
+	var params []string
+	for param := range strings.SplitSeq(query, "&") {
+		if param == "" {
+			continue
+		}
+		key, value, _ := strings.Cut(param, "=")
+		key, _ = url.PathUnescape(strings.Trim(key, " "))
+		switch {
+		case setCatalog && (key == "dbname" || key == "database"),
+			setTimeout && key == "connect_timeout",
+			catalogOnly && strings.EqualFold(key, "search_path"):
+			continue
+		case catalogOnly && key == "options":
+			// pgx already validated the escapes. Like libpq, it treats
+			// + literally and requires %20 for spaces.
+			opts, _ := url.PathUnescape(strings.Trim(value, " "))
+			if cleaned := withoutSearchPath(opts); cleaned != opts {
+				param = "options=" + strings.ReplaceAll(url.QueryEscape(cleaned), "+", "%20")
+			}
+		}
+		params = append(params, param)
+	}
+	if setTimeout {
+		params = append(params, "connect_timeout="+strconv.Itoa(int(timeout.Seconds())))
+	}
+	if len(params) > 0 {
+		base += "?" + strings.Join(params, "&")
+	}
+	poolCfg, err = pgxpool.ParseConfig(base)
+	if err != nil {
+		return nil, configParseError(err)
+	}
+	return poolCfg, nil
+}
+
+// Postgres splits startup options on unescaped whitespace, then removes
+// backslash escapes. Decode only for matching so other arguments keep
+// their original escapes.
+var (
+	startupArg    = regexp.MustCompile(`(?s)(?:\\.|[^\\[:space:]])+`)
+	startupEscape = regexp.MustCompile(`(?s)\\(.)`)
+)
+
+// withoutSearchPath removes search_path assignments from a URL's options.
+func withoutSearchPath(opts string) string {
+	args := startupArg.FindAllString(opts, -1)
+	keep := args[:0]
+	for i := 0; i < len(args); i++ {
+		start := i
+		arg := startupEscape.ReplaceAllString(args[i], "$1")
+		var setting string
+		switch {
+		case arg == "-c" && i+1 < len(args):
+			i++
+			setting = startupEscape.ReplaceAllString(args[i], "$1")
+		case strings.HasPrefix(arg, "-c"), strings.HasPrefix(arg, "--"):
+			setting = arg[2:]
+		}
+		name, _, ok := strings.Cut(setting, "=")
+		if ok && (strings.EqualFold(name, "search_path") || strings.EqualFold(name, "search-path")) {
+			continue
+		}
+		keep = append(keep, args[start:i+1]...)
+	}
+	if len(keep) == len(args) {
+		return opts
+	}
+	return strings.Join(keep, " ")
+}
+
+// doRetry executes fn with retry on isErrTooManyConnections.
+func doRetry(ctx context.Context, fn func() error) error {
+	maxRetryInterval := tuning.OptMaxRetryInterval.Get(options.FromContext(ctx))
+	return retry.Do(ctx, maxRetryInterval, fn, isErrTooManyConnections)
+}
+
+// doRetryVanished is like doRetry, but also retries when a relation vanishes
+// mid-operation because of concurrent DDL. A source-wide metadata scan issues
+// bulk catalog queries against a live database, so a table dropped mid-query is
+// transient; retrying lets the churn settle. The error is still returned if
+// retries are exhausted.
+func doRetryVanished(ctx context.Context, fn func() error) error {
+	maxRetryInterval := tuning.OptMaxRetryInterval.Get(options.FromContext(ctx))
+	return retry.Do(ctx, maxRetryInterval, fn, isErrScanRetryable)
+}
